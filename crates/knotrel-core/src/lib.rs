@@ -140,8 +140,9 @@
 //!
 //! The asymptotic costs in the table below describe the core graph and forest algorithms
 //! operating on internal indices. The public API maps external 64-bit [`NodeId`] keys to internal
-//! indices using hash maps (`FxHashMap`), which rely on expected `O(1)` lookups and do
-//! not provide deterministic worst-case constant-time bounds for arbitrary ID distributions.
+//! indices using hash maps (FxHash, and an ID-folding hasher for [`Graph`]), which rely on
+//! expected `O(1)` lookups and do not provide deterministic worst-case constant-time bounds for
+//! arbitrary ID distributions.
 //! Furthermore, collection and arena vector growth is amortized; a single vertex insertion or
 //! capacity reallocation may take `O(V)` in the worst case.
 //!
@@ -285,8 +286,45 @@
 //!   their documentation lists as guaranteed are stable; the exact values are implementation-dependent.
 //!   [`ReferenceGraph`] is an internal test oracle.
 
-use fixedbitset::FixedBitSet;
-use rustc_hash::FxHashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Hasher of the [`Graph`] ID map: no multiply, and sequential IDs keep their
+/// order in the table.
+///
+/// The bucket bits are the ID folded onto itself (`x ^ x>>16 ^ x>>32 ^ x>>48`).
+/// Sequential IDs land in consecutive buckets, as with an identity hash, and
+/// IDs that differ only in high bits (such as `i << 16` or `i << 32`, which an
+/// identity hash sends to one bucket) are spread. The 7-bit control tag that
+/// hashbrown takes from the top bits repeats the folded value's low 7 bits, so
+/// consecutive IDs in one probe group carry distinct tags. Like FxHash, this is
+/// not keyed: it is not resistant to IDs chosen to collide.
+#[derive(Default, Clone, Copy)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        let x = self.0;
+        let folded = x ^ (x >> 16) ^ (x >> 32) ^ (x >> 48);
+        folded | (folded << 57)
+    }
+
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+
+    /// Only `NodeId` (`u64`, hashed through `write_u64`) is hashed with this
+    /// hasher; other input is folded in byte by byte.
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+}
+
+/// The [`Graph`] ID map.
+type IdMap<V> = std::collections::HashMap<NodeId, V, BuildHasherDefault<IdHasher>>;
 use std::{collections::hash_map::Entry, error::Error, fmt};
 
 mod workspace;
@@ -402,7 +440,7 @@ impl Error for IncidenceError {}
 /// degree. No query answers are cached.
 #[derive(Debug, Default)]
 pub struct Graph {
-    ids: FxHashMap<NodeId, usize>,
+    ids: IdMap<usize>,
     /// Inverse of `ids` (the ID registered at each index), kept only after
     /// [`Graph::enable_neighbor_listing`]. Indices are never reused or removed,
     /// so it only grows, in step with `adjacency`.
@@ -414,51 +452,67 @@ pub struct Graph {
 /// Minimum entries examined per round before [`Graph::connected`] chooses a
 /// side again. It amortizes the choice on graphs with tiny frontiers and costs
 /// at most this many extra entries when the sides would have met sooner.
-const MIN_ROUND: usize = 256;
+const MIN_ROUND: usize = 1024;
+
+/// The round floor of the first round of a search. It doubles every round up
+/// to [`MIN_ROUND`], so a side about to run out (a small component) is not
+/// out-waited by a full round of the other side.
+const FIRST_ROUND: usize = 4;
 
 /// Most queue entries one side's scratch keeps between queries (64 KiB).
 const RETAIN_QUEUE: usize = 1 << 13;
-/// Most mark bits one side's scratch keeps between queries (64 KiB, so
-/// graphs of up to 524,288 vertices reuse their marks).
-const RETAIN_MARK_BITS: usize = 1 << 19;
+/// Most mark words the scratch keeps between queries (128 KiB: two bits per
+/// vertex, so graphs of up to 524,288 vertices reuse their marks).
+const RETAIN_MARK_WORDS: usize = 1 << 14;
 
-/// The reusable buffers of one search side: marks and queue. Between
-/// queries every mark is clear and the queue is empty.
-#[derive(Default)]
-struct SideScratch {
-    marked: FixedBitSet,
-    queue: Vec<usize>,
-}
+/// Mark bit of the source side; the target side's is the next bit.
+const SOURCE: u64 = 0b01;
+/// Mark bit of the target side.
+const TARGET: u64 = 0b10;
 
-impl SideScratch {
-    /// Clears what the last query used and drops capacity above the caps.
-    /// Clearing costs O(visited), or one pass over the marks when cheaper.
-    fn reset(&mut self) {
-        if self.queue.len() > self.marked.len() / 64 {
-            self.marked.clear();
-        } else {
-            for &vertex in &self.queue {
-                self.marked.set(vertex, false);
-            }
-        }
-        self.queue.clear();
-        if self.queue.capacity() > RETAIN_QUEUE {
-            self.queue = Vec::new();
-        }
-        if self.marked.len() > RETAIN_MARK_BITS {
-            self.marked = FixedBitSet::new();
-        }
-    }
+/// Two mark bits per vertex, shared by both sides (32 vertices per word), so
+/// one load tells whether a neighbor is unmarked, marked by this side or
+/// marked by the other. A vertex never carries both bits: the search stops
+/// at the first vertex the other side has marked.
+#[inline]
+fn mark_shift(vertex: usize) -> u32 {
+    // At most 62: (vertex % 32) * 2.
+    ((vertex & 31) * 2) as u32
 }
 
 /// Per-thread scratch of [`Graph::connected`], so queries allocate and zero
-/// nothing in the steady state. `dirty` is set while a search runs: if one
-/// unwinds, the next query clears everything before use.
+/// nothing in the steady state. Between queries every mark is clear and the
+/// queues are empty. `dirty` is set while a search runs: if one unwinds, the
+/// next query starts from fresh scratch.
 #[derive(Default)]
 struct Scratch {
-    source: SideScratch,
-    target: SideScratch,
+    marks: Vec<u64>,
+    source: Vec<usize>,
+    target: Vec<usize>,
     dirty: bool,
+}
+
+impl Scratch {
+    /// Clears what the last query marked and drops capacity above the caps.
+    /// Clearing costs O(visited), or one pass over the marks when cheaper.
+    fn reset(&mut self) {
+        if self.source.len() + self.target.len() > self.marks.len() {
+            self.marks.fill(0);
+        } else {
+            for &vertex in self.source.iter().chain(&self.target) {
+                self.marks[vertex >> 5] &= !(0b11 << mark_shift(vertex));
+            }
+        }
+        for queue in [&mut self.source, &mut self.target] {
+            queue.clear();
+            if queue.capacity() > RETAIN_QUEUE {
+                *queue = Vec::new();
+            }
+        }
+        if self.marks.len() > RETAIN_MARK_WORDS {
+            self.marks = Vec::new();
+        }
+    }
 }
 
 thread_local! {
@@ -466,27 +520,24 @@ thread_local! {
 }
 
 /// One side of the bidirectional search of [`Graph::connected`]: the vertices
-/// it marked (as a set and in order), how many of them it has expanded, and the
+/// it marked, in order, how many of them it has expanded, its mark bit and the
 /// cached degree sum of the rest. A vertex is marked on enqueue, so every
 /// marked vertex is reachable from the side's endpoint and queued once.
 struct SearchSide<'s> {
-    marked: &'s mut FixedBitSet,
     queue: &'s mut Vec<usize>,
+    own: u64,
     cursor: usize,
     pending: Option<usize>,
 }
 
 impl<'s> SearchSide<'s> {
-    /// Starts a side on clean scratch sized for `vertices`.
-    fn new(scratch: &'s mut SideScratch, vertices: usize, endpoint: usize) -> Self {
-        if scratch.marked.len() < vertices {
-            scratch.marked.grow(vertices);
-        }
-        scratch.marked.insert(endpoint);
-        scratch.queue.push(endpoint);
+    /// Starts a side at `endpoint` on an empty queue and clean marks.
+    fn new(queue: &'s mut Vec<usize>, marks: &mut [u64], endpoint: usize, own: u64) -> Self {
+        marks[endpoint >> 5] |= own << mark_shift(endpoint);
+        queue.push(endpoint);
         Self {
-            marked: &mut scratch.marked,
-            queue: &mut scratch.queue,
+            queue,
+            own,
             cursor: 0,
             pending: None,
         }
@@ -505,24 +556,25 @@ impl<'s> SearchSide<'s> {
     }
 
     /// Expands queued vertices in order for one round of at least
-    /// `max(pending, MIN_ROUND)` entries; the first vertex always expands.
-    /// Returns `Some(true)` on reaching a vertex marked by `other`,
+    /// `max(pending, floor)` entries; the first vertex always expands.
+    /// Returns `Some(true)` on reaching a vertex marked by the other side,
     /// `Some(false)` when the queue is exhausted, and `None` when the round
     /// ends undecided.
     fn expand(
         &mut self,
         adjacency: &[Vec<usize>],
-        other: &FixedBitSet,
+        marks: &mut [u64],
         pending: usize,
+        floor: usize,
     ) -> Option<bool> {
         self.pending = None;
         expand_round(
             adjacency,
-            self.marked,
+            marks,
+            self.own,
             self.queue,
             &mut self.cursor,
-            other,
-            pending.max(MIN_ROUND),
+            pending.max(floor),
         )
     }
 }
@@ -531,10 +583,10 @@ impl<'s> SearchSide<'s> {
 /// separate arguments and the cursor kept in a local.
 fn expand_round(
     adjacency: &[Vec<usize>],
-    marked: &mut FixedBitSet,
+    marks: &mut [u64],
+    own: u64,
     queue: &mut Vec<usize>,
     cursor_out: &mut usize,
-    other: &FixedBitSet,
     budget: usize,
 ) -> Option<bool> {
     let mut cursor = *cursor_out;
@@ -549,17 +601,20 @@ fn expand_round(
         }
         cursor += 1;
         examined += neighbors.len();
-        if neighbors.iter().any(|&neighbor| {
-            if marked.contains(neighbor) {
-                return false;
+        let mut met = false;
+        for &neighbor in neighbors {
+            let word = &mut marks[neighbor >> 5];
+            let shift = mark_shift(neighbor);
+            let bits = (*word >> shift) & 0b11;
+            if bits == 0 {
+                *word |= own << shift;
+                queue.push(neighbor);
+            } else if bits != own {
+                met = true;
+                break;
             }
-            if other.contains(neighbor) {
-                return true;
-            }
-            marked.insert(neighbor);
-            queue.push(neighbor);
-            false
-        }) {
+        }
+        if met {
             break Some(true);
         }
     };
@@ -716,36 +771,46 @@ impl Graph {
     /// internal indices, on `scratch`, which it leaves clean.
     fn search(&self, scratch: &mut Scratch, a: usize, b: usize) -> bool {
         if scratch.dirty {
-            scratch.source = SideScratch::default();
-            scratch.target = SideScratch::default();
+            *scratch = Scratch::default();
         }
         scratch.dirty = true;
-        let vertices = self.adjacency.len();
+        let words = self.adjacency.len().div_ceil(32);
+        if scratch.marks.len() < words {
+            scratch.marks.resize(words, 0);
+        }
         let found = {
-            let mut source_side = SearchSide::new(&mut scratch.source, vertices, a);
-            let mut target_side = SearchSide::new(&mut scratch.target, vertices, b);
+            let Scratch {
+                marks,
+                source,
+                target,
+                ..
+            } = &mut *scratch;
+            let mut source_side = SearchSide::new(source, marks, a, SOURCE);
+            let mut target_side = SearchSide::new(target, marks, b, TARGET);
             // Each round expands the side with fewer pending incidences (the
             // source on a tie, so path-like graphs do a one-sided search), for
-            // at least MIN_ROUND entries, without overshooting into a vertex
-            // whose list would exceed the round. Any edge between the two
-            // marked sets proves a path; an exhausted queue proves its
+            // at least `floor` entries, without overshooting into a vertex
+            // whose list would exceed the round. The floor starts at
+            // FIRST_ROUND and doubles up to MIN_ROUND. Any edge between the
+            // two marked sets proves a path; an exhausted queue proves its
             // endpoint's component holds no vertex of the other side. Each
             // vertex is expanded at most once: O(V + E).
+            let mut floor = FIRST_ROUND;
             loop {
                 let source_pending = source_side.pending_degree(&self.adjacency);
                 let target_pending = target_side.pending_degree(&self.adjacency);
                 let outcome = if target_pending < source_pending {
-                    target_side.expand(&self.adjacency, source_side.marked, target_pending)
+                    target_side.expand(&self.adjacency, marks, target_pending, floor)
                 } else {
-                    source_side.expand(&self.adjacency, target_side.marked, source_pending)
+                    source_side.expand(&self.adjacency, marks, source_pending, floor)
                 };
                 if let Some(found) = outcome {
                     break found;
                 }
+                floor = (floor * 2).min(MIN_ROUND);
             }
         };
-        scratch.source.reset();
-        scratch.target.reset();
+        scratch.reset();
         scratch.dirty = false;
         found
     }
@@ -776,8 +841,7 @@ impl Graph {
     /// no adjacency vector is reallocated.
     pub(crate) fn from_sorted_adjacency(ids: Vec<NodeId>, adjacency: Vec<Vec<usize>>) -> Self {
         assert_eq!(ids.len(), adjacency.len(), "one adjacency list per ID");
-        let mut map: FxHashMap<NodeId, usize> =
-            FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
+        let mut map: IdMap<usize> = IdMap::with_capacity_and_hasher(ids.len(), Default::default());
         for (index, &node) in ids.iter().enumerate() {
             let previous = map.insert(node, index);
             debug_assert!(previous.is_none(), "distinct IDs");
@@ -923,26 +987,72 @@ impl Graph {
 mod tests {
     use super::*;
 
-    /// Resetting side scratch clears every mark (per vertex, or in one pass
-    /// when cheaper) and drops buffers above the retention caps.
+    /// Resetting scratch clears every mark (per vertex, or in one pass when
+    /// cheaper) and drops buffers above the retention caps.
     #[test]
-    fn side_scratch_reset_clears_marks_and_enforces_caps() {
-        let mut side = SideScratch::default();
-        side.marked.grow(1_000);
-        side.marked.insert(3);
-        side.queue.push(3);
-        side.reset();
-        assert_eq!((side.marked.len(), side.marked.count_ones(..)), (1_000, 0));
-        assert!(side.queue.is_empty());
+    fn scratch_reset_clears_marks_and_enforces_caps() {
+        let mut scratch = Scratch::default();
+        scratch.marks.resize(1_000, 0);
+        scratch.marks[0] |= SOURCE << mark_shift(3);
+        scratch.marks[1] |= TARGET << mark_shift(40);
+        scratch.source.push(3);
+        scratch.target.push(40);
+        scratch.reset();
+        assert_eq!(scratch.marks.len(), 1_000);
+        assert!(scratch.marks.iter().all(|&word| word == 0));
+        assert!(scratch.source.is_empty() && scratch.target.is_empty());
 
-        side.queue.reserve(RETAIN_QUEUE + 1);
-        side.marked.grow(RETAIN_MARK_BITS + 1);
+        scratch.marks.resize(RETAIN_MARK_WORDS + 1, 0);
+        scratch.source.reserve(RETAIN_QUEUE + 1);
+        scratch.target.reserve(RETAIN_QUEUE + 1);
         for vertex in 0..RETAIN_QUEUE {
-            side.marked.insert(vertex);
-            side.queue.push(vertex);
+            scratch.marks[vertex >> 5] |= SOURCE << mark_shift(vertex);
+            scratch.source.push(vertex);
         }
-        side.reset();
-        assert_eq!((side.marked.len(), side.queue.capacity()), (0, 0));
+        scratch.reset();
+        assert_eq!(
+            (
+                scratch.marks.len(),
+                scratch.source.capacity(),
+                scratch.target.capacity()
+            ),
+            (0, 0, 0)
+        );
+    }
+
+    /// Two mark bits per vertex: every vertex of a word gets its own pair.
+    #[test]
+    fn mark_shift_gives_each_vertex_of_a_word_its_own_pair() {
+        let shifts: Vec<u32> = (0..32).map(mark_shift).collect();
+        assert_eq!(shifts, (0..32).map(|i| i * 2).collect::<Vec<_>>());
+        assert_eq!(mark_shift(32), 0);
+        assert_eq!(mark_shift(63), 62);
+    }
+
+    /// The ID hasher keeps sequential IDs in order, spreads IDs that differ
+    /// only in high bits, and repeats the low 7 bits in the control tag.
+    #[test]
+    fn id_hasher_folds_high_bits_and_tags_low_bits() {
+        let hash = |id: u64| {
+            let mut hasher = IdHasher::default();
+            hasher.write_u64(id);
+            hasher.finish()
+        };
+        let low = |h: u64| h & ((1 << 57) - 1);
+        assert_eq!(
+            (0..100).map(|i| low(hash(i))).collect::<Vec<_>>(),
+            (0..100).collect::<Vec<_>>()
+        );
+        for shift in [16, 32, 48] {
+            let buckets: std::collections::HashSet<u64> =
+                (0..1_000).map(|i| low(hash(i << shift)) & 0xFFFF).collect();
+            assert_eq!(buckets.len(), 1_000, "shift {shift}");
+        }
+        assert_eq!(hash(5) >> 57, 5);
+        assert_eq!(hash(130) >> 57, 2);
+        let mut bytes = IdHasher::default();
+        bytes.write(&[1, 2]);
+        assert_eq!(bytes.0, 0x0102);
     }
 
     /// A search that unwound leaves its scratch dirty; the next query starts
@@ -955,18 +1065,16 @@ mod tests {
         SCRATCH.with(|cell| {
             let mut scratch = cell.borrow_mut();
             scratch.dirty = true;
-            scratch.source.marked.grow(4);
-            scratch.source.marked.insert_range(..);
-            scratch.target.marked.grow(4);
-            scratch.target.marked.insert_range(..);
+            scratch.marks = vec![u64::MAX];
+            scratch.source.push(1);
         });
         assert!(!graph.connected(0, 3).unwrap());
         assert!(graph.connected(2, 3).unwrap());
         SCRATCH.with(|cell| {
             let scratch = cell.borrow();
             assert!(!scratch.dirty);
-            assert_eq!(scratch.source.marked.count_ones(..), 0);
-            assert_eq!(scratch.target.marked.count_ones(..), 0);
+            assert!(scratch.marks.iter().all(|&word| word == 0));
+            assert!(scratch.source.is_empty() && scratch.target.is_empty());
         });
     }
 
