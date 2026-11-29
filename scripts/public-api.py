@@ -3,7 +3,7 @@
 
 Implements maintainer decision 9 of the v1.0 contract freeze
 (docs/releases/v1.0-contract-freeze-review.md, R11): the public API of
-`knotrel-core` and `knotrel-server` is committed as a text snapshot, and every
+`knotrel-core`, `knotrel-runtime` and `knotrel-server` is committed as a text snapshot, and every
 public item, trait implementations included, carries an explicit,
 machine-checkable classification.
 
@@ -64,6 +64,7 @@ SUPPORTED_FORMATS = {61}
 # default one; items that appear only in a later set are marked with its cfg.
 CRATES = [
     ("knotrel-core", "knotrel_core", []),
+    ("knotrel-runtime", "knotrel_runtime", ["test-support"]),
     ("knotrel-server", "knotrel_server", ["test-support"]),
 ]
 

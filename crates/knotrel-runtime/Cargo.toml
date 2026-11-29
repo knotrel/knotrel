@@ -1,0 +1,30 @@
+[package]
+name = "knotrel-runtime"
+description = "Graph registry, lifecycle and admission for several Knotrel graphs in one process."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+publish.workspace = true
+
+[features]
+default = []
+# Internal testing-only access to a graph's lock, failure mark and permits,
+# used by knotrel-server's unit tests. Unsupported for production use and
+# disabled by default.
+test-support = []
+
+[dependencies]
+# Q2 of ADR 0015: synchronization primitives only; no executor, no networking.
+tokio = { version = "1", default-features = false, features = ["sync"] }
+parking_lot.workspace = true
+getrandom.workspace = true
+
+[dev-dependencies]
+knotrel-core.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]
+workspace = true

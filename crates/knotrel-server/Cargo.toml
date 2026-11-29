@@ -17,6 +17,7 @@ test-support = []
 
 [dependencies]
 knotrel-core.workspace = true
+knotrel-runtime.workspace = true
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
@@ -34,6 +35,7 @@ prometheus-client.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util"] }
+knotrel-runtime = { workspace = true, features = ["test-support"] }
 tower.workspace = true
 
 [lints]
