@@ -3048,7 +3048,10 @@ impl Service {
             .graph
             .admit(runtime_lane)
             .map_err(|error| match error {
-                AdmitError::Busy(_) => {
+                // The local default tenant has no quotas, so `TenantQuota` is
+                // not reachable on the default graph; like a full lane, it
+                // would mean that no graph operation was admitted.
+                AdmitError::Busy(_) | AdmitError::TenantQuota => {
                     tracing::warn!(
                         lane = lane.label(),
                         "request capacity exhausted; rejecting with 503 busy"

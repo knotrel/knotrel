@@ -32,6 +32,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::deletion::DrainSignal;
 use crate::id::{GraphId, TenantId};
 use crate::registry::RegistryInner;
+use crate::tenant::TenantAccount;
 use crate::{ImportPermit, LimitError};
 
 /// An admission lane of one graph.
@@ -176,6 +177,8 @@ pub enum AdmitError {
     Loading,
     /// The graph is being deleted.
     Deleting,
+    /// The owning tenant has its quota of pending jobs over all its graphs.
+    TenantQuota,
 }
 
 impl std::fmt::Display for AdmitError {
@@ -185,6 +188,7 @@ impl std::fmt::Display for AdmitError {
             Self::Unavailable => f.write_str("graph has failed"),
             Self::Loading => f.write_str("graph is loading"),
             Self::Deleting => f.write_str("graph is being deleted"),
+            Self::TenantQuota => f.write_str("tenant pending-job quota reached"),
         }
     }
 }
@@ -258,6 +262,8 @@ pub(crate) struct GraphCell<S> {
     query_limiter: Option<Arc<Semaphore>>,
     registry: Weak<RegistryInner<S>>,
     pub(crate) drained: Arc<DrainSignal>,
+    /// The owning tenant's quotas; `None` for the local default tenant.
+    account: Option<Arc<TenantAccount>>,
 }
 
 impl<S> GraphCell<S> {
@@ -267,6 +273,7 @@ impl<S> GraphCell<S> {
         limits: AdmissionLimits,
         registry: Weak<RegistryInner<S>>,
         state: Option<S>,
+        account: Option<Arc<TenantAccount>>,
     ) -> Self {
         Self {
             id,
@@ -286,6 +293,22 @@ impl<S> GraphCell<S> {
                 .map(|limit| Arc::new(Semaphore::new(limit))),
             registry,
             drained: Arc::new(DrainSignal::default()),
+            account,
+        }
+    }
+
+    pub(crate) fn account(&self) -> Option<&Arc<TenantAccount>> {
+        self.account.as_ref()
+    }
+
+    /// Takes one of the tenant's pending-job slots, if it has quotas.
+    fn take_pending(&self) -> Result<Option<OwnedSemaphorePermit>, AdmitError> {
+        match &self.account {
+            None => Ok(None),
+            Some(account) => Arc::clone(&account.pending)
+                .try_acquire_owned()
+                .map(Some)
+                .map_err(|_| AdmitError::TenantQuota),
         }
     }
 
@@ -547,15 +570,17 @@ impl<S> GraphHandle<S> {
     /// Admits one job on `lane`. Never waits: either a permit is taken at
     /// once or the job is refused.
     ///
-    /// Checks, in order: deletion, loading, failure, lane permits. The
-    /// returned [`Admitted`] owns the permit and a pin; move it into the
-    /// worker, so that the permit stays taken and the graph stays pinned
+    /// Checks, in order: deletion, loading, failure, lane permits, then the
+    /// tenant's pending-job quota (none for the local default tenant). The
+    /// returned [`Admitted`] owns the permits and a pin; move it into the
+    /// worker, so that the permits stay taken and the graph stays pinned
     /// until the worker ends, whatever happens to the caller.
     ///
     /// # Errors
     ///
     /// [`AdmitError::Deleting`], [`AdmitError::Loading`],
-    /// [`AdmitError::Unavailable`] or [`AdmitError::Busy`].
+    /// [`AdmitError::Unavailable`], [`AdmitError::Busy`] or
+    /// [`AdmitError::TenantQuota`].
     pub fn admit(&self, lane: Lane) -> Result<Admitted<S>, AdmitError> {
         self.check_lifecycle()?;
         if self.is_failed() {
@@ -564,9 +589,11 @@ impl<S> GraphHandle<S> {
         let permit = Arc::clone(&self.cell().lanes[lane.index()])
             .try_acquire_owned()
             .map_err(|_| AdmitError::Busy(lane))?;
+        let pending = self.cell().take_pending()?;
         Ok(Admitted {
             pin: self.pin.clone(),
             _lane: Some(permit),
+            _pending: pending,
             query: None,
         })
     }
@@ -574,18 +601,22 @@ impl<S> GraphHandle<S> {
     /// Admits the job of an import, which holds the process's import permit
     /// instead of a lane permit.
     ///
-    /// Checks deletion and loading only: an import reads and validates its
-    /// body before it takes the graph lock, and a failed graph is reported
-    /// when the lock is taken ([`Job::write`]), as for every other job.
+    /// Checks deletion, loading and the tenant's pending-job quota only: an
+    /// import reads and validates its body before it takes the graph lock,
+    /// and a failed graph is reported when the lock is taken
+    /// ([`Job::write`]), as for every other job.
     ///
     /// # Errors
     ///
-    /// [`AdmitError::Deleting`] or [`AdmitError::Loading`].
+    /// [`AdmitError::Deleting`], [`AdmitError::Loading`] or
+    /// [`AdmitError::TenantQuota`].
     pub fn admit_import(&self, _permit: &ImportPermit) -> Result<Admitted<S>, AdmitError> {
         self.check_lifecycle()?;
+        let pending = self.cell().take_pending()?;
         Ok(Admitted {
             pin: self.pin.clone(),
             _lane: None,
+            _pending: pending,
             query: None,
         })
     }
@@ -682,6 +713,8 @@ impl<S> GraphHandle<S> {
 pub struct Admitted<S> {
     pin: Pin<S>,
     _lane: Option<OwnedSemaphorePermit>,
+    /// The tenant's pending-job slot; `None` for the local default tenant.
+    _pending: Option<OwnedSemaphorePermit>,
     query: Option<OwnedSemaphorePermit>,
 }
 
@@ -716,9 +749,21 @@ impl<S> Admitted<S> {
 
     /// Starts the job, returning the [`Job`] that runs it.
     ///
-    /// Await it on the async side, then move the job into the worker.
+    /// Waits for one of the tenant's executing-job slots (first come, first
+    /// served), at once for the local default tenant. Await it on the async
+    /// side, then move the job into the worker, which keeps the slot until it
+    /// ends. Cancel-safe: if the future is dropped, nothing ran and every
+    /// permit is released.
     pub async fn start(self) -> Job<S> {
-        Job { admitted: self }
+        let executing = match self.pin.cell().account() {
+            // The semaphore is never closed, so `acquire_owned` cannot fail.
+            Some(account) => Arc::clone(&account.executing).acquire_owned().await.ok(),
+            None => None,
+        };
+        Job {
+            admitted: self,
+            _executing: executing,
+        }
     }
 }
 
@@ -733,6 +778,8 @@ impl<S> Admitted<S> {
 #[must_use = "a job holds its permits until it is dropped"]
 pub struct Job<S> {
     admitted: Admitted<S>,
+    /// The tenant's executing-job slot; `None` for the local default tenant.
+    _executing: Option<OwnedSemaphorePermit>,
 }
 
 impl<S> std::fmt::Debug for Job<S> {

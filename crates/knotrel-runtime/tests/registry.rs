@@ -475,7 +475,11 @@ fn the_import_permit_is_process_wide() {
 fn concurrent_create_delete_load_and_work() {
     const THREADS: usize = 8;
     const ROUNDS: usize = 200;
-    let runtime: Runtime<Vec<usize>> = Runtime::new(RuntimeConfig::default());
+    // Lifecycle under concurrency, not quotas: quotas well above the load
+    // (tenant quotas have their own tests in `tenant_quotas.rs`).
+    let quotas = knotrel_runtime::TenantQuotas::new(usize::MAX, 1 << 20, 1 << 20).unwrap();
+    let runtime: Runtime<Vec<usize>> =
+        Runtime::new(RuntimeConfig::default().with_tenant_quotas(quotas));
     let default = runtime.create_default(limits(), Vec::new()).unwrap();
     let start_line = Arc::new(Barrier::new(THREADS * 2));
     let ran = Arc::new(AtomicUsize::new(0));

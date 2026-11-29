@@ -490,6 +490,7 @@ experimental impl core::marker::Unpin for knotrel_runtime::AdmitError
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::AdmitError
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::AdmitError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::AdmitError
+experimental knotrel_runtime::AdmitError::TenantQuota
 experimental knotrel_runtime::Admitted
 experimental knotrel_runtime::Admitted::acquire_query_slot
 experimental knotrel_runtime::Admitted::has_query_limiter
@@ -522,6 +523,7 @@ experimental impl core::marker::Unpin for knotrel_runtime::CreateError
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CreateError
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CreateError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CreateError
+experimental knotrel_runtime::CreateError::TenantQuota
 experimental knotrel_runtime::DeleteError
 experimental knotrel_runtime::DeleteError::DefaultGraph
 experimental knotrel_runtime::DeleteError::NotFound
@@ -774,6 +776,7 @@ experimental impl core::marker::Unpin for knotrel_runtime::LimitError
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::LimitError
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::LimitError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::LimitError
+experimental knotrel_runtime::LimitError::ZeroExecutingQuota
 experimental knotrel_runtime::LoadingGraph
 experimental knotrel_runtime::LoadingGraph::finish
 experimental knotrel_runtime::LoadingGraph::handle
@@ -823,6 +826,7 @@ experimental knotrel_runtime::Runtime::import_occupancy
 experimental knotrel_runtime::Runtime::list
 experimental knotrel_runtime::Runtime::new
 experimental knotrel_runtime::Runtime::try_acquire_import
+experimental knotrel_runtime::Runtime::tenant_usage
 experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Runtime<S>
 experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Runtime<S>
 experimental impl core::clone::Clone for knotrel_runtime::Runtime<S>
@@ -851,6 +855,8 @@ experimental impl core::marker::Unpin for knotrel_runtime::RuntimeConfig
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RuntimeConfig
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RuntimeConfig
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RuntimeConfig
+experimental knotrel_runtime::RuntimeConfig::tenant_quotas
+experimental knotrel_runtime::RuntimeConfig::with_tenant_quotas
 experimental knotrel_runtime::TenantId
 experimental knotrel_runtime::TenantId::MAX_LEN
 experimental knotrel_runtime::TenantId::is_local_default
@@ -870,6 +876,47 @@ experimental impl core::marker::Unpin for knotrel_runtime::TenantId
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::TenantId
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::TenantId
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::TenantId
+experimental knotrel_runtime::TenantQuotas
+experimental knotrel_runtime::TenantQuotas::DEFAULT_MAX_GRAPHS
+experimental knotrel_runtime::TenantQuotas::DEFAULT_MAX_PENDING_JOBS
+experimental knotrel_runtime::TenantQuotas::max_executing_jobs
+experimental knotrel_runtime::TenantQuotas::max_graphs
+experimental knotrel_runtime::TenantQuotas::max_pending_jobs
+experimental knotrel_runtime::TenantQuotas::new
+experimental impl core::clone::Clone for knotrel_runtime::TenantQuotas
+internal     impl core::clone::TrivialClone for knotrel_runtime::TenantQuotas
+experimental impl core::cmp::Eq for knotrel_runtime::TenantQuotas
+experimental impl core::cmp::PartialEq for knotrel_runtime::TenantQuotas
+experimental impl core::default::Default for knotrel_runtime::TenantQuotas
+experimental impl core::fmt::Debug for knotrel_runtime::TenantQuotas
+experimental impl core::marker::Copy for knotrel_runtime::TenantQuotas
+internal     impl core::marker::Freeze for knotrel_runtime::TenantQuotas
+experimental impl core::marker::Send for knotrel_runtime::TenantQuotas
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::TenantQuotas
+experimental impl core::marker::Sync for knotrel_runtime::TenantQuotas
+experimental impl core::marker::Unpin for knotrel_runtime::TenantQuotas
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::TenantQuotas
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::TenantQuotas
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::TenantQuotas
+experimental knotrel_runtime::TenantUsage
+experimental knotrel_runtime::TenantUsage::executing_jobs
+experimental knotrel_runtime::TenantUsage::graphs
+experimental knotrel_runtime::TenantUsage::pending_jobs
+experimental knotrel_runtime::TenantUsage::quotas
+experimental impl core::clone::Clone for knotrel_runtime::TenantUsage
+internal     impl core::clone::TrivialClone for knotrel_runtime::TenantUsage
+experimental impl core::cmp::Eq for knotrel_runtime::TenantUsage
+experimental impl core::cmp::PartialEq for knotrel_runtime::TenantUsage
+experimental impl core::fmt::Debug for knotrel_runtime::TenantUsage
+experimental impl core::marker::Copy for knotrel_runtime::TenantUsage
+internal     impl core::marker::Freeze for knotrel_runtime::TenantUsage
+experimental impl core::marker::Send for knotrel_runtime::TenantUsage
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::TenantUsage
+experimental impl core::marker::Sync for knotrel_runtime::TenantUsage
+experimental impl core::marker::Unpin for knotrel_runtime::TenantUsage
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::TenantUsage
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::TenantUsage
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::TenantUsage
 
 # knotrel-server
 stable       knotrel_server::ConfigError
