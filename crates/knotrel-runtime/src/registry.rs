@@ -245,26 +245,20 @@ pub(crate) struct RegistryInner<S> {
 }
 
 impl<S> RegistryInner<S> {
-    /// Erases `cell`'s entry if it is still the registered one, and its
-    /// tenant's account with its last graph.
+    /// Erases `cell`'s entry, and its tenant's account with its last graph.
+    /// Called once per cell (`finalize`), and an identifier is never reused,
+    /// so the entry under `cell.id` is `cell`. An account is registered from
+    /// its tenant's first graph until its last one is removed, so the
+    /// registered account of `cell.tenant` is `cell`'s.
     pub(crate) fn remove(&self, cell: &Arc<GraphCell<S>>) {
         let mut state = self.state.write();
-        if !state
-            .graphs
-            .get(&cell.id)
-            .is_some_and(|registered| Arc::ptr_eq(registered, cell))
-        {
-            return;
-        }
-        state.graphs.remove(&cell.id);
+        let removed = state.graphs.remove(&cell.id);
+        debug_assert!(removed.is_some_and(|registered| Arc::ptr_eq(&registered, cell)));
         if let Some(account) = cell.account()
             && account.remove_graph() == 0
-            && state
-                .tenants
-                .get(&cell.tenant)
-                .is_some_and(|registered| Arc::ptr_eq(registered, account))
         {
-            state.tenants.remove(&cell.tenant);
+            let removed = state.tenants.remove(&cell.tenant);
+            debug_assert!(removed.is_some_and(|registered| Arc::ptr_eq(&registered, account)));
         }
     }
 
