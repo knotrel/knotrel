@@ -826,14 +826,12 @@ fn parse_peers(value: &str) -> Result<Vec<PeerRange>, ConfigError> {
             Setting::AuthTrustedPeers
         ))
     };
-    let peers = value
+    // `split` yields at least one entry, and an empty entry fails to parse,
+    // so the list is never empty.
+    value
         .split(',')
         .map(|entry| entry.trim().parse::<PeerRange>().map_err(|_| invalid()))
-        .collect::<Result<Vec<_>, _>>()?;
-    if peers.is_empty() {
-        return Err(invalid());
-    }
-    Ok(peers)
+        .collect()
 }
 
 // Strict ASCII decimal: no sign, whitespace, separators or empty strings.

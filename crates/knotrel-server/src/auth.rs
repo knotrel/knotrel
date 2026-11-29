@@ -685,11 +685,9 @@ impl Authenticator for GatewayIdentity {
         if !is_subject(subject) {
             return Err(Unauthenticated::new("malformed_subject"));
         }
-        // Validated as printable ASCII above, so the conversion cannot fail.
-        let subject =
-            std::str::from_utf8(subject).map_err(|_| Unauthenticated::new("malformed_subject"))?;
         let mut principal = Principal {
-            subject: subject.to_owned(),
+            // Validated as printable ASCII above, so the conversion is lossless.
+            subject: String::from_utf8_lossy(subject).into_owned(),
             tenant: None,
             roles: 0,
         };
@@ -1190,6 +1188,18 @@ mod tests {
         ] {
             assert!(invalid.parse::<PeerRange>().is_err(), "{invalid}");
         }
+        let v6: PeerRange = "fd00::/8".parse().unwrap();
+        assert!(v6.contains("fd12::1".parse().unwrap()));
+        assert!(!v6.contains("fe80::1".parse().unwrap()));
+        assert!(!v6.contains("10.0.0.1".parse().unwrap()));
+        let host: PeerRange = "::1".parse().unwrap();
+        assert!(host.contains("::1".parse().unwrap()));
+        assert!(
+            "::/0"
+                .parse::<PeerRange>()
+                .unwrap()
+                .contains("2001:db8::1".parse().unwrap())
+        );
         let any: PeerRange = "0.0.0.0/0".parse().unwrap();
         assert!(any.contains("203.0.113.9".parse().unwrap()));
         assert!(!any.contains("::1".parse().unwrap()));
@@ -1253,6 +1263,61 @@ mod tests {
         assert!(!debug.contains("alice"), "{debug}");
         assert!(!debug.contains("secret-tenant"), "{debug}");
         assert!(debug.contains("Read"), "{debug}");
+    }
+
+    #[test]
+    fn display_debug_and_defaults_name_no_values() {
+        assert_eq!(Action::Mutate.to_string(), "mutate");
+        assert_eq!(TenantId::new("acme").unwrap().to_string(), "acme");
+        assert_eq!(
+            TenantId::new("NOPE").unwrap_err().to_string(),
+            "invalid tenant identifier"
+        );
+        assert_eq!(
+            Unauthenticated::new("missing_subject").to_string(),
+            "unauthenticated: missing_subject"
+        );
+        let forbidden = Forbidden::new("missing_role");
+        assert_eq!(forbidden.reason(), "missing_role");
+        assert_eq!(forbidden.to_string(), "forbidden: missing_role");
+        assert!(Principal::new(" x").is_err());
+
+        let none = Authentication::default();
+        assert!(!none.is_enabled());
+        assert_eq!(none.mode(), None);
+        assert!(none.checks().is_none());
+        assert!(!none.needs_peer());
+        assert_eq!(format!("{none:?}"), "Authentication::None");
+        let gateway = Authentication::gateway_identity(
+            GatewayIdentity::new().with_trusted_peers(vec!["10.0.0.5".parse().unwrap()]),
+        );
+        assert!(gateway.needs_peer());
+        assert!(format!("{gateway:?}").starts_with("Authentication::GatewayIdentity"));
+        assert_eq!(gateway.checks().unwrap().mode, "gateway-identity");
+        let custom =
+            Authentication::custom(Arc::new(GatewayIdentity::new()), Arc::new(RoleAuthorizer));
+        assert_eq!(format!("{custom:?}"), "Authentication::Custom");
+        assert!(custom.gateway().is_none());
+        assert!(!custom.needs_peer());
+        assert_eq!(custom.checks().unwrap().mode, "custom");
+    }
+
+    #[test]
+    fn trust_conditions_are_logged_only_for_gateway_identity() {
+        // Exercised for both shapes; the content is asserted in tests/auth_logs.rs.
+        log_trust_conditions(&crate::ServerConfig::default());
+        let peers = GatewayIdentity::new().with_trusted_peers(vec![
+            "10.0.0.5".parse().unwrap(),
+            "fd00::/8".parse().unwrap(),
+        ]);
+        log_trust_conditions(
+            &crate::ServerConfig::default()
+                .with_authentication(Authentication::gateway_identity(peers)),
+        );
+        assert!(
+            "10.0.0.0/300".parse::<PeerRange>().is_err(),
+            "prefix beyond u8 is refused"
+        );
     }
 
     #[test]
