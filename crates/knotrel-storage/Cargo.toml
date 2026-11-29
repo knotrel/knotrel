@@ -1,0 +1,16 @@
+[package]
+name = "knotrel-storage"
+description = "Engine-neutral graph snapshots for Knotrel: deterministic format and local filesystem store."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+# Not published until the release procedure covers this crate (v1.3.0, #157).
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

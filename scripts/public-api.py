@@ -3,8 +3,8 @@
 
 Implements maintainer decision 9 of the v1.0 contract freeze
 (docs/releases/v1.0-contract-freeze-review.md, R11): the public API of
-`knotrel-core`, `knotrel-runtime` and `knotrel-server` is committed as a text snapshot, and every
-public item, trait implementations included, carries an explicit,
+`knotrel-core`, `knotrel-runtime`, `knotrel-server` and `knotrel-storage` is
+committed as a text snapshot, and every public item, trait implementations included, carries an explicit,
 machine-checkable classification.
 
 Files (all under docs/api/ unless noted):
@@ -66,6 +66,7 @@ CRATES = [
     ("knotrel-core", "knotrel_core", []),
     ("knotrel-runtime", "knotrel_runtime", ["test-support"]),
     ("knotrel-server", "knotrel_server", ["test-support"]),
+    ("knotrel-storage", "knotrel_storage", []),
 ]
 
 CLASSES = ("stable", "experimental", "internal")
