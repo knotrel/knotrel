@@ -217,15 +217,11 @@ pub(crate) struct RegistryInner<S> {
 }
 
 impl<S> RegistryInner<S> {
-    /// Erases `cell`'s entry if it is still the registered one.
+    /// Erases `cell`'s entry. Called once per cell (`finalize`), and an
+    /// identifier is never reused, so the entry under `cell.id` is `cell`.
     pub(crate) fn remove(&self, cell: &Arc<GraphCell<S>>) {
-        let mut graphs = self.graphs.write();
-        if graphs
-            .get(&cell.id)
-            .is_some_and(|registered| Arc::ptr_eq(registered, cell))
-        {
-            graphs.remove(&cell.id);
-        }
+        let removed = self.graphs.write().remove(&cell.id);
+        debug_assert!(removed.is_some_and(|registered| Arc::ptr_eq(&registered, cell)));
     }
 
     /// The registered cell, if `tenant` owns it.

@@ -105,19 +105,14 @@ impl Deletion {
     pub fn wait_timeout(&self, timeout: Duration) -> DrainOutcome {
         let deadline = Instant::now().checked_add(timeout);
         let mut done = self.signal.done.lock();
-        while !*done {
-            match deadline {
-                None => self.signal.condvar.wait(&mut done),
-                Some(deadline) => {
-                    if self
-                        .signal
-                        .condvar
-                        .wait_until(&mut done, deadline)
-                        .timed_out()
-                    {
-                        break;
-                    }
-                }
+        let not_done = |done: &mut bool| !*done;
+        match deadline {
+            // The timeout overflows `Instant`: wait without one.
+            None => self.signal.condvar.wait_while(&mut done, not_done),
+            Some(deadline) => {
+                self.signal
+                    .condvar
+                    .wait_while_until(&mut done, not_done, deadline);
             }
         }
         if *done {

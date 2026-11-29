@@ -321,6 +321,10 @@ fn query_limiter_is_per_graph() {
         let mut first = a.admit(Lane::Shared).unwrap();
         assert!(first.has_query_limiter());
         first.acquire_query_slot().await;
+        // A second call keeps the slot already held instead of waiting.
+        tokio::time::timeout(Duration::from_secs(10), first.acquire_query_slot())
+            .await
+            .unwrap();
         // Graph `a`'s only slot is taken: a second query waits.
         let mut second = a.admit(Lane::Shared).unwrap();
         let waited =
