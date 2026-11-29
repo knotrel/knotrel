@@ -694,7 +694,7 @@ finite range does **not** demonstrate the asymptotic bound, which remains the
 project's derivation (section 6). It is not part of CF5 and must not be used
 to choose CF5's acceptance criteria or thresholds after the fact; CF5
 declares its protocol and criteria before any measurement
-([CF5 protocol](../releases/v1.1.0-cf5-qualification-plan.md)).
+([CF5 protocol](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.1.0-cf5/PLAN.md)).
 
 **Element limit (2^28).** Node handles are `u32`; all nodes stay below
 `3 · (2V + E)` (stored clusters ≤ `(V − 1) + E`, local-tree nodes fewer than

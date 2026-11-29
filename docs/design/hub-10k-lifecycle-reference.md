@@ -75,9 +75,9 @@ Their state today:
   [DECISIONS D3, L119–L160](https://github.com/knotrel/knotrel-benchmarks/blob/v0.7.0/results/v0.7.0-qualification-3/DECISIONS.md#L119-L160)).
 - v1.0.0 named them **E6**: run unchanged inside B4, no verdict, "cannot be
   qualified by comparison until an atomic reference design is approved"
-  ([plan §4.2](../releases/v1.0.0-qualification-plan.md#42-excluded-the-reduction),
-  [§5.6](../releases/v1.0.0-qualification-plan.md#56-unchanged-consequence-for-e6),
-  [§8 rule 3](../releases/v1.0.0-qualification-plan.md#8-consequences-for-the-rc-approved-2026-11-23);
+  ([plan §4.2](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.0.0-qualification/PLAN.md#42-excluded-the-reduction),
+  [§5.6](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.0.0-qualification/PLAN.md#56-unchanged-consequence-for-e6),
+  [§8 rule 3](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.0.0-qualification/PLAN.md#8-consequences-for-the-rc-approved-2026-11-23);
   [`MATRIX.json` `not_equivalent` and `unqualified_requirements`, L94–L107](https://github.com/knotrel/knotrel-benchmarks/blob/v1.0.0/results/v1.0.0-qualification/MATRIX.json#L94-L107)).
   The maintainer accepted them as unqualified for 1.0 with no performance
   claim ([DECISION §4 E6, L190–L196](https://github.com/knotrel/knotrel-benchmarks/blob/v1.0.0/results/v1.0.0-qualification/DECISION.md#L190-L196);
@@ -85,7 +85,7 @@ Their state today:
   [readiness item 5](../releases/v1.0-readiness.md#state-during-v090)).
 - v1.1.0 CF5 compared engines on the 11 deciding equivalent B4 cells only
   (L1); the two E6 cells are not part of it
-  ([CF5 plan, cell L1](../releases/v1.1.0-cf5-qualification-plan.md#42-core-lifecycle-lifecyclegraph)).
+  ([CF5 plan, cell L1](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.1.0-cf5/PLAN.md#42-core-lifecycle-lifecyclegraph)).
 
 ## 2. Why no equivalent reference exists
 

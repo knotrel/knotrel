@@ -206,12 +206,12 @@ strings preserving the full `u64` range.
 the reproducible workloads, methodology and published reports: release
 regression qualification, engine/competitor comparisons and algorithm
 experiments, each labelled with the version and host it actually measured.
-[Performance by version](docs/performance-by-version.md) summarizes, for
+[Performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) summarizes, for
 users, the comparison of the current release with the previous qualified
 release (v1.1.0 against v1.0.0), with its limits, and the
 [performance site](https://knotrel.github.io/knotrel-benchmarks/) publishes
 the release reports from 1.0.0. Earlier comparisons are
-kept separately in the [performance history](docs/performance-history.md);
+kept separately in the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md);
 they were separate campaigns and are not comparable with each other. The authoritative statements are in the release notes for
 [v0.4.0](docs/releases/v0.4.0-release-notes.md#regression-qualification-against-v030)
 and [v0.3.0](docs/releases/v0.3.0-release-notes.md#performance-qualification).
@@ -240,7 +240,7 @@ are not PASS (one unresolved, four inconclusive), the two hub lifecycle
 requirements stay unqualified, and feeder catch-up under heavy query load
 (Q3) fails as a declared limitation; no speedup is claimed
 ([release notes](docs/releases/v0.9.0-release-notes.md#performance-qualification),
-[performance by version](docs/performance-by-version.md)).
+[performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md)).
 v1.0.0 was measured against v0.9.0 with the same method: its qualification
 is **accepted with exceptions**, for v1.0.0 only. No deciding result is a
 regression; four results are not PASS (one unresolved, three inconclusive),
@@ -248,7 +248,7 @@ the two hub lifecycle requirements stay unqualified, and feeder catch-up
 under query load (Q3) fails as a declared limitation with an operational
 envelope; no speedup is claimed
 ([release notes](docs/releases/v1.0.0-release-notes.md#performance-qualification),
-[performance by version](docs/performance-by-version.md)).
+[performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md)).
 v1.1.0 was checked against v1.0.0 by the regression checks of its CF5
 campaign: its qualification is **accepted with exceptions** for the measured
 build.
@@ -264,7 +264,7 @@ lifecycle memory checks fail on a sparse 1 000-node graph (documented
 limitation), and `compact-bfs` stays the default; no speedup of the existing
 engines is claimed
 ([release notes](docs/releases/v1.1.0-release-notes.md#performance-qualification),
-[performance by version](docs/performance-by-version.md),
+[performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md),
 [Choosing an engine](docs/choosing-an-engine.md)).
 
 ## Installing a release

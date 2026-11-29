@@ -242,5 +242,5 @@ three rows of the table only.
 - [Node and edge lifecycle contract](topology-lifecycle.md)
 - [HTTP API: startup configuration and engine selection](http-api.md#startup-configuration-and-engine-selection)
 - [ADR 0014: cluster forest backend](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0014-cluster-forest-backend.md)
-- [CF5 qualification plan](releases/v1.1.0-cf5-qualification-plan.md)
+- [CF5 qualification plan](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.1.0-cf5/PLAN.md)
 - [Benchmarks](benchmarks.md)
