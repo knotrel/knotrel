@@ -286,3 +286,25 @@ maintainer decision). Steps:
 
 Even when closed, the gate covers Linux and macOS only; Windows remains
 untested.
+
+## Result for v1.2.0 (2026-11-29)
+
+Rebuilt on GitHub's runners from a clean export of `446253a`, the commit
+tagged `v1.2.0`, against the release dry-run bundle of that commit (run
+[46267318708](https://github.com/knotrel/knotrel/actions/runs/46267318708)):
+
+| Run | Reference | Linux x86-64 | macOS arm64 |
+|---|---|---|---|
+| [46267998066](https://github.com/knotrel/knotrel/actions/runs/46267998066) | release dry-run bundle on `446253a`, `accept: equivalent` | byte-identical | not byte-identical; equivalent after excluding `LC_UUID` (16 bytes at offset 2024) and `LC_CODE_SIGNATURE` (32,768 bytes at offset 4175856); 48 differing bytes in total; both ad-hoc signatures verified (1020 page hashes each), equal apart from the page hashes; code section identical |
+
+An earlier run on `4c5331e` with `accept: byte`
+([46258769232](https://github.com/knotrel/knotrel/actions/runs/46258769232))
+gave the same verdicts and failed on macOS, as the procedure expects. The
+release commit then moved to `446253a` (documentation only, #220), so the
+gate was rerun there.
+
+**Maintainer decision (2026-11-29):** for v1.2.0 the macOS arm64 result,
+equivalent after excluding only `LC_UUID` and the ad-hoc signature, is
+accepted, as for v1.0.0. The maintainer authorized tagging and publication
+after this result was reported to them. Linux is byte-identical. Windows
+remains untested.
