@@ -97,8 +97,10 @@ covers what is easy to miss. Check every item on the exact candidate commit.
   Check that it builds (`python3 scripts/prepare-docs-site.py <dir>`, then the
   `Documentation site` workflow) and that new pages are linked from it.
 - **User-facing performance pages:** add the release to
-  `docs/performance-by-version.md` and the README performance section, with
-  no claim beyond the qualification and its maintainer decisions.
+  `history/performance-by-version.md` in knotrel-benchmarks (the previous
+  comparison moves unchanged to `history/performance-history.md` there) and to
+  the README performance section here, with no claim beyond the qualification
+  and its maintainer decisions.
 - **Release surfaces:** `scripts/check-release-surfaces.py` checks the pages listed in `docs/releases/release-surfaces.toml`; the `release-docs` skill (`.claude/skills/release-docs/SKILL.md`) proposes their updates for review.
 - **Release notes:** the "Outstanding release gates" section reflects the
   current state. The last change before the tag sets the status to
@@ -113,6 +115,30 @@ covers what is easy to miss. Check every item on the exact candidate commit.
   matching tag in knotrel-benchmarks.
 - **After publication:** remove "unreleased" labels, update installation
   examples, and close or relabel the release's version-labelled issues.
+
+## Benchmark documentation lives in knotrel-benchmarks
+
+Maintainer decision of 2026-11-29 (knotrel#182):
+
+- Open **every** benchmark documentation pull request in
+  [`knotrel/knotrel-benchmarks`](https://github.com/knotrel/knotrel-benchmarks)
+  only. This covers qualification plans, amendments, protocols, measurement
+  criteria, comparisons between versions, results and limitations. Do not open
+  a documentation pull request in this repository for any of these, not even to
+  add a paragraph to a page that has moved.
+- The documentation must be reachable from the public benchmark site
+  (https://knotrel.github.io/knotrel-benchmarks/, **Campaigns**): every
+  campaign has a page there with its summary and links to its plan, reports and
+  canonical evidence.
+- This repository keeps the release procedure, the product release criteria,
+  the release notes with their release decisions, and links to the canonical
+  benchmark pages. On the release issue, post a comment with the maintainer's
+  authorization, the plan link and, later, the results link.
+- The pull request that moved the existing documents (the qualification plans,
+  the v1.0 criterion-3 evidence, performance by version, the performance history
+  and the archived v0.3.0 plan) is the only exception. Their old paths are short
+  pages with the new address, and redirects on the documentation site; do not
+  add content to them.
 
 ## Git & Naming Rulesets
 

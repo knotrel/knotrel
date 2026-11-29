@@ -57,8 +57,11 @@ is stale; this skill only drafts the text that fixes it, for review.
    - release surfaces: the version, links to the release notes and release
      assets that exist (never to assets that do not exist yet);
    - performance surfaces: the new comparison first
-     (`## vX.Y.Z compared with vW` in `docs/performance-by-version.md`), the
-     previous one moved to `docs/performance-history.md` unchanged;
+     (`## vX.Y.Z compared with vW` in knotrel-benchmarks
+     `history/performance-by-version.md`), the previous one moved to
+     `history/performance-history.md` there unchanged. Those edits are a
+     knotrel-benchmarks pull request, never one here (`AGENTS.md`, "Benchmark
+     documentation lives in knotrel-benchmarks");
    - remove "unreleased" / "X.Y candidate" labels for the released version
      only; keep labels for features still unreleased.
    Show the maintainer each surface's diff with the source sentence it is

@@ -56,7 +56,7 @@ path = "README.md"
 kind = "performance"
 note = "Release line, downloads, crate snippet and 'unreleased' labels are checked by check-readme.py; this rule covers the performance paragraph."
 rules = [
-  { describe = "Performance by version summary", pattern = '\[Performance by version\]\(docs/performance-by-version\.md\) summarizes[^()]*?\(v(\d+\.\d+\.\d+)' },
+  { describe = "Performance by version summary", pattern = '\[Performance by version\]\(https://github\.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version\.md\) summarizes[^()]*?\(v(\d+\.\d+\.\d+)' },
 ]
 
 [[surface]]
@@ -91,14 +91,6 @@ rules = [
 ]
 
 [[surface]]
-path = "docs/performance-by-version.md"
-kind = "performance"
-note = "The first comparison heading is the latest qualified release."
-rules = [
-  { describe = "first comparison heading", pattern = '^## v(\d+\.\d+\.\d+) compared with v\d+\.\d+\.\d+' },
-]
-
-[[surface]]
 path = "docs/_layouts/home.html"
 kind = "release"
 note = "Takes the release from docs/index.md; must not hard-code an older version."
@@ -115,6 +107,19 @@ rules = [
 ]
 
 # --- knotrel-benchmarks (cross-repository) ---------------------------------
+# Benchmark documentation lives only in knotrel-benchmarks (maintainer
+# decision, knotrel#182, 2026-11-29): performance by version moved there from
+# docs/performance-by-version.md, which is now a short page with the new
+# address.
+
+[[surface]]
+repo = "knotrel-benchmarks"
+path = "history/performance-by-version.md"
+kind = "performance"
+note = "The first comparison heading is the latest qualified release; the previous comparison moves unchanged to history/performance-history.md."
+rules = [
+  { describe = "first comparison heading", pattern = '^## v(\d+\.\d+\.\d+) compared with v\d+\.\d+\.\d+' },
+]
 
 [[surface]]
 repo = "knotrel-benchmarks"

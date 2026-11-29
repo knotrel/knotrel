@@ -758,7 +758,7 @@ comparisons), plus Q (absolute) and the report-only M1-iso and M6.
 ### 6.5 Method
 
 **Timed cells** (I, R, P, C) use the paired method of the v1.0.0 and CF5
-plans ([CF5 plan, section 5](../releases/v1.1.0-cf5-qualification-plan.md#5-method)):
+plans ([CF5 plan, section 5](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.1.0-cf5/PLAN.md#5-method)):
 
 - one observation of each arm per pair, each in a fresh process (a fresh
   server for P3, P4, C3); the order within a pair balanced 12/12 by a frozen
@@ -767,14 +767,14 @@ plans ([CF5 plan, section 5](../releases/v1.1.0-cf5-qualification-plan.md#5-meth
   no extension; the analyzer runs once, after all pairs;
 - interval: `[r(7), r(18)]` of the 24 sorted paired log ratios
   `ln(B / CUR)` (throughput: `ln(CUR / B)`), distribution-free coverage
-  97.73 % ([CF5 plan, section 6](../releases/v1.1.0-cf5-qualification-plan.md#6-confidence-level-rationale));
+  97.73 % ([CF5 plan, section 6](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.1.0-cf5/PLAN.md#6-confidence-level-rationale));
 - windows (`k`): set from a pilot run (2 pairs, no warmup, never used for
   decisions) so that the faster arm's window is at least 2 ms, as powers of
   two up to 64 times the base window, the rule of
   `run_lifecycle_qualification.py` `apply_multipliers`; the windows are then
   frozen in the matrix before the first measured pair;
 - TIMER_LIMITED: the rule of
-  [CF5 plan, section 6.1](../releases/v1.1.0-cf5-qualification-plan.md#61-measurement-limit-timer_limited),
+  [CF5 plan, section 6.1](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.1.0-cf5/PLAN.md#61-measurement-limit-timer_limited),
   with the host's clock calibration recorded with the campaign (re-run if
   the host or toolchain differs from the CF5 calibration).
 

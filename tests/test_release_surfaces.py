@@ -21,7 +21,7 @@ spec = importlib.util.spec_from_file_location(
 surfaces = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(surfaces)
 
-README = """[Performance by version](docs/performance-by-version.md) summarizes, for
+README = """[Performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) summarizes, for
 users, the comparison of the current release with the previous qualified
 release (v1.0.0 against v0.9.0), with its limits.
 """
@@ -61,7 +61,6 @@ FILES = {
     "docs/index.md": INDEX,
     "docs/getting-started.md": GETTING_STARTED,
     "docs/benchmarks.md": BENCHMARKS,
-    "docs/performance-by-version.md": PERFORMANCE,
     "docs/_layouts/home.html": HOME,
     "docs/_layouts/default.html": DEFAULT,
 }
@@ -69,6 +68,7 @@ BENCH_FILES = {
     "README.md": BENCH_README,
     "docs/SITE.md": SITE,
     "docs/data/releases.json": json.dumps(RELEASES_JSON),
+    "history/performance-by-version.md": PERFORMANCE,
 }
 NOTES = {
     "0.8.0": "released 2026-11-21. No performance qualification",
@@ -137,9 +137,9 @@ class ReleaseSurfaces(unittest.TestCase):
         root, bench = repo({
             "README.md": README.replace("(v1.0.0 against v0.9.0)", "(v0.7.0 candidate against v0.6.0)"),
             "docs/benchmarks.md": stale_benchmarks,
-            "docs/performance-by-version.md": PERFORMANCE.replace(
-                "## v1.0.0 compared with v0.9.0", "## v0.9.0 compared with v0.7.0"),
         }, bench_changes={
+            "history/performance-by-version.md": PERFORMANCE.replace(
+                "## v1.0.0 compared with v0.9.0", "## v0.9.0 compared with v0.7.0"),
             "README.md": BENCH_README.replace("release: v1.0.0", "release: v0.2.0")
                                      .replace("results/v1.0.0-qualification`", "results/v0.9.0-qualification`"),
         })
@@ -148,7 +148,7 @@ class ReleaseSurfaces(unittest.TestCase):
         self.assertError(errors, "docs/benchmarks.md: 'Current release' section names v0.9.0")
         self.assertError(errors, "docs/benchmarks.md:1: stale phrase 'describes the plan'")
         self.assertError(errors, "stale phrase 'No report is published yet'")
-        self.assertError(errors, "docs/performance-by-version.md: first comparison heading names v0.9.0")
+        self.assertError(errors, "knotrel-benchmarks/history/performance-by-version.md: first comparison heading names v0.9.0")
         self.assertError(errors, "knotrel-benchmarks/README.md: 'Latest published release' heading names v0.2.0")
         self.assertError(errors, "knotrel-benchmarks/README.md: current release's qualification names v0.9.0")
 
@@ -200,17 +200,17 @@ class ReleaseSurfaces(unittest.TestCase):
         })
         errors = surfaces.check(root, release="1.1.0", benchmarks=bench)
         self.assertError(errors, "docs/index.md: front matter release names v1.0.0, expected v1.1.0")
-        self.assertError(errors, "docs/performance-by-version.md: first comparison heading names v1.0.0, expected v1.1.0")
+        self.assertError(errors, "knotrel-benchmarks/history/performance-by-version.md: first comparison heading names v1.0.0, expected v1.1.0")
         self.assertError(errors, "README.md:4: still labels v1.1.0 unreleased")
         self.assertError(errors, "docs/benchmarks.md:5: still labels v1.1.0 unreleased or a candidate")
 
         good = {name: bump(text) for name, text in FILES.items()}
-        good["docs/performance-by-version.md"] = PERFORMANCE.replace(
-            "## v1.0.0 compared with v0.9.0", "## v1.1.0 compared with v1.0.0")
         good["README.md"] = README.replace("(v1.0.0 against", "(v1.1.0 against")
         bench_good = {"README.md": bump(BENCH_README).replace("no 1.1.0", "no 1.2.0"),
                       "docs/SITE.md": bump(SITE).replace("the 1.1.0 tag", "the 1.2.0 tag"),
-                      "docs/data/releases.json": bump(json.dumps(RELEASES_JSON))}
+                      "docs/data/releases.json": bump(json.dumps(RELEASES_JSON)),
+                      "history/performance-by-version.md": PERFORMANCE.replace(
+                          "## v1.0.0 compared with v0.9.0", "## v1.1.0 compared with v1.0.0")}
         root, bench = repo(good, bench_changes=bench_good)
         self.assertEqual(surfaces.check(root, release="1.1.0", benchmarks=bench), [])
 
@@ -218,7 +218,7 @@ class ReleaseSurfaces(unittest.TestCase):
         """A release the maintainer declared not qualified keeps the older evidence."""
         manifest = (ROOT / surfaces.MANIFEST).read_text().replace('"0.8.0", #', '"0.8.0", "1.1.0", #')
         good = {name: bump(text) for name, text in FILES.items()
-                if name not in ("README.md", "docs/benchmarks.md", "docs/performance-by-version.md")}
+                if name not in ("README.md", "docs/benchmarks.md")}
         root, bench = repo(good, manifest=manifest)
         self.assertEqual(surfaces.check(root, release="1.1.0", benchmarks=None), [])
 

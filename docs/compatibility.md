@@ -335,4 +335,4 @@ The PostgreSQL reference feeder (`integrations/postgres-feeder`) and other
 examples are examples: their code, configuration and output carry no
 stability promise. Persistent formats do not exist (Knotrel keeps no state on
 disk). Performance is not part of compatibility; it is reported per release in
-[performance by version](performance-by-version.md).
+[performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md).
