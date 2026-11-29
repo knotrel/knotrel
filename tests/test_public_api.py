@@ -531,7 +531,7 @@ class CommittedFilesTests(unittest.TestCase):
         with open(api.STABILITY, encoding="utf-8") as handle:
             rows, errors = api.parse_stability(handle.read())
         self.assertEqual(errors, [])
-        self.assertEqual({row[0] for row in rows}, {"knotrel_core", "knotrel_server"})
+        self.assertEqual({row[0] for row in rows}, {"knotrel_core", "knotrel_runtime", "knotrel_server"})
 
     def test_committed_snapshots_cover_every_classified_item(self):
         with open(api.CLASSIFICATION, encoding="utf-8") as handle:
@@ -540,9 +540,11 @@ class CommittedFilesTests(unittest.TestCase):
         for _, crate_name, _ in api.CRATES:
             with open(api.snapshot_file(crate_name), encoding="utf-8") as handle:
                 text += handle.read()
+        # An implementation key omits the implementation's own generic
+        # parameters (`impl Send for T<S>` names the line `impl<S> Send for T<S>`).
         missing = [
             p for p in classes
-            if not (p in text if api.is_impl(p) else re.search(rf"(?m)(^|[ (]){re.escape(p)}([ :(<{{;=]|$)", text))
+            if not (p[len("impl "):] in text if api.is_impl(p) else re.search(rf"(?m)(^|[ (]){re.escape(p)}([ :(<{{;=]|$)", text))
         ]
         self.assertEqual(missing, [])
 
