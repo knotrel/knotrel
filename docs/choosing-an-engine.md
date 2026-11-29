@@ -10,8 +10,9 @@ the canonical guide for choosing one. Keep the default, `compact-bfs`, unless
 measurements on your own workload show a reason to change.
 
 > **Which version you need.** All four engines are in the latest release,
-> [v1.1.0](https://github.com/knotrel/knotrel/releases/tag/v1.1.0).
-> **`cluster-forest` is new in 1.1.0** (see [Getting 1.1.0](#getting-110)).
+> [v1.2.0](https://github.com/knotrel/knotrel/releases/tag/v1.2.0)
+> (see [Getting the latest release](#getting-the-latest-release)).
+> **`cluster-forest` is new in 1.1.0**.
 > The v1.0.0 server refuses `KNOTREL_ENGINE=cluster-forest` at startup ("must
 > be compact-bfs, ett or hdt"), and `knotrel-core` 1.0 has no
 > `EngineConfig::ClusterForest`.
@@ -67,7 +68,11 @@ The advice below comes from the v1.1.0 CF5 qualification: `cluster-forest`
 compared with `compact-bfs`, ETT and HDT on candidate `02cba68`, on one host
 (Apple M3, 16 GB, macOS), with the classes computed by the campaign analyzer.
 **Every statement holds only for the workloads, sizes, host and build
-measured.** Results and limitations:
+measured.** v1.2.0 made `compact-bfs` `connected` queries much faster on most
+graphs ([v1.2.0 release notes](releases/v1.2.0-release-notes.md)); the engine
+comparison was not repeated on 1.2.0, so it understates `compact-bfs` on
+query-heavy workloads. Measure on your own workload before switching. Results
+and limitations:
 [engine comparison page](https://knotrel.github.io/knotrel-benchmarks/engines/cluster-forest-cf5-02cba68.html) ·
 [full report](https://github.com/knotrel/knotrel-benchmarks/blob/e0c5114af55096ffa758527be3b835307cf0e1b6/results/v1.1.0-cf5/REPORT.md).
 
@@ -222,20 +227,21 @@ cluster-forest`.
   as the [deployment guide](deployment.md) describes, or replay your writes. `GET /v1/info` then reports `"engine": "compact-bfs"` and
   `"experimental": false`.
 
-## Getting 1.1.0
+## Getting the latest release
 
-- **Server:** download and verify the v1.1.0 server for your platform from the
-  [release assets](https://github.com/knotrel/knotrel/releases/tag/v1.1.0)
+- **Server:** download and verify the v1.2.0 server for your platform from the
+  [release assets](https://github.com/knotrel/knotrel/releases/tag/v1.2.0)
   ([installing a release](https://github.com/knotrel/knotrel#installing-a-release)).
 - **Library:**
 
   ```toml
   [dependencies]
-  knotrel-core = "1.1"
+  knotrel-core = "1.2"
   ```
 
-With v1.0.0 (server or `knotrel-core` 1.0), use the selectors in the first
-three rows of the table only.
+`cluster-forest` needs 1.1.0 or later. With v1.0.0 (server or
+`knotrel-core` 1.0), use the selectors in the first three rows of the table
+only.
 
 ## See also
 
