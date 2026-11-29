@@ -229,3 +229,25 @@ fn a_tenant_account_disappears_with_its_last_graph() {
     let _graph = runtime.create(&a, limits(), 0).unwrap();
     assert_eq!(runtime.tenant_usage(&a).unwrap().graphs, 1);
 }
+
+#[test]
+fn quota_refusals_have_messages_and_usage_is_debuggable() {
+    for message in [
+        AdmitError::TenantQuota.to_string(),
+        CreateError::TenantQuota.to_string(),
+        LimitError::ZeroExecutingQuota.to_string(),
+    ] {
+        assert!(message.contains("quota"), "{message}");
+    }
+    assert_eq!(
+        TenantQuotas::new(1, usize::MAX, 1).unwrap_err(),
+        LimitError::TooManyPermits
+    );
+    let runtime = runtime(TenantQuotas::new(2, 4, 1).unwrap());
+    let a = tenant("a");
+    let _graph = runtime.create(&a, limits(), 0).unwrap();
+    let usage = runtime.tenant_usage(&a).unwrap();
+    assert_eq!(usage.quotas.max_pending_jobs(), 4);
+    assert!(format!("{usage:?}").contains("graphs: 1"));
+    assert!(format!("{runtime:?}").contains("tenants: 1"));
+}
