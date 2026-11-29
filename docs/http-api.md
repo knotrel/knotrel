@@ -67,7 +67,10 @@ defaults above.
 
 ## Trust model
 
-Knotrel has **no authentication, authorization or TLS**. Anyone who can
+Knotrel has **no TLS**, and **by default no authentication or
+authorization**: the optional [gateway-verified identity](#authentication-opt-in)
+(experimental, new in 1.3) is off unless `KNOTREL_AUTH=gateway-identity` is
+set. Without it, anyone who can
 open a TCP connection to the listener can read and mutate the graph and, in
 source-managed mode, take over the feeder session. Every client that can reach
 the listener is therefore trusted. The supported exposures for 1.0 are
@@ -85,7 +88,7 @@ the listener is therefore trusted. The supported exposures for 1.0 are
   ([deployment guide](deployment.md#gateway-with-tls-and-authentication)).
 
 Exposure to any client that is not trusted, including the public internet or a
-shared network, is unsupported. A private network is sufficient only when every
+shared network, is unsupported, with or without the authentication extension. A private network is sufficient only when every
 host on it is trusted.
 
 **Web pages are not trusted clients, and Knotrel does not check `Host`.** A
@@ -134,18 +137,22 @@ the response, and nothing is executed unless every step passes:
 | Step | Check | Failure |
 | --- | --- | --- |
 | 1 | Route and method | 404 / 405 (Axum default, empty body) |
+| 1a | Only with `KNOTREL_AUTH=gateway-identity`: a valid identity (checked before routing, so it precedes 404/405) with the `read` role | 401 `unauthenticated` / 403 `forbidden` |
 | 2 | `Content-Type` is a JSON media type | 415 `invalid_request` |
 | 3 | Body is at most 1 MiB | 413 `invalid_request` |
 | 3a | Body is read to its end (no client abort, malformed chunked encoding or receive error) | 400 `invalid_request` |
 | 4 | Body is syntactically valid JSON | 400 `invalid_request` |
 | 5 | Shape: known `op`, required fields, no unknown or duplicate fields, valid node IDs (the whole batch). The five [lifecycle operations](#node-and-edge-lifecycle-opt-in) always parse, whatever the setting; `active` or `enabled` on a legacy operation is an unknown field | 422 `invalid_request` |
+| 5' | Only with `KNOTREL_AUTH=gateway-identity`: if any operation is not a query, the `mutate` role | 403 `forbidden` |
 | 5a | Lifecycle support off (`KNOTREL_TOPOLOGY_LIFECYCLE=false`): no operation is `set_node_active`, `set_edge_enabled`, `remove_node`, `node_state` or `edge_state` | 409 `topology_lifecycle_disabled` |
 | 6 | Source-managed mode only: no operation is a mutation (`add_node`, `link`, `cut`, `set_node_active`, `set_edge_enabled`, `remove_node`) | 409 `direct_mutation_disabled` |
 | 7 | Batch length is 1–1024 | 422 `invalid_batch_size` |
 | 8 | A graph job slot is available | 503 `busy` / `unavailable` |
 | 9 | Operations run in order under the graph lock | per-operation outcome |
 
-Steps 2–7 never touch the graph, so a rejected request changes nothing. Step 8
+Steps 1a–7 never touch the graph, so a rejected request changes nothing; in
+particular a mixed batch from a principal without `mutate` is refused whole,
+before any operation is applied. Step 8
 happens after parsing; `busy` means no operation was admitted. Because the mode
 check precedes the size check, a source-managed batch that contains a mutation
 returns 409 even when it exceeds 1024 operations, while an empty or oversized
@@ -783,6 +790,7 @@ code, its status and where it comes from (the same table is in the
 | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
 | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
 | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
+| `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the route's role ([authentication](#authentication-opt-in)) |
 | `generation_exhausted` | 409 | import: the generation counter cannot advance |
 | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
 | `graph_desynchronized` | 409 | events, barrier: the graph is desynchronized |
@@ -818,6 +826,7 @@ code, its status and where it comes from (the same table is in the
 | `superseded_barrier` | 409 | barrier: `barrier_delivery_sequence` behind the applied sequence |
 | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
 | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
+| `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or a peer outside `KNOTREL_AUTH_TRUSTED_PEERS`; sent with `WWW-Authenticate: KnotrelGateway realm="knotrel"` |
 | `unavailable` | 503 | every graph route: the graph worker failed (restart required) |
 | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
 | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
@@ -852,6 +861,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_MAX_PENDING_JOBS` | ASCII decimal integer from 1 through Tokio's `Semaphore::MAX_PERMITS` | `32` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | ASCII decimal integer from 1 through 64; admission permits for feeder events, barriers and gaps, used in source-managed mode only | `4` |
 | `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Leave it unset for the qualified load (recommended); with `4` on 8 CPUs, Q3 failed at 16 clients in the v1.2.0 qualification. Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
+| `KNOTREL_AUTH` | Experimental (new in 1.3). Exactly `none` or `gateway-identity`; `gateway-identity` authenticates every request from gateway-set identity headers ([authentication](#authentication-opt-in)). It does not relax the loopback rule of `KNOTREL_ADDR` | `none` |
+| `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3). Comma-separated IP addresses or CIDR ranges (such as `10.0.0.5,10.0.1.0/24,fd00::/8`); accepted only with `KNOTREL_AUTH=gateway-identity`. Requests from a connection whose peer address is not listed answer 401 | unset (no allowlist) |
 | `KNOTREL_MAX_NODES` | Nonnegative ASCII decimal integer fitting `usize`, or exactly `unlimited` | `100000` |
 | `KNOTREL_MAX_EDGES` | Nonnegative ASCII decimal integer fitting `usize`, or exactly `unlimited` | `500000` |
 | `KNOTREL_MAX_CONNECTIONS` | ASCII decimal integer from 1 through 1000000 | `1024` |
@@ -962,6 +973,104 @@ the variable is added to the table above when it ships.
 | Variable | Planned value | Planned default |
 | --- | --- | --- |
 | `KNOTREL_SNAPSHOT_DIR` | Directory that holds the snapshots of the default graph. Accepted only with `KNOTREL_MODE=source-managed` (snapshots require external authority); with `standalone` startup fails. Snapshots are taken on demand, not on a schedule. After a restore the graph stays unready until the feeder's barrier succeeds | Absent: persistence `none`, today's behavior |
+
+## Authentication (opt-in)
+
+Experimental, new in 1.3 ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md),
+issue [#185](https://github.com/knotrel/knotrel/issues/185)). **Off by
+default:** with `KNOTREL_AUTH=none` (or unset) no check runs, the identity
+headers below are never read, and every response is unchanged from earlier
+releases. Embedded callers select the extension with
+`ServerConfig::with_authentication` (module `knotrel_server::auth`), including
+their own authenticator and authorizer.
+
+### Gateway-verified identity
+
+With `KNOTREL_AUTH=gateway-identity`, Knotrel trusts an identity that a gateway
+has already verified (by any means it supports: passwords, OIDC, client
+certificates…) and forwards in request headers. Knotrel performs no
+authentication of its own.
+
+| Header | Required | Value |
+| --- | --- | --- |
+| `X-Knotrel-Auth-Subject` | yes | 1–256 bytes of printable ASCII (space to `~`), no leading or trailing space |
+| `X-Knotrel-Auth-Tenant` | no | `^[a-z0-9][a-z0-9_-]{0,62}$` |
+| `X-Knotrel-Auth-Roles` | no (absent: no roles) | comma-separated role names, optional spaces, at most 16 |
+
+Names are case-insensitive. The prefix `X-Knotrel-Auth-` is reserved: **any
+other header with that prefix, any of the three headers sent more than once, a
+malformed value or an unknown role answers 401 `unauthenticated`.** The
+duplicate rule catches a gateway that appends its header to the client's
+instead of overwriting it.
+
+**Two conditions are requirements of this mode,** because whoever can send
+these headers to Knotrel can claim any identity:
+
+1. **The gateway overwrites (or strips) every `X-Knotrel-Auth-*` header** on
+   every request it forwards, on every route, including probes. Adding the
+   headers only after a successful login is not enough.
+2. **Only trusted peers (the gateway) can reach the listener**: loopback in a
+   network namespace shared only with the gateway, or a network policy. A
+   client that connects directly can send any identity.
+
+The executable logs both conditions as a warning at startup. See the
+[deployment guide](deployment.md#gateway-verified-identity) for a gateway
+configuration.
+
+**Optional peer allowlist (defense in depth).** `KNOTREL_AUTH_TRUSTED_PEERS`
+lists the IP addresses or CIDR ranges allowed to connect. The check uses the
+peer address of the TCP connection, never a forwarding header
+(`X-Forwarded-For`, `Forwarded`); IPv4-mapped IPv6 peers match IPv4 ranges. A
+router served by an embedder's own listener has no peer address, so every
+request is refused there. The allowlist adds nothing on loopback in a shared
+namespace (every peer is `127.0.0.1`) and does not replace either condition.
+
+### Roles and actions
+
+Each role grants exactly the action of the same name; no role implies another.
+If the graph belongs to a tenant, the principal's tenant must match; the
+`default` graph of this release belongs to no tenant.
+
+| Role | Routes |
+| --- | --- |
+| `probe` | `GET /health`, `GET /ready` |
+| `metrics` | `GET /metrics` |
+| `read` | `GET /v1/info`, `GET /v1/stats`, `POST /v1/operations` and `POST /v1/batch` (queries) |
+| `mutate` | additionally, for `POST /v1/operations` and `POST /v1/batch` containing an operation that is not a query |
+| `inspect` | `GET /v1/nodes`, `/v1/nodes/{node}`, `/v1/nodes/{node}/edges`, `/v1/edges` |
+| `feeder-control` | `POST /v1/feeder/session`, `/heartbeat`, `/barrier`, `/gap` |
+| `feeder-data` | `POST /v1/feeder/events` |
+| `import` | `POST /v1/feeder/import` |
+| `graph-admin`, `tenant-admin` | reserved for the graph registry; no route yet |
+
+Probes and metrics need an identity too. A mutation needs both `read` and
+`mutate`.
+
+### Order, errors and logs
+
+- The identity and the route's role are checked from the headers alone,
+  **before the body is read and before admission**, so a refused import never
+  transfers its body and a refused request never takes a job slot. Requests to
+  unregistered paths are authenticated first (401), then answer 404.
+- The `mutate` check of operations and batches follows parsing (step 5' of
+  the [validation order](#request-validation-order)) and precedes the mode,
+  lifecycle and size checks, so a principal without `mutate` gets 403, not
+  409 `direct_mutation_disabled`.
+- 401 `unauthenticated` (fixed message `missing or invalid gateway identity`,
+  header `WWW-Authenticate: KnotrelGateway realm="knotrel"`) and 403
+  `forbidden` (fixed message `the principal is not allowed to perform this
+  action`) use the standard error envelope. **Neither the response nor the log
+  ever contains a header value, subject, tenant, role or peer address**; the log
+  line of a refusal records only a reason category (such as `missing_subject`,
+  `duplicate_identity_header`, `unknown_role`, `peer_not_trusted`,
+  `missing_role`). Successful requests do not log the subject.
+- `GET /v1/info` adds `"authentication": "gateway-identity"` (or `"custom"`
+  for an embedder's own authenticator) when the extension is enabled.
+- The operational console is not supported together with `gateway-identity`
+  in this release: its container forwards no identity headers
+  ([#226](https://github.com/knotrel/knotrel/issues/226)).
+- Untrusted exposure stays unsupported even with this mode: rate limits,
+  resource bounds and audit output for untrusted clients are not part of it.
 
 ## Graph capacity errors
 

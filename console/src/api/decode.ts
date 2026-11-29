@@ -149,6 +149,11 @@ export interface ServerInfo {
   topologyLifecycle: boolean;
   /** Whether the read-only inspection routes are enabled. */
   inspection: boolean;
+  /**
+   * Authentication extension reported by the server (new in 1.3); `undefined`
+   * when none is enabled.
+   */
+  authentication: 'gateway-identity' | 'custom' | undefined;
 }
 
 /** Decodes the effective configuration. */
@@ -175,6 +180,9 @@ export function decodeInfo(value: JsonValue): ServerInfo {
     instanceId: optional(body, 'instance_id', 'info', string),
     topologyLifecycle: lifecycle === true,
     inspection: inspection === true,
+    authentication: optional(body, 'authentication', 'info', (v, p) =>
+      oneOf(['gateway-identity', 'custom'] as const, v, p),
+    ),
   };
 }
 

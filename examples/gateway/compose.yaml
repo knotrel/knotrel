@@ -9,6 +9,13 @@
 # so nothing but the gateway's TLS port 8443 is reachable, and only on the
 # host's loopback. Credentials and keys are generated into .generated/ (never
 # committed). Validation: examples/gateway/smoke-test.sh.
+#
+# Knotrel trusts the identity the gateway forwards (KNOTREL_AUTH=gateway-identity).
+# Both trust conditions hold here: the gateway overwrites the X-Knotrel-Auth-*
+# headers on every request (identity-headers.conf), and only processes in this
+# shared namespace can reach Knotrel's loopback listener. The console does not
+# forward identities yet (knotrel/knotrel#226): its API calls get 401. To use
+# the console with this example, start it with KNOTREL_EXAMPLE_AUTH=none.
 name: knotrel-gateway-example
 
 services:
@@ -25,11 +32,14 @@ services:
       KNOTREL_TOPOLOGY_LIFECYCLE: 'true'
       KNOTREL_INSPECTION: 'true'
       KNOTREL_METRICS_ENABLED: 'true'
+      KNOTREL_AUTH: ${KNOTREL_EXAMPLE_AUTH:-gateway-identity}
     ports:
       # The gateway's listener, published from this shared namespace.
       - '127.0.0.1:8443:8443'
     healthcheck:
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+      # The probe carries an identity with the probe role, as the gateway
+      # would; it runs inside the shared namespace (trust condition 2).
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nX-Knotrel-Auth-Subject: healthcheck\\r\\nX-Knotrel-Auth-Roles: probe\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
       interval: 2s
       timeout: 3s
       retries: 30
@@ -64,6 +74,7 @@ services:
     command: ["nginx", "-c", "/etc/knotrel-gateway/nginx.conf", "-g", "daemon off;"]
     volumes:
       - ./nginx.conf:/etc/knotrel-gateway/nginx.conf:ro
+      - ./identity-headers.conf:/etc/knotrel-gateway/identity-headers.conf:ro
       # The server certificate and key only; the CA key is never generated
       # into a mounted directory.
       - ./.generated/tls/server.crt:/etc/knotrel-gateway/tls/server.crt:ro

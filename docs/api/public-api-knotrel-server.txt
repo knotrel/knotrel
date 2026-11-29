@@ -105,6 +105,7 @@ pub const knotrel_server::ServerConfig::MAX_FEEDER_RESERVED_JOBS: usize = 64
 pub const knotrel_server::ServerConfig::MAX_IMPORT_BODY_LIMIT: usize
 pub const knotrel_server::ServerConfig::MAX_TIMEOUT: core::time::Duration
 pub fn knotrel_server::ServerConfig::address(&self) -> core::net::socket_addr::SocketAddr
+pub fn knotrel_server::ServerConfig::authentication(&self) -> &knotrel_server::auth::Authentication
 pub fn knotrel_server::ServerConfig::dedup_window_size(&self) -> usize
 pub fn knotrel_server::ServerConfig::engine(&self) -> knotrel_core::EngineConfig
 pub fn knotrel_server::ServerConfig::feeder_reserved_jobs(&self) -> usize
@@ -124,6 +125,7 @@ pub fn knotrel_server::ServerConfig::new_allowing_non_loopback(address: core::ne
 pub fn knotrel_server::ServerConfig::request_timeout(&self) -> core::time::Duration
 pub fn knotrel_server::ServerConfig::shutdown_timeout(&self) -> core::time::Duration
 pub fn knotrel_server::ServerConfig::topology_lifecycle(&self) -> bool
+pub fn knotrel_server::ServerConfig::with_authentication(self, authentication: knotrel_server::auth::Authentication) -> Self
 pub fn knotrel_server::ServerConfig::with_dedup_window_size(self, size: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_feeder_reserved_jobs(self, jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_graph_limits(self, limits: knotrel_core::GraphLimits) -> Self
@@ -186,6 +188,231 @@ pub knotrel_server::ShutdownOutcome::Drained
 #[cfg(feature = "test-support")] pub fn knotrel_server::WorkerPauseHandle::release(self)
 #[cfg(feature = "test-support")] pub async fn knotrel_server::WorkerPauseHandle::wait_started(&mut self)
 #[cfg(feature = "test-support")] pub fn knotrel_server::advance_clock(duration: core::time::Duration)
+pub mod knotrel_server::auth
+#[non_exhaustive] pub enum knotrel_server::auth::Action
+impl core::clone::Clone for knotrel_server::auth::Action
+impl core::clone::TrivialClone for knotrel_server::auth::Action
+impl core::cmp::Eq for knotrel_server::auth::Action
+impl core::cmp::Ord for knotrel_server::auth::Action
+impl core::cmp::PartialEq for knotrel_server::auth::Action
+impl core::cmp::PartialOrd for knotrel_server::auth::Action
+impl core::fmt::Debug for knotrel_server::auth::Action
+impl core::fmt::Display for knotrel_server::auth::Action
+impl core::hash::Hash for knotrel_server::auth::Action
+impl core::marker::Copy for knotrel_server::auth::Action
+impl core::marker::Freeze for knotrel_server::auth::Action
+impl core::marker::Send for knotrel_server::auth::Action
+impl core::marker::StructuralPartialEq for knotrel_server::auth::Action
+impl core::marker::Sync for knotrel_server::auth::Action
+impl core::marker::Unpin for knotrel_server::auth::Action
+impl core::marker::UnsafeUnpin for knotrel_server::auth::Action
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Action
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Action
+pub const knotrel_server::auth::Action::ALL: [Self; 10]
+pub knotrel_server::auth::Action::FeederControl
+pub knotrel_server::auth::Action::FeederData
+pub knotrel_server::auth::Action::GraphAdmin
+pub knotrel_server::auth::Action::Import
+pub knotrel_server::auth::Action::Inspect
+pub knotrel_server::auth::Action::Metrics
+pub knotrel_server::auth::Action::Mutate
+pub knotrel_server::auth::Action::Probe
+pub knotrel_server::auth::Action::Read
+pub knotrel_server::auth::Action::TenantAdmin
+pub const fn knotrel_server::auth::Action::as_str(self) -> &'static str
+pub fn knotrel_server::auth::Action::parse(name: &str) -> core::option::Option<Self>
+pub struct knotrel_server::auth::Authentication { /* private fields */ }
+impl core::clone::Clone for knotrel_server::auth::Authentication
+impl core::default::Default for knotrel_server::auth::Authentication
+impl core::fmt::Debug for knotrel_server::auth::Authentication
+impl core::marker::Freeze for knotrel_server::auth::Authentication
+impl core::marker::Send for knotrel_server::auth::Authentication
+impl core::marker::Sync for knotrel_server::auth::Authentication
+impl core::marker::Unpin for knotrel_server::auth::Authentication
+impl core::marker::UnsafeUnpin for knotrel_server::auth::Authentication
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Authentication
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Authentication
+pub fn knotrel_server::auth::Authentication::custom(authenticator: alloc::sync::Arc<dyn knotrel_server::auth::Authenticator>, authorizer: alloc::sync::Arc<dyn knotrel_server::auth::Authorizer>) -> Self
+pub fn knotrel_server::auth::Authentication::gateway(&self) -> core::option::Option<&knotrel_server::auth::GatewayIdentity>
+pub fn knotrel_server::auth::Authentication::gateway_identity(gateway: knotrel_server::auth::GatewayIdentity) -> Self
+pub fn knotrel_server::auth::Authentication::is_enabled(&self) -> bool
+pub fn knotrel_server::auth::Authentication::mode(&self) -> core::option::Option<&'static str>
+pub fn knotrel_server::auth::Authentication::none() -> Self
+pub trait knotrel_server::auth::Authenticator: core::marker::Send + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe + 'static
+pub fn knotrel_server::auth::Authenticator::authenticate(&self, request: &knotrel_server::auth::RequestHead<'_>) -> core::result::Result<knotrel_server::auth::Principal, knotrel_server::auth::Unauthenticated>
+pub trait knotrel_server::auth::Authorizer: core::marker::Send + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe + 'static
+pub fn knotrel_server::auth::Authorizer::authorize(&self, principal: &knotrel_server::auth::Principal, action: knotrel_server::auth::Action, resource: &knotrel_server::auth::Resource) -> core::result::Result<(), knotrel_server::auth::Forbidden>
+pub struct knotrel_server::auth::Forbidden { /* private fields */ }
+impl core::clone::Clone for knotrel_server::auth::Forbidden
+impl core::cmp::Eq for knotrel_server::auth::Forbidden
+impl core::cmp::PartialEq for knotrel_server::auth::Forbidden
+impl core::error::Error for knotrel_server::auth::Forbidden
+impl core::fmt::Debug for knotrel_server::auth::Forbidden
+impl core::fmt::Display for knotrel_server::auth::Forbidden
+impl core::marker::Freeze for knotrel_server::auth::Forbidden
+impl core::marker::Send for knotrel_server::auth::Forbidden
+impl core::marker::StructuralPartialEq for knotrel_server::auth::Forbidden
+impl core::marker::Sync for knotrel_server::auth::Forbidden
+impl core::marker::Unpin for knotrel_server::auth::Forbidden
+impl core::marker::UnsafeUnpin for knotrel_server::auth::Forbidden
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Forbidden
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Forbidden
+pub const fn knotrel_server::auth::Forbidden::new(reason: &'static str) -> Self
+pub const fn knotrel_server::auth::Forbidden::reason(&self) -> &'static str
+pub struct knotrel_server::auth::GatewayIdentity { /* private fields */ }
+impl core::clone::Clone for knotrel_server::auth::GatewayIdentity
+impl core::default::Default for knotrel_server::auth::GatewayIdentity
+impl core::fmt::Debug for knotrel_server::auth::GatewayIdentity
+impl core::marker::Freeze for knotrel_server::auth::GatewayIdentity
+impl core::marker::Send for knotrel_server::auth::GatewayIdentity
+impl core::marker::Sync for knotrel_server::auth::GatewayIdentity
+impl core::marker::Unpin for knotrel_server::auth::GatewayIdentity
+impl core::marker::UnsafeUnpin for knotrel_server::auth::GatewayIdentity
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::GatewayIdentity
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::GatewayIdentity
+impl knotrel_server::auth::Authenticator for knotrel_server::auth::GatewayIdentity
+pub fn knotrel_server::auth::GatewayIdentity::new() -> Self
+pub fn knotrel_server::auth::GatewayIdentity::trusted_peers(&self) -> core::option::Option<&[knotrel_server::auth::PeerRange]>
+pub fn knotrel_server::auth::GatewayIdentity::with_trusted_peers(self, peers: alloc::vec::Vec<knotrel_server::auth::PeerRange>) -> Self
+pub const knotrel_server::auth::IDENTITY_HEADER_PREFIX: &str = "x-knotrel-auth-"
+pub struct knotrel_server::auth::IdentityError(_);
+impl core::clone::Clone for knotrel_server::auth::IdentityError
+impl core::cmp::Eq for knotrel_server::auth::IdentityError
+impl core::cmp::PartialEq for knotrel_server::auth::IdentityError
+impl core::error::Error for knotrel_server::auth::IdentityError
+impl core::fmt::Debug for knotrel_server::auth::IdentityError
+impl core::fmt::Display for knotrel_server::auth::IdentityError
+impl core::marker::Freeze for knotrel_server::auth::IdentityError
+impl core::marker::Send for knotrel_server::auth::IdentityError
+impl core::marker::StructuralPartialEq for knotrel_server::auth::IdentityError
+impl core::marker::Sync for knotrel_server::auth::IdentityError
+impl core::marker::Unpin for knotrel_server::auth::IdentityError
+impl core::marker::UnsafeUnpin for knotrel_server::auth::IdentityError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::IdentityError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::IdentityError
+pub struct knotrel_server::auth::PeerRange { /* private fields */ }
+impl core::clone::Clone for knotrel_server::auth::PeerRange
+impl core::clone::TrivialClone for knotrel_server::auth::PeerRange
+impl core::cmp::Eq for knotrel_server::auth::PeerRange
+impl core::cmp::PartialEq for knotrel_server::auth::PeerRange
+impl core::fmt::Debug for knotrel_server::auth::PeerRange
+impl core::fmt::Display for knotrel_server::auth::PeerRange
+impl core::marker::Copy for knotrel_server::auth::PeerRange
+impl core::marker::Freeze for knotrel_server::auth::PeerRange
+impl core::marker::Send for knotrel_server::auth::PeerRange
+impl core::marker::StructuralPartialEq for knotrel_server::auth::PeerRange
+impl core::marker::Sync for knotrel_server::auth::PeerRange
+impl core::marker::Unpin for knotrel_server::auth::PeerRange
+impl core::marker::UnsafeUnpin for knotrel_server::auth::PeerRange
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::PeerRange
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::PeerRange
+impl core::str::traits::FromStr for knotrel_server::auth::PeerRange
+pub fn knotrel_server::auth::PeerRange::contains(&self, address: core::net::ip_addr::IpAddr) -> bool
+pub struct knotrel_server::auth::Principal { /* private fields */ }
+impl core::clone::Clone for knotrel_server::auth::Principal
+impl core::cmp::Eq for knotrel_server::auth::Principal
+impl core::cmp::PartialEq for knotrel_server::auth::Principal
+impl core::fmt::Debug for knotrel_server::auth::Principal
+impl core::marker::Freeze for knotrel_server::auth::Principal
+impl core::marker::Send for knotrel_server::auth::Principal
+impl core::marker::StructuralPartialEq for knotrel_server::auth::Principal
+impl core::marker::Sync for knotrel_server::auth::Principal
+impl core::marker::Unpin for knotrel_server::auth::Principal
+impl core::marker::UnsafeUnpin for knotrel_server::auth::Principal
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Principal
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Principal
+pub fn knotrel_server::auth::Principal::has_role(&self, role: knotrel_server::auth::Action) -> bool
+pub fn knotrel_server::auth::Principal::local() -> Self
+pub fn knotrel_server::auth::Principal::new(subject: impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, knotrel_server::auth::IdentityError>
+pub fn knotrel_server::auth::Principal::roles(&self) -> impl core::iter::traits::iterator::Iterator<Item = knotrel_server::auth::Action> + '_
+pub fn knotrel_server::auth::Principal::subject(&self) -> &str
+pub fn knotrel_server::auth::Principal::tenant(&self) -> core::option::Option<&knotrel_server::auth::TenantId>
+pub fn knotrel_server::auth::Principal::with_role(self, role: knotrel_server::auth::Action) -> Self
+pub fn knotrel_server::auth::Principal::with_tenant(self, tenant: knotrel_server::auth::TenantId) -> Self
+pub const knotrel_server::auth::ROLES_HEADER: &str = "x-knotrel-auth-roles"
+pub struct knotrel_server::auth::RequestHead<'a> { /* private fields */ }
+impl<'a> core::marker::Freeze for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::marker::Send for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::marker::Sync for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::marker::Unpin for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::marker::UnsafeUnpin for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
+pub fn knotrel_server::auth::RequestHead::header_names(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str> + '_
+pub fn knotrel_server::auth::RequestHead::header_values<'b>(&'b self, name: &'b str) -> impl core::iter::traits::iterator::Iterator<Item = &'b [u8]> + 'b
+pub fn knotrel_server::auth::RequestHead::method(&self) -> &str
+pub fn knotrel_server::auth::RequestHead::path(&self) -> &str
+pub fn knotrel_server::auth::RequestHead::peer(&self) -> core::option::Option<core::net::socket_addr::SocketAddr>
+#[non_exhaustive] pub enum knotrel_server::auth::Resource
+impl core::clone::Clone for knotrel_server::auth::Resource
+impl core::cmp::Eq for knotrel_server::auth::Resource
+impl core::cmp::PartialEq for knotrel_server::auth::Resource
+impl core::fmt::Debug for knotrel_server::auth::Resource
+impl core::marker::Freeze for knotrel_server::auth::Resource
+impl core::marker::Send for knotrel_server::auth::Resource
+impl core::marker::StructuralPartialEq for knotrel_server::auth::Resource
+impl core::marker::Sync for knotrel_server::auth::Resource
+impl core::marker::Unpin for knotrel_server::auth::Resource
+impl core::marker::UnsafeUnpin for knotrel_server::auth::Resource
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Resource
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Resource
+pub knotrel_server::auth::Resource::Graph { id, tenant }
+pub knotrel_server::auth::Resource::Graph::id: alloc::string::String
+pub knotrel_server::auth::Resource::Graph::tenant: core::option::Option<knotrel_server::auth::TenantId>
+pub knotrel_server::auth::Resource::Server
+pub fn knotrel_server::auth::Resource::graph(id: impl core::convert::Into<alloc::string::String>, tenant: core::option::Option<knotrel_server::auth::TenantId>) -> Self
+pub struct knotrel_server::auth::RoleAuthorizer;
+impl core::clone::Clone for knotrel_server::auth::RoleAuthorizer
+impl core::clone::TrivialClone for knotrel_server::auth::RoleAuthorizer
+impl core::default::Default for knotrel_server::auth::RoleAuthorizer
+impl core::fmt::Debug for knotrel_server::auth::RoleAuthorizer
+impl core::marker::Copy for knotrel_server::auth::RoleAuthorizer
+impl core::marker::Freeze for knotrel_server::auth::RoleAuthorizer
+impl core::marker::Send for knotrel_server::auth::RoleAuthorizer
+impl core::marker::Sync for knotrel_server::auth::RoleAuthorizer
+impl core::marker::Unpin for knotrel_server::auth::RoleAuthorizer
+impl core::marker::UnsafeUnpin for knotrel_server::auth::RoleAuthorizer
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RoleAuthorizer
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RoleAuthorizer
+impl knotrel_server::auth::Authorizer for knotrel_server::auth::RoleAuthorizer
+pub const knotrel_server::auth::SUBJECT_HEADER: &str = "x-knotrel-auth-subject"
+pub const knotrel_server::auth::TENANT_HEADER: &str = "x-knotrel-auth-tenant"
+pub struct knotrel_server::auth::TenantId(_);
+impl core::clone::Clone for knotrel_server::auth::TenantId
+impl core::cmp::Eq for knotrel_server::auth::TenantId
+impl core::cmp::Ord for knotrel_server::auth::TenantId
+impl core::cmp::PartialEq for knotrel_server::auth::TenantId
+impl core::cmp::PartialOrd for knotrel_server::auth::TenantId
+impl core::fmt::Debug for knotrel_server::auth::TenantId
+impl core::fmt::Display for knotrel_server::auth::TenantId
+impl core::hash::Hash for knotrel_server::auth::TenantId
+impl core::marker::Freeze for knotrel_server::auth::TenantId
+impl core::marker::Send for knotrel_server::auth::TenantId
+impl core::marker::StructuralPartialEq for knotrel_server::auth::TenantId
+impl core::marker::Sync for knotrel_server::auth::TenantId
+impl core::marker::Unpin for knotrel_server::auth::TenantId
+impl core::marker::UnsafeUnpin for knotrel_server::auth::TenantId
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::TenantId
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::TenantId
+pub fn knotrel_server::auth::TenantId::as_str(&self) -> &str
+pub fn knotrel_server::auth::TenantId::new(value: impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, knotrel_server::auth::IdentityError>
+pub struct knotrel_server::auth::Unauthenticated { /* private fields */ }
+impl core::clone::Clone for knotrel_server::auth::Unauthenticated
+impl core::cmp::Eq for knotrel_server::auth::Unauthenticated
+impl core::cmp::PartialEq for knotrel_server::auth::Unauthenticated
+impl core::error::Error for knotrel_server::auth::Unauthenticated
+impl core::fmt::Debug for knotrel_server::auth::Unauthenticated
+impl core::fmt::Display for knotrel_server::auth::Unauthenticated
+impl core::marker::Freeze for knotrel_server::auth::Unauthenticated
+impl core::marker::Send for knotrel_server::auth::Unauthenticated
+impl core::marker::StructuralPartialEq for knotrel_server::auth::Unauthenticated
+impl core::marker::Sync for knotrel_server::auth::Unauthenticated
+impl core::marker::Unpin for knotrel_server::auth::Unauthenticated
+impl core::marker::UnsafeUnpin for knotrel_server::auth::Unauthenticated
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Unauthenticated
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Unauthenticated
+pub const fn knotrel_server::auth::Unauthenticated::new(reason: &'static str) -> Self
+pub const fn knotrel_server::auth::Unauthenticated::reason(&self) -> &'static str
 #[cfg(feature = "test-support")] pub async fn knotrel_server::lock_clock_for_test() -> tokio::sync::mutex::MutexGuard<'static, ()>
 #[cfg(feature = "test-support")] pub fn knotrel_server::percent_decode_position(input: &str) -> core::option::Option<alloc::string::String>
 #[cfg(feature = "test-support")] pub fn knotrel_server::percent_encode_position(pos: &str) -> alloc::string::String

@@ -35,6 +35,15 @@ Knotrel has **no authentication, authorization or TLS of its own**
 Native authentication is not part of 1.0; E4 stays unsupported. Opting in to a
 non-loopback bind is an operator acknowledgement, not a hardening step.
 
+**Unreleased (planned for v1.3.0, experimental): gateway-verified identity**
+(`KNOTREL_AUTH=gateway-identity`, [ADR 0017](architecture/0017-authentication-and-trust-boundary.md)).
+It refines E3: Knotrel authorizes each request by role from an identity the
+gateway verified and forwards in `X-Knotrel-Auth-*` headers (boundary B7).
+Its two trust conditions are requirements, and **E4 stays unsupported with
+it**: there are still no rate limits, abuse bounds or audit output for
+untrusted clients (#185, M8.4–M8.5). Off by default, so E1–E3 behave as in
+1.0.
+
 Out of scope: the security of the authoritative source itself, of the
 operator's identity provider, of the container runtime and host, and of
 third-party feeders other than the reference PostgreSQL feeder. Side channels
@@ -89,6 +98,7 @@ a restart loses A1/A2 by design and is recovered by a rebuild from the source.
 | B4 | **Feeder routes** | Feeder → `/v1/feeder/*` | Mode check, instance ID, session/epoch fencing, lease; separate gateway credential (E3) |
 | B5 | **PostgreSQL → reference feeder** | Snapshot and logical replication | Least-privilege role, password from a file, slot retention bounds |
 | B6 | **Build and release** | Source → CI → artifacts | Locked dependencies, advisory checks, pinned actions, checksums, signed tags |
+| B7 | **Identity headers** (opt-in, new in 1.3) | Gateway → Knotrel, `X-Knotrel-Auth-*` | Gateway overwrites the headers on every request; only trusted peers reach the listener; strict header parsing (duplicates, unknown reserved names and malformed values refused); optional peer allowlist; roles per action |
 
 ## 5. Threats and mitigations per boundary
 
@@ -101,7 +111,7 @@ to section 6 (`G#`) and section 7 (`N#`).
 | ID | Threat (STRIDE) | Mitigation | Validation |
 | --- | --- | --- | --- |
 | T1.1 | Accidental exposure on a non-loopback address (S, T, I) | Default bind `127.0.0.1:8080`; a non-loopback `KNOTREL_ADDR` fails startup unless `KNOTREL_ALLOW_NON_LOOPBACK=true`; a warning is logged when set | `security.rs::non_loopback_listener_requires_a_separate_constructor`; `startup.rs::invalid_environment_exits_promptly_with_the_setting_name` (includes `KNOTREL_ADDR=0.0.0.0:0` without the opt-in) |
-| T1.2 | Any reachable client reads and mutates the graph (S, T, I, E) | **None in Knotrel by design**: restricted to E1–E3; E3 adds authentication at the gateway | Gateway smoke test (B2); E1/E2 are a deployment duty (doc only, [trust model](http-api.md#trust-model)) |
+| T1.2 | Any reachable client reads and mutates the graph (S, T, I, E) | **None in Knotrel by design** by default: restricted to E1–E3; E3 adds authentication at the gateway; with the opt-in gateway-verified identity, Knotrel also authorizes each route by role (B7) | Gateway smoke test (B2); E1/E2 are a deployment duty (doc only, [trust model](http-api.md#trust-model)) |
 | T1.3 | Oversized bodies or fields exhaust memory before parsing, or grow per-event state (D) | 1 MiB body limit on every route except import, enforced before parsing; import bounded by `KNOTREL_MAX_IMPORT_BODY_BYTES` (default 64 MiB, at most 512 MiB) and admitted (one permit) before its body is consumed: a declared `Content-Length` above the limit gets 413 before any body byte is read, and a body (chunked included) that grows past it while received gets 413 too. Only the limit answers 413: a body that cannot be read to its end for another reason (client abort, malformed chunked encoding, receive error) gets 400 `invalid_request` with a fixed message on every route, and an import that fails so releases its permit. Strings kept per event or per generation are bounded in bytes: every source position (event `source_position` and `prev_source_position`, import `source_position`, `barrier_source_position`) 1 to 256 bytes, `event_id` at most 64 bytes; other values get 422 `invalid_request` with nothing applied | `security.rs::request_size_bounds_are_enforced_before_parsing_on_every_engine`; `http.rs::oversized_bodies_are_rejected_before_mutation`; `import.rs::test_1_admission_before_body_consumption_and_ceiling_at_one`, `test_17_import_over_limit_is_413_declared_or_streamed`, `test_18_malformed_chunked_import_is_400_not_413`, `test_19_client_abort_mid_body_is_not_413_and_releases_the_permit`, `test_20_json_routes_classify_body_read_failures_the_same_way`, `test_21_chunked_import_with_trailers_is_read_to_its_end`; `input_limits.rs::import_source_position_is_one_to_256_bytes`, `event_source_positions_are_one_to_256_bytes`, `event_id_is_at_most_64_bytes`, `barrier_source_position_is_one_to_256_bytes` |
 | T1.4 | Graph growth without bound (D) | Default `KNOTREL_MAX_NODES=100000`, `KNOTREL_MAX_EDGES=500000` on every engine; `unlimited` is an explicit opt-out; rejections do not mutate | `security.rs::configured_servers_default_to_finite_graph_limits_on_every_engine`, `node_limit_boundary_is_exact_and_rejections_do_not_mutate`, `edge_limit_boundary_is_exact_and_unlimited_is_an_explicit_opt_out`, `batches_cannot_exceed_limits_and_report_per_operation_rejections`; `http.rs::graph_limits_apply_to_batches_and_concurrent_requests` |
 | T1.5 | Slow or idle connections hold resources (slowloris) (D) | Header read / keep-alive timeout (5 s), request timeout (30 s) covering body receipt, connection limit (`KNOTREL_MAX_CONNECTIONS`, default 1024): the accept loop writes a static 503 `too_many_connections` to an extra connection, before reading any request, and closes it | `lifecycle.rs::silent_and_partial_header_connections_time_out`, `idle_keep_alive_connection_times_out`, `request_timeout_bounds_a_stalled_body`, `connection_limit_rejects_extra_connections_and_recovers` (asserts the exact `too_many_connections` body) |
@@ -134,6 +144,27 @@ change to the server, the container images or the example.
 | T2.6 | Credential leakage in process listings or logs (I) | Smoke test passes credentials to curl in files; Knotrel never logs headers | Smoke-test design; `logs.rs` (no payloads) |
 | T2.7 | Request flooding through an authenticated or unauthenticated client (D) | Gateway body limits (1 MiB, 64 MiB for feeder routes) and read timeout; **no rate or connection limiting in the example** | Not tested → N3 |
 | T2.8 | Weak authentication in production (S) | The example states that HTTP Basic with static files is an example, not a recommendation | Doc only ([deployment guide](deployment.md#gateway-with-tls-and-authentication)) |
+
+### B7 — Identity headers (opt-in, new in 1.3)
+
+Applies only with `KNOTREL_AUTH=gateway-identity`
+([authentication](http-api.md#authentication-opt-in),
+[deployment requirements](deployment.md#gateway-verified-identity)). Knotrel
+trusts `X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant` and
+`X-Knotrel-Auth-Roles` as set by the gateway. Two trust conditions are
+deployment requirements: (1) the gateway overwrites or strips every identity
+header on every forwarded request; (2) only trusted peers (the gateway) reach
+the listener.
+
+| ID | Threat | Mitigation | Validation |
+| --- | --- | --- | --- |
+| T7.1 | **Forged identity header**: a client sends its own `X-Knotrel-Auth-*` values through the gateway to gain a role, a subject or a tenant (S, E) | Condition 1 (the gateway overwrites the three headers on every location; example: `identity-headers.conf`). In Knotrel: a header sent twice (a gateway that appends instead of overwriting), any other header with the reserved prefix, a malformed value or an unknown role answers 401 (fail closed); each role grants one action only | Gateway smoke test: "client identity headers overwritten (read / mutate / probe / metrics)", "other reserved identity header fails closed in Knotrel"; `tests/auth.rs::missing_or_forged_identity_is_unauthenticated_on_every_route`, `each_role_grants_exactly_its_action`; `auth.rs` unit test `rejects_malformed_identities` |
+| T7.2 | **Gateway bypass**: a process connects to the listener directly and sends any identity (S, E) | Condition 2 (loopback in a namespace shared only with the gateway, or a network policy). Optional defense in depth: `KNOTREL_AUTH_TRUSTED_PEERS`, checked against the TCP peer address (never a forwarding header); a router without a peer address fails closed | Gateway smoke test (T2.1 checks: Knotrel unreachable from the host and from other containers); `tests/auth.rs::peer_allowlist_uses_the_connection_peer`; `auth.rs` unit tests `peer_allowlist_fails_closed`, `peer_ranges_parse_strictly`. The allowlist adds nothing on loopback in a shared namespace (every peer is `127.0.0.1`): doc only there |
+| T7.3 | Identity headers trusted while the operator did not enable the extension (S) | Off by default: no middleware is installed, the headers are never read, responses are unchanged | `tests/auth.rs::identity_headers_are_ignored_while_the_extension_is_off`; gateway smoke test, second phase: "identity headers ignored without the extension" |
+| T7.4 | Wrong role or tenant performs an action: a reader mutates, a query client takes over the feeder session, a tenant reaches another tenant's graph (E) | Role per action (`read`, `mutate`, `feeder-control`, `feeder-data`, `import`, …); the `mutate` check covers the whole batch before admission, so a mixed batch is refused with nothing applied; authorization precedes mode and validation errors; tenant match for tenant-owned graphs | `tests/auth.rs::each_role_grants_exactly_its_action`, `mixed_batch_from_a_read_only_identity_applies_nothing`, `authorization_comes_before_mode_and_validation_errors`, `tenant_scoping_through_a_custom_authorizer`; gateway smoke test "feeder identity has no read role in Knotrel". HTTP-level tenant scoping of real graphs awaits the graph registry (#156) |
+| T7.5 | Credential or identity leakage through errors or logs (I) | 401/403 bodies carry fixed messages; logs record a reason category, never a subject, tenant, role, header value or peer address; `Principal`'s `Debug` output is redacted; successful requests do not log the subject | `tests/auth_logs.rs::refusals_never_echo_credentials_in_responses_or_logs`; `auth.rs` unit test `debug_output_redacts_identity` |
+| T7.6 | Request body or admission spent on an unauthenticated request (D) | Authentication and the route's role are checked from the headers before the body is read and before admission | `tests/auth.rs::import_is_refused_before_its_body_is_read` |
+| T7.7 | Misconfigured gateway trusted silently (S) | The startup log (warning) states both trust conditions when the extension is enabled | `tests/auth_logs.rs` (startup warning asserted) |
 
 ### B3 — Console container
 
@@ -258,6 +289,10 @@ validated.**
 - **Proposed follow-up (documentation):** one sentence in
   [integration contract §4](integration-contract.md) and the
   [trust model](http-api.md#trust-model) linking here.
+- **Unreleased (planned for v1.3.0):** with `KNOTREL_AUTH=gateway-identity`
+  the feeder routes need the `feeder-control`, `feeder-data` or `import`
+  role in Knotrel itself (T7.4), in addition to the gateway's routing; without
+  the extension the mitigation is unchanged.
 
 ### G4 — `SECURITY.md` is stale
 
@@ -296,7 +331,9 @@ here; each is a proposal.
 ## 8. Residual risks accepted by the trust model
 
 - Any client inside the boundary has full read access and, per mode, write and
-  feeder access (no per-client authorization in Knotrel).
+  feeder access (no per-client authorization in Knotrel), unless the opt-in
+  gateway-verified identity is enabled (B7, new in 1.3); that mode in turn
+  relies on its two trust conditions.
 - CPU per request is not bounded beyond the batch ceiling, graph limits and
   admission; a timed-out request keeps its worker; there are no write
   timeouts or slow-reader protection ([non-guarantees](http-api.md#non-guarantees)).

@@ -1,0 +1,1275 @@
+//! Optional authentication and authorization extension (experimental, new in 1.3).
+//!
+//! Knotrel itself has no credentials. This module defines how a request
+//! becomes a [`Principal`] (an [`Authenticator`]) and whether that principal
+//! may perform an [`Action`] on a [`Resource`] (an [`Authorizer`]), following
+//! [ADR 0017](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0017-authentication-and-trust-boundary.md).
+//!
+//! **The default keeps the behavior of earlier releases:** with
+//! [`Authentication::none`] (the default of [`crate::ServerConfig`]) no check
+//! is installed, identity headers are never read and every request is served
+//! as before. The supported exposures stay loopback, a trusted network and a
+//! gateway; untrusted exposure stays unsupported even with an extension
+//! installed.
+//!
+//! # Gateway-verified identity
+//!
+//! The first implementation, [`GatewayIdentity`] (`KNOTREL_AUTH=gateway-identity`),
+//! trusts an identity that a gateway has already verified and forwards in
+//! three request headers:
+//!
+//! | Header | Required | Value |
+//! | --- | --- | --- |
+//! | `X-Knotrel-Auth-Subject` | yes | 1–256 bytes of printable ASCII, no leading or trailing space |
+//! | `X-Knotrel-Auth-Tenant` | no | a [`TenantId`] |
+//! | `X-Knotrel-Auth-Roles` | no | comma-separated role names (see [`Action::as_str`]), at most 16 |
+//!
+//! Every header name starting with [`IDENTITY_HEADER_PREFIX`] is reserved. A
+//! missing subject, a malformed value, a header sent more than once, an
+//! unknown role or any other header with the reserved prefix answers 401
+//! `unauthenticated`. Each role grants exactly the action of the same name
+//! ([`RoleAuthorizer`]); a missing role answers 403 `forbidden`.
+//!
+//! Two deployment conditions keep a client from forging an identity, and both
+//! are **requirements**: the gateway strips or overwrites every identity
+//! header on every forwarded request, and only the gateway (trusted peers)
+//! can reach the listener. [`GatewayIdentity::with_trusted_peers`] adds an
+//! optional peer allowlist as defense in depth; it does not replace either
+//! condition.
+//!
+//! ```rust
+//! use knotrel_server::ServerConfig;
+//! use knotrel_server::auth::{Authentication, GatewayIdentity, PeerRange};
+//!
+//! let gateway: PeerRange = "10.0.0.5".parse()?;
+//! let config = ServerConfig::default().with_authentication(Authentication::gateway_identity(
+//!     GatewayIdentity::new().with_trusted_peers(vec![gateway]),
+//! ));
+//! assert_eq!(config.authentication().mode(), Some("gateway-identity"));
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! See the [HTTP API documentation](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#authentication-opt-in)
+//! for the wire contract and the
+//! [deployment guide](https://github.com/knotrel/knotrel/blob/main/docs/deployment.md#gateway-verified-identity)
+//! for the gateway configuration.
+
+use crate::api::{ErrorCode, Route, error_response};
+use axum::{
+    extract::{MatchedPath, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header::WWW_AUTHENTICATE},
+    middleware::Next,
+    response::Response,
+};
+use std::{
+    error::Error,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    panic::RefUnwindSafe,
+    str::FromStr,
+    sync::Arc,
+};
+
+/// Prefix reserved for identity headers set by a trusted gateway
+/// (lowercase; HTTP field names are case-insensitive).
+pub const IDENTITY_HEADER_PREFIX: &str = "x-knotrel-auth-";
+/// Header carrying the authenticated subject.
+pub const SUBJECT_HEADER: &str = "x-knotrel-auth-subject";
+/// Header carrying the principal's tenant, if any.
+pub const TENANT_HEADER: &str = "x-knotrel-auth-tenant";
+/// Header carrying the principal's comma-separated roles.
+pub const ROLES_HEADER: &str = "x-knotrel-auth-roles";
+
+/// Largest accepted subject, in bytes.
+const MAX_SUBJECT_BYTES: usize = 256;
+/// Largest accepted tenant identifier, in bytes.
+const MAX_TENANT_BYTES: usize = 63;
+/// Largest number of entries accepted in the roles header.
+const MAX_ROLES: usize = 16;
+
+/// Fixed client-visible message of every 401 response.
+const UNAUTHENTICATED_MESSAGE: &str = "missing or invalid gateway identity";
+/// Fixed client-visible message of every 403 response.
+const FORBIDDEN_MESSAGE: &str = "the principal is not allowed to perform this action";
+/// Challenge sent with every 401 response (RFC 9110, section 11.6.1).
+const CHALLENGE: &str = "KnotrelGateway realm=\"knotrel\"";
+
+/// An operation class that an [`Authorizer`] allows or denies.
+///
+/// Each request maps to exactly one action, except `POST /v1/operations` and
+/// `POST /v1/batch`, which need [`Action::Read`] and, when they contain at
+/// least one operation that is not a query, also [`Action::Mutate`]. With
+/// [`RoleAuthorizer`], each action is granted by the role of the same name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[non_exhaustive]
+pub enum Action {
+    /// `GET /health` and `GET /ready`.
+    Probe,
+    /// `GET /metrics`.
+    Metrics,
+    /// `GET /v1/info`, `GET /v1/stats` and query operations.
+    Read,
+    /// The inspection routes `GET /v1/nodes…` and `GET /v1/edges`.
+    Inspect,
+    /// Operations that change the graph (`link`, `cut`, lifecycle changes…).
+    Mutate,
+    /// Feeder session, heartbeat, barrier and gap declarations.
+    FeederControl,
+    /// Feeder events.
+    FeederData,
+    /// Feeder imports.
+    Import,
+    /// Graph administration (reserved for the graph registry; no route yet).
+    GraphAdmin,
+    /// Tenant administration (reserved for the graph registry; no route yet).
+    TenantAdmin,
+}
+
+impl Action {
+    /// Every action, in declaration order.
+    pub const ALL: [Self; 10] = [
+        Self::Probe,
+        Self::Metrics,
+        Self::Read,
+        Self::Inspect,
+        Self::Mutate,
+        Self::FeederControl,
+        Self::FeederData,
+        Self::Import,
+        Self::GraphAdmin,
+        Self::TenantAdmin,
+    ];
+
+    /// The action's name, which is also the role that grants it:
+    /// `probe`, `metrics`, `read`, `inspect`, `mutate`, `feeder-control`,
+    /// `feeder-data`, `import`, `graph-admin` or `tenant-admin`.
+    ///
+    /// ```rust
+    /// use knotrel_server::auth::Action;
+    ///
+    /// assert_eq!(Action::FeederControl.as_str(), "feeder-control");
+    /// assert_eq!(Action::parse("feeder-control"), Some(Action::FeederControl));
+    /// assert_eq!(Action::parse("admin"), None);
+    /// ```
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Probe => "probe",
+            Self::Metrics => "metrics",
+            Self::Read => "read",
+            Self::Inspect => "inspect",
+            Self::Mutate => "mutate",
+            Self::FeederControl => "feeder-control",
+            Self::FeederData => "feeder-data",
+            Self::Import => "import",
+            Self::GraphAdmin => "graph-admin",
+            Self::TenantAdmin => "tenant-admin",
+        }
+    }
+
+    /// Parses an action (role) name as spelled by [`Self::as_str`]; names are
+    /// case-sensitive.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.as_str() == name)
+    }
+
+    const fn bit(self) -> u16 {
+        1 << self as u16
+    }
+}
+
+impl fmt::Display for Action {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A validated tenant identifier: 1–63 bytes of lowercase ASCII letters,
+/// digits, `-` and `_`, starting with a letter or digit.
+///
+/// ```rust
+/// use knotrel_server::auth::TenantId;
+///
+/// assert_eq!(TenantId::new("acme-01")?.as_str(), "acme-01");
+/// assert!(TenantId::new("Acme").is_err());
+/// assert!(TenantId::new("").is_err());
+/// # Ok::<(), knotrel_server::auth::IdentityError>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TenantId(String);
+
+impl TenantId {
+    /// Validates `value` as a tenant identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError`] if `value` does not follow the grammar above.
+    pub fn new(value: impl Into<String>) -> Result<Self, IdentityError> {
+        let value = value.into();
+        if is_identifier(&value, MAX_TENANT_BYTES) {
+            Ok(Self(value))
+        } else {
+            Err(IdentityError("invalid tenant identifier"))
+        }
+    }
+
+    /// The identifier as text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for TenantId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Lowercase identifier grammar shared by tenants: `[a-z0-9][a-z0-9_-]*`.
+fn is_identifier(value: &str, max: usize) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= max
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+/// A rejected identity value; [`fmt::Display`] names the rule, never the value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityError(&'static str);
+
+impl fmt::Display for IdentityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl Error for IdentityError {}
+
+/// Who made a request: a subject, an optional tenant and a set of roles.
+///
+/// Built by an [`Authenticator`] from what a trusted component verified, never
+/// from the request body. Roles are [`Action`]s: with [`RoleAuthorizer`] a
+/// role grants exactly the action of the same name.
+///
+/// ```rust
+/// use knotrel_server::auth::{Action, Principal, TenantId};
+///
+/// let reader = Principal::new("svc-reports")?
+///     .with_tenant(TenantId::new("acme")?)
+///     .with_role(Action::Read);
+/// assert!(reader.has_role(Action::Read));
+/// assert!(!reader.has_role(Action::Mutate));
+/// assert_eq!(reader.tenant().map(TenantId::as_str), Some("acme"));
+/// # Ok::<(), knotrel_server::auth::IdentityError>(())
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct Principal {
+    subject: String,
+    tenant: Option<TenantId>,
+    roles: u16,
+}
+
+impl Principal {
+    /// A principal with `subject`, no tenant and no roles.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IdentityError`] unless `subject` is 1–256 bytes of printable
+    /// ASCII (space to `~`) without leading or trailing space.
+    pub fn new(subject: impl Into<String>) -> Result<Self, IdentityError> {
+        let subject = subject.into();
+        if is_subject(subject.as_bytes()) {
+            Ok(Self {
+                subject,
+                tenant: None,
+                roles: 0,
+            })
+        } else {
+            Err(IdentityError("invalid subject"))
+        }
+    }
+
+    /// The implicit principal of a server without authentication: subject
+    /// `local`, no tenant and every role.
+    pub fn local() -> Self {
+        Self {
+            subject: "local".into(),
+            tenant: None,
+            roles: Action::ALL
+                .iter()
+                .fold(0, |roles, action| roles | action.bit()),
+        }
+    }
+
+    /// Returns the principal with `tenant` set.
+    pub fn with_tenant(mut self, tenant: TenantId) -> Self {
+        self.tenant = Some(tenant);
+        self
+    }
+
+    /// Returns the principal with `role` added.
+    pub fn with_role(mut self, role: Action) -> Self {
+        self.roles |= role.bit();
+        self
+    }
+
+    /// The authenticated subject (user name, client ID, certificate name…).
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// The principal's tenant, if any.
+    pub fn tenant(&self) -> Option<&TenantId> {
+        self.tenant.as_ref()
+    }
+
+    /// Whether the principal holds `role`.
+    pub fn has_role(&self, role: Action) -> bool {
+        self.roles & role.bit() != 0
+    }
+
+    /// The principal's roles, in [`Action::ALL`] order.
+    pub fn roles(&self) -> impl Iterator<Item = Action> + '_ {
+        Action::ALL.into_iter().filter(|role| self.has_role(*role))
+    }
+}
+
+/// Redacts the subject and tenant, so a principal never reaches a log by accident.
+impl fmt::Debug for Principal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Principal")
+            .field("subject", &"<redacted>")
+            .field("tenant", &self.tenant.as_ref().map(|_| "<redacted>"))
+            .field("roles", &self.roles().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+fn is_subject(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() <= MAX_SUBJECT_BYTES
+        && bytes.iter().all(|&b| (b' '..=b'~').contains(&b))
+        && bytes.first() != Some(&b' ')
+        && bytes.last() != Some(&b' ')
+}
+
+/// What an action applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Resource {
+    /// The server as a whole (probes and metrics).
+    Server,
+    /// One graph, optionally owned by a tenant.
+    Graph {
+        /// The graph identifier (`default` for the single graph of this release).
+        id: String,
+        /// The owning tenant; `None` means any tenant may access the graph,
+        /// subject to roles.
+        tenant: Option<TenantId>,
+    },
+}
+
+impl Resource {
+    /// A graph resource.
+    pub fn graph(id: impl Into<String>, tenant: Option<TenantId>) -> Self {
+        Self::Graph {
+            id: id.into(),
+            tenant,
+        }
+    }
+}
+
+/// The parts of a request an [`Authenticator`] may inspect: method, path,
+/// headers and, when the listener provides it, the peer address. The body is
+/// never available, so authentication always happens before the body is read.
+pub struct RequestHead<'a> {
+    method: &'a str,
+    path: &'a str,
+    headers: &'a HeaderMap,
+    peer: Option<SocketAddr>,
+}
+
+impl RequestHead<'_> {
+    /// The request method, such as `GET`.
+    pub fn method(&self) -> &str {
+        self.method
+    }
+
+    /// The request path, without the query string.
+    pub fn path(&self) -> &str {
+        self.path
+    }
+
+    /// The raw values of header `name` (case-insensitive), in order.
+    pub fn header_values<'b>(&'b self, name: &'b str) -> impl Iterator<Item = &'b [u8]> + 'b {
+        self.headers
+            .get_all(name)
+            .into_iter()
+            .map(HeaderValue::as_bytes)
+    }
+
+    /// The names of every header present, lowercase, once per occurrence.
+    pub fn header_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.headers.iter().map(|(name, _)| name.as_str())
+    }
+
+    /// The peer address of the connection, when [`crate::serve()`] accepted it
+    /// with a peer allowlist configured; `None` otherwise.
+    pub fn peer(&self) -> Option<SocketAddr> {
+        self.peer
+    }
+}
+
+/// An authentication failure, answered with 401 `unauthenticated`.
+///
+/// The reason is a static category for logs (such as `missing_subject`); the
+/// client always receives the same fixed message, so no credential or header
+/// value is ever echoed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Unauthenticated {
+    reason: &'static str,
+}
+
+impl Unauthenticated {
+    /// A failure with log category `reason`.
+    pub const fn new(reason: &'static str) -> Self {
+        Self { reason }
+    }
+
+    /// The log category.
+    pub const fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
+impl fmt::Display for Unauthenticated {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "unauthenticated: {}", self.reason)
+    }
+}
+
+impl Error for Unauthenticated {}
+
+/// An authorization failure, answered with 403 `forbidden`.
+///
+/// Like [`Unauthenticated`], it carries only a static log category.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Forbidden {
+    reason: &'static str,
+}
+
+impl Forbidden {
+    /// A failure with log category `reason`.
+    pub const fn new(reason: &'static str) -> Self {
+        Self { reason }
+    }
+
+    /// The log category.
+    pub const fn reason(&self) -> &'static str {
+        self.reason
+    }
+}
+
+impl fmt::Display for Forbidden {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "forbidden: {}", self.reason)
+    }
+}
+
+impl Error for Forbidden {}
+
+/// Turns a request into a [`Principal`] before the body is read and before
+/// admission.
+///
+/// Implementations are synchronous: per-request calls to a remote service
+/// (token introspection) are excluded by ADR 0017. The `RefUnwindSafe` bound
+/// keeps [`crate::ServerConfig`] unwind-safe; types without unsynchronized
+/// interior mutability (`Cell`, `RefCell`) satisfy it automatically.
+pub trait Authenticator: Send + Sync + RefUnwindSafe + 'static {
+    /// Authenticates `request`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unauthenticated`] when the request carries no acceptable
+    /// identity; the server answers 401 `unauthenticated`.
+    fn authenticate(&self, request: &RequestHead<'_>) -> Result<Principal, Unauthenticated>;
+}
+
+/// Decides whether a [`Principal`] may perform an [`Action`] on a [`Resource`].
+///
+/// Like [`Authenticator`], it is synchronous and `RefUnwindSafe`.
+pub trait Authorizer: Send + Sync + RefUnwindSafe + 'static {
+    /// Authorizes `action` on `resource` for `principal`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Forbidden`] to deny; the server answers 403 `forbidden`.
+    fn authorize(
+        &self,
+        principal: &Principal,
+        action: Action,
+        resource: &Resource,
+    ) -> Result<(), Forbidden>;
+}
+
+/// The default authorizer: a principal may perform an action iff it holds the
+/// role of the same name and, for a graph owned by a tenant, has that tenant.
+///
+/// ```rust
+/// use knotrel_server::auth::{Action, Authorizer, Principal, Resource, RoleAuthorizer, TenantId};
+///
+/// let acme = TenantId::new("acme")?;
+/// let writer = Principal::new("app")?.with_tenant(acme.clone()).with_role(Action::Mutate);
+/// let own = Resource::graph("orders", Some(acme));
+/// let other = Resource::graph("billing", Some(TenantId::new("globex")?));
+/// assert!(RoleAuthorizer.authorize(&writer, Action::Mutate, &own).is_ok());
+/// assert!(RoleAuthorizer.authorize(&writer, Action::Read, &own).is_err());
+/// assert!(RoleAuthorizer.authorize(&writer, Action::Mutate, &other).is_err());
+/// # Ok::<(), knotrel_server::auth::IdentityError>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RoleAuthorizer;
+
+impl Authorizer for RoleAuthorizer {
+    fn authorize(
+        &self,
+        principal: &Principal,
+        action: Action,
+        resource: &Resource,
+    ) -> Result<(), Forbidden> {
+        if !principal.has_role(action) {
+            return Err(Forbidden::new("missing_role"));
+        }
+        if let Resource::Graph {
+            tenant: Some(owner),
+            ..
+        } = resource
+            && principal.tenant() != Some(owner)
+        {
+            return Err(Forbidden::new("tenant_mismatch"));
+        }
+        Ok(())
+    }
+}
+
+/// An IP address or CIDR range of trusted peers, such as `10.0.0.5`,
+/// `10.0.1.0/24` or `fd00::/8`.
+///
+/// IPv4-mapped IPv6 peers (`::ffff:10.0.0.5`, seen on dual-stack listeners)
+/// match the IPv4 range.
+///
+/// ```rust
+/// use knotrel_server::auth::PeerRange;
+///
+/// let range: PeerRange = "10.0.1.0/24".parse()?;
+/// assert!(range.contains("10.0.1.77".parse()?));
+/// assert!(range.contains("::ffff:10.0.1.77".parse()?));
+/// assert!(!range.contains("10.0.2.1".parse()?));
+/// assert!("10.0.1.0/33".parse::<PeerRange>().is_err());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PeerRange {
+    network: IpAddr,
+    prefix: u8,
+}
+
+impl PeerRange {
+    /// Whether `address` lies in the range.
+    pub fn contains(&self, address: IpAddr) -> bool {
+        match (self.network, address.to_canonical()) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(network) & mask == u32::from(address) & mask
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(network) & mask == u128::from(address) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+impl FromStr for PeerRange {
+    type Err = IdentityError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = || IdentityError("peer must be an IP address or CIDR range");
+        let (address, prefix) = match text.split_once('/') {
+            Some((address, prefix)) => (address, Some(prefix)),
+            None => (text, None),
+        };
+        let network = address.parse::<IpAddr>().map_err(|_| invalid())?;
+        let network = network.to_canonical();
+        let max = if network.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(prefix) if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_digit()) => {
+                prefix.parse::<u8>().map_err(|_| invalid())?
+            }
+            Some(_) => return Err(invalid()),
+        };
+        if prefix > max {
+            return Err(invalid());
+        }
+        Ok(Self { network, prefix })
+    }
+}
+
+impl fmt::Display for PeerRange {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}/{}", self.network, self.prefix)
+    }
+}
+
+/// Authenticator that trusts the identity headers set by a gateway (ADR 0017, Q9).
+///
+/// It is safe only when **both** deployment conditions hold: the gateway
+/// strips or overwrites every `X-Knotrel-Auth-*` header the client sent, on
+/// every forwarded request, and only the gateway can reach the listener. See
+/// the module documentation for the header grammar.
+#[derive(Clone, Debug, Default)]
+pub struct GatewayIdentity {
+    trusted_peers: Option<Vec<PeerRange>>,
+}
+
+impl GatewayIdentity {
+    /// A gateway-identity authenticator without a peer allowlist.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accepts requests only from connections whose peer address lies in one
+    /// of `peers` (defense in depth). The peer is the address of the TCP
+    /// connection as accepted by [`crate::serve()`], not a forwarding header.
+    /// A router served by another listener has no peer address, so every
+    /// request is refused there. An empty list refuses every request.
+    pub fn with_trusted_peers(mut self, peers: Vec<PeerRange>) -> Self {
+        self.trusted_peers = Some(peers);
+        self
+    }
+
+    /// The peer allowlist, if one is configured.
+    pub fn trusted_peers(&self) -> Option<&[PeerRange]> {
+        self.trusted_peers.as_deref()
+    }
+}
+
+impl Authenticator for GatewayIdentity {
+    fn authenticate(&self, request: &RequestHead<'_>) -> Result<Principal, Unauthenticated> {
+        if let Some(peers) = &self.trusted_peers {
+            let trusted = request
+                .peer()
+                .is_some_and(|peer| peers.iter().any(|range| range.contains(peer.ip())));
+            if !trusted {
+                return Err(Unauthenticated::new("peer_not_trusted"));
+            }
+        }
+        for name in request.header_names() {
+            if name.starts_with(IDENTITY_HEADER_PREFIX)
+                && ![SUBJECT_HEADER, TENANT_HEADER, ROLES_HEADER].contains(&name)
+            {
+                return Err(Unauthenticated::new("unknown_identity_header"));
+            }
+        }
+        let subject = single_value(request, SUBJECT_HEADER)?
+            .ok_or(Unauthenticated::new("missing_subject"))?;
+        if !is_subject(subject) {
+            return Err(Unauthenticated::new("malformed_subject"));
+        }
+        // Validated as printable ASCII above, so the conversion cannot fail.
+        let subject =
+            std::str::from_utf8(subject).map_err(|_| Unauthenticated::new("malformed_subject"))?;
+        let mut principal = Principal {
+            subject: subject.to_owned(),
+            tenant: None,
+            roles: 0,
+        };
+        if let Some(tenant) = single_value(request, TENANT_HEADER)? {
+            let tenant = std::str::from_utf8(tenant)
+                .ok()
+                .and_then(|tenant| TenantId::new(tenant).ok())
+                .ok_or(Unauthenticated::new("malformed_tenant"))?;
+            principal.tenant = Some(tenant);
+        }
+        if let Some(roles) = single_value(request, ROLES_HEADER)? {
+            let roles =
+                std::str::from_utf8(roles).map_err(|_| Unauthenticated::new("malformed_roles"))?;
+            let mut count = 0;
+            for role in roles.split(',').map(|role| role.trim_matches(' ')) {
+                if role.is_empty() {
+                    continue;
+                }
+                count += 1;
+                if count > MAX_ROLES {
+                    return Err(Unauthenticated::new("too_many_roles"));
+                }
+                let role = Action::parse(role).ok_or(Unauthenticated::new("unknown_role"))?;
+                principal.roles |= role.bit();
+            }
+        }
+        Ok(principal)
+    }
+}
+
+/// The value of a header that must appear at most once.
+fn single_value<'a>(
+    request: &'a RequestHead<'_>,
+    name: &'a str,
+) -> Result<Option<&'a [u8]>, Unauthenticated> {
+    let mut values = request.header_values(name);
+    let first = values.next();
+    if values.next().is_some() {
+        return Err(Unauthenticated::new("duplicate_identity_header"));
+    }
+    Ok(first)
+}
+
+#[derive(Clone)]
+enum Kind {
+    None,
+    Gateway(GatewayIdentity),
+    Custom {
+        authenticator: Arc<dyn Authenticator>,
+        authorizer: Arc<dyn Authorizer>,
+    },
+}
+
+/// The authentication extension a server uses; see [`crate::ServerConfig::with_authentication`].
+///
+/// [`Authentication::none`] is the default.
+#[derive(Clone)]
+pub struct Authentication {
+    kind: Kind,
+}
+
+impl Authentication {
+    /// No authentication: every request is served as in earlier releases and
+    /// identity headers are ignored (`KNOTREL_AUTH=none`).
+    pub fn none() -> Self {
+        Self { kind: Kind::None }
+    }
+
+    /// Gateway-verified identity with [`RoleAuthorizer`]
+    /// (`KNOTREL_AUTH=gateway-identity`).
+    pub fn gateway_identity(gateway: GatewayIdentity) -> Self {
+        Self {
+            kind: Kind::Gateway(gateway),
+        }
+    }
+
+    /// A caller-supplied authenticator and authorizer.
+    pub fn custom(authenticator: Arc<dyn Authenticator>, authorizer: Arc<dyn Authorizer>) -> Self {
+        Self {
+            kind: Kind::Custom {
+                authenticator,
+                authorizer,
+            },
+        }
+    }
+
+    /// Whether requests are authenticated.
+    pub fn is_enabled(&self) -> bool {
+        !matches!(self.kind, Kind::None)
+    }
+
+    /// The mode reported by `GET /v1/info` as `authentication`:
+    /// `gateway-identity`, `custom`, or `None` when disabled.
+    pub fn mode(&self) -> Option<&'static str> {
+        match self.kind {
+            Kind::None => None,
+            Kind::Gateway(_) => Some("gateway-identity"),
+            Kind::Custom { .. } => Some("custom"),
+        }
+    }
+
+    /// The gateway-identity settings, when that mode is selected.
+    pub fn gateway(&self) -> Option<&GatewayIdentity> {
+        match &self.kind {
+            Kind::Gateway(gateway) => Some(gateway),
+            _ => None,
+        }
+    }
+
+    /// The installed checks, or `None` when disabled.
+    pub(crate) fn checks(&self) -> Option<Arc<Checks>> {
+        let (authenticator, authorizer): (Arc<dyn Authenticator>, Arc<dyn Authorizer>) =
+            match &self.kind {
+                Kind::None => return None,
+                Kind::Gateway(gateway) => (Arc::new(gateway.clone()), Arc::new(RoleAuthorizer)),
+                Kind::Custom {
+                    authenticator,
+                    authorizer,
+                } => (Arc::clone(authenticator), Arc::clone(authorizer)),
+            };
+        Some(Arc::new(Checks {
+            authenticator,
+            authorizer,
+            mode: self.mode().unwrap_or("custom"),
+        }))
+    }
+
+    /// Whether the connection's peer address must be attached to requests.
+    pub(crate) fn needs_peer(&self) -> bool {
+        self.gateway()
+            .is_some_and(|gateway| gateway.trusted_peers.is_some())
+    }
+}
+
+impl Default for Authentication {
+    fn default() -> Self {
+        Self::none()
+    }
+}
+
+impl fmt::Debug for Authentication {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.kind {
+            Kind::None => formatter.write_str("Authentication::None"),
+            Kind::Gateway(gateway) => formatter
+                .debug_tuple("Authentication::GatewayIdentity")
+                .field(gateway)
+                .finish(),
+            Kind::Custom { .. } => formatter.write_str("Authentication::Custom"),
+        }
+    }
+}
+
+/// The installed authenticator and authorizer, shared by the middleware.
+pub(crate) struct Checks {
+    authenticator: Arc<dyn Authenticator>,
+    authorizer: Arc<dyn Authorizer>,
+    mode: &'static str,
+}
+
+/// The connection's peer address, attached by [`crate::serve()`] when needed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeerAddr(pub(crate) SocketAddr);
+
+/// The authenticated request context, stored in request extensions.
+#[derive(Clone)]
+pub(crate) struct Grant {
+    principal: Arc<Principal>,
+    checks: Arc<Checks>,
+}
+
+impl Grant {
+    /// The mode reported by `GET /v1/info`.
+    pub(crate) fn mode(&self) -> &'static str {
+        self.checks.mode
+    }
+
+    /// Authorizes `action` on `resource`; returns the 403 response on refusal.
+    fn refusal(&self, action: Action, resource: &Resource) -> Option<Response> {
+        let denied = self
+            .checks
+            .authorizer
+            .authorize(&self.principal, action, resource)
+            .err()?;
+        tracing::warn!(
+            action = action.as_str(),
+            reason = denied.reason(),
+            "request refused: forbidden"
+        );
+        Some(forbidden_response())
+    }
+}
+
+/// The single graph of this release; it belongs to no tenant.
+fn default_graph() -> Resource {
+    Resource::graph(crate::api::DEFAULT_GRAPH_ID, None)
+}
+
+/// The action and resource of a registered route (method checks stay with the router).
+fn route_action(route: Route) -> (Action, Resource) {
+    match route {
+        Route::Health | Route::Ready => (Action::Probe, Resource::Server),
+        Route::Metrics => (Action::Metrics, Resource::Server),
+        Route::Info | Route::Stats | Route::Operations | Route::Batch => {
+            (Action::Read, default_graph())
+        }
+        Route::Nodes | Route::Node | Route::NodeEdges | Route::Edges => {
+            (Action::Inspect, default_graph())
+        }
+        Route::FeederSession | Route::FeederHeartbeat | Route::FeederBarrier | Route::FeederGap => {
+            (Action::FeederControl, default_graph())
+        }
+        Route::FeederEvents => (Action::FeederData, default_graph()),
+        Route::FeederImport => (Action::Import, default_graph()),
+    }
+}
+
+/// Authenticates every request and authorizes its route's action, before the
+/// body is read and before admission.
+///
+/// Installed only when authentication is enabled. Requests to unregistered
+/// paths are authenticated and then passed on (they answer 404). The
+/// mutation check of `/v1/operations` and `/v1/batch` happens in their
+/// handlers through [`mutation_refusal`], after parsing and before admission.
+pub(crate) async fn middleware(
+    State(checks): State<Arc<Checks>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let peer = request.extensions().get::<PeerAddr>().map(|peer| peer.0);
+    let head = RequestHead {
+        method: request.method().as_str(),
+        path: request.uri().path(),
+        headers: request.headers(),
+        peer,
+    };
+    let principal = match checks.authenticator.authenticate(&head) {
+        Ok(principal) => principal,
+        Err(failure) => {
+            tracing::warn!(
+                reason = failure.reason(),
+                "request refused: unauthenticated"
+            );
+            return unauthenticated_response();
+        }
+    };
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .and_then(|matched| {
+            Route::ALL
+                .into_iter()
+                .find(|route| route.as_str() == matched.as_str())
+        });
+    let grant = Grant {
+        principal: Arc::new(principal),
+        checks,
+    };
+    if let Some(route) = route {
+        let (action, resource) = route_action(route);
+        if let Some(response) = grant.refusal(action, &resource) {
+            return response;
+        }
+    }
+    request.extensions_mut().insert(grant);
+    next.run(request).await
+}
+
+/// The 403 response for a request that contains a mutation when the
+/// principal lacks [`Action::Mutate`]; `None` passes, and so does every
+/// request without authentication (`grant` is `None`).
+pub(crate) fn mutation_refusal(grant: Option<&Grant>, mutates: bool) -> Option<Response> {
+    match grant {
+        Some(grant) if mutates => grant.refusal(Action::Mutate, &default_graph()),
+        _ => None,
+    }
+}
+
+fn unauthenticated_response() -> Response {
+    let mut response = error_response(
+        StatusCode::UNAUTHORIZED,
+        ErrorCode::Unauthenticated,
+        UNAUTHENTICATED_MESSAGE.into(),
+    );
+    response
+        .headers_mut()
+        .insert(WWW_AUTHENTICATE, HeaderValue::from_static(CHALLENGE));
+    response
+}
+
+fn forbidden_response() -> Response {
+    error_response(
+        StatusCode::FORBIDDEN,
+        ErrorCode::Forbidden,
+        FORBIDDEN_MESSAGE.into(),
+    )
+}
+
+/// The startup warning stating the two trust conditions of gateway identity.
+pub(crate) fn log_trust_conditions(config: &crate::ServerConfig) {
+    let Some(gateway) = config.authentication().gateway() else {
+        return;
+    };
+    let trusted_peers = gateway.trusted_peers().map(|peers| {
+        peers
+            .iter()
+            .map(PeerRange::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    tracing::warn!(
+        address = %config.address(),
+        trusted_peers = trusted_peers.as_deref().unwrap_or("any"),
+        "gateway identity enabled: Knotrel trusts the X-Knotrel-Auth-* headers of every request. \
+         Required: (1) the gateway strips or overwrites these headers on every forwarded request; \
+         (2) only the gateway can reach this listener"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn head<'a>(headers: &'a HeaderMap, peer: Option<SocketAddr>) -> RequestHead<'a> {
+        RequestHead {
+            method: "GET",
+            path: "/v1/info",
+            headers,
+            peer,
+        }
+    }
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                axum::http::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn reason(pairs: &[(&str, &str)]) -> &'static str {
+        let map = headers(pairs);
+        GatewayIdentity::new()
+            .authenticate(&head(&map, None))
+            .unwrap_err()
+            .reason()
+    }
+
+    #[test]
+    fn parses_a_full_identity() {
+        let map = headers(&[
+            ("X-Knotrel-Auth-Subject", "CN=feeder 1, O=Acme"),
+            ("x-knotrel-auth-tenant", "acme"),
+            (
+                "x-knotrel-auth-roles",
+                " feeder-control ,feeder-data,, import",
+            ),
+        ]);
+        let principal = GatewayIdentity::new()
+            .authenticate(&head(&map, None))
+            .unwrap();
+        assert_eq!(principal.subject(), "CN=feeder 1, O=Acme");
+        assert_eq!(principal.tenant().unwrap().as_str(), "acme");
+        assert_eq!(
+            principal.roles().collect::<Vec<_>>(),
+            [Action::FeederControl, Action::FeederData, Action::Import]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_identities() {
+        assert_eq!(reason(&[]), "missing_subject");
+        assert_eq!(
+            reason(&[("x-knotrel-auth-roles", "read")]),
+            "missing_subject"
+        );
+        assert_eq!(
+            reason(&[("x-knotrel-auth-subject", " padded")]),
+            "malformed_subject"
+        );
+        assert_eq!(
+            reason(&[("x-knotrel-auth-subject", &"a".repeat(257))]),
+            "malformed_subject"
+        );
+        assert_eq!(
+            reason(&[
+                ("x-knotrel-auth-subject", "a"),
+                ("x-knotrel-auth-subject", "b")
+            ]),
+            "duplicate_identity_header"
+        );
+        assert_eq!(
+            reason(&[
+                ("x-knotrel-auth-subject", "a"),
+                ("x-knotrel-auth-admin", "1")
+            ]),
+            "unknown_identity_header"
+        );
+        assert_eq!(
+            reason(&[
+                ("x-knotrel-auth-subject", "a"),
+                ("x-knotrel-auth-tenant", "ACME")
+            ]),
+            "malformed_tenant"
+        );
+        assert_eq!(
+            reason(&[
+                ("x-knotrel-auth-subject", "a"),
+                ("x-knotrel-auth-roles", "read,admin")
+            ]),
+            "unknown_role"
+        );
+        assert_eq!(
+            reason(&[
+                ("x-knotrel-auth-subject", "a"),
+                ("x-knotrel-auth-roles", "Read")
+            ]),
+            "unknown_role"
+        );
+        let many = vec!["read"; 17].join(",");
+        assert_eq!(
+            reason(&[
+                ("x-knotrel-auth-subject", "a"),
+                ("x-knotrel-auth-roles", &many)
+            ]),
+            "too_many_roles"
+        );
+        let sixteen = vec!["read"; 16].join(",");
+        let map = headers(&[
+            ("x-knotrel-auth-subject", "a"),
+            ("x-knotrel-auth-roles", &sixteen),
+        ]);
+        assert!(
+            GatewayIdentity::new()
+                .authenticate(&head(&map, None))
+                .is_ok()
+        );
+        let mut binary = HeaderMap::new();
+        binary.insert(
+            SUBJECT_HEADER,
+            HeaderValue::from_bytes(b"caf\xc3\xa9").unwrap(),
+        );
+        assert_eq!(
+            GatewayIdentity::new()
+                .authenticate(&head(&binary, None))
+                .unwrap_err()
+                .reason(),
+            "malformed_subject"
+        );
+    }
+
+    #[test]
+    fn peer_allowlist_fails_closed() {
+        let map = headers(&[("x-knotrel-auth-subject", "gw")]);
+        let gateway =
+            GatewayIdentity::new().with_trusted_peers(vec!["10.0.0.0/8".parse().unwrap()]);
+        let inside: SocketAddr = "10.1.2.3:4000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:10.1.2.3]:4000".parse().unwrap();
+        let outside: SocketAddr = "192.168.1.1:4000".parse().unwrap();
+        assert!(gateway.authenticate(&head(&map, Some(inside))).is_ok());
+        assert!(gateway.authenticate(&head(&map, Some(mapped))).is_ok());
+        for peer in [Some(outside), None] {
+            assert_eq!(
+                gateway
+                    .authenticate(&head(&map, peer))
+                    .unwrap_err()
+                    .reason(),
+                "peer_not_trusted"
+            );
+        }
+        let empty = GatewayIdentity::new().with_trusted_peers(Vec::new());
+        assert!(empty.authenticate(&head(&map, Some(inside))).is_err());
+    }
+
+    #[test]
+    fn peer_ranges_parse_strictly() {
+        for valid in [
+            "127.0.0.1",
+            "0.0.0.0/0",
+            "10.0.0.0/8",
+            "::1",
+            "fd00::/8",
+            "::/0",
+        ] {
+            assert!(valid.parse::<PeerRange>().is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "10.0.0.0/",
+            "10.0.0.0/33",
+            "::/129",
+            "10.0.0.0/+8",
+            "host",
+            "10.0.0.0/8/8",
+        ] {
+            assert!(invalid.parse::<PeerRange>().is_err(), "{invalid}");
+        }
+        let any: PeerRange = "0.0.0.0/0".parse().unwrap();
+        assert!(any.contains("203.0.113.9".parse().unwrap()));
+        assert!(!any.contains("::1".parse().unwrap()));
+        assert_eq!(
+            "10.0.0.1".parse::<PeerRange>().unwrap().to_string(),
+            "10.0.0.1/32"
+        );
+    }
+
+    #[test]
+    fn roles_grant_only_their_action() {
+        for granted in Action::ALL {
+            let principal = Principal::new("p").unwrap().with_role(granted);
+            for action in Action::ALL {
+                let result = RoleAuthorizer.authorize(&principal, action, &Resource::Server);
+                assert_eq!(result.is_ok(), action == granted, "{granted} -> {action}");
+            }
+        }
+        let local = Principal::local();
+        assert!(Action::ALL.iter().all(|action| local.has_role(*action)));
+    }
+
+    #[test]
+    fn tenant_scoping() {
+        let acme = TenantId::new("acme").unwrap();
+        let owned = Resource::graph("g", Some(acme.clone()));
+        let open = Resource::graph("g", None);
+        let tenantless = Principal::new("p").unwrap().with_role(Action::Read);
+        let member = tenantless.clone().with_tenant(acme);
+        let stranger = tenantless
+            .clone()
+            .with_tenant(TenantId::new("globex").unwrap());
+        assert!(
+            RoleAuthorizer
+                .authorize(&member, Action::Read, &owned)
+                .is_ok()
+        );
+        for principal in [&tenantless, &stranger] {
+            assert_eq!(
+                RoleAuthorizer
+                    .authorize(principal, Action::Read, &owned)
+                    .unwrap_err()
+                    .reason(),
+                "tenant_mismatch"
+            );
+            assert!(
+                RoleAuthorizer
+                    .authorize(principal, Action::Read, &open)
+                    .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn debug_output_redacts_identity() {
+        let principal = Principal::new("alice@example.com")
+            .unwrap()
+            .with_tenant(TenantId::new("secret-tenant").unwrap())
+            .with_role(Action::Read);
+        let debug = format!("{principal:?}");
+        assert!(!debug.contains("alice"), "{debug}");
+        assert!(!debug.contains("secret-tenant"), "{debug}");
+        assert!(debug.contains("Read"), "{debug}");
+    }
+
+    #[test]
+    fn every_route_has_an_action() {
+        for route in Route::ALL {
+            let (action, resource) = route_action(route);
+            let expected = match route {
+                Route::Health | Route::Ready => Action::Probe,
+                Route::Metrics => Action::Metrics,
+                Route::FeederGap => Action::FeederControl,
+                _ => action,
+            };
+            assert_eq!(action, expected);
+            assert_eq!(
+                resource == Resource::Server,
+                matches!(route, Route::Health | Route::Ready | Route::Metrics)
+            );
+        }
+    }
+}
