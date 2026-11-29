@@ -1,6 +1,6 @@
 # ADR 0017: authentication and trust boundary
 
-Status: Proposed for final review (knotrel/knotrel#224). Scope decisions Q8
+Status: Accepted on 2026-11-29 (knotrel/knotrel#224). Scope decisions Q8
 and Q9 approved by the maintainer on 2026-11-29. Issues:
 [#185](https://github.com/knotrel/knotrel/issues/185) (native authentication
 and untrusted exposure), [#223](https://github.com/knotrel/knotrel/issues/223)

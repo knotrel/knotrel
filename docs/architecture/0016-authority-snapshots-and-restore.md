@@ -1,6 +1,6 @@
 # ADR 0016: authority, snapshots and restore
 
-Status: Proposed for final review (knotrel/knotrel#224). Scope decisions Q3
+Status: Accepted on 2026-11-29 (knotrel/knotrel#224). Scope decisions Q3
 and Q5 approved by the maintainer on 2026-11-29. Issues:
 [#154](https://github.com/knotrel/knotrel/issues/154) (contracts),
 [#157](https://github.com/knotrel/knotrel/issues/157) (snapshots).

@@ -1,6 +1,6 @@
 # ADR 0015: graph runtime and registry
 
-Status: Proposed for final review (knotrel/knotrel#224). Scope decisions Q1,
+Status: Accepted on 2026-11-29 (knotrel/knotrel#224). Scope decisions Q1,
 Q2 and Q4 approved by the maintainer on 2026-11-29. Issues:
 [#154](https://github.com/knotrel/knotrel/issues/154) (contracts),
 [#156](https://github.com/knotrel/knotrel/issues/156) (runtime),
