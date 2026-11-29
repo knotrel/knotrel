@@ -25,7 +25,7 @@ fn config() -> GraphConfig {
 fn identity() -> GraphIdentity {
     GraphIdentity {
         store_key: vec![0, 1, 2, 255],
-        tenant_id: "tenant-a".into(),
+        tenant_id: Some("tenant-a".into()),
         graph_id: "g-01".into(),
         metadata: BTreeMap::from([
             ("team".to_owned(), "routing".to_owned()),
@@ -146,7 +146,7 @@ fn round_trip_at_every_bound() {
         .collect();
     let identity = GraphIdentity {
         store_key: vec![0xAB; MAX_TEXT_BYTES],
-        tenant_id: long.clone(),
+        tenant_id: Some(long.clone()),
         graph_id: long.clone(),
         metadata,
     };
@@ -504,7 +504,7 @@ fn sources_that_break_the_rules_are_refused() {
         |h| h.progress.revision = "007".into(),
         |h| h.progress.revision = String::new(),
         |h| h.progress.source_position = Some("p".repeat(MAX_TEXT_BYTES + 1)),
-        |h| h.identity.tenant_id = "t".repeat(MAX_TEXT_BYTES + 1),
+        |h| h.identity.tenant_id = Some("t".repeat(MAX_TEXT_BYTES + 1)),
         |h| h.identity.store_key = vec![0; MAX_TEXT_BYTES + 1],
         |h| {
             h.identity.metadata.insert(String::new(), "v".into());
@@ -554,4 +554,25 @@ fn logical_image_refuses_invalid_records() {
     assert!(build(vec![node(1), node(2)], vec![edge(1, 2), edge(2, 1)]).is_err());
     assert!(build(vec![node(1)], vec![edge(1, 2)]).is_err());
     assert!(ImageCollector::new().into_image().is_err());
+}
+
+/// The local default tenant (no name) and a named tenant, even one called
+/// "default" or "", are distinct images with distinct bytes.
+#[test]
+fn local_default_tenant_is_distinct_from_any_named_tenant() {
+    let with_tenant = |tenant_id: Option<&str>| {
+        let identity = GraphIdentity {
+            tenant_id: tenant_id.map(str::to_owned),
+            graph_id: "default".into(),
+            ..GraphIdentity::default()
+        };
+        LogicalImage::new(identity, config(), progress(), [], []).unwrap()
+    };
+    let local = with_tenant(None);
+    let images = [with_tenant(Some("default")), with_tenant(Some(""))];
+    for named in &images {
+        assert_ne!(bytes_of(named), bytes_of(&local));
+        assert_eq!(round_trip(named), *named);
+    }
+    assert_eq!(round_trip(&local).header().identity.tenant_id, None);
 }

@@ -25,8 +25,11 @@ pub struct GraphIdentity {
     /// Opaque key under which the owner stores this graph's snapshots, at most
     /// [`MAX_TEXT_BYTES`] bytes.
     pub store_key: Vec<u8>,
-    /// Tenant ID, UTF-8, at most [`MAX_TEXT_BYTES`] bytes.
-    pub tenant_id: String,
+    /// Owning tenant: `None` for the runtime's local default tenant (which
+    /// has no name), or a named tenant's ID, UTF-8, at most
+    /// [`MAX_TEXT_BYTES`] bytes. Kept distinct so a named tenant can never be
+    /// confused with the local default one.
+    pub tenant_id: Option<String>,
     /// Graph ID, UTF-8, at most [`MAX_TEXT_BYTES`] bytes.
     pub graph_id: String,
     /// Bounded graph metadata: at most [`MAX_METADATA_ENTRIES`] entries, keys
@@ -307,7 +310,9 @@ pub(crate) fn validate_header(header: &ImageHeader) -> Result<(), Violation> {
     if identity.store_key.len() > MAX_TEXT_BYTES {
         return Err(Violation::TooLong("store key"));
     }
-    check_text("tenant ID", &identity.tenant_id)?;
+    if let Some(tenant_id) = &identity.tenant_id {
+        check_text("tenant ID", tenant_id)?;
+    }
     check_text("graph ID", &identity.graph_id)?;
     if identity.metadata.len() > MAX_METADATA_ENTRIES {
         return Err(Violation::TooLong("metadata"));

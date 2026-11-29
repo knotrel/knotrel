@@ -93,7 +93,7 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::GraphIdentity
 pub knotrel_storage::GraphIdentity::graph_id: alloc::string::String
 pub knotrel_storage::GraphIdentity::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
 pub knotrel_storage::GraphIdentity::store_key: alloc::vec::Vec<u8>
-pub knotrel_storage::GraphIdentity::tenant_id: alloc::string::String
+pub knotrel_storage::GraphIdentity::tenant_id: core::option::Option<alloc::string::String>
 pub struct knotrel_storage::ImageCollector { /* private fields */ }
 impl core::clone::Clone for knotrel_storage::ImageCollector
 impl core::default::Default for knotrel_storage::ImageCollector

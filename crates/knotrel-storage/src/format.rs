@@ -6,7 +6,7 @@
 //! | Part | Content |
 //! | --- | --- |
 //! | Header (16 bytes) | magic `KNRLSNAP`, format version `u16`, flags `u16` (none defined), CRC-32C of these 12 bytes `u32` |
-//! | Identity | store key (`u16` length + bytes), tenant ID and graph ID (`u16` length + UTF-8), metadata count `u16`, then key/value pairs (texts) in strictly ascending key order |
+//! | Identity | store key (`u16` length + bytes), tenant ID (optional text; absent for the local default tenant), graph ID (text), metadata count `u16`, then key/value pairs (texts) in strictly ascending key order |
 //! | Configuration | engine, authority, persistence (texts holding tokens), `max_nodes` and `max_edges` (optional `u64`), configuration flags `u8` (bit 0: topology lifecycle) |
 //! | Progress | generation `u64`, revision (text, canonical decimal), source ID, source epoch, source position (optional texts), delivery sequence `u64` |
 //! | Counts | node count `u64`, edge count `u64` |
@@ -156,7 +156,7 @@ pub fn encode<W: Write>(source: &mut dyn ImageSource, writer: W) -> Result<u64, 
 
     let identity = &header.identity;
     out.put_bytes(&identity.store_key)?;
-    out.put_bytes(identity.tenant_id.as_bytes())?;
+    out.put_opt_text(identity.tenant_id.as_deref())?;
     out.put_bytes(identity.graph_id.as_bytes())?;
     // Bounded by MAX_METADATA_ENTRIES, checked by validate_header.
     out.put_u16(identity.metadata.len() as u16)?;
@@ -419,7 +419,7 @@ pub fn decode<R: Read>(
     check_fixed_header(&fixed)?;
 
     let store_key = input.bytes(MAX_TEXT_BYTES)?;
-    let tenant_id = input.text(MAX_TEXT_BYTES)?;
+    let tenant_id = input.opt_text()?;
     let graph_id = input.text(MAX_TEXT_BYTES)?;
     let entries = usize::from(input.u16()?);
     if entries > MAX_METADATA_ENTRIES {
