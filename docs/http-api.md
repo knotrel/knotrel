@@ -288,8 +288,8 @@ the batch size check (see [Request validation order](#request-validation-order))
 
 ## Node and edge lifecycle (opt-in)
 
-Lifecycle support is available with `KNOTREL_ENGINE=compact-bfs` and, from 1.1
-(unreleased), with the experimental `cluster-forest`; with `ett` or `hdt` the
+Lifecycle support is available with `KNOTREL_ENGINE=compact-bfs` and, from 1.1,
+with the experimental `cluster-forest`; with `ett` or `hdt` the
 server refuses to start (their lifecycle support is deferred), and no engine is
 substituted.
 
@@ -842,7 +842,7 @@ its listener. There is no file loader or runtime reload in this version.
 | --- | --- | --- |
 | `KNOTREL_ADDR` | IP socket address, such as `127.0.0.1:8080` or `[::1]:8080`; non-loopback requires `KNOTREL_ALLOW_NON_LOOPBACK=true` | `127.0.0.1:8080` |
 | `KNOTREL_ALLOW_NON_LOOPBACK` | Exactly `true` or `false` | `false` |
-| `KNOTREL_ENGINE` | Exactly `compact-bfs`, `ett`, `hdt` or `cluster-forest` (new in 1.1, unreleased) | `compact-bfs` |
+| `KNOTREL_ENGINE` | Exactly `compact-bfs`, `ett`, `hdt` or `cluster-forest` (new in 1.1) | `compact-bfs` |
 | `KNOTREL_MODE` | Exactly `standalone`, `source_managed` or `source-managed`; `source-managed` is an accepted, stable alternative spelling of `source_managed` | `standalone` |
 | `KNOTREL_MAX_IMPORT_BODY_BYTES` | ASCII decimal integer from 1 through 536870912 (512 MiB) | `67108864` (64 MiB) |
 | `KNOTREL_DEDUP_WINDOW_SIZE` | ASCII decimal integer from 1 through 1000000 | `10000` |
@@ -882,7 +882,7 @@ replacement search. It is not HDT, and it has no polylogarithmic update guarante
 `hdt` opts into experimental `HdtGraph`, adding edge levels and promotions with
 O(log² N) amortized edge updates over a history reaching N vertices. It uses more
 memory, O(E + V log V), and a single cut can still be expensive.
-`cluster-forest` (new in 1.1, unreleased) opts into the experimental cluster
+`cluster-forest` (new in 1.1) opts into the experimental cluster
 forest of [ADR 0014](architecture/0014-cluster-forest-backend.md): edge levels,
 clusters stored only where an edge of their level lies inside them, queries by
 walking to the roots. Its O(log² N) amortized update bound is this project's
@@ -962,8 +962,8 @@ non-decimal, whitespace-padded and out-of-range values fail before binding.
 `GET /v1/info` includes `max_nodes` and `max_edges`, each an integer or `null`:
 the **configured** ceilings. These settings cannot be overridden in operation
 requests or changed at runtime. The ceilings **enforced** are the configured
-ones for every engine except the experimental `cluster-forest` (from 1.1,
-unreleased), which also applies its own capacity: 2²⁸ nodes and 2²⁸ edges, or
+ones for every engine except the experimental `cluster-forest` (from 1.1),
+which also applies its own capacity: 2²⁸ nodes and 2²⁸ edges, or
 2²⁷ − 512 nodes with lifecycle support. A rejection's `message` names the
 enforced ceiling, which can then differ from `/v1/info`: for example
 `node limit exceeded: 134217216` on `/v1/operations` and `/v1/batch`, and

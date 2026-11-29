@@ -1,7 +1,8 @@
 # Experimental cluster forest backend (CF1 design)
 
-Status: Accepted, revision 4 (2026-11-24; roadmap v1.1.0, item CF1). Awaiting
-maintainer approval. No code exists yet; CF2 starts only after approval.
+Status: Accepted, revision 4 (2026-11-24; roadmap v1.1.0, item CF1).
+Implemented in CF2–CF4 (#150) and released as an experimental, opt-in engine
+in v1.1.0.
 
 Extends ADR 0007 (startup engine configuration) and follows the pattern of ADR
 0008 (experimental HDT): a new opt-in backend behind `ConnectivityGraph`,
