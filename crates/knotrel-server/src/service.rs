@@ -3810,6 +3810,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn import_on_a_failed_graph_is_refused_under_the_lock_and_counted_once() {
+        let config = crate::ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_metrics_enabled(true);
+        let service =
+            Service::with_config(ConnectivityGraph::default(), 2, Lifecycle::ready(), &config);
+        let telemetry = Arc::clone(service.telemetry().unwrap());
+        let instance_id = service.instance_id().to_string();
+        // The failure mark is under the lock only: the body is read and the
+        // candidate built, then publication is refused.
+        service.graph.set_failure_mark_for_test();
+        let body = format!(
+            r#"{{"mode":"create_only","instance_id":"{instance_id}","graph_id":"default","source_id":"s","source_epoch":"e","source_position":"p","feeder_session_id":"f","feeder_epoch":1,"nodes":["1"],"edges":[]}}"#
+        );
+        let permit = service.acquire_import_permit().unwrap();
+        let result = service
+            .import(permit, axum::body::Bytes::from(body), None)
+            .await;
+        assert_eq!(result.unwrap_err(), FeederError::Unavailable);
+        assert_eq!(telemetry.rejected_count(Rejection::Unavailable), 1);
+        assert!(service.is_unavailable());
+        // The initial-load readiness word does not stay `loading`.
+        assert_eq!(
+            service.published_readiness().status,
+            SyncStatus::Uninitialized
+        );
+        // The import permit was released.
+        assert!(service.acquire_import_permit().is_ok());
+    }
+
+    #[tokio::test]
     async fn disabled_metrics_create_no_service_telemetry() {
         let service = Service::new(ConnectivityGraph::default(), 1, Lifecycle::ready());
         assert!(service.telemetry().is_none());
