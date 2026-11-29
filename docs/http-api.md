@@ -953,6 +953,16 @@ not bind the configured address: the caller owns its listener. The original
 default limits. Direct core callers use `ConnectivityGraph::new(EngineConfig)`;
 the core never loads server configuration or reads the environment.
 
+### Startup configuration planned for v1.3.0
+
+**Not implemented in this release.** Planned by
+[ADR 0016](architecture/0016-authority-snapshots-and-restore.md) (decision Q5);
+the variable is added to the table above when it ships.
+
+| Variable | Planned value | Planned default |
+| --- | --- | --- |
+| `KNOTREL_SNAPSHOT_DIR` | Directory that holds the snapshots of the default graph. Accepted only with `KNOTREL_MODE=source-managed` (snapshots require external authority); with `standalone` startup fails. Snapshots are taken on demand, not on a schedule. After a restore the graph stays unready until the feeder's barrier succeeds | Absent: persistence `none`, today's behavior |
+
 ## Graph capacity errors
 
 `KNOTREL_MAX_NODES` and `KNOTREL_MAX_EDGES` optionally set per-instance ceilings
@@ -1522,3 +1532,20 @@ Because Knotrel maintains volatile, in-memory graph state without local persiste
   ./scripts/measure-e2e.sh --release --runs 3 medium
   ```
   Individual measurement reports are retained with timestamps in `target/measurements/` without overwriting prior evidence.
+
+## Graph resources planned for v1.3.0
+
+**Not implemented in this release.** Planned by
+[ADR 0015](architecture/0015-graph-runtime-and-registry.md) and
+[#155](https://github.com/knotrel/knotrel/issues/155). The routes, schemas and
+error codes are added to `docs/openapi.yaml` and to this page together with the
+implementation; this section records only what is already decided.
+
+- **Graph ID format (decision Q6):** the prefix `g_` followed by a lowercase,
+  hyphenated UUID v4, for example `g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90`.
+  The server generates it; clients cannot choose it and must treat it as an
+  opaque identifier (no parsing, no ordering). The OpenAPI schema of the new
+  routes records the same format.
+- **Existing routes:** keep their documented meaning and act on an internal
+  default graph ([ADR 0015](architecture/0015-graph-runtime-and-registry.md),
+  decision Q1). New per-graph routes are additive.

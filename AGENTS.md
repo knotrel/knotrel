@@ -149,6 +149,30 @@ Maintainer decision of 2026-11-29 (knotrel#182):
   `^(build|chore|ci|docs|feat|fix|perf|refactor|revert|style|test)(\([a-z0-9_./-]+\))?!?: .+$`
   Examples: `feat(core): add pruning`, `fix(server): handle zero capacity`, `chore: update dependencies`.
 
+## Architecture decision records
+
+Maintainer decision of 2026-11-29 (knotrel#224). ADRs live in
+`docs/architecture/NNNN-short-title.md`, numbered in sequence.
+
+- **One decision per ADR.** Each ADR covers one choice that can be reviewed,
+  accepted or superseded independently. Split a design that bundles several
+  choices into several short ADRs that link each other.
+- **Four sections only:** Context, Decision, Alternatives considered,
+  Consequences. Keep it short; the status line names the issue and the PR and
+  marks which decisions the maintainer has approved, with the date.
+- **Operational details go to their natural source**, and the ADR links them
+  instead of repeating them: wire formats, identifiers and routes in the API
+  contract (`docs/http-api.md`, `docs/openapi.yaml`); `KNOTREL_*` variables in
+  the configuration guide (`docs/http-api.md#startup-configuration-and-engine-selection`);
+  crate and API stability in `docs/stability.md`; work packages, sequencing and
+  dependencies in the development plan (the issues and
+  https://github.com/knotrel/knotrel/issues/183); measurement plans and results
+  in knotrel-benchmarks. Mark anything not yet implemented as planned.
+- **Implementation details open for review** belong to the issue of the work
+  package that settles them, not to the ADR.
+- Never rewrite an accepted ADR's decision: supersede it with a new ADR and
+  link both ways.
+
 ## Planning
 
 Track future work in GitHub issues with a version label and priority label. https://github.com/knotrel/knotrel/issues/183 records coverage and dependencies. Do not create a parallel planning file; retain historical measurement provenance unchanged. Feature issues follow the [Definition of Done](CONTRIBUTING.md#definition-of-done-for-feature-issues).

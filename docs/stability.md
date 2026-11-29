@@ -171,6 +171,18 @@ may change from `true` to `false` in a minor release when the engine is
 promoted, which the release notes and this page record, and never from
 `false` to `true` for an existing engine.
 
+## Planned crates (v1.3.0, unreleased)
+
+**Not published yet.** `knotrel-runtime`
+([ADR 0015](architecture/0015-graph-runtime-and-registry.md)) and
+`knotrel-storage` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md))
+are planned for v1.3.0. Their whole public API will be classified
+**Experimental** (decision Q7 of 2026-11-29) and will get its own
+`## Rust:` table here and entries in the classification file when the crates
+exist. Stability is re-evaluated after experience with WAL and bounded
+residency (v1.4.0); promoting any item to Stable requires an explicit
+maintainer decision recorded on this page.
+
 ## Reclassified from Stable to Experimental
 
 **Clearly marked list (decision 8 of 2026-11-22).** These items were covered
