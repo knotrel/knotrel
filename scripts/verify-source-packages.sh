@@ -3,10 +3,11 @@
 set -euo pipefail
 
 # verify-source-packages.sh
-# Packages knotrel-core, knotrel-runtime and knotrel-server into .crate archives,
-# extracts them into an isolated temporary directory outside the workspace,
-# verifies license integrity, patches the server's dependencies to the extracted
-# core and runtime, and validates offline buildability.
+# Packages knotrel-core, knotrel-runtime, knotrel-server and knotrel-storage
+# into .crate archives, extracts them into an isolated temporary directory
+# outside the workspace, verifies license integrity, patches the server's
+# dependencies to the extracted core and runtime, and validates offline
+# buildability (knotrel-storage has no dependencies and builds on its own).
 # Supports dynamic version detection from Cargo metadata or an explicit version argument.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -64,8 +65,9 @@ cargo package --workspace --offline --allow-dirty
 CORE_CRATE="target/package/knotrel-core-${VERSION}.crate"
 RUNTIME_CRATE="target/package/knotrel-runtime-${VERSION}.crate"
 SERVER_CRATE="target/package/knotrel-server-${VERSION}.crate"
+STORAGE_CRATE="target/package/knotrel-storage-${VERSION}.crate"
 
-for crate_file in "$CORE_CRATE" "$RUNTIME_CRATE" "$SERVER_CRATE"; do
+for crate_file in "$CORE_CRATE" "$RUNTIME_CRATE" "$SERVER_CRATE" "$STORAGE_CRATE"; do
     if [[ ! -f "$crate_file" ]]; then
         echo "ERROR: Expected $crate_file does not exist." >&2
         exit 1
@@ -74,8 +76,8 @@ done
 
 # Reject unexpected/stale crate files in target/package
 CRATE_COUNT="$(find target/package -maxdepth 1 -name '*.crate' | wc -l | tr -d ' ')"
-if [[ "$CRATE_COUNT" -ne 3 ]]; then
-    echo "ERROR: Unexpected number of .crate archives in target/package (expected 3, found $CRATE_COUNT)." >&2
+if [[ "$CRATE_COUNT" -ne 4 ]]; then
+    echo "ERROR: Unexpected number of .crate archives in target/package (expected 4, found $CRATE_COUNT)." >&2
     exit 1
 fi
 
@@ -92,18 +94,20 @@ echo "=== 6. Extracting source archives ==="
 tar -xzf "$CORE_CRATE" -C "$TMP_DIR"
 tar -xzf "$RUNTIME_CRATE" -C "$TMP_DIR"
 tar -xzf "$SERVER_CRATE" -C "$TMP_DIR"
+tar -xzf "$STORAGE_CRATE" -C "$TMP_DIR"
 
 EXTRACTED_CORE="$TMP_DIR/knotrel-core-${VERSION}"
 EXTRACTED_RUNTIME="$TMP_DIR/knotrel-runtime-${VERSION}"
 EXTRACTED_SERVER="$TMP_DIR/knotrel-server-${VERSION}"
+EXTRACTED_STORAGE="$TMP_DIR/knotrel-storage-${VERSION}"
 
-if [[ ! -d "$EXTRACTED_CORE" || ! -d "$EXTRACTED_RUNTIME" || ! -d "$EXTRACTED_SERVER" ]]; then
+if [[ ! -d "$EXTRACTED_CORE" || ! -d "$EXTRACTED_RUNTIME" || ! -d "$EXTRACTED_SERVER" || ! -d "$EXTRACTED_STORAGE" ]]; then
     echo "ERROR: Failed to find extracted directories in $TMP_DIR." >&2
     exit 1
 fi
 
 echo "=== 7. Verifying licenses in extracted packages ==="
-for extracted in "$EXTRACTED_CORE" "$EXTRACTED_RUNTIME" "$EXTRACTED_SERVER"; do
+for extracted in "$EXTRACTED_CORE" "$EXTRACTED_RUNTIME" "$EXTRACTED_SERVER" "$EXTRACTED_STORAGE"; do
     name="$(basename "$extracted")"
     if [[ ! -f "$extracted/LICENSE.md" ]]; then
         echo "ERROR: LICENSE.md missing from $name archive." >&2
@@ -180,6 +184,13 @@ print('Confirmed: knotrel-runtime resolved exactly and exclusively from the isol
 echo "=== 10. Building extracted knotrel-server against extracted core and runtime ==="
 (
     cd "$EXTRACTED_SERVER"
+    cargo check --offline --locked
+    cargo test --offline --locked --no-run
+)
+
+echo "=== 11. Building extracted knotrel-storage (no dependencies) ==="
+(
+    cd "$EXTRACTED_STORAGE"
     cargo check --offline --locked
     cargo test --offline --locked --no-run
 )
