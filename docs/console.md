@@ -15,9 +15,9 @@ Insight:
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
 
-> **Status: released (1.1.0, 2026-11-25)**, together with server 1.1.0.
-> Image `ghcr.io/knotrel/knotrel-console:1.1.0`; archive on the
-> [GitHub Release v1.1.0](https://github.com/knotrel/knotrel/releases/tag/v1.1.0).
+> **Status: released (1.2.0, 2026-11-29)**, together with server 1.2.0.
+> Image `ghcr.io/knotrel/knotrel-console:1.2.0`; archive on the
+> [GitHub Release v1.2.0](https://github.com/knotrel/knotrel/releases/tag/v1.2.0).
 
 The console is a static React application, released as its own artifacts
 (never inside the Rust crates or binary) and distributed in two forms:
@@ -41,7 +41,7 @@ deployment wants to pay.
 | Flag | What it unlocks in the console | Cost when on | Off (default) |
 | --- | --- | --- | --- |
 | `KNOTREL_INSPECTION=true` | Browser: lists of nodes and edges, node detail, incident edges | Up to about 20 bytes per node and a few percent slower node creation (measured: 2–5 %) | No cost. The browser explains how to turn it on; queries and operations still work. |
-| `KNOTREL_TOPOLOGY_LIFECYCLE=true` | Active/inactive nodes, enabled/disabled edges, removal, the related filters | Roughly twice the graph memory; `compact-bfs` (and `cluster-forest` from 1.1, unreleased) | Every node is active and every edge effective; those actions are hidden. |
+| `KNOTREL_TOPOLOGY_LIFECYCLE=true` | Active/inactive nodes, enabled/disabled edges, removal, the related filters | Roughly twice the graph memory; `compact-bfs` (and `cluster-forest` from 1.1) | Every node is active and every edge effective; those actions are hidden. |
 | `KNOTREL_METRICS_ENABLED=true` | Performance page, feeder lease on the Synchronization page | Exposes `/metrics` (no authentication, like every route) | The pages say metrics are disabled. |
 
 Incident edges and the edge list also need the `compact-bfs` engine (the
@@ -84,7 +84,7 @@ image (or an image built with
 docker run --rm -p 127.0.0.1:7380:8080 \
   -e KNOTREL_CONSOLE_UPSTREAM=http://host.docker.internal:8080 \
   --read-only --tmpfs /tmp --cap-drop ALL \
-  ghcr.io/knotrel/knotrel-console:1.1.0
+  ghcr.io/knotrel/knotrel-console:1.2.0
 ```
 
 The server must be reachable from the container. A server bound to the host's
@@ -367,14 +367,20 @@ verified on 2026-11-25 against the server built from the release branch
 (version 1.1.0) and against the published server v1.0.0 (release asset for
 macOS arm64, checksum verified): browser tests, Chromium and Firefox, 28 of
 28 against each server. Server 0.9 was not tested again with console 1.1, so
-it is outside the 1.1 range; console 1.0 keeps its range.
+it is outside the 1.1 range; console 1.0 keeps its range. Console 1.2.0 was
+verified on 2026-11-29 against the server built from the release branch
+(version 1.2.0 in `knotrel_build_info`) and against the published server
+v1.1.0 (release asset for macOS arm64, checksum verified): browser tests,
+Chromium and Firefox, 28 of 28 against each server. Server 1.0 was not tested
+again with console 1.2, so it is outside the 1.2 range; console 1.1 keeps its
+range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
 
 The console declares the server versions it supports in
 `console/package.json` (`knotrel.supportedServer`, currently
-`>=1.0.0 <1.2.0`): servers 1.0.x and 1.1.x, the same and the previous
+`>=1.1.0 <1.3.0`): servers 1.1.x and 1.2.x, the same and the previous
 minor. The range is read with npm (node-semver) rules, under which it admits
 no prerelease.
 It also records the SHA-256 of the `docs/openapi.yaml` revision it was

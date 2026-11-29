@@ -17,12 +17,14 @@ Add or remove connections, take nodes offline and restore them, then check
 whether two endpoints remain connected. Use it as a Rust library or an HTTP
 service alongside your existing database.
 
-**Latest release: [v1.1.0](https://github.com/knotrel/knotrel/releases/tag/v1.1.0)**
+**Latest release: [v1.2.0](https://github.com/knotrel/knotrel/releases/tag/v1.2.0)**
 (stable contract: the public Rust API, the `/v1` HTTP API and feeder protocol,
 the stable variables and metrics follow the [compatibility
 policy](docs/compatibility.md) for the whole 1.x series). Node/edge lifecycle
 is opt-in and supported on `compact-bfs` (and, since 1.1, on the
-experimental `cluster-forest`).
+experimental `cluster-forest`). v1.2.0 makes `connected` queries of the
+default `compact-bfs` engine much faster on most graphs
+([release notes](docs/releases/v1.2.0-release-notes.md)).
 
 ## Architecture
 
@@ -51,8 +53,8 @@ Take A offline: B keeps the endpoints connected. Take B offline too: the
 connection is lost. Restore A: the connection returns without recreating its
 configured edges.
 
-Download and extract the **v1.1.0** server for your platform from the
-[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.1.0),
+Download and extract the **v1.2.0** server for your platform from the
+[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.2.0),
 [verify its checksum](#installing-a-release), and clone this repository for the
 example. With Python 3.9 or newer, run from the repository root:
 
@@ -105,7 +107,7 @@ persistent graph storage, directed reachability or electrical simulation.
 
 ```toml
 [dependencies]
-knotrel-core = "1.1"
+knotrel-core = "1.2"
 ```
 
 ```rust
@@ -208,7 +210,7 @@ regression qualification, engine/competitor comparisons and algorithm
 experiments, each labelled with the version and host it actually measured.
 [Performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) summarizes, for
 users, the comparison of the current release with the previous qualified
-release (v1.1.0 against v1.0.0), with its limits, and the
+release (v1.2.0 against v1.1.0), with its limits, and the
 [performance site](https://knotrel.github.io/knotrel-benchmarks/) publishes
 the release reports from 1.0.0. Earlier comparisons are
 kept separately in the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md);
@@ -266,6 +268,19 @@ engines is claimed
 ([release notes](docs/releases/v1.1.0-release-notes.md#performance-qualification),
 [performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md),
 [Choosing an engine](docs/choosing-an-engine.md)).
+v1.2.0 was measured against v1.1.0 on its candidate `96c0689`, whose release
+code it ships: its qualification is **accepted with exceptions**. No deciding
+result is a regression. `connected` queries of `compact-bfs` take 97–99.8 %
+less time on large random graphs, and server p99 under concurrent reads drops
+from tens or hundreds of milliseconds to a few. Updates cost up to about 6 %
+more. Four single-thread long-path query results are inconclusive and eleven
+are timer-limited, accepted with disclosure; feeder catch-up under query load
+with the experimental `KNOTREL_MAX_CONCURRENT_QUERIES=4` fails Q3 at 16
+clients (48.9 % against 50 %), while the default configuration, the
+recommended one, meets the thresholds
+([release notes](docs/releases/v1.2.0-release-notes.md#performance-qualification),
+[campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.2.0-qualification.html),
+[performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md)).
 
 ## Installing a release
 
@@ -280,28 +295,28 @@ the SHA-256 checksum before running.
 
 ```sh
 # Verify checksum on Linux:
-sha256sum -c knotrel-server-v1.1.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c knotrel-server-v1.2.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 # Or on macOS:
-# shasum -a 256 -c knotrel-server-v1.1.0-aarch64-apple-darwin.tar.gz.sha256
+# shasum -a 256 -c knotrel-server-v1.2.0-aarch64-apple-darwin.tar.gz.sha256
 
 # Extract and start on Linux (x86_64):
-tar -xzf knotrel-server-v1.1.0-x86_64-unknown-linux-gnu.tar.gz
-cd knotrel-server-v1.1.0-x86_64-unknown-linux-gnu
+tar -xzf knotrel-server-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
+cd knotrel-server-v1.2.0-x86_64-unknown-linux-gnu
 ./knotrel-server
 
 # Or on macOS (Apple Silicon):
-# tar -xzf knotrel-server-v1.1.0-aarch64-apple-darwin.tar.gz
-# cd knotrel-server-v1.1.0-aarch64-apple-darwin
+# tar -xzf knotrel-server-v1.2.0-aarch64-apple-darwin.tar.gz
+# cd knotrel-server-v1.2.0-aarch64-apple-darwin
 # ./knotrel-server
 ```
 
 On Windows (PowerShell):
 ```powershell
 # Compare the displayed hash with the downloaded .sha256 file before extracting.
-Get-FileHash -Algorithm SHA256 knotrel-server-v1.1.0-x86_64-pc-windows-msvc.zip
-Get-Content knotrel-server-v1.1.0-x86_64-pc-windows-msvc.zip.sha256
-Expand-Archive knotrel-server-v1.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
-cd knotrel-server-v1.1.0-x86_64-pc-windows-msvc
+Get-FileHash -Algorithm SHA256 knotrel-server-v1.2.0-x86_64-pc-windows-msvc.zip
+Get-Content knotrel-server-v1.2.0-x86_64-pc-windows-msvc.zip.sha256
+Expand-Archive knotrel-server-v1.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+cd knotrel-server-v1.2.0-x86_64-pc-windows-msvc
 .\knotrel-server.exe
 ```
 
@@ -319,6 +334,7 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | `KNOTREL_MODE` | `standalone` | `standalone` or `source_managed` (alternative spelling `source-managed`); the latter requires an external feeder |
 | `KNOTREL_ENGINE` | `compact-bfs` | `compact-bfs`, experimental `ett` or `hdt` (or `cluster-forest`, since 1.1); see [Choosing an engine](docs/choosing-an-engine.md) |
 | `KNOTREL_MAX_PENDING_JOBS` | `32` | Positive limit on queued plus running graph jobs |
+| `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (new in 1.2): bounds how many all-query requests run at once, to leave CPU to a feeder catching up; the default (unset) is the recommended configuration ([bounded query concurrency](docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | `4` | Source-managed mode: admission permits reserved for feeder events, barriers and gaps, which queries never use (since v0.9.0) |
 | `KNOTREL_MAX_NODES` | `100000` | Maximum registered nodes; zero allowed; `unlimited` opts out |
 | `KNOTREL_MAX_EDGES` | `500000` | Maximum live edges (registered edges with lifecycle support); zero allowed; `unlimited` opts out |
@@ -326,7 +342,7 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | `KNOTREL_INSPECTION` | `false` | `true` enables the read-only inspection routes (`GET /v1/nodes`, `/v1/nodes/{node}`, `/v1/nodes/{node}/edges`, `/v1/edges`) used by the console's data browser; since v0.8.0; see [Inspection](docs/http-api.md#inspection-opt-in) |
 | `RUST_LOG` | `info` | Logging filter |
 
-The table lists the common variables. The server reads 17 `KNOTREL_*`
+The table lists the common variables. The server reads 18 `KNOTREL_*`
 variables; the complete list, with limits such as timeouts, connection and
 body bounds and the deduplication window, is in
 [Startup configuration](docs/http-api.md#startup-configuration-and-engine-selection).
@@ -384,7 +400,7 @@ metrics. See [the console documentation](docs/console.md).
 - [Threat model](docs/threat-model.md) (since v1.0.0): threats per trust boundary for the supported exposure, each mitigation with the test that validates it, and residual risks. Vulnerability reporting: [SECURITY.md](SECURITY.md).
 - [Reproducible release builds](docs/releases/reproducible-build.md) (since v1.0.0): how to rebuild a release binary from its tag and compare it, Linux and macOS only.
 - [Architecture decisions](docs/architecture/0001-foundation.md): contracts, costs and scope, starting with ADR 0001.
-- [v1.1.0 release notes](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
+- [v1.2.0 release notes](docs/releases/v1.2.0-release-notes.md), [v1.1.0](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
 - [v0.2.0](docs/releases/v0.2.0-release-notes.md) and [v0.1.0](docs/releases/v0.1.0-release-notes.md) release notes, and the [v0.1.0 scope](docs/releases/v0.1.0-scope.md).
 - [Release procedure](docs/releases/release-procedure.md): verification, packaging and authorized publication.
 - [Contributing](CONTRIBUTING.md): quality and documentation requirements.
