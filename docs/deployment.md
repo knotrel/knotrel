@@ -321,8 +321,8 @@ examples/gateway/smoke-test.sh   # the checks below; also run by the gateway CI 
 
   | Credential | Allowed by the gateway | Roles forwarded to Knotrel |
   | --- | --- | --- |
-  | operator | console UI, `/v1/*` except the feeder routes, `/metrics`, probes | `read,inspect,mutate,metrics,probe` |
-  | feeder | `/v1/feeder/*`, probes | `feeder-control,feeder-data,import,probe` |
+  | operator | console UI, `/v1/*` except the feeder routes, `/metrics`, probes | `read,inspect,mutate,metrics,probe`, tenant `example` |
+  | feeder | `/v1/feeder/*`, probes | `feeder-control,feeder-data,import,probe`, no tenant |
 
   A credential cannot use the other's routes. Behind the gateway the console
   still applies its own route allowlist and `Host`/`Origin` checks.
@@ -340,14 +340,18 @@ examples/gateway/smoke-test.sh   # the checks below; also run by the gateway CI 
   be refused) never reach Knotrel on the API, mutation, probe and metrics
   routes; another reserved header fails closed (401 from Knotrel); inside the
   namespace Knotrel refuses the feeder's identity on `/v1/info` (403) and a
-  probe without identity (401). A second phase restarts Knotrel with
+  probe without identity (401). Through the console: the operator's identity
+  reaches Knotrel (statistics and the graph list answer 200), forged client
+  identity values are overwritten, and another reserved header is dropped by
+  the console instead of reaching Knotrel. A second phase restarts Knotrel with
   `KNOTREL_EXAMPLE_AUTH=none` and checks that identity headers are ignored and
   that the console API works through the gateway. Credentials are passed to
   curl in files, not on its command line.
-- **Console with gateway identity:** the console forwards no identity headers
-  in this release ([#226](https://github.com/knotrel/knotrel/issues/226)), so
-  with `KNOTREL_AUTH=gateway-identity` its UI loads but its API calls get 401.
-  Start the example with `KNOTREL_EXAMPLE_AUTH=none` to use the console.
+- **Console with gateway identity** (unreleased, [#226](https://github.com/knotrel/knotrel/issues/226)):
+  the gateway overwrites the identity headers on the console location too, and
+  the console relays exactly those three to Knotrel. The console listens on
+  loopback inside the shared namespace, so only the gateway reaches it
+  ([console requirements](console.md#gateway-verified-identity)).
 - **Limit of the example:** HTTP Basic with static files is an example, not a
   recommendation: use the organization's identity provider at the gateway.
 
@@ -367,7 +371,9 @@ are therefore mandatory, and the startup log repeats them:
 1. **The gateway overwrites every identity header on every request it
    forwards**, on every route, probes and the console included, whether or
    not the client sent one. Setting the headers only after a successful login,
-   or appending them, lets a client forge an identity. With nginx,
+   or appending them, lets a client forge an identity. The console location
+   counts: the console relays the three headers it receives to Knotrel
+   ([console](console.md#gateway-verified-identity)). With nginx,
    `proxy_set_header` replaces the client's value (an empty value removes the
    header); remember that nginx inherits `proxy_set_header` only into
    locations that set none, so include the identity headers in every
@@ -375,7 +381,8 @@ are therefore mandatory, and the startup log repeats them:
 2. **The listener is reachable only from trusted peers, in practice the
    gateway**: loopback in a network namespace shared only with the gateway
    (as in the example) or a network policy that admits only the gateway. A process that connects directly can send
-   any identity.
+   any identity. The same holds for the console container's listener, since
+   the console relays identity headers.
 
 Knotrel adds two safeguards that do not replace the conditions: any
 `X-Knotrel-Auth-*` header sent twice, any unknown header with that prefix and
@@ -395,10 +402,14 @@ map $remote_user $knotrel_auth_roles {
     operator "read,inspect,mutate,metrics,probe";
     feeder   "feeder-control,feeder-data,import,probe";
 }
-# in every location that proxies to Knotrel:
+map $remote_user $knotrel_auth_tenant {
+    default  "";                                        # no tenant: no graph resources
+    operator "example";
+}
+# in every location that proxies to Knotrel or to the console:
 proxy_set_header X-Knotrel-Auth-Subject $remote_user;
 proxy_set_header X-Knotrel-Auth-Roles   $knotrel_auth_roles;
-proxy_set_header X-Knotrel-Auth-Tenant  "";
+proxy_set_header X-Knotrel-Auth-Tenant  $knotrel_auth_tenant;
 ```
 
 - **Roles** grant exactly one action each: `probe`, `metrics`, `read`,

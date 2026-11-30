@@ -12,10 +12,10 @@
 #
 # Knotrel trusts the identity the gateway forwards (KNOTREL_AUTH=gateway-identity).
 # Both trust conditions hold here: the gateway overwrites the X-Knotrel-Auth-*
-# headers on every request (identity-headers.conf), and only processes in this
-# shared namespace can reach Knotrel's loopback listener. The console does not
-# forward identities yet (knotrel/knotrel#226): its API calls get 401. To use
-# the console with this example, start it with KNOTREL_EXAMPLE_AUTH=none.
+# headers on every request, the console's included (identity-headers.conf), and
+# only processes in this shared namespace can reach Knotrel's and the console's
+# loopback listeners. The console relays exactly the three identity headers to
+# Knotrel, so its API calls carry the operator's identity.
 name: knotrel-gateway-example
 
 services:

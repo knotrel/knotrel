@@ -21,7 +21,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   event_failed: 'A feeder event failed.',
   fenced_feeder_session: 'A newer feeder session holds the lease.',
   forbidden:
-    'The gateway identity lacks the role this request needs. Nothing was changed; ask the gateway administrator for the role.',
+    'Your gateway identity is not allowed to do this: it lacks the role this request needs (graph resources also need a tenant). Nothing was changed; ask the gateway administrator for the role.',
   generation_exhausted: 'The generation counter is exhausted; restart the server.',
   graph_already_initialized: 'The graph already has a published baseline.',
   graph_desynchronized: 'The graph is desynchronized; only a replacement import can recover it.',
@@ -69,7 +69,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   topology_lifecycle_disabled:
     'Node and edge lifecycle support is disabled on this server (KNOTREL_TOPOLOGY_LIFECYCLE).',
   unauthenticated:
-    'The server requires a gateway-verified identity (KNOTREL_AUTH=gateway-identity); the console does not forward one in this release.',
+    'The server requires a gateway-verified identity (KNOTREL_AUTH=gateway-identity) and this request carried none, or an invalid one. Open the console through the authenticating gateway, which must set the X-Knotrel-Auth-* headers on every request it forwards.',
   unavailable: 'The graph worker is unavailable; the server must be restarted.',
   uninitialized: 'The server is not initialized.',
   unknown_edge: 'The edge is not registered.',
@@ -82,6 +82,17 @@ export function explainServerError(error: ServerError): string {
   return isKnownErrorCode(error.code)
     ? EXPLANATIONS[error.code]
     : `Undocumented error code "${error.code}"; this console may be older than the server.`;
+}
+
+/** Authentication outcome of a failure: 401 `unauthenticated` or 403 `forbidden`. */
+export type AuthProblem = 'unauthenticated' | 'forbidden';
+
+/** Returns the authentication problem a failure reports, if any. */
+export function authProblem(failure: Failure): AuthProblem | undefined {
+  if (failure.kind !== 'server-error') return undefined;
+  if (failure.status === 401 && failure.error.code === 'unauthenticated') return 'unauthenticated';
+  if (failure.status === 403 && failure.error.code === 'forbidden') return 'forbidden';
+  return undefined;
 }
 
 /** A displayable summary of a failure. */
@@ -123,7 +134,12 @@ export function summarizeFailure(failure: Failure): FailureSummary {
       };
     case 'server-error':
       return {
-        title: `Server error ${failure.status}`,
+        title:
+          authProblem(failure) === 'unauthenticated'
+            ? 'Not authenticated (401)'
+            : authProblem(failure) === 'forbidden'
+              ? 'Not allowed (403)'
+              : `Server error ${failure.status}`,
         detail: explainServerError(failure.error),
         serverMessage: failure.error.message,
         code: failure.error.code,

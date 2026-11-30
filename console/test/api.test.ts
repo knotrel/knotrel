@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiClient, type Transport } from '../src/api/client';
 import {
   DecodeError,
+  decodeGraphPage,
+  decodeGraphResource,
   decodeHealth,
   decodeInfo,
   decodeOperationOutcome,
@@ -27,7 +29,7 @@ import {
   parseLosslessJson,
 } from '../src/api/lossless-json';
 import { compareDecimal, isEmptyMetadata, readVersionMetadata } from '../src/api/metadata';
-import { ERROR_CODES, SYNC_STATUSES } from '../src/api/wire';
+import { ERROR_CODES, GRAPH_MODES, GRAPH_STATUSES, SYNC_STATUSES } from '../src/api/wire';
 import { EMPTY_METADATA } from './helpers';
 
 const U64_MAX = '18446744073709551615';
@@ -235,6 +237,113 @@ describe('decoders', () => {
   });
 });
 
+const GRAPH_ID = 'g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90';
+const GRAPH_JSON = {
+  id: GRAPH_ID,
+  object: 'graph',
+  tenant: 'acme',
+  created_at: '2026-11-30T10:15:00Z',
+  revision: '18446744073709551616',
+  engine: 'compact-bfs',
+  mode: 'standalone',
+  status: 'active',
+  name: 'billing',
+  description: '<b>not html</b>',
+  environment: 'staging',
+  metadata: { team: 'payments', 'cost.center': '42' },
+  future_field: true,
+};
+const graphText = (patch: Record<string, unknown> = {}) =>
+  JSON.stringify({ ...GRAPH_JSON, ...patch });
+
+describe('graph resource decoders', () => {
+  it('decodes a full graph resource exactly', () => {
+    expect(decodeGraphResource(parseLosslessJson(graphText()))).toEqual({
+      id: GRAPH_ID,
+      tenant: 'acme',
+      createdAt: '2026-11-30T10:15:00Z',
+      revision: '18446744073709551616',
+      engine: 'compact-bfs',
+      mode: 'standalone',
+      status: 'active',
+      name: 'billing',
+      description: '<b>not html</b>',
+      environment: 'staging',
+      metadata: [
+        ['team', 'payments'],
+        ['cost.center', '42'],
+      ],
+    });
+  });
+
+  it('accepts null descriptive fields, engine, mode and tenant', () => {
+    const graph = decodeGraphResource(
+      parseLosslessJson(
+        graphText({
+          tenant: null,
+          engine: null,
+          mode: null,
+          name: null,
+          description: null,
+          environment: null,
+          metadata: {},
+          status: 'deleting',
+        }),
+      ),
+    );
+    expect(graph).toMatchObject({
+      tenant: null,
+      engine: null,
+      mode: null,
+      name: null,
+      description: null,
+      environment: null,
+      metadata: [],
+      status: 'deleting',
+    });
+  });
+
+  it.each<[string, Record<string, unknown>, RegExp]>([
+    ['a malformed ID', { id: 'g_123' }, /graph\.id: expected a graph identifier/],
+    ['an ID that is not UUID v4', { id: GRAPH_ID.replace('-4e8d', '-1e8d') }, /graph\.id/],
+    ['another object kind', { object: 'node' }, /graph\.object/],
+    ['a local time', { created_at: '2026-11-30T10:15:00+01:00' }, /graph\.created_at/],
+    ['fractional seconds', { created_at: '2026-11-30T10:15:00.5Z' }, /graph\.created_at/],
+    ['revision zero', { revision: '0' }, /graph\.revision/],
+    ['a numeric revision', { revision: 3 }, /graph\.revision/],
+    ['an unknown status', { status: 'paused' }, /graph\.status: unsupported value/],
+    ['an unknown engine', { engine: 'magic' }, /graph\.engine/],
+    ['an unknown mode', { mode: 'replica' }, /graph\.mode/],
+    ['a missing name', { name: undefined }, /graph\.name: missing/],
+    ['a numeric tenant', { tenant: 1 }, /graph\.tenant/],
+    ['a non-string metadata value', { metadata: { team: 1 } }, /graph\.metadata\.team/],
+    ['metadata that is not an object', { metadata: [] }, /graph\.metadata/],
+  ])('rejects %s', (_label, patch, message) => {
+    expect(() => decodeGraphResource(parseLosslessJson(graphText(patch)))).toThrow(message);
+  });
+
+  it('decodes pages with and without a cursor', () => {
+    const last = decodeGraphPage(parseLosslessJson('{"graphs":[],"next_after":null}'));
+    expect(last).toEqual({ graphs: [], nextAfter: null });
+    const page = decodeGraphPage(
+      parseLosslessJson(`{"graphs":[${graphText()}],"next_after":"${GRAPH_ID}"}`),
+    );
+    expect(page.graphs).toHaveLength(1);
+    expect(page.nextAfter).toBe(GRAPH_ID);
+  });
+
+  it('rejects malformed pages', () => {
+    const decode = (text: string) => () => decodeGraphPage(parseLosslessJson(text));
+    expect(decode('{"graphs":[]}')).toThrow(/page\.next_after: missing/);
+    expect(decode('{"graphs":{},"next_after":null}')).toThrow(/page\.graphs: expected an array/);
+    expect(decode('{"graphs":[],"next_after":"g_1"}')).toThrow(/page\.next_after/);
+    expect(decode(`{"graphs":[${graphText({ status: 1 })}],"next_after":null}`)).toThrow(
+      /page\.graphs\[0\]\.status/,
+    );
+    expect(decode('[]')).toThrow(DecodeError);
+  });
+});
+
 describe('OpenAPI enumerations', () => {
   const spec = readFileSync(resolve(process.cwd(), '../docs/openapi.yaml'), 'utf8');
 
@@ -242,6 +351,12 @@ describe('OpenAPI enumerations', () => {
     const block = spec.split('    ErrorCode:')[1]!.split('    ErrorOutcome:')[0]!;
     const codes = [...block.matchAll(/^ {8}- ([a-z_]+)$/gm)].map((m) => m[1]);
     expect([...ERROR_CODES].sort()).toEqual(codes.sort());
+  });
+
+  it('lists exactly the documented graph statuses and modes', () => {
+    const block = spec.split('    GraphResource:')[1]!.split('    GraphCreateRequest:')[0]!;
+    expect(block).toContain(`enum: [${GRAPH_STATUSES.join(', ')}]`);
+    expect(block).toContain(`enum: [${GRAPH_MODES.join(', ')}, null]`);
   });
 
   it('lists exactly the documented sync statuses', () => {
@@ -486,6 +601,10 @@ describe('createConsoleApi', () => {
     await api.runtimeConfig();
     await api.operation({ op: 'add_node', node: '1' }, 'mutation');
     await api.operation({ op: 'connected', source: '1', target: '2' }, 'query');
+    await api.listGraphs({ limit: 50 });
+    await api.listGraphs({ limit: 2, after: GRAPH_ID }, signal);
+    await api.getGraph(GRAPH_ID, signal);
+    await api.getGraph('a/b');
     const paths = request.mock.calls.map((c) => (c as unknown[])[0]);
     expect(paths).toEqual([
       'health',
@@ -496,6 +615,10 @@ describe('createConsoleApi', () => {
       '../console-config.json',
       'v1/operations',
       'v1/operations',
+      'v1/graphs?limit=50',
+      `v1/graphs?limit=2&after=${GRAPH_ID}`,
+      `v1/graphs/${GRAPH_ID}`,
+      'v1/graphs/a%2Fb',
     ]);
     const options = request.mock.calls.map((c) => (c as unknown[])[1] as { timeoutMs: number });
     expect(options[6]!.timeoutMs).toBe(MUTATION_TIMEOUT_MS);

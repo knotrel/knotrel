@@ -14,11 +14,15 @@ suffix="$$-$RANDOM"
 network="knotrel-console-smoke-$suffix"
 server="knotrel-smoke-server-$suffix"
 console="knotrel-smoke-console-$suffix"
+auth_server="knotrel-smoke-auth-server-$suffix"
+auth_console="knotrel-smoke-auth-console-$suffix"
 port="${SMOKE_PORT:-17381}"
+auth_port="$((port + 1))"
 base="http://127.0.0.1:$port"
+auth_base="http://127.0.0.1:$auth_port"
 
 cleanup() {
-    docker rm -f "$console" "$server" >/dev/null 2>&1 || true
+    docker rm -f "$console" "$server" "$auth_console" "$auth_server" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -90,6 +94,61 @@ big_batch="$(python3 -c 'import json;print(json.dumps({"operations":[{"op":"conn
 [[ "$(status -X POST -H 'content-type: application/json' --data-binary "$big_batch" "$base/api/v1/batch")" == 200 ]] || fail "full batch accepted"
 pass "API forwarding with exact IDs, version headers and server errors"
 pass "inspection routes, batch (1 MiB limit) and metrics forwarded"
+
+# Graph resources (server 1.3): only GET of the list and of one graph is
+# forwarded. The graph is created directly on the server, from inside its
+# container: the console never forwards POST /v1/graphs.
+# server_request <container> <method> <path> [<extra header lines>] [<body>]:
+# one raw HTTP/1.1 exchange with the server on its own loopback.
+server_request() {
+    docker exec "$1" bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 &&
+        printf "%s %s HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %s\r\n%sConnection: close\r\n\r\n%s" \
+            "$1" "$2" "${#4}" "$3" "$4" >&3 && cat <&3' _ "$2" "$3" "${4:-}" "${5:-}"
+}
+graph_id="$(server_request "$server" POST /v1/graphs '' '{"name":"smoke"}' | grep -o '"id":"g_[0-9a-f-]*"' | cut -d'"' -f4)"
+[[ -n "$graph_id" ]] || fail "graph created on the server"
+curl -sf "$base/api/v1/graphs?limit=1" | grep -q "\"id\":\"$graph_id\"" || fail "graph list forwarded with its paging parameters"
+curl -sf "$base/api/v1/graphs/$graph_id" | grep -q '"object":"graph"' || fail "graph resource forwarded"
+[[ "$(status "$base/api/v1/graphs/g_00000000-0000-4000-8000-000000000000")" == 404 ]] || fail "unknown graph passes through"
+[[ "$(header x-knotrel-console-proxy "$base/api/v1/graphs/g_00000000-0000-4000-8000-000000000000")" == "" ]] || fail "server graph 404 is not a gateway answer"
+[[ "$(status -X POST -H 'content-type: application/json' -d '{}' "$base/api/v1/graphs")" == 405 ]] || fail "graph creation not forwarded"
+[[ "$(header x-knotrel-console-proxy -X POST -H 'content-type: application/json' -d '{}' "$base/api/v1/graphs")" == rejected ]] || fail "graph creation refused by the gateway"
+[[ "$(status -X PATCH -H 'content-type: application/merge-patch+json' -d '{"name":"x"}' "$base/api/v1/graphs/$graph_id")" == 405 ]] || fail "graph change not forwarded"
+[[ "$(status -X DELETE "$base/api/v1/graphs/$graph_id")" == 405 ]] || fail "graph deletion not forwarded"
+[[ "$(header x-knotrel-console-proxy "$base/api/v1/graphs/$graph_id/nodes")" == rejected ]] || fail "path below a graph rejected"
+[[ "$(header x-knotrel-console-proxy "$base/api/v1/graphs/default")" == rejected ]] || fail "malformed graph identifier rejected"
+server_request "$server" GET "/v1/graphs/$graph_id" | grep -q '"name":"smoke"' || fail "graph unchanged after refused PATCH and DELETE"
+pass "graph resources: GET list and GET one forwarded; POST, PATCH, DELETE and subpaths refused"
+
+# Gateway-verified identity (KNOTREL_AUTH=gateway-identity): a second server
+# and console. The console relays exactly X-Knotrel-Auth-Subject, -Tenant and
+# -Roles (as the authenticating gateway in front of it set them) and drops any
+# other header with the reserved prefix, which Knotrel would refuse with 401.
+docker run -d --name "$auth_server" --network "$network" --network-alias knotrel-auth \
+    -e KNOTREL_MODE=standalone -e KNOTREL_AUTH=gateway-identity \
+    --read-only --cap-drop ALL "$server_image" >/dev/null
+docker run -d --name "$auth_console" --network "$network" -p "127.0.0.1:$auth_port:8080" \
+    -e KNOTREL_CONSOLE_UPSTREAM=http://knotrel-auth:8080 \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+    "$console_image" >/dev/null
+probe=(-H 'X-Knotrel-Auth-Subject: smoke' -H 'X-Knotrel-Auth-Roles: probe')
+for _ in $(seq 1 100); do
+    if [[ "$(status "${probe[@]}" "$auth_base/api/health")" == 200 ]]; then break; fi
+    sleep 0.2
+done
+[[ "$(status "${probe[@]}" "$auth_base/api/health")" == 200 ]] || fail "identity forwarded to a gateway-identity server (probe)"
+reader=(-H 'X-Knotrel-Auth-Subject: smoke operator' -H 'X-Knotrel-Auth-Roles: read,inspect')
+[[ "$(curl -s "$auth_base/api/v1/info")" == *'"code":"unauthenticated"'* ]] || fail "request without identity refused by Knotrel (401)"
+[[ "$(status "$auth_base/api/v1/info")" == 401 ]] || fail "401 status passed through"
+[[ "$(header x-knotrel-console-proxy "$auth_base/api/v1/info")" == "" ]] || fail "401 is Knotrel's answer, not the gateway's"
+curl -sf "${reader[@]}" "$auth_base/api/v1/info" | grep -q '"authentication":"gateway-identity"' || fail "subject and roles forwarded"
+[[ "$(curl -s "${probe[@]}" "$auth_base/api/v1/info")" == *'"code":"forbidden"'* ]] || fail "roles value forwarded unchanged (403 without read)"
+[[ "$(status "${reader[@]}" "$auth_base/api/v1/graphs")" == 403 ]] || fail "graph list refused without a tenant"
+[[ "$(status "${reader[@]}" -H 'X-Knotrel-Auth-Tenant: smoke' "$auth_base/api/v1/graphs")" == 200 ]] || fail "tenant forwarded"
+[[ "$(status "${reader[@]}" -H 'X-Knotrel-Auth-Groups: admin' -H 'X-Knotrel-Auth-Debug: 1' "$auth_base/api/v1/info")" == 200 ]] || fail "other X-Knotrel-Auth-* headers not forwarded"
+[[ "$(status "${reader[@]}" -H 'X-Knotrel-Auth-Groups: admin' -H 'X-Knotrel-Auth-Tenant: smoke' "$auth_base/api/v1/graphs")" == 200 ]] || fail "other X-Knotrel-Auth-* headers not forwarded (graphs)"
+[[ "$(status "${reader[@]}" -H 'content-type: application/json' -d '{"op":"link","source":"1","target":"2"}' "$auth_base/api/v1/operations")" == 403 ]] || fail "mutation refused without the mutate role"
+pass "identity: exactly Subject, Tenant and Roles forwarded; other X-Knotrel-Auth-* headers dropped; 401/403 from Knotrel passed through"
 
 [[ "$(status -H 'Host: attacker.example' "$base/api/v1/info")" == 421 ]] || fail "Host check"
 [[ "$(status -X POST -H 'content-type: application/json' -H 'origin: http://evil.example' -d '{}' "$base/api/v1/operations")" == 403 ]] || fail "Origin check"

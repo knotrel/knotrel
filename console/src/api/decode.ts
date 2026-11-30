@@ -11,10 +11,14 @@ import { isJsonObject, JsonNumber, type JsonObject, type JsonValue } from './los
 import {
   ENGINES,
   ERROR_CODES,
+  GRAPH_MODES,
+  GRAPH_STATUSES,
   READINESS_LABELS,
   SYNC_STATUSES,
   type EngineName,
   type ErrorCode,
+  type GraphMode,
+  type GraphStatus,
   type ReadinessLabel,
   type SyncStatus,
 } from './wire';
@@ -451,4 +455,94 @@ export function decodeBatch(value: JsonValue): BatchEntry[] {
       ? { ok: false as const, error: decodeServerError(e) }
       : { ok: true as const, outcome: decodeOperationOutcome(e) };
   });
+}
+
+/** Pattern of a graph resource identifier: `g_` and a lowercase UUID v4. */
+export const GRAPH_ID_PATTERN =
+  /^g_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+/** A graph resource identifier, kept as the opaque text the server sent. */
+export function graphId(value: JsonValue | undefined, path: string): string {
+  const text = string(value, path);
+  if (!GRAPH_ID_PATTERN.test(text)) {
+    fail(path, 'expected a graph identifier');
+  }
+  return text;
+}
+
+function nullableString(value: JsonValue | undefined, path: string): string | null {
+  return nullable(value, path, string);
+}
+
+/** A graph resource (experimental, new in 1.3); every member is always present. */
+export interface GraphResource {
+  /** Opaque identifier (`g_` and a UUID v4). */
+  id: string;
+  /** Owning tenant; `null` for the local tenant (no authentication). */
+  tenant: string | null;
+  /** Creation time as sent (RFC 3339 UTC, whole seconds). */
+  createdAt: string;
+  /** Record revision (decimal string, from 1); not a graph state version. */
+  revision: string;
+  /** Recorded engine, or `null`. */
+  engine: EngineName | null;
+  /** Recorded mode, or `null`. */
+  mode: GraphMode | null;
+  /** Lifecycle status. */
+  status: GraphStatus;
+  name: string | null;
+  description: string | null;
+  /** Descriptive label only; it grants and isolates nothing. */
+  environment: string | null;
+  /** Descriptive string metadata, in the order the server sent it. */
+  metadata: [string, string][];
+}
+
+/** Decodes one graph resource. */
+export function decodeGraphResource(value: JsonValue, path = 'graph'): GraphResource {
+  const body = object(value, path);
+  oneOf(['graph'] as const, body.object, `${path}.object`);
+  const createdAt = string(body.created_at, `${path}.created_at`);
+  if (!/^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/.test(createdAt)) {
+    fail(`${path}.created_at`, 'expected an RFC 3339 UTC time');
+  }
+  const revision = string(body.revision, `${path}.revision`);
+  if (!/^[1-9][0-9]*$/.test(revision)) {
+    fail(`${path}.revision`, 'expected a positive decimal string');
+  }
+  const metadata = object(body.metadata, `${path}.metadata`);
+  return {
+    id: graphId(body.id, `${path}.id`),
+    tenant: nullableString(body.tenant, `${path}.tenant`),
+    createdAt,
+    revision,
+    engine: nullable(body.engine, `${path}.engine`, (v, p) => oneOf(ENGINES, v, p)),
+    mode: nullable(body.mode, `${path}.mode`, (v, p) => oneOf(GRAPH_MODES, v, p)),
+    status: oneOf(GRAPH_STATUSES, body.status, `${path}.status`),
+    name: nullableString(body.name, `${path}.name`),
+    description: nullableString(body.description, `${path}.description`),
+    environment: nullableString(body.environment, `${path}.environment`),
+    metadata: Object.entries(metadata).map(([key, entry]) => [
+      key,
+      string(entry, `${path}.metadata.${key}`),
+    ]),
+  };
+}
+
+/** A page of `GET /v1/graphs`. */
+export interface GraphPage {
+  graphs: GraphResource[];
+  /** Cursor of the next page (`after`), or `null` when this page is the last. */
+  nextAfter: string | null;
+}
+
+/** Decodes a graph page. */
+export function decodeGraphPage(value: JsonValue): GraphPage {
+  const body = object(value, 'page');
+  return {
+    graphs: array(body.graphs, 'page.graphs').map((g, i) =>
+      decodeGraphResource(g, `page.graphs[${i}]`),
+    ),
+    nextAfter: nullable(body.next_after, 'page.next_after', graphId),
+  };
 }

@@ -22,6 +22,7 @@ import { formatHash, parseHash, type PageId } from '../state/route';
 import { BrowserPage, browserParams, type BrowserParams } from './BrowserPage';
 import { Exact, StatusBadge, Time } from './components';
 import { ConnectionButton } from './Connection';
+import { GraphsPage } from './GraphsPage';
 import type { RecordHistory } from './mutation';
 import { OverviewPage } from './OverviewPage';
 import { PerformancePage } from './PerformancePage';
@@ -34,6 +35,7 @@ import { WorkbenchPage } from './WorkbenchPage';
 const LABELS: Record<PageId, string> = {
   overview: 'Overview',
   browser: 'Browser',
+  graphs: 'Graphs',
   workbench: 'Workbench',
   performance: 'Performance',
   sync: 'Synchronization',
@@ -102,7 +104,7 @@ export function App({ api, store: providedStore, metricsStore: providedMetrics }
   const tabRefs = useRef<Partial<Record<PageId, HTMLButtonElement | null>>>({});
 
   const capabilities = deriveCapabilities(state.lastInfo?.value);
-  const pages: PageId[] = ['overview', 'browser', 'workbench', 'performance'];
+  const pages: PageId[] = ['overview', 'browser', 'graphs', 'workbench', 'performance'];
   if (capabilities.mode === 'source_managed') pages.push('sync');
   const page: PageId = pages.includes(route.page) ? route.page : 'overview';
 
@@ -260,6 +262,15 @@ export function App({ api, store: providedStore, metricsStore: providedMetrics }
             record={record}
             onQuery={onQuery}
           />
+        </div>
+        <div
+          id="panel-graphs"
+          role="tabpanel"
+          aria-labelledby="tab-graphs"
+          tabIndex={0}
+          hidden={page !== 'graphs'}
+        >
+          <GraphsPage api={api} active={page === 'graphs'} />
         </div>
         <div
           id="panel-workbench"

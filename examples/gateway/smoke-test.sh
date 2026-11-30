@@ -4,8 +4,9 @@
 # credentials separated, Knotrel unreachable except through the gateway, and
 # (ADR 0017, #185) the gateway-verified identity: client-supplied
 # X-Knotrel-Auth-* headers never reach Knotrel, roles are enforced by Knotrel,
-# probes included. A second phase restarts Knotrel with KNOTREL_AUTH=none and
-# checks the console API path.
+# probes included; through the console (#226) the operator's identity reaches
+# Knotrel and other reserved headers are dropped. A second phase restarts
+# Knotrel with KNOTREL_AUTH=none and checks the console API path.
 #
 #   examples/gateway/smoke-test.sh            # builds, starts, checks, stops
 #   KEEP_RUNNING=1 examples/gateway/smoke-test.sh
@@ -119,9 +120,17 @@ check "feeder identity has no read role in Knotrel" "403 forbidden" \
 check "probe without identity refused by Knotrel" "401 unauthenticated" \
   "$("${compose[@]}" exec -T knotrel bash -c "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3" | \
      awk 'NR==1 {status=$2} /"code"/ {match($0, /"code":"[a-z_]*"/); code=substr($0, RSTART+8, RLENGTH-9)} END {print status, code}')"
-# The console forwards no identity yet (#226): its API calls are refused by Knotrel.
-check "console API refused by Knotrel without a forwarded identity (#226)" "401 unauthenticated" \
-  "$(coded "${as_operator[@]}" "$base/api/v1/stats")"
+# Through the console (#226): the gateway sets the operator's identity on the
+# console location and the console relays exactly the three identity headers.
+check "console API carries the operator's identity" 200 "$(status "${as_operator[@]}" "$base/api/v1/stats")"
+check "console graph list with the operator's tenant" 200 "$(status "${as_operator[@]}" "$base/api/v1/graphs")"
+check "console: client identity headers overwritten" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Subject:  forged' -H 'X-Knotrel-Auth-Roles: not-a-role' \
+  -H 'X-Knotrel-Auth-Tenant: FORGED' "$base/api/v1/stats")"
+check "console refuses graph creation (read-only), forged roles or not" 405 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Roles: graph-admin' -H 'content-type: application/json' -d '{}' "$base/api/v1/graphs")"
+check "console drops other reserved identity headers" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Groups: admin' "$base/api/v1/stats")"
 check "plain HTTP on the TLS port refused" 400 "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8443/health")"
 # Negotiated protocol, with OpenSSL (some curl builds cannot do TLS 1.3).
 negotiated() {
