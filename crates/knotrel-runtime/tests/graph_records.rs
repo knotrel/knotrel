@@ -160,6 +160,10 @@ fn deletion_can_require_a_revision() {
             .unwrap_err(),
         knotrel_runtime::DeleteError::NotFound
     );
+    assert_eq!(
+        knotrel_runtime::DeleteError::NotFound.to_string(),
+        "graph not found"
+    );
     let deletion = runtime.delete_at_revision(&acme, &id, 2).unwrap();
     assert!(deletion.is_drained());
     assert!(runtime.get(&acme, &id).is_err());

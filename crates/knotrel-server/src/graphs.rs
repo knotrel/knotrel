@@ -495,21 +495,7 @@ pub(crate) async fn create(
         .create_with_record(&tenant, graphs.limits, record, state)
     {
         Ok(handle) => handle,
-        Err(CreateError::TenantQuota) => {
-            return error_response(
-                StatusCode::CONFLICT,
-                ErrorCode::GraphQuotaExceeded,
-                "the tenant's graph quota is reached".into(),
-            );
-        }
-        Err(error) => {
-            tracing::error!(%error, "graph creation failed");
-            return error_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                ErrorCode::Unavailable,
-                "graph creation failed".into(),
-            );
-        }
+        Err(error) => return creation_failure(error),
     };
     if let Some(key) = key {
         idempotency.remember(
@@ -724,9 +710,52 @@ pub(crate) async fn update(
                 record,
             )
         }
-        Err(UpdateError::Invalid(error)) => record_error(error),
-        Err(UpdateError::RevisionMismatch) => precondition_failed(),
-        Err(_) => not_found(),
+        Err(error) => update_failure(error),
+    }
+}
+
+/// The response to a refused creation: the tenant's quota (409), or no
+/// identifier could be generated (503, logged).
+fn creation_failure(error: CreateError) -> Response {
+    if error == CreateError::TenantQuota {
+        return error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::GraphQuotaExceeded,
+            "the tenant's graph quota is reached".into(),
+        );
+    }
+    tracing::error!(%error, "graph creation failed");
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Unavailable,
+        "graph creation failed".into(),
+    )
+}
+
+/// The response to a refused record update. `NotFound` happens when the
+/// graph is deleted between the lookup and the update.
+fn update_failure(error: UpdateError) -> Response {
+    match error {
+        UpdateError::Invalid(error) => record_error(error),
+        UpdateError::RevisionMismatch => precondition_failed(),
+        _ => not_found(),
+    }
+}
+
+/// The response to a refused deletion. `RevisionMismatch` happens when the
+/// record changes between the precondition check and the deletion.
+fn delete_failure(error: DeleteError) -> Response {
+    match error {
+        DeleteError::RevisionMismatch => precondition_failed(),
+        _ => not_found(),
+    }
+}
+
+/// 204 once the graph is removed, 202 while admitted work still drains.
+fn drain_response(outcome: DrainOutcome) -> Response {
+    match outcome {
+        DrainOutcome::Drained => StatusCode::NO_CONTENT.into_response(),
+        _ => (StatusCode::ACCEPTED, Json(Deleting { status: "deleting" })).into_response(),
     }
 }
 
@@ -770,8 +799,7 @@ pub(crate) async fn delete(
     };
     let deletion = match deletion {
         Ok(deletion) => deletion,
-        Err(DeleteError::RevisionMismatch) => return precondition_failed(),
-        Err(_) => return not_found(),
+        Err(error) => return delete_failure(error),
     };
     tracing::info!(
         event = "graph_deleted",
@@ -782,10 +810,7 @@ pub(crate) async fn delete(
     let outcome = tokio::task::spawn_blocking(move || deletion.wait_timeout(wait))
         .await
         .unwrap_or(DrainOutcome::StillDraining);
-    match outcome {
-        DrainOutcome::Drained => StatusCode::NO_CONTENT.into_response(),
-        _ => (StatusCode::ACCEPTED, Json(Deleting { status: "deleting" })).into_response(),
-    }
+    drain_response(outcome)
 }
 
 /// Seconds since the Unix epoch, or 0 if the clock is before it.
@@ -880,6 +905,47 @@ mod tests {
         ] {
             assert!(merge_patch(bad).is_err());
         }
+    }
+
+    #[test]
+    fn refusals_map_to_their_responses() {
+        let status = |response: Response| response.status();
+        assert_eq!(
+            status(creation_failure(CreateError::TenantQuota)),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            status(creation_failure(CreateError::DefaultExists)),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            status(update_failure(UpdateError::NotFound)),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(update_failure(UpdateError::RevisionMismatch)),
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            status(update_failure(UpdateError::Invalid(RecordError::Name))),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            status(delete_failure(DeleteError::RevisionMismatch)),
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            status(delete_failure(DeleteError::NotFound)),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            status(drain_response(DrainOutcome::Drained)),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            status(drain_response(DrainOutcome::StillDraining)),
+            StatusCode::ACCEPTED
+        );
     }
 
     #[test]

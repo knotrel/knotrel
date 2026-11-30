@@ -565,3 +565,71 @@ async fn identity_headers_are_ignored_without_authentication() {
     assert_eq!(created.status, StatusCode::CREATED);
     assert_eq!(created.body["tenant"], Value::Null);
 }
+
+/// Explicit engine and mode choices, unknown parameters on every method,
+/// malformed and out-of-bound patches, `If-Match: *`.
+#[tokio::test]
+async fn explicit_choices_and_request_shapes() {
+    let app = local();
+    for (engine, mode) in [
+        ("compact-bfs", "standalone"),
+        ("cluster-forest", "standalone"),
+        ("hdt", "source_managed"),
+    ] {
+        let reply = send(
+            &app,
+            "POST",
+            "/v1/graphs",
+            &[],
+            Some(json!({"engine": engine, "mode": mode})),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::CREATED, "{engine}");
+        assert_eq!(reply.body["engine"], engine);
+        assert_eq!(reply.body["mode"], mode);
+    }
+    let id = send(&app, "POST", "/v1/graphs", &[], Some(json!({})))
+        .await
+        .id();
+    let path = format!("/v1/graphs/{id}");
+
+    // Unknown query parameters on every method.
+    let bogus = format!("{path}?bogus=1");
+    for (method, target, body) in [
+        ("POST", "/v1/graphs?bogus=1", Some(json!({}))),
+        ("GET", bogus.as_str(), None),
+        ("PATCH", bogus.as_str(), Some(json!({}))),
+        ("DELETE", bogus.as_str(), None),
+    ] {
+        let reply = send(&app, method, target, &[], body).await;
+        assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{method}");
+    }
+
+    // A patch body that is not JSON, and one that breaks a bound.
+    let request = Request::builder()
+        .method("PATCH")
+        .uri(&path)
+        .header("content-type", "application/merge-patch+json")
+        .body(Body::from("{"))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let long = send(
+        &app,
+        "PATCH",
+        &path,
+        &[],
+        Some(json!({"name": "n".repeat(200)})),
+    )
+    .await;
+    assert_eq!(long.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(long.code(), "invalid_request");
+    let changed = send(&app, "PATCH", &path, &[], Some(json!({"name": "logged"}))).await;
+    assert_eq!(changed.etag(), "\"2\"");
+    assert_eq!(
+        send(&app, "DELETE", &path, &[("if-match", "*")], None)
+            .await
+            .status,
+        StatusCode::NO_CONTENT
+    );
+}
