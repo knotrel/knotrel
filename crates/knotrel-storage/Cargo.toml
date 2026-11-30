@@ -7,8 +7,7 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 readme = "README.md"
-# Not published until the release procedure covers this crate (v1.3.0, #157).
-publish = false
+publish.workspace = true
 
 [dependencies]
 

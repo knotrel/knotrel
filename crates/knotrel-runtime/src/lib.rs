@@ -78,6 +78,7 @@ mod graph;
 mod id;
 mod record;
 mod registry;
+mod snapshot;
 mod sync;
 mod tenant;
 

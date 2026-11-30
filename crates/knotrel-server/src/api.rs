@@ -34,10 +34,11 @@ pub(crate) enum Route {
     Edges,
     Graphs,
     Graph,
+    Snapshots,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 19] = [
+    pub(crate) const ALL: [Self; 20] = [
         Self::Health,
         Self::Ready,
         Self::Metrics,
@@ -57,6 +58,7 @@ impl Route {
         Self::Edges,
         Self::Graphs,
         Self::Graph,
+        Self::Snapshots,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -80,6 +82,7 @@ impl Route {
             Self::Edges => "/v1/edges",
             Self::Graphs => "/v1/graphs",
             Self::Graph => "/v1/graphs/{graph_id}",
+            Self::Snapshots => "/v1/snapshots",
         }
     }
 }
@@ -144,6 +147,9 @@ pub(crate) enum ErrorCode {
     SequenceExhausted,
     SessionRequired,
     ShuttingDown,
+    SnapshotFailed,
+    SnapshotInProgress,
+    SnapshotsDisabled,
     SourceEpochMismatch,
     SourceMismatch,
     SourcePredecessorMismatch,
@@ -162,7 +168,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 54] = [
+    pub(crate) const ALL: [Self; 57] = [
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
@@ -203,6 +209,9 @@ impl ErrorCode {
         Self::SequenceExhausted,
         Self::SessionRequired,
         Self::ShuttingDown,
+        Self::SnapshotFailed,
+        Self::SnapshotInProgress,
+        Self::SnapshotsDisabled,
         Self::SourceEpochMismatch,
         Self::SourceMismatch,
         Self::SourcePredecessorMismatch,
@@ -261,6 +270,9 @@ impl ErrorCode {
             Self::SequenceExhausted => "sequence_exhausted",
             Self::SessionRequired => "session_required",
             Self::ShuttingDown => "shutting_down",
+            Self::SnapshotFailed => "snapshot_failed",
+            Self::SnapshotInProgress => "snapshot_in_progress",
+            Self::SnapshotsDisabled => "snapshots_disabled",
             Self::SourceEpochMismatch => "source_epoch_mismatch",
             Self::SourceMismatch => "source_mismatch",
             Self::SourcePredecessorMismatch => "source_predecessor_mismatch",
@@ -1977,6 +1989,52 @@ pub(crate) async fn stats(State(service): State<Service>) -> Response {
     response
 }
 
+/// `POST /v1/snapshots`: takes a snapshot of the default graph
+/// (experimental, new in 1.3, ADR 0016). The body is ignored.
+pub(crate) async fn create_snapshot(State(service): State<Service>) -> Response {
+    use crate::snapshot::SnapshotRefusal;
+    let refusal = match service.create_snapshot().await {
+        Ok(Ok(created)) => {
+            let mut response = Json(created).into_response();
+            response.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-store"),
+            );
+            return response;
+        }
+        Ok(Err(refusal)) => refusal,
+        Err(error) => return service_error(error),
+    };
+    let (status, code, message) = match refusal {
+        SnapshotRefusal::Disabled => (
+            StatusCode::CONFLICT,
+            ErrorCode::SnapshotsDisabled,
+            "snapshots are disabled: no KNOTREL_SNAPSHOT_DIR is configured".to_owned(),
+        ),
+        SnapshotRefusal::InProgress => (
+            StatusCode::CONFLICT,
+            ErrorCode::SnapshotInProgress,
+            "another snapshot is being taken; retry later".to_owned(),
+        ),
+        SnapshotRefusal::Uninitialized => (
+            StatusCode::CONFLICT,
+            ErrorCode::GraphUninitialized,
+            "the graph has no generation yet; there is nothing to snapshot".to_owned(),
+        ),
+        SnapshotRefusal::Desynchronized => (
+            StatusCode::CONFLICT,
+            ErrorCode::GraphDesynchronized,
+            "the graph is desynchronized; it matches no source position".to_owned(),
+        ),
+        SnapshotRefusal::Failed(reason) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::SnapshotFailed,
+            format!("snapshot failed; earlier snapshots are unchanged: {reason}"),
+        ),
+    };
+    error_response(status, code, message)
+}
+
 // ----- Inspection routes (read-only; KNOTREL_INSPECTION) -----
 
 /// Default page size of the inspection routes.
@@ -2679,6 +2737,7 @@ mod tests {
                 "/v1/edges",
                 "/v1/graphs",
                 "/v1/graphs/{graph_id}",
+                "/v1/snapshots",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -2775,6 +2834,9 @@ mod tests {
                 "sequence_exhausted",
                 "session_required",
                 "shutting_down",
+                "snapshot_failed",
+                "snapshot_in_progress",
+                "snapshots_disabled",
                 "source_epoch_mismatch",
                 "source_mismatch",
                 "source_predecessor_mismatch",

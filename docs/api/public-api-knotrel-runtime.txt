@@ -421,6 +421,7 @@ pub fn knotrel_runtime::GraphSync::set_status(&mut self, status: knotrel_runtime
 pub fn knotrel_runtime::GraphSync::source_epoch(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::GraphSync::source_id(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::GraphSync::source_position(&self) -> core::option::Option<&str>
+pub fn knotrel_runtime::GraphSync::source_progress(&self) -> knotrel_storage::image::SourceProgress
 pub fn knotrel_runtime::GraphSync::status(&self) -> knotrel_runtime::SyncStatus
 pub fn knotrel_runtime::GraphSync::validate_session(&mut self, session_id: &str, epoch: u64, now: std::time::Instant) -> core::result::Result<(), knotrel_runtime::SessionError>
 pub fn knotrel_runtime::GraphSync::version(&self) -> &knotrel_runtime::StateVersion

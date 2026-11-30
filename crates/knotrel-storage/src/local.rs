@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -57,7 +58,7 @@ pub(crate) trait WriteFile: Write + Send {
 
 /// The file-system operations of a [`LocalStore`], injectable for fault
 /// tests. Lock and directory creation use `std::fs` directly.
-pub(crate) trait Fs: Send + Sync + fmt::Debug {
+pub(crate) trait Fs: Send + Sync + UnwindSafe + RefUnwindSafe + fmt::Debug {
     /// Creates a new file for writing; fails if it exists.
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>>;
     /// Opens a file for reading and returns it with its length.
@@ -182,7 +183,10 @@ impl ImageSource for Recording<'_> {
 ///   `store.lock` ([`File::try_lock`]) and holds it until the store is dropped,
 ///   so one owner (process or store instance) uses a directory at a time. The
 ///   operating system releases the lock when the process dies; there is no
-///   stale lock to recover. After locking, leftover temporary files of an
+///   stale lock to recover. The lock belongs to the open lock file: a child
+///   process spawned while the store is open shares it until the child starts
+///   its program, so reopening the directory right after dropping the store
+///   can briefly see [`StoreError::Locked`] in a process that spawns. After locking, leftover temporary files of an
 ///   interrupted publication are removed.
 /// - **Publication:** write the temporary file, `fsync` it, rename it to its
 ///   final name, `fsync` the directory; only then apply retention. Any failure

@@ -230,8 +230,8 @@ impl core::marker::Send for knotrel_storage::LocalStore
 impl core::marker::Sync for knotrel_storage::LocalStore
 impl core::marker::Unpin for knotrel_storage::LocalStore
 impl core::marker::UnsafeUnpin for knotrel_storage::LocalStore
-impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStore
-impl !core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStore
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStore
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStore
 impl knotrel_storage::SnapshotStore for knotrel_storage::LocalStore
 pub fn knotrel_storage::LocalStore::dir(&self) -> &std::path::Path
 pub fn knotrel_storage::LocalStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::LocalStoreOptions) -> core::result::Result<Self, knotrel_storage::StoreError>

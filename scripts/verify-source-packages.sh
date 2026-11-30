@@ -6,8 +6,9 @@ set -euo pipefail
 # Packages knotrel-core, knotrel-runtime, knotrel-server and knotrel-storage
 # into .crate archives, extracts them into an isolated temporary directory
 # outside the workspace, verifies license integrity, patches the server's
-# dependencies to the extracted core and runtime, and validates offline
-# buildability (knotrel-storage has no dependencies and builds on its own).
+# dependencies to the extracted core, runtime and storage, and validates
+# offline buildability (knotrel-storage has no dependencies and also builds on
+# its own).
 # Supports dynamic version detection from Cargo metadata or an explicit version argument.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -130,6 +131,7 @@ cat << EOF > "$EXTRACTED_SERVER/.cargo/config.toml"
 [patch.crates-io]
 knotrel-core = { path = "../knotrel-core-${VERSION}" }
 knotrel-runtime = { path = "../knotrel-runtime-${VERSION}" }
+knotrel-storage = { path = "../knotrel-storage-${VERSION}" }
 EOF
 
 echo "=== 9. Validating exact isolated dependency resolution via metadata ==="
@@ -179,9 +181,22 @@ if resolved_runtime != expected_runtime_manifest or resolved_runtime.startswith(
     print(f'ERROR: knotrel-runtime not resolved from the extracted archive: {resolved_runtime}', file=sys.stderr)
     sys.exit(1)
 print('Confirmed: knotrel-runtime resolved exactly and exclusively from the isolated extracted source archive.')
-" "$EXTRACTED_SERVER" "$EXTRACTED_CORE/Cargo.toml" "$REPO_ROOT" "$EXTRACTED_RUNTIME/Cargo.toml"
 
-echo "=== 10. Building extracted knotrel-server against extracted core and runtime ==="
+expected_storage_manifest = os.path.realpath(sys.argv[5])
+storage_packages = [p for p in meta.get('packages', []) if p.get('name') == 'knotrel-storage']
+if not storage_packages:
+    print('ERROR: knotrel-storage not found in cargo metadata packages list', file=sys.stderr)
+    sys.exit(1)
+resolved_storage = os.path.realpath(storage_packages[0]['manifest_path'])
+print(f'Expected storage manifest: {expected_storage_manifest}')
+print(f'Resolved storage manifest: {resolved_storage}')
+if resolved_storage != expected_storage_manifest or resolved_storage.startswith(repo_root):
+    print(f'ERROR: knotrel-storage not resolved from the extracted archive: {resolved_storage}', file=sys.stderr)
+    sys.exit(1)
+print('Confirmed: knotrel-storage resolved exactly and exclusively from the isolated extracted source archive.')
+" "$EXTRACTED_SERVER" "$EXTRACTED_CORE/Cargo.toml" "$REPO_ROOT" "$EXTRACTED_RUNTIME/Cargo.toml" "$EXTRACTED_STORAGE/Cargo.toml"
+
+echo "=== 10. Building extracted knotrel-server against extracted core, runtime and storage ==="
 (
     cd "$EXTRACTED_SERVER"
     cargo check --offline --locked

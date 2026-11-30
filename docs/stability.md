@@ -92,6 +92,7 @@ fail when it disagrees with the classification file.
 | `ServerConfig::with_max_concurrent_queries`, `ServerConfig::max_concurrent_queries` | Experimental | New in 1.2, with `KNOTREL_MAX_CONCURRENT_QUERIES` (B2) |
 | `ServerConfig::with_authentication`, `ServerConfig::authentication` | Experimental | New in 1.3, with `KNOTREL_AUTH` ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
 | `ServerConfig::with_tenant_quotas`, `ServerConfig::tenant_max_graphs`, `ServerConfig::tenant_max_pending_jobs`, `ServerConfig::tenant_max_executing_jobs` | Experimental | New in 1.3, with `KNOTREL_TENANT_MAX_*` and the graph resource routes ([#155](https://github.com/knotrel/knotrel/issues/155)) |
+| `ServerConfig::with_snapshot_dir`, `ServerConfig::snapshot_dir` | Experimental | New in 1.3, with `KNOTREL_SNAPSHOT_DIR` and `POST /v1/snapshots` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)). `with_snapshot_dir` opens and locks the directory, and is accepted only in source-managed mode |
 | `auth` (module), `auth::Action`, `auth::Authentication`, `auth::Authenticator`, `auth::Authorizer`, `auth::Forbidden`, `auth::GatewayIdentity`, `auth::IdentityError`, `auth::PeerRange`, `auth::Principal`, `auth::RequestHead`, `auth::Resource`, `auth::RoleAuthorizer`, `auth::TenantId`, `auth::Unauthenticated`, `auth::IDENTITY_HEADER_PREFIX`, `auth::SUBJECT_HEADER`, `auth::TENANT_HEADER`, `auth::ROLES_HEADER` | Experimental | New in 1.3: optional authentication extension and gateway-verified identity ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md), [http-api.md](http-api.md#authentication-opt-in)). `Action` and `Resource` are `#[non_exhaustive]` |
 | `ServerConfig::DEFAULT_FEEDER_RESERVED_JOBS`, `ServerConfig::MAX_FEEDER_RESERVED_JOBS` | Experimental | With `KNOTREL_FEEDER_RESERVED_JOBS` (R6; [reclassified](#reclassified-from-stable-to-experimental)) |
 | `Lifecycle`, `Phase` | Stable | `Phase` is `#[non_exhaustive]` from 1.0 |
@@ -119,7 +120,8 @@ dependency appears in a public signature; the snapshot in
 
 ## Rust: `knotrel-storage`
 
-**Unreleased, planned for v1.3.0.** Engine-neutral graph snapshots
+**Unreleased, first published with v1.3.0** (with `knotrel-runtime`; the
+server and the runtime depend on it). Engine-neutral graph snapshots
 ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md); format and
 store details on [#157](https://github.com/knotrel/knotrel/issues/157)). The
 whole public API is **Experimental** (decision Q7 of 2026-11-29): it may
@@ -214,6 +216,7 @@ decision recorded on this page.
 | `GraphStatus`, `AdmitError`, `GraphUnavailable`, `CreateError`, `LookupError`, `DeleteError`, `DeletedWhileLoading`, `ImportBusy`, `ImportPermit` | Experimental | `GraphStatus` and the error enums are `#[non_exhaustive]` |
 | `Deletion`, `DrainOutcome` | Experimental | Deletion drain (30 s default deadline) |
 | `TenantQuotas`, `TenantUsage` | Experimental | Per-tenant quotas over all of a tenant's graphs (decision Q4; defaults 16 graphs, 64 pending jobs, executing jobs = available CPUs, maintainer decision of 2026-11-29 on #156); the local default tenant has none |
+| `GraphSync::source_progress` | Experimental | New with snapshots (#157, [ADR 0016](architecture/0016-authority-snapshots-and-restore.md)): returns `knotrel_storage::SourceProgress`, so `knotrel-storage` is a public dependency of this crate, with the same version |
 | `GraphSync`, `SyncStatus`, `ReadinessWord`, `StateVersion`, `CanonicalOp`, `DedupWindow`, `DedupEntry`, `DedupLookup`, `SessionError`, `GenerationExhausted` | Experimental | Per-graph synchronization state of a source-managed graph (WP-R PR 3 of #156): state version, generation and source cursor, feeder session and lease, status and readiness word, deduplication window; `SessionError` is `#[non_exhaustive]`. `SyncStatus` names and `ReadinessWord` layout follow the HTTP contract and the readiness probe |
 | `GraphRecord`, `RecordPatch`, `RecordError`, `UpdateError`, `GraphEntry`, `GraphPage` | Experimental | Descriptive record of a graph resource and paged listing (WP-G of #155): creation time, record revision, engine and mode tokens, name, description, environment and bounded metadata; `RecordError` and `UpdateError` are `#[non_exhaustive]` |
 | `GraphHandle::raw_write`, `GraphHandle::raw_read`, `GraphHandle::try_raw_write`, `GraphHandle::try_raw_read`, `GraphHandle::set_failure_mark_for_test`, `GraphHandle::lane_semaphore_for_test`, `GraphHandle::query_limiter_for_test`, `GraphSync::fields_mut_for_test`, `GraphSyncFields` | Internal | Behind the `test-support` feature: test instrumentation for the server's unit tests, unsupported in production |
@@ -258,10 +261,11 @@ Experimental before.
 | Route | Class | Notes |
 | --- | --- | --- |
 | `GET /health`, `GET /ready` | Stable | |
-| `GET /v1/info`, `GET /v1/stats` | Stable | Fields `feeder_reserved_jobs` (new in 0.9.0), `inspection` and `authentication` (new in 1.3) of `/v1/info`: Experimental. The `engine` values `ett`, `hdt` and `cluster-forest` (new in 1.1) are Stable (stable interface, experimental engine); `experimental` reports the engine qualification and may stay `true` for them |
+| `GET /v1/info`, `GET /v1/stats` | Stable | Fields `feeder_reserved_jobs` (new in 0.9.0), `inspection`, `authentication` and `persistence` (new in 1.3) of `/v1/info`, and `source_id`, `source_epoch` and `applied_delivery_sequence` (new in 1.3) of `/v1/stats`: Experimental. The `engine` values `ett`, `hdt` and `cluster-forest` (new in 1.1) are Stable (stable interface, experimental engine); `experimental` reports the engine qualification and may stay `true` for them |
 | `POST /v1/operations`, `POST /v1/batch` | Stable | Including the lifecycle operations |
 | `POST /v1/feeder/session`, `/heartbeat`, `/import`, `/events`, `/barrier`, `/gap` | Stable | The feeder protocol of the [integration contract](integration-contract.md) |
 | `GET /v1/nodes`, `GET /v1/nodes/{node}`, `GET /v1/nodes/{node}/edges`, `GET /v1/edges` | Experimental | Inspection routes, opt-in, added in 0.8.0; marked `x-knotrel-stability: experimental` in `docs/openapi.yaml` |
+| `POST /v1/snapshots` | Experimental | New in 1.3, with `KNOTREL_SNAPSHOT_DIR` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)); marked `x-knotrel-stability: experimental` |
 | `GET /metrics` | Stable | Families: see below |
 
 Response headers `X-Knotrel-Instance-Id`, `X-Knotrel-Graph-Id`,
@@ -270,6 +274,8 @@ Response headers `X-Knotrel-Instance-Id`, `X-Knotrel-Graph-Id`,
 Every error `code` in `docs/openapi.yaml` is stable except
 `inspection_disabled`, `inspection_unsupported` and `invalid_cursor`, which
 only the experimental inspection routes emit and are Experimental, and
+`snapshots_disabled`, `snapshot_in_progress` and `snapshot_failed` (new in
+1.3), which only the experimental snapshot route emits and are Experimental,
 `unauthenticated` and `forbidden` (new in 1.3), which only the experimental
 authentication extension emits and are Experimental, like the request headers
 `X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant`, `X-Knotrel-Auth-Roles`, the
@@ -290,6 +296,7 @@ done only with an entry in `docs/api/approved-breaking-changes.yaml`.
 | `KNOTREL_INSPECTION` | Experimental (with the inspection routes) |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | Experimental (new in 0.9.0) |
 | `KNOTREL_AUTH`, `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3, [ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
+| `KNOTREL_SNAPSHOT_DIR` | Experimental (new in 1.3, [ADR 0016](architecture/0016-authority-snapshots-and-restore.md)) |
 | `LOG_FORMAT` | Stable: `json` (any case) selects JSON log lines, any other value or none selects text. The content of log lines is internal |
 | `RUST_LOG` | Internal: filter syntax owned by `tracing-subscriber`; the default is `info` |
 | `KNOTREL_CONSOLE_*` prefix, `KNOTREL_UPSTREAM`, `KNOTREL_UPSTREAM_TIMEOUT` | Stable: reserved for the console container. The server defines no setting under these names and ignores them (no startup failure), so one environment file can configure both; every other unknown `KNOTREL_*` name fails startup |
@@ -303,6 +310,11 @@ additively. These label values are experimental, with the surfaces they
 describe:
 
 - `kind="inspect"`, with the inspection routes;
+- `kind="snapshot"` and the families `knotrel_snapshot_operations_total`,
+  `knotrel_snapshot_last_success_timestamp_seconds` and
+  `knotrel_snapshot_bytes` (new in 1.3, registered only with
+  `KNOTREL_SNAPSHOT_DIR`), with `POST /v1/snapshots`; they are not among the
+  27 stable families;
 - `route="/v1/nodes"`, `route="/v1/nodes/{node}"`, `route="/v1/nodes/{node}/edges"`
   and `route="/v1/edges"`, with every series that carries them, with the
   inspection routes (the series are registered even when inspection is off).

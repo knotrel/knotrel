@@ -124,6 +124,7 @@ pub fn knotrel_server::ServerConfig::new(address: core::net::socket_addr::Socket
 pub fn knotrel_server::ServerConfig::new_allowing_non_loopback(address: core::net::socket_addr::SocketAddr, engine: knotrel_core::EngineConfig, max_pending_jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::request_timeout(&self) -> core::time::Duration
 pub fn knotrel_server::ServerConfig::shutdown_timeout(&self) -> core::time::Duration
+pub fn knotrel_server::ServerConfig::snapshot_dir(&self) -> core::option::Option<&std::path::Path>
 pub fn knotrel_server::ServerConfig::tenant_max_executing_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_graphs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_pending_jobs(&self) -> usize
@@ -141,6 +142,7 @@ pub fn knotrel_server::ServerConfig::with_metrics_enabled(self, enabled: bool) -
 pub fn knotrel_server::ServerConfig::with_mode(self, mode: knotrel_server::ServerMode) -> Self
 pub fn knotrel_server::ServerConfig::with_request_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_shutdown_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ServerConfig::with_snapshot_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_tenant_quotas(self, max_graphs: usize, max_pending_jobs: usize, max_executing_jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_topology_lifecycle(self, enabled: bool) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub enum knotrel_server::ServerMode

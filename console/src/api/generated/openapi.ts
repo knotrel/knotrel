@@ -485,6 +485,40 @@ export interface paths {
     patch: operations['update_graph'];
     trace?: never;
   };
+  '/v1/snapshots': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Take a snapshot of the default graph
+     * @description Experimental, new in 1.3 ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)).
+     *     Requires `KNOTREL_SNAPSHOT_DIR`, which only source-managed mode accepts; the request body
+     *     is ignored. One snapshot at a time.
+     *
+     *     A read job on the shared admission lane copies the graph (every node and edge with
+     *     its flag) and its progress (generation, `state_version`, source ID, epoch, applied
+     *     position and delivery sequence) under the graph read lock: queries keep running, and
+     *     feeder writes wait only for the in-memory copy. Encoding, `fsync`, rename and retention
+     *     then run off-lock. The snapshot is exactly the graph at its applied source position;
+     *     it is taken in `catching_up`, `ready` and `stale`.
+     *
+     *     A failure (disk full, permissions) answers 503 `snapshot_failed`, keeps the earlier
+     *     snapshots and never changes the graph. A retention failure after a durable publication
+     *     still answers 200 and is logged. A caller that goes away does not stop a started
+     *     publication. The directory path is never exposed.
+     */
+    post: operations['create_snapshot'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -745,10 +779,10 @@ export interface components {
      *     | `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the operation's role |
      *     | `generation_exhausted` | 409 | import: the generation counter cannot advance |
      *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
-     *     | `graph_desynchronized` | 409 | events, barrier: the graph is desynchronized |
+     *     | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
      *     | `graph_not_found` | 404 | graph resources: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
      *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS` is reached (experimental) |
-     *     | `graph_uninitialized` | 409 | events, gap, barrier: no baseline imported |
+     *     | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
      *     | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
      *     | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
      *     | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
@@ -773,6 +807,9 @@ export interface components {
      *     | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
      *     | `session_required` | 409 | heartbeat, import, events, gap, barrier: no registered session |
      *     | `shutting_down` | 503 | every request except `GET`/`HEAD` on `/health`, `/ready` and `/metrics`, while draining (also unknown routes and other methods on those paths) |
+     *     | `snapshot_failed` | 503 | snapshots: encoding or the snapshot store failed; earlier snapshots are unchanged (experimental) |
+     *     | `snapshot_in_progress` | 409 | snapshots: another snapshot is being taken (experimental) |
+     *     | `snapshots_disabled` | 409 | snapshots: no `KNOTREL_SNAPSHOT_DIR` (experimental) |
      *     | `source_epoch_mismatch` | 409 | events: different `source_epoch`; desynchronizes |
      *     | `source_mismatch` | 409 | events: different `source_id` |
      *     | `source_predecessor_mismatch` | 409 | events: `prev_delivery_sequence` or `prev_source_position` does not match; desynchronizes |
@@ -830,6 +867,9 @@ export interface components {
       | 'sequence_exhausted'
       | 'session_required'
       | 'shutting_down'
+      | 'snapshot_failed'
+      | 'snapshot_in_progress'
+      | 'snapshots_disabled'
       | 'source_epoch_mismatch'
       | 'source_mismatch'
       | 'source_predecessor_mismatch'
@@ -970,6 +1010,13 @@ export interface components {
        * @enum {string}
        */
       authentication?: 'gateway-identity' | 'custom';
+      /**
+       * @description Present only in source-managed mode (experimental, new in 1.3, ADR 0016): `snapshot`
+       *     with `KNOTREL_SNAPSHOT_DIR` (`POST /v1/snapshots` and restore at startup), `none`
+       *     otherwise. The directory path is never exposed.
+       * @enum {string}
+       */
+      persistence?: 'none' | 'snapshot';
     };
     GraphSnapshot: {
       /** @description Current count of registered vertices, active or inactive. */
@@ -1010,6 +1057,45 @@ export interface components {
        */
       source_position?: string;
       sync_status?: components['schemas']['FeederSyncStatus'];
+      /**
+       * @description Source-managed mode only, once a generation exists (experimental, new in 1.3): the
+       *     source ID of the current generation. With `source_epoch`, `source_position` and
+       *     `applied_delivery_sequence`, a feeder reads it after registering its session to
+       *     decide whether to resume with events or replace the graph.
+       */
+      source_id?: string;
+      /**
+       * @description Source-managed mode only, once a generation exists (experimental, new in 1.3): the
+       *     source epoch of the current generation.
+       */
+      source_epoch?: string;
+      /**
+       * @description Source-managed mode only, once a generation exists (experimental, new in 1.3): the
+       *     last applied delivery sequence of the current generation, `0` right after an import.
+       *     The next event carries this value plus one.
+       */
+      applied_delivery_sequence?: components['schemas']['FeederU64'];
+    };
+    /** @description A durable snapshot of the default graph (experimental, new in 1.3). */
+    SnapshotCreated: {
+      /** @description Decimal ID, larger than every earlier snapshot of the directory. */
+      snapshot_id: string;
+      /** @description Size of the snapshot file in bytes. */
+      size_bytes: number;
+      /** @description Generation of the graph at the snapshot point. */
+      generation: components['schemas']['FeederU64'];
+      /** @description State version of the graph at the snapshot point. */
+      state_version: string;
+      /** @description Applied source position at the snapshot point; a restore resumes after it. */
+      source_position: string | null;
+      /** @description Applied delivery sequence at the snapshot point (information only). */
+      delivery_sequence: components['schemas']['FeederU64'];
+      /** @description Registered nodes in the snapshot. */
+      node_count: number;
+      /** @description Registered edges in the snapshot. */
+      edge_count: number;
+      /** @description Older snapshots removed by retention after this one became durable. */
+      pruned: number;
     };
     /** @description Lifecycle support only. Registered nodes whose flag is active. */
     ActiveNodeCount: number;
@@ -3009,6 +3095,56 @@ export interface operations {
       415: components['responses']['GraphMalformed'];
       422: components['responses']['GraphInvalid'];
       503: components['responses']['DrainingOrTimeout'];
+    };
+  };
+  create_snapshot: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The snapshot is durable. */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['SnapshotCreated'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /**
+       * @description `snapshots_disabled` (no `KNOTREL_SNAPSHOT_DIR`; before admission),
+       *     `snapshot_in_progress` (another snapshot is being taken; before admission),
+       *     `graph_uninitialized` (no generation yet, including while a baseline loads) or
+       *     `graph_desynchronized`.
+       */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /**
+       * @description `snapshot_failed` (encoding or the store failed; earlier snapshots are unchanged),
+       *     admission exhausted (`busy`), worker unavailable (`unavailable`), draining
+       *     (`shutting_down`) or `request_timeout` (a started publication may still complete).
+       */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
     };
   };
 }

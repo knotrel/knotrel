@@ -758,6 +758,9 @@ pub(crate) struct ServiceInner {
     max_import_body_bytes: usize,
     // Present only when metrics are enabled; see `metrics::ServiceTelemetry`.
     telemetry: Option<Arc<ServiceTelemetry>>,
+    /// The snapshot directory (`KNOTREL_SNAPSHOT_DIR`), shared with the
+    /// configuration that opened and locked it.
+    snapshots: Option<Arc<crate::snapshot::SnapshotDir>>,
 }
 
 /// Graph and revision share one read-write lock: snapshots cannot split a batch
@@ -895,6 +898,7 @@ impl GraphState {
                 Some(self.effective_sync_status()),
             ),
         };
+        let has_generation = mode == ServerMode::SourceManaged && self.sync.generation() > 0;
         GraphSnapshot {
             node_count,
             edge_count,
@@ -908,6 +912,14 @@ impl GraphState {
             generation,
             source_position,
             sync_status,
+            source_id: has_generation
+                .then(|| self.sync.source_id().map(str::to_owned))
+                .flatten(),
+            source_epoch: has_generation
+                .then(|| self.sync.source_epoch().map(str::to_owned))
+                .flatten(),
+            applied_delivery_sequence: has_generation
+                .then(|| self.sync.applied_delivery_sequence()),
         }
     }
 
@@ -1640,6 +1652,16 @@ pub(crate) struct GraphSnapshot {
         with = "crate::service::wire_status::option"
     )]
     sync_status: Option<SyncStatus>,
+    /// Source coordinates of the current generation and its applied delivery
+    /// sequence (new in 1.3, with snapshots): a feeder reads them after
+    /// registering its session to decide between resuming and replacing.
+    /// Serialized only in source-managed mode once a generation exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_epoch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    applied_delivery_sequence: Option<u64>,
 }
 
 /// Coherent response metadata captured under the graph lock alongside outcomes.
@@ -1879,6 +1901,7 @@ impl Service {
                 topology_lifecycle,
                 graph.is_inspectable(),
                 config.max_concurrent_queries().is_some(),
+                config.snapshots().is_some(),
             )
         });
         if let Some(telemetry) = &telemetry {
@@ -1925,6 +1948,13 @@ impl Service {
                 inspection: info_inspection,
                 feeder_reserved_jobs: (mode == ServerMode::SourceManaged)
                     .then(|| config.feeder_reserved_jobs()),
+                persistence: (mode == ServerMode::SourceManaged).then(|| {
+                    if config.snapshots().is_some() {
+                        "snapshot"
+                    } else {
+                        "none"
+                    }
+                }),
             },
             runtime,
             graph: default_graph,
@@ -1938,6 +1968,7 @@ impl Service {
             instance_id: instance_id.into(),
             max_import_body_bytes,
             telemetry,
+            snapshots: config.snapshots().cloned(),
         }))
     }
 
@@ -2536,6 +2567,91 @@ impl Service {
         .await
     }
 
+    /// Takes a snapshot of the default graph (`POST /v1/snapshots`, ADR 0016).
+    ///
+    /// One at a time. A read job on the shared lane copies the graph and its
+    /// progress under the read lock; encoding, `fsync`, rename and retention
+    /// then run off-lock on a blocking thread. The graph must have a
+    /// generation and not be desynchronized: in `catching_up`, `ready` and
+    /// `stale` the graph is exactly the graph at its applied position. A
+    /// caller that goes away does not stop a started publication; the
+    /// in-progress mark is cleared when it ends.
+    pub(crate) async fn create_snapshot(
+        &self,
+    ) -> Result<
+        Result<crate::snapshot::SnapshotCreated, crate::snapshot::SnapshotRefusal>,
+        ServiceError,
+    > {
+        use crate::metrics::{SnapshotOperation, SnapshotOutcome};
+        use crate::snapshot::{GraphCopy, SnapshotCreated, SnapshotRefusal};
+        let Some(dir) = &self.snapshots else {
+            return Ok(Err(SnapshotRefusal::Disabled));
+        };
+        let Some(in_progress) = dir.try_begin() else {
+            return Ok(Err(SnapshotRefusal::InProgress));
+        };
+        let copy = self
+            .run_read(JobKind::Snapshot, |state| {
+                if state.sync.generation() == 0 {
+                    Err(SnapshotRefusal::Uninitialized)
+                } else if state.effective_sync_status() == SyncStatus::Desynchronized {
+                    Err(SnapshotRefusal::Desynchronized)
+                } else {
+                    Ok(GraphCopy::capture(&state.graph, &state.sync))
+                }
+            })
+            .await?;
+        let copy = match copy {
+            Ok(copy) => copy,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let span = tracing::Span::current();
+        let published = tokio::task::spawn_blocking(move || {
+            let _span = span.enter();
+            // The mark is held until the publication ends, even if the
+            // caller has gone.
+            in_progress.dir().publish(copy)
+        })
+        .await
+        // A panicking publication is a failed one: earlier snapshots are
+        // unchanged and the graph was never touched.
+        .map_err(|join| format!("snapshot publication stopped unexpectedly: {join}"))
+        .and_then(|published| published.map_err(|error| error.to_string()));
+        let telemetry = self.telemetry.as_deref();
+        let result = match published {
+            Ok(report) => {
+                if let Some(error) = &report.prune_error {
+                    tracing::warn!(%error, snapshot_id = %report.snapshot.id, "snapshot retention failed; older snapshots kept until the next publication");
+                }
+                tracing::info!(
+                    snapshot_id = %report.snapshot.id,
+                    size_bytes = report.snapshot.size_bytes,
+                    generation = report.snapshot.header.progress.generation,
+                    pruned = report.pruned,
+                    "snapshot published"
+                );
+                if let Some(telemetry) = telemetry {
+                    telemetry.snapshot(
+                        SnapshotOperation::Create,
+                        SnapshotOutcome::Success,
+                        report.snapshot.size_bytes,
+                    );
+                }
+                Ok(SnapshotCreated::from(&report))
+            }
+            Err(reason) => {
+                tracing::error!(reason, "snapshot failed; earlier snapshots are unchanged");
+                Err(SnapshotRefusal::Failed(reason))
+            }
+        };
+        if result.is_err()
+            && let Some(telemetry) = telemetry
+        {
+            telemetry.snapshot(SnapshotOperation::Create, SnapshotOutcome::Failure, 0);
+        }
+        Ok(result)
+    }
+
     /// Whether the inspection routes are enabled.
     pub(crate) fn inspection(&self) -> bool {
         self.info.inspection
@@ -3010,6 +3126,68 @@ mod tests {
     use crate::api::WireNode;
     use std::time::Duration;
     use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn a_second_snapshot_is_refused_while_one_is_in_progress() {
+        use axum::response::IntoResponse;
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-service-snapshot-busy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_snapshot_dir(&dir)
+            .unwrap();
+        let service =
+            Service::with_config(ConnectivityGraph::default(), 2, Lifecycle::new(), &config);
+        let mark = service.snapshots.as_ref().unwrap().try_begin().unwrap();
+        assert!(matches!(
+            service.create_snapshot().await,
+            Ok(Err(crate::snapshot::SnapshotRefusal::InProgress))
+        ));
+        let response = crate::api::create_snapshot(axum::extract::State(service.clone()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("snapshot_in_progress"));
+        drop(mark);
+        // With the mark cleared, the graph's own state decides: no generation yet.
+        assert!(matches!(
+            service.create_snapshot().await,
+            Ok(Err(crate::snapshot::SnapshotRefusal::Uninitialized))
+        ));
+        drop((service, config));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Without admission capacity the copy is refused before any job.
+        // Another directory: a restore at startup may still hold the first.
+        let dir = dir.with_extension("busy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_snapshot_dir(&dir)
+            .unwrap();
+        let service =
+            Service::with_config(ConnectivityGraph::default(), 0, Lifecycle::new(), &config);
+        let response = crate::api::create_snapshot(axum::extract::State(service.clone()))
+            .await
+            .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("busy"));
+        drop((service, config));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn add(node: u64) -> Operation {
         Operation::AddNode {

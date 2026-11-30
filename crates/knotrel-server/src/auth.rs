@@ -120,7 +120,8 @@ pub enum Action {
     /// Feeder imports.
     Import,
     /// Graph administration: creating, updating and deleting graph resources
-    /// (`POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`).
+    /// (`POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`), and
+    /// snapshots of the default graph (`POST /v1/snapshots`).
     GraphAdmin,
     /// Tenant administration: with [`RoleAuthorizer`], acting on the
     /// resources of any tenant (the `tenant` query parameter of the graph
@@ -926,6 +927,7 @@ fn route_action(route: Route) -> Option<(Action, Resource)> {
         }
         Route::FeederEvents => (Action::FeederData, default_graph()),
         Route::FeederImport => (Action::Import, default_graph()),
+        Route::Snapshots => (Action::GraphAdmin, default_graph()),
         Route::Graphs | Route::Graph => return None,
     })
 }

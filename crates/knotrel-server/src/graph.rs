@@ -94,6 +94,11 @@ impl ServiceGraph {
         Self { topology, order }
     }
 
+    /// The engine or lifecycle facade, read-only (snapshots list it).
+    pub(crate) fn topology(&self) -> &Topology {
+        &self.topology
+    }
+
     /// Whether lifecycle operations are supported.
     pub(crate) fn is_lifecycle(&self) -> bool {
         matches!(self.topology, Topology::Lifecycle(_))

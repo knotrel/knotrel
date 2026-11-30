@@ -382,6 +382,7 @@ version = "1.2.0"
 dependencies = [
  "getrandom",
  "knotrel-core",
+ "knotrel-storage",
  "parking_lot 0.13.0",
  "tokio",
 ]
@@ -395,6 +396,7 @@ dependencies = [
  "hyper-util",
  "knotrel-core",
  "knotrel-runtime",
+ "knotrel-storage",
  "mimalloc",
  "mime",
  "parking_lot 0.13.0",
