@@ -30,6 +30,8 @@ items = [
     "knotrel_runtime::IdError",
     "knotrel_runtime::LimitError",
     "knotrel_runtime::LookupError",
+    # Proposed in WP-R PR 3 (#156), for maintainer review in its pull request.
+    "knotrel_runtime::SessionError",
 ]
 
 # Narrowings: a stable item or implementation made experimental, internal or

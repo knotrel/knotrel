@@ -1,0 +1,909 @@
+//! Per-graph synchronization state of a source-managed graph: the state
+//! version, generation and source cursor, the feeder session and lease, the
+//! synchronization status with its readiness word, and the bounded
+//! deduplication window.
+//!
+//! These are concrete runtime types (WP-R PR 3 of #156, ADR 0015) so that
+//! every graph owns its own copy and a later snapshot and restore (WP-P) can
+//! read and rebuild them inside the runtime. They hold no HTTP or telemetry
+//! concerns: operations return typed outcomes, and the caller maps them to
+//! its protocol errors. Time is passed in as a monotonic [`Instant`], so the
+//! caller chooses the clock.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::time::{Duration, Instant};
+
+/// Feeder synchronization status of a source-managed graph.
+///
+/// The numeric codes are the status field of the [`ReadinessWord`]; the
+/// names ([`SyncStatus::as_str`]) are the wire values of the HTTP contract.
+/// The set is closed: a new status would be an HTTP contract change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SyncStatus {
+    /// No generation has been published yet.
+    Uninitialized = 0,
+    /// The first baseline import is in progress.
+    Loading = 1,
+    /// A generation is published and the feeder has not proven it current.
+    CatchingUp = 2,
+    /// A synchronization barrier proved the generation current.
+    Ready = 3,
+    /// Synchronization was lost (an expired lease or a newer feeder epoch)
+    /// and can be proven again by a barrier.
+    Stale = 4,
+    /// The source and the graph diverged; only a replacement import recovers.
+    Desynchronized = 5,
+}
+
+impl SyncStatus {
+    /// Every status, in code order.
+    pub const ALL: [Self; 6] = [
+        Self::Uninitialized,
+        Self::Loading,
+        Self::CatchingUp,
+        Self::Ready,
+        Self::Stale,
+        Self::Desynchronized,
+    ];
+
+    /// The `snake_case` wire name, for example `"catching_up"`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Uninitialized => "uninitialized",
+            Self::Loading => "loading",
+            Self::CatchingUp => "catching_up",
+            Self::Ready => "ready",
+            Self::Stale => "stale",
+            Self::Desynchronized => "desynchronized",
+        }
+    }
+
+    /// The numeric code stored in a [`ReadinessWord`].
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    /// The status of a numeric code, or `None` for an unknown code.
+    ///
+    /// ```
+    /// use knotrel_runtime::SyncStatus;
+    ///
+    /// assert_eq!(SyncStatus::from_code(3), Some(SyncStatus::Ready));
+    /// assert_eq!(SyncStatus::from_code(9), None);
+    /// ```
+    pub const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Uninitialized),
+            1 => Some(Self::Loading),
+            2 => Some(Self::CatchingUp),
+            3 => Some(Self::Ready),
+            4 => Some(Self::Stale),
+            5 => Some(Self::Desynchronized),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for SyncStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const STATUS_BITS: u32 = 4;
+const SEQUENCE_BITS: u32 = u16::BITS;
+const DEADLINE_BITS: u32 = u64::BITS - STATUS_BITS - SEQUENCE_BITS;
+const SEQUENCE_SHIFT: u32 = STATUS_BITS;
+const DEADLINE_SHIFT: u32 = STATUS_BITS + SEQUENCE_BITS;
+const STATUS_MASK: u64 = (1_u64 << STATUS_BITS) - 1;
+const SEQUENCE_MASK: u64 = (1_u64 << SEQUENCE_BITS) - 1;
+const DEADLINE_MASK: u64 = (1_u64 << DEADLINE_BITS) - 1;
+
+/// The readiness of a graph packed into one `u64`, so that it can be
+/// published in an atomic and read without the graph lock.
+///
+/// Layout, from the least significant bit: the [`SyncStatus`] code (4 bits),
+/// a publication sequence (16 bits, wrapping) and the lease deadline in
+/// milliseconds of a caller-chosen monotonic origin (44 bits, about 557
+/// years; `0` means no lease). Packing truncates each field to its width.
+///
+/// ```
+/// use knotrel_runtime::{ReadinessWord, SyncStatus};
+///
+/// let word = ReadinessWord::pack(SyncStatus::Ready, 7, 1_500);
+/// assert_eq!(
+///     ReadinessWord::unpack(word),
+///     ReadinessWord { status: SyncStatus::Ready, seq: 7, deadline_millis: 1_500 }
+/// );
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadinessWord {
+    /// The synchronization status.
+    pub status: SyncStatus,
+    /// The publication sequence, which distinguishes successive publications
+    /// of the same status and deadline (for compare-and-swap).
+    pub seq: u16,
+    /// The lease deadline in milliseconds of the publisher's origin, or `0`.
+    pub deadline_millis: u64,
+}
+
+impl ReadinessWord {
+    /// The largest representable deadline, in milliseconds.
+    pub const MAX_DEADLINE_MILLIS: u64 = DEADLINE_MASK;
+
+    /// Packs the three fields into one word.
+    pub const fn pack(status: SyncStatus, seq: u16, deadline_millis: u64) -> u64 {
+        let status_bits = (status.code() as u64) & STATUS_MASK;
+        let seq_bits = ((seq as u64) & SEQUENCE_MASK) << SEQUENCE_SHIFT;
+        let deadline_bits = (deadline_millis & DEADLINE_MASK) << DEADLINE_SHIFT;
+        status_bits | seq_bits | deadline_bits
+    }
+
+    /// Unpacks a word produced by [`ReadinessWord::pack`]. An unknown status
+    /// code reads as [`SyncStatus::Uninitialized`].
+    pub const fn unpack(word: u64) -> Self {
+        let status = match SyncStatus::from_code((word & STATUS_MASK) as u8) {
+            Some(status) => status,
+            None => SyncStatus::Uninitialized,
+        };
+        Self {
+            status,
+            seq: ((word >> SEQUENCE_SHIFT) & SEQUENCE_MASK) as u16,
+            deadline_millis: (word >> DEADLINE_SHIFT) & DEADLINE_MASK,
+        }
+    }
+}
+
+/// The state version of a graph: the number of effective mutations since its
+/// generation was published, as an unbounded decimal counter.
+///
+/// It never wraps or saturates. The digits are stored little-endian, one per
+/// byte: [`StateVersion::increment`] is amortized O(1) and worst-case
+/// O(log M) after M increments (a carry through every digit), and storage
+/// and formatting are O(log M).
+///
+/// ```
+/// use knotrel_runtime::StateVersion;
+///
+/// let mut version = StateVersion::parse("99").unwrap();
+/// version.increment();
+/// assert_eq!(version.to_string(), "100");
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StateVersion {
+    // Little-endian decimal digits, each 0..=9, without trailing zeros
+    // except the single digit of zero.
+    digits: Vec<u8>,
+}
+
+impl StateVersion {
+    /// The version zero.
+    pub fn zero() -> Self {
+        Self { digits: vec![0] }
+    }
+
+    /// Parses a non-empty string of ASCII decimal digits. Leading zeros are
+    /// accepted and dropped; anything else returns `None`.
+    pub fn parse(decimal: &str) -> Option<Self> {
+        if decimal.is_empty() || !decimal.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let significant = decimal.trim_start_matches('0');
+        if significant.is_empty() {
+            return Some(Self::zero());
+        }
+        Some(Self {
+            digits: significant.bytes().rev().map(|b| b - b'0').collect(),
+        })
+    }
+
+    /// Whether this is the version zero.
+    pub fn is_zero(&self) -> bool {
+        self.digits == [0]
+    }
+
+    /// Adds one.
+    pub fn increment(&mut self) {
+        for digit in &mut self.digits {
+            if *digit < 9 {
+                *digit += 1;
+                return;
+            }
+            *digit = 0;
+        }
+        self.digits.push(1);
+    }
+}
+
+impl Default for StateVersion {
+    fn default() -> Self {
+        Self::zero()
+    }
+}
+
+impl fmt::Display for StateVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for digit in self.digits.iter().rev() {
+            fmt::Write::write_char(f, char::from(b'0' + digit))?;
+        }
+        Ok(())
+    }
+}
+
+/// The canonical form of one feeder event's operation, normalized for
+/// undirected edges (`source <= target`).
+///
+/// Together with the source position it is the duplicate-detection
+/// fingerprint of an event: the operation type, the normalized endpoints and
+/// any lifecycle flag all take part, so a retry that changes any of them is a
+/// conflicting duplicate.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CanonicalOp {
+    /// Adds a node.
+    AddNode {
+        /// The node.
+        node: u64,
+    },
+    /// Links two nodes.
+    Link {
+        /// The smaller endpoint.
+        source: u64,
+        /// The larger endpoint.
+        target: u64,
+    },
+    /// Cuts the edge between two nodes.
+    Cut {
+        /// The smaller endpoint.
+        source: u64,
+        /// The larger endpoint.
+        target: u64,
+    },
+    /// Advances the source position without changing the graph.
+    Progress,
+    /// Activates or deactivates a node.
+    SetNodeActive {
+        /// The node.
+        node: u64,
+        /// Whether the node becomes active.
+        active: bool,
+    },
+    /// Enables or disables an edge.
+    SetEdgeEnabled {
+        /// The smaller endpoint.
+        source: u64,
+        /// The larger endpoint.
+        target: u64,
+        /// Whether the edge becomes enabled.
+        enabled: bool,
+    },
+    /// Removes a node.
+    RemoveNode {
+        /// The node.
+        node: u64,
+    },
+}
+
+/// One committed event retained in a [`DedupWindow`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DedupEntry {
+    /// The event's delivery sequence (at least 1).
+    pub delivery_sequence: u64,
+    /// The event's identifier.
+    pub event_id: String,
+    /// The source position the event committed.
+    pub source_position: String,
+    /// The event's canonical operation.
+    pub canonical_op: CanonicalOp,
+    /// Whether the event changed the graph.
+    pub changed: bool,
+}
+
+/// Where a delivery sequence stands relative to a [`DedupWindow`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DedupLookup<'a> {
+    /// A committed sequence whose entry is still retained.
+    InWindow(&'a DedupEntry),
+    /// A sequence at or below the applied sequence that is not retained:
+    /// evicted, or never committed (sequence 0).
+    Evicted,
+    /// A sequence above the applied sequence, so not yet committed.
+    Future,
+}
+
+/// The bounded window of the most recently committed events of a graph,
+/// indexed by delivery sequence and by event identifier.
+///
+/// It retains the last `capacity` committed sequences in a ring
+/// (slot `sequence % capacity`) plus a map from event identifier to
+/// sequence. [`DedupWindow::check_sequence`] and
+/// [`DedupWindow::contains_event_id`] are O(1) expected (hash map) and
+/// [`DedupWindow::record`] is O(1) expected plus the event identifier's
+/// length; memory is O(capacity) entries.
+///
+/// Invariant: the map holds exactly the event identifiers of the entries in
+/// the ring, because recording an entry removes the identifier of the entry
+/// it evicts or overwrites.
+#[derive(Debug)]
+pub struct DedupWindow {
+    capacity: usize,
+    ring: Vec<Option<DedupEntry>>,
+    event_ids: HashMap<String, u64>,
+}
+
+impl DedupWindow {
+    /// An empty window retaining `capacity` sequences; a capacity of zero
+    /// is raised to one.
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            ring: (0..capacity).map(|_| None).collect(),
+            event_ids: HashMap::new(),
+        }
+    }
+
+    /// The number of sequences retained.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The number of entries currently retained.
+    pub fn len(&self) -> usize {
+        self.event_ids.len()
+    }
+
+    /// Whether no entry is retained.
+    pub fn is_empty(&self) -> bool {
+        self.event_ids.is_empty()
+    }
+
+    /// Forgets every entry.
+    pub fn reset(&mut self) {
+        self.ring.fill(None);
+        self.event_ids.clear();
+    }
+
+    /// Classifies `sequence` against the window and the graph's applied
+    /// sequence `applied`.
+    pub fn check_sequence(&self, sequence: u64, applied: u64) -> DedupLookup<'_> {
+        if sequence > applied {
+            return DedupLookup::Future;
+        }
+        if sequence == 0 {
+            return DedupLookup::Evicted;
+        }
+        let capacity = self.capacity as u64;
+        let oldest = if applied >= capacity {
+            applied - capacity + 1
+        } else {
+            1
+        };
+        if sequence < oldest {
+            return DedupLookup::Evicted;
+        }
+        match &self.ring[self.slot(sequence)] {
+            Some(entry) if entry.delivery_sequence == sequence => DedupLookup::InWindow(entry),
+            _ => DedupLookup::Evicted,
+        }
+    }
+
+    /// Whether a retained entry has this event identifier.
+    pub fn contains_event_id(&self, event_id: &str) -> bool {
+        self.event_ids.contains_key(event_id)
+    }
+
+    /// Retains `entry`, evicting the entry `capacity` sequences older and any
+    /// entry in the same slot.
+    pub fn record(&mut self, entry: DedupEntry) {
+        let sequence = entry.delivery_sequence;
+        if let Some(evicted) = sequence.checked_sub(self.capacity as u64)
+            && evicted >= 1
+        {
+            let slot = self.slot(evicted);
+            if let Some(old) = self.ring[slot].take_if(|old| old.delivery_sequence == evicted) {
+                self.event_ids.remove(&old.event_id);
+            }
+        }
+        let slot = self.slot(sequence);
+        if let Some(old) = self.ring[slot].take() {
+            self.event_ids.remove(&old.event_id);
+        }
+        self.event_ids.insert(entry.event_id.clone(), sequence);
+        self.ring[slot] = Some(entry);
+    }
+
+    fn slot(&self, sequence: u64) -> usize {
+        // The remainder is below `capacity`, which is a `usize`.
+        (sequence % self.capacity as u64) as usize
+    }
+}
+
+/// A feeder session or lease check that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionError {
+    /// No feeder session is registered.
+    SessionRequired,
+    /// The request's session or epoch is not the active one, or a session
+    /// registration would not supersede the active one.
+    Fenced,
+    /// The active session's lease has expired (or was never granted).
+    LeaseExpired,
+}
+
+impl fmt::Display for SessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SessionRequired => "no feeder session is registered",
+            Self::Fenced => "the feeder session or epoch is fenced",
+            Self::LeaseExpired => "the feeder lease has expired",
+        })
+    }
+}
+
+impl std::error::Error for SessionError {}
+
+/// The generation counter cannot advance past `u64::MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GenerationExhausted;
+
+impl fmt::Display for GenerationExhausted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the generation counter is exhausted")
+    }
+}
+
+impl std::error::Error for GenerationExhausted {}
+
+/// The fields of a [`GraphSync`], public for tests through the
+/// `test-support` feature only.
+#[derive(Debug)]
+pub struct GraphSyncFields {
+    /// The state version of the current generation.
+    pub version: StateVersion,
+    /// The current generation; `0` before the first import.
+    pub generation: u64,
+    /// The source identifier of the current generation.
+    pub source_id: Option<String>,
+    /// The source epoch of the current generation.
+    pub source_epoch: Option<String>,
+    /// The last committed source position.
+    pub source_position: Option<String>,
+    /// The last committed delivery sequence of the current generation.
+    pub applied_delivery_sequence: u64,
+    /// The active feeder session.
+    pub feeder_session_id: Option<String>,
+    /// The active feeder epoch.
+    pub feeder_epoch: u64,
+    /// The active lease duration.
+    pub lease_duration: Duration,
+    /// The active lease deadline.
+    pub lease_deadline: Option<Instant>,
+    /// The stored synchronization status.
+    pub status: SyncStatus,
+    /// The sequence of the last readiness word produced.
+    pub publication_seq: u16,
+    /// The epoch under which the lease last expired, until a barrier proves
+    /// synchronization again or a generation is published.
+    pub last_expired_epoch: Option<u64>,
+    /// The deduplication window of the current generation.
+    pub dedup: DedupWindow,
+}
+
+/// The synchronization state of one source-managed graph.
+///
+/// It lives inside the graph's state, so the graph lock serializes every
+/// operation and a snapshot read under the lock is coherent. Operations that
+/// depend on time take the current instant of the caller's monotonic clock.
+///
+/// The status follows these transitions:
+///
+/// - [`GraphSync::begin_generation`] (an import) moves any status to
+///   [`SyncStatus::CatchingUp`] and resets the version, the applied sequence,
+///   the deduplication window and the expiry fence;
+/// - [`GraphSync::mark_synchronized`] (an exact barrier) moves
+///   `CatchingUp` or `Stale` to [`SyncStatus::Ready`];
+/// - an expired lease, or a session that supersedes the active one, moves
+///   `Ready` (and, for expiry, `CatchingUp`) to [`SyncStatus::Stale`];
+/// - [`GraphSync::desynchronize`] moves any status to
+///   [`SyncStatus::Desynchronized`].
+///
+/// ```
+/// use knotrel_runtime::{GraphSync, SyncStatus};
+/// use std::time::{Duration, Instant};
+///
+/// let now = Instant::now();
+/// let mut sync = GraphSync::new(16);
+/// sync.register_session("feeder-a", 1, Duration::from_secs(10), now)?;
+/// let generation = sync.begin_generation("pg".into(), "e1".into(), "p0".into())?;
+/// assert_eq!((generation, sync.status()), (1, SyncStatus::CatchingUp));
+/// sync.validate_session("feeder-a", 1, now)?;
+/// assert!(sync.mark_synchronized());
+/// assert_eq!(sync.effective_status(now), SyncStatus::Ready);
+/// // Past the deadline the graph reads as stale.
+/// assert_eq!(sync.effective_status(now + Duration::from_secs(11)), SyncStatus::Stale);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug)]
+pub struct GraphSync {
+    fields: GraphSyncFields,
+}
+
+impl GraphSync {
+    /// The lease duration before any session registration sets one.
+    pub const DEFAULT_LEASE_DURATION: Duration = Duration::from_secs(10);
+
+    /// The state of a graph that has no generation yet, with a
+    /// deduplication window of `dedup_capacity` sequences.
+    pub fn new(dedup_capacity: usize) -> Self {
+        Self {
+            fields: GraphSyncFields {
+                version: StateVersion::zero(),
+                generation: 0,
+                source_id: None,
+                source_epoch: None,
+                source_position: None,
+                applied_delivery_sequence: 0,
+                feeder_session_id: None,
+                feeder_epoch: 0,
+                lease_duration: Self::DEFAULT_LEASE_DURATION,
+                lease_deadline: None,
+                status: SyncStatus::Uninitialized,
+                publication_seq: 0,
+                last_expired_epoch: None,
+                dedup: DedupWindow::new(dedup_capacity),
+            },
+        }
+    }
+
+    /// Every field, for tests that seed a state directly. Unsupported:
+    /// writing the fields can break the invariants of this type.
+    #[cfg(feature = "test-support")]
+    pub fn fields_mut_for_test(&mut self) -> &mut GraphSyncFields {
+        &mut self.fields
+    }
+
+    /// The state version of the current generation.
+    pub fn version(&self) -> &StateVersion {
+        &self.fields.version
+    }
+
+    /// The current generation; `0` before the first import.
+    pub fn generation(&self) -> u64 {
+        self.fields.generation
+    }
+
+    /// The source identifier of the current generation.
+    pub fn source_id(&self) -> Option<&str> {
+        self.fields.source_id.as_deref()
+    }
+
+    /// The source epoch of the current generation.
+    pub fn source_epoch(&self) -> Option<&str> {
+        self.fields.source_epoch.as_deref()
+    }
+
+    /// The last committed source position: the import's position until the
+    /// first event commits.
+    pub fn source_position(&self) -> Option<&str> {
+        self.fields.source_position.as_deref()
+    }
+
+    /// The last committed delivery sequence of the current generation.
+    pub fn applied_delivery_sequence(&self) -> u64 {
+        self.fields.applied_delivery_sequence
+    }
+
+    /// The active feeder session.
+    pub fn feeder_session_id(&self) -> Option<&str> {
+        self.fields.feeder_session_id.as_deref()
+    }
+
+    /// The active feeder epoch (`0` before any registration).
+    pub fn feeder_epoch(&self) -> u64 {
+        self.fields.feeder_epoch
+    }
+
+    /// The active lease duration.
+    pub fn lease_duration(&self) -> Duration {
+        self.fields.lease_duration
+    }
+
+    /// The active lease deadline, if a session holds a lease.
+    pub fn lease_deadline(&self) -> Option<Instant> {
+        self.fields.lease_deadline
+    }
+
+    /// The epoch under which the lease last expired, if a barrier has not
+    /// proven synchronization since. Barriers under this epoch or an older
+    /// one are fenced ([`GraphSync::is_fenced_epoch`]).
+    pub fn last_expired_epoch(&self) -> Option<u64> {
+        self.fields.last_expired_epoch
+    }
+
+    /// The stored status, without the lease check of
+    /// [`GraphSync::effective_status`].
+    pub fn status(&self) -> SyncStatus {
+        self.fields.status
+    }
+
+    /// The deduplication window of the current generation.
+    pub fn dedup(&self) -> &DedupWindow {
+        &self.fields.dedup
+    }
+
+    /// Whether the lease has expired at `now`; no lease counts as expired.
+    pub fn lease_expired(&self, now: Instant) -> bool {
+        self.fields
+            .lease_deadline
+            .is_none_or(|deadline| now > deadline)
+    }
+
+    /// The status as reported at `now`: `Ready` and `CatchingUp` read as
+    /// `Stale` once the lease has expired, without changing the state.
+    pub fn effective_status(&self, now: Instant) -> SyncStatus {
+        let status = self.fields.status;
+        if matches!(status, SyncStatus::Ready | SyncStatus::CatchingUp) && self.lease_expired(now) {
+            SyncStatus::Stale
+        } else {
+            status
+        }
+    }
+
+    /// Records an expired lease: `Ready` and `CatchingUp` become `Stale`
+    /// and the current epoch is fenced. Returns whether the lease had
+    /// expired.
+    pub fn expire_lease_if_due(&mut self, now: Instant) -> bool {
+        if !self.lease_expired(now) {
+            return false;
+        }
+        self.expire_lease();
+        true
+    }
+
+    fn expire_lease(&mut self) {
+        let fields = &mut self.fields;
+        if matches!(fields.status, SyncStatus::Ready | SyncStatus::CatchingUp) {
+            fields.status = SyncStatus::Stale;
+        }
+        fields.last_expired_epoch = Some(fields.feeder_epoch);
+    }
+
+    /// Registers or renews the feeder session and grants a lease of
+    /// `lease_duration` from `now`.
+    ///
+    /// - The active session at a newer epoch, or a new session at a strictly
+    ///   newer epoch, takes over; a `Ready` graph becomes `Stale`, because a
+    ///   new epoch must prove synchronization again.
+    /// - The active session at its current epoch renews; a `Ready` graph
+    ///   becomes `Stale` if its lease had expired.
+    /// - Anything older is [`SessionError::Fenced`] and changes nothing but
+    ///   the expiry record.
+    ///
+    /// An expired lease is recorded first ([`GraphSync::expire_lease_if_due`]).
+    pub fn register_session(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        lease_duration: Duration,
+        now: Instant,
+    ) -> Result<(), SessionError> {
+        let was_expired = self.expire_lease_if_due(now);
+        let fields = &mut self.fields;
+        match fields.feeder_session_id.as_deref() {
+            Some(active) if active == session_id => {
+                if epoch < fields.feeder_epoch {
+                    return Err(SessionError::Fenced);
+                }
+                if (epoch > fields.feeder_epoch || was_expired)
+                    && fields.status == SyncStatus::Ready
+                {
+                    fields.status = SyncStatus::Stale;
+                }
+            }
+            Some(_) => {
+                if epoch <= fields.feeder_epoch {
+                    return Err(SessionError::Fenced);
+                }
+                if fields.status == SyncStatus::Ready {
+                    fields.status = SyncStatus::Stale;
+                }
+                fields.feeder_session_id = Some(session_id.to_owned());
+            }
+            None => fields.feeder_session_id = Some(session_id.to_owned()),
+        }
+        fields.feeder_epoch = epoch;
+        fields.lease_duration = lease_duration;
+        fields.lease_deadline = Some(now + lease_duration);
+        Ok(())
+    }
+
+    /// Renews the active session's lease for its lease duration from `now`.
+    ///
+    /// An expired lease is recorded first, then renewed: a heartbeat after
+    /// expiry succeeds, but the graph stays `Stale` until a barrier.
+    pub fn heartbeat(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        now: Instant,
+    ) -> Result<(), SessionError> {
+        self.check_session(session_id, epoch)?;
+        self.expire_lease_if_due(now);
+        self.fields.lease_deadline = Some(now + self.fields.lease_duration);
+        Ok(())
+    }
+
+    /// Checks that `session_id` at `epoch` is the active session and that
+    /// its lease is valid at `now`. An expired lease is recorded
+    /// ([`GraphSync::expire_lease_if_due`]) and refused.
+    pub fn validate_session(
+        &mut self,
+        session_id: &str,
+        epoch: u64,
+        now: Instant,
+    ) -> Result<(), SessionError> {
+        self.check_session(session_id, epoch)?;
+        match self.fields.lease_deadline {
+            Some(deadline) if now <= deadline => Ok(()),
+            Some(_) => {
+                self.expire_lease();
+                Err(SessionError::LeaseExpired)
+            }
+            None => Err(SessionError::LeaseExpired),
+        }
+    }
+
+    fn check_session(&self, session_id: &str, epoch: u64) -> Result<(), SessionError> {
+        match self.fields.feeder_session_id.as_deref() {
+            None => Err(SessionError::SessionRequired),
+            Some(active) if active != session_id || epoch != self.fields.feeder_epoch => {
+                Err(SessionError::Fenced)
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Whether a synchronization proof under `epoch` is fenced: the lease
+    /// expired under this epoch or a newer one, and only a strictly newer
+    /// epoch may prove synchronization again.
+    pub fn is_fenced_epoch(&self, epoch: u64) -> bool {
+        self.fields
+            .last_expired_epoch
+            .is_some_and(|expired| epoch <= expired)
+    }
+
+    /// Publishes a new generation from an import at the given source
+    /// coordinates and returns its number.
+    ///
+    /// The version and applied sequence restart at zero, the deduplication
+    /// window and the expiry fence are cleared, and the status becomes
+    /// `CatchingUp`. The feeder session and lease are kept. On
+    /// [`GenerationExhausted`] nothing changes.
+    pub fn begin_generation(
+        &mut self,
+        source_id: String,
+        source_epoch: String,
+        source_position: String,
+    ) -> Result<u64, GenerationExhausted> {
+        let fields = &mut self.fields;
+        let generation = fields
+            .generation
+            .checked_add(1)
+            .ok_or(GenerationExhausted)?;
+        fields.generation = generation;
+        fields.version = StateVersion::zero();
+        fields.source_id = Some(source_id);
+        fields.source_epoch = Some(source_epoch);
+        fields.source_position = Some(source_position);
+        fields.applied_delivery_sequence = 0;
+        fields.status = SyncStatus::CatchingUp;
+        fields.dedup.reset();
+        fields.last_expired_epoch = None;
+        Ok(generation)
+    }
+
+    /// Adds one effective mutation to the state version.
+    pub fn increment_version(&mut self) {
+        self.fields.version.increment();
+    }
+
+    /// Commits the next event: it becomes the applied delivery sequence and
+    /// source position, it is retained in the deduplication window, and the
+    /// version advances if it changed the graph (a `Progress` event never
+    /// does).
+    ///
+    /// The caller checks beforehand that `entry.delivery_sequence` is the
+    /// applied sequence plus one; this is asserted in debug builds.
+    pub fn commit_event(&mut self, entry: DedupEntry) {
+        let fields = &mut self.fields;
+        debug_assert_eq!(
+            Some(entry.delivery_sequence),
+            fields.applied_delivery_sequence.checked_add(1),
+            "events commit in sequence"
+        );
+        if entry.changed && entry.canonical_op != CanonicalOp::Progress {
+            fields.version.increment();
+        }
+        fields.applied_delivery_sequence = entry.delivery_sequence;
+        // `clone_from` reuses the retained position's capacity.
+        fields
+            .source_position
+            .get_or_insert_default()
+            .clone_from(&entry.source_position);
+        fields.dedup.record(entry);
+    }
+
+    /// Records a proven synchronization: `CatchingUp` or `Stale` becomes
+    /// `Ready`, and the expiry fence is cleared. Returns whether the status
+    /// changed: `false` when it was already `Ready`.
+    ///
+    /// Only those three statuses can be synchronized, and the caller refuses
+    /// a barrier on any other status beforehand; for any other status this
+    /// returns `false` and changes nothing.
+    pub fn mark_synchronized(&mut self) -> bool {
+        let fields = &mut self.fields;
+        let changed = match fields.status {
+            SyncStatus::Ready => false,
+            SyncStatus::CatchingUp | SyncStatus::Stale => true,
+            SyncStatus::Uninitialized | SyncStatus::Loading | SyncStatus::Desynchronized => {
+                return false;
+            }
+        };
+        fields.status = SyncStatus::Ready;
+        fields.last_expired_epoch = None;
+        changed
+    }
+
+    /// Moves the graph to `Desynchronized`. Returns whether it was not
+    /// already there.
+    pub fn desynchronize(&mut self) -> bool {
+        let changed = self.fields.status != SyncStatus::Desynchronized;
+        self.fields.status = SyncStatus::Desynchronized;
+        changed
+    }
+
+    /// Overrides the stored status. Intended for tests and for recovery
+    /// paths that restore a known status; protocol paths use the typed
+    /// operations above.
+    pub fn set_status(&mut self, status: SyncStatus) {
+        self.fields.status = status;
+    }
+
+    /// The next readiness word of this graph: its stored status, a new
+    /// publication sequence and the lease deadline in milliseconds since
+    /// `origin` (`0` without a lease, saturating at the representable
+    /// maximum).
+    pub fn next_readiness_word(&mut self, origin: Instant) -> u64 {
+        let fields = &mut self.fields;
+        let deadline_millis = fields.lease_deadline.map_or(0, |deadline| {
+            let millis = deadline.saturating_duration_since(origin).as_millis();
+            u64::try_from(millis)
+                .unwrap_or(u64::MAX)
+                .min(ReadinessWord::MAX_DEADLINE_MILLIS)
+        });
+        fields.publication_seq = fields.publication_seq.wrapping_add(1);
+        ReadinessWord::pack(fields.status, fields.publication_seq, deadline_millis)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_counts_without_wrapping() {
+        let mut version = StateVersion::zero();
+        assert!(version.is_zero());
+        for _ in 0..1000 {
+            version.increment();
+        }
+        assert_eq!(version.to_string(), "1000");
+        assert_eq!(StateVersion::parse("000"), Some(StateVersion::zero()));
+        assert_eq!(StateVersion::parse("0042").unwrap().to_string(), "42");
+        assert_eq!(StateVersion::parse(""), None);
+        assert_eq!(StateVersion::parse("4a"), None);
+    }
+}

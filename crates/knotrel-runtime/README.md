@@ -29,6 +29,12 @@ run several graphs without the HTTP server. Design:
   Deletion refuses new work at once and removes the graph when the last pin
   is released, also after the drain deadline (30 s by default).
 - **Process-wide import permit,** independent of the number of graphs.
+- **Per-graph synchronization state.** `GraphSync` holds a source-managed
+  graph's state version, generation and source cursor, feeder session and
+  lease, synchronization status (with a lock-free `ReadinessWord`) and
+  bounded deduplication window, with typed operations for session
+  registration, heartbeats, lease checks, imports, event commits and
+  barriers. It is a plain value inside each graph's state.
 
 The crate spawns no thread and needs no executor: jobs are synchronous
 closures run on the caller's thread, and the only `async` functions wait for

@@ -183,7 +183,7 @@ To become the active writer, a feeder registers a session:
 
 ### 4.2 Independent Observation of Lease Expiry
 Lease expiration is checked independently of slow graph worker jobs:
-- The server maintains a lock-free atomic word (`PublishedReadiness`) encoding status, publication sequence, and monotonic deadline millis.
+- The server maintains a lock-free atomic word (`PublishedReadiness`, the runtime's `ReadinessWord`) encoding status, publication sequence, and monotonic deadline millis.
 - Probes (`GET /ready`), stats (`GET /v1/stats`), and request admission gates read this atomic word without acquiring the graph lock.
 - If the current monotonic clock exceeds the published deadline:
   - If server phase was `Ready`, it is immediately observed as **503 `status: "stale"`**, and `/ready` attempts a lock-free CAS to update the published status word to `Stale` without overwriting newer publications.
