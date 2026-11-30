@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/knotrel-core", "crates/knotrel-runtime", "crates/knotrel-server"]
+members = ["crates/knotrel-core", "crates/knotrel-runtime", "crates/knotrel-server", "crates/knotrel-storage"]
 resolver = "3"
 
 [workspace.package]
