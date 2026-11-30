@@ -281,24 +281,23 @@ impl ClusterForestGraph {
     }
 
     /// Calls `visit` once per registered vertex, in unspecified order; `O(V)`.
-    pub(crate) fn for_each_node(&self, mut visit: impl FnMut(NodeId)) {
-        self.ids.keys().for_each(|&node| visit(node));
+    pub(crate) fn for_each_node(&self, visit: impl FnMut(NodeId)) {
+        self.ids.keys().copied().for_each(visit);
     }
 
-    /// Calls `visit(low, high)` once per live edge, `low < high`, in
-    /// unspecified order; `O(V + E)` plus one temporary vector indexed by
-    /// node handle (8 bytes per forest node).
-    pub(crate) fn for_each_edge(&self, mut visit: impl FnMut(NodeId, NodeId)) {
-        let nodes = crate::ids_by_index(
-            self.ids
-                .iter()
-                .map(|(&node, &handle)| (node, handle as usize)),
-            self.nodes.len(),
-        );
-        for &(a, b) in self.edge_index.keys() {
-            let (a, b) = (nodes[a as usize], nodes[b as usize]);
-            visit(a.min(b), a.max(b));
-        }
+    /// Calls `visit(low, high)` once per live edge, `low < high`; see
+    /// [`crate::visit_index_edges`], indexed by node handle (8 bytes per
+    /// forest node).
+    pub(crate) fn for_each_edge(&self, visit: impl FnMut(NodeId, NodeId)) {
+        let ids = self
+            .ids
+            .iter()
+            .map(|(&node, &handle)| (node, handle as usize));
+        let edges = self
+            .edge_index
+            .keys()
+            .map(|&(a, b)| (a as usize, b as usize));
+        crate::visit_index_edges(ids, self.nodes.len(), edges, visit);
     }
 
     /// Registered vertices, O(1).

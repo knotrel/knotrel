@@ -636,6 +636,22 @@ pub(crate) fn ids_by_index(
     nodes
 }
 
+/// Calls `visit(low, high)` once per edge of an engine that keys its edges by
+/// pairs of dense indices below `len`, `low < high`, in the keys' order.
+/// Builds one temporary vector of `len` IDs.
+pub(crate) fn visit_index_edges(
+    ids: impl Iterator<Item = (NodeId, usize)>,
+    len: usize,
+    edges: impl Iterator<Item = (usize, usize)>,
+    mut visit: impl FnMut(NodeId, NodeId),
+) {
+    let nodes = ids_by_index(ids, len);
+    for (a, b) in edges {
+        let (a, b) = (nodes[a], nodes[b]);
+        visit(a.min(b), a.max(b));
+    }
+}
+
 impl Graph {
     /// Reports whether `node` is registered; expected O(1) ID-map lookup.
     pub(crate) fn contains_node(&self, node: NodeId) -> bool {
