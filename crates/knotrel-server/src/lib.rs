@@ -5,7 +5,9 @@
 //! no authentication or authorization: serve it only to trusted local clients.
 //! The optional [`auth`] extension (experimental, new in 1.3) authenticates
 //! requests from a gateway-verified identity; it does not make untrusted
-//! exposure supported. The standalone
+//! exposure supported. The experimental graph resource routes (`/v1/graphs`,
+//! new in 1.3) create and manage further graphs owned by the caller's tenant;
+//! the other routes keep acting on the default graph. The standalone
 //! executable binds to loopback unless explicitly configured otherwise.
 //! [`serve()`] adds bounded connections, timeouts and graceful shutdown.
 //!
@@ -102,6 +104,7 @@ mod api;
 pub mod auth;
 mod configuration;
 mod graph;
+mod graphs;
 mod lifecycle;
 mod logging;
 mod metrics;
@@ -127,7 +130,10 @@ const MAX_BATCH_OPERATIONS: usize = 1024;
 /// `POST /v1/operations`, `POST /v1/batch` and the read-only inspection routes
 /// `GET /v1/nodes`, `GET /v1/nodes/{node}`, `GET /v1/nodes/{node}/edges` and
 /// `GET /v1/edges` (which answer `inspection_disabled` unless
-/// [`ServerConfig::with_inspection`] is enabled). Request
+/// [`ServerConfig::with_inspection`] is enabled), and the experimental graph
+/// resource routes `GET`/`POST /v1/graphs` and `GET`/`PATCH`/`DELETE
+/// /v1/graphs/{graph_id}`, which manage graphs owned by the caller's tenant
+/// without touching the default graph these other routes act on. Request
 /// bodies are limited to 1 MiB; batches contain 1–1024 operations. At most 32
 /// graph jobs may be queued or running. Excess graph requests receive HTTP 503.
 /// A graph lock isolates each request, including all operations in a batch:
@@ -281,6 +287,7 @@ fn build_router_from_service(
         middleware,
         routing::{get, post},
     };
+    let graph_resources = std::sync::Arc::new(graphs::Graphs::new(&config));
     let ready_lifecycle = lifecycle.clone();
     let request_timeout = config.request_timeout();
     let metrics = config
@@ -334,7 +341,21 @@ fn build_router_from_service(
         .route(
             api::Route::FeederBarrier.as_str(),
             post(api::feeder_barrier).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
-        );
+        )
+        .route(
+            api::Route::Graphs.as_str(),
+            get(graphs::list)
+                .post(graphs::create)
+                .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::Route::Graph.as_str(),
+            get(graphs::get)
+                .patch(graphs::update)
+                .delete(graphs::delete)
+                .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .layer(axum::Extension(graph_resources));
     if let Some(metrics) = &metrics {
         let scrape = std::sync::Arc::clone(metrics);
         router = router.route(

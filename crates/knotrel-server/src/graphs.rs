@@ -1,0 +1,892 @@
+//! Graph resources (`/v1/graphs`, experimental, new in 1.3; #155, ADR 0015).
+//!
+//! Create, list, read, update and delete graphs owned by a tenant. The owning
+//! tenant always comes from the authenticated principal
+//! ([`crate::auth::graph_scope`]), never from the request. Lookups happen
+//! only in that tenant's scope, so another tenant's graph, a graph being
+//! deleted, an unknown and a malformed identifier all answer the same 404.
+//!
+//! The routes manage graph records only; reading and changing graph content
+//! goes through the single-graph routes (default graph) in this release.
+//! Records live in memory, like graphs, and are lost on restart.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::{
+    Extension, Json,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use knotrel_core::EngineConfig;
+use knotrel_runtime::{
+    AdmissionLimits, CreateError, DeleteError, DrainOutcome, GraphEntry, GraphId, GraphRecord,
+    GraphStatus, RecordError, RecordPatch, TenantId, UpdateError,
+};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+
+use crate::api::{ErrorCode, SimdJson, error_response};
+use crate::auth::{Action, Grant, ScopeError, graph_scope};
+use crate::graph::ServiceGraph;
+use crate::service::{GraphState, Service};
+use crate::{ServerConfig, ServerMode};
+
+/// Default page size of `GET /v1/graphs`.
+const DEFAULT_LIMIT: usize = 50;
+/// Largest page size of `GET /v1/graphs`.
+const MAX_LIMIT: usize = 100;
+/// Idempotency keys kept per tenant.
+const IDEMPOTENCY_KEYS_PER_TENANT: usize = 256;
+/// How long an idempotency key is kept.
+const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+/// Longest accepted `Idempotency-Key`, in bytes.
+const MAX_IDEMPOTENCY_KEY_BYTES: usize = 64;
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
+const NOT_FOUND_MESSAGE: &str = "graph not found";
+
+/// Settings and state shared by the graph resource handlers.
+pub(crate) struct Graphs {
+    config: ServerConfig,
+    limits: AdmissionLimits,
+    /// How long `DELETE` waits for admitted work before answering 202.
+    delete_wait: Duration,
+    idempotency: Mutex<Idempotency>,
+}
+
+impl Graphs {
+    pub(crate) fn new(config: &ServerConfig) -> Self {
+        // As the default graph's lanes; `ServerConfig` validates them.
+        let limits = AdmissionLimits::new(
+            config.max_pending_jobs(),
+            config.feeder_reserved_jobs(),
+            crate::service::FEEDER_CONTROL_PERMITS,
+        )
+        .and_then(|limits| limits.with_max_concurrent_queries(config.max_concurrent_queries()))
+        .expect("ServerConfig validates the admission limits");
+        Self {
+            config: config.clone(),
+            limits,
+            // Leave the request timeout room to answer.
+            delete_wait: (config.request_timeout() / 2)
+                .min(knotrel_runtime::RuntimeConfig::DEFAULT_DELETION_DRAIN_DEADLINE),
+            idempotency: Mutex::new(Idempotency::default()),
+        }
+    }
+}
+
+/// Recently used idempotency keys of successful creations, per tenant, in
+/// insertion order. Bounded: at most [`IDEMPOTENCY_KEYS_PER_TENANT`] keys per
+/// tenant (oldest evicted first) for at most [`IDEMPOTENCY_RETENTION`], and
+/// tenants without keys are dropped. Lookups scan one tenant's keys: O(256).
+#[derive(Default)]
+struct Idempotency {
+    tenants: HashMap<TenantId, VecDeque<Remembered>>,
+}
+
+struct Remembered {
+    key: String,
+    request: CreateBody,
+    graph: GraphId,
+    at: Instant,
+}
+
+impl Idempotency {
+    fn prune(&mut self, now: Instant) {
+        self.tenants.retain(|_, keys| {
+            while keys
+                .front()
+                .is_some_and(|entry| now.duration_since(entry.at) > IDEMPOTENCY_RETENTION)
+            {
+                keys.pop_front();
+            }
+            !keys.is_empty()
+        });
+    }
+
+    fn find(&self, tenant: &TenantId, key: &str) -> Option<&Remembered> {
+        self.tenants
+            .get(tenant)?
+            .iter()
+            .find(|entry| entry.key == key)
+    }
+
+    fn remember(&mut self, tenant: TenantId, entry: Remembered) {
+        let keys = self.tenants.entry(tenant).or_default();
+        if keys.len() == IDEMPOTENCY_KEYS_PER_TENANT {
+            keys.pop_front();
+        }
+        keys.push_back(entry);
+    }
+}
+
+/// `POST /v1/graphs` body. Every field is optional; unknown fields are refused.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CreateBody {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    environment: Option<String>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    engine: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+}
+
+/// Query parameters of the graph resource routes.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ScopeQuery {
+    tenant: Option<String>,
+}
+
+/// Query parameters of `GET /v1/graphs`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ListQuery {
+    tenant: Option<String>,
+    limit: Option<String>,
+    after: Option<String>,
+}
+
+/// The wire form of a graph resource.
+#[derive(Serialize)]
+struct GraphResource {
+    id: String,
+    object: &'static str,
+    tenant: Option<String>,
+    created_at: String,
+    revision: String,
+    engine: Option<String>,
+    mode: Option<String>,
+    status: &'static str,
+    name: Option<String>,
+    description: Option<String>,
+    environment: Option<String>,
+    metadata: BTreeMap<String, String>,
+}
+
+impl GraphResource {
+    fn new(id: &GraphId, tenant: &TenantId, status: GraphStatus, record: GraphRecord) -> Self {
+        Self {
+            id: id.as_str().to_owned(),
+            object: "graph",
+            tenant: tenant.name().map(str::to_owned),
+            created_at: rfc3339(record.created_at()),
+            revision: record.revision().to_string(),
+            engine: record.engine().map(str::to_owned),
+            mode: record.mode().map(str::to_owned),
+            status: status_name(status),
+            name: record.name().map(str::to_owned),
+            description: record.description().map(str::to_owned),
+            environment: record.environment().map(str::to_owned),
+            metadata: record.metadata().clone(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct GraphList {
+    graphs: Vec<GraphResource>,
+    next_after: Option<String>,
+}
+
+fn status_name(status: GraphStatus) -> &'static str {
+    match status {
+        GraphStatus::Loading => "loading",
+        GraphStatus::Active => "active",
+        GraphStatus::Failed => "failed",
+        _ => "deleting",
+    }
+}
+
+/// Formats seconds since the Unix epoch as RFC 3339 UTC (`YYYY-MM-DDThh:mm:ssZ`).
+///
+/// Converts the day count to a civil date with Howard Hinnant's
+/// `civil_from_days` algorithm (proleptic Gregorian calendar; "chrono-Compatible
+/// Low-Level Date Algorithms", <https://howardhinnant.github.io/date_algorithms.html>).
+/// O(1). Valid for every `u64` up to year 9999's end; later instants are clamped
+/// to `9999-12-31T23:59:59Z` so the output always has four year digits.
+fn rfc3339(seconds: u64) -> String {
+    const MAX: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+    let seconds = seconds.min(MAX);
+    let days = seconds / 86_400;
+    let rem = seconds % 86_400;
+    // civil_from_days with z = days since 1970-01-01, shifted to start eras on 0000-03-01.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+fn not_found() -> Response {
+    error_response(
+        StatusCode::NOT_FOUND,
+        ErrorCode::GraphNotFound,
+        NOT_FOUND_MESSAGE.into(),
+    )
+}
+
+fn invalid(message: impl Into<String>) -> Response {
+    error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::InvalidRequest,
+        message.into(),
+    )
+}
+
+fn record_error(error: RecordError) -> Response {
+    invalid(error.to_string())
+}
+
+fn scope_error(error: ScopeError) -> Response {
+    match error {
+        ScopeError::InvalidSelection(message) => invalid(message),
+        ScopeError::Forbidden => crate::auth::forbidden_response(),
+    }
+}
+
+fn precondition_failed() -> Response {
+    error_response(
+        StatusCode::PRECONDITION_FAILED,
+        ErrorCode::PreconditionFailed,
+        "If-Match does not match the graph's current revision".into(),
+    )
+}
+
+/// Parses a graph identifier from the path. Anything malformed is simply not
+/// found: identifiers are opaque.
+fn graph_id(text: &str) -> Option<GraphId> {
+    GraphId::parse(text).ok().filter(|id| !id.is_default())
+}
+
+/// The strong entity tag of a record revision.
+fn etag(revision: u64) -> HeaderValue {
+    HeaderValue::from_str(&format!("\"{revision}\"")).expect("digits and quotes are a valid header")
+}
+
+/// The revision an `If-Match` header requires.
+enum Precondition {
+    /// No `If-Match`: unconditional.
+    None,
+    /// `If-Match: *`: the graph must exist (it does once found).
+    Any,
+    /// One or more strong tags; matches if any equals the revision.
+    Revisions(Vec<u64>),
+    /// Only tags that can never match (weak or malformed).
+    Never,
+}
+
+impl Precondition {
+    fn parse(headers: &HeaderMap) -> Self {
+        let mut values = headers.get_all(header::IF_MATCH).iter().peekable();
+        if values.peek().is_none() {
+            return Self::None;
+        }
+        let mut revisions = Vec::new();
+        for value in values {
+            let Ok(text) = value.to_str() else { continue };
+            for tag in text.split(',').map(str::trim) {
+                if tag == "*" {
+                    return Self::Any;
+                }
+                // Strong comparison (RFC 9110 §13.1.1): weak tags never match.
+                if let Some(digits) = tag.strip_prefix('"').and_then(|t| t.strip_suffix('"'))
+                    && !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(revision) = digits.parse()
+                {
+                    revisions.push(revision);
+                }
+            }
+        }
+        if revisions.is_empty() {
+            Self::Never
+        } else {
+            Self::Revisions(revisions)
+        }
+    }
+
+    /// The single revision to compare atomically, `Ok(None)` when any
+    /// revision passes, or `Err` when none can.
+    fn expected(&self, current: u64) -> Result<Option<u64>, ()> {
+        match self {
+            Self::None | Self::Any => Ok(None),
+            Self::Never => Err(()),
+            // Several tags: the one equal to the current revision, if any.
+            Self::Revisions(revisions) => revisions
+                .iter()
+                .find(|revision| **revision == current)
+                .map(|revision| Some(*revision))
+                .ok_or(()),
+        }
+    }
+}
+
+fn resource_response(
+    status: StatusCode,
+    id: &GraphId,
+    tenant: &TenantId,
+    graph_status: GraphStatus,
+    record: GraphRecord,
+) -> Response {
+    let revision = record.revision();
+    let mut response = (
+        status,
+        Json(GraphResource::new(id, tenant, graph_status, record)),
+    )
+        .into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::ETAG, etag(revision));
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The engine and mode of a new graph, from the request or the server
+/// defaults.
+fn resolve_kind(
+    config: &ServerConfig,
+    body: &CreateBody,
+) -> Result<(EngineConfig, ServerMode), &'static str> {
+    let engine = match body.engine.as_deref() {
+        None => config.engine(),
+        Some("compact-bfs") => EngineConfig::CompactBfs,
+        Some("ett") => EngineConfig::EulerTour,
+        Some("hdt") => EngineConfig::Hdt,
+        Some("cluster-forest") => EngineConfig::ClusterForest,
+        Some(_) => {
+            return Err("engine must be compact-bfs, ett, hdt or cluster-forest");
+        }
+    };
+    if config.topology_lifecycle() && !knotrel_core::LifecycleGraph::supports_engine(engine) {
+        return Err(
+            "this server enables topology lifecycle, which requires engine compact-bfs or cluster-forest",
+        );
+    }
+    let mode = match body.mode.as_deref() {
+        None => config.mode(),
+        Some("standalone") => ServerMode::Standalone,
+        Some("source_managed") => ServerMode::SourceManaged,
+        Some(_) => return Err("mode must be standalone or source_managed"),
+    };
+    Ok((engine, mode))
+}
+
+fn creation_patch(body: &CreateBody) -> RecordPatch {
+    RecordPatch {
+        name: body.name.clone().map(Some),
+        description: body.description.clone().map(Some),
+        environment: body.environment.clone().map(Some),
+        metadata: body
+            .metadata
+            .iter()
+            .map(|(key, value)| (key.clone(), Some(value.clone())))
+            .collect(),
+        ..RecordPatch::default()
+    }
+}
+
+fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+    let mut values = headers.get_all(IDEMPOTENCY_KEY).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    let bytes = value.as_bytes();
+    let valid = values.next().is_none()
+        && !bytes.is_empty()
+        && bytes.len() <= MAX_IDEMPOTENCY_KEY_BYTES
+        && bytes.iter().all(|b| (b' '..=b'~').contains(b));
+    if valid {
+        Ok(Some(String::from_utf8_lossy(bytes).into_owned()))
+    } else {
+        Err("Idempotency-Key must be one header of 1 to 64 printable ASCII bytes")
+    }
+}
+
+/// `POST /v1/graphs`: creates an empty graph owned by the caller's tenant.
+pub(crate) async fn create(
+    State(service): State<Service>,
+    Extension(graphs): Extension<Arc<Graphs>>,
+    grant: Option<Extension<Grant>>,
+    query: Result<Query<ScopeQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+    body: Result<SimdJson<CreateBody>, Response>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return invalid("the only query parameter is tenant, at most once");
+    };
+    let tenant = match graph_scope(
+        grant.as_deref(),
+        query.tenant.as_deref(),
+        Action::GraphAdmin,
+    ) {
+        Ok(tenant) => tenant,
+        Err(error) => return scope_error(error),
+    };
+    let SimdJson(body) = match body {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let key = match idempotency_key(&headers) {
+        Ok(key) => key,
+        Err(message) => return invalid(message),
+    };
+    let (engine, mode) = match resolve_kind(&graphs.config, &body) {
+        Ok(kind) => kind,
+        Err(message) => return invalid(message),
+    };
+    let record = match GraphRecord::new(unix_now())
+        .with_engine(engine.as_str())
+        .and_then(|record| record.with_mode(mode.as_str()))
+        .and_then(|record| record.with_patch(&creation_patch(&body)))
+    {
+        Ok(record) => record,
+        Err(error) => return record_error(error),
+    };
+
+    // Held across creation so two requests with one key create one graph.
+    // Creating an empty graph is short and does not wait for any job.
+    let mut idempotency = graphs.idempotency.lock();
+    if let Some(key) = &key {
+        idempotency.prune(Instant::now());
+        if let Some(remembered) = idempotency.find(&tenant, key) {
+            if remembered.request != body {
+                return error_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ErrorCode::IdempotencyKeyReused,
+                    "this Idempotency-Key was used with a different request".into(),
+                );
+            }
+            return match service.runtime().get(&tenant, &remembered.graph) {
+                Ok(handle) => created(&handle.record(), handle.id(), &tenant, handle.status()),
+                Err(_) => not_found(),
+            };
+        }
+    }
+    let state = GraphState::new(
+        ServiceGraph::empty(
+            engine,
+            graphs.config.graph_limits(),
+            graphs.config.topology_lifecycle(),
+            graphs.config.inspection(),
+        ),
+        graphs.config.dedup_window_size(),
+    );
+    let handle = match service
+        .runtime()
+        .create_with_record(&tenant, graphs.limits, record, state)
+    {
+        Ok(handle) => handle,
+        Err(CreateError::TenantQuota) => {
+            return error_response(
+                StatusCode::CONFLICT,
+                ErrorCode::GraphQuotaExceeded,
+                "the tenant's graph quota is reached".into(),
+            );
+        }
+        Err(error) => {
+            tracing::error!(%error, "graph creation failed");
+            return error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::Unavailable,
+                "graph creation failed".into(),
+            );
+        }
+    };
+    if let Some(key) = key {
+        idempotency.remember(
+            tenant.clone(),
+            Remembered {
+                key,
+                request: body,
+                graph: handle.id().clone(),
+                at: Instant::now(),
+            },
+        );
+    }
+    drop(idempotency);
+    let record = handle.record();
+    tracing::info!(
+        event = "graph_created",
+        graph_id = handle.id().as_str(),
+        revision = record.revision(),
+        "graph resource changed"
+    );
+    created(&record, handle.id(), &tenant, handle.status())
+}
+
+fn created(record: &GraphRecord, id: &GraphId, tenant: &TenantId, status: GraphStatus) -> Response {
+    let mut response = resource_response(StatusCode::CREATED, id, tenant, status, record.clone());
+    response.headers_mut().insert(
+        header::LOCATION,
+        HeaderValue::from_str(&format!("/v1/graphs/{}", id.as_str()))
+            .expect("graph identifiers are valid header text"),
+    );
+    response
+}
+
+/// `GET /v1/graphs`: one page of the caller's tenant's graphs.
+pub(crate) async fn list(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return invalid("query parameters must be tenant, limit and after, each at most once");
+    };
+    let tenant = match graph_scope(grant.as_deref(), query.tenant.as_deref(), Action::Read) {
+        Ok(tenant) => tenant,
+        Err(error) => return scope_error(error),
+    };
+    let limit = match query.limit.as_deref() {
+        None => DEFAULT_LIMIT,
+        Some(text) => match text.parse::<usize>() {
+            Ok(limit)
+                if (1..=MAX_LIMIT).contains(&limit) && text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                limit
+            }
+            _ => return invalid("limit must be an integer from 1 to 100"),
+        },
+    };
+    let after = match query.after.as_deref() {
+        None => None,
+        Some(text) => match graph_id(text) {
+            Some(id) => Some(id),
+            None => {
+                return error_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    ErrorCode::InvalidCursor,
+                    "after must be a graph identifier".into(),
+                );
+            }
+        },
+    };
+    let page = service.runtime().list_page(&tenant, after.as_ref(), limit);
+    let body = GraphList {
+        graphs: page
+            .entries
+            .into_iter()
+            .map(
+                |GraphEntry {
+                     id, status, record, ..
+                 }| { GraphResource::new(&id, &tenant, status, record) },
+            )
+            .collect(),
+        next_after: page.next_after.map(|id| id.as_str().to_owned()),
+    };
+    let mut response = Json(body).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// `GET /v1/graphs/{graph_id}`.
+pub(crate) async fn get(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: Result<Query<ScopeQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return invalid("the only query parameter is tenant, at most once");
+    };
+    let tenant = match graph_scope(grant.as_deref(), query.tenant.as_deref(), Action::Read) {
+        Ok(tenant) => tenant,
+        Err(error) => return scope_error(error),
+    };
+    let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
+        return not_found();
+    };
+    resource_response(
+        StatusCode::OK,
+        handle.id(),
+        &tenant,
+        handle.status(),
+        handle.record(),
+    )
+}
+
+/// Converts a JSON Merge Patch (RFC 7396) document into a [`RecordPatch`].
+fn merge_patch(document: serde_json::Value) -> Result<RecordPatch, String> {
+    let serde_json::Value::Object(members) = document else {
+        return Err("the patch must be a JSON object".into());
+    };
+    let mut patch = RecordPatch::default();
+    for (field, value) in members {
+        let text = |value: serde_json::Value| -> Result<Option<String>, String> {
+            match value {
+                serde_json::Value::Null => Ok(None),
+                serde_json::Value::String(text) => Ok(Some(text)),
+                _ => Err(format!("{field} must be a string or null")),
+            }
+        };
+        match field.as_str() {
+            "name" => patch.name = Some(text(value)?),
+            "description" => patch.description = Some(text(value)?),
+            "environment" => patch.environment = Some(text(value)?),
+            "metadata" => match value {
+                serde_json::Value::Null => patch.clear_metadata = true,
+                serde_json::Value::Object(entries) => {
+                    for (key, value) in entries {
+                        let value = match value {
+                            serde_json::Value::Null => None,
+                            serde_json::Value::String(text) => Some(text),
+                            _ => return Err("metadata values must be strings or null".into()),
+                        };
+                        patch.metadata.insert(key, value);
+                    }
+                }
+                _ => return Err("metadata must be an object or null".into()),
+            },
+            _ => {
+                return Err(
+                    "only name, description, environment and metadata can be changed".into(),
+                );
+            }
+        }
+    }
+    Ok(patch)
+}
+
+/// `PATCH /v1/graphs/{graph_id}`: JSON Merge Patch of the descriptive fields.
+pub(crate) async fn update(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: Result<Query<ScopeQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+    body: Result<SimdJson<serde_json::Value>, Response>,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return invalid("the only query parameter is tenant, at most once");
+    };
+    let tenant = match graph_scope(
+        grant.as_deref(),
+        query.tenant.as_deref(),
+        Action::GraphAdmin,
+    ) {
+        Ok(tenant) => tenant,
+        Err(error) => return scope_error(error),
+    };
+    let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
+        return not_found();
+    };
+    let SimdJson(document) = match body {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let patch = match merge_patch(document) {
+        Ok(patch) => patch,
+        Err(message) => return invalid(message),
+    };
+    let current = handle.record().revision();
+    let Ok(expected) = Precondition::parse(&headers).expected(current) else {
+        return precondition_failed();
+    };
+    match service
+        .runtime()
+        .update_record(&tenant, handle.id(), expected, &patch)
+    {
+        Ok(record) => {
+            if record.revision() != current {
+                tracing::info!(
+                    event = "graph_updated",
+                    graph_id = handle.id().as_str(),
+                    revision = record.revision(),
+                    "graph resource changed"
+                );
+            }
+            resource_response(
+                StatusCode::OK,
+                handle.id(),
+                &tenant,
+                handle.status(),
+                record,
+            )
+        }
+        Err(UpdateError::Invalid(error)) => record_error(error),
+        Err(UpdateError::RevisionMismatch) => precondition_failed(),
+        Err(_) => not_found(),
+    }
+}
+
+#[derive(Serialize)]
+struct Deleting {
+    status: &'static str,
+}
+
+/// `DELETE /v1/graphs/{graph_id}`: refuses new work at once, then waits a
+/// bounded time for admitted work (204 when removed, 202 while draining).
+pub(crate) async fn delete(
+    State(service): State<Service>,
+    Extension(graphs): Extension<Arc<Graphs>>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: Result<Query<ScopeQuery>, axum::extract::rejection::QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return invalid("the only query parameter is tenant, at most once");
+    };
+    let tenant = match graph_scope(
+        grant.as_deref(),
+        query.tenant.as_deref(),
+        Action::GraphAdmin,
+    ) {
+        Ok(tenant) => tenant,
+        Err(error) => return scope_error(error),
+    };
+    let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
+        return not_found();
+    };
+    let id = handle.id().clone();
+    let current = handle.record().revision();
+    // Our own pin must not hold up the drain.
+    drop(handle);
+    let deletion = match Precondition::parse(&headers).expected(current) {
+        Err(()) => return precondition_failed(),
+        Ok(None) => service.runtime().delete(&tenant, &id),
+        Ok(Some(revision)) => service.runtime().delete_at_revision(&tenant, &id, revision),
+    };
+    let deletion = match deletion {
+        Ok(deletion) => deletion,
+        Err(DeleteError::RevisionMismatch) => return precondition_failed(),
+        Err(_) => return not_found(),
+    };
+    tracing::info!(
+        event = "graph_deleted",
+        graph_id = id.as_str(),
+        "graph resource changed"
+    );
+    let wait = graphs.delete_wait;
+    let outcome = tokio::task::spawn_blocking(move || deletion.wait_timeout(wait))
+        .await
+        .unwrap_or(DrainOutcome::StillDraining);
+    match outcome {
+        DrainOutcome::Drained => StatusCode::NO_CONTENT.into_response(),
+        _ => (StatusCode::ACCEPTED, Json(Deleting { status: "deleting" })).into_response(),
+    }
+}
+
+/// Seconds since the Unix epoch, or 0 if the clock is before it.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_matches_known_instants() {
+        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(rfc3339(1_764_497_700), "2025-11-30T10:15:00Z");
+        assert_eq!(rfc3339(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(rfc3339(u64::MAX), "9999-12-31T23:59:59Z");
+    }
+
+    #[test]
+    fn preconditions_compare_strongly() {
+        let parse = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_MATCH, HeaderValue::from_str(value).unwrap());
+            Precondition::parse(&headers)
+        };
+        assert!(matches!(
+            Precondition::parse(&HeaderMap::new()).expected(3),
+            Ok(None)
+        ));
+        assert!(matches!(parse("*").expected(3), Ok(None)));
+        assert!(matches!(parse("\"3\"").expected(3), Ok(Some(3))));
+        assert!(parse("\"2\"").expected(3).is_err());
+        assert!(matches!(parse("\"2\", \"3\"").expected(3), Ok(Some(3))));
+        assert!(parse("W/\"3\"").expected(3).is_err());
+        assert!(parse("3").expected(3).is_err());
+        assert!(parse("\"\"").expected(3).is_err());
+    }
+
+    #[test]
+    fn idempotency_is_bounded_per_tenant_and_in_time() {
+        let mut store = Idempotency::default();
+        let tenant = TenantId::new("acme").unwrap();
+        let start = Instant::now();
+        for index in 0..=IDEMPOTENCY_KEYS_PER_TENANT {
+            store.remember(
+                tenant.clone(),
+                Remembered {
+                    key: format!("k{index}"),
+                    request: CreateBody::default(),
+                    graph: GraphId::generate().unwrap(),
+                    at: start,
+                },
+            );
+        }
+        assert!(store.find(&tenant, "k0").is_none(), "oldest key evicted");
+        assert!(store.find(&tenant, "k256").is_some());
+        assert!(
+            store
+                .find(&TenantId::new("other").unwrap(), "k256")
+                .is_none()
+        );
+        store.prune(start + IDEMPOTENCY_RETENTION + Duration::from_secs(1));
+        assert!(store.tenants.is_empty());
+    }
+
+    #[test]
+    fn merge_patch_maps_members() {
+        let patch = merge_patch(serde_json::json!({
+            "name": "n",
+            "description": null,
+            "metadata": {"a": "1", "b": null}
+        }))
+        .unwrap();
+        assert_eq!(patch.name, Some(Some("n".into())));
+        assert_eq!(patch.description, Some(None));
+        assert_eq!(patch.metadata.get("b"), Some(&None));
+        assert!(
+            merge_patch(serde_json::json!({"metadata": null}))
+                .unwrap()
+                .clear_metadata
+        );
+        for bad in [
+            serde_json::json!([]),
+            serde_json::json!({"id": "x"}),
+            serde_json::json!({"name": 5}),
+            serde_json::json!({"metadata": "x"}),
+            serde_json::json!({"metadata": {"a": 1}}),
+        ] {
+            assert!(merge_patch(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn statuses_have_wire_names() {
+        assert_eq!(status_name(GraphStatus::Loading), "loading");
+        assert_eq!(status_name(GraphStatus::Active), "active");
+        assert_eq!(status_name(GraphStatus::Failed), "failed");
+        assert_eq!(status_name(GraphStatus::Deleting), "deleting");
+    }
+}

@@ -33,7 +33,7 @@ use std::{
 };
 /// Admission permits of the feeder control lane: one heartbeat and one
 /// session registration in flight.
-const FEEDER_CONTROL_PERMITS: usize = 2;
+pub(crate) const FEEDER_CONTROL_PERMITS: usize = 2;
 
 /// Which admission semaphore a graph job (or an import) uses.
 ///
@@ -796,7 +796,9 @@ fn session_error(error: SessionError) -> FeederError {
 }
 
 impl GraphState {
-    fn new(graph: ServiceGraph, dedup_capacity: usize) -> Self {
+    /// The state of a graph with no synchronization history: the default
+    /// graph at startup, or a graph created through `POST /v1/graphs`.
+    pub(crate) fn new(graph: ServiceGraph, dedup_capacity: usize) -> Self {
         Self {
             graph,
             sync: GraphSync::new(dedup_capacity),
@@ -1893,7 +1895,9 @@ impl Service {
         )
         .and_then(|limits| limits.with_max_concurrent_queries(config.max_concurrent_queries()))
         .expect("ServerConfig validates the admission limits");
-        let runtime = Runtime::new(knotrel_runtime::RuntimeConfig::default());
+        let runtime = Runtime::new(
+            knotrel_runtime::RuntimeConfig::default().with_tenant_quotas(config.tenant_quotas()),
+        );
         let info_limits = graph.limits();
         let info_inspection = graph.is_inspectable();
 
@@ -1935,6 +1939,12 @@ impl Service {
             max_import_body_bytes,
             telemetry,
         }))
+    }
+
+    /// The graph runtime, whose registry also holds the graphs created
+    /// through the graph resource routes.
+    pub(crate) fn runtime(&self) -> &Runtime<GraphState> {
+        &self.runtime
     }
 
     /// Rejection and uncertain-outcome counters, present when metrics are enabled.

@@ -59,7 +59,7 @@ configuration must keep their documented meaning.
 5. **A worker panic fails only its graph.** Other graphs keep serving. This
    narrows the 1.x fail-stop rule (threat model T1.15) to one graph.
 6. Graph IDs are opaque and server-generated; their format is part of the API
-   contract ([graph resources, planned](../http-api.md#graph-resources-planned-for-v130)).
+   contract ([graph resources](../http-api.md#graph-resources-experimental-new-in-13)).
    The stability class of the runtime's public API is in
    [stability](../stability.md#planned-crates-v130-unreleased).
 

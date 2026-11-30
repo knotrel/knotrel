@@ -365,6 +365,17 @@ proxy_set_header X-Knotrel-Auth-Tenant  "";
   Separate feeder roles close the feeder takeover by a query client inside
   the boundary ([threat model](threat-model.md) G3) without relying only on
   the gateway's routing.
+- **Tenants and graph resources** (experimental, `/v1/graphs`,
+  [graph resources](http-api.md#graph-resources-experimental-new-in-13)):
+  the gateway's `X-Knotrel-Auth-Tenant` is the only source of the tenant that
+  owns a graph, so set it per credential (never from client input); a
+  principal without a tenant cannot use these routes. `graph-admin` creates,
+  changes and deletes graphs; `tenant-admin` lets an operator act on another
+  tenant's graphs with the `tenant` parameter and should be given only to
+  administrators. Bound each tenant with `KNOTREL_TENANT_MAX_GRAPHS` (default
+  16). Tenants and the descriptive `environment` field do not isolate
+  production from other workloads: use separate deployments and credentials
+  for that.
 - **Probes need an identity.** An orchestrator that probes Knotrel directly
   must send `X-Knotrel-Auth-Subject` and `X-Knotrel-Auth-Roles: probe` from
   inside the trusted boundary (the example's Compose health check does), or

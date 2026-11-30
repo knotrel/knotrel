@@ -35,6 +35,15 @@ run several graphs without the HTTP server. Design:
   bounded deduplication window, with typed operations for session
   registration, heartbeats, lease checks, imports, event commits and
   barriers. It is a plain value inside each graph's state.
+- **Graph records.** Each graph carries a `GraphRecord`: creation time, a
+  record revision, engine and mode tokens, optional name, description and
+  environment, and bounded metadata (16 entries, keys ≤ 64 bytes, values
+  ≤ 256 bytes, 4 KiB in all; the `knotrel.` prefix is reserved). Records
+  change through `Runtime::update_record` (merge-patch semantics, optional
+  revision compare-and-set) and are listed page by page with
+  `Runtime::list_page`, never under a graph lock.
+- **Tenant quotas.** Graphs, pending jobs and executing jobs per tenant
+  (`TenantQuotas`); only the default graph is exempt.
 
 The crate spawns no thread and needs no executor: jobs are synchronous
 closures run on the caller's thread, and the only `async` functions wait for

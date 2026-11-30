@@ -794,25 +794,28 @@ code, its status and where it comes from (the same table is in the
 | `generation_exhausted` | 409 | import: the generation counter cannot advance |
 | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
 | `graph_desynchronized` | 409 | events, barrier: the graph is desynchronized |
+| `graph_not_found` | 404 | [graph resources](#graph-resources-experimental-new-in-13): no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
+| `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS` is reached (experimental) |
 | `graph_uninitialized` | 409 | events, gap, barrier: no baseline imported |
+| `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
 | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
 | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
 | `inspection_unsupported` | 409 | `GET /v1/nodes/{node}/edges`, `GET /v1/edges` on an engine without adjacency (experimental) |
 | `invalid_batch_size` | 422 | batch: not 1–1024 operations |
-| `invalid_cursor` | 422 | inspection: the cursor names an unregistered node (experimental) |
+| `invalid_cursor` | 422 | inspection: the cursor names an unregistered node; `GET /v1/graphs`: a malformed `after` (experimental) |
 | `invalid_edge` | 422 | events, import: an edge the graph refuses for a reason other than a self-loop or a limit; with lifecycle support, a conflicting duplicate edge in an import |
 | `invalid_graph_id` | 400 | import, events, gap, barrier: `graph_id` other than `default` |
 | `invalid_instance_id` | 400 | every feeder route: `X-Knotrel-Instance-Id` missing or not a valid header value |
 | `invalid_lease_duration` | 400 | session: `lease_duration_ms` outside 1000–60000 |
 | `invalid_node` | 422 | events, import: a node the graph refuses for a reason other than a limit; with lifecycle support, a conflicting duplicate node in an import |
-| `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection query errors (422) |
+| `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection and graph resource query errors (422) |
 | `lease_expired` | 409 | import, events, gap, barrier: the feeder lease expired |
 | `loading` | 503 | operations in source-managed mode while a baseline loads; in a batch, every item of a 200 |
 | `mode_conflict` | 409 | every feeder route in standalone mode |
 | `node_limit_exceeded` | 422 | operations, batch items, events, import |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
 | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
-| `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph |
+| `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
 | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
 | `self_loop` | 422 | operations, batch items, events, import |
 | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
@@ -827,7 +830,7 @@ code, its status and where it comes from (the same table is in the
 | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
 | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
 | `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or a peer outside `KNOTREL_AUTH_TRUSTED_PEERS`; sent with `WWW-Authenticate: KnotrelGateway realm="knotrel"` |
-| `unavailable` | 503 | every graph route: the graph worker failed (restart required) |
+| `unavailable` | 503 | every graph route: the graph worker failed (restart required); `POST /v1/graphs`: no identifier could be generated |
 | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
 | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
 | `unknown_node` | 404, 422 | operations: unknown query vertex or lifecycle node (404); the same as a batch item; inspection `GET /v1/nodes/{node}` and `/edges` (404); lifecycle events (422) |
@@ -863,6 +866,9 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Leave it unset for the qualified load (recommended); with `4` on 8 CPUs, Q3 failed at 16 clients in the v1.2.0 qualification. Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
 | `KNOTREL_AUTH` | Experimental (new in 1.3). Exactly `none` or `gateway-identity`; `gateway-identity` authenticates every request from gateway-set identity headers ([authentication](#authentication-opt-in)). It does not relax the loopback rule of `KNOTREL_ADDR` | `none` |
 | `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3). Comma-separated IP addresses or CIDR ranges (such as `10.0.0.5,10.0.1.0/24,fd00::/8`); accepted only with `KNOTREL_AUTH=gateway-identity`. Requests from a connection whose peer address is not listed answer 401 | unset (no allowlist) |
+| `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
+| `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3). Admitted jobs of one tenant over all its graph resources; the default graph is exempt. Nonnegative integer | `64` |
+| `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3). Running jobs of one tenant over all its graph resources; the default graph is exempt. Positive integer | available parallelism |
 | `KNOTREL_MAX_NODES` | Nonnegative ASCII decimal integer fitting `usize`, or exactly `unlimited` | `100000` |
 | `KNOTREL_MAX_EDGES` | Nonnegative ASCII decimal integer fitting `usize`, or exactly `unlimited` | `500000` |
 | `KNOTREL_MAX_CONNECTIONS` | ASCII decimal integer from 1 through 1000000 | `1024` |
@@ -1028,8 +1034,9 @@ namespace (every peer is `127.0.0.1`) and does not replace either condition.
 ### Roles and actions
 
 Each role grants exactly the action of the same name; no role implies another.
-If the graph belongs to a tenant, the principal's tenant must match; the
-`default` graph of this release belongs to no tenant.
+If the graph belongs to a tenant, the principal's tenant must match, unless the
+principal holds `tenant-admin` (see [graph resources](#tenant-scope-and-authorization));
+the `default` graph belongs to no tenant.
 
 | Role | Routes |
 | --- | --- |
@@ -1041,7 +1048,9 @@ If the graph belongs to a tenant, the principal's tenant must match; the
 | `feeder-control` | `POST /v1/feeder/session`, `/heartbeat`, `/barrier`, `/gap` |
 | `feeder-data` | `POST /v1/feeder/events` |
 | `import` | `POST /v1/feeder/import` |
-| `graph-admin`, `tenant-admin` | reserved for the graph registry; no route yet |
+| `read` | also `GET /v1/graphs` and `GET /v1/graphs/{graph_id}` |
+| `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}` |
+| `tenant-admin` | the `tenant` parameter of the graph resource routes (acting on another tenant), together with the operation's own role |
 
 Probes and metrics need an identity too. A mutation needs both `read` and
 `mutate`.
@@ -1642,19 +1651,167 @@ Because Knotrel maintains volatile, in-memory graph state without local persiste
   ```
   Individual measurement reports are retained with timestamps in `target/measurements/` without overwriting prior evidence.
 
-## Graph resources planned for v1.3.0
+## Graph resources (experimental, new in 1.3)
 
-**Not implemented in this release.** Planned by
+Implemented by [#155](https://github.com/knotrel/knotrel/issues/155) (first
+part: the resource routes) under
 [ADR 0015](architecture/0015-graph-runtime-and-registry.md) and
-[#155](https://github.com/knotrel/knotrel/issues/155). The routes, schemas and
-error codes are added to `docs/openapi.yaml` and to this page together with the
-implementation; this section records only what is already decided.
+[ADR 0017](architecture/0017-authentication-and-trust-boundary.md). Experimental:
+routes, schemas and codes may change in a minor release. The wire contract is
+in [openapi.yaml](openapi.yaml) (tag `Graphs`).
 
-- **Graph ID format (decision Q6):** the prefix `g_` followed by a lowercase,
-  hyphenated UUID v4, for example `g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90`.
-  The server generates it; clients cannot choose it and must treat it as an
-  opaque identifier (no parsing, no ordering). The OpenAPI schema of the new
-  routes records the same format.
-- **Existing routes:** keep their documented meaning and act on an internal
-  default graph ([ADR 0015](architecture/0015-graph-runtime-and-registry.md),
-  decision Q1). New per-graph routes are additive.
+A graph resource is a graph owned by one tenant, with a descriptive record. The
+routes create, list, read, update and delete graph resources. **Reading and
+changing a graph's content (operations, batches, stats, inspection, feeder
+routes) per graph is not part of this release yet**: those routes keep acting
+on the default graph. The existing routes and their contract are unchanged.
+
+| Route | Role | Success |
+| --- | --- | --- |
+| `POST /v1/graphs` | `graph-admin` | 201, the resource, `Location`, `ETag` |
+| `GET /v1/graphs?limit=&after=` | `read` | 200 `{"graphs": [...], "next_after": "g_…" \| null}` |
+| `GET /v1/graphs/{graph_id}` | `read` | 200, the resource, `ETag` |
+| `PATCH /v1/graphs/{graph_id}` | `graph-admin` | 200, the resource, `ETag` |
+| `DELETE /v1/graphs/{graph_id}` | `graph-admin` | 204 removed, or 202 `{"status": "deleting"}` |
+
+Every response carries `Cache-Control: no-store`. Records live in memory, like
+graphs: **they are lost on restart**.
+
+### The resource
+
+```json
+{
+  "id": "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90",
+  "object": "graph",
+  "tenant": "acme",
+  "created_at": "2026-11-30T10:15:00Z",
+  "revision": "1",
+  "engine": "compact-bfs",
+  "mode": "standalone",
+  "status": "active",
+  "name": "billing",
+  "description": null,
+  "environment": "staging",
+  "metadata": {"team": "payments"}
+}
+```
+
+| Field | Set by | Rules |
+| --- | --- | --- |
+| `id` | server | **Graph ID format (decision Q6):** the prefix `g_` followed by a lowercase, hyphenated UUID v4. The server generates it; clients cannot choose it and must treat it as opaque (no parsing, no ordering) |
+| `object` | server | always `"graph"` |
+| `tenant` | server | the owning tenant, from the authenticated identity; `null` for the local tenant (no authentication). Never taken from the request |
+| `created_at` | server | RFC 3339 UTC, whole seconds; immutable |
+| `revision` | server | revision of the record as a decimal string: `"1"` at creation, incremented by every change; a patch that changes nothing keeps it. Not the graph's state version |
+| `engine`, `mode` | request (optional) | default to `KNOTREL_ENGINE` and `KNOTREL_MODE`; immutable. `engine` is `compact-bfs`, `ett`, `hdt` or `cluster-forest` (only the first and last with `KNOTREL_TOPOLOGY_LIFECYCLE=true`); `mode` is `standalone` or `source_managed` |
+| `status` | server | `loading`, `active`, `failed` or `deleting` |
+| `name` | request (optional) | UTF-8 without control characters, at most 128 bytes |
+| `description` | request (optional) | UTF-8 without control characters, at most 256 bytes |
+| `environment` | request (optional) | `^[a-z0-9][a-z0-9-]{0,31}$`. **Descriptive only:** it grants and isolates nothing. Isolate production with separate deployments and credentials, not with tenants or environments |
+| `metadata` | request (optional) | string map, below |
+
+Graph limits, topology lifecycle, inspection, admission lanes and the
+deduplication window of a new graph follow the server configuration.
+
+**Metadata.** At most 16 entries; keys match `^[a-z0-9][a-z0-9._-]*$` with at
+most 64 bytes; values are UTF-8 without control characters, at most 256 bytes;
+keys and values total at most 4096 bytes. Keys starting with `knotrel.` are
+reserved and refused. Metadata is returned to every principal that may read
+the graph: **do not store secrets in it**. It is not indexed: there is no
+filtering by metadata (it would scan every graph of the tenant per request).
+The bounds fit the snapshot format of `knotrel-storage`, so every record can
+be kept in a snapshot once graph resources are snapshotted.
+
+A violated bound answers 422 `invalid_request` with a message that names the
+rule, never the value; nothing is created or changed.
+
+### Tenant scope and authorization
+
+The tenant that owns the graphs of a request always comes from the
+authenticated principal, never from a body field, metadata or a client header:
+
+| Situation | Tenant |
+| --- | --- |
+| `KNOTREL_AUTH=none` (default) | the local tenant; identity headers are ignored as everywhere |
+| Principal with `X-Knotrel-Auth-Tenant: T` | `T` |
+| Principal without a tenant | none: 403 `forbidden` on every graph resource route |
+| `?tenant=T` from a principal holding `tenant-admin` | `T` (administrative selection, logged without identity) |
+| `?tenant=T` from any other principal | 403 `forbidden`; without authentication, 422 `invalid_request` |
+
+Order of checks: authentication (as on every route), then the operation's role
+on the resolved tenant (403), then the lookup in that tenant's scope only.
+**Another tenant's graph, a graph being deleted, an unknown and a malformed
+identifier all answer the same 404 `graph_not_found`** with the same body, and
+a missing role answers 403 whether or not the graph exists, so neither reveals
+other tenants' graphs. Lists only ever show the resolved tenant's graphs.
+Feeder and data roles (`feeder-control`, `feeder-data`, `import`, `mutate`,
+`inspect`) grant nothing on these routes. Unlike the other routes, the graph
+resource routes check the role in the handler, after the (at most 1 MiB) body
+is read and before it is validated; they never take an admission slot.
+
+### Creating
+
+`POST /v1/graphs` with a JSON body whose members are all optional (`name`,
+`description`, `environment`, `metadata`, `engine`, `mode`; any other member is
+422) creates an empty graph. It does not wait for any graph job.
+
+**Quotas.** Each tenant may own at most `KNOTREL_TENANT_MAX_GRAPHS` graphs
+(default 16; a graph being deleted counts until it is removed), else 409
+`graph_quota_exceeded`. The local tenant's graphs count too; only the default
+graph is exempt. `KNOTREL_TENANT_MAX_PENDING_JOBS` and
+`KNOTREL_TENANT_MAX_EXECUTING_JOBS` bound the jobs of a tenant over all its
+graphs; they take effect with the per-graph data routes.
+
+**Idempotency.** With an `Idempotency-Key` header (1 to 64 printable ASCII
+bytes, once), a retry with the same key and the same body by the same tenant
+within 24 hours answers 201 with the graph the first request created (its
+current record), or 404 `graph_not_found` if it was deleted since. The same key
+with a different body answers 422 `idempotency_key_reused`. Keys are kept in
+memory, at most 256 per tenant (oldest evicted first), and lost on restart;
+failed creations are not remembered.
+
+### Listing
+
+`GET /v1/graphs` lists the tenant's graphs ordered by identifier text, `limit`
+from 1 to 100 (default 50). Pass the previous page's `next_after` as `after`
+to continue; `null` means the list is complete. `after` must be a well-formed
+graph ID (422 `invalid_cursor` otherwise) but need not exist. A page reflects
+the registry at one instant; graphs created or deleted between pages may or may
+not appear. The default graph is never listed, nor is a graph being deleted.
+A page reads graph records only, never a graph lock; it scans the registry, so
+its cost grows with the number of registered graphs (bounded by tenant quotas).
+
+### Updating
+
+`PATCH /v1/graphs/{graph_id}` takes a JSON Merge Patch (RFC 7396,
+`application/merge-patch+json` or `application/json`) of `name`, `description`,
+`environment` and `metadata`. A string sets a field and `null` removes it;
+inside `metadata`, a string sets a key and `null` removes it; `"metadata":
+null` removes every key. Any other member, such as `id` or `revision`, is 422.
+
+### Conditional requests (`ETag` and `If-Match`)
+
+A graph resource's `ETag` is the strong tag `"<revision>"`. It is unrelated to
+the graph state `ETag` of the single-graph routes. `If-Match` is optional on
+`PATCH` and `DELETE`; with it, the request applies only if one of its strong
+tags equals the current revision (`*` matches any existing graph), compared
+atomically with the change. Otherwise the answer is 412 `precondition_failed`
+and nothing changes. Weak tags (`W/"…"`) never match.
+
+### Deleting
+
+`DELETE /v1/graphs/{graph_id}` makes the graph unfindable and refuses new work
+at once; admitted work finishes undisturbed. The request waits up to half of
+`KNOTREL_REQUEST_TIMEOUT_MS` (at most 30 s) and answers 204 when the graph is
+removed, or 202 `{"status": "deleting"}` while work still drains. Either way
+the graph then answers 404, and its quota slot frees when the drain completes.
+There is no soft delete or undelete. The default graph cannot be deleted (it is
+not a graph resource).
+
+### Logs and metrics
+
+Each create, effective update and delete logs one `info` line
+(`event = graph_created | graph_updated | graph_deleted`, the graph ID and the
+resulting revision), without subject or tenant. A full audit stream with the
+actor's identity is not part of this release. Metrics add the new route
+templates to the HTTP metrics; no metric carries a graph or tenant label.
