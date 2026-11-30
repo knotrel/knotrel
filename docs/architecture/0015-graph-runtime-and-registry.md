@@ -5,6 +5,8 @@ Q2 and Q4 approved by the maintainer on 2026-11-29. Issues:
 [#154](https://github.com/knotrel/knotrel/issues/154) (contracts),
 [#156](https://github.com/knotrel/knotrel/issues/156) (runtime),
 [#155](https://github.com/knotrel/knotrel/issues/155) (graph resources).
+The "no public item" clause of decision 2 is superseded by
+[ADR 0018](0018-additive-core-api-in-1x.md) (additive core API in 1.x).
 
 Related: [ADR 0016](0016-authority-snapshots-and-restore.md) (authority,
 snapshots and restore), [ADR 0017](0017-authentication-and-trust-boundary.md)
