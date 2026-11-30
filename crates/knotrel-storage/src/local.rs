@@ -183,7 +183,10 @@ impl ImageSource for Recording<'_> {
 ///   `store.lock` ([`File::try_lock`]) and holds it until the store is dropped,
 ///   so one owner (process or store instance) uses a directory at a time. The
 ///   operating system releases the lock when the process dies; there is no
-///   stale lock to recover. After locking, leftover temporary files of an
+///   stale lock to recover. The lock belongs to the open lock file: a child
+///   process spawned while the store is open shares it until the child starts
+///   its program, so reopening the directory right after dropping the store
+///   can briefly see [`StoreError::Locked`] in a process that spawns. After locking, leftover temporary files of an
 ///   interrupted publication are removed.
 /// - **Publication:** write the temporary file, `fsync` it, rename it to its
 ///   final name, `fsync` the directory; only then apply retention. Any failure

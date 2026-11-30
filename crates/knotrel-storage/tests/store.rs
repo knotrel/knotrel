@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use knotrel_storage::{
@@ -17,21 +17,42 @@ use knotrel_storage::{
     SnapshotId, SnapshotStore, SourceProgress, StoreError,
 };
 
-/// A unique temporary directory, removed on drop.
-struct TestDir(PathBuf);
+/// Serializes spawning a child process against every test that holds a store
+/// lock. Spawning copies all of this process's open descriptors into the
+/// child until it executes its program, and the advisory lock belongs to the
+/// open file, not to the process. A test that drops its store while another
+/// test spawns could otherwise find the lock still held by the half-started
+/// child and see `Locked` when it reopens the directory (seen on Linux CI).
+/// Each [`TestDir`] holds a read guard for the whole test; a spawn takes the
+/// write guard, so it waits until no other test holds a lock.
+static SPAWN: RwLock<()> = RwLock::new(());
+
+/// A unique temporary directory, removed on drop. Unless created with
+/// [`TestDir::unguarded`], it keeps the test from overlapping a spawn.
+struct TestDir(PathBuf, Option<RwLockReadGuard<'static, ()>>);
 
 impl TestDir {
     fn new() -> Self {
+        let mut dir = Self::unguarded();
+        dir.1 = Some(SPAWN.read().unwrap_or_else(PoisonError::into_inner));
+        dir
+    }
+
+    /// For the test that spawns: it takes the write guard itself.
+    fn unguarded() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        Self(std::env::temp_dir().join(format!(
-            "knotrel-storage-it-{}-{}-{nanos}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        )))
+        Self(
+            std::env::temp_dir().join(format!(
+                "knotrel-storage-it-{}-{}-{nanos}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            )),
+            None,
+        )
     }
 }
 
@@ -391,7 +412,9 @@ fn lock_holder_child() {
 /// when that process is killed.
 #[test]
 fn lock_is_held_across_processes() {
-    let dir = TestDir::new();
+    let dir = TestDir::unguarded();
+    // No other test holds a store lock while the child is being spawned.
+    let spawning = SPAWN.write().unwrap_or_else(PoisonError::into_inner);
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -405,6 +428,7 @@ fn lock_is_held_across_processes() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    drop(spawning);
     let stdout = child.stdout.take().unwrap();
     let ready = BufReader::new(stdout)
         .lines()
