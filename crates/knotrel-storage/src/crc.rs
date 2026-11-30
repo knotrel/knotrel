@@ -93,6 +93,13 @@ mod tests {
         assert_eq!(crc32c(&[]), 0);
     }
 
+    /// The table evaluated at run time equals the compile-time one.
+    #[test]
+    fn table_matches_its_builder() {
+        assert_eq!(build_table(), TABLE);
+        assert_eq!(TABLE[128], POLYNOMIAL);
+    }
+
     #[test]
     fn incremental_equals_one_shot() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i * 7 + 3) as u8).collect();

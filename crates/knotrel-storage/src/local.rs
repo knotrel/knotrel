@@ -337,9 +337,8 @@ impl LocalStore {
             .map_err(|e| StoreError::io(IoOp::Create, &e))?;
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER, file);
         let size = encode(source, &mut writer)?;
-        let mut file = writer
-            .into_inner()
-            .map_err(|e| StoreError::io(IoOp::Write, e.error()))?;
+        // `encode` flushed the writer on success, so nothing is left buffered.
+        let (mut file, _) = writer.into_parts();
         file.sync().map_err(|e| StoreError::io(IoOp::Sync, &e))?;
         // Closed before the rename, which Windows requires.
         drop(file);

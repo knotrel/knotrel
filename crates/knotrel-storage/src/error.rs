@@ -231,3 +231,91 @@ impl fmt::Display for StoreError {
 }
 
 impl std::error::Error for StoreError {}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// Every error has a distinct, readable message.
+    #[test]
+    fn every_error_has_a_distinct_message() {
+        let corrupt = [
+            CorruptKind::BadMagic,
+            CorruptKind::HeaderChecksum,
+            CorruptKind::Checksum,
+            CorruptKind::Truncated,
+            CorruptKind::LengthMismatch,
+            CorruptKind::UnknownFlags,
+            CorruptKind::InvalidValue,
+            CorruptKind::FieldTooLong,
+            CorruptKind::InvalidText,
+            CorruptKind::OutOfOrder,
+            CorruptKind::NonCanonicalEdge,
+            CorruptKind::UnknownEndpoint,
+        ]
+        .map(StoreError::Corrupt);
+        let io = [
+            IoOp::CreateDir,
+            IoOp::Lock,
+            IoOp::List,
+            IoOp::Create,
+            IoOp::Write,
+            IoOp::Sync,
+            IoOp::Rename,
+            IoOp::SyncDir,
+            IoOp::Open,
+            IoOp::Read,
+            IoOp::Remove,
+        ]
+        .map(|op| StoreError::Io {
+            op,
+            kind: io::ErrorKind::StorageFull,
+        });
+        let other = [
+            StoreError::NotFound,
+            StoreError::UnsupportedVersion { found: 9 },
+            StoreError::LimitExceeded {
+                what: Limit::Nodes,
+                limit: 1,
+                found: 2,
+            },
+            StoreError::LimitExceeded {
+                what: Limit::Edges,
+                limit: 1,
+                found: 2,
+            },
+            StoreError::InvalidImage("bad".into()),
+            StoreError::Rejected("no".into()),
+            StoreError::Locked,
+            StoreError::Cancelled,
+        ];
+        let messages: Vec<String> = corrupt
+            .iter()
+            .chain(&io)
+            .chain(&other)
+            .map(ToString::to_string)
+            .collect();
+        let distinct: BTreeSet<&String> = messages.iter().collect();
+        assert_eq!(distinct.len(), messages.len(), "{messages:?}");
+        assert_eq!(other[2].to_string(), "snapshot has 2 nodes, limit is 1");
+        assert!(
+            io[7]
+                .to_string()
+                .starts_with("snapshot store sync directory failed: "),
+            "{}",
+            io[7]
+        );
+
+        assert_eq!(ImageError::Cancelled.to_string(), "cancelled");
+        assert_eq!(
+            ImageError::Rejected("why".into()).to_string(),
+            "rejected: why"
+        );
+        assert_eq!(
+            StoreError::from(ImageError::Rejected("why".into())),
+            StoreError::Rejected("why".into())
+        );
+    }
+}

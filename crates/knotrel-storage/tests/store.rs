@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use knotrel_storage::{
     DEFAULT_KEEP, EdgeRecord, GraphConfig, GraphIdentity, ImageCollector, ImageError, ImageHeader,
-    ImageLimits, ImageSource, Limit, LocalStore, LocalStoreOptions, LogicalImage, NodeRecord,
+    ImageLimits, ImageSource, IoOp, Limit, LocalStore, LocalStoreOptions, LogicalImage, NodeRecord,
     SnapshotId, SnapshotStore, SourceProgress, StoreError,
 };
 
@@ -92,6 +92,8 @@ fn file_of(dir: &Path, id: SnapshotId) -> PathBuf {
 fn publish_latest_restore() {
     let dir = TestDir::new();
     let store = open(&dir.0);
+    assert_eq!(store.dir(), dir.0);
+    assert_eq!(SnapshotId::new(42).to_string(), "42");
     assert_eq!(store.latest().unwrap(), None);
     assert_eq!(
         store.restore(SnapshotId::new(1), &mut ImageCollector::new()),
@@ -109,6 +111,17 @@ fn publish_latest_restore() {
         fs::metadata(file_of(&dir.0, latest.id)).unwrap().len(),
         latest.size_bytes
     );
+}
+
+/// A lock file that cannot be opened is reported as a lock failure.
+#[test]
+fn unusable_lock_file_is_reported() {
+    let dir = TestDir::new();
+    fs::create_dir_all(dir.0.join("store.lock")).unwrap();
+    assert!(matches!(
+        LocalStore::open(&dir.0, LocalStoreOptions::default()),
+        Err(StoreError::Io { op: IoOp::Lock, .. })
+    ));
 }
 
 /// The same image published in two stores gives byte-identical files.

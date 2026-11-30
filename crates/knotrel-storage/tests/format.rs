@@ -3,10 +3,11 @@
 //! sink rules.
 
 use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
 
 use knotrel_storage::{
     CorruptKind, EdgeRecord, GraphConfig, GraphIdentity, ImageCollector, ImageError, ImageHeader,
-    ImageLimits, ImageSink, ImageSource, Limit, LogicalImage, MAX_METADATA_ENTRIES,
+    ImageLimits, ImageSink, ImageSource, IoOp, Limit, LogicalImage, MAX_METADATA_ENTRIES,
     MAX_METADATA_KEY_BYTES, MAX_TEXT_BYTES, MAX_TOKEN_BYTES, NodeRecord, SourceProgress,
     StoreError, decode, encode,
 };
@@ -575,4 +576,77 @@ fn local_default_tenant_is_distinct_from_any_named_tenant() {
         assert_eq!(round_trip(named), *named);
     }
     assert_eq!(round_trip(&local).header().identity.tenant_id, None);
+}
+
+/// Both values of the topology lifecycle flag survive a round trip.
+#[test]
+fn topology_lifecycle_flag_round_trips() {
+    for topology_lifecycle in [false, true] {
+        let (nodes, edges) = records(4);
+        let config = GraphConfig {
+            topology_lifecycle,
+            ..config()
+        };
+        let image = LogicalImage::new(identity(), config, progress(), nodes, edges).unwrap();
+        assert_eq!(round_trip(&image), image);
+    }
+}
+
+#[test]
+fn overlong_revision_is_refused() {
+    let progress = SourceProgress {
+        revision: "1".repeat(MAX_TEXT_BYTES + 1),
+        ..progress()
+    };
+    let result = LogicalImage::new(
+        identity(),
+        config(),
+        progress,
+        Vec::<NodeRecord>::new(),
+        Vec::<EdgeRecord>::new(),
+    );
+    assert!(matches!(result, Err(StoreError::InvalidImage(_))));
+}
+
+/// A writer or reader that fails.
+struct Failing;
+
+impl Write for Failing {
+    fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::StorageFull.into())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for Failing {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+/// Failures of the underlying writer and reader are I/O errors, never
+/// corruption.
+#[test]
+fn io_failures_are_reported() {
+    let image = image(4);
+    assert_eq!(
+        encode(&mut image.source(), Failing),
+        Err(StoreError::Io {
+            op: IoOp::Write,
+            kind: io::ErrorKind::StorageFull
+        })
+    );
+    let len = bytes_of(&image).len() as u64;
+    let mut collector = ImageCollector::new();
+    assert_eq!(
+        decode(Failing, len, &ImageLimits::default(), &mut collector).err(),
+        Some(StoreError::Io {
+            op: IoOp::Read,
+            kind: io::ErrorKind::PermissionDenied
+        })
+    );
+    assert!(!collector.is_finished());
 }

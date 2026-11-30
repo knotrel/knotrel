@@ -352,6 +352,45 @@ fn read_errors_are_reported_not_skipped() {
     assert_eq!(store.latest().unwrap().unwrap().id, id);
 }
 
+/// I/O failures of retention, deletion and restore are reported with their
+/// step.
+#[test]
+fn retention_deletion_and_restore_faults_are_reported() {
+    let io_error = |op| StoreError::Io {
+        op: expected_op(op),
+        kind: io::ErrorKind::PermissionDenied,
+    };
+    let dir = TestDir::new();
+    let fs = FaultFs::default();
+    let store =
+        LocalStore::open_with(&dir.0, LocalStoreOptions::default(), Box::new(fs.clone())).unwrap();
+    for marker in 1..=2 {
+        store.publish(&mut image(marker).source()).unwrap();
+    }
+    // The first directory sync belongs to the publication, the second to
+    // retention.
+    fs.arm(Op::SyncDir, 1, io::ErrorKind::PermissionDenied, false);
+    let report = store.publish(&mut image(3).source()).unwrap();
+    assert_eq!(report.pruned, 0);
+    assert_eq!(report.prune_error, Some(io_error(Op::SyncDir)));
+    assert_eq!(store.latest().unwrap().unwrap().id, report.snapshot.id);
+
+    fs.arm(Op::Open, 0, io::ErrorKind::PermissionDenied, false);
+    assert_eq!(
+        store
+            .restore(report.snapshot.id, &mut ImageCollector::new())
+            .err(),
+        Some(io_error(Op::Open))
+    );
+
+    for op in [Op::List, Op::Remove, Op::SyncDir] {
+        fs.arm(op, 0, io::ErrorKind::PermissionDenied, false);
+        assert_eq!(store.delete_all(), Err(io_error(op)), "{op:?}");
+    }
+    store.delete_all().unwrap();
+    assert_eq!(store.latest().unwrap(), None);
+}
+
 #[test]
 fn file_names_round_trip() {
     assert_eq!(snapshot_name(7), "snapshot-00000000000000000007.knrs");

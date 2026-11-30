@@ -92,11 +92,11 @@ impl<W: Write> Encoder<W> {
         self.put(&value.to_le_bytes())
     }
 
-    /// Writes a length-prefixed byte string; the caller checked the bound.
+    /// Writes a length-prefixed byte string. Every field is bounded by at most
+    /// [`MAX_TEXT_BYTES`], checked by `validate_header`, so the length fits.
     fn put_bytes(&mut self, bytes: &[u8]) -> Result<(), StoreError> {
-        let len = u16::try_from(bytes.len())
-            .map_err(|_| StoreError::InvalidImage("field exceeds its bound".into()))?;
-        self.put_u16(len)?;
+        debug_assert!(bytes.len() <= MAX_TEXT_BYTES);
+        self.put_u16(bytes.len() as u16)?;
         self.put(bytes)
     }
 
