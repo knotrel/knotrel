@@ -153,7 +153,11 @@ See the [integration contract](docs/integration-contract.md) and the
 and the restart/rebuild procedure.
 
 > **Security boundary:** Knotrel has **no built-in authentication, authorization
-> or TLS**. Anyone who can reach the listener can read and mutate the graph. It
+> or TLS** by default. Anyone who can reach the listener can read and mutate the graph.
+> Unreleased (planned for v1.3.0, experimental): `KNOTREL_AUTH=gateway-identity`
+> authorizes each request from an identity that a trusted gateway verifies and
+> forwards ([authentication](docs/http-api.md#authentication-opt-in)); it does not
+> make untrusted exposure supported. It
 > listens on loopback by default and refuses a non-loopback address unless
 > `KNOTREL_ALLOW_NON_LOOPBACK=true`. Run it inside a trusted deployment boundary,
 > or behind an external gateway that you configure separately; no gateway is

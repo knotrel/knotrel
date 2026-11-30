@@ -8,6 +8,7 @@ use hyper_util::{
 };
 use std::{
     future::Future,
+    net::SocketAddr,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -96,6 +97,8 @@ pub async fn serve(
     let (drain_tx, drain_rx) = watch::channel(false);
     let mut tasks: JoinSet<()> = JoinSet::new();
     let header_read_timeout = config.header_read_timeout();
+    let attach_peer = config.authentication().needs_peer();
+    crate::auth::log_trust_conditions(config);
     let mut deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     tokio::pin!(shutdown);
     lifecycle.mark_ready();
@@ -147,9 +150,10 @@ pub async fn serve(
                 return ShutdownOutcome::DeadlineExceeded { abandoned };
             }
             accepted = listener.accept() => match accepted {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
                     admit(
                         stream,
+                        attach_peer.then_some(peer),
                         &permits,
                         &mut tasks,
                         &app,
@@ -168,6 +172,7 @@ pub async fn serve(
 
 fn admit(
     stream: TcpStream,
+    peer: Option<SocketAddr>,
     permits: &Arc<Semaphore>,
     tasks: &mut JoinSet<()>,
     app: &axum::Router,
@@ -189,7 +194,13 @@ fn admit(
         let connection = http1::Builder::new()
             .timer(TokioTimer::new())
             .header_read_timeout(header_read_timeout)
-            .serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
+            .serve_connection(
+                TokioIo::new(stream),
+                WithPeer {
+                    inner: TowerToHyperService::new(app),
+                    peer,
+                },
+            );
         tokio::pin!(connection);
         let result = match drain {
             Some(mut drain) => {
@@ -208,6 +219,30 @@ fn admit(
             tracing::debug!(%error, "connection ended with an error");
         }
     });
+}
+
+/// Attaches the connection's peer address to every request, for the peer
+/// allowlist of [`crate::auth::GatewayIdentity`]; attaches nothing (and costs
+/// nothing) when no allowlist is configured.
+struct WithPeer<S> {
+    inner: S,
+    peer: Option<SocketAddr>,
+}
+
+impl<S> hyper::service::Service<hyper::Request<hyper::body::Incoming>> for WithPeer<S>
+where
+    S: hyper::service::Service<hyper::Request<hyper::body::Incoming>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn call(&self, mut request: hyper::Request<hyper::body::Incoming>) -> Self::Future {
+        if let Some(peer) = self.peer {
+            request.extensions_mut().insert(crate::auth::PeerAddr(peer));
+        }
+        self.inner.call(request)
+    }
 }
 
 #[cfg(test)]

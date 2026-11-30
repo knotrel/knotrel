@@ -118,6 +118,16 @@ describe('decoders', () => {
     expect(info.instanceId).toBe('srv-x');
     expect(info.topologyLifecycle).toBe(true);
     expect(info.maxNodes).toBe('5');
+    expect(info.authentication).toBeUndefined();
+  });
+
+  it('decodes the authentication mode', () => {
+    const info = decodeInfo(
+      j(
+        '{"engine":"compact-bfs","experimental":false,"max_pending_jobs":32,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":5,"max_edges":6,"authentication":"gateway-identity"}',
+      ),
+    );
+    expect(info.authentication).toBe('gateway-identity');
   });
 
   it.each([
@@ -127,6 +137,10 @@ describe('decoders', () => {
       /inspection/,
     ],
     ['[]', /expected an object/],
+    [
+      '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"authentication":"basic"}',
+      /authentication/,
+    ],
     [
       '{"engine":"ett","experimental":"no","max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1}',
       /experimental/,

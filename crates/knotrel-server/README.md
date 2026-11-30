@@ -101,8 +101,13 @@ stable API ([stability classification](https://github.com/knotrel/knotrel/blob/m
 
 ## Security Notice
 
-Knotrel does not include authentication, authorization, or TLS. The service is intended
-for trusted internal networks or local process communication. The standalone server enforces
+Knotrel does not include TLS, and by default no authentication or authorization. The service
+is intended for trusted internal networks or local process communication. Unreleased (planned
+for the next minor release, experimental): an optional authentication extension (module `auth`,
+`KNOTREL_AUTH=gateway-identity`) trusts an identity verified and forwarded by a gateway; it is
+safe only when the gateway overwrites the `X-Knotrel-Auth-*` headers on every request and only
+the gateway can reach the listener, and it does not make untrusted exposure supported
+([HTTP API](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#authentication-opt-in)). The standalone server enforces
 loopback-only binding (`127.0.0.1`) by default and will refuse to start on non-loopback addresses
 unless `KNOTREL_ALLOW_NON_LOOPBACK=true` is explicitly configured.
 

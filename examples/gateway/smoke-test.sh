@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Validates the gateway example end to end (roadmap 0.9.5, readiness
 # criterion 7): TLS only, authentication required, operator and feeder
-# credentials separated, Knotrel unreachable except through the gateway.
+# credentials separated, Knotrel unreachable except through the gateway, and
+# (ADR 0017, #185) the gateway-verified identity: client-supplied
+# X-Knotrel-Auth-* headers never reach Knotrel, roles are enforced by Knotrel,
+# probes included. A second phase restarts Knotrel with KNOTREL_AUTH=none and
+# checks the console API path.
 #
 #   examples/gateway/smoke-test.sh            # builds, starts, checks, stops
 #   KEEP_RUNNING=1 examples/gateway/smoke-test.sh
@@ -46,6 +50,15 @@ check() {
   fi
 }
 status() { curl -s -o /dev/null -w '%{http_code}' --cacert "$ca" "$@"; }
+# Status and Knotrel error code ("-" when the body is not a Knotrel error, for
+# example a gateway 401 page).
+coded() {
+  local reply
+  reply="$(curl -s -w '\n%{http_code}' --cacert "$ca" "$@")"
+  local code
+  code="$(printf '%s' "$reply" | sed '$d' | grep -o '"code":"[a-z_]*"' | head -1 | cut -d'"' -f4)"
+  printf '%s %s' "$(printf '%s' "$reply" | tail -n 1)" "${code:--}"
+}
 
 # Wait until the gateway answers.
 for _ in $(seq 1 60); do
@@ -78,7 +91,37 @@ check "feeder cannot use the operator API" 401 "$(status "${as_feeder[@]}" "$bas
 check "feeder can read readiness" 200 "$(status "${as_feeder[@]}" "$base/ready")"
 check "console UI for operators" 200 "$(status "${as_operator[@]}" "$base/")"
 check "console UI refused without credentials" 401 "$(status "$base/")"
-check "console API through the gateway" 200 "$(status "${as_operator[@]}" "$base/api/v1/stats")"
+
+# Gateway-verified identity (KNOTREL_AUTH=gateway-identity).
+check "Knotrel reports gateway identity" '"authentication":"gateway-identity"' \
+  "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/v1/info" | grep -o '"authentication":"[a-z-]*"')"
+# Each forged value below would make Knotrel refuse the request if it arrived
+# (malformed subject or tenant, unknown role, or a role set without the one the
+# route needs), so a success proves the gateway overwrote it.
+check "client identity headers overwritten (read)" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Subject:  forged' -H 'X-Knotrel-Auth-Roles: not-a-role' \
+  -H 'X-Knotrel-Auth-Tenant: FORGED' "$base/v1/info")"
+check "client identity headers overwritten (mutate)" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Roles: read' -H 'content-type: application/json' \
+  -d '{"op":"link","source":"3","target":"4"}' "$base/v1/operations")"
+check "client identity headers overwritten (probe)" 200 "$(status "${as_feeder[@]}" \
+  -H 'X-Knotrel-Auth-Roles: read' "$base/ready")"
+check "client identity headers overwritten (metrics)" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Subject: forged' -H 'X-Knotrel-Auth-Subject: twice' "$base/metrics")"
+check "other reserved identity header fails closed in Knotrel" "401 unauthenticated" \
+  "$(coded "${as_operator[@]}" -H 'X-Knotrel-Auth-Groups: admin' "$base/v1/info")"
+# Inside the shared namespace (where only trusted processes run), Knotrel
+# itself enforces roles: the feeder's role set lacks read, and a probe needs an
+# identity.
+check "feeder identity has no read role in Knotrel" "403 forbidden" \
+  "$("${compose[@]}" exec -T knotrel bash -c "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /v1/info HTTP/1.1\\r\\nHost: localhost\\r\\nX-Knotrel-Auth-Subject: feeder\\r\\nX-Knotrel-Auth-Roles: feeder-control,feeder-data,import,probe\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3" | \
+     awk 'NR==1 {status=$2} /"code"/ {match($0, /"code":"[a-z_]*"/); code=substr($0, RSTART+8, RLENGTH-9)} END {print status, code}')"
+check "probe without identity refused by Knotrel" "401 unauthenticated" \
+  "$("${compose[@]}" exec -T knotrel bash -c "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3" | \
+     awk 'NR==1 {status=$2} /"code"/ {match($0, /"code":"[a-z_]*"/); code=substr($0, RSTART+8, RLENGTH-9)} END {print status, code}')"
+# The console forwards no identity yet (#226): its API calls are refused by Knotrel.
+check "console API refused by Knotrel without a forwarded identity (#226)" "401 unauthenticated" \
+  "$(coded "${as_operator[@]}" "$base/api/v1/stats")"
 check "plain HTTP on the TLS port refused" 400 "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8443/health")"
 # Negotiated protocol, with OpenSSL (some curl builds cannot do TLS 1.3).
 negotiated() {
@@ -116,6 +159,19 @@ if docker run --rm --network "$network" --entrypoint wget "$gateway_image" -q -T
 else
   echo "PASS  console not reachable from another container on the network"
 fi
+
+# Second phase: without the extension, the console API path works and Knotrel
+# ignores identity headers.
+KNOTREL_EXAMPLE_AUTH=none "${compose[@]}" up -d --wait --force-recreate
+for _ in $(seq 1 60); do
+  [[ "$(status "${as_operator[@]}" "$base/health")" == "200" ]] && break
+  sleep 1
+done
+check "no authentication field without the extension" "" \
+  "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/v1/info" | grep -o '"authentication"')"
+check "identity headers ignored without the extension" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Groups: admin' "$base/v1/info")"
+check "console API through the gateway" 200 "$(status "${as_operator[@]}" "$base/api/v1/stats")"
 
 if [[ "$failures" -gt 0 ]]; then
   echo "$failures check(s) failed"

@@ -19,6 +19,19 @@ info:
     outcome is then unknown). A connection beyond `KNOTREL_MAX_CONNECTIONS` gets a static 503
     `too_many_connections` before any request is read. The `ErrorCode` schema maps every code
     to its status and routes.
+
+    **Authentication (opt-in, experimental, new in 1.3).** By default (`KNOTREL_AUTH=none`)
+    there is no authentication: the `security` alternative `{}` applies, identity headers are
+    ignored and no operation answers 401 or 403. With `KNOTREL_AUTH=gateway-identity` every
+    request, probes and metrics included, must carry the identity headers of the
+    `GatewayIdentity` scheme, set by a trusted gateway; a missing or invalid identity answers
+    401 `unauthenticated` and a missing role 403 `forbidden`, before the body is read and before
+    admission. Each operation names the role it needs in `x-knotrel-role`. Requests to unregistered paths are
+    authenticated (401) before they answer 404. See
+    [http-api.md](http-api.md#authentication-opt-in).
+security:
+  - {}
+  - GatewayIdentity: []
 servers:
   - url: http://127.0.0.1:8080
     description: Default local server address
@@ -27,6 +40,7 @@ paths:
   /health:
     get:
       operationId: get_health
+      x-knotrel-role: probe
       summary: Liveness probe
       description: |
         Process liveness probe. Returns HTTP 200 while the server process is functional.
@@ -42,12 +56,17 @@ paths:
                 $ref: '#/components/schemas/HealthResponse'
               example:
                 status: ok
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '503':
           $ref: '#/components/responses/RequestTimeout'
 
   /ready:
     get:
       operationId: get_ready
+      x-knotrel-role: probe
       summary: Readiness probe
       description: |
         Reports whether the server is initialized and accepting graph operations.
@@ -69,6 +88,10 @@ paths:
                 $ref: '#/components/schemas/ReadinessReadyResponse'
               example:
                 status: ready
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '503':
           description: |
             Server is not ready: starting up, draining for shutdown or graph worker failed
@@ -106,6 +129,7 @@ paths:
   /metrics:
     get:
       operationId: get_metrics
+      x-knotrel-role: metrics
       summary: Prometheus metrics (opt-in)
       description: |
         Present only when the server is started with `KNOTREL_METRICS_ENABLED=true`;
@@ -127,6 +151,10 @@ paths:
             text/plain; version=0.0.4; charset=utf-8:
               schema:
                 type: string
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           description: Metrics are disabled
         '500':
@@ -137,6 +165,7 @@ paths:
   /v1/info:
     get:
       operationId: get_info
+      x-knotrel-role: read
       summary: Server configuration and metadata
       description: |
         Returns effective immutable configuration settings and engine selection.
@@ -158,12 +187,17 @@ paths:
                 max_batch_operations: 1024
                 max_nodes: 100000
                 max_edges: 500000
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '503':
           $ref: '#/components/responses/DrainingOrTimeout'
 
   /v1/stats:
     get:
       operationId: get_stats
+      x-knotrel-role: read
       summary: Live graph state snapshot
       description: |
         Returns a coherent snapshot of the live graph's node and edge counts,
@@ -206,6 +240,10 @@ paths:
                 remaining_nodes: 58000
                 remaining_edges: 432000
                 state_version: "157"
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '503':
           description: |
             Request capacity exhausted (`busy`), graph worker unavailable (`unavailable`), server
@@ -231,6 +269,7 @@ paths:
   /v1/operations:
     post:
       operationId: execute_operation
+      x-knotrel-role: read, plus mutate for a non-query operation
       summary: Execute a single graph operation
       description: |
         Executes a single graph mutation (`add_node`, `link`, `cut`) or query (`connected`)
@@ -379,6 +418,10 @@ paths:
                 result: error
                 code: invalid_request
                 message: "request body is not valid JSON"
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           description: |
             Unknown query vertex, or unknown node of `set_node_active` / `set_edge_enabled`
@@ -561,6 +604,7 @@ paths:
   /v1/batch:
     post:
       operationId: execute_batch
+      x-knotrel-role: read, plus mutate if any operation is not a query
       summary: Execute an ordered batch of graph operations
       description: |
         Executes between 1 and 1024 operations under a single graph lock acquisition.
@@ -638,6 +682,10 @@ paths:
                 result: error
                 code: invalid_request
                 message: "request body is not valid JSON"
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '413':
           description: Request body exceeds the 1 MiB limit (`invalid_request`); only the limit answers 413.
           content:
@@ -737,6 +785,7 @@ paths:
   /v1/feeder/session:
     post:
       operationId: feeder_session
+      x-knotrel-role: feeder-control
       summary: Acquire or supersede a feeder session
       tags:
       - Feeder
@@ -773,6 +822,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           description: >-
             `mode_conflict` (standalone mode), `stale_instance_id`, `fenced_feeder_session` (an older epoch than the
@@ -812,6 +865,7 @@ paths:
   /v1/feeder/heartbeat:
     post:
       operationId: feeder_heartbeat
+      x-knotrel-role: feeder-control
       summary: Renew the current feeder lease
       tags:
       - Feeder
@@ -846,6 +900,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           description: >-
             `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`.
@@ -884,6 +942,7 @@ paths:
   /v1/feeder/import:
     post:
       operationId: feeder_import
+      x-knotrel-role: import
       summary: Publish a complete graph atomically
       tags:
       - Feeder
@@ -945,6 +1004,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           description: >-
             `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`,
@@ -994,6 +1057,7 @@ paths:
   /v1/feeder/events:
     post:
       operationId: feeder_events
+      x-knotrel-role: feeder-data
       summary: Apply ordered source events
       tags:
       - Feeder
@@ -1051,6 +1115,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           description: >-
             `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`,
@@ -1133,6 +1201,7 @@ paths:
   /v1/feeder/gap:
     post:
       operationId: feeder_gap
+      x-knotrel-role: feeder-control
       summary: Declare an unrecoverable source gap
       tags:
       - Feeder
@@ -1184,6 +1253,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           description: >-
             `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`,
@@ -1224,6 +1297,7 @@ paths:
   /v1/feeder/barrier:
     post:
       operationId: feeder_barrier
+      x-knotrel-role: feeder-control
       summary: Verify synchronization completion
       tags:
       - Feeder
@@ -1276,6 +1350,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           description: >-
             `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`,
@@ -1325,6 +1403,7 @@ paths:
     get:
       x-knotrel-stability: experimental
       operationId: list_nodes
+      x-knotrel-role: inspect
       summary: List nodes in ascending ID order (inspection)
       tags:
         - Inspection
@@ -1384,6 +1463,10 @@ paths:
                     active: false
                     degree: 1
                 next_after: "18446744073709551615"
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/InspectionConflict'
         '422':
@@ -1395,6 +1478,7 @@ paths:
     get:
       x-knotrel-stability: experimental
       operationId: get_node
+      x-knotrel-role: inspect
       summary: Inspect one node
       tags:
         - Inspection
@@ -1431,6 +1515,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/InspectedNode'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/InspectionUnknownNode'
         '409':
@@ -1444,6 +1532,7 @@ paths:
     get:
       x-knotrel-stability: experimental
       operationId: list_node_edges
+      x-knotrel-role: inspect
       summary: List one node's incident edges (inspection)
       tags:
         - Inspection
@@ -1486,6 +1575,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/IncidentEdgePage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/InspectionUnknownNode'
         '409':
@@ -1499,6 +1592,7 @@ paths:
     get:
       x-knotrel-stability: experimental
       operationId: list_edges
+      x-knotrel-role: inspect
       summary: List edges once each (inspection)
       tags:
         - Inspection
@@ -1549,6 +1643,10 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EdgePage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '409':
           $ref: '#/components/responses/InspectionConflict'
         '422':
@@ -1557,6 +1655,28 @@ paths:
           $ref: '#/components/responses/InspectionUnavailable'
 
 components:
+  securitySchemes:
+    GatewayIdentity:
+      type: apiKey
+      in: header
+      name: X-Knotrel-Auth-Subject
+      description: |
+        Gateway-verified identity (`KNOTREL_AUTH=gateway-identity`; experimental, new in 1.3).
+        Not a client credential: a trusted gateway authenticates the client by its own means and
+        **overwrites** these headers on every forwarded request, and only trusted peers can
+        reach the listener. All headers are case-insensitive and must appear at most once.
+
+        - `X-Knotrel-Auth-Subject` (required): 1–256 bytes of printable ASCII, no leading or
+          trailing space.
+        - `X-Knotrel-Auth-Tenant` (optional): `^[a-z0-9][a-z0-9_-]{0,62}$`.
+        - `X-Knotrel-Auth-Roles` (optional, absent = no roles): comma-separated, at most 16, from
+          `probe`, `metrics`, `read`, `inspect`, `mutate`, `feeder-control`, `feeder-data`,
+          `import`, `graph-admin`, `tenant-admin`. Each role grants only the action of the same
+          name.
+
+        Any other header starting with `X-Knotrel-Auth-`, a repeated header, a malformed value or
+        an unknown role answers 401 `unauthenticated`. With `KNOTREL_AUTH_TRUSTED_PEERS` set, a
+        request from a connection whose peer address is not listed also answers 401.
   parameters:
     InspectionNode:
       name: node
@@ -1594,6 +1714,37 @@ components:
         enum: [all, enabled, disabled, effective, ineffective]
         default: all
   responses:
+    Unauthenticated:
+      description: >-
+        Only with `KNOTREL_AUTH=gateway-identity`: the identity is missing or invalid, or the peer is
+        not trusted (`unauthenticated`). The message is fixed and never echoes a header value.
+      headers:
+        WWW-Authenticate:
+          description: Always `KnotrelGateway realm="knotrel"`.
+          schema:
+            type: string
+            const: KnotrelGateway realm="knotrel"
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+          example:
+            result: error
+            code: unauthenticated
+            message: missing or invalid gateway identity
+    Forbidden:
+      description: >-
+        Only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the role this operation needs
+        (`forbidden`). Checked before the body is validated and before admission; for operations
+        and batches, before any operation is applied.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+          example:
+            result: error
+            code: forbidden
+            message: the principal is not allowed to perform this action
     RequestTimeout:
       description: >-
         The request exceeded `KNOTREL_REQUEST_TIMEOUT_MS` (`request_timeout`, with `Connection: close`).
@@ -1954,6 +2105,7 @@ components:
         | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
         | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
         | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
+        | `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the operation's role |
         | `generation_exhausted` | 409 | import: the generation counter cannot advance |
         | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
         | `graph_desynchronized` | 409 | events, barrier: the graph is desynchronized |
@@ -1989,6 +2141,7 @@ components:
         | `superseded_barrier` | 409 | barrier: `barrier_delivery_sequence` behind the applied sequence |
         | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
         | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
+        | `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or untrusted peer |
         | `unavailable` | 503 | every graph route: the graph worker failed (restart required) |
         | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
         | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
@@ -2004,6 +2157,7 @@ components:
         - edge_limit_exceeded
         - event_failed
         - fenced_feeder_session
+        - forbidden
         - generation_exhausted
         - graph_already_initialized
         - graph_desynchronized
@@ -2039,6 +2193,7 @@ components:
         - superseded_barrier
         - too_many_connections
         - topology_lifecycle_disabled
+        - unauthenticated
         - unavailable
         - uninitialized
         - unknown_edge
@@ -2217,6 +2372,13 @@ components:
             `X-Knotrel-Instance-Id` header of every response that carries the version headers:
             `/v1/stats`, `/v1/operations`, `/v1/batch`, the inspection routes and the feeder
             import, events, gap and barrier responses.
+        authentication:
+          type: string
+          enum: [gateway-identity, custom]
+          description: |
+            Present only when an authentication extension is enabled (experimental, new in 1.3):
+            `gateway-identity` (`KNOTREL_AUTH=gateway-identity`) or `custom` (an embedded
+            caller's own authenticator); absent otherwise.
 
     GraphSnapshot:
       type: object
