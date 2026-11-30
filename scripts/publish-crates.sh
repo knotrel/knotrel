@@ -3,13 +3,14 @@
 set -euo pipefail
 
 # publish-crates.sh
-# Publishes knotrel-core and knotrel-server sequentially to crates.io using CARGO_REGISTRY_TOKEN.
+# Publishes knotrel-core, knotrel-storage, knotrel-runtime and knotrel-server, in that order,
+# to crates.io using CARGO_REGISTRY_TOKEN. Each crate depends only on crates before it.
 # - Validates candidate commit SHA, clean working tree, manifests, and pre-built bundle checksums.
 # - Generates prospective packages and asserts byte-for-byte checksum identity before publication.
-# - Preflights BOTH target crate versions against crates.io before attempting any upload.
-# - Publishes knotrel-core first, polling until indexed, available via API, and resolvable via Cargo.
-# - Publishes knotrel-server with full verification (never --no-verify) against published knotrel-core.
-# - Enforces a true overall deadline for readiness checks with actionable diagnostics.
+# - Preflights ALL target crate versions against crates.io before attempting any upload.
+# - Publishes each crate, polling until indexed, available via API, and resolvable via Cargo,
+#   before publishing the next one with full verification (never --no-verify).
+# - Enforces a true overall deadline per crate for readiness checks with actionable diagnostics.
 # - Stops for manual reconciliation if identity is uncertain or checksums mismatch.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -20,6 +21,9 @@ VERSION="${1:-}"
 VERSION="${VERSION#v}"
 CANDIDATE_SHA="${2:-}"
 ASSETS_DIR="${3:-final-release-assets}"
+
+# Publication order: every crate depends only on crates listed before it.
+CRATES=(knotrel-core knotrel-storage knotrel-runtime knotrel-server)
 
 if [[ -z "$VERSION" || -z "$CANDIDATE_SHA" ]]; then
     echo "Usage: $0 <version> <candidate-commit-sha> [assets-dir]" >&2
@@ -166,12 +170,12 @@ try:
 except Exception:
     raw = subprocess.check_output(['cargo', 'metadata', '--format-version', '1', '--no-deps'], text=True)
     pkgs = {p['name']: p['version'] for p in json.loads(raw).get('packages', [])}
-for crate in ['knotrel-core', 'knotrel-server']:
+for crate in sys.argv[3].split():
     v = pkgs.get(crate)
     if v != sys.argv[1]:
         print(f'ERROR: Manifest version mismatch for {crate}: manifest={v}, requested={sys.argv[1]}', file=sys.stderr)
         sys.exit(1)
-" "$VERSION" "$CARGO_EXEC"
+" "$VERSION" "$CARGO_EXEC" "${CRATES[*]}"
 
 CARGO_REGISTRY_TOKEN="${CARGO_REGISTRY_TOKEN:-${CRATES_IO_TOKEN:-}}"
 if [[ -z "${CARGO_REGISTRY_TOKEN:-}" ]]; then
@@ -181,25 +185,20 @@ fi
 echo "Authenticated environment verified (token present, length ${#CARGO_REGISTRY_TOKEN} chars)."
 
 echo "=== 2. Validating release bundle and prospective package integrity ==="
-CORE_BUNDLE="${ASSETS_DIR}/knotrel-core-${VERSION}.crate"
-SERVER_BUNDLE="${ASSETS_DIR}/knotrel-server-${VERSION}.crate"
-
-if [[ ! -f "$CORE_BUNDLE" ]]; then
-    echo "ERROR: Expected core bundle not found at $CORE_BUNDLE" >&2
-    exit 1
-fi
-
-if [[ ! -f "$SERVER_BUNDLE" ]]; then
-    echo "ERROR: Expected server bundle not found at $SERVER_BUNDLE" >&2
-    exit 1
-fi
-
-BUNDLE_CORE_SHA="$(compute_sha256 "$CORE_BUNDLE")"
-BUNDLE_SERVER_SHA="$(compute_sha256 "$SERVER_BUNDLE")"
+BUNDLE_SHAS=()
+for crate in "${CRATES[@]}"; do
+    bundle="${ASSETS_DIR}/${crate}-${VERSION}.crate"
+    if [[ ! -f "$bundle" ]]; then
+        echo "ERROR: Expected ${crate} bundle not found at $bundle" >&2
+        exit 1
+    fi
+    BUNDLE_SHAS+=("$(compute_sha256 "$bundle")")
+done
 
 echo "Verified bundle artifact checksums:"
-echo "  knotrel-core   v${VERSION}: sha256=${BUNDLE_CORE_SHA}"
-echo "  knotrel-server v${VERSION}: sha256=${BUNDLE_SERVER_SHA}"
+for i in "${!CRATES[@]}"; do
+    printf '  %-15s v%s: sha256=%s\n' "${CRATES[$i]}" "$VERSION" "${BUNDLE_SHAS[$i]}"
+done
 
 # Generate prospective packages in target/package to verify byte-level candidate reproducibility
 echo "Ensuring candidate dependencies are fetched..."
@@ -208,32 +207,24 @@ echo "Generating prospective packages from current candidate checkout..."
 rm -rf target/package
 "$CARGO_EXEC" package --workspace --locked ${CARGO_PUBLISH_EXTRA_FLAGS:-}
 
-PROSPECTIVE_CORE="target/package/knotrel-core-${VERSION}.crate"
-PROSPECTIVE_SERVER="target/package/knotrel-server-${VERSION}.crate"
+for crate in "${CRATES[@]}"; do
+    if [[ ! -f "target/package/${crate}-${VERSION}.crate" ]]; then
+        echo "ERROR: Prospective packaging failed to produce expected .crate archives (missing ${crate})!" >&2
+        exit 1
+    fi
+done
 
-if [[ ! -f "$PROSPECTIVE_CORE" || ! -f "$PROSPECTIVE_SERVER" ]]; then
-    echo "ERROR: Prospective packaging failed to produce expected .crate archives!" >&2
-    exit 1
-fi
-
-PROSPECTIVE_CORE_SHA="$(compute_sha256 "$PROSPECTIVE_CORE")"
-PROSPECTIVE_SERVER_SHA="$(compute_sha256 "$PROSPECTIVE_SERVER")"
-
-if [[ "$PROSPECTIVE_CORE_SHA" != "$BUNDLE_CORE_SHA" ]]; then
-    echo "ERROR: Prospective package checksum mismatch for knotrel-core!" >&2
-    echo "  Prospective: $PROSPECTIVE_CORE_SHA" >&2
-    echo "  Bundle:      $BUNDLE_CORE_SHA" >&2
-    echo "Candidate drift detected before publication! Aborting." >&2
-    exit 1
-fi
-
-if [[ "$PROSPECTIVE_SERVER_SHA" != "$BUNDLE_SERVER_SHA" ]]; then
-    echo "ERROR: Prospective package checksum mismatch for knotrel-server!" >&2
-    echo "  Prospective: $PROSPECTIVE_SERVER_SHA" >&2
-    echo "  Bundle:      $BUNDLE_SERVER_SHA" >&2
-    echo "Candidate drift detected before publication! Aborting." >&2
-    exit 1
-fi
+for i in "${!CRATES[@]}"; do
+    crate="${CRATES[$i]}"
+    prospective_sha="$(compute_sha256 "target/package/${crate}-${VERSION}.crate")"
+    if [[ "$prospective_sha" != "${BUNDLE_SHAS[$i]}" ]]; then
+        echo "ERROR: Prospective package checksum mismatch for ${crate}!" >&2
+        echo "  Prospective: $prospective_sha" >&2
+        echo "  Bundle:      ${BUNDLE_SHAS[$i]}" >&2
+        echo "Candidate drift detected before publication! Aborting." >&2
+        exit 1
+    fi
+done
 
 echo "Confirmed: Prospective candidate packages match verified bundle artifacts byte-for-byte."
 
@@ -453,191 +444,137 @@ finally:
 " "$timeout_sec" "$crate_name" "$version" "$expected_sha" "$CARGO_EXEC"
 }
 
-echo "=== 3. Preflight check: inspecting both target crates on crates.io ==="
-# Query both crates BEFORE executing any upload command (Finding MEDIUM 5)
-CORE_PREFLIGHT="$(query_crate_rest_api "knotrel-core" "$VERSION" "$BUNDLE_CORE_SHA" 15)"
-SERVER_PREFLIGHT="$(query_crate_rest_api "knotrel-server" "$VERSION" "$BUNDLE_SERVER_SHA" 15)"
+# Wait until crate_name v$VERSION is visible on the REST API and the sparse index with the
+# expected checksum and resolvable by Cargo, within PUBLISH_MAX_WAIT_SECONDS.
+wait_until_ready() {
+    local crate_name="$1"
+    local expected_sha="$2"
+    local deadline=$(( $(date +%s) + MAX_WAIT_SECONDS ))
+    local remaining api_timeout index_timeout probe_timeout api_status index_status cargo_probe sleep_dur
+
+    while true; do
+        remaining=$(( deadline - $(date +%s) ))
+        if [[ "$remaining" -le 0 ]]; then
+            echo "ERROR: Timed out after $MAX_WAIT_SECONDS seconds waiting for ${crate_name} v${VERSION} to become ready and resolvable on crates.io." >&2
+            exit 1
+        fi
+
+        api_timeout=$(( remaining > 15 ? 15 : remaining ))
+        api_status="$(query_crate_rest_api "$crate_name" "$VERSION" "$expected_sha" "$api_timeout")"
+
+        remaining=$(( deadline - $(date +%s) ))
+        if [[ "$remaining" -le 0 ]]; then
+            echo "ERROR: Timed out waiting for ${crate_name} v${VERSION} sparse index readiness." >&2
+            exit 1
+        fi
+
+        index_timeout=$(( remaining > 15 ? 15 : remaining ))
+        index_status="$(query_sparse_index "$crate_name" "$VERSION" "$expected_sha" "$index_timeout")"
+
+        echo "Polling ${crate_name} v${VERSION} readiness (remaining: ${remaining}s):"
+        echo "  REST API:     $api_status"
+        echo "  Sparse Index: $index_status"
+
+        if [[ "$api_status" =~ ^MATCHING: && "$index_status" =~ ^MATCHING: ]]; then
+            remaining=$(( deadline - $(date +%s) ))
+            if [[ "$remaining" -le 0 ]]; then
+                echo "ERROR: Timed out before Cargo resolution probe for ${crate_name} v${VERSION}." >&2
+                exit 1
+            fi
+            probe_timeout=$(( remaining > 30 ? 30 : remaining ))
+            cargo_probe="$(probe_cargo_resolution "$crate_name" "$VERSION" "$expected_sha" "$probe_timeout")"
+            echo "  Cargo Probe:  $cargo_probe"
+            if [[ "$cargo_probe" == "RESOLVED" ]]; then
+                echo "Confirmed: ${crate_name} v${VERSION} is ready on REST API, indexed in sparse registry, and resolved by Cargo."
+                return 0
+            fi
+        elif [[ "$api_status" =~ ^CONFLICT: || "$index_status" =~ ^CONFLICT: ]]; then
+            echo "ERROR: Checksum conflict detected during readiness check for ${crate_name}!" >&2
+            exit 1
+        fi
+
+        remaining=$(( deadline - $(date +%s) ))
+        if [[ "$remaining" -le 0 ]]; then
+            echo "ERROR: Timed out waiting for ${crate_name} v${VERSION} readiness." >&2
+            exit 1
+        fi
+
+        sleep_dur="$POLL_INTERVAL_SECONDS"
+        if [[ "$sleep_dur" -gt "$remaining" ]]; then
+            sleep_dur="$remaining"
+        fi
+        sleep "$sleep_dur"
+    done
+}
+
+echo "=== 3. Preflight check: inspecting all target crates on crates.io ==="
+# Query every crate BEFORE executing any upload command (Finding MEDIUM 5)
+PREFLIGHT=()
+for i in "${!CRATES[@]}"; do
+    PREFLIGHT+=("$(query_crate_rest_api "${CRATES[$i]}" "$VERSION" "${BUNDLE_SHAS[$i]}" 15)")
+done
 
 echo "Preflight query results:"
-echo "  knotrel-core   v${VERSION}: $CORE_PREFLIGHT"
-echo "  knotrel-server v${VERSION}: $SERVER_PREFLIGHT"
+for i in "${!CRATES[@]}"; do
+    printf '  %-15s v%s: %s\n' "${CRATES[$i]}" "$VERSION" "${PREFLIGHT[$i]}"
+done
 
 # Strict preflight conflict / error handling
-if [[ "$CORE_PREFLIGHT" =~ ^ERROR: ]]; then
-    echo "ERROR: Preflight query failed for knotrel-core: $CORE_PREFLIGHT" >&2
-    exit 1
-fi
+for i in "${!CRATES[@]}"; do
+    if [[ "${PREFLIGHT[$i]}" =~ ^ERROR: ]]; then
+        echo "ERROR: Preflight query failed for ${CRATES[$i]}: ${PREFLIGHT[$i]}" >&2
+        exit 1
+    fi
+done
 
-if [[ "$SERVER_PREFLIGHT" =~ ^ERROR: ]]; then
-    echo "ERROR: Preflight query failed for knotrel-server: $SERVER_PREFLIGHT" >&2
-    exit 1
-fi
+for i in "${!CRATES[@]}"; do
+    if [[ "${PREFLIGHT[$i]}" =~ ^CONFLICT: ]]; then
+        echo "ERROR: Preflight conflict! ${CRATES[$i]} v${VERSION} already exists on crates.io with conflicting checksum!" >&2
+        echo "  Expected: ${BUNDLE_SHAS[$i]}" >&2
+        echo "  Remote:   ${PREFLIGHT[$i]#CONFLICT:}" >&2
+        echo "Stopping before any upload action for manual reconciliation." >&2
+        exit 1
+    fi
+done
 
-if [[ "$CORE_PREFLIGHT" =~ ^CONFLICT: ]]; then
-    echo "ERROR: Preflight conflict! knotrel-core v${VERSION} already exists on crates.io with conflicting checksum!" >&2
-    echo "  Expected: $BUNDLE_CORE_SHA" >&2
-    echo "  Remote:   ${CORE_PREFLIGHT#CONFLICT:}" >&2
-    echo "Stopping before any upload action for manual reconciliation." >&2
-    exit 1
-fi
-
-if [[ "$SERVER_PREFLIGHT" =~ ^CONFLICT: ]]; then
-    echo "ERROR: Preflight conflict! knotrel-server v${VERSION} already exists on crates.io with conflicting checksum!" >&2
-    echo "  Expected: $BUNDLE_SERVER_SHA" >&2
-    echo "  Remote:   ${SERVER_PREFLIGHT#CONFLICT:}" >&2
-    echo "Stopping before any upload action for manual reconciliation." >&2
-    exit 1
-fi
-
-if [[ "$CORE_PREFLIGHT" =~ ^MATCHING: && "$SERVER_PREFLIGHT" =~ ^MATCHING: ]]; then
-    echo "Confirmed: Both knotrel-core v${VERSION} and knotrel-server v${VERSION} already exist on crates.io with verified matching checksums."
+ALL_MATCHING=1
+for status in "${PREFLIGHT[@]}"; do
+    if [[ ! "$status" =~ ^MATCHING: ]]; then
+        ALL_MATCHING=0
+    fi
+done
+if [[ "$ALL_MATCHING" -eq 1 ]]; then
+    echo "Confirmed: ${CRATES[*]} v${VERSION} already exist on crates.io with verified matching checksums."
     echo "No uploads necessary. Release artifacts already published."
     exit 0
 fi
 
 echo "Preflight validation succeeded. Safe to proceed with sequential publication."
 
-echo "=== 4. Publishing and verifying knotrel-core ==="
-if [[ "$CORE_PREFLIGHT" == "ABSENT" ]]; then
-    echo "knotrel-core v${VERSION} is absent from crates.io. Uploading..."
-    "$CARGO_EXEC" publish -p knotrel-core --locked ${CARGO_PUBLISH_EXTRA_FLAGS:-}
-    echo "Uploaded knotrel-core v${VERSION} to crates.io."
-else
-    echo "knotrel-core v${VERSION} is already published with verified checksum. Skipping upload."
-fi
-
-echo "=== 5. Bounded registry readiness verification for knotrel-core ==="
-START_TIME="$(date +%s)"
-DEADLINE=$((START_TIME + MAX_WAIT_SECONDS))
-CORE_READY=0
-
-while true; do
-    CURRENT_TIME="$(date +%s)"
-    REMAINING=$((DEADLINE - CURRENT_TIME))
-    if [[ "$REMAINING" -le 0 ]]; then
-        echo "ERROR: Timed out after $MAX_WAIT_SECONDS seconds waiting for knotrel-core v${VERSION} to become ready and resolvable on crates.io." >&2
-        exit 1
+# Each crate is published only after every crate before it in CRATES is ready, so Cargo's
+# verification build resolves its knotrel dependencies from crates.io (never --no-verify).
+STEP=4
+for i in "${!CRATES[@]}"; do
+    crate="${CRATES[$i]}"
+    echo "=== ${STEP}. Publishing and verifying ${crate} ==="
+    if [[ "${PREFLIGHT[$i]}" == "ABSENT" ]]; then
+        echo "${crate} v${VERSION} is absent from crates.io. Uploading with standard verification..."
+        "$CARGO_EXEC" publish -p "$crate" --locked ${CARGO_PUBLISH_EXTRA_FLAGS:-}
+        echo "Uploaded ${crate} v${VERSION} to crates.io."
+    else
+        echo "${crate} v${VERSION} is already published with verified checksum. Skipping upload."
     fi
+    STEP=$((STEP + 1))
 
-    API_TIMEOUT=$((REMAINING > 15 ? 15 : REMAINING))
-    API_STATUS="$(query_crate_rest_api "knotrel-core" "$VERSION" "$BUNDLE_CORE_SHA" "$API_TIMEOUT")"
-
-    CURRENT_TIME="$(date +%s)"
-    REMAINING=$((DEADLINE - CURRENT_TIME))
-    if [[ "$REMAINING" -le 0 ]]; then
-        echo "ERROR: Timed out waiting for knotrel-core v${VERSION} sparse index readiness." >&2
-        exit 1
-    fi
-
-    INDEX_TIMEOUT=$((REMAINING > 15 ? 15 : REMAINING))
-    INDEX_STATUS="$(query_sparse_index "knotrel-core" "$VERSION" "$BUNDLE_CORE_SHA" "$INDEX_TIMEOUT")"
-
-    echo "Polling knotrel-core v${VERSION} readiness (remaining: ${REMAINING}s):"
-    echo "  REST API:     $API_STATUS"
-    echo "  Sparse Index: $INDEX_STATUS"
-
-    if [[ "$API_STATUS" =~ ^MATCHING: && "$INDEX_STATUS" =~ ^MATCHING: ]]; then
-        CURRENT_TIME="$(date +%s)"
-        REMAINING=$((DEADLINE - CURRENT_TIME))
-        if [[ "$REMAINING" -le 0 ]]; then
-            echo "ERROR: Timed out before Cargo resolution probe for knotrel-core v${VERSION}." >&2
-            exit 1
-        fi
-        PROBE_TIMEOUT=$((REMAINING > 30 ? 30 : REMAINING))
-        CARGO_PROBE="$(probe_cargo_resolution "knotrel-core" "$VERSION" "$BUNDLE_CORE_SHA" "$PROBE_TIMEOUT")"
-        echo "  Cargo Probe:  $CARGO_PROBE"
-        if [[ "$CARGO_PROBE" == "RESOLVED" ]]; then
-            echo "Confirmed: knotrel-core v${VERSION} is ready on REST API, indexed in sparse registry, and resolved by Cargo."
-            CORE_READY=1
-            break
-        fi
-    elif [[ "$API_STATUS" =~ ^CONFLICT: || "$INDEX_STATUS" =~ ^CONFLICT: ]]; then
-        echo "ERROR: Checksum conflict detected during readiness check!" >&2
-        exit 1
-    fi
-
-    CURRENT_TIME="$(date +%s)"
-    REMAINING=$((DEADLINE - CURRENT_TIME))
-    if [[ "$REMAINING" -le 0 ]]; then
-        echo "ERROR: Timed out waiting for knotrel-core v${VERSION} readiness." >&2
-        exit 1
-    fi
-
-    SLEEP_DUR="$POLL_INTERVAL_SECONDS"
-    if [[ "$SLEEP_DUR" -gt "$REMAINING" ]]; then
-        SLEEP_DUR="$REMAINING"
-    fi
-    sleep "$SLEEP_DUR"
+    echo "=== ${STEP}. Bounded registry readiness verification for ${crate} ==="
+    wait_until_ready "$crate" "${BUNDLE_SHAS[$i]}"
+    STEP=$((STEP + 1))
 done
 
-if [[ "$CORE_READY" -ne 1 ]]; then
-    echo "ERROR: knotrel-core v${VERSION} is not fully ready on crates.io. Refusing to publish knotrel-server." >&2
-    exit 1
-fi
-
-echo "=== 6. Publishing and verifying knotrel-server ==="
-if [[ "$SERVER_PREFLIGHT" == "ABSENT" ]]; then
-    echo "knotrel-server v${VERSION} is absent from crates.io. Uploading with standard verification..."
-    # Cargo verification compiles knotrel-server resolving published knotrel-core from crates.io
-    "$CARGO_EXEC" publish -p knotrel-server --locked ${CARGO_PUBLISH_EXTRA_FLAGS:-}
-    echo "Uploaded knotrel-server v${VERSION} to crates.io."
-else
-    echo "knotrel-server v${VERSION} is already published with verified checksum. Skipping upload."
-fi
-
-echo "=== 7. Bounded registry readiness verification for knotrel-server ==="
-SERVER_READY=0
-START_TIME="$(date +%s)"
-DEADLINE=$((START_TIME + MAX_WAIT_SECONDS))
-
-while true; do
-    CURRENT_TIME="$(date +%s)"
-    REMAINING=$((DEADLINE - CURRENT_TIME))
-    if [[ "$REMAINING" -le 0 ]]; then
-        echo "ERROR: Timed out after $MAX_WAIT_SECONDS seconds waiting for knotrel-server v${VERSION} to become ready on crates.io." >&2
-        exit 1
-    fi
-
-    CALL_TIMEOUT=15
-    if [[ "$CALL_TIMEOUT" -gt "$REMAINING" ]]; then
-        CALL_TIMEOUT="$REMAINING"
-    fi
-
-    API_STATUS="$(query_crate_rest_api "knotrel-server" "$VERSION" "$BUNDLE_SERVER_SHA" "$CALL_TIMEOUT")"
-    INDEX_STATUS="$(query_sparse_index "knotrel-server" "$VERSION" "$BUNDLE_SERVER_SHA" "$CALL_TIMEOUT")"
-
-    echo "Polling knotrel-server v${VERSION} readiness (remaining: ${REMAINING}s):"
-    echo "  REST API:     $API_STATUS"
-    echo "  Sparse Index: $INDEX_STATUS"
-
-    if [[ "$API_STATUS" =~ ^MATCHING: && "$INDEX_STATUS" =~ ^MATCHING: ]]; then
-        CARGO_PROBE="$(probe_cargo_resolution "knotrel-server" "$VERSION" "$BUNDLE_SERVER_SHA")"
-        echo "  Cargo Probe:  $CARGO_PROBE"
-        if [[ "$CARGO_PROBE" == "RESOLVED" ]]; then
-            echo "Confirmed: knotrel-server v${VERSION} is ready on REST API, indexed in sparse registry, and resolved by Cargo."
-            SERVER_READY=1
-            break
-        fi
-    elif [[ "$API_STATUS" =~ ^CONFLICT: || "$INDEX_STATUS" =~ ^CONFLICT: ]]; then
-        echo "ERROR: Checksum conflict detected during readiness check for knotrel-server!" >&2
-        exit 1
-    fi
-
-    SLEEP_DUR="$POLL_INTERVAL_SECONDS"
-    if [[ "$SLEEP_DUR" -gt "$REMAINING" ]]; then
-        SLEEP_DUR="$REMAINING"
-    fi
-    sleep "$SLEEP_DUR"
-done
-
-if [[ "$SERVER_READY" -ne 1 ]]; then
-    echo "ERROR: knotrel-server v${VERSION} is not fully ready on crates.io." >&2
-    exit 1
-fi
-
-echo "=== 8. crates.io publication complete and verified ==="
+echo "=== ${STEP}. crates.io publication complete and verified ==="
 echo "Candidate commit SHA: $CANDIDATE_SHA"
 echo "Release version:      v${VERSION}"
-echo "knotrel-core   sha256: $BUNDLE_CORE_SHA"
-echo "knotrel-server sha256: $BUNDLE_SERVER_SHA"
-echo "Both crates successfully published and verified on crates.io."
+for i in "${!CRATES[@]}"; do
+    printf '%-15s sha256: %s\n' "${CRATES[$i]}" "${BUNDLE_SHAS[$i]}"
+done
+echo "All ${#CRATES[@]} crates successfully published and verified on crates.io."

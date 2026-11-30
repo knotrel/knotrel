@@ -5,8 +5,8 @@ set -euo pipefail
 # finalize-release.sh
 # Finalizes a draft GitHub Release after crates.io publishing and validation succeed.
 # - Revalidates release tag and candidate commit SHA.
-# - Revalidates that both knotrel-core and knotrel-server are indexed and verified on crates.io.
-# - Revalidates draft release identity, exact 14-asset bundle, sizes, and downloaded digests.
+# - Revalidates that knotrel-core, knotrel-storage, knotrel-runtime and knotrel-server are indexed and verified on crates.io.
+# - Revalidates draft release identity, exact 18-asset bundle, sizes, and downloaded digests.
 # - Explicitly publishes the release using `gh release edit --draft=false`.
 # - A release candidate (X.Y.Z-rc.N) must already be a GitHub prerelease, so
 #   publishing it never makes it the "Latest" release.
@@ -126,24 +126,22 @@ echo "=== 1. Revalidating candidate tag and commit SHA ==="
 resolve_and_verify_tag "$TAG_NAME" "$CANDIDATE_SHA"
 
 echo "=== 2. Revalidating crates.io publication status ==="
-CORE_BUNDLE="${ASSETS_DIR}/knotrel-core-${VERSION}.crate"
-SERVER_BUNDLE="${ASSETS_DIR}/knotrel-server-${VERSION}.crate"
-
-if [[ ! -f "$CORE_BUNDLE" || ! -f "$SERVER_BUNDLE" ]]; then
-    echo "ERROR: Missing crate bundle artifacts in $ASSETS_DIR" >&2
-    exit 1
-fi
-
-EXPECTED_CORE_SHA="$(compute_sha256 "$CORE_BUNDLE")"
-EXPECTED_SERVER_SHA="$(compute_sha256 "$SERVER_BUNDLE")"
+CRATES=(knotrel-core knotrel-storage knotrel-runtime knotrel-server)
+CRATE_CHECKS=()
+for crate in "${CRATES[@]}"; do
+    bundle="${ASSETS_DIR}/${crate}-${VERSION}.crate"
+    if [[ ! -f "$bundle" ]]; then
+        echo "ERROR: Missing crate bundle artifacts in $ASSETS_DIR (${crate})" >&2
+        exit 1
+    fi
+    CRATE_CHECKS+=("${crate}=$(compute_sha256 "$bundle")")
+done
 
 python3 -c "
 import json, sys, urllib.error, urllib.request
 
 api_base = sys.argv[1].rstrip('/')
 ver = sys.argv[2]
-exp_core = sys.argv[3]
-exp_server = sys.argv[4]
 
 def verify_crate(name, exp):
     url = f'{api_base}/{name}/{ver}'
@@ -162,10 +160,11 @@ def verify_crate(name, exp):
         print(f'ERROR: Failed to verify {name} on crates.io: {e}', file=sys.stderr)
         sys.exit(1)
 
-verify_crate('knotrel-core', exp_core)
-verify_crate('knotrel-server', exp_server)
-print('Confirmed: Both crates.io packages verified with matching SHA256 checksums.')
-" "$API_BASE" "$VERSION" "$EXPECTED_CORE_SHA" "$EXPECTED_SERVER_SHA"
+for check in sys.argv[3:]:
+    name, exp = check.split('=', 1)
+    verify_crate(name, exp)
+print(f'Confirmed: all {len(sys.argv) - 3} crates.io packages verified with matching SHA256 checksums.')
+" "$API_BASE" "$VERSION" "${CRATE_CHECKS[@]}"
 
 echo "=== 3. Inspecting and verifying GitHub Release before finalization ==="
 VIEW_STDERR_FILE="$(mktemp)"
@@ -195,6 +194,10 @@ EXPECTED_FILES=(
     "knotrel-server-${TAG_NAME}-x86_64-pc-windows-msvc-metadata.json"
     "knotrel-core-${VERSION}.crate"
     "knotrel-core-${VERSION}.crate.sha256"
+    "knotrel-storage-${VERSION}.crate"
+    "knotrel-storage-${VERSION}.crate.sha256"
+    "knotrel-runtime-${VERSION}.crate"
+    "knotrel-runtime-${VERSION}.crate.sha256"
     "knotrel-server-${VERSION}.crate"
     "knotrel-server-${VERSION}.crate.sha256"
     "SHA256SUMS"
@@ -305,10 +308,10 @@ for f in "${EXPECTED_FILES[@]}"; do
         exit 1
     fi
 done
-echo "Confirmed: All 14 release asset digests verified byte-for-byte against candidate release bundle."
+echo "Confirmed: All 18 release asset digests verified byte-for-byte against candidate release bundle."
 
 if [[ "$VALIDATION_RESULT" == "VALID_PUBLIC" ]]; then
-    echo "INFO: GitHub Release $TAG_NAME is already public and fully verified with matching commit, tag, and 14-asset bundle."
+    echo "INFO: GitHub Release $TAG_NAME is already public and fully verified with matching commit, tag, and 18-asset bundle."
     echo "Finalization already complete."
     exit 0
 fi

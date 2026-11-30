@@ -349,11 +349,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-source
-          cp "target/package/knotrel-core-${RELEASE_VERSION}.crate" dist-source/
-          cp "target/package/knotrel-server-${RELEASE_VERSION}.crate" dist-source/
+          for crate in knotrel-core knotrel-storage knotrel-runtime knotrel-server; do
+            cp "target/package/${crate}-${RELEASE_VERSION}.crate" dist-source/
+          done
           cd dist-source
-          sha256sum "knotrel-core-${RELEASE_VERSION}.crate" > "knotrel-core-${RELEASE_VERSION}.crate.sha256"
-          sha256sum "knotrel-server-${RELEASE_VERSION}.crate" > "knotrel-server-${RELEASE_VERSION}.crate.sha256"
+          for crate in knotrel-core knotrel-storage knotrel-runtime knotrel-server; do
+            sha256sum "${crate}-${RELEASE_VERSION}.crate" > "${crate}-${RELEASE_VERSION}.crate.sha256"
+          done
 
       - name: Upload source artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -411,6 +413,10 @@ jobs:
             "knotrel-server-v${RELEASE_VERSION}-x86_64-pc-windows-msvc-metadata.json"
             "knotrel-core-${RELEASE_VERSION}.crate"
             "knotrel-core-${RELEASE_VERSION}.crate.sha256"
+            "knotrel-storage-${RELEASE_VERSION}.crate"
+            "knotrel-storage-${RELEASE_VERSION}.crate.sha256"
+            "knotrel-runtime-${RELEASE_VERSION}.crate"
+            "knotrel-runtime-${RELEASE_VERSION}.crate.sha256"
             "knotrel-server-${RELEASE_VERSION}.crate"
             "knotrel-server-${RELEASE_VERSION}.crate.sha256"
             "SHA256SUMS"
@@ -499,7 +505,7 @@ jobs:
       - name: Pre-fetch candidate dependencies
         run: cargo fetch --locked
 
-      - name: Publish crates to crates.io (knotrel-core then knotrel-server)
+      - name: Publish crates to crates.io (knotrel-core, knotrel-storage, knotrel-runtime, knotrel-server)
         run: |
           ./scripts/publish-crates.sh "$RELEASE_VERSION" "$CANDIDATE_SHA" "${{ runner.temp }}/final-release-assets"
 
