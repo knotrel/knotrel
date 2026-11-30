@@ -1,5 +1,6 @@
 //! Startup-only configuration loading and validation.
 
+use crate::auth::{Authentication, GatewayIdentity, PeerRange};
 use knotrel_core::{EngineConfig, GraphLimits};
 use std::{
     collections::BTreeMap, error::Error, ffi::OsString, fmt, net::SocketAddr, time::Duration,
@@ -45,10 +46,12 @@ enum Setting {
     Inspection,
     FeederReservedJobs,
     MaxConcurrentQueries,
+    Auth,
+    AuthTrustedPeers,
 }
 
 impl Setting {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 20] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -67,6 +70,8 @@ impl Setting {
         Self::Inspection,
         Self::FeederReservedJobs,
         Self::MaxConcurrentQueries,
+        Self::Auth,
+        Self::AuthTrustedPeers,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -89,6 +94,8 @@ impl Setting {
             Self::Inspection => "KNOTREL_INSPECTION",
             Self::FeederReservedJobs => "KNOTREL_FEEDER_RESERVED_JOBS",
             Self::MaxConcurrentQueries => "KNOTREL_MAX_CONCURRENT_QUERIES",
+            Self::Auth => "KNOTREL_AUTH",
+            Self::AuthTrustedPeers => "KNOTREL_AUTH_TRUSTED_PEERS",
         }
     }
 
@@ -128,6 +135,7 @@ pub struct ServerConfig {
     inspection: bool,
     feeder_reserved_jobs: usize,
     max_concurrent_queries: Option<usize>,
+    authentication: Authentication,
 }
 
 /// A malformed or unsupported startup setting.
@@ -161,6 +169,7 @@ impl Default for ServerConfig {
             inspection: false,
             feeder_reserved_jobs: Self::DEFAULT_FEEDER_RESERVED_JOBS,
             max_concurrent_queries: None,
+            authentication: Authentication::none(),
         }
     }
 }
@@ -290,6 +299,7 @@ impl ServerConfig {
             inspection: false,
             feeder_reserved_jobs: Self::DEFAULT_FEEDER_RESERVED_JOBS,
             max_concurrent_queries: None,
+            authentication: Authentication::none(),
         })
     }
 
@@ -430,6 +440,24 @@ impl ServerConfig {
         self.inspection
     }
 
+    /// Selects the authentication extension (experimental, new in 1.3).
+    ///
+    /// [`Authentication::none`] (the default) keeps the behavior of earlier
+    /// releases: no check runs and identity headers are ignored. Any other
+    /// value authenticates every request before its body is read and before
+    /// admission, and answers 401 `unauthenticated` or 403 `forbidden`; see
+    /// [`crate::auth`]. Enabling it does not relax the loopback rule of
+    /// [`Self::new`]: untrusted exposure stays unsupported.
+    pub fn with_authentication(mut self, authentication: Authentication) -> Self {
+        self.authentication = authentication;
+        self
+    }
+
+    /// Returns the selected authentication extension.
+    pub fn authentication(&self) -> &Authentication {
+        &self.authentication
+    }
+
     /// Returns the operating mode of the server.
     pub fn mode(&self) -> ServerMode {
         self.mode
@@ -539,6 +567,12 @@ impl ServerConfig {
     /// `KNOTREL_MAX_CONCURRENT_QUERIES` (unset by default, meaning no bound) is
     /// a positive integer of at most `KNOTREL_MAX_PENDING_JOBS`; see
     /// [`Self::with_max_concurrent_queries`].
+    ///
+    /// `KNOTREL_AUTH` (experimental, new in 1.3) is `none` (default) or
+    /// `gateway-identity` ([`Self::with_authentication`]).
+    /// `KNOTREL_AUTH_TRUSTED_PEERS` is an optional comma-separated list of IP
+    /// addresses or CIDR ranges ([`crate::auth::GatewayIdentity::with_trusted_peers`]),
+    /// accepted only with `KNOTREL_AUTH=gateway-identity`.
     ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
@@ -673,6 +707,33 @@ impl ServerConfig {
             Some(value) => parse_decimal(Setting::DedupWindowSize, value)?,
             None => defaults.dedup_window_size,
         };
+        let trusted_peers = settings
+            .get(&Setting::AuthTrustedPeers)
+            .map(|value| parse_peers(value))
+            .transpose()?;
+        let authentication = match settings.get(&Setting::Auth).map(String::as_str) {
+            None | Some("none") if trusted_peers.is_some() => {
+                return Err(ConfigError(format!(
+                    "{} requires {}=gateway-identity",
+                    Setting::AuthTrustedPeers,
+                    Setting::Auth
+                )));
+            }
+            None | Some("none") => Authentication::none(),
+            Some("gateway-identity") => {
+                let gateway = GatewayIdentity::new();
+                Authentication::gateway_identity(match trusted_peers {
+                    Some(peers) => gateway.with_trusted_peers(peers),
+                    None => gateway,
+                })
+            }
+            Some(_) => {
+                return Err(ConfigError(format!(
+                    "{} must be none or gateway-identity",
+                    Setting::Auth
+                )));
+            }
+        };
         let max_concurrent_queries = settings
             .get(&Setting::MaxConcurrentQueries)
             .map(|value| parse_decimal(Setting::MaxConcurrentQueries, value))
@@ -732,6 +793,7 @@ impl ServerConfig {
         };
         Self::build(address, allow_non_loopback, engine, max_pending_jobs)?
             .with_mode(mode)
+            .with_authentication(authentication)
             .with_metrics_enabled(metrics_enabled)
             .with_topology_lifecycle(topology_lifecycle)?
             .with_inspection(inspection)
@@ -754,6 +816,22 @@ impl ServerConfig {
                 defaults.shutdown_timeout,
             )?)
     }
+}
+
+/// A nonempty comma-separated list of IP addresses or CIDR ranges.
+fn parse_peers(value: &str) -> Result<Vec<PeerRange>, ConfigError> {
+    let invalid = || {
+        ConfigError(format!(
+            "{} must be a comma-separated list of IP addresses or CIDR ranges",
+            Setting::AuthTrustedPeers
+        ))
+    };
+    // `split` yields at least one entry, and an empty entry fails to parse,
+    // so the list is never empty.
+    value
+        .split(',')
+        .map(|entry| entry.trim().parse::<PeerRange>().map_err(|_| invalid()))
+        .collect()
 }
 
 // Strict ASCII decimal: no sign, whitespace, separators or empty strings.
@@ -839,6 +917,8 @@ mod tests {
                 "KNOTREL_INSPECTION",
                 "KNOTREL_FEEDER_RESERVED_JOBS",
                 "KNOTREL_MAX_CONCURRENT_QUERIES",
+                "KNOTREL_AUTH",
+                "KNOTREL_AUTH_TRUSTED_PEERS",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -1301,6 +1381,91 @@ mod tests {
         .unwrap();
         assert_eq!(config.engine(), EngineConfig::Hdt);
         assert_eq!(config.address(), ServerConfig::default().address());
+    }
+
+    #[test]
+    fn authentication_settings() {
+        let vars = |pairs: &[(&str, &str)]| {
+            ServerConfig::from_variables(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            )
+        };
+        assert!(!vars(&[]).unwrap().authentication().is_enabled());
+        assert!(
+            !vars(&[("KNOTREL_AUTH", "none")])
+                .unwrap()
+                .authentication()
+                .is_enabled()
+        );
+        let gateway = vars(&[("KNOTREL_AUTH", "gateway-identity")]).unwrap();
+        assert_eq!(gateway.authentication().mode(), Some("gateway-identity"));
+        assert!(
+            gateway
+                .authentication()
+                .gateway()
+                .unwrap()
+                .trusted_peers()
+                .is_none()
+        );
+        let peers = vars(&[
+            ("KNOTREL_AUTH", "gateway-identity"),
+            ("KNOTREL_AUTH_TRUSTED_PEERS", "10.0.0.5, fd00::/8"),
+        ])
+        .unwrap();
+        assert_eq!(
+            peers
+                .authentication()
+                .gateway()
+                .unwrap()
+                .trusted_peers()
+                .unwrap()
+                .len(),
+            2
+        );
+        for bad in [
+            vec![("KNOTREL_AUTH", "jwt")],
+            vec![("KNOTREL_AUTH", "Gateway-Identity")],
+            vec![("KNOTREL_AUTH_TRUSTED_PEERS", "10.0.0.5")],
+            vec![
+                ("KNOTREL_AUTH", "none"),
+                ("KNOTREL_AUTH_TRUSTED_PEERS", "10.0.0.5"),
+            ],
+            vec![
+                ("KNOTREL_AUTH", "gateway-identity"),
+                ("KNOTREL_AUTH_TRUSTED_PEERS", ""),
+            ],
+            vec![
+                ("KNOTREL_AUTH", "gateway-identity"),
+                ("KNOTREL_AUTH_TRUSTED_PEERS", "10.0.0.5,"),
+            ],
+            vec![
+                ("KNOTREL_AUTH", "gateway-identity"),
+                ("KNOTREL_AUTH_TRUSTED_PEERS", "gateway"),
+            ],
+            vec![("KNOTREL_AUTH_TOKEN", "x")],
+        ] {
+            assert!(vars(&bad).is_err(), "{bad:?}");
+        }
+        // Enabling authentication never relaxes the loopback rule.
+        let error = vars(&[
+            ("KNOTREL_AUTH", "gateway-identity"),
+            ("KNOTREL_ADDR", "0.0.0.0:8080"),
+        ])
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("KNOTREL_ALLOW_NON_LOOPBACK"),
+            "{error}"
+        );
+        assert!(
+            vars(&[
+                ("KNOTREL_AUTH", "gateway-identity"),
+                ("KNOTREL_ADDR", "0.0.0.0:8080"),
+                ("KNOTREL_ALLOW_NON_LOOPBACK", "true"),
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

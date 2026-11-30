@@ -20,6 +20,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   edge_limit_exceeded: 'The configured edge ceiling would be exceeded. Nothing was changed.',
   event_failed: 'A feeder event failed.',
   fenced_feeder_session: 'A newer feeder session holds the lease.',
+  forbidden:
+    'The gateway identity lacks the role this request needs. Nothing was changed; ask the gateway administrator for the role.',
   generation_exhausted: 'The generation counter is exhausted; restart the server.',
   graph_already_initialized: 'The graph already has a published baseline.',
   graph_desynchronized: 'The graph is desynchronized; only a replacement import can recover it.',
@@ -60,6 +62,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
     'The server connection limit (KNOTREL_MAX_CONNECTIONS) was reached and the connection was closed before the request was read; retry later.',
   topology_lifecycle_disabled:
     'Node and edge lifecycle support is disabled on this server (KNOTREL_TOPOLOGY_LIFECYCLE).',
+  unauthenticated:
+    'The server requires a gateway-verified identity (KNOTREL_AUTH=gateway-identity); the console does not forward one in this release.',
   unavailable: 'The graph worker is unavailable; the server must be restarted.',
   uninitialized: 'The server is not initialized.',
   unknown_edge: 'The edge is not registered.',

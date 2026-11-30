@@ -575,6 +575,7 @@ export interface components {
      *     | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
      *     | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
      *     | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
+     *     | `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the operation's role |
      *     | `generation_exhausted` | 409 | import: the generation counter cannot advance |
      *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
      *     | `graph_desynchronized` | 409 | events, barrier: the graph is desynchronized |
@@ -610,6 +611,7 @@ export interface components {
      *     | `superseded_barrier` | 409 | barrier: `barrier_delivery_sequence` behind the applied sequence |
      *     | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
      *     | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
+     *     | `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or untrusted peer |
      *     | `unavailable` | 503 | every graph route: the graph worker failed (restart required) |
      *     | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
      *     | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
@@ -627,6 +629,7 @@ export interface components {
       | 'edge_limit_exceeded'
       | 'event_failed'
       | 'fenced_feeder_session'
+      | 'forbidden'
       | 'generation_exhausted'
       | 'graph_already_initialized'
       | 'graph_desynchronized'
@@ -662,6 +665,7 @@ export interface components {
       | 'superseded_barrier'
       | 'too_many_connections'
       | 'topology_lifecycle_disabled'
+      | 'unauthenticated'
       | 'unavailable'
       | 'uninitialized'
       | 'unknown_edge'
@@ -786,6 +790,13 @@ export interface components {
        *     import, events, gap and barrier responses.
        */
       instance_id?: string;
+      /**
+       * @description Present only when an authentication extension is enabled (experimental, new in 1.3):
+       *     `gateway-identity` (`KNOTREL_AUTH=gateway-identity`) or `custom` (an embedded
+       *     caller's own authenticator); absent otherwise.
+       * @enum {string}
+       */
+      authentication?: 'gateway-identity' | 'custom';
     };
     GraphSnapshot: {
       /** @description Current count of registered vertices, active or inactive. */
@@ -1112,6 +1123,40 @@ export interface components {
     };
   };
   responses: {
+    /** @description Only with `KNOTREL_AUTH=gateway-identity`: the identity is missing or invalid, or the peer is not trusted (`unauthenticated`). The message is fixed and never echoes a header value. */
+    Unauthenticated: {
+      headers: {
+        /** @description Always `KnotrelGateway realm="knotrel"`. */
+        'WWW-Authenticate'?: 'KnotrelGateway realm="knotrel"';
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "unauthenticated",
+         *       "message": "missing or invalid gateway identity"
+         *     }
+         */
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description Only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the role this operation needs (`forbidden`). Checked before the body is validated and before admission; for operations and batches, before any operation is applied. */
+    Forbidden: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "forbidden",
+         *       "message": "the principal is not allowed to perform this action"
+         *     }
+         */
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
     /** @description The request exceeded `KNOTREL_REQUEST_TIMEOUT_MS` (`request_timeout`, with `Connection: close`). */
     RequestTimeout: {
       headers: {
@@ -1240,6 +1285,8 @@ export interface operations {
           'application/json': components['schemas']['HealthResponse'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       503: components['responses']['RequestTimeout'];
     };
   };
@@ -1267,6 +1314,8 @@ export interface operations {
           'application/json': components['schemas']['ReadinessReadyResponse'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /**
        * @description Server is not ready: starting up, draining for shutdown or graph worker failed
        *     (both modes); in source-managed mode also uninitialized, loading, catching up,
@@ -1304,6 +1353,8 @@ export interface operations {
           'text/plain; version=0.0.4; charset=utf-8': string;
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /** @description Metrics are disabled */
       404: {
         headers: {
@@ -1350,6 +1401,8 @@ export interface operations {
           'application/json': components['schemas']['ServerInfo'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       503: components['responses']['DrainingOrTimeout'];
     };
   };
@@ -1390,6 +1443,8 @@ export interface operations {
           'application/json': components['schemas']['GraphSnapshot'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /**
        * @description Request capacity exhausted (`busy`), graph worker unavailable (`unavailable`), server
        *     draining (`shutting_down`) or request timed out (`request_timeout`). No version headers.
@@ -1459,6 +1514,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /**
        * @description Unknown query vertex, or unknown node of `set_node_active` / `set_edge_enabled`
        *     (`unknown_node`); unregistered edge of `set_edge_enabled` (`unknown_edge`). Carries
@@ -1651,6 +1708,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /**
        * @description Source-managed mode and the batch contains a mutation (`direct_mutation_disabled`),
        *     or lifecycle support is off and the batch contains a lifecycle operation
@@ -1754,6 +1813,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /** @description `mode_conflict` (standalone mode), `stale_instance_id`, `fenced_feeder_session` (an older epoch than the registered one). */
       409: {
         headers: {
@@ -1835,6 +1896,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`. */
       409: {
         headers: {
@@ -1925,6 +1988,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `graph_already_initialized` (`create_only` on an initialized graph), `generation_exhausted`, `topology_lifecycle_disabled` (lifecycle flags without lifecycle support). */
       409: {
         headers: {
@@ -2024,6 +2089,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `source_mismatch`, `source_epoch_mismatch`, `out_of_order_sequence`, `source_predecessor_mismatch`, `conflicting_duplicate`, `unverifiable_duplicate`, `sequence_exhausted`, `topology_lifecycle_disabled`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. */
       409: {
         headers: {
@@ -2128,6 +2195,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`. */
       409: {
         headers: {
@@ -2216,6 +2285,8 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `barrier_not_reached`, `superseded_barrier`, `barrier_position_mismatch`. After a lease expiry, a barrier under `feeder_epoch <= last_expired_epoch` gets `fenced_feeder_session` whatever its sequence and position: the precedence is failed (503 `unavailable`), session and lease, generation, `graph_uninitialized`, `graph_desynchronized`, the recovery fence, the `barrier_source_position` bound (422), `barrier_not_reached`, `superseded_barrier`, `barrier_position_mismatch`. Every rejection leaves the state unchanged. */
       409: {
         headers: {
@@ -2313,6 +2384,8 @@ export interface operations {
           'application/json': components['schemas']['NodePage'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['InspectionUnavailable'];
@@ -2347,6 +2420,8 @@ export interface operations {
           'application/json': components['schemas']['InspectedNode'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       404: components['responses']['InspectionUnknownNode'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
@@ -2389,6 +2464,8 @@ export interface operations {
           'application/json': components['schemas']['IncidentEdgePage'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       404: components['responses']['InspectionUnknownNode'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
@@ -2430,6 +2507,8 @@ export interface operations {
           'application/json': components['schemas']['EdgePage'];
         };
       };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['InspectionUnavailable'];

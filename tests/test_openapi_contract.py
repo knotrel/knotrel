@@ -57,7 +57,11 @@ class OpenApiContract(unittest.TestCase):
     def test_info_and_stats_fields_match(self):
         # The operational console reads these objects; every serialized field must be
         # documented (optional ones are absent in standalone mode or without lifecycle).
-        info = set(struct_fields('ServerInfo', LIB))
+        # `GET /v1/info` serializes `InfoBody`: the flattened `ServerInfo` plus
+        # the authentication mode.
+        body = set(struct_fields('InfoBody', API))
+        self.assertIn('info', body)
+        info = set(struct_fields('ServerInfo', LIB)) | (body - {'info'})
         self.assertEqual(info, set(SPEC['components']['schemas']['ServerInfo']['properties']))
         stats = struct_fields('GraphSnapshot', SERVICE)
         self.assertIn('lifecycle', stats)  # flattened LifecycleCounts

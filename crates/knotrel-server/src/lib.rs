@@ -1,8 +1,11 @@
 //! Axum HTTP transport for a single in-memory Knotrel graph.
 //!
 //! The server uses exact connectivity with bounded blocking work.
-//! State is ephemeral and there is no authentication, authorization, TLS or
-//! persistence layer: serve it only to trusted local clients. The standalone
+//! State is ephemeral and there is no TLS or persistence layer, and by default
+//! no authentication or authorization: serve it only to trusted local clients.
+//! The optional [`auth`] extension (experimental, new in 1.3) authenticates
+//! requests from a gateway-verified identity; it does not make untrusted
+//! exposure supported. The standalone
 //! executable binds to loopback unless explicitly configured otherwise.
 //! [`serve()`] adds bounded connections, timeouts and graceful shutdown.
 //!
@@ -96,6 +99,7 @@
 //! use the corresponding release tag when consulting a published version.
 
 mod api;
+pub mod auth;
 mod configuration;
 mod graph;
 mod lifecycle;
@@ -353,6 +357,11 @@ fn build_router_from_service(
             },
             lifecycle::shutdown_gate,
         ));
+    if let Some(checks) = config.authentication().checks() {
+        // Outside the gate, timeout and handlers: identity is checked from the
+        // headers alone, before any body is read and before admission.
+        router = router.layer(middleware::from_fn_with_state(checks, auth::middleware));
+    }
     if let Some(metrics) = metrics {
         // Outside the gate and timeout, so their rejections are counted.
         router = router.layer(middleware::from_fn_with_state(metrics, metrics::track_http));

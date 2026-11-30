@@ -107,6 +107,7 @@ pub(crate) enum ErrorCode {
     EdgeLimitExceeded,
     EventFailed,
     FencedFeederSession,
+    Forbidden,
     GenerationExhausted,
     GraphAlreadyInitialized,
     GraphDesynchronized,
@@ -142,6 +143,7 @@ pub(crate) enum ErrorCode {
     SupersededBarrier,
     TooManyConnections,
     TopologyLifecycleDisabled,
+    Unauthenticated,
     Unavailable,
     Uninitialized,
     UnknownEdge,
@@ -151,7 +153,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 49] = [
+    pub(crate) const ALL: [Self; 51] = [
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
@@ -161,6 +163,7 @@ impl ErrorCode {
         Self::EdgeLimitExceeded,
         Self::EventFailed,
         Self::FencedFeederSession,
+        Self::Forbidden,
         Self::GenerationExhausted,
         Self::GraphAlreadyInitialized,
         Self::GraphDesynchronized,
@@ -196,6 +199,7 @@ impl ErrorCode {
         Self::SupersededBarrier,
         Self::TooManyConnections,
         Self::TopologyLifecycleDisabled,
+        Self::Unauthenticated,
         Self::Unavailable,
         Self::Uninitialized,
         Self::UnknownEdge,
@@ -214,6 +218,7 @@ impl ErrorCode {
             Self::EdgeLimitExceeded => "edge_limit_exceeded",
             Self::EventFailed => "event_failed",
             Self::FencedFeederSession => "fenced_feeder_session",
+            Self::Forbidden => "forbidden",
             Self::GenerationExhausted => "generation_exhausted",
             Self::GraphAlreadyInitialized => "graph_already_initialized",
             Self::GraphDesynchronized => "graph_desynchronized",
@@ -249,6 +254,7 @@ impl ErrorCode {
             Self::SupersededBarrier => "superseded_barrier",
             Self::TooManyConnections => "too_many_connections",
             Self::TopologyLifecycleDisabled => "topology_lifecycle_disabled",
+            Self::Unauthenticated => "unauthenticated",
             Self::Unavailable => "unavailable",
             Self::Uninitialized => "uninitialized",
             Self::UnknownEdge => "unknown_edge",
@@ -1264,12 +1270,18 @@ pub(crate) async fn logging_middleware(
 /// Executes a single parsed operation.
 pub(crate) async fn single(
     State(service): State<Service>,
+    grant: Option<axum::Extension<crate::auth::Grant>>,
     request: Result<SimdJson<Operation>, Response>,
 ) -> Response {
     let SimdJson(operation) = match request {
         Ok(operation) => operation,
         Err(response) => return response,
     };
+    // Before every other check and before admission: a principal without
+    // the mutate role learns nothing else about a mutation.
+    if let Some(response) = crate::auth::mutation_refusal(grant.as_deref(), !operation.is_query()) {
+        return response;
+    }
     if operation.requires_lifecycle() && !service.topology_lifecycle() {
         return lifecycle_disabled_response();
     }
@@ -1295,12 +1307,19 @@ pub(crate) async fn single(
 /// Runs a bounded, ordered batch without rollback on individual graph errors.
 pub(crate) async fn batch(
     State(service): State<Service>,
+    grant: Option<axum::Extension<crate::auth::Grant>>,
     request: Result<SimdJson<Batch>, Response>,
 ) -> Response {
     let SimdJson(batch) = match request {
         Ok(batch) => batch,
         Err(response) => return response,
     };
+    // The whole batch is refused before admission, so no operation of a
+    // mixed batch is applied without the mutate role.
+    let mutates = batch.operations.iter().any(|op| !op.is_query());
+    if let Some(response) = crate::auth::mutation_refusal(grant.as_deref(), mutates) {
+        return response;
+    }
     if !service.topology_lifecycle() && batch.operations.iter().any(Operation::requires_lifecycle) {
         return lifecycle_disabled_response();
     }
@@ -1904,9 +1923,25 @@ pub(crate) fn error_response(status: StatusCode, code: ErrorCode, message: Strin
         .into_response()
 }
 
+/// `GET /v1/info` body: the startup metadata plus the authentication mode.
+#[derive(Serialize)]
+pub(crate) struct InfoBody {
+    #[serde(flatten)]
+    info: crate::ServerInfo,
+    /// Serialized only when an authentication extension is enabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authentication: Option<&'static str>,
+}
+
 /// Returns startup metadata without taking the graph lock or a worker permit.
-pub(crate) async fn info(State(service): State<Service>) -> Json<crate::ServerInfo> {
-    Json(service.info())
+pub(crate) async fn info(
+    State(service): State<Service>,
+    grant: Option<axum::Extension<crate::auth::Grant>>,
+) -> Json<InfoBody> {
+    Json(InfoBody {
+        info: service.info(),
+        authentication: grant.map(|grant| grant.mode()),
+    })
 }
 
 /// Reads live graph state through bounded worker admission and the graph mutex.
@@ -2692,6 +2727,7 @@ mod tests {
                 "edge_limit_exceeded",
                 "event_failed",
                 "fenced_feeder_session",
+                "forbidden",
                 "generation_exhausted",
                 "graph_already_initialized",
                 "graph_desynchronized",
@@ -2727,6 +2763,7 @@ mod tests {
                 "superseded_barrier",
                 "too_many_connections",
                 "topology_lifecycle_disabled",
+                "unauthenticated",
                 "unavailable",
                 "uninitialized",
                 "unknown_edge",
@@ -3107,17 +3144,17 @@ mod tests {
             source: WireNode(1),
             target: WireNode(2),
         };
-        let resp = single(State(sm.clone()), Ok(SimdJson(op_link1))).await;
+        let resp = single(State(sm.clone()), None, Ok(SimdJson(op_link1))).await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
 
         let batch_req = Batch {
             operations: vec![op_link2],
         };
-        let resp_b = batch(State(sm.clone()), Ok(SimdJson(batch_req))).await;
+        let resp_b = batch(State(sm.clone()), None, Ok(SimdJson(batch_req))).await;
         assert_eq!(resp_b.status(), StatusCode::CONFLICT);
 
         let empty_batch = Batch { operations: vec![] };
-        let resp_empty = batch(State(sm.clone()), Ok(SimdJson(empty_batch))).await;
+        let resp_empty = batch(State(sm.clone()), None, Ok(SimdJson(empty_batch))).await;
         assert_eq!(resp_empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
@@ -3372,7 +3409,12 @@ mod tests {
         // 4. Batch size bounds: empty and oversized
         let standalone_service = make_service(ServerMode::Standalone);
         let empty_batch = Batch { operations: vec![] };
-        let resp = batch(State(standalone_service.clone()), Ok(SimdJson(empty_batch))).await;
+        let resp = batch(
+            State(standalone_service.clone()),
+            None,
+            Ok(SimdJson(empty_batch)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         let mut ops = Vec::new();
@@ -3383,7 +3425,12 @@ mod tests {
             });
         }
         let oversized_batch = Batch { operations: ops };
-        let resp = batch(State(standalone_service), Ok(SimdJson(oversized_batch))).await;
+        let resp = batch(
+            State(standalone_service),
+            None,
+            Ok(SimdJson(oversized_batch)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
         let err_resp = error_response(
@@ -3391,7 +3438,12 @@ mod tests {
             ErrorCode::InvalidRequest,
             "bad".into(),
         );
-        let resp = batch(State(make_service(ServerMode::Standalone)), Err(err_resp)).await;
+        let resp = batch(
+            State(make_service(ServerMode::Standalone)),
+            None,
+            Err(err_resp),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // 5. service_error mappings
@@ -3413,7 +3465,7 @@ mod tests {
                 target: WireNode(2),
             }],
         };
-        let resp = batch(State(unavailable_service), Ok(SimdJson(valid_batch))).await;
+        let resp = batch(State(unavailable_service), None, Ok(SimdJson(valid_batch))).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // 7. SimdJson error propagation in feeder handlers

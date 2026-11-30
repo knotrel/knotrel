@@ -88,6 +88,8 @@ fail when it disagrees with the classification file.
 | `ServerConfig::with_inspection`, `ServerConfig::inspection` | Experimental | With `KNOTREL_INSPECTION` and the inspection routes (R6; [reclassified](#reclassified-from-stable-to-experimental)) |
 | `ServerConfig::with_feeder_reserved_jobs`, `ServerConfig::feeder_reserved_jobs` | Experimental | New in 0.9.0, with `KNOTREL_FEEDER_RESERVED_JOBS` |
 | `ServerConfig::with_max_concurrent_queries`, `ServerConfig::max_concurrent_queries` | Experimental | New in 1.2, with `KNOTREL_MAX_CONCURRENT_QUERIES` (B2) |
+| `ServerConfig::with_authentication`, `ServerConfig::authentication` | Experimental | New in 1.3, with `KNOTREL_AUTH` ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
+| `auth` (module), `auth::Action`, `auth::Authentication`, `auth::Authenticator`, `auth::Authorizer`, `auth::Forbidden`, `auth::GatewayIdentity`, `auth::IdentityError`, `auth::PeerRange`, `auth::Principal`, `auth::RequestHead`, `auth::Resource`, `auth::RoleAuthorizer`, `auth::TenantId`, `auth::Unauthenticated`, `auth::IDENTITY_HEADER_PREFIX`, `auth::SUBJECT_HEADER`, `auth::TENANT_HEADER`, `auth::ROLES_HEADER` | Experimental | New in 1.3: optional authentication extension and gateway-verified identity ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md), [http-api.md](http-api.md#authentication-opt-in)). `Action` and `Resource` are `#[non_exhaustive]` |
 | `ServerConfig::DEFAULT_FEEDER_RESERVED_JOBS`, `ServerConfig::MAX_FEEDER_RESERVED_JOBS` | Experimental | With `KNOTREL_FEEDER_RESERVED_JOBS` (R6; [reclassified](#reclassified-from-stable-to-experimental)) |
 | `Lifecycle`, `Phase` | Stable | `Phase` is `#[non_exhaustive]` from 1.0 |
 | `router_with_seeded_version`, `router_with_seeded_state`, `GateDecision`, `WorkerPauseHandle`, `advance_clock`, `lock_clock_for_test`, `reset_clock`, `percent_decode_position`, `percent_encode_position` | Internal | Behind the `test-support` feature: test instrumentation, unsupported in production |
@@ -242,7 +244,7 @@ Experimental before.
 | Route | Class | Notes |
 | --- | --- | --- |
 | `GET /health`, `GET /ready` | Stable | |
-| `GET /v1/info`, `GET /v1/stats` | Stable | Fields `feeder_reserved_jobs` (new in 0.9.0) and `inspection` of `/v1/info`: Experimental. The `engine` values `ett`, `hdt` and `cluster-forest` (new in 1.1) are Stable (stable interface, experimental engine); `experimental` reports the engine qualification and may stay `true` for them |
+| `GET /v1/info`, `GET /v1/stats` | Stable | Fields `feeder_reserved_jobs` (new in 0.9.0), `inspection` and `authentication` (new in 1.3) of `/v1/info`: Experimental. The `engine` values `ett`, `hdt` and `cluster-forest` (new in 1.1) are Stable (stable interface, experimental engine); `experimental` reports the engine qualification and may stay `true` for them |
 | `POST /v1/operations`, `POST /v1/batch` | Stable | Including the lifecycle operations |
 | `POST /v1/feeder/session`, `/heartbeat`, `/import`, `/events`, `/barrier`, `/gap` | Stable | The feeder protocol of the [integration contract](integration-contract.md) |
 | `GET /v1/nodes`, `GET /v1/nodes/{node}`, `GET /v1/nodes/{node}/edges`, `GET /v1/edges` | Experimental | Inspection routes, opt-in, added in 0.8.0; marked `x-knotrel-stability: experimental` in `docs/openapi.yaml` |
@@ -253,8 +255,12 @@ Response headers `X-Knotrel-Instance-Id`, `X-Knotrel-Graph-Id`,
 `X-Knotrel-Source-Position`, `X-Knotrel-Sync-Status` and `ETag` are stable.
 Every error `code` in `docs/openapi.yaml` is stable except
 `inspection_disabled`, `inspection_unsupported` and `invalid_cursor`, which
-only the experimental inspection routes emit and are Experimental; `message`
-texts are internal.
+only the experimental inspection routes emit and are Experimental, and
+`unauthenticated` and `forbidden` (new in 1.3), which only the experimental
+authentication extension emits and are Experimental, like the request headers
+`X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant`, `X-Knotrel-Auth-Roles`, the
+reserved `X-Knotrel-Auth-` prefix and the `WWW-Authenticate` challenge;
+`message` texts are internal.
 
 OpenAPI marks stability per operation only. The experimental `/v1/info`
 fields and inspection error codes carry no marker there, so
@@ -269,6 +275,7 @@ done only with an entry in `docs/api/approved-breaking-changes.yaml`.
 | `KNOTREL_ENGINE` | Stable for `compact-bfs`, `ett`, `hdt` and `cluster-forest` (new in 1.1) (`ett`, `hdt` and `cluster-forest`: stable interface, experimental engine, [compatibility.md](compatibility.md#22-stable-interface-experimental-engine)) |
 | `KNOTREL_INSPECTION` | Experimental (with the inspection routes) |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | Experimental (new in 0.9.0) |
+| `KNOTREL_AUTH`, `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3, [ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
 | `LOG_FORMAT` | Stable: `json` (any case) selects JSON log lines, any other value or none selects text. The content of log lines is internal |
 | `RUST_LOG` | Internal: filter syntax owned by `tracing-subscriber`; the default is `info` |
 | `KNOTREL_CONSOLE_*` prefix, `KNOTREL_UPSTREAM`, `KNOTREL_UPSTREAM_TIMEOUT` | Stable: reserved for the console container. The server defines no setting under these names and ignores them (no startup failure), so one environment file can configure both; every other unknown `KNOTREL_*` name fails startup |

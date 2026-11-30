@@ -1276,6 +1276,7 @@ experimental knotrel_server::ServerConfig::MAX_FEEDER_RESERVED_JOBS
 stable       knotrel_server::ServerConfig::MAX_IMPORT_BODY_LIMIT
 stable       knotrel_server::ServerConfig::MAX_TIMEOUT
 stable       knotrel_server::ServerConfig::address
+experimental knotrel_server::ServerConfig::authentication
 stable       knotrel_server::ServerConfig::dedup_window_size
 stable       knotrel_server::ServerConfig::engine
 experimental knotrel_server::ServerConfig::feeder_reserved_jobs
@@ -1295,6 +1296,7 @@ stable       knotrel_server::ServerConfig::new_allowing_non_loopback
 stable       knotrel_server::ServerConfig::request_timeout
 stable       knotrel_server::ServerConfig::shutdown_timeout
 stable       knotrel_server::ServerConfig::topology_lifecycle
+experimental knotrel_server::ServerConfig::with_authentication
 stable       knotrel_server::ServerConfig::with_dedup_window_size
 experimental knotrel_server::ServerConfig::with_feeder_reserved_jobs
 experimental knotrel_server::ServerConfig::with_max_concurrent_queries
@@ -1357,6 +1359,231 @@ internal     knotrel_server::WorkerPauseHandle::panic_on_release
 internal     knotrel_server::WorkerPauseHandle::release
 internal     knotrel_server::WorkerPauseHandle::wait_started
 internal     knotrel_server::advance_clock
+experimental knotrel_server::auth
+experimental knotrel_server::auth::Action
+experimental impl core::clone::Clone for knotrel_server::auth::Action
+internal     impl core::clone::TrivialClone for knotrel_server::auth::Action
+experimental impl core::cmp::Eq for knotrel_server::auth::Action
+experimental impl core::cmp::Ord for knotrel_server::auth::Action
+experimental impl core::cmp::PartialEq for knotrel_server::auth::Action
+experimental impl core::cmp::PartialOrd for knotrel_server::auth::Action
+experimental impl core::fmt::Debug for knotrel_server::auth::Action
+experimental impl core::fmt::Display for knotrel_server::auth::Action
+experimental impl core::hash::Hash for knotrel_server::auth::Action
+experimental impl core::marker::Copy for knotrel_server::auth::Action
+internal     impl core::marker::Freeze for knotrel_server::auth::Action
+experimental impl core::marker::Send for knotrel_server::auth::Action
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::Action
+experimental impl core::marker::Sync for knotrel_server::auth::Action
+experimental impl core::marker::Unpin for knotrel_server::auth::Action
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Action
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Action
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Action
+experimental knotrel_server::auth::Action::ALL
+experimental knotrel_server::auth::Action::FeederControl
+experimental knotrel_server::auth::Action::FeederData
+experimental knotrel_server::auth::Action::GraphAdmin
+experimental knotrel_server::auth::Action::Import
+experimental knotrel_server::auth::Action::Inspect
+experimental knotrel_server::auth::Action::Metrics
+experimental knotrel_server::auth::Action::Mutate
+experimental knotrel_server::auth::Action::Probe
+experimental knotrel_server::auth::Action::Read
+experimental knotrel_server::auth::Action::TenantAdmin
+experimental knotrel_server::auth::Action::as_str
+experimental knotrel_server::auth::Action::parse
+experimental knotrel_server::auth::Authentication
+experimental impl core::clone::Clone for knotrel_server::auth::Authentication
+experimental impl core::default::Default for knotrel_server::auth::Authentication
+experimental impl core::fmt::Debug for knotrel_server::auth::Authentication
+internal     impl core::marker::Freeze for knotrel_server::auth::Authentication
+experimental impl core::marker::Send for knotrel_server::auth::Authentication
+experimental impl core::marker::Sync for knotrel_server::auth::Authentication
+experimental impl core::marker::Unpin for knotrel_server::auth::Authentication
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Authentication
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Authentication
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Authentication
+experimental knotrel_server::auth::Authentication::custom
+experimental knotrel_server::auth::Authentication::gateway
+experimental knotrel_server::auth::Authentication::gateway_identity
+experimental knotrel_server::auth::Authentication::is_enabled
+experimental knotrel_server::auth::Authentication::mode
+experimental knotrel_server::auth::Authentication::none
+experimental knotrel_server::auth::Authenticator
+experimental knotrel_server::auth::Authenticator::authenticate
+experimental knotrel_server::auth::Authorizer
+experimental knotrel_server::auth::Authorizer::authorize
+experimental knotrel_server::auth::Forbidden
+experimental impl core::clone::Clone for knotrel_server::auth::Forbidden
+experimental impl core::cmp::Eq for knotrel_server::auth::Forbidden
+experimental impl core::cmp::PartialEq for knotrel_server::auth::Forbidden
+experimental impl core::error::Error for knotrel_server::auth::Forbidden
+experimental impl core::fmt::Debug for knotrel_server::auth::Forbidden
+experimental impl core::fmt::Display for knotrel_server::auth::Forbidden
+internal     impl core::marker::Freeze for knotrel_server::auth::Forbidden
+experimental impl core::marker::Send for knotrel_server::auth::Forbidden
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::Forbidden
+experimental impl core::marker::Sync for knotrel_server::auth::Forbidden
+experimental impl core::marker::Unpin for knotrel_server::auth::Forbidden
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Forbidden
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Forbidden
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Forbidden
+experimental knotrel_server::auth::Forbidden::new
+experimental knotrel_server::auth::Forbidden::reason
+experimental knotrel_server::auth::GatewayIdentity
+experimental impl core::clone::Clone for knotrel_server::auth::GatewayIdentity
+experimental impl core::default::Default for knotrel_server::auth::GatewayIdentity
+experimental impl core::fmt::Debug for knotrel_server::auth::GatewayIdentity
+internal     impl core::marker::Freeze for knotrel_server::auth::GatewayIdentity
+experimental impl core::marker::Send for knotrel_server::auth::GatewayIdentity
+experimental impl core::marker::Sync for knotrel_server::auth::GatewayIdentity
+experimental impl core::marker::Unpin for knotrel_server::auth::GatewayIdentity
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::GatewayIdentity
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::GatewayIdentity
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::GatewayIdentity
+experimental impl knotrel_server::auth::Authenticator for knotrel_server::auth::GatewayIdentity
+experimental knotrel_server::auth::GatewayIdentity::new
+experimental knotrel_server::auth::GatewayIdentity::trusted_peers
+experimental knotrel_server::auth::GatewayIdentity::with_trusted_peers
+experimental knotrel_server::auth::IDENTITY_HEADER_PREFIX
+experimental knotrel_server::auth::IdentityError
+experimental impl core::clone::Clone for knotrel_server::auth::IdentityError
+experimental impl core::cmp::Eq for knotrel_server::auth::IdentityError
+experimental impl core::cmp::PartialEq for knotrel_server::auth::IdentityError
+experimental impl core::error::Error for knotrel_server::auth::IdentityError
+experimental impl core::fmt::Debug for knotrel_server::auth::IdentityError
+experimental impl core::fmt::Display for knotrel_server::auth::IdentityError
+internal     impl core::marker::Freeze for knotrel_server::auth::IdentityError
+experimental impl core::marker::Send for knotrel_server::auth::IdentityError
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::IdentityError
+experimental impl core::marker::Sync for knotrel_server::auth::IdentityError
+experimental impl core::marker::Unpin for knotrel_server::auth::IdentityError
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::IdentityError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::IdentityError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::IdentityError
+experimental knotrel_server::auth::PeerRange
+experimental impl core::clone::Clone for knotrel_server::auth::PeerRange
+internal     impl core::clone::TrivialClone for knotrel_server::auth::PeerRange
+experimental impl core::cmp::Eq for knotrel_server::auth::PeerRange
+experimental impl core::cmp::PartialEq for knotrel_server::auth::PeerRange
+experimental impl core::fmt::Debug for knotrel_server::auth::PeerRange
+experimental impl core::fmt::Display for knotrel_server::auth::PeerRange
+experimental impl core::marker::Copy for knotrel_server::auth::PeerRange
+internal     impl core::marker::Freeze for knotrel_server::auth::PeerRange
+experimental impl core::marker::Send for knotrel_server::auth::PeerRange
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::PeerRange
+experimental impl core::marker::Sync for knotrel_server::auth::PeerRange
+experimental impl core::marker::Unpin for knotrel_server::auth::PeerRange
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::PeerRange
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::PeerRange
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::PeerRange
+experimental impl core::str::traits::FromStr for knotrel_server::auth::PeerRange
+experimental knotrel_server::auth::PeerRange::contains
+experimental knotrel_server::auth::Principal
+experimental impl core::clone::Clone for knotrel_server::auth::Principal
+experimental impl core::cmp::Eq for knotrel_server::auth::Principal
+experimental impl core::cmp::PartialEq for knotrel_server::auth::Principal
+experimental impl core::fmt::Debug for knotrel_server::auth::Principal
+internal     impl core::marker::Freeze for knotrel_server::auth::Principal
+experimental impl core::marker::Send for knotrel_server::auth::Principal
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::Principal
+experimental impl core::marker::Sync for knotrel_server::auth::Principal
+experimental impl core::marker::Unpin for knotrel_server::auth::Principal
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Principal
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Principal
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Principal
+experimental knotrel_server::auth::Principal::has_role
+experimental knotrel_server::auth::Principal::local
+experimental knotrel_server::auth::Principal::new
+experimental knotrel_server::auth::Principal::roles
+experimental knotrel_server::auth::Principal::subject
+experimental knotrel_server::auth::Principal::tenant
+experimental knotrel_server::auth::Principal::with_role
+experimental knotrel_server::auth::Principal::with_tenant
+experimental knotrel_server::auth::ROLES_HEADER
+experimental knotrel_server::auth::RequestHead
+internal     impl core::marker::Freeze for knotrel_server::auth::RequestHead<'a>
+experimental impl core::marker::Send for knotrel_server::auth::RequestHead<'a>
+experimental impl core::marker::Sync for knotrel_server::auth::RequestHead<'a>
+experimental impl core::marker::Unpin for knotrel_server::auth::RequestHead<'a>
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::RequestHead<'a>
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
+experimental knotrel_server::auth::RequestHead::header_names
+experimental knotrel_server::auth::RequestHead::header_values
+experimental knotrel_server::auth::RequestHead::method
+experimental knotrel_server::auth::RequestHead::path
+experimental knotrel_server::auth::RequestHead::peer
+experimental knotrel_server::auth::Resource
+experimental impl core::clone::Clone for knotrel_server::auth::Resource
+experimental impl core::cmp::Eq for knotrel_server::auth::Resource
+experimental impl core::cmp::PartialEq for knotrel_server::auth::Resource
+experimental impl core::fmt::Debug for knotrel_server::auth::Resource
+internal     impl core::marker::Freeze for knotrel_server::auth::Resource
+experimental impl core::marker::Send for knotrel_server::auth::Resource
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::Resource
+experimental impl core::marker::Sync for knotrel_server::auth::Resource
+experimental impl core::marker::Unpin for knotrel_server::auth::Resource
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Resource
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Resource
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Resource
+experimental knotrel_server::auth::Resource::Graph
+experimental knotrel_server::auth::Resource::Graph::id
+experimental knotrel_server::auth::Resource::Graph::tenant
+experimental knotrel_server::auth::Resource::Server
+experimental knotrel_server::auth::Resource::graph
+experimental knotrel_server::auth::RoleAuthorizer
+experimental impl core::clone::Clone for knotrel_server::auth::RoleAuthorizer
+internal     impl core::clone::TrivialClone for knotrel_server::auth::RoleAuthorizer
+experimental impl core::default::Default for knotrel_server::auth::RoleAuthorizer
+experimental impl core::fmt::Debug for knotrel_server::auth::RoleAuthorizer
+experimental impl core::marker::Copy for knotrel_server::auth::RoleAuthorizer
+internal     impl core::marker::Freeze for knotrel_server::auth::RoleAuthorizer
+experimental impl core::marker::Send for knotrel_server::auth::RoleAuthorizer
+experimental impl core::marker::Sync for knotrel_server::auth::RoleAuthorizer
+experimental impl core::marker::Unpin for knotrel_server::auth::RoleAuthorizer
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::RoleAuthorizer
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RoleAuthorizer
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RoleAuthorizer
+experimental impl knotrel_server::auth::Authorizer for knotrel_server::auth::RoleAuthorizer
+experimental knotrel_server::auth::SUBJECT_HEADER
+experimental knotrel_server::auth::TENANT_HEADER
+experimental knotrel_server::auth::TenantId
+experimental impl core::clone::Clone for knotrel_server::auth::TenantId
+experimental impl core::cmp::Eq for knotrel_server::auth::TenantId
+experimental impl core::cmp::Ord for knotrel_server::auth::TenantId
+experimental impl core::cmp::PartialEq for knotrel_server::auth::TenantId
+experimental impl core::cmp::PartialOrd for knotrel_server::auth::TenantId
+experimental impl core::fmt::Debug for knotrel_server::auth::TenantId
+experimental impl core::fmt::Display for knotrel_server::auth::TenantId
+experimental impl core::hash::Hash for knotrel_server::auth::TenantId
+internal     impl core::marker::Freeze for knotrel_server::auth::TenantId
+experimental impl core::marker::Send for knotrel_server::auth::TenantId
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::TenantId
+experimental impl core::marker::Sync for knotrel_server::auth::TenantId
+experimental impl core::marker::Unpin for knotrel_server::auth::TenantId
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::TenantId
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::TenantId
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::TenantId
+experimental knotrel_server::auth::TenantId::as_str
+experimental knotrel_server::auth::TenantId::new
+experimental knotrel_server::auth::Unauthenticated
+experimental impl core::clone::Clone for knotrel_server::auth::Unauthenticated
+experimental impl core::cmp::Eq for knotrel_server::auth::Unauthenticated
+experimental impl core::cmp::PartialEq for knotrel_server::auth::Unauthenticated
+experimental impl core::error::Error for knotrel_server::auth::Unauthenticated
+experimental impl core::fmt::Debug for knotrel_server::auth::Unauthenticated
+experimental impl core::fmt::Display for knotrel_server::auth::Unauthenticated
+internal     impl core::marker::Freeze for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Send for knotrel_server::auth::Unauthenticated
+internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Sync for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Unpin for knotrel_server::auth::Unauthenticated
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Unauthenticated
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Unauthenticated
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Unauthenticated
+experimental knotrel_server::auth::Unauthenticated::new
+experimental knotrel_server::auth::Unauthenticated::reason
 internal     knotrel_server::lock_clock_for_test
 internal     knotrel_server::percent_decode_position
 internal     knotrel_server::percent_encode_position
