@@ -32,7 +32,7 @@ the v0.3.0 release.
 | Signal | Where | Exposure | Notes |
 | --- | --- | --- | --- |
 | Liveness | `GET /health` ([`lib.rs`](../crates/knotrel-server/src/lib.rs) router) | Exposed | Always 200 `ok` while the listener serves. Takes no lock and says nothing about the graph. |
-| Readiness | `GET /ready`, `lifecycle::readiness` | Exposed | Precedence: `unavailable` > `draining` > `starting` > published sync word. Lock-free (reads `PublishedReadiness`). In standalone mode `ready` means accepting work. In source-managed mode it is 200 only for `ready` with an unexpired lease. |
+| Readiness | `GET /ready`, `lifecycle::readiness` | Exposed | Precedence: `unavailable` > `draining` > `starting` > published sync word. Lock-free (reads `PublishedReadiness`, the runtime's `ReadinessWord`). In standalone mode `ready` means accepting work. In source-managed mode it is 200 only for `ready` with an unexpired lease. |
 | Static configuration | `GET /v1/info` | Exposed | Engine, mode, `max_pending_jobs`, limits, `instance_id`. No lock, no permit. |
 | Graph snapshot | `GET /v1/stats`, `Service::stats` | Exposed | `node_count`, `edge_count`, limits, remaining capacity, `state_version`. In source-managed mode it also reports `generation`, `source_position` and effective `sync_status`. **Runs as a graph job:** consumes an admission permit and takes the graph lock. |
 | Response metadata | `api::inject_metadata_headers` | Exposed | `X-Knotrel-Instance-Id`, `-Graph-Id`, `-Generation`, `-State-Version`, `-Source-Position`, `-Sync-Status`, `ETag`. |

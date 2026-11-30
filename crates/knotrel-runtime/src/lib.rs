@@ -30,6 +30,12 @@
 //! - Each named tenant has [`TenantQuotas`] over the total of its graphs:
 //!   graphs, pending jobs (refused when full) and executing jobs (waited
 //!   for). The internal local default tenant has none.
+//! - A source-managed graph keeps its synchronization state in a
+//!   [`GraphSync`]: the [`StateVersion`], generation and source cursor, the
+//!   feeder session and lease, the [`SyncStatus`] with its lock-free
+//!   [`ReadinessWord`], and the bounded [`DedupWindow`]. It is a plain value
+//!   inside the graph's state `S`, so each graph has its own and the graph
+//!   lock serializes its operations.
 //!
 //! The runtime spawns no thread and does not depend on an executor: jobs are
 //! synchronous closures run on the caller's thread ([`Job::write`],
@@ -67,6 +73,7 @@ mod deletion;
 mod graph;
 mod id;
 mod registry;
+mod sync;
 mod tenant;
 
 pub use deletion::{Deletion, DrainOutcome};
@@ -78,6 +85,12 @@ pub use id::{GraphId, IdError, TenantId};
 pub use registry::{
     CreateError, DeleteError, DeletedWhileLoading, ImportBusy, ImportPermit, LoadingGraph,
     LookupError, Runtime, RuntimeConfig,
+};
+#[cfg(feature = "test-support")]
+pub use sync::GraphSyncFields;
+pub use sync::{
+    CanonicalOp, DedupEntry, DedupLookup, DedupWindow, GenerationExhausted, GraphSync,
+    ReadinessWord, SessionError, StateVersion, SyncStatus,
 };
 pub use tenant::{TenantQuotas, TenantUsage};
 

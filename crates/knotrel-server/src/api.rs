@@ -467,6 +467,7 @@ pub(crate) struct ImportResponse {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub(crate) lifecycle: Option<crate::graph::LifecycleCounts>,
     pub(crate) source_position: String,
+    #[serde(with = "crate::service::wire_status")]
     pub(crate) status: crate::service::SyncStatus,
 }
 
@@ -491,6 +492,7 @@ pub(crate) struct SessionResponse {
     pub(crate) generation: u64,
     pub(crate) applied_delivery_sequence: u64,
     pub(crate) applied_source_position: Option<String>,
+    #[serde(with = "crate::service::wire_status")]
     pub(crate) status: crate::service::SyncStatus,
 }
 
@@ -511,6 +513,7 @@ pub(crate) struct HeartbeatResponse {
     pub(crate) feeder_session_id: String,
     pub(crate) feeder_epoch: u64,
     pub(crate) lease_expires_in_ms: u64,
+    #[serde(with = "crate::service::wire_status")]
     pub(crate) status: crate::service::SyncStatus,
 }
 
@@ -720,6 +723,7 @@ pub(crate) struct GapResponse {
     pub(crate) result: FeederResult,
     pub(crate) instance_id: String,
     pub(crate) generation: u64,
+    #[serde(with = "crate::service::wire_status")]
     pub(crate) status: crate::service::SyncStatus,
     pub(crate) action_required: RequiredAction,
 }

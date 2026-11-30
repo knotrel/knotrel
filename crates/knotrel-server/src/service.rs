@@ -21,7 +21,8 @@ use crate::{
 use knotrel_core::ConnectivityGraph;
 use knotrel_core::{EngineConfig, GraphError};
 use knotrel_runtime::{
-    AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphUnavailable, Runtime,
+    AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphSync, GraphUnavailable, Runtime,
+    SessionError,
 };
 use std::{
     sync::{
@@ -30,7 +31,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-const DEFAULT_FEEDER_LEASE_DURATION: Duration = Duration::from_secs(10);
 /// Admission permits of the feeder control lane: one heartbeat and one
 /// session registration in flight.
 const FEEDER_CONTROL_PERMITS: usize = 2;
@@ -164,233 +164,154 @@ pub async fn lock_clock_for_test() -> tokio::sync::MutexGuard<'static, ()> {
     CLOCK_TEST_MUTEX.lock().await
 }
 
-/// Feeder synchronization status for integration mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
-pub(crate) enum SyncStatus {
-    Uninitialized = 0,
-    Loading = 1,
-    CatchingUp = 2,
-    Ready = 3,
-    Stale = 4,
-    Desynchronized = 5,
-}
+/// Feeder synchronization status and the packed lock-free readiness word
+/// live in the runtime (WP-R PR 3 of #156); the server keeps their wire
+/// serialization ([`wire_status`]) and the published atomic.
+pub(crate) use knotrel_runtime::{ReadinessWord as PublishedReadiness, SyncStatus};
 
-impl SyncStatus {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Uninitialized => "uninitialized",
-            Self::Loading => "loading",
-            Self::CatchingUp => "catching_up",
-            Self::Ready => "ready",
-            Self::Stale => "stale",
-            Self::Desynchronized => "desynchronized",
-        }
+/// Serializes a [`SyncStatus`] as its `snake_case` wire name. The runtime
+/// has no serde dependency, so wire structs name this module in
+/// `#[serde(with = ...)]`.
+pub(crate) mod wire_status {
+    use super::SyncStatus;
+
+    /// Serializes `status` as its wire name.
+    pub(crate) fn serialize<S: serde::Serializer>(
+        status: &SyncStatus,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(status.as_str())
     }
 
-    pub(crate) const fn to_code(self) -> u8 {
-        self as u8
-    }
+    /// [`serialize`] for an optional status; `None` serializes as `null`.
+    pub(crate) mod option {
+        use super::SyncStatus;
 
-    pub(crate) const fn from_code(code: u8) -> Self {
-        match code {
-            code if code == Self::Loading as u8 => Self::Loading,
-            code if code == Self::CatchingUp as u8 => Self::CatchingUp,
-            code if code == Self::Ready as u8 => Self::Ready,
-            code if code == Self::Stale as u8 => Self::Stale,
-            code if code == Self::Desynchronized as u8 => Self::Desynchronized,
-            _ => Self::Uninitialized,
+        /// Serializes `status` as its wire name or `null`.
+        pub(crate) fn serialize<S: serde::Serializer>(
+            status: &Option<SyncStatus>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match status {
+                Some(status) => serializer.serialize_str(status.as_str()),
+                None => serializer.serialize_none(),
+            }
         }
     }
 }
 
-const STATUS_BITS: u32 = 4;
-const SEQUENCE_BITS: u32 = u16::BITS;
-const DEADLINE_BITS: u32 = u64::BITS - STATUS_BITS - SEQUENCE_BITS;
-const SEQUENCE_SHIFT: u32 = STATUS_BITS;
-const DEADLINE_SHIFT: u32 = STATUS_BITS + SEQUENCE_BITS;
-const STATUS_MASK: u64 = (1_u64 << STATUS_BITS) - 1;
-const SEQUENCE_MASK: u64 = (1_u64 << SEQUENCE_BITS) - 1;
-const DEADLINE_MASK: u64 = (1_u64 << DEADLINE_BITS) - 1;
+pub(crate) use knotrel_runtime::CanonicalOp;
 
-/// Packed atomic readiness publication holding status (4 bits), publication sequence (16 bits),
-/// and lease deadline in monotonic milliseconds (44 bits, up to 557 years).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PublishedReadiness {
-    pub(crate) status: SyncStatus,
-    pub(crate) seq: u16,
-    pub(crate) deadline_millis: u64,
-}
-
-impl PublishedReadiness {
-    pub(crate) const fn pack(status: SyncStatus, seq: u16, deadline_millis: u64) -> u64 {
-        let status_bits = (status.to_code() as u64) & STATUS_MASK;
-        let seq_bits = ((seq as u64) & SEQUENCE_MASK) << SEQUENCE_SHIFT;
-        let deadline_bits = (deadline_millis & DEADLINE_MASK) << DEADLINE_SHIFT;
-        status_bits | seq_bits | deadline_bits
-    }
-
-    pub(crate) const fn unpack(word: u64) -> Self {
-        let status_code = (word & STATUS_MASK) as u8;
-        let seq = ((word >> SEQUENCE_SHIFT) & SEQUENCE_MASK) as u16;
-        let deadline_millis = (word >> DEADLINE_SHIFT) & DEADLINE_MASK;
-        Self {
-            status: SyncStatus::from_code(status_code),
-            seq,
-            deadline_millis,
-        }
-    }
-}
-
-/// Canonical operation descriptor normalized for undirected graph edges.
+/// Validates one event's shape and resolves its canonical operation (the
+/// runtime's duplicate-detection fingerprint, [`CanonicalOp`]).
 ///
-/// It is the duplicate-detection fingerprint of an event together with its
-/// source position: the operation type, normalized endpoints and any
-/// lifecycle flag all participate, so a retry that changes any of them is a
-/// conflicting duplicate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum CanonicalOp {
-    AddNode {
-        node: u64,
-    },
-    Link {
-        source: u64,
-        target: u64,
-    },
-    Cut {
-        source: u64,
-        target: u64,
-    },
-    Progress,
-    SetNodeActive {
-        node: u64,
-        active: bool,
-    },
-    SetEdgeEnabled {
-        source: u64,
-        target: u64,
-        enabled: bool,
-    },
-    RemoveNode {
-        node: u64,
-    },
-}
-
-impl CanonicalOp {
-    /// Validates one event's shape and resolves its canonical operation.
-    ///
-    /// Lifecycle operations without lifecycle support return
-    /// [`FeederError::TopologyLifecycleDisabled`] before their fields are
-    /// checked. `active` and `enabled` on any other operation are
-    /// `invalid_request`, whatever the setting.
-    pub(crate) fn from_feeder_event(
-        event: &crate::api::FeederEvent,
-        lifecycle: bool,
-    ) -> Result<Self, FeederError> {
-        let operation = match &event.op {
-            WireOp::Known(operation) => *operation,
-            // The unknown name is client input and is never quoted (T1.9).
-            WireOp::Unknown(_) => {
-                return Err(FeederError::InvalidRequest(if lifecycle {
-                    "unsupported operation; must be link, cut, add_node, progress, \
-                     set_node_active, set_edge_enabled, or remove_node"
-                        .to_owned()
-                } else {
-                    "unsupported operation; must be link, cut, add_node, or progress".to_owned()
-                }));
-            }
-        };
-        let is_lifecycle = matches!(
-            operation,
-            FeederOperation::SetNodeActive
-                | FeederOperation::SetEdgeEnabled
-                | FeederOperation::RemoveNode
-        );
-        if is_lifecycle && !lifecycle {
-            return Err(FeederError::TopologyLifecycleDisabled);
-        }
-        let flags = (event.active, event.enabled);
-        let endpoints = |name: &str| {
-            let (Some(source), Some(target), None) = (event.source, event.target, event.node)
-            else {
-                return Err(FeederError::InvalidRequest(format!(
-                    "{name} operation requires source and target, and must not have node"
-                )));
-            };
-            Ok((source.0.min(target.0), source.0.max(target.0)))
-        };
-        let single = |name: &str| {
-            let (Some(node), None, None) = (event.node, event.source, event.target) else {
-                return Err(FeederError::InvalidRequest(format!(
-                    "{name} operation requires node, and must not have source or target"
-                )));
-            };
-            Ok(node.0)
-        };
-        let no_flags = |name: &str| {
-            if flags == (None, None) {
-                Ok(())
+/// Lifecycle operations without lifecycle support return
+/// [`FeederError::TopologyLifecycleDisabled`] before their fields are
+/// checked. `active` and `enabled` on any other operation are
+/// `invalid_request`, whatever the setting.
+pub(crate) fn canonical_op(
+    event: &crate::api::FeederEvent,
+    lifecycle: bool,
+) -> Result<CanonicalOp, FeederError> {
+    let operation = match &event.op {
+        WireOp::Known(operation) => *operation,
+        // The unknown name is client input and is never quoted (T1.9).
+        WireOp::Unknown(_) => {
+            return Err(FeederError::InvalidRequest(if lifecycle {
+                "unsupported operation; must be link, cut, add_node, progress, \
+                 set_node_active, set_edge_enabled, or remove_node"
+                    .to_owned()
             } else {
-                Err(FeederError::InvalidRequest(format!(
-                    "{name} operation must not have active or enabled"
-                )))
-            }
+                "unsupported operation; must be link, cut, add_node, or progress".to_owned()
+            }));
+        }
+    };
+    let is_lifecycle = matches!(
+        operation,
+        FeederOperation::SetNodeActive
+            | FeederOperation::SetEdgeEnabled
+            | FeederOperation::RemoveNode
+    );
+    if is_lifecycle && !lifecycle {
+        return Err(FeederError::TopologyLifecycleDisabled);
+    }
+    let flags = (event.active, event.enabled);
+    let endpoints = |name: &str| {
+        let (Some(source), Some(target), None) = (event.source, event.target, event.node) else {
+            return Err(FeederError::InvalidRequest(format!(
+                "{name} operation requires source and target, and must not have node"
+            )));
         };
-        match operation {
-            FeederOperation::Link => {
-                let (source, target) = endpoints("link")?;
-                no_flags("link")?;
-                Ok(Self::Link { source, target })
+        Ok((source.0.min(target.0), source.0.max(target.0)))
+    };
+    let single = |name: &str| {
+        let (Some(node), None, None) = (event.node, event.source, event.target) else {
+            return Err(FeederError::InvalidRequest(format!(
+                "{name} operation requires node, and must not have source or target"
+            )));
+        };
+        Ok(node.0)
+    };
+    let no_flags = |name: &str| {
+        if flags == (None, None) {
+            Ok(())
+        } else {
+            Err(FeederError::InvalidRequest(format!(
+                "{name} operation must not have active or enabled"
+            )))
+        }
+    };
+    match operation {
+        FeederOperation::Link => {
+            let (source, target) = endpoints("link")?;
+            no_flags("link")?;
+            Ok(CanonicalOp::Link { source, target })
+        }
+        FeederOperation::Cut => {
+            let (source, target) = endpoints("cut")?;
+            no_flags("cut")?;
+            Ok(CanonicalOp::Cut { source, target })
+        }
+        FeederOperation::AddNode => {
+            let node = single("add_node")?;
+            no_flags("add_node")?;
+            Ok(CanonicalOp::AddNode { node })
+        }
+        FeederOperation::Progress => {
+            if event.node.is_some() || event.source.is_some() || event.target.is_some() {
+                return Err(FeederError::InvalidRequest(
+                    "progress operation must not have node, source, or target".into(),
+                ));
             }
-            FeederOperation::Cut => {
-                let (source, target) = endpoints("cut")?;
-                no_flags("cut")?;
-                Ok(Self::Cut { source, target })
-            }
-            FeederOperation::AddNode => {
-                let node = single("add_node")?;
-                no_flags("add_node")?;
-                Ok(Self::AddNode { node })
-            }
-            FeederOperation::Progress => {
-                if event.node.is_some() || event.source.is_some() || event.target.is_some() {
-                    return Err(FeederError::InvalidRequest(
-                        "progress operation must not have node, source, or target".into(),
-                    ));
-                }
-                no_flags("progress")?;
-                Ok(Self::Progress)
-            }
-            FeederOperation::SetNodeActive => {
-                let node = single("set_node_active")?;
-                let (Some(active), None) = flags else {
-                    return Err(FeederError::InvalidRequest(
-                        "set_node_active operation requires active, and must not have enabled"
-                            .into(),
-                    ));
-                };
-                Ok(Self::SetNodeActive { node, active })
-            }
-            FeederOperation::SetEdgeEnabled => {
-                let (source, target) = endpoints("set_edge_enabled")?;
-                let (None, Some(enabled)) = flags else {
-                    return Err(FeederError::InvalidRequest(
-                        "set_edge_enabled operation requires enabled, and must not have active"
-                            .into(),
-                    ));
-                };
-                Ok(Self::SetEdgeEnabled {
-                    source,
-                    target,
-                    enabled,
-                })
-            }
-            FeederOperation::RemoveNode => {
-                let node = single("remove_node")?;
-                no_flags("remove_node")?;
-                Ok(Self::RemoveNode { node })
-            }
+            no_flags("progress")?;
+            Ok(CanonicalOp::Progress)
+        }
+        FeederOperation::SetNodeActive => {
+            let node = single("set_node_active")?;
+            let (Some(active), None) = flags else {
+                return Err(FeederError::InvalidRequest(
+                    "set_node_active operation requires active, and must not have enabled".into(),
+                ));
+            };
+            Ok(CanonicalOp::SetNodeActive { node, active })
+        }
+        FeederOperation::SetEdgeEnabled => {
+            let (source, target) = endpoints("set_edge_enabled")?;
+            let (None, Some(enabled)) = flags else {
+                return Err(FeederError::InvalidRequest(
+                    "set_edge_enabled operation requires enabled, and must not have active".into(),
+                ));
+            };
+            Ok(CanonicalOp::SetEdgeEnabled {
+                source,
+                target,
+                enabled,
+            })
+        }
+        FeederOperation::RemoveNode => {
+            let node = single("remove_node")?;
+            no_flags("remove_node")?;
+            Ok(CanonicalOp::RemoveNode { node })
         }
     }
 }
@@ -507,98 +428,9 @@ fn lifecycle_event(result: crate::graph::LifecycleResult) -> Result<bool, (Error
     }
 }
 
-/// An entry in the bounded deduplication window.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct DedupEntry {
-    pub(crate) delivery_sequence: u64,
-    pub(crate) event_id: String,
-    pub(crate) source_position: String,
-    pub(crate) canonical_op: CanonicalOp,
-    pub(crate) changed: bool,
-}
-
-/// Result of looking up a sequence in the deduplication window.
-pub(crate) enum DedupLookup<'a> {
-    /// A committed sequence whose entry is still retained.
-    InWindow(&'a DedupEntry),
-    /// A sequence at or below the applied sequence that is not retained:
-    /// evicted, or never committed (sequence 0).
-    Evicted,
-    /// A sequence above the applied sequence, so not yet committed.
-    Future,
-}
-
-/// Bounded deduplication window tracking delivery sequence and event IDs.
-#[derive(Debug)]
-pub(crate) struct DedupWindow {
-    capacity: usize,
-    ring: Vec<Option<DedupEntry>>,
-    event_ids: std::collections::HashMap<String, u64>,
-}
-
-impl DedupWindow {
-    pub(crate) fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
-        Self {
-            capacity,
-            ring: (0..capacity).map(|_| None).collect(),
-            event_ids: std::collections::HashMap::new(),
-        }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.ring.fill(None);
-        self.event_ids.clear();
-    }
-
-    pub(crate) fn check_sequence(&self, seq: u64, applied_seq: u64) -> DedupLookup<'_> {
-        if seq > applied_seq {
-            return DedupLookup::Future;
-        }
-        if seq == 0 {
-            return DedupLookup::Evicted;
-        }
-        let min_seq = if applied_seq >= self.capacity as u64 {
-            applied_seq - self.capacity as u64 + 1
-        } else {
-            1
-        };
-        if seq < min_seq {
-            return DedupLookup::Evicted;
-        }
-        let slot = (seq as usize) % self.capacity;
-        if let Some(ref entry) = self.ring[slot]
-            && entry.delivery_sequence == seq
-        {
-            return DedupLookup::InWindow(entry);
-        }
-        DedupLookup::Evicted
-    }
-
-    pub(crate) fn contains_event_id(&self, event_id: &str) -> bool {
-        self.event_ids.contains_key(event_id)
-    }
-
-    pub(crate) fn record(&mut self, entry: DedupEntry) {
-        let seq = entry.delivery_sequence;
-        if let Some(evicted_seq) = seq.checked_sub(self.capacity as u64)
-            && evicted_seq >= 1
-        {
-            let slot = (evicted_seq as usize) % self.capacity;
-            if let Some(old) = self.ring[slot].take()
-                && old.delivery_sequence == evicted_seq
-            {
-                self.event_ids.remove(&old.event_id);
-            }
-        }
-        let slot = (seq as usize) % self.capacity;
-        if let Some(old) = self.ring[slot].take() {
-            self.event_ids.remove(&old.event_id);
-        }
-        self.event_ids.insert(entry.event_id.clone(), seq);
-        self.ring[slot] = Some(entry);
-    }
-}
+#[cfg(test)]
+use knotrel_runtime::DedupWindow;
+pub(crate) use knotrel_runtime::{DedupEntry, DedupLookup};
 
 fn fresh_instance_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -720,22 +552,19 @@ fn validate_replacement_precondition(
 
     let expected_pos_encoded = parts[2];
 
-    let live_ver: String = state
-        .version
-        .iter()
-        .rev()
-        .map(|d| char::from(b'0' + d))
-        .collect();
-    let live_pos = state.source_position.as_deref().unwrap_or("");
+    let live_ver = state.version_string();
+    let live_pos = state.sync.source_position().unwrap_or("");
     let live_pos_encoded = percent_encode_position(live_pos);
 
-    if expected_gen != state.generation
+    if expected_gen != state.sync.generation()
         || expected_ver != live_ver
         || expected_pos_encoded != live_pos_encoded
     {
         return Err(FeederError::PreconditionFailed(format!(
             "If-Match does not match current state '\"{}.{}.{}\"'",
-            state.generation, live_ver, live_pos_encoded
+            state.sync.generation(),
+            live_ver,
+            live_pos_encoded
         )));
     }
     Ok(())
@@ -852,6 +681,7 @@ pub(crate) struct BarrierResponse {
     pub(crate) generation: u64,
     pub(crate) state_version: String,
     pub(crate) applied_source_position: String,
+    #[serde(with = "crate::service::wire_status")]
     pub(crate) status: SyncStatus,
 }
 
@@ -941,23 +771,10 @@ pub(crate) struct ServiceInner {
 /// Queued jobs therefore cannot observe state left by a panicked worker.
 pub(crate) struct GraphState {
     graph: ServiceGraph,
-    // Little-endian decimal digits avoid wraparound or saturation. Increment is
-    // amortized O(1), worst-case O(log M), after M effective mutations. Storage
-    // and snapshot conversion are O(log M); this adds no core-engine state.
-    version: Vec<u8>,
-    generation: u64,
-    source_id: Option<String>,
-    source_epoch: Option<String>,
-    source_position: Option<String>,
-    applied_delivery_sequence: u64,
-    feeder_session_id: Option<String>,
-    feeder_epoch: u64,
-    lease_duration: Duration,
-    lease_deadline: Option<Instant>,
-    sync_status: SyncStatus,
-    publication_seq: u16,
-    last_expired_epoch: Option<u64>,
-    dedup_window: DedupWindow,
+    /// Revision, generation, source cursor, feeder session and lease,
+    /// synchronization status and deduplication window: the runtime's
+    /// concrete synchronization state of this graph (WP-R PR 3 of #156).
+    sync: GraphSync,
     // The open catch-up interval of the current generation: set by an import
     // publication, taken by the first `synchronized` barrier. Replacing the
     // generation drops an unfinished interval unobserved. `None` without
@@ -968,24 +785,21 @@ pub(crate) struct GraphState {
     completed_catchup: Option<CompletedCatchup>,
 }
 
+/// Maps a runtime session or lease refusal to its feeder protocol error.
+fn session_error(error: SessionError) -> FeederError {
+    match error {
+        SessionError::SessionRequired => FeederError::SessionRequired,
+        SessionError::LeaseExpired => FeederError::LeaseExpired,
+        // `Fenced` and any later refusal fence the request.
+        _ => FeederError::FencedSession,
+    }
+}
+
 impl GraphState {
     fn new(graph: ServiceGraph, dedup_capacity: usize) -> Self {
         Self {
             graph,
-            version: vec![0],
-            generation: 0,
-            source_id: None,
-            source_epoch: None,
-            source_position: None,
-            applied_delivery_sequence: 0,
-            feeder_session_id: None,
-            feeder_epoch: 0,
-            lease_duration: DEFAULT_FEEDER_LEASE_DURATION,
-            lease_deadline: None,
-            sync_status: SyncStatus::Uninitialized,
-            publication_seq: 0,
-            last_expired_epoch: None,
-            dedup_window: DedupWindow::new(dedup_capacity),
+            sync: GraphSync::new(dedup_capacity),
             catchup: None,
             completed_catchup: None,
         }
@@ -994,15 +808,18 @@ impl GraphState {
     /// Synchronization coordinates for transition logging (M6.3).
     fn sync_point(&self) -> crate::logging::SyncPoint {
         crate::logging::SyncPoint {
-            generation: self.generation,
-            status: self.sync_status,
+            generation: self.sync.generation(),
+            status: self.sync.status(),
         }
     }
 
     fn current_readiness_word(&mut self) -> u64 {
-        let deadline_ms = self.lease_deadline.map(instant_to_millis).unwrap_or(0);
-        self.publication_seq = self.publication_seq.wrapping_add(1);
-        PublishedReadiness::pack(self.sync_status, self.publication_seq, deadline_ms)
+        self.sync.next_readiness_word(*START_INSTANT)
+    }
+
+    /// The applied source position as an owned string, empty when none.
+    fn applied_source_position(&self) -> String {
+        self.sync.source_position().unwrap_or_default().to_owned()
     }
 
     /// In source-managed mode, refuses every operation of a request while the
@@ -1018,22 +835,23 @@ impl GraphState {
         if mode != ServerMode::SourceManaged {
             return None;
         }
-        let (code, message) =
-            if self.generation == 0 || self.sync_status == SyncStatus::Uninitialized {
-                (
-                    ErrorCode::Uninitialized,
-                    "graph is uninitialized; baseline import required",
-                )
-            } else if self.sync_status == SyncStatus::Loading {
-                (ErrorCode::Loading, "graph baseline import is in progress")
-            } else if self.sync_status == SyncStatus::Desynchronized {
-                (
-                    ErrorCode::Desynchronized,
-                    "graph is desynchronized; full rebuild required",
-                )
-            } else {
-                return None;
-            };
+        let status = self.sync.status();
+        let (code, message) = if self.sync.generation() == 0 || status == SyncStatus::Uninitialized
+        {
+            (
+                ErrorCode::Uninitialized,
+                "graph is uninitialized; baseline import required",
+            )
+        } else if status == SyncStatus::Loading {
+            (ErrorCode::Loading, "graph baseline import is in progress")
+        } else if status == SyncStatus::Desynchronized {
+            (
+                ErrorCode::Desynchronized,
+                "graph is desynchronized; full rebuild required",
+            )
+        } else {
+            return None;
+        };
         let outcomes = (0..count)
             .map(|_| Outcome::Error {
                 code,
@@ -1048,58 +866,17 @@ impl GraphState {
     fn apply(&mut self, operation: Operation) -> Outcome {
         let outcome = operation.apply(&mut self.graph);
         if matches!(outcome, Outcome::Changed { changed: true }) {
-            self.increment_version();
+            self.sync.increment_version();
         }
         outcome
     }
 
-    fn increment_version(&mut self) {
-        for digit in &mut self.version {
-            if *digit < 9 {
-                *digit += 1;
-                return;
-            }
-            *digit = 0;
-        }
-        self.version.push(1);
-    }
-
     fn version_string(&self) -> String {
-        self.version
-            .iter()
-            .rev()
-            .map(|digit| char::from(b'0' + digit))
-            .collect()
-    }
-
-    fn is_lease_expired_internal(&self) -> bool {
-        if let Some(deadline) = self.lease_deadline {
-            monotonic_now() > deadline
-        } else {
-            true
-        }
+        self.sync.version().to_string()
     }
 
     fn effective_sync_status(&self) -> SyncStatus {
-        if (self.sync_status == SyncStatus::Ready || self.sync_status == SyncStatus::CatchingUp)
-            && self.is_lease_expired_internal()
-        {
-            SyncStatus::Stale
-        } else {
-            self.sync_status
-        }
-    }
-
-    fn check_lease_expiry(&mut self) -> bool {
-        if self.is_lease_expired_internal() {
-            if self.sync_status == SyncStatus::Ready || self.sync_status == SyncStatus::CatchingUp {
-                self.sync_status = SyncStatus::Stale;
-            }
-            self.last_expired_epoch = Some(self.feeder_epoch);
-            true
-        } else {
-            false
-        }
+        self.sync.effective_status(monotonic_now())
     }
 
     fn snapshot(&self, mode: ServerMode, instance_id: &str) -> GraphSnapshot {
@@ -1111,8 +888,8 @@ impl GraphState {
             ServerMode::Standalone => (None, None, None, None),
             ServerMode::SourceManaged => (
                 Some(instance_id.to_string()),
-                Some(self.generation),
-                self.source_position.clone(),
+                Some(self.sync.generation()),
+                self.sync.source_position().map(str::to_owned),
                 Some(self.effective_sync_status()),
             ),
         };
@@ -1137,8 +914,8 @@ impl GraphState {
         let (generation, source_position, sync_status) = match mode {
             ServerMode::Standalone => (0, None, None),
             ServerMode::SourceManaged => (
-                self.generation,
-                self.source_position.clone(),
+                self.sync.generation(),
+                self.sync.source_position().map(str::to_owned),
                 Some(self.effective_sync_status()),
             ),
         };
@@ -1157,54 +934,24 @@ impl GraphState {
         req: SessionRequest,
         instance_id: String,
     ) -> Result<SessionResponse, FeederError> {
-        let lease_duration = Duration::from_millis(req.lease_duration_ms);
-        let now = monotonic_now();
-        let was_expired = self.check_lease_expiry();
-
-        if let Some(ref active_session) = self.feeder_session_id {
-            if active_session == &req.feeder_session_id {
-                if req.feeder_epoch < self.feeder_epoch {
-                    return Err(FeederError::FencedSession);
-                }
-                if req.feeder_epoch > self.feeder_epoch {
-                    if self.sync_status == SyncStatus::Ready {
-                        self.sync_status = SyncStatus::Stale;
-                    }
-                } else if was_expired && self.sync_status == SyncStatus::Ready {
-                    self.sync_status = SyncStatus::Stale;
-                }
-                self.feeder_epoch = req.feeder_epoch;
-                self.lease_duration = lease_duration;
-                self.lease_deadline = Some(now + lease_duration);
-            } else {
-                if req.feeder_epoch <= self.feeder_epoch {
-                    return Err(FeederError::FencedSession);
-                }
-                if self.sync_status == SyncStatus::Ready {
-                    self.sync_status = SyncStatus::Stale;
-                }
-                self.feeder_session_id = Some(req.feeder_session_id.clone());
-                self.feeder_epoch = req.feeder_epoch;
-                self.lease_duration = lease_duration;
-                self.lease_deadline = Some(now + lease_duration);
-            }
-        } else {
-            self.feeder_session_id = Some(req.feeder_session_id.clone());
-            self.feeder_epoch = req.feeder_epoch;
-            self.lease_duration = lease_duration;
-            self.lease_deadline = Some(now + lease_duration);
-        }
-
+        self.sync
+            .register_session(
+                &req.feeder_session_id,
+                req.feeder_epoch,
+                Duration::from_millis(req.lease_duration_ms),
+                monotonic_now(),
+            )
+            .map_err(session_error)?;
         Ok(SessionResponse {
             result: FeederResult::SessionAcquired,
             instance_id,
             feeder_session_id: req.feeder_session_id,
             feeder_epoch: req.feeder_epoch,
             lease_duration_ms: req.lease_duration_ms,
-            generation: self.generation,
-            applied_delivery_sequence: self.applied_delivery_sequence,
-            applied_source_position: self.source_position.clone(),
-            status: self.sync_status,
+            generation: self.sync.generation(),
+            applied_delivery_sequence: self.sync.applied_delivery_sequence(),
+            applied_source_position: self.sync.source_position().map(str::to_owned),
+            status: self.sync.status(),
         })
     }
 
@@ -1213,25 +960,16 @@ impl GraphState {
         req: HeartbeatRequest,
         instance_id: String,
     ) -> Result<HeartbeatResponse, FeederError> {
-        let Some(ref active_session) = self.feeder_session_id else {
-            return Err(FeederError::SessionRequired);
-        };
-        if active_session != &req.feeder_session_id || req.feeder_epoch != self.feeder_epoch {
-            return Err(FeederError::FencedSession);
-        }
-
-        let _ = self.check_lease_expiry();
-
-        let now = monotonic_now();
-        self.lease_deadline = Some(now + self.lease_duration);
-
+        self.sync
+            .heartbeat(&req.feeder_session_id, req.feeder_epoch, monotonic_now())
+            .map_err(session_error)?;
         Ok(HeartbeatResponse {
             result: FeederResult::HeartbeatAcknowledged,
             instance_id,
             feeder_session_id: req.feeder_session_id,
             feeder_epoch: req.feeder_epoch,
-            lease_expires_in_ms: self.lease_duration.as_millis() as u64,
-            status: self.sync_status,
+            lease_expires_in_ms: self.sync.lease_duration().as_millis() as u64,
+            status: self.sync.status(),
         })
     }
 
@@ -1240,29 +978,9 @@ impl GraphState {
         session_id: &str,
         epoch: u64,
     ) -> Result<(), FeederError> {
-        let Some(ref active_session) = self.feeder_session_id else {
-            return Err(FeederError::SessionRequired);
-        };
-        if active_session != session_id || epoch != self.feeder_epoch {
-            return Err(FeederError::FencedSession);
-        }
-
-        let now = monotonic_now();
-        if let Some(deadline) = self.lease_deadline {
-            if now > deadline {
-                if self.sync_status == SyncStatus::Ready
-                    || self.sync_status == SyncStatus::CatchingUp
-                {
-                    self.sync_status = SyncStatus::Stale;
-                }
-                self.last_expired_epoch = Some(self.feeder_epoch);
-                return Err(FeederError::LeaseExpired);
-            }
-        } else {
-            return Err(FeederError::LeaseExpired);
-        }
-
-        Ok(())
+        self.sync
+            .validate_session(session_id, epoch, monotonic_now())
+            .map_err(session_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1295,9 +1013,9 @@ impl GraphState {
                         "batch stopped at batch index {idx} (global sequence {seq}) due to {reason}"
                     ),
                     instance_id: req_instance_id.to_string(),
-                    generation: self.generation,
-                    applied_delivery_sequence: self.applied_delivery_sequence,
-                    applied_source_position: self.source_position.clone().unwrap_or_default(),
+                    generation: self.sync.generation(),
+                    applied_delivery_sequence: self.sync.applied_delivery_sequence(),
+                    applied_source_position: self.applied_source_position(),
                     state_version: self.version_string(),
                     failed_batch_index: idx,
                     failed_delivery_sequence: seq,
@@ -1325,23 +1043,26 @@ impl GraphState {
         // job when it takes the lock (the first check of the precedence below).
         self.validate_session_and_lease(&req.feeder_session_id, req.feeder_epoch)?;
 
-        if req.generation != self.generation {
+        if req.generation != self.sync.generation() {
             return Err(FeederError::StaleGeneration(format!(
                 "request generation {} does not match current generation {}",
-                req.generation, self.generation
+                req.generation,
+                self.sync.generation()
             )));
         }
 
         // Decision table: B3, B4
-        if self.generation == 0
-            || self.sync_status == SyncStatus::Uninitialized
-            || self.sync_status == SyncStatus::Loading
+        if self.sync.generation() == 0
+            || matches!(
+                self.sync.status(),
+                SyncStatus::Uninitialized | SyncStatus::Loading
+            )
         {
             return Err(FeederError::GraphUninitialized);
         }
 
         // Decision table: B5
-        if self.sync_status == SyncStatus::Desynchronized {
+        if self.sync.status() == SyncStatus::Desynchronized {
             return Err(FeederError::GraphDesynchronized);
         }
 
@@ -1352,10 +1073,7 @@ impl GraphState {
         // precedes the source-position bound and B8, B9, B7. The guaranteed
         // precedence is: failed, session and lease, generation, B3/B4, B5,
         // this fence, the position bound, B8, B9, B7, then B1/B2.
-        if self
-            .last_expired_epoch
-            .is_some_and(|expired| req.feeder_epoch <= expired)
-        {
+        if self.sync.is_fenced_epoch(req.feeder_epoch) {
             return Err(FeederError::FencedSession);
         }
 
@@ -1365,17 +1083,18 @@ impl GraphState {
         )?;
 
         // Decision table: B8 (Premature sequence)
-        if req.barrier_delivery_sequence > self.applied_delivery_sequence {
+        let applied = self.sync.applied_delivery_sequence();
+        if req.barrier_delivery_sequence > applied {
             return Err(FeederError::BarrierNotReached {
-                expected: self.applied_delivery_sequence,
+                expected: applied,
                 received: req.barrier_delivery_sequence,
             });
         }
 
         // Decision table: B9 (Older sequence)
-        if req.barrier_delivery_sequence < self.applied_delivery_sequence {
+        if req.barrier_delivery_sequence < applied {
             return Err(FeederError::SupersededBarrier {
-                expected: self.applied_delivery_sequence,
+                expected: applied,
                 received: req.barrier_delivery_sequence,
             });
         }
@@ -1384,7 +1103,7 @@ impl GraphState {
         // field is optional: when it is absent or null only the delivery
         // sequence is validated (B8, B9 above); when supplied it must equal
         // the applied source position exactly.
-        let current_pos = self.source_position.as_deref();
+        let current_pos = self.sync.source_position();
         if let Some(req_pos) = req.barrier_source_position.as_deref()
             && Some(req_pos) != current_pos
         {
@@ -1394,31 +1113,28 @@ impl GraphState {
         }
 
         // Exact match: B1 and B2
-        let result_str = match self.sync_status {
-            SyncStatus::Ready => FeederResult::AlreadySynchronized,
-            SyncStatus::CatchingUp | SyncStatus::Stale => {
-                self.sync_status = SyncStatus::Ready;
-                // The first synchronized barrier of a generation completes
-                // its catch-up interval; a later recovery from stale finds
-                // none. Rejected and `already_synchronized` barriers never
-                // reach this arm.
-                if let Some(interval) = self.catchup.take() {
-                    self.completed_catchup = Some(interval.complete());
-                }
-                FeederResult::Synchronized
+        // The checks above leave `CatchingUp`, `Stale` or `Ready`.
+        let result_str = if self.sync.mark_synchronized() {
+            // The first synchronized barrier of a generation completes its
+            // catch-up interval; a later recovery from stale finds none.
+            // Rejected and `already_synchronized` barriers never reach this
+            // branch.
+            if let Some(interval) = self.catchup.take() {
+                self.completed_catchup = Some(interval.complete());
             }
-            _ => unreachable!(),
+            FeederResult::Synchronized
+        } else {
+            FeederResult::AlreadySynchronized
         };
-        self.last_expired_epoch = None;
 
         let metadata = self.response_metadata(mode, instance_id);
         let res = BarrierResponse {
             result: result_str,
             instance_id: req.instance_id,
             graph_id: DEFAULT_GRAPH_ID,
-            generation: self.generation,
+            generation: self.sync.generation(),
             state_version: self.version_string(),
-            applied_source_position: self.source_position.clone().unwrap_or_default(),
+            applied_source_position: self.applied_source_position(),
             status: SyncStatus::Ready,
         };
         Ok((res, metadata))
@@ -1448,38 +1164,40 @@ impl GraphState {
 
         self.validate_session_and_lease(&req.feeder_session_id, req.feeder_epoch)?;
 
-        if self.generation == 0 {
+        if self.sync.generation() == 0 {
             return Err(FeederError::GraphUninitialized);
         }
-        if req.generation != self.generation {
+        if req.generation != self.sync.generation() {
             return Err(FeederError::StaleGeneration(format!(
                 "request generation {} does not match server generation {}",
-                req.generation, self.generation
+                req.generation,
+                self.sync.generation()
             )));
         }
 
-        if self.sync_status == SyncStatus::Desynchronized {
+        if self.sync.status() == SyncStatus::Desynchronized {
             return Err(FeederError::GraphDesynchronized);
         }
 
-        if let Some(ref live_source_id) = self.source_id
-            && live_source_id != &req.source_id
+        if let Some(live_source_id) = self.sync.source_id()
+            && live_source_id != req.source_id
         {
             return Err(FeederError::SourceMismatch(format!(
                 "request source_id does not match the server's source_id '{live_source_id}'"
             )));
         }
-        if let Some(ref live_source_epoch) = self.source_epoch
-            && live_source_epoch != &req.source_epoch
+        if let Some(live_source_epoch) = self.sync.source_epoch()
+            && live_source_epoch != req.source_epoch
         {
+            let message = format!(
+                "request source_epoch does not match the server's source_epoch '{live_source_epoch}'"
+            );
             desynchronize(
-                &mut self.sync_status,
+                &mut self.sync,
                 Desynchronization::SourceEpochMismatch,
                 telemetry,
             );
-            return Err(FeederError::SourceEpochMismatch(format!(
-                "request source_epoch does not match the server's source_epoch '{live_source_epoch}'"
-            )));
+            return Err(FeederError::SourceEpochMismatch(message));
         }
 
         let lifecycle = self.graph.is_lifecycle();
@@ -1487,7 +1205,7 @@ impl GraphState {
             check_event_id(&event.event_id)?;
             check_source_position("source_position", &event.source_position)?;
             check_source_position("prev_source_position", &event.prev_source_position)?;
-            let _ = CanonicalOp::from_feeder_event(event, lifecycle)?;
+            let _ = canonical_op(event, lifecycle)?;
         }
 
         let total_events = req.events.len();
@@ -1502,7 +1220,7 @@ impl GraphState {
 
         for (idx, event) in req.events.into_iter().enumerate() {
             let is_batch = newly_applied_count > 0 || total_events > 1;
-            let canonical_op = CanonicalOp::from_feeder_event(&event, lifecycle)?;
+            let canonical_op = canonical_op(&event, lifecycle)?;
             let seq = event.delivery_sequence;
 
             // One total classification: retained or evicted history (including
@@ -1510,8 +1228,9 @@ impl GraphState {
             // new sequence (`Future`) falls through. No feeder input reaches an
             // impossible arm.
             match self
-                .dedup_window
-                .check_sequence(seq, self.applied_delivery_sequence)
+                .sync
+                .dedup()
+                .check_sequence(seq, self.sync.applied_delivery_sequence())
             {
                 DedupLookup::Evicted => {
                     let err_msg =
@@ -1534,9 +1253,12 @@ impl GraphState {
                     );
                 }
                 DedupLookup::InWindow(retained) => {
+                    // Owned, so the checks below may desynchronize the state
+                    // that holds the window.
+                    let retained = retained.clone();
                     if retained.event_id != event.event_id {
                         desynchronize(
-                            &mut self.sync_status,
+                            &mut self.sync,
                             Desynchronization::ConflictingDuplicate,
                             telemetry,
                         );
@@ -1566,7 +1288,7 @@ impl GraphState {
                         && retained.canonical_op == canonical_op;
                     if !is_canonical_match {
                         desynchronize(
-                            &mut self.sync_status,
+                            &mut self.sync,
                             Desynchronization::ConflictingDuplicate,
                             telemetry,
                         );
@@ -1591,13 +1313,13 @@ impl GraphState {
                         );
                     }
 
-                    last_duplicate_entry = Some(retained.clone());
+                    last_duplicate_entry = Some(retained);
                     count_feeder_event(telemetry, FeederEventResult::Duplicate);
                     continue;
                 }
                 DedupLookup::Future => {}
             }
-            if let Some(expected_seq) = self.applied_delivery_sequence.checked_add(1) {
+            if let Some(expected_seq) = self.sync.applied_delivery_sequence().checked_add(1) {
                 if seq != expected_seq {
                     let expected = expected_seq;
                     return self.fail_batch_or_error(
@@ -1621,15 +1343,16 @@ impl GraphState {
                     );
                 }
 
-                if event.prev_delivery_sequence != self.applied_delivery_sequence {
+                if event.prev_delivery_sequence != self.sync.applied_delivery_sequence() {
                     desynchronize(
-                        &mut self.sync_status,
+                        &mut self.sync,
                         Desynchronization::SourcePredecessorMismatch,
                         telemetry,
                     );
                     let err_msg = format!(
                         "prev_delivery_sequence {} does not match applied sequence {}",
-                        event.prev_delivery_sequence, self.applied_delivery_sequence
+                        event.prev_delivery_sequence,
+                        self.sync.applied_delivery_sequence()
                     );
                     return self.fail_batch_or_error(
                         telemetry,
@@ -1649,15 +1372,15 @@ impl GraphState {
                     );
                 }
 
-                let live_pos = self.source_position.as_deref().unwrap_or("");
+                let live_pos = self.sync.source_position().unwrap_or("");
                 if event.prev_source_position != live_pos {
-                    desynchronize(
-                        &mut self.sync_status,
-                        Desynchronization::SourcePredecessorMismatch,
-                        telemetry,
-                    );
                     let err_msg = format!(
                         "prev_source_position does not match applied source position '{live_pos}'"
+                    );
+                    desynchronize(
+                        &mut self.sync,
+                        Desynchronization::SourcePredecessorMismatch,
+                        telemetry,
                     );
                     return self.fail_batch_or_error(
                         telemetry,
@@ -1677,9 +1400,9 @@ impl GraphState {
                     );
                 }
 
-                if self.dedup_window.contains_event_id(&event.event_id) {
+                if self.sync.dedup().contains_event_id(&event.event_id) {
                     desynchronize(
-                        &mut self.sync_status,
+                        &mut self.sync,
                         Desynchronization::ConflictingDuplicate,
                         telemetry,
                     );
@@ -1793,16 +1516,10 @@ impl GraphState {
                 } else {
                     FeederEventResult::Unchanged
                 };
-                if changed && !matches!(canonical_op, CanonicalOp::Progress) {
-                    self.increment_version();
-                }
-                self.applied_delivery_sequence = next_seq;
-                // `clone_from` reuses the retained position's capacity; the
-                // owned event's strings then move into the window entry.
-                self.source_position
-                    .get_or_insert_default()
-                    .clone_from(&event.source_position);
-                self.dedup_window.record(DedupEntry {
+                // Advances the version for a change, commits the sequence
+                // and position, and moves the event's strings into the
+                // window entry.
+                self.sync.commit_event(DedupEntry {
                     delivery_sequence: next_seq,
                     event_id: event.event_id,
                     source_position: event.source_position,
@@ -1827,14 +1544,14 @@ impl GraphState {
                 result: FeederResult::Duplicate,
                 status: DuplicateStatus::AlreadyApplied,
                 instance_id: req.instance_id,
-                generation: self.generation,
+                generation: self.sync.generation(),
                 event_id: dup.event_id,
                 delivery_sequence: dup.delivery_sequence,
                 historical_outcome: HistoricalOutcome {
                     changed: dup.changed,
                 },
-                current_applied_delivery_sequence: self.applied_delivery_sequence,
-                current_applied_source_position: self.source_position.clone().unwrap_or_default(),
+                current_applied_delivery_sequence: self.sync.applied_delivery_sequence(),
+                current_applied_source_position: self.applied_source_position(),
                 current_state_version: self.version_string(),
             };
             return Ok(FeederEventsResult::Duplicate {
@@ -1846,9 +1563,9 @@ impl GraphState {
         let response = FeederEventsResponse {
             result: FeederResult::Applied,
             instance_id: req.instance_id,
-            generation: self.generation,
-            applied_delivery_sequence: self.applied_delivery_sequence,
-            applied_source_position: self.source_position.clone().unwrap_or_default(),
+            generation: self.sync.generation(),
+            applied_delivery_sequence: self.sync.applied_delivery_sequence(),
+            applied_source_position: self.applied_source_position(),
             state_version: self.version_string(),
             events_applied: newly_applied_count,
         };
@@ -1867,32 +1584,29 @@ impl GraphState {
     ) -> Result<(GapResponse, ResponseMetadata), FeederError> {
         self.validate_session_and_lease(&req.feeder_session_id, req.feeder_epoch)?;
 
-        if self.generation == 0 {
+        if self.sync.generation() == 0 {
             return Err(FeederError::GraphUninitialized);
         }
-        if req.generation != self.generation {
+        if req.generation != self.sync.generation() {
             return Err(FeederError::StaleGeneration(format!(
                 "request generation {} does not match server generation {}",
-                req.generation, self.generation
+                req.generation,
+                self.sync.generation()
             )));
         }
 
         tracing::warn!(
             failed_delivery_sequence = req.failed_delivery_sequence,
-            generation = self.generation,
+            generation = self.sync.generation(),
             reason = ?req.reason.as_deref().map(crate::logging::sanitize),
             "feeder declared unrecoverable source gap; transitioning graph to Desynchronized"
         );
-        desynchronize(
-            &mut self.sync_status,
-            Desynchronization::GapDeclared,
-            telemetry,
-        );
+        desynchronize(&mut self.sync, Desynchronization::GapDeclared, telemetry);
         let metadata = self.response_metadata(mode, instance_id);
         let res = GapResponse {
             result: FeederResult::GapAcknowledged,
             instance_id: req.instance_id,
-            generation: self.generation,
+            generation: self.sync.generation(),
             status: SyncStatus::Desynchronized,
             action_required: RequiredAction::FullRebuildRequired,
         };
@@ -1919,7 +1633,10 @@ pub(crate) struct GraphSnapshot {
     generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_position: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        with = "crate::service::wire_status::option"
+    )]
     sync_status: Option<SyncStatus>,
 }
 
@@ -2097,19 +1814,17 @@ impl Drop for AppliedStamp<'_> {
 }
 
 /// Moves the graph into `desynchronized`, counting the transition only when
-/// it was not already there. Takes the status field alone so callers may
-/// still borrow other graph-state fields.
+/// it was not already there.
 fn desynchronize(
-    status: &mut SyncStatus,
+    sync: &mut GraphSync,
     cause: Desynchronization,
     telemetry: Option<&ServiceTelemetry>,
 ) {
-    if *status != SyncStatus::Desynchronized
+    if sync.desynchronize()
         && let Some(telemetry) = telemetry
     {
         telemetry.count_desynchronization(cause);
     }
-    *status = SyncStatus::Desynchronized;
 }
 
 /// Counts one rejected feeder request when telemetry is enabled and the
@@ -2262,14 +1977,15 @@ impl Service {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn seed_version_for_test(&self, decimal_str: &str) {
         let _ = self.graph.write_now(|state| {
-            state.version = decimal_str.bytes().rev().map(|b| b - b'0').collect();
+            state.sync.fields_mut_for_test().version =
+                knotrel_runtime::StateVersion::parse(decimal_str).expect("decimal test version");
         });
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn seed_sequence_for_test(&self, sequence: u64) {
         let _ = self.graph.write_now(|state| {
-            state.applied_delivery_sequence = sequence;
+            state.sync.fields_mut_for_test().applied_delivery_sequence = sequence;
         });
     }
 
@@ -2277,7 +1993,7 @@ impl Service {
     #[allow(dead_code)]
     pub(crate) fn seed_generation_for_test(&self, generation: u64) {
         let _ = self.graph.write_now(|state| {
-            state.generation = generation;
+            state.sync.fields_mut_for_test().generation = generation;
         });
     }
 
@@ -2285,14 +2001,14 @@ impl Service {
     #[allow(dead_code)]
     pub(crate) fn applied_delivery_sequence(&self) -> u64 {
         self.graph
-            .read_now(|state| state.applied_delivery_sequence)
+            .read_now(|state| state.sync.applied_delivery_sequence())
             .expect("test graph has not failed")
     }
 
     #[cfg(any(test, feature = "test-support"))]
     #[allow(dead_code)]
     pub(crate) fn set_sync_status_for_test(&self, status: SyncStatus) {
-        let _ = self.graph.write_now(|state| state.sync_status = status);
+        let _ = self.graph.write_now(|state| state.sync.set_status(status));
         let current = self.published_readiness();
         self.published_readiness.store(
             PublishedReadiness::pack(status, current.seq.wrapping_add(1), current.deadline_millis),
@@ -2303,7 +2019,7 @@ impl Service {
     #[cfg(any(test, feature = "test-support"))]
     #[allow(dead_code)]
     pub(crate) fn set_published_readiness_for_test(&self, status: SyncStatus, deadline_ms: u64) {
-        let _ = self.graph.write_now(|state| state.sync_status = status);
+        let _ = self.graph.write_now(|state| state.sync.set_status(status));
         let current = self.published_readiness();
         self.published_readiness.store(
             PublishedReadiness::pack(status, current.seq.wrapping_add(1), deadline_ms),
@@ -2473,7 +2189,7 @@ impl Service {
         // the body was read, as before; until then it is not initial.
         let is_initial = self
             .graph
-            .read_now(|state| state.generation == 0)
+            .read_now(|state| state.sync.generation() == 0)
             .unwrap_or(false);
         if is_initial {
             let current = PublishedReadiness::unpack(published_atomic.load(Ordering::Acquire));
@@ -2592,12 +2308,12 @@ impl Service {
 
                 match req.mode {
                     ImportMode::CreateOnly => {
-                        if state.generation != 0 {
+                        if state.sync.generation() != 0 {
                             return Err(FeederError::GraphAlreadyInitialized);
                         }
                     }
                     ImportMode::Replace => {
-                        if state.generation == 0 {
+                        if state.sync.generation() == 0 {
                             return Err(FeederError::PreconditionFailed(
                                 "replacement requires an initialized graph (generation > 0)".into(),
                             ));
@@ -2611,27 +2327,20 @@ impl Service {
                     }
                 }
 
-                let next_generation = state
-                    .generation
-                    .checked_add(1)
-                    .ok_or(FeederError::GenerationExhausted)?;
-
                 // 4. ATOMIC PUBLICATION (under the job's failure mark)
                 let before = state.sync_point();
+                // Advances the generation (refused, with nothing changed, when
+                // exhausted) and resets the version, sequence, window and
+                // expiry fence; the status becomes `catching_up`.
+                state
+                    .sync
+                    .begin_generation(req.source_id, req.source_epoch, req.source_position.clone())
+                    .map_err(|_| FeederError::GenerationExhausted)?;
                 // The replaced graph is destroyed after the lock is released
                 // (one free per adjacency and incident list), not in the
                 // critical section; queued requests already see the new
                 // generation.
                 let replaced = std::mem::replace(&mut state.graph, candidate);
-                state.generation = next_generation;
-                state.version = vec![0];
-                state.source_id = Some(req.source_id);
-                state.source_epoch = Some(req.source_epoch);
-                state.source_position = Some(req.source_position.clone());
-                state.applied_delivery_sequence = 0;
-                state.sync_status = SyncStatus::CatchingUp;
-                state.dedup_window.reset();
-                state.last_expired_epoch = None;
                 // Starts this generation's catch-up interval, superseding any
                 // unfinished one of the replaced generation.
                 let kind = match req.mode {
@@ -2659,10 +2368,10 @@ impl Service {
                         ImportMode::Replace => "replace",
                     },
                     from_generation = before.generation,
-                    generation = state.generation,
+                    generation = state.sync.generation(),
                     node_count,
                     edge_count,
-                    source_id = %crate::logging::sanitize(state.source_id.as_deref().unwrap_or("")),
+                    source_id = %crate::logging::sanitize(state.sync.source_id().unwrap_or("")),
                     source_position = %crate::logging::sanitize(&req.source_position),
                     "graph published by import"
                 );
@@ -2676,7 +2385,7 @@ impl Service {
                     result: FeederResult::Published,
                     instance_id: req.instance_id,
                     graph_id: req.graph_id,
-                    generation: state.generation,
+                    generation: state.sync.generation(),
                     state_version: "0".to_string(),
                     node_count,
                     edge_count,
@@ -2805,11 +2514,11 @@ impl Service {
         let current_sync_status = self.sync_status();
         self.run_read(JobKind::Stats, move |state| {
             let mut snapshot = state.snapshot(mode, &instance_id);
-            if current_sync_status == SyncStatus::Loading && state.generation == 0 {
+            if current_sync_status == SyncStatus::Loading && state.sync.generation() == 0 {
                 snapshot.sync_status = Some(SyncStatus::Loading);
             }
             let mut metadata = state.response_metadata(mode, &instance_id);
-            if current_sync_status == SyncStatus::Loading && state.generation == 0 {
+            if current_sync_status == SyncStatus::Loading && state.sync.generation() == 0 {
                 metadata.sync_status = Some(SyncStatus::Loading);
             }
             StatsResult { snapshot, metadata }
@@ -2835,7 +2544,7 @@ impl Service {
         self.run_read(JobKind::Inspect, move |state| {
             let result = read(&state.graph);
             let mut metadata = state.response_metadata(mode, &instance_id);
-            if current_sync_status == SyncStatus::Loading && state.generation == 0 {
+            if current_sync_status == SyncStatus::Loading && state.sync.generation() == 0 {
                 metadata.sync_status = Some(SyncStatus::Loading);
             }
             (result, metadata)
@@ -2903,7 +2612,7 @@ impl Service {
                 before.log_transition(
                     state.sync_point(),
                     worker_name,
-                    state.source_position.as_deref(),
+                    state.sync.source_position(),
                 );
                 catchup.record(state.completed_catchup.take());
                 if let Err(error) = &result {
@@ -3160,7 +2869,7 @@ impl Service {
                         before.log_transition(
                             graph.sync_point(),
                             kind.label(),
-                            graph.source_position.as_deref(),
+                            graph.sync.source_position(),
                         );
                         publish_graph_counts(telemetry, graph);
                     }
@@ -3374,7 +3083,8 @@ mod tests {
                 ConnectivityGraph::default().into(),
                 crate::ServerConfig::DEFAULT_DEDUP_WINDOW_SIZE,
             );
-            state.version = before.bytes().rev().map(|b| b - b'0').collect();
+            state.sync.fields_mut_for_test().version =
+                knotrel_runtime::StateVersion::parse(before).unwrap();
             state.apply(add(1));
             assert_eq!(
                 state.snapshot(ServerMode::Standalone, "").state_version,
@@ -3933,14 +3643,16 @@ mod tests {
         {
             let mut state = service.graph.raw_write();
             state.graph.link(1, 2).unwrap();
-            state.generation = u64::MAX;
-            state.version = "42".bytes().rev().map(|b| b - b'0').collect();
-            state.source_id = Some(source_id.clone());
-            state.source_epoch = Some("ep-7".to_string());
-            state.source_position = Some(source_position.clone());
-            state.feeder_session_id = Some(session_id.clone());
-            state.feeder_epoch = 1;
-            state.lease_deadline = Some(monotonic_now() + Duration::from_secs(60));
+            state.sync.fields_mut_for_test().generation = u64::MAX;
+            state.sync.fields_mut_for_test().version =
+                knotrel_runtime::StateVersion::parse("42").unwrap();
+            state.sync.fields_mut_for_test().source_id = Some(source_id.clone());
+            state.sync.fields_mut_for_test().source_epoch = Some("ep-7".to_string());
+            state.sync.fields_mut_for_test().source_position = Some(source_position.clone());
+            state.sync.fields_mut_for_test().feeder_session_id = Some(session_id.clone());
+            state.sync.fields_mut_for_test().feeder_epoch = 1;
+            state.sync.fields_mut_for_test().lease_deadline =
+                Some(monotonic_now() + Duration::from_secs(60));
         }
         service.set_sync_status_for_test(SyncStatus::CatchingUp);
 
@@ -3981,17 +3693,11 @@ mod tests {
         assert_eq!(state.graph.connected(1, 2), Ok(true));
         assert_eq!(state.graph.node_count(), 2);
         assert_eq!(state.graph.edge_count(), 1);
-        assert_eq!(state.generation, u64::MAX);
-        let current_version: String = state
-            .version
-            .iter()
-            .rev()
-            .map(|d| char::from(b'0' + d))
-            .collect();
-        assert_eq!(current_version, "42");
-        assert_eq!(state.source_id.as_deref(), Some("stream-alpha"));
-        assert_eq!(state.source_epoch.as_deref(), Some("ep-7"));
-        assert_eq!(state.source_position.as_deref(), Some("pos-initial"));
+        assert_eq!(state.sync.generation(), u64::MAX);
+        assert_eq!(state.version_string(), "42");
+        assert_eq!(state.sync.source_id(), Some("stream-alpha"));
+        assert_eq!(state.sync.source_epoch(), Some("ep-7"));
+        assert_eq!(state.sync.source_position(), Some("pos-initial"));
         assert_eq!(service.sync_status(), SyncStatus::CatchingUp);
     }
 
@@ -4012,7 +3718,8 @@ mod tests {
         let seed_version = "1844674407370955161599";
         {
             let mut state = service.graph.raw_write();
-            state.version = seed_version.bytes().rev().map(|b| b - b'0').collect();
+            state.sync.fields_mut_for_test().version =
+                knotrel_runtime::StateVersion::parse(seed_version).unwrap();
         }
 
         // 1. Effective mutation triggers multi-digit carry (599 -> 600)
@@ -4428,16 +4135,16 @@ mod tests {
         assert!(matches!(b3_res, Err(FeederError::GraphUninitialized)));
 
         // Case B4: Loading (g = 0, status Loading)
-        state.sync_status = SyncStatus::Loading;
+        state.sync.fields_mut_for_test().status = SyncStatus::Loading;
         let b4_res =
             state.declare_barrier(make_req(0, 0, None), ServerMode::SourceManaged, instance_id);
         assert!(matches!(b4_res, Err(FeederError::GraphUninitialized)));
 
         // Publish generation 1
-        state.generation = 1;
-        state.sync_status = SyncStatus::CatchingUp;
-        state.applied_delivery_sequence = 5;
-        state.source_position = Some("pos-5".into());
+        state.sync.fields_mut_for_test().generation = 1;
+        state.sync.fields_mut_for_test().status = SyncStatus::CatchingUp;
+        state.sync.fields_mut_for_test().applied_delivery_sequence = 5;
+        state.sync.fields_mut_for_test().source_position = Some("pos-5".into());
 
         // Case B8: Premature sequence (D_B = 6 > 5)
         let b8_res = state.declare_barrier(
@@ -4452,7 +4159,7 @@ mod tests {
                 received: 6
             }
         );
-        assert_eq!(state.sync_status, SyncStatus::CatchingUp);
+        assert_eq!(state.sync.status(), SyncStatus::CatchingUp);
 
         // Case B9: Older sequence (D_B = 4 < 5)
         let b9_res = state.declare_barrier(
@@ -4467,7 +4174,7 @@ mod tests {
                 received: 4
             }
         );
-        assert_eq!(state.sync_status, SyncStatus::CatchingUp);
+        assert_eq!(state.sync.status(), SyncStatus::CatchingUp);
 
         // Case B7: Equal sequence with position mismatch (D_B = 5, P_B = "pos-wrong")
         let b7_res = state.declare_barrier(
@@ -4481,7 +4188,7 @@ mod tests {
                 expected: "pos-5".into(),
             }
         );
-        assert_eq!(state.sync_status, SyncStatus::CatchingUp);
+        assert_eq!(state.sync.status(), SyncStatus::CatchingUp);
 
         // Case B1: Exact match from CatchingUp (D_B = 5, P_B = "pos-5")
         let (b1_res, _) = state
@@ -4493,7 +4200,7 @@ mod tests {
             .unwrap();
         assert_eq!(b1_res.result, FeederResult::Synchronized);
         assert_eq!(b1_res.status, SyncStatus::Ready);
-        assert_eq!(state.sync_status, SyncStatus::Ready);
+        assert_eq!(state.sync.status(), SyncStatus::Ready);
 
         // Case B2: Exact match from Ready (idempotent)
         let (b2_res, _) = state
@@ -4505,17 +4212,17 @@ mod tests {
             .unwrap();
         assert_eq!(b2_res.result, FeederResult::AlreadySynchronized);
         assert_eq!(b2_res.status, SyncStatus::Ready);
-        assert_eq!(state.sync_status, SyncStatus::Ready);
+        assert_eq!(state.sync.status(), SyncStatus::Ready);
 
         // Case B5: Desynchronized
-        state.sync_status = SyncStatus::Desynchronized;
+        state.sync.fields_mut_for_test().status = SyncStatus::Desynchronized;
         let b5_res = state.declare_barrier(
             make_req(1, 5, Some("pos-5")),
             ServerMode::SourceManaged,
             instance_id,
         );
         assert_eq!(b5_res.unwrap_err(), FeederError::GraphDesynchronized);
-        assert_eq!(state.sync_status, SyncStatus::Desynchronized);
+        assert_eq!(state.sync.status(), SyncStatus::Desynchronized);
 
         // Case B6 (failed graph) is enforced before `declare_barrier` runs:
         // the runtime refuses the job when it takes the graph lock. Covered
@@ -4577,9 +4284,9 @@ mod tests {
         fn seed_ready(service: &Service) {
             {
                 let mut state = service.graph.raw_write();
-                state.generation = 1;
-                state.sync_status = SyncStatus::Ready;
-                state.source_position = Some("p-0".into());
+                state.sync.fields_mut_for_test().generation = 1;
+                state.sync.fields_mut_for_test().status = SyncStatus::Ready;
+                state.sync.fields_mut_for_test().source_position = Some("p-0".into());
             }
             service.set_sync_status_for_test(SyncStatus::Ready);
         }
@@ -4974,10 +4681,10 @@ mod tests {
         // Seed generation 1 in Ready
         {
             let mut state = service.graph.raw_write();
-            state.generation = 1;
-            state.sync_status = SyncStatus::Ready;
-            state.applied_delivery_sequence = 10;
-            state.source_position = Some("pos-10".into());
+            state.sync.fields_mut_for_test().generation = 1;
+            state.sync.fields_mut_for_test().status = SyncStatus::Ready;
+            state.sync.fields_mut_for_test().applied_delivery_sequence = 10;
+            state.sync.fields_mut_for_test().source_position = Some("pos-10".into());
         }
         service.set_sync_status_for_test(SyncStatus::Ready);
 
@@ -5077,16 +4784,17 @@ mod tests {
 
     #[test]
     fn published_readiness_bit_fields_cover_the_word_without_overlap() {
-        assert_eq!(STATUS_BITS + SEQUENCE_BITS + DEADLINE_BITS, u64::BITS);
-        assert_eq!(SEQUENCE_SHIFT, STATUS_BITS);
-        assert_eq!(DEADLINE_SHIFT, STATUS_BITS + SEQUENCE_BITS);
-        let packed = PublishedReadiness::pack(SyncStatus::Desynchronized, u16::MAX, DEADLINE_MASK);
+        let packed = PublishedReadiness::pack(
+            SyncStatus::Desynchronized,
+            u16::MAX,
+            PublishedReadiness::MAX_DEADLINE_MILLIS,
+        );
         assert_eq!(
             PublishedReadiness::unpack(packed),
             PublishedReadiness {
                 status: SyncStatus::Desynchronized,
                 seq: u16::MAX,
-                deadline_millis: DEADLINE_MASK,
+                deadline_millis: PublishedReadiness::MAX_DEADLINE_MILLIS,
             }
         );
     }
@@ -5145,44 +4853,44 @@ mod tests {
         };
 
         // Link missing source/target
-        assert!(CanonicalOp::from_feeder_event(&base_event, false).is_err());
+        assert!(canonical_op(&base_event, false).is_err());
         // Link with node
         let mut evt = base_event.clone();
         evt.source = Some(WireNode(1));
         evt.target = Some(WireNode(2));
         evt.node = Some(WireNode(3));
-        assert!(CanonicalOp::from_feeder_event(&evt, false).is_err());
+        assert!(canonical_op(&evt, false).is_err());
 
         // Cut missing source/target
         let mut cut_evt = base_event.clone();
         cut_evt.op = "cut".into();
-        assert!(CanonicalOp::from_feeder_event(&cut_evt, false).is_err());
+        assert!(canonical_op(&cut_evt, false).is_err());
         // Cut with node
         cut_evt.source = Some(WireNode(1));
         cut_evt.target = Some(WireNode(2));
         cut_evt.node = Some(WireNode(3));
-        assert!(CanonicalOp::from_feeder_event(&cut_evt, false).is_err());
+        assert!(canonical_op(&cut_evt, false).is_err());
 
         // AddNode missing node
         let mut node_evt = base_event.clone();
         node_evt.op = "add_node".into();
-        assert!(CanonicalOp::from_feeder_event(&node_evt, false).is_err());
+        assert!(canonical_op(&node_evt, false).is_err());
         // AddNode with source
         node_evt.node = Some(WireNode(1));
         node_evt.source = Some(WireNode(1));
-        assert!(CanonicalOp::from_feeder_event(&node_evt, false).is_err());
+        assert!(canonical_op(&node_evt, false).is_err());
 
         // Progress with node or source
         let mut prog_evt = base_event.clone();
         prog_evt.op = "progress".into();
-        assert!(CanonicalOp::from_feeder_event(&prog_evt, false).is_ok());
+        assert!(canonical_op(&prog_evt, false).is_ok());
         prog_evt.node = Some(WireNode(1));
-        assert!(CanonicalOp::from_feeder_event(&prog_evt, false).is_err());
+        assert!(canonical_op(&prog_evt, false).is_err());
 
         // Unsupported op
         let mut unk_evt = base_event.clone();
         unk_evt.op = "unsupported".into();
-        assert!(CanonicalOp::from_feeder_event(&unk_evt, false).is_err());
+        assert!(canonical_op(&unk_evt, false).is_err());
 
         // 2. DedupWindow check_sequence and ring replacement
         let mut window = DedupWindow::new(4);
@@ -5722,7 +5430,12 @@ mod tests {
 
         // 10. Cut self-loop in apply_events (source positions are 1 to 256
         // bytes, so the seeded state carries a non-empty one).
-        service.graph.raw_write().source_position = Some("0".into());
+        service
+            .graph
+            .raw_write()
+            .sync
+            .fields_mut_for_test()
+            .source_position = Some("0".into());
         let cut_self_loop_evt = FeederEvent {
             event_id: "e_cut_loop".into(),
             delivery_sequence: 1,
@@ -5922,13 +5635,13 @@ mod tests {
                 Service::with_config(ConnectivityGraph::default(), 2, Lifecycle::ready(), &config);
             {
                 let mut state = service.graph.raw_write();
-                state.generation = 1;
-                state.source_id = Some("pg-1".into());
-                state.source_epoch = Some("ep-1".into());
-                state.source_position = Some("p-0".into());
-                state.feeder_session_id = Some("s".into());
-                state.feeder_epoch = 1;
-                state.lease_deadline = lease;
+                state.sync.fields_mut_for_test().generation = 1;
+                state.sync.fields_mut_for_test().source_id = Some("pg-1".into());
+                state.sync.fields_mut_for_test().source_epoch = Some("ep-1".into());
+                state.sync.fields_mut_for_test().source_position = Some("p-0".into());
+                state.sync.fields_mut_for_test().feeder_session_id = Some("s".into());
+                state.sync.fields_mut_for_test().feeder_epoch = 1;
+                state.sync.fields_mut_for_test().lease_deadline = lease;
             }
             service.set_sync_status_for_test(SyncStatus::CatchingUp);
             service
@@ -5973,7 +5686,7 @@ mod tests {
             assert!(service.telemetry().is_none());
             service.declare_gap(gap(&service)).await.unwrap();
             assert_eq!(
-                service.graph.raw_write().sync_status,
+                service.graph.raw_write().sync.status(),
                 SyncStatus::Desynchronized
             );
             let result = service.declare_gap(crate::api::GapRequest {
@@ -6491,10 +6204,10 @@ mod tests {
         /// and an active session `s`/1.
         fn publish_deadline(service: &Service, deadline: Instant) {
             let mut state = service.graph.raw_write();
-            state.feeder_session_id = Some("s".into());
-            state.feeder_epoch = 1;
-            state.lease_deadline = Some(deadline);
-            state.sync_status = SyncStatus::Ready;
+            state.sync.fields_mut_for_test().feeder_session_id = Some("s".into());
+            state.sync.fields_mut_for_test().feeder_epoch = 1;
+            state.sync.fields_mut_for_test().lease_deadline = Some(deadline);
+            state.sync.fields_mut_for_test().status = SyncStatus::Ready;
             let word = state.current_readiness_word();
             service.published_readiness.store(word, Ordering::Release);
         }
@@ -6515,7 +6228,7 @@ mod tests {
             assert!(!app.service.is_lease_expired());
             {
                 let mut state = app.service.graph.raw_write();
-                assert!(!state.is_lease_expired_internal());
+                assert!(!state.sync.lease_expired(monotonic_now()));
                 assert!(state.validate_session_and_lease("s", 1).is_ok());
             }
 
@@ -6528,7 +6241,7 @@ mod tests {
             assert_eq!(app.get("/ready").await.0, StatusCode::SERVICE_UNAVAILABLE);
             assert!(app.service.is_lease_expired());
             let mut state = app.service.graph.raw_write();
-            assert!(state.is_lease_expired_internal());
+            assert!(state.sync.lease_expired(monotonic_now()));
             assert!(matches!(
                 state.validate_session_and_lease("s", 1),
                 Err(FeederError::LeaseExpired)
@@ -8215,9 +7928,9 @@ mod read_lock_tests {
         let (service, instance_id) = source_managed_session().await;
         let tuple = |state: &GraphState| {
             (
-                state.generation,
+                state.sync.generation(),
                 state.version_string(),
-                state.source_position.clone(),
+                state.sync.source_position().map(str::to_owned),
                 state.graph.node_count(),
             )
         };
@@ -8278,7 +7991,10 @@ mod read_lock_tests {
             service.stats().await.expect("stats").snapshot.sync_status,
             Some(SyncStatus::Stale)
         );
-        assert_eq!(service.graph.raw_read().sync_status, SyncStatus::CatchingUp);
+        assert_eq!(
+            service.graph.raw_read().sync.status(),
+            SyncStatus::CatchingUp
+        );
 
         let _ = service
             .heartbeat(crate::api::HeartbeatRequest {
@@ -8287,7 +8003,7 @@ mod read_lock_tests {
                 feeder_epoch: 1,
             })
             .await;
-        assert_eq!(service.graph.raw_read().sync_status, SyncStatus::Stale);
+        assert_eq!(service.graph.raw_read().sync.status(), SyncStatus::Stale);
         reset_clock();
     }
 

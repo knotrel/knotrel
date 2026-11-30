@@ -212,7 +212,8 @@ decision recorded on this page.
 | `GraphStatus`, `AdmitError`, `GraphUnavailable`, `CreateError`, `LookupError`, `DeleteError`, `DeletedWhileLoading`, `ImportBusy`, `ImportPermit` | Experimental | `GraphStatus` and the error enums are `#[non_exhaustive]` |
 | `Deletion`, `DrainOutcome` | Experimental | Deletion drain (30 s default deadline) |
 | `TenantQuotas`, `TenantUsage` | Experimental | Per-tenant quotas over all of a tenant's graphs (decision Q4; defaults 16 graphs, 64 pending jobs, executing jobs = available CPUs, maintainer decision of 2026-11-29 on #156); the local default tenant has none |
-| `GraphHandle::raw_write`, `GraphHandle::raw_read`, `GraphHandle::try_raw_write`, `GraphHandle::try_raw_read`, `GraphHandle::set_failure_mark_for_test`, `GraphHandle::lane_semaphore_for_test`, `GraphHandle::query_limiter_for_test` | Internal | Behind the `test-support` feature: test instrumentation for the server's unit tests, unsupported in production |
+| `GraphSync`, `SyncStatus`, `ReadinessWord`, `StateVersion`, `CanonicalOp`, `DedupWindow`, `DedupEntry`, `DedupLookup`, `SessionError`, `GenerationExhausted` | Experimental | Per-graph synchronization state of a source-managed graph (WP-R PR 3 of #156): state version, generation and source cursor, feeder session and lease, status and readiness word, deduplication window; `SessionError` is `#[non_exhaustive]`. `SyncStatus` names and `ReadinessWord` layout follow the HTTP contract and the readiness probe |
+| `GraphHandle::raw_write`, `GraphHandle::raw_read`, `GraphHandle::try_raw_write`, `GraphHandle::try_raw_read`, `GraphHandle::set_failure_mark_for_test`, `GraphHandle::lane_semaphore_for_test`, `GraphHandle::query_limiter_for_test`, `GraphSync::fields_mut_for_test`, `GraphSyncFields` | Internal | Behind the `test-support` feature: test instrumentation for the server's unit tests, unsupported in production |
 
 ## Reclassified from Stable to Experimental
 

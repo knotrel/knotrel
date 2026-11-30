@@ -13,7 +13,7 @@ publish.workspace = true
 default = []
 # Internal testing-only instrumentation feature for lifecycle and worker fault-injection.
 # Unsupported for production use and disabled by default.
-test-support = []
+test-support = ["knotrel-runtime/test-support"]
 
 [dependencies]
 knotrel-core.workspace = true
