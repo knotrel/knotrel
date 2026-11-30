@@ -1,0 +1,63 @@
+# knotrel-runtime
+
+Several independent [Knotrel](https://github.com/knotrel/knotrel) graphs in
+one process: a registry keyed by tenant and graph identifier, the graph
+lifecycle, pinning of in-use graphs, per-graph fail-stop and admission.
+
+[![License: ELv2](https://img.shields.io/badge/License-Elastic%202.0-blue.svg)](LICENSE.md)
+
+> **Unreleased and Experimental.** This crate is not published on crates.io
+> yet; it is planned for the next minor release. Its whole public API is
+> classified Experimental and may change in any minor release
+> ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
+
+`knotrel-server` runs its graph through this crate; embedders can use it to
+run several graphs without the HTTP server. Design:
+[ADR 0015](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0015-graph-runtime-and-registry.md).
+
+## What it provides
+
+- **Registry.** Graphs belong to a tenant and have opaque, server-generated
+  identifiers (`g_` followed by a UUID v4). Every lookup names the tenant;
+  a graph of another tenant is reported exactly like a missing graph.
+- **Per-graph state and locks.** Each graph has its own read-write lock
+  around a caller-defined state, its own admission lanes (shared, feeder
+  data, feeder control) and optional query limiter.
+- **Per-graph fail-stop.** A job that panics while holding the lock fails
+  only its graph; other graphs keep serving.
+- **Pinning and deletion.** Handles and admitted jobs pin their graph.
+  Deletion refuses new work at once and removes the graph when the last pin
+  is released, also after the drain deadline (30 s by default).
+- **Process-wide import permit,** independent of the number of graphs.
+
+The crate spawns no thread and needs no executor: jobs are synchronous
+closures run on the caller's thread, and the only `async` functions wait for
+permits. Its only Tokio feature is `sync`.
+
+## Example
+
+```rust
+use knotrel_runtime::{AdmissionLimits, Lane, Runtime, RuntimeConfig, TenantId};
+
+async fn example() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime: Runtime<Vec<u64>> = Runtime::new(RuntimeConfig::default());
+    let tenant = TenantId::new("acme")?;
+    let graph = runtime.create(&tenant, AdmissionLimits::new(32, 4, 2)?, Vec::new())?;
+
+    // Admission never waits; the job itself runs on a worker thread.
+    let job = graph.admit(Lane::Shared)?.start().await;
+    std::thread::spawn(move || job.write(&(), |state| state.push(1)))
+        .join()
+        .expect("worker")?;
+
+    // Deletion refuses new work at once and drains admitted work.
+    let deletion = runtime.delete(&tenant, graph.id())?;
+    drop(graph);
+    assert!(deletion.is_drained());
+    Ok(())
+}
+```
+
+## License
+
+Elastic License 2.0 ([LICENSE.md](LICENSE.md)).

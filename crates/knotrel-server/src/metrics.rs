@@ -26,6 +26,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use knotrel_runtime::LockObserver;
 use prometheus_client::{
     collector::Collector,
     encoding::{DescriptorEncoder, EncodeMetric, prometheus_text},
@@ -39,7 +40,7 @@ use prometheus_client::{
     registry::Registry,
 };
 use std::{
-    ops::{Deref, DerefMut},
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -1430,89 +1431,51 @@ impl JobClock {
     }
 }
 
-/// Acquires the graph lock exclusively, timing the wait when `clock` is present.
+/// Lock observer of one graph job: runs the lock-request test hook and, when
+/// `clock` is present, times the lock wait and the time the lock is held.
 ///
-/// The returned guard records lock wait and execution only after it has
-/// released the lock, on normal drop, early return or unwinding alike, so
-/// histogram synchronization stays outside the critical section.
-pub(crate) fn lock_timed<'a, T>(
-    lock: &'a parking_lot::RwLock<T>,
+/// The runtime calls [`LockObserver::lock_released`] after it has released
+/// the graph lock, on normal return, refusal or unwinding alike, so histogram
+/// synchronization stays outside the critical section. A job that never
+/// acquired the lock records nothing.
+pub(crate) struct LockTimer<'a> {
     clock: Option<&'a JobClock>,
-    lifecycle: &Lifecycle,
-) -> TimedGuard<'a, parking_lot::RwLockWriteGuard<'a, T>> {
-    acquire_timed(clock, lifecycle, || lock.write())
+    lifecycle: &'a Lifecycle,
+    requested: Cell<Option<Instant>>,
+    acquired: Cell<Option<Instant>>,
 }
 
-/// Acquires the graph lock shared, for read-only jobs; see [`lock_timed`].
-///
-/// `parking_lot::RwLock` is task-fair: while a writer waits, this call blocks
-/// even if only readers hold the lock, so readers cannot starve writers.
-pub(crate) fn read_timed<'a, T>(
-    lock: &'a parking_lot::RwLock<T>,
-    clock: Option<&'a JobClock>,
-    lifecycle: &Lifecycle,
-) -> TimedGuard<'a, parking_lot::RwLockReadGuard<'a, T>> {
-    acquire_timed(clock, lifecycle, || lock.read())
-}
-
-fn acquire_timed<'a, G>(
-    clock: Option<&'a JobClock>,
-    lifecycle: &Lifecycle,
-    acquire: impl FnOnce() -> G,
-) -> TimedGuard<'a, G> {
-    let requested = clock.map(|_| timing_now());
-    lifecycle.check_lock_request_hook();
-    let guard = acquire();
-    let timing = clock.zip(requested).map(|(clock, requested)| {
-        let acquired = timing_now();
-        LockTiming {
+impl<'a> LockTimer<'a> {
+    pub(crate) fn new(clock: Option<&'a JobClock>, lifecycle: &'a Lifecycle) -> Self {
+        Self {
             clock,
-            wait: acquired.saturating_duration_since(requested),
-            acquired,
+            lifecycle,
+            requested: Cell::new(None),
+            acquired: Cell::new(None),
         }
-    });
-    TimedGuard {
-        guard: Some(guard),
-        timing,
     }
 }
 
-struct LockTiming<'a> {
-    clock: &'a JobClock,
-    wait: Duration,
-    acquired: Instant,
-}
-
-/// Graph-lock guard from [`lock_timed`] or [`read_timed`].
-pub(crate) struct TimedGuard<'a, G> {
-    guard: Option<G>,
-    timing: Option<LockTiming<'a>>,
-}
-
-impl<G: Deref> Deref for TimedGuard<'_, G> {
-    type Target = G::Target;
-
-    fn deref(&self) -> &G::Target {
-        self.guard.as_deref().expect("guard is held until drop")
+impl LockObserver for LockTimer<'_> {
+    fn before_lock(&self) {
+        if self.clock.is_some() {
+            self.requested.set(Some(timing_now()));
+        }
+        self.lifecycle.check_lock_request_hook();
     }
-}
 
-impl<G: DerefMut> DerefMut for TimedGuard<'_, G> {
-    fn deref_mut(&mut self) -> &mut G::Target {
-        self.guard.as_deref_mut().expect("guard is held until drop")
+    fn lock_acquired(&self) {
+        if self.clock.is_some() {
+            self.acquired.set(Some(timing_now()));
+        }
     }
-}
 
-impl<G> Drop for TimedGuard<'_, G> {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-        if let Some(LockTiming {
-            clock,
-            wait,
-            acquired,
-        }) = self.timing.take()
+    fn lock_released(&self) {
+        if let (Some(clock), Some(requested), Some(acquired)) =
+            (self.clock, self.requested.get(), self.acquired.take())
         {
             let held = timing_now().saturating_duration_since(acquired);
+            let wait = acquired.saturating_duration_since(requested);
             if let Some(phases) = clock.telemetry.phases(clock.kind) {
                 phases.lock_wait.observe(wait.as_secs_f64());
                 phases.execution.observe(held.as_secs_f64());

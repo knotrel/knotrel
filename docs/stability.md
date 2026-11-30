@@ -171,17 +171,34 @@ may change from `true` to `false` in a minor release when the engine is
 promoted, which the release notes and this page record, and never from
 `false` to `true` for an existing engine.
 
+## Rust: `knotrel-runtime`
+
+**Unreleased: not published yet.** `knotrel-runtime`
+([ADR 0015](architecture/0015-graph-runtime-and-registry.md)) is planned for
+v1.3.0. Its whole public API is **Experimental** (decision Q7 of 2026-11-29).
+Stability is re-evaluated after experience with WAL and bounded residency
+(v1.4.0); promoting any item to Stable requires an explicit maintainer
+decision recorded on this page.
+
+| Item | Class | Notes |
+| --- | --- | --- |
+| `Runtime`, `RuntimeConfig`, `GraphHandle`, `LoadingGraph`, `Admitted`, `Job`, `LockObserver` | Experimental | Registry, lifecycle, pinning and job execution; every method and trait implementation |
+| `TenantId`, `GraphId`, `IdError` | Experimental | Graph identifier format of decision Q6 (`g_` and a lowercase UUID v4; `default` for the default graph) |
+| `AdmissionLimits`, `Lane`, `LimitError` | Experimental | Per-graph lanes and query limiter (decision Q4) |
+| `GraphStatus`, `AdmitError`, `GraphUnavailable`, `CreateError`, `LookupError`, `DeleteError`, `DeletedWhileLoading`, `ImportBusy`, `ImportPermit` | Experimental | `GraphStatus` and the error enums are `#[non_exhaustive]` |
+| `Deletion`, `DrainOutcome` | Experimental | Deletion drain (30 s default deadline) |
+| `GraphHandle::raw_write`, `GraphHandle::raw_read`, `GraphHandle::try_raw_write`, `GraphHandle::try_raw_read`, `GraphHandle::set_failure_mark_for_test`, `GraphHandle::lane_semaphore_for_test`, `GraphHandle::query_limiter_for_test` | Internal | Behind the `test-support` feature: test instrumentation for the server's unit tests, unsupported in production |
+
 ## Planned crates (v1.3.0, unreleased)
 
-**Not published yet.** `knotrel-runtime`
-([ADR 0015](architecture/0015-graph-runtime-and-registry.md)) and
-`knotrel-storage` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md))
-are planned for v1.3.0. Their whole public API will be classified
-**Experimental** (decision Q7 of 2026-11-29) and will get its own
-`## Rust:` table here and entries in the classification file when the crates
-exist. Stability is re-evaluated after experience with WAL and bounded
-residency (v1.4.0); promoting any item to Stable requires an explicit
-maintainer decision recorded on this page.
+**Not published yet.** `knotrel-storage`
+([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)) is planned
+for v1.3.0. Its whole public API will be classified **Experimental**
+(decision Q7 of 2026-11-29) and will get its own `## Rust:` table here and
+entries in the classification file when the crate exists. Stability is
+re-evaluated after experience with WAL and bounded residency (v1.4.0);
+promoting any item to Stable requires an explicit maintainer decision
+recorded on this page.
 
 ## Reclassified from Stable to Experimental
 

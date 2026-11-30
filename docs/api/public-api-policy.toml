@@ -19,6 +19,17 @@ items = [
     # Non-exhaustive since they were added (v0.7.0).
     "knotrel_core::LifecycleError",
     "knotrel_core::LifecycleStorage",
+    # knotrel-runtime, unreleased and Experimental (#156, ADR 0015).
+    # GraphStatus: approved in the WP-R design note on #156 (2026-11-29).
+    "knotrel_runtime::GraphStatus",
+    # Error enums: proposed with the crate, for maintainer review in its
+    # pull request (variants such as a tenant quota refusal are planned).
+    "knotrel_runtime::AdmitError",
+    "knotrel_runtime::CreateError",
+    "knotrel_runtime::DeleteError",
+    "knotrel_runtime::IdError",
+    "knotrel_runtime::LimitError",
+    "knotrel_runtime::LookupError",
 ]
 
 # Narrowings: a stable item or implementation made experimental, internal or

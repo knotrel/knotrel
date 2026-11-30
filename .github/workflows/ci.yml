@@ -104,8 +104,11 @@ jobs:
       # docs/compatibility.md, section 6: breaking changes to the public Rust
       # API always fail; an approved one is declared in the crate's
       # cargo-semver-checks lint configuration, reviewed with the change.
+      # knotrel-runtime has no release to compare against before v1.3.0 (its
+      # whole API is Experimental, docs/stability.md); drop the exclusion
+      # once the previous release tag contains the crate.
       - name: Public Rust API (cargo-semver-checks)
-        run: cargo semver-checks check-release --workspace --baseline-rev "${{ steps.base.outputs.tag }}" --release-type minor
+        run: cargo semver-checks check-release --workspace --exclude knotrel-runtime --baseline-rev "${{ steps.base.outputs.tag }}" --release-type minor
       - name: HTTP API (OpenAPI compatibility)
         shell: bash
         run: |

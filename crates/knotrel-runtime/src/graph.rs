@@ -1,0 +1,822 @@
+//! One registered graph: its lock, fail-stop flag, lifecycle, pins and
+//! admission lanes.
+//!
+//! # Pin protocol
+//!
+//! Every [`GraphHandle`] and every admitted job holds one *pin*, a count in
+//! [`GraphCell::pins`]. A graph is removed (its state dropped and its registry
+//! entry erased) only when it is `Deleting` **and** its pin count is zero, so
+//! no handle or worker can observe a removed graph, and a worker that keeps
+//! running after its caller gave up (an HTTP timeout) keeps the graph alive.
+//!
+//! All pin and lifecycle accesses are `SeqCst`. Correctness argument:
+//! acquiring a fresh pin (from the registry) increments the count *then*
+//! reads the lifecycle; `delete` writes `Deleting` *then* reads the count.
+//! In the single total order of `SeqCst` operations, either the pin's
+//! lifecycle read follows the `Deleting` write (the pin sees `Deleting`, gives
+//! itself back and fails) or the `delete`'s count read follows the increment
+//! (it sees a pin and leaves removal to the last release). Releasing a pin
+//! decrements *then* reads the lifecycle, so whichever of "last release" and
+//! "`Deleting` written" comes second in that order observes both and removes
+//! the graph. Removal can be attempted twice (by `delete` and by a racing
+//! release that both observe zero); [`GraphCell::finalized`] makes it run
+//! exactly once. Pins cloned from an existing pin need no check: the count is
+//! already positive, so removal cannot happen meanwhile.
+
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+
+use parking_lot::RwLock;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+use crate::deletion::DrainSignal;
+use crate::id::{GraphId, TenantId};
+use crate::registry::RegistryInner;
+use crate::{ImportPermit, LimitError};
+
+/// An admission lane of one graph.
+///
+/// Each lane has its own permits, so a full lane refuses only its own work:
+/// query load can never refuse feeder work, and lease renewal (the control
+/// lane) never waits for a burst of feeder data. Lanes only gate admission;
+/// admitted jobs of every lane share the graph's lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lane {
+    /// Queries, statistics, inspection and standalone mutations.
+    Shared,
+    /// Feeder events, barriers and gap declarations.
+    FeederData,
+    /// Feeder session registration and heartbeats.
+    FeederControl,
+}
+
+impl Lane {
+    /// Every lane.
+    pub const ALL: [Self; 3] = [Self::Shared, Self::FeederData, Self::FeederControl];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Shared => 0,
+            Self::FeederData => 1,
+            Self::FeederControl => 2,
+        }
+    }
+}
+
+/// Admission limits of one graph: the permits of each [`Lane`] and the
+/// optional query limiter.
+///
+/// A lane's permits bound its queued plus running jobs. Zero permits are
+/// allowed and refuse every job of that lane. The query limiter, when set,
+/// bounds how many admitted all-query jobs run at once; further ones wait
+/// for a slot ([`Admitted::acquire_query_slot`]).
+///
+/// # Examples
+///
+/// ```
+/// use knotrel_runtime::{AdmissionLimits, Lane};
+///
+/// let limits = AdmissionLimits::new(32, 4, 2)?.with_max_concurrent_queries(Some(4))?;
+/// assert_eq!(limits.capacity(Lane::Shared), 32);
+/// assert_eq!(limits.max_concurrent_queries(), Some(4));
+/// # Ok::<(), knotrel_runtime::LimitError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdmissionLimits {
+    capacities: [usize; 3],
+    max_concurrent_queries: Option<usize>,
+}
+
+impl AdmissionLimits {
+    /// Largest number of permits of a lane or of the query limiter.
+    pub const MAX_PERMITS: usize = Semaphore::MAX_PERMITS;
+
+    /// Limits with the given lane permits and no query limiter.
+    ///
+    /// # Errors
+    ///
+    /// [`LimitError::TooManyPermits`] if a value exceeds [`Self::MAX_PERMITS`].
+    pub fn new(
+        shared: usize,
+        feeder_data: usize,
+        feeder_control: usize,
+    ) -> Result<Self, LimitError> {
+        let capacities = [shared, feeder_data, feeder_control];
+        if capacities
+            .iter()
+            .any(|&permits| permits > Self::MAX_PERMITS)
+        {
+            return Err(LimitError::TooManyPermits);
+        }
+        Ok(Self {
+            capacities,
+            max_concurrent_queries: None,
+        })
+    }
+
+    /// Sets (`Some`) or removes (`None`) the query limiter.
+    ///
+    /// # Errors
+    ///
+    /// [`LimitError::ZeroQueryLimit`] for `Some(0)`, which would block every
+    /// query forever; [`LimitError::TooManyPermits`] above
+    /// [`Self::MAX_PERMITS`].
+    pub fn with_max_concurrent_queries(mut self, limit: Option<usize>) -> Result<Self, LimitError> {
+        match limit {
+            Some(0) => return Err(LimitError::ZeroQueryLimit),
+            Some(limit) if limit > Self::MAX_PERMITS => return Err(LimitError::TooManyPermits),
+            _ => {}
+        }
+        self.max_concurrent_queries = limit;
+        Ok(self)
+    }
+
+    /// The permits of `lane`.
+    pub fn capacity(&self, lane: Lane) -> usize {
+        self.capacities[lane.index()]
+    }
+
+    /// The query limiter's slots, if configured.
+    pub fn max_concurrent_queries(&self) -> Option<usize> {
+        self.max_concurrent_queries
+    }
+}
+
+/// The lifecycle status of a graph.
+///
+/// `Loading` → `Active` when its state is installed; `Active` → `Failed` when
+/// a worker panics; any status → `Deleting` on deletion, after which the graph
+/// is removed once no handle or worker pins it. A graph is never unloaded
+/// while registered (bounded residency is not part of this release).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GraphStatus {
+    /// Registered; its state is being constructed. Admission answers
+    /// [`AdmitError::Loading`].
+    Loading,
+    /// Serving.
+    Active,
+    /// A worker panicked; the graph refuses all work until deleted
+    /// (per-graph fail-stop). Other graphs are unaffected.
+    Failed,
+    /// Deletion requested: new work is refused, admitted work finishes, and
+    /// the graph is removed when the last pin is released.
+    Deleting,
+}
+
+/// Why a job was not admitted. Nothing ran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AdmitError {
+    /// Every permit of the lane is taken.
+    Busy(Lane),
+    /// The graph has failed (a worker panicked).
+    Unavailable,
+    /// The graph's state is still being constructed.
+    Loading,
+    /// The graph is being deleted.
+    Deleting,
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(lane) => write!(f, "admission lane {lane:?} is full"),
+            Self::Unavailable => f.write_str("graph has failed"),
+            Self::Loading => f.write_str("graph is loading"),
+            Self::Deleting => f.write_str("graph is being deleted"),
+        }
+    }
+}
+
+impl std::error::Error for AdmitError {}
+
+/// A job found the graph failed when it acquired the lock, and did not run.
+///
+/// Also returned when a job races with a worker panic: the panicking worker
+/// marks the graph failed before it releases the lock, so every job that
+/// acquires the lock afterwards is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphUnavailable;
+
+impl std::fmt::Display for GraphUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("graph has failed")
+    }
+}
+
+impl std::error::Error for GraphUnavailable {}
+
+/// Callbacks around the graph lock acquisition of a job, for timing and test
+/// instrumentation. Every method defaults to doing nothing; `()` implements
+/// the trait.
+///
+/// `lock_released` runs after the lock is released, also when the job
+/// unwinds or is refused, and also if `before_lock` itself unwinds.
+pub trait LockObserver {
+    /// Called immediately before the lock is requested.
+    fn before_lock(&self) {}
+    /// Called immediately after the lock is acquired.
+    fn lock_acquired(&self) {}
+    /// Called after the lock is released.
+    fn lock_released(&self) {}
+}
+
+impl LockObserver for () {}
+
+pub(crate) const LOADING: u8 = 0;
+pub(crate) const ACTIVE: u8 = 1;
+pub(crate) const DELETING: u8 = 2;
+
+/// The state under the graph lock.
+pub(crate) struct Slot<S> {
+    /// Set by a writer before its work and cleared only when the work
+    /// returns, while still holding the lock: a writer that unwinds leaves it
+    /// set, and `parking_lot` does not poison, so this bit is what keeps
+    /// queued jobs away from a half-mutated state.
+    failed: bool,
+    /// `None` while loading and after removal.
+    state: Option<S>,
+}
+
+/// Everything the registry keeps for one graph.
+pub(crate) struct GraphCell<S> {
+    pub(crate) id: GraphId,
+    pub(crate) tenant: TenantId,
+    /// `LOADING`, `ACTIVE` or `DELETING`.
+    pub(crate) lifecycle: AtomicU8,
+    /// Lock-free mirror of a failure, readable without the lock (readiness).
+    /// Once set it is never cleared.
+    failed: AtomicBool,
+    /// See the module documentation.
+    pins: AtomicUsize,
+    /// Set by the one call that removes the graph.
+    finalized: AtomicBool,
+    slot: RwLock<Slot<S>>,
+    lanes: [Arc<Semaphore>; 3],
+    limits: AdmissionLimits,
+    query_limiter: Option<Arc<Semaphore>>,
+    registry: Weak<RegistryInner<S>>,
+    pub(crate) drained: Arc<DrainSignal>,
+}
+
+impl<S> GraphCell<S> {
+    pub(crate) fn new(
+        id: GraphId,
+        tenant: TenantId,
+        limits: AdmissionLimits,
+        registry: Weak<RegistryInner<S>>,
+        state: Option<S>,
+    ) -> Self {
+        Self {
+            id,
+            tenant,
+            lifecycle: AtomicU8::new(if state.is_some() { ACTIVE } else { LOADING }),
+            failed: AtomicBool::new(false),
+            pins: AtomicUsize::new(0),
+            finalized: AtomicBool::new(false),
+            slot: RwLock::new(Slot {
+                failed: false,
+                state,
+            }),
+            lanes: Lane::ALL.map(|lane| Arc::new(Semaphore::new(limits.capacity(lane)))),
+            limits,
+            query_limiter: limits
+                .max_concurrent_queries()
+                .map(|limit| Arc::new(Semaphore::new(limit))),
+            registry,
+            drained: Arc::new(DrainSignal::default()),
+        }
+    }
+
+    fn status(&self) -> GraphStatus {
+        match self.lifecycle.load(Ordering::SeqCst) {
+            LOADING => GraphStatus::Loading,
+            DELETING => GraphStatus::Deleting,
+            _ if self.failed.load(Ordering::Acquire) => GraphStatus::Failed,
+            _ => GraphStatus::Active,
+        }
+    }
+
+    /// Installs the constructed state; fails if deletion began meanwhile.
+    pub(crate) fn install(&self, state: S) -> bool {
+        self.slot.write().state = Some(state);
+        if self
+            .lifecycle
+            .compare_exchange(LOADING, ACTIVE, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            true
+        } else {
+            // Deleting: drop the state now rather than at removal.
+            drop(self.slot.write().state.take());
+            false
+        }
+    }
+
+    /// Enters `Deleting`. Returns false if it already was. Removes the graph
+    /// at once if nothing pins it.
+    pub(crate) fn begin_deletion(self: &Arc<Self>) -> bool {
+        let first = self.lifecycle.swap(DELETING, Ordering::SeqCst) != DELETING;
+        if self.pins.load(Ordering::SeqCst) == 0 {
+            self.finalize();
+        }
+        first
+    }
+
+    /// Removes the graph once: drops its state, erases its registry entry
+    /// and signals the drain.
+    fn finalize(self: &Arc<Self>) {
+        if self
+            .finalized
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        drop(self.slot.write().state.take());
+        if let Some(registry) = self.registry.upgrade() {
+            registry.remove(self);
+        }
+        self.drained.signal();
+    }
+
+    /// Shared body of every write job.
+    fn run_write<R>(
+        &self,
+        observer: &impl LockObserver,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, GraphUnavailable> {
+        // Declared first so it runs last: after the guard is released.
+        let _released = ReleaseNotice(observer);
+        observer.before_lock();
+        let mut guard = self.slot.write();
+        observer.lock_acquired();
+        if guard.failed || self.failed.load(Ordering::Acquire) {
+            self.failed.store(true, Ordering::Release);
+            return Err(GraphUnavailable);
+        }
+        // Declared after the guard so it drops first: an unwinding writer
+        // publishes the failure before the lock is released.
+        let _marker = PanicMarker(&self.failed);
+        let slot = &mut *guard;
+        let Some(state) = slot.state.as_mut() else {
+            return Err(GraphUnavailable);
+        };
+        slot.failed = true;
+        let result = work(state);
+        slot.failed = false;
+        Ok(result)
+    }
+
+    /// Shared body of every read job. Readers cannot write the `failed` bit
+    /// under a shared guard; the panic marker stores the lock-free flag
+    /// before the guard is released instead, and every job checks both.
+    fn run_read<R>(
+        &self,
+        observer: &impl LockObserver,
+        work: impl FnOnce(&S) -> R,
+    ) -> Result<R, GraphUnavailable> {
+        let _released = ReleaseNotice(observer);
+        observer.before_lock();
+        let guard = self.slot.read();
+        observer.lock_acquired();
+        if guard.failed || self.failed.load(Ordering::Acquire) {
+            self.failed.store(true, Ordering::Release);
+            return Err(GraphUnavailable);
+        }
+        let _marker = PanicMarker(&self.failed);
+        let Some(state) = guard.state.as_ref() else {
+            return Err(GraphUnavailable);
+        };
+        Ok(work(state))
+    }
+}
+
+/// Calls [`LockObserver::lock_released`] when dropped.
+struct ReleaseNotice<'a, O: LockObserver>(&'a O);
+
+impl<O: LockObserver> Drop for ReleaseNotice<'_, O> {
+    fn drop(&mut self) {
+        self.0.lock_released();
+    }
+}
+
+/// Marks the graph failed if dropped while unwinding.
+struct PanicMarker<'a>(&'a AtomicBool);
+
+impl Drop for PanicMarker<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// One pin of a graph; see the module documentation.
+pub(crate) struct Pin<S>(Arc<GraphCell<S>>);
+
+impl<S> Pin<S> {
+    /// Pins a graph found in the registry; `None` if it is being deleted.
+    pub(crate) fn acquire(cell: Arc<GraphCell<S>>) -> Option<Self> {
+        cell.pins.fetch_add(1, Ordering::SeqCst);
+        // Constructed before the check so a failed attempt releases through
+        // the same path (and may complete a removal).
+        let pin = Self(cell);
+        (pin.0.lifecycle.load(Ordering::SeqCst) != DELETING).then_some(pin)
+    }
+
+    /// Pins a graph that is being created (and is not yet visible).
+    pub(crate) fn first(cell: Arc<GraphCell<S>>) -> Self {
+        cell.pins.fetch_add(1, Ordering::SeqCst);
+        Self(cell)
+    }
+
+    pub(crate) fn cell(&self) -> &Arc<GraphCell<S>> {
+        &self.0
+    }
+}
+
+impl<S> Clone for Pin<S> {
+    fn clone(&self) -> Self {
+        self.0.pins.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<S> Drop for Pin<S> {
+    fn drop(&mut self) {
+        if self.0.pins.fetch_sub(1, Ordering::SeqCst) == 1
+            && self.0.lifecycle.load(Ordering::SeqCst) == DELETING
+        {
+            self.0.finalize();
+        }
+    }
+}
+
+/// A pinned graph: while a handle (or a job admitted from it) exists, the
+/// graph is not removed, even after deletion was requested.
+///
+/// Cloning a handle adds a pin. Handles are cheap to clone (one atomic
+/// increment and one reference count) and are `Send` and `Sync` when `S` is.
+pub struct GraphHandle<S> {
+    pin: Pin<S>,
+}
+
+impl<S> Clone for GraphHandle<S> {
+    fn clone(&self) -> Self {
+        Self {
+            pin: self.pin.clone(),
+        }
+    }
+}
+
+impl<S> std::fmt::Debug for GraphHandle<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GraphHandle")
+            .field("id", &self.id())
+            .field("tenant", &self.tenant())
+            .field("status", &self.status())
+            .finish()
+    }
+}
+
+impl<S> GraphHandle<S> {
+    pub(crate) fn from_pin(pin: Pin<S>) -> Self {
+        Self { pin }
+    }
+
+    fn cell(&self) -> &GraphCell<S> {
+        self.pin.cell()
+    }
+
+    /// The graph's identifier.
+    pub fn id(&self) -> &GraphId {
+        &self.cell().id
+    }
+
+    /// The tenant that owns the graph.
+    pub fn tenant(&self) -> &TenantId {
+        &self.cell().tenant
+    }
+
+    /// The graph's admission limits.
+    pub fn limits(&self) -> AdmissionLimits {
+        self.cell().limits
+    }
+
+    /// The current lifecycle status. Lock-free.
+    pub fn status(&self) -> GraphStatus {
+        self.cell().status()
+    }
+
+    /// Whether a worker panicked on this graph (or [`Self::fail`] was
+    /// called). Lock-free; once true it stays true.
+    pub fn is_failed(&self) -> bool {
+        self.cell().failed.load(Ordering::Acquire)
+    }
+
+    /// Marks the graph failed: every later job is refused with
+    /// [`GraphUnavailable`] and admission answers [`AdmitError::Unavailable`].
+    ///
+    /// The runtime calls this itself when a job panics while holding the
+    /// lock. An embedder calls it when it loses a worker of this graph in a
+    /// way the runtime cannot see, for example a panic outside the lock in
+    /// work that belongs to the graph.
+    pub fn fail(&self) {
+        self.cell().failed.store(true, Ordering::Release);
+    }
+
+    /// Permits of `lane` currently held and the lane's limit, as
+    /// `(held, capacity)`. Lock-free. A held permit belongs to a job admitted
+    /// and not yet finished (or dropped unrun).
+    pub fn lane_occupancy(&self, lane: Lane) -> (usize, usize) {
+        let capacity = self.cell().limits.capacity(lane);
+        let available = self.cell().lanes[lane.index()].available_permits();
+        (capacity.saturating_sub(available), capacity)
+    }
+
+    fn check_lifecycle(&self) -> Result<(), AdmitError> {
+        match self.cell().lifecycle.load(Ordering::SeqCst) {
+            LOADING => Err(AdmitError::Loading),
+            DELETING => Err(AdmitError::Deleting),
+            _ => Ok(()),
+        }
+    }
+
+    /// Admits one job on `lane`. Never waits: either a permit is taken at
+    /// once or the job is refused.
+    ///
+    /// Checks, in order: deletion, loading, failure, lane permits. The
+    /// returned [`Admitted`] owns the permit and a pin; move it into the
+    /// worker, so that the permit stays taken and the graph stays pinned
+    /// until the worker ends, whatever happens to the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`AdmitError::Deleting`], [`AdmitError::Loading`],
+    /// [`AdmitError::Unavailable`] or [`AdmitError::Busy`].
+    pub fn admit(&self, lane: Lane) -> Result<Admitted<S>, AdmitError> {
+        self.check_lifecycle()?;
+        if self.is_failed() {
+            return Err(AdmitError::Unavailable);
+        }
+        let permit = Arc::clone(&self.cell().lanes[lane.index()])
+            .try_acquire_owned()
+            .map_err(|_| AdmitError::Busy(lane))?;
+        Ok(Admitted {
+            pin: self.pin.clone(),
+            _lane: Some(permit),
+            query: None,
+        })
+    }
+
+    /// Admits the job of an import, which holds the process's import permit
+    /// instead of a lane permit.
+    ///
+    /// Checks deletion and loading only: an import reads and validates its
+    /// body before it takes the graph lock, and a failed graph is reported
+    /// when the lock is taken ([`Job::write`]), as for every other job.
+    ///
+    /// # Errors
+    ///
+    /// [`AdmitError::Deleting`] or [`AdmitError::Loading`].
+    pub fn admit_import(&self, _permit: &ImportPermit) -> Result<Admitted<S>, AdmitError> {
+        self.check_lifecycle()?;
+        Ok(Admitted {
+            pin: self.pin.clone(),
+            _lane: None,
+            query: None,
+        })
+    }
+
+    /// Runs `work` under the exclusive lock on the calling thread, without
+    /// admission, with the same fail-stop rule as [`Job::write`].
+    ///
+    /// Blocks while the lock is held by others: never call it on an async
+    /// executor thread. Intended for maintenance outside the request path
+    /// (tests, diagnostics).
+    ///
+    /// # Errors
+    ///
+    /// [`GraphUnavailable`] if the graph has failed or holds no state
+    /// (loading or removed).
+    pub fn write_now<R>(&self, work: impl FnOnce(&mut S) -> R) -> Result<R, GraphUnavailable> {
+        self.cell().run_write(&(), work)
+    }
+
+    /// Runs `work` under the shared lock on the calling thread, without
+    /// admission; see [`Self::write_now`].
+    ///
+    /// # Errors
+    ///
+    /// [`GraphUnavailable`] as for [`Self::write_now`].
+    pub fn read_now<R>(&self, work: impl FnOnce(&S) -> R) -> Result<R, GraphUnavailable> {
+        self.cell().run_read(&(), work)
+    }
+}
+
+/// Testing-only access. **Unsupported**: exists only with the
+/// `test-support` feature, for the server's unit tests of lock-level
+/// behavior, and may change at any time.
+#[cfg(feature = "test-support")]
+impl<S> GraphHandle<S> {
+    /// Locks the graph exclusively, bypassing admission and the fail-stop
+    /// check. Panics if the graph holds no state.
+    pub fn raw_write(&self) -> impl std::ops::DerefMut<Target = S> + '_ {
+        parking_lot::RwLockWriteGuard::map(self.cell().slot.write(), |slot| {
+            slot.state.as_mut().expect("graph holds state")
+        })
+    }
+
+    /// Locks the graph shared, bypassing admission and the fail-stop check.
+    /// Panics if the graph holds no state.
+    pub fn raw_read(&self) -> impl std::ops::Deref<Target = S> + '_ {
+        parking_lot::RwLockReadGuard::map(self.cell().slot.read(), |slot| {
+            slot.state.as_ref().expect("graph holds state")
+        })
+    }
+
+    /// [`Self::raw_write`] without waiting; `None` if the lock is held.
+    pub fn try_raw_write(&self) -> Option<impl std::ops::DerefMut<Target = S> + '_> {
+        self.cell().slot.try_write().map(|guard| {
+            parking_lot::RwLockWriteGuard::map(guard, |slot| {
+                slot.state.as_mut().expect("graph holds state")
+            })
+        })
+    }
+
+    /// [`Self::raw_read`] without waiting; `None` if a writer holds or
+    /// claims the lock.
+    pub fn try_raw_read(&self) -> Option<impl std::ops::Deref<Target = S> + '_> {
+        self.cell().slot.try_read().map(|guard| {
+            parking_lot::RwLockReadGuard::map(guard, |slot| {
+                slot.state.as_ref().expect("graph holds state")
+            })
+        })
+    }
+
+    /// Sets the failure mark under the lock only, as a writer that unwound
+    /// would, without the lock-free flag: admission still succeeds and the
+    /// next job is refused when it takes the lock.
+    pub fn set_failure_mark_for_test(&self) {
+        self.cell().slot.write().failed = true;
+    }
+
+    /// The semaphore of `lane`.
+    pub fn lane_semaphore_for_test(&self, lane: Lane) -> &Arc<Semaphore> {
+        &self.cell().lanes[lane.index()]
+    }
+
+    /// The query limiter's semaphore, if configured.
+    pub fn query_limiter_for_test(&self) -> Option<&Arc<Semaphore>> {
+        self.cell().query_limiter.as_ref()
+    }
+}
+
+/// An admitted job that has not started yet.
+///
+/// Owns its lane permit (or rides on an import permit) and a pin of the
+/// graph. Dropping it unrun releases both; nothing ran.
+#[must_use = "an admitted job holds a permit until it is started or dropped"]
+pub struct Admitted<S> {
+    pin: Pin<S>,
+    _lane: Option<OwnedSemaphorePermit>,
+    query: Option<OwnedSemaphorePermit>,
+}
+
+impl<S> std::fmt::Debug for Admitted<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admitted")
+            .field("graph", &self.pin.cell().id)
+            .field("query_slot", &self.query.is_some())
+            .finish()
+    }
+}
+
+impl<S> Admitted<S> {
+    /// Whether the graph has a query limiter.
+    pub fn has_query_limiter(&self) -> bool {
+        self.pin.cell().query_limiter.is_some()
+    }
+
+    /// Waits for a slot of the graph's query limiter, if it has one; returns
+    /// at once otherwise or if a slot is already held. Call it for all-query
+    /// jobs only. The slot is held until the job ends. Cancel-safe: if the
+    /// future is dropped, no slot is taken.
+    pub async fn acquire_query_slot(&mut self) {
+        if self.query.is_some() {
+            return;
+        }
+        if let Some(limiter) = &self.pin.cell().query_limiter {
+            // The limiter is never closed, so `acquire_owned` cannot fail.
+            self.query = Arc::clone(limiter).acquire_owned().await.ok();
+        }
+    }
+
+    /// Starts the job, returning the [`Job`] that runs it.
+    ///
+    /// Await it on the async side, then move the job into the worker.
+    pub async fn start(self) -> Job<S> {
+        Job { admitted: self }
+    }
+}
+
+/// A started job: runs under the graph lock, on the calling thread.
+///
+/// Holds every permit and the pin of its admission until it is dropped, so
+/// the worker keeps them for as long as it runs, including work it does
+/// after releasing the lock. One admission normally runs one critical
+/// section; a job may call [`Job::write`] or [`Job::read`] more than once
+/// (for example to read, work off-lock, then publish), each call taking the
+/// lock anew.
+#[must_use = "a job holds its permits until it is dropped"]
+pub struct Job<S> {
+    admitted: Admitted<S>,
+}
+
+impl<S> std::fmt::Debug for Job<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job")
+            .field("graph", &self.admitted.pin.cell().id)
+            .finish()
+    }
+}
+
+impl<S> Job<S> {
+    /// Runs `work` under the exclusive graph lock. Blocking: run it on a
+    /// worker thread, not on an async executor thread.
+    ///
+    /// If the graph has failed when the lock is acquired, `work` does not
+    /// run. If `work` panics, the graph becomes [`GraphStatus::Failed`]
+    /// before the lock is released, so no later job observes the state it
+    /// left; the panic continues to unwind.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphUnavailable`] if the graph has failed.
+    pub fn write<R>(
+        &self,
+        observer: &impl LockObserver,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, GraphUnavailable> {
+        self.admitted.pin.cell().run_write(observer, work)
+    }
+
+    /// Runs `work` under the shared graph lock, in parallel with other
+    /// readers; see [`Self::write`]. A reader that panics also fails the
+    /// graph: readers already holding the shared lock finish, every later
+    /// job is refused.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphUnavailable`] if the graph has failed.
+    pub fn read<R>(
+        &self,
+        observer: &impl LockObserver,
+        work: impl FnOnce(&S) -> R,
+    ) -> Result<R, GraphUnavailable> {
+        self.admitted.pin.cell().run_read(observer, work)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reader's panic marker is declared after its shared guard, so it
+    /// drops (and stores the failure) before the guard releases the lock:
+    /// every job that acquires the lock afterwards sees the failure. Moved
+    /// from the server's `reader_panic_marker_stores_before_the_guard_releases`.
+    #[test]
+    fn reader_panic_marker_stores_before_the_guard_releases() {
+        struct ReleaseProbe<'a> {
+            failed: &'a AtomicBool,
+            seen_at_release: &'a AtomicBool,
+        }
+        impl Drop for ReleaseProbe<'_> {
+            fn drop(&mut self) {
+                let seen = self.failed.load(Ordering::Acquire);
+                self.seen_at_release.store(seen, Ordering::Release);
+            }
+        }
+        let failed = AtomicBool::new(false);
+        let seen_at_release = AtomicBool::new(false);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // Same declaration order as `GraphCell::run_read`.
+            let _guard = ReleaseProbe {
+                failed: &failed,
+                seen_at_release: &seen_at_release,
+            };
+            let _marker = PanicMarker(&failed);
+            panic!("reader panic");
+        }));
+        assert!(unwound.is_err());
+        assert!(seen_at_release.load(Ordering::Acquire));
+
+        // Normal completion leaves the graph available.
+        let failed = AtomicBool::new(false);
+        drop(PanicMarker(&failed));
+        assert!(!failed.load(Ordering::Acquire));
+    }
+}
