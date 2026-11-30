@@ -42,6 +42,7 @@ pub knotrel_runtime::AdmitError::Busy(knotrel_runtime::Lane)
 pub knotrel_runtime::AdmitError::Busy::0: knotrel_runtime::Lane
 pub knotrel_runtime::AdmitError::Deleting
 pub knotrel_runtime::AdmitError::Loading
+pub knotrel_runtime::AdmitError::TenantQuota
 pub knotrel_runtime::AdmitError::Unavailable
 pub struct knotrel_runtime::Admitted<S> { /* private fields */ }
 impl<S> core::fmt::Debug for knotrel_runtime::Admitted<S>
@@ -75,6 +76,7 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CreateError
 pub knotrel_runtime::CreateError::DefaultExists
 pub knotrel_runtime::CreateError::Id(knotrel_runtime::IdError)
 pub knotrel_runtime::CreateError::Id::0: knotrel_runtime::IdError
+pub knotrel_runtime::CreateError::TenantQuota
 #[non_exhaustive] pub enum knotrel_runtime::DeleteError
 impl core::clone::Clone for knotrel_runtime::DeleteError
 impl core::clone::TrivialClone for knotrel_runtime::DeleteError
@@ -326,6 +328,7 @@ impl core::marker::UnsafeUnpin for knotrel_runtime::LimitError
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::LimitError
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::LimitError
 pub knotrel_runtime::LimitError::TooManyPermits
+pub knotrel_runtime::LimitError::ZeroExecutingQuota
 pub knotrel_runtime::LimitError::ZeroQueryLimit
 pub struct knotrel_runtime::LoadingGraph<S> { /* private fields */ }
 impl<S> core::fmt::Debug for knotrel_runtime::LoadingGraph<S>
@@ -384,6 +387,7 @@ pub fn knotrel_runtime::Runtime::graph_count(&self) -> usize
 pub fn knotrel_runtime::Runtime::import_occupancy(&self) -> (usize, usize)
 pub fn knotrel_runtime::Runtime::list(&self, tenant: &knotrel_runtime::TenantId) -> alloc::vec::Vec<knotrel_runtime::GraphId>
 pub fn knotrel_runtime::Runtime::new(config: knotrel_runtime::RuntimeConfig) -> Self
+pub fn knotrel_runtime::Runtime::tenant_usage(&self, tenant: &knotrel_runtime::TenantId) -> core::option::Option<knotrel_runtime::TenantUsage>
 pub fn knotrel_runtime::Runtime::try_acquire_import(&self) -> core::result::Result<knotrel_runtime::ImportPermit, knotrel_runtime::ImportBusy>
 pub struct knotrel_runtime::RuntimeConfig { /* private fields */ }
 impl core::clone::Clone for knotrel_runtime::RuntimeConfig
@@ -403,7 +407,9 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RuntimeConfig
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RuntimeConfig
 pub const knotrel_runtime::RuntimeConfig::DEFAULT_DELETION_DRAIN_DEADLINE: core::time::Duration
 pub fn knotrel_runtime::RuntimeConfig::deletion_drain_deadline(&self) -> core::time::Duration
+pub fn knotrel_runtime::RuntimeConfig::tenant_quotas(&self) -> knotrel_runtime::TenantQuotas
 pub fn knotrel_runtime::RuntimeConfig::with_deletion_drain_deadline(self, deadline: core::time::Duration) -> Self
+pub fn knotrel_runtime::RuntimeConfig::with_tenant_quotas(self, quotas: knotrel_runtime::TenantQuotas) -> Self
 pub struct knotrel_runtime::TenantId(_);
 impl core::clone::Clone for knotrel_runtime::TenantId
 impl core::cmp::Eq for knotrel_runtime::TenantId
@@ -423,3 +429,44 @@ pub fn knotrel_runtime::TenantId::is_local_default(&self) -> bool
 pub fn knotrel_runtime::TenantId::local_default() -> Self
 pub fn knotrel_runtime::TenantId::name(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::TenantId::new(name: impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, knotrel_runtime::IdError>
+pub struct knotrel_runtime::TenantQuotas { /* private fields */ }
+impl core::clone::Clone for knotrel_runtime::TenantQuotas
+impl core::clone::TrivialClone for knotrel_runtime::TenantQuotas
+impl core::cmp::Eq for knotrel_runtime::TenantQuotas
+impl core::cmp::PartialEq for knotrel_runtime::TenantQuotas
+impl core::default::Default for knotrel_runtime::TenantQuotas
+impl core::fmt::Debug for knotrel_runtime::TenantQuotas
+impl core::marker::Copy for knotrel_runtime::TenantQuotas
+impl core::marker::Freeze for knotrel_runtime::TenantQuotas
+impl core::marker::Send for knotrel_runtime::TenantQuotas
+impl core::marker::StructuralPartialEq for knotrel_runtime::TenantQuotas
+impl core::marker::Sync for knotrel_runtime::TenantQuotas
+impl core::marker::Unpin for knotrel_runtime::TenantQuotas
+impl core::marker::UnsafeUnpin for knotrel_runtime::TenantQuotas
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::TenantQuotas
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::TenantQuotas
+pub const knotrel_runtime::TenantQuotas::DEFAULT_MAX_GRAPHS: usize = 16
+pub const knotrel_runtime::TenantQuotas::DEFAULT_MAX_PENDING_JOBS: usize = 64
+pub fn knotrel_runtime::TenantQuotas::max_executing_jobs(&self) -> usize
+pub fn knotrel_runtime::TenantQuotas::max_graphs(&self) -> usize
+pub fn knotrel_runtime::TenantQuotas::max_pending_jobs(&self) -> usize
+pub fn knotrel_runtime::TenantQuotas::new(max_graphs: usize, max_pending_jobs: usize, max_executing_jobs: usize) -> core::result::Result<Self, knotrel_runtime::LimitError>
+pub struct knotrel_runtime::TenantUsage
+impl core::clone::Clone for knotrel_runtime::TenantUsage
+impl core::clone::TrivialClone for knotrel_runtime::TenantUsage
+impl core::cmp::Eq for knotrel_runtime::TenantUsage
+impl core::cmp::PartialEq for knotrel_runtime::TenantUsage
+impl core::fmt::Debug for knotrel_runtime::TenantUsage
+impl core::marker::Copy for knotrel_runtime::TenantUsage
+impl core::marker::Freeze for knotrel_runtime::TenantUsage
+impl core::marker::Send for knotrel_runtime::TenantUsage
+impl core::marker::StructuralPartialEq for knotrel_runtime::TenantUsage
+impl core::marker::Sync for knotrel_runtime::TenantUsage
+impl core::marker::Unpin for knotrel_runtime::TenantUsage
+impl core::marker::UnsafeUnpin for knotrel_runtime::TenantUsage
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::TenantUsage
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::TenantUsage
+pub knotrel_runtime::TenantUsage::executing_jobs: usize
+pub knotrel_runtime::TenantUsage::graphs: usize
+pub knotrel_runtime::TenantUsage::pending_jobs: usize
+pub knotrel_runtime::TenantUsage::quotas: knotrel_runtime::TenantQuotas

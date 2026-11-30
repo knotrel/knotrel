@@ -11,6 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::deletion::Deletion;
 use crate::graph::{AdmissionLimits, DELETING, GraphCell, GraphHandle, Pin};
 use crate::id::{GraphId, IdError, TenantId};
+use crate::tenant::{TenantAccount, TenantQuotas, TenantUsage};
 
 /// Process-wide settings of a [`Runtime`].
 ///
@@ -26,6 +27,7 @@ use crate::id::{GraphId, IdError, TenantId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuntimeConfig {
     deletion_drain_deadline: Duration,
+    tenant_quotas: TenantQuotas,
 }
 
 impl RuntimeConfig {
@@ -46,12 +48,26 @@ impl RuntimeConfig {
     pub fn deletion_drain_deadline(&self) -> Duration {
         self.deletion_drain_deadline
     }
+
+    /// Sets the quotas of every named tenant (the local default tenant has
+    /// none).
+    pub fn with_tenant_quotas(mut self, quotas: TenantQuotas) -> Self {
+        self.tenant_quotas = quotas;
+        self
+    }
+
+    /// The quotas of every named tenant.
+    pub fn tenant_quotas(&self) -> TenantQuotas {
+        self.tenant_quotas
+    }
 }
 
 impl Default for RuntimeConfig {
+    /// The default drain deadline and [`TenantQuotas::default`].
     fn default() -> Self {
         Self {
             deletion_drain_deadline: Self::DEFAULT_DELETION_DRAIN_DEADLINE,
+            tenant_quotas: TenantQuotas::default(),
         }
     }
 }
@@ -64,6 +80,9 @@ pub enum CreateError {
     DefaultExists,
     /// No graph identifier could be generated.
     Id(IdError),
+    /// The tenant already has its quota of graphs (graphs being deleted
+    /// count until they are removed).
+    TenantQuota,
 }
 
 impl std::fmt::Display for CreateError {
@@ -71,6 +90,7 @@ impl std::fmt::Display for CreateError {
         match self {
             Self::DefaultExists => f.write_str("the default graph already exists"),
             Self::Id(error) => write!(f, "cannot create graph: {error}"),
+            Self::TenantQuota => f.write_str("tenant graph quota reached"),
         }
     }
 }
@@ -210,24 +230,43 @@ impl<S> Drop for LoadingGraph<S> {
     }
 }
 
+/// The registry's maps, under one lock so that a graph and its tenant's
+/// graph count change together.
+struct RegistryState<S> {
+    graphs: HashMap<GraphId, Arc<GraphCell<S>>>,
+    /// Accounts of named tenants that have at least one registered graph.
+    tenants: HashMap<TenantId, Arc<TenantAccount>>,
+}
+
 pub(crate) struct RegistryInner<S> {
-    graphs: RwLock<HashMap<GraphId, Arc<GraphCell<S>>>>,
+    state: RwLock<RegistryState<S>>,
     import: Arc<Semaphore>,
     config: RuntimeConfig,
 }
 
 impl<S> RegistryInner<S> {
-    /// Erases `cell`'s entry. Called once per cell (`finalize`), and an
-    /// identifier is never reused, so the entry under `cell.id` is `cell`.
+    /// Erases `cell`'s entry, and its tenant's account with its last graph.
+    /// Called once per cell (`finalize`), and an identifier is never reused,
+    /// so the entry under `cell.id` is `cell`. An account is registered from
+    /// its tenant's first graph until its last one is removed, so the
+    /// registered account of `cell.tenant` is `cell`'s.
     pub(crate) fn remove(&self, cell: &Arc<GraphCell<S>>) {
-        let removed = self.graphs.write().remove(&cell.id);
+        let mut state = self.state.write();
+        let removed = state.graphs.remove(&cell.id);
         debug_assert!(removed.is_some_and(|registered| Arc::ptr_eq(&registered, cell)));
+        if let Some(account) = cell.account()
+            && account.remove_graph() == 0
+        {
+            let removed = state.tenants.remove(&cell.tenant);
+            debug_assert!(removed.is_some_and(|registered| Arc::ptr_eq(&registered, account)));
+        }
     }
 
     /// The registered cell, if `tenant` owns it.
     fn find(&self, tenant: &TenantId, id: &GraphId) -> Option<Arc<GraphCell<S>>> {
-        self.graphs
+        self.state
             .read()
+            .graphs
             .get(id)
             .filter(|cell| cell.tenant == *tenant)
             .cloned()
@@ -292,6 +331,7 @@ impl<S> std::fmt::Debug for Runtime<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Runtime")
             .field("graphs", &self.graph_count())
+            .field("tenants", &self.inner.state.read().tenants.len())
             .field("config", &self.inner.config)
             .finish()
     }
@@ -305,7 +345,10 @@ impl<S> Runtime<S> {
     pub fn new(config: RuntimeConfig) -> Self {
         Self {
             inner: Arc::new(RegistryInner {
-                graphs: RwLock::new(HashMap::new()),
+                state: RwLock::new(RegistryState {
+                    graphs: HashMap::new(),
+                    tenants: HashMap::new(),
+                }),
                 import: Arc::new(Semaphore::new(Self::IMPORT_PERMITS)),
                 config,
             }),
@@ -320,7 +363,18 @@ impl<S> Runtime<S> {
     /// Registered graphs, including loading graphs and graphs being deleted
     /// that are still pinned.
     pub fn graph_count(&self) -> usize {
-        self.inner.graphs.read().len()
+        self.inner.state.read().graphs.len()
+    }
+
+    /// `tenant`'s usage against its quotas, or `None` for the local default
+    /// tenant (no quotas) and for a tenant without registered graphs.
+    pub fn tenant_usage(&self, tenant: &TenantId) -> Option<TenantUsage> {
+        self.inner
+            .state
+            .read()
+            .tenants
+            .get(tenant)
+            .map(|account| account.usage())
     }
 
     /// Takes the process's import permit without waiting.
@@ -344,29 +398,48 @@ impl<S> Runtime<S> {
         )
     }
 
-    /// Inserts a new cell, active if `state` is given, loading otherwise,
-    /// and returns its first pin; `None` if `id` is taken.
-    fn register(
+    /// Inserts a new cell under `id`, active if `state` is given, loading
+    /// otherwise, and returns its first pin. Checks and counts the tenant's
+    /// graph quota under the same lock. `Ok(None)` if `id` is taken.
+    fn insert(
         &self,
+        registry: &mut RegistryState<S>,
         id: GraphId,
-        tenant: TenantId,
+        tenant: &TenantId,
         limits: AdmissionLimits,
-        state: Option<S>,
-    ) -> Option<Pin<S>> {
-        let mut graphs = self.inner.graphs.write();
-        if graphs.contains_key(&id) {
-            return None;
+        state: &mut Option<S>,
+    ) -> Result<Option<Pin<S>>, CreateError> {
+        if registry.graphs.contains_key(&id) {
+            return Ok(None);
         }
+        let account = if tenant.is_local_default() {
+            None
+        } else {
+            let quotas = self.inner.config.tenant_quotas;
+            let account = registry
+                .tenants
+                .entry(tenant.clone())
+                .or_insert_with(|| Arc::new(TenantAccount::new(quotas)));
+            if !account.try_add_graph() {
+                // An account created just now for a zero quota holds no graph.
+                if account.usage().graphs == 0 {
+                    registry.tenants.remove(tenant);
+                }
+                return Err(CreateError::TenantQuota);
+            }
+            Some(Arc::clone(account))
+        };
         let cell = Arc::new(GraphCell::new(
             id.clone(),
-            tenant,
+            tenant.clone(),
             limits,
             Arc::downgrade(&self.inner),
-            state,
+            state.take(),
+            account,
         ));
         let pin = Pin::first(Arc::clone(&cell));
-        graphs.insert(id, cell);
-        Some(pin)
+        registry.graphs.insert(id, cell);
+        Ok(Some(pin))
     }
 
     /// Registers under a fresh identifier, retrying on the (not expected)
@@ -379,20 +452,10 @@ impl<S> Runtime<S> {
     ) -> Result<Pin<S>, CreateError> {
         loop {
             let id = GraphId::generate().map_err(CreateError::Id)?;
-            let mut graphs = self.inner.graphs.write();
-            if graphs.contains_key(&id) {
-                continue;
+            let mut registry = self.inner.state.write();
+            if let Some(pin) = self.insert(&mut registry, id, tenant, limits, &mut state)? {
+                return Ok(pin);
             }
-            let cell = Arc::new(GraphCell::new(
-                id.clone(),
-                tenant.clone(),
-                limits,
-                Arc::downgrade(&self.inner),
-                state.take(),
-            ));
-            let pin = Pin::first(Arc::clone(&cell));
-            graphs.insert(id, cell);
-            return Ok(pin);
         }
     }
 
@@ -402,7 +465,9 @@ impl<S> Runtime<S> {
     ///
     /// # Errors
     ///
-    /// [`CreateError::Id`] if no identifier could be generated.
+    /// [`CreateError::Id`] if no identifier could be generated;
+    /// [`CreateError::TenantQuota`] if `tenant` already has its quota of
+    /// graphs.
     pub fn create_loading(
         &self,
         tenant: &TenantId,
@@ -441,12 +506,14 @@ impl<S> Runtime<S> {
         limits: AdmissionLimits,
         state: S,
     ) -> Result<GraphHandle<S>, CreateError> {
-        self.register(
+        let mut registry = self.inner.state.write();
+        self.insert(
+            &mut registry,
             GraphId::default_graph(),
-            TenantId::local_default(),
+            &TenantId::local_default(),
             limits,
-            Some(state),
-        )
+            &mut Some(state),
+        )?
         .map(GraphHandle::from_pin)
         .ok_or(CreateError::DefaultExists)
     }
@@ -477,8 +544,9 @@ impl<S> Runtime<S> {
     pub fn list(&self, tenant: &TenantId) -> Vec<GraphId> {
         let mut ids: Vec<GraphId> = self
             .inner
-            .graphs
+            .state
             .read()
+            .graphs
             .values()
             .filter(|cell| {
                 cell.tenant == *tenant && cell.lifecycle.load(Ordering::SeqCst) != DELETING

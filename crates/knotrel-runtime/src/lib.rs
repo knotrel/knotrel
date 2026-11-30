@@ -27,6 +27,9 @@
 //!   deadline.
 //! - The process-wide import permit ([`Runtime::try_acquire_import`]) does
 //!   not multiply with the number of graphs.
+//! - Each named tenant has [`TenantQuotas`] over the total of its graphs:
+//!   graphs, pending jobs (refused when full) and executing jobs (waited
+//!   for). The internal local default tenant has none.
 //!
 //! The runtime spawns no thread and does not depend on an executor: jobs are
 //! synchronous closures run on the caller's thread ([`Job::write`],
@@ -64,6 +67,7 @@ mod deletion;
 mod graph;
 mod id;
 mod registry;
+mod tenant;
 
 pub use deletion::{Deletion, DrainOutcome};
 pub use graph::{
@@ -75,6 +79,7 @@ pub use registry::{
     CreateError, DeleteError, DeletedWhileLoading, ImportBusy, ImportPermit, LoadingGraph,
     LookupError, Runtime, RuntimeConfig,
 };
+pub use tenant::{TenantQuotas, TenantUsage};
 
 /// Invalid [`AdmissionLimits`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +89,8 @@ pub enum LimitError {
     TooManyPermits,
     /// A query limiter of zero slots, which would block every query.
     ZeroQueryLimit,
+    /// A tenant quota of zero executing jobs, which would block every job.
+    ZeroExecutingQuota,
 }
 
 impl std::fmt::Display for LimitError {
@@ -91,6 +98,7 @@ impl std::fmt::Display for LimitError {
         f.write_str(match self {
             Self::TooManyPermits => "admission limit exceeds the maximum number of permits",
             Self::ZeroQueryLimit => "query limiter needs at least one slot",
+            Self::ZeroExecutingQuota => "executing-job quota needs at least one slot",
         })
     }
 }

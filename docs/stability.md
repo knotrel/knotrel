@@ -187,6 +187,7 @@ decision recorded on this page.
 | `AdmissionLimits`, `Lane`, `LimitError` | Experimental | Per-graph lanes and query limiter (decision Q4) |
 | `GraphStatus`, `AdmitError`, `GraphUnavailable`, `CreateError`, `LookupError`, `DeleteError`, `DeletedWhileLoading`, `ImportBusy`, `ImportPermit` | Experimental | `GraphStatus` and the error enums are `#[non_exhaustive]` |
 | `Deletion`, `DrainOutcome` | Experimental | Deletion drain (30 s default deadline) |
+| `TenantQuotas`, `TenantUsage` | Experimental | Per-tenant quotas over all of a tenant's graphs (decision Q4; defaults 16 graphs, 64 pending jobs, executing jobs = available CPUs, maintainer decision of 2026-11-29 on #156); the local default tenant has none |
 | `GraphHandle::raw_write`, `GraphHandle::raw_read`, `GraphHandle::try_raw_write`, `GraphHandle::try_raw_read`, `GraphHandle::set_failure_mark_for_test`, `GraphHandle::lane_semaphore_for_test`, `GraphHandle::query_limiter_for_test` | Internal | Behind the `test-support` feature: test instrumentation for the server's unit tests, unsupported in production |
 
 ## Planned crates (v1.3.0, unreleased)
