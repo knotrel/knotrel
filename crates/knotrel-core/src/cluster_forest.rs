@@ -280,6 +280,27 @@ impl ClusterForestGraph {
         self.edge_index.contains_key(&Self::key(a, b))
     }
 
+    /// Calls `visit` once per registered vertex, in unspecified order; `O(V)`.
+    pub(crate) fn for_each_node(&self, mut visit: impl FnMut(NodeId)) {
+        self.ids.keys().for_each(|&node| visit(node));
+    }
+
+    /// Calls `visit(low, high)` once per live edge, `low < high`, in
+    /// unspecified order; `O(V + E)` plus one temporary vector indexed by
+    /// node handle (8 bytes per forest node).
+    pub(crate) fn for_each_edge(&self, mut visit: impl FnMut(NodeId, NodeId)) {
+        let nodes = crate::ids_by_index(
+            self.ids
+                .iter()
+                .map(|(&node, &handle)| (node, handle as usize)),
+            self.nodes.len(),
+        );
+        for &(a, b) in self.edge_index.keys() {
+            let (a, b) = (nodes[a as usize], nodes[b as usize]);
+            visit(a.min(b), a.max(b));
+        }
+    }
+
     /// Registered vertices, O(1).
     pub(crate) fn node_count(&self) -> usize {
         self.ids.len()

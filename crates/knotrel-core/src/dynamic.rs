@@ -107,6 +107,24 @@ impl ForestGraph {
         self.edges.contains_key(&(a.min(b), a.max(b)))
     }
 
+    /// Calls `visit` once per registered vertex, in unspecified order; `O(V)`.
+    pub(crate) fn for_each_node(&self, mut visit: impl FnMut(NodeId)) {
+        self.ids.keys().for_each(|&node| visit(node));
+    }
+
+    /// Calls `visit(low, high)` once per edge, `low < high`, in unspecified
+    /// order; `O(V + E)` with one temporary vector of the vertex IDs.
+    pub(crate) fn for_each_edge(&self, mut visit: impl FnMut(NodeId, NodeId)) {
+        let nodes = crate::ids_by_index(
+            self.ids.iter().map(|(&node, &index)| (node, index)),
+            self.non_tree.len(),
+        );
+        for &(a, b) in self.edges.keys() {
+            let (a, b) = (nodes[a], nodes[b]);
+            visit(a.min(b), a.max(b));
+        }
+    }
+
     /// Creates an empty graph in O(1) time.
     #[must_use]
     pub fn new() -> Self {

@@ -30,6 +30,8 @@ pub fn knotrel_core::ConnectivityGraph::cut(&mut self, source: knotrel_core::Nod
 pub fn knotrel_core::ConnectivityGraph::edge_count(&self) -> usize
 pub fn knotrel_core::ConnectivityGraph::enable_neighbor_listing(&mut self) -> bool
 pub fn knotrel_core::ConnectivityGraph::engine(&self) -> knotrel_core::EngineConfig
+pub fn knotrel_core::ConnectivityGraph::for_each_edge(&self, visit: impl core::ops::function::FnMut(knotrel_core::NodeId, knotrel_core::NodeId))
+pub fn knotrel_core::ConnectivityGraph::for_each_node(&self, visit: impl core::ops::function::FnMut(knotrel_core::NodeId))
 pub fn knotrel_core::ConnectivityGraph::limits(&self) -> knotrel_core::GraphLimits
 pub fn knotrel_core::ConnectivityGraph::link(&mut self, source: knotrel_core::NodeId, target: knotrel_core::NodeId) -> core::result::Result<bool, knotrel_core::GraphError>
 pub fn knotrel_core::ConnectivityGraph::new(config: knotrel_core::EngineConfig) -> Self
@@ -357,6 +359,8 @@ pub fn knotrel_core::LifecycleGraph::effective_edge_count(&self) -> usize
 pub fn knotrel_core::LifecycleGraph::enabled_edge_count(&self) -> usize
 pub fn knotrel_core::LifecycleGraph::engine(&self) -> knotrel_core::EngineConfig
 pub fn knotrel_core::LifecycleGraph::engine_vertex_count(&self) -> usize
+pub fn knotrel_core::LifecycleGraph::for_each_edge(&self, visit: impl core::ops::function::FnMut(knotrel_core::EdgeSpec))
+pub fn knotrel_core::LifecycleGraph::for_each_node(&self, visit: impl core::ops::function::FnMut(knotrel_core::NodeSpec))
 pub fn knotrel_core::LifecycleGraph::incident_after(&self, node: knotrel_core::NodeId, after: core::option::Option<knotrel_core::NodeId>) -> core::option::Option<impl core::iter::traits::iterator::Iterator<Item = (knotrel_core::NodeId, knotrel_core::EdgeState)> + '_>
 pub fn knotrel_core::LifecycleGraph::limits(&self) -> knotrel_core::GraphLimits
 pub fn knotrel_core::LifecycleGraph::link(&mut self, source: knotrel_core::NodeId, target: knotrel_core::NodeId) -> core::result::Result<bool, knotrel_core::GraphError>
