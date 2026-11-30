@@ -1980,8 +1980,10 @@ impl Service {
             telemetry,
             snapshots: config.snapshots().cloned(),
         }));
-        if mode == ServerMode::SourceManaged && service.snapshots.is_some() {
-            service.start_restore();
+        if mode == ServerMode::SourceManaged
+            && let Some(dir) = service.snapshots.clone()
+        {
+            service.start_restore(dir);
         }
         service
     }
@@ -2001,13 +2003,11 @@ impl Service {
     /// covers it). The graph is never ready until the feeder's barrier. Without a valid snapshot, or when it cannot be used,
     /// the graph returns to `uninitialized` and the feeder bootstraps as
     /// without snapshots; files are never deleted.
-    fn start_restore(&self) {
-        let Some(dir) = self.snapshots.clone() else {
-            return;
-        };
-        let Ok(permit) = self.runtime.try_acquire_import() else {
-            return;
-        };
+    fn start_restore(&self, dir: Arc<crate::snapshot::SnapshotDir>) {
+        let permit = self
+            .runtime
+            .try_acquire_import()
+            .expect("a new runtime's import permit is free");
         let current = self.published_readiness();
         self.published_readiness.store(
             PublishedReadiness::pack(

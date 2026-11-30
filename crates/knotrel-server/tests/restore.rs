@@ -46,6 +46,9 @@ fn open(base: ServerConfig, dir: &Path) -> ServerConfig {
 }
 
 fn app(config: ServerConfig) -> Router {
+    // Log to the test output, so the restore log events and their fields
+    // are evaluated.
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let lifecycle = Lifecycle::new();
     lifecycle.mark_ready();
     router_with_lifecycle(config, lifecycle)
@@ -502,5 +505,69 @@ fn a_restore_needs_no_async_runtime_to_start() {
     let stats = runtime.block_on(settled_stats(&router));
     assert_eq!(stats["sync_status"], "uninitialized");
     drop(router);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn flags_and_the_inspection_index_are_restored_with_lifecycle_support() {
+    let dir = temp_dir("lifecycle");
+    {
+        let app = app(config(EngineConfig::ClusterForest, true, &dir));
+        settled_stats(&app).await;
+        let instance = instance(&app).await;
+        register(&app, &instance).await;
+        let (status, body) = feeder(
+            &app,
+            &instance,
+            "/v1/feeder/import",
+            import_body(
+                &instance,
+                "create_only",
+                json!([{"node": "5", "active": false}]),
+                json!([
+                    {"source": "1", "target": "2", "enabled": false},
+                    {"source": "2", "target": "3"},
+                ]),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, _) = send(
+            &app,
+            Request::post("/v1/snapshots").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let restarted = ServerConfig::new("127.0.0.1:0".parse().unwrap(), EngineConfig::CompactBfs, 8)
+        .unwrap()
+        .with_mode(ServerMode::SourceManaged)
+        .with_topology_lifecycle(true)
+        .unwrap()
+        .with_inspection(true);
+    let app = app(open(restarted, &dir));
+    let stats = settled_stats(&app).await;
+    assert_eq!(stats["generation"], 1, "{stats}");
+    assert_eq!(
+        (stats["node_count"].as_u64(), stats["edge_count"].as_u64()),
+        (Some(4), Some(2))
+    );
+    assert_eq!(stats["active_node_count"], 3);
+    assert_eq!(stats["enabled_edge_count"], 1);
+    assert!(
+        !connected(&app, "1", "2").await,
+        "the disabled edge stays disabled"
+    );
+    assert!(connected(&app, "2", "3").await);
+    let (status, nodes) = get(&app, "/v1/nodes").await;
+    assert_eq!(status, StatusCode::OK, "{nodes}");
+    let ids: Vec<&str> = nodes["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| node["node"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["1", "2", "3", "5"]);
+    drop(app);
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -21,6 +21,10 @@ use knotrel_storage::{
 
 use crate::graph::{ServiceGraph, Topology};
 
+// A restored source position always fits the feeder API: the snapshot format
+// bounds every text by the same 256 bytes.
+const _: () = assert!(knotrel_storage::MAX_TEXT_BYTES <= crate::api::MAX_SOURCE_POSITION_BYTES);
+
 /// The authority token of every snapshot the server takes (ADR 0016): a
 /// snapshot directory is accepted only in source-managed mode.
 const AUTHORITY: &str = "external";
@@ -222,13 +226,6 @@ fn check_compatible(image: &LogicalImage, settings: GraphSettings) -> Result<(),
         || progress.source_position.is_none()
     {
         return Err("it has no source position to resume from".into());
-    }
-    if progress
-        .source_position
-        .as_ref()
-        .is_some_and(|position| position.len() > crate::api::MAX_SOURCE_POSITION_BYTES)
-    {
-        return Err("its source position is longer than the API accepts".into());
     }
     let flagged = image.nodes().iter().any(|node| !node.active)
         || image.edges().iter().any(|edge| !edge.enabled);
@@ -536,6 +533,128 @@ mod tests {
                 },
             ]
         );
+        drop(dir);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    fn image(
+        identity: GraphIdentity,
+        config: GraphConfig,
+        progress: knotrel_storage::SourceProgress,
+    ) -> LogicalImage {
+        LogicalImage::new(
+            identity,
+            config,
+            progress,
+            [NodeRecord {
+                id: 1,
+                active: true,
+            }],
+            [],
+        )
+        .unwrap()
+    }
+
+    fn compatible_parts() -> (GraphIdentity, GraphConfig, knotrel_storage::SourceProgress) {
+        (
+            GraphIdentity {
+                graph_id: "default".into(),
+                ..GraphIdentity::default()
+            },
+            GraphConfig {
+                engine: "hdt".into(),
+                authority: AUTHORITY.into(),
+                persistence: PERSISTENCE.into(),
+                ..GraphConfig::default()
+            },
+            knotrel_storage::SourceProgress {
+                generation: 2,
+                revision: "3".into(),
+                source_id: Some("pg".into()),
+                source_epoch: Some("e".into()),
+                source_position: Some("p".into()),
+                delivery_sequence: 4,
+            },
+        )
+    }
+
+    const SETTINGS: GraphSettings = GraphSettings {
+        engine: EngineConfig::CompactBfs,
+        limits: GraphLimits {
+            max_nodes: None,
+            max_edges: None,
+        },
+        lifecycle: false,
+        inspection: false,
+    };
+
+    #[test]
+    fn only_a_snapshot_of_this_external_graph_at_a_position_is_compatible() {
+        let (identity, config, progress) = compatible_parts();
+        assert_eq!(
+            check_compatible(
+                &image(identity.clone(), config.clone(), progress.clone()),
+                SETTINGS
+            ),
+            Ok(())
+        );
+        let refused = |identity, config, progress| {
+            check_compatible(&image(identity, config, progress), SETTINGS).unwrap_err()
+        };
+        let other_graph = GraphIdentity {
+            graph_id: "g_other".into(),
+            ..identity.clone()
+        };
+        assert!(
+            refused(other_graph, config.clone(), progress.clone())
+                .contains("not the default graph")
+        );
+        let tenant = GraphIdentity {
+            tenant_id: Some("acme".into()),
+            ..identity.clone()
+        };
+        assert!(refused(tenant, config.clone(), progress.clone()).contains("tenant"));
+        let direct = GraphConfig {
+            authority: "direct".into(),
+            ..config.clone()
+        };
+        assert!(refused(identity.clone(), direct, progress.clone()).contains("authority"));
+        let volatile = GraphConfig {
+            persistence: "none".into(),
+            ..config.clone()
+        };
+        assert!(refused(identity.clone(), volatile, progress.clone()).contains("persistence"));
+        let unpositioned = knotrel_storage::SourceProgress {
+            source_position: None,
+            ..progress.clone()
+        };
+        assert!(
+            refused(identity.clone(), config.clone(), unpositioned).contains("no source position")
+        );
+        let first = knotrel_storage::SourceProgress {
+            generation: 0,
+            ..progress.clone()
+        };
+        assert!(refused(identity, config, first).contains("no source position"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_falls_back() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_dir("unreadable");
+        let dir = SnapshotDir::open(path.clone()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let loaded = dir.load(SETTINGS);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        match loaded {
+            Loaded::Fallback(reason) => {
+                assert!(reason.starts_with("cannot list snapshots"), "{reason}")
+            }
+            // A user that ignores permissions (root) lists the empty directory.
+            Loaded::Nothing => {}
+            Loaded::Graph(_) => panic!("an empty directory restores nothing"),
+        }
         drop(dir);
         std::fs::remove_dir_all(&path).unwrap();
     }
