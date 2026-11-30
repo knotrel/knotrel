@@ -2009,14 +2009,12 @@ impl Service {
             .try_acquire_import()
             .expect("a new runtime's import permit is free");
         let current = self.published_readiness();
-        self.published_readiness.store(
-            PublishedReadiness::pack(
-                SyncStatus::Loading,
-                current.seq.wrapping_add(1),
-                current.deadline_millis,
-            ),
-            Ordering::Release,
+        let loading = PublishedReadiness::pack(
+            SyncStatus::Loading,
+            current.seq.wrapping_add(1),
+            current.deadline_millis,
         );
+        self.published_readiness.store(loading, Ordering::Release);
         let settings = crate::snapshot::GraphSettings {
             engine: engine_from_label(self.info.engine),
             limits: knotrel_core::GraphLimits {
@@ -2032,46 +2030,56 @@ impl Service {
         std::thread::Builder::new()
             .name("knotrel-restore".into())
             .spawn(move || {
-                let _permit = permit;
                 let _job_guard = job_guard;
-                service.restore(&dir, settings);
+                service.restore(&dir, settings, permit, loading);
             })
             .expect("cannot start the snapshot restore thread");
     }
 
-    /// Returns the published status from `loading` to `uninitialized`.
-    fn end_loading(&self) {
-        let _ = self
-            .published_readiness
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
-                let current = PublishedReadiness::unpack(word);
-                (current.status == SyncStatus::Loading).then(|| {
-                    PublishedReadiness::pack(
-                        SyncStatus::Uninitialized,
-                        current.seq.wrapping_add(1),
-                        current.deadline_millis,
-                    )
-                })
-            });
+    /// Ends the restore without a graph: releases the import permit, then
+    /// returns the published status from the restore's own `loading` word to
+    /// `uninitialized`. In this order a feeder that sees the end of loading
+    /// can import at once; an import that starts in between publishes its
+    /// own status, which this leaves alone.
+    fn end_loading(&self, permit: knotrel_runtime::ImportPermit, loading: u64) {
+        drop(permit);
+        let current = PublishedReadiness::unpack(loading);
+        let _ = self.published_readiness.compare_exchange(
+            loading,
+            PublishedReadiness::pack(
+                SyncStatus::Uninitialized,
+                current.seq.wrapping_add(1),
+                current.deadline_millis,
+            ),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
     /// The body of the restore thread: load, publish, or fall back.
+    ///
+    /// The restore holds the import permit until the graph is published or
+    /// the restore gives up, and releases it before the end of loading is
+    /// visible.
     fn restore(
         &self,
         dir: &crate::snapshot::SnapshotDir,
         settings: crate::snapshot::GraphSettings,
+        permit: knotrel_runtime::ImportPermit,
+        loading: u64,
     ) {
         use crate::metrics::{SnapshotOperation, SnapshotOutcome};
+        let mut permit = Some(permit);
         let outcome = dir.load(settings).and_then(|loaded| {
             loaded
-                .map(|restored| self.publish_restored(restored))
+                .map(|restored| self.publish_restored(restored, &mut permit))
                 .transpose()
         });
         let telemetry = self.telemetry.as_deref();
         let counted = match outcome {
             Ok(None) => {
                 tracing::info!("no snapshot to restore; waiting for the feeder's import");
-                self.end_loading();
+                self.end_loading(permit.take().expect("held until here"), loading);
                 return;
             }
             Ok(Some(())) => SnapshotOutcome::Success,
@@ -2080,7 +2088,7 @@ impl Service {
                     reason,
                     "snapshot restore failed; falling back to a rebuild by the feeder"
                 );
-                self.end_loading();
+                self.end_loading(permit.take().expect("held until here"), loading);
                 SnapshotOutcome::Fallback
             }
         };
@@ -2091,8 +2099,16 @@ impl Service {
 
     /// Publishes a restored graph under the graph lock like an import
     /// (contract §8.3). The graph is empty with generation 0: the restore
-    /// holds the import permit from construction.
-    fn publish_restored(&self, restored: crate::snapshot::RestoredGraph) -> Result<(), String> {
+    /// holds the import permit from construction. The permit is released
+    /// under the graph lock just before the new status is published, so an
+    /// import that sees it can start at once and still finds the restored
+    /// generation when it takes the lock. On an error the permit stays in
+    /// `permit` for the fallback.
+    fn publish_restored(
+        &self,
+        restored: crate::snapshot::RestoredGraph,
+        permit: &mut Option<knotrel_runtime::ImportPermit>,
+    ) -> Result<(), String> {
         use crate::snapshot::because;
         let crate::snapshot::RestoredGraph {
             graph,
@@ -2114,6 +2130,7 @@ impl Service {
                 state.catchup = None;
                 state.completed_catchup = None;
                 state.restored = Some(snapshot.clone());
+                drop(permit.take());
                 published_atomic.store(state.current_readiness_word(), Ordering::Release);
                 if let Some(telemetry) = telemetry {
                     telemetry.publish_graph_counts(&state.graph);

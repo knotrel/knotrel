@@ -76,7 +76,21 @@ async fn feeder(app: &Router, instance: &str, path: &str, body: Value) -> (Statu
 
 /// Registers a session and imports a small graph at position `pos-0`;
 /// returns the instance ID.
+/// Waits until the startup restore has ended: with a snapshot directory the
+/// graph reads `loading` while the restore holds the import permit, and a
+/// feeder waits (or retries `import_in_progress`) before it imports.
+async fn wait_for_restore(app: &Router) {
+    for _ in 0..500 {
+        if get(app, "/v1/stats").await["sync_status"] != "loading" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the startup restore did not end");
+}
+
 async fn bootstrap(app: &Router) -> String {
+    wait_for_restore(app).await;
     let instance = get(app, "/v1/info").await["instance_id"]
         .as_str()
         .unwrap()

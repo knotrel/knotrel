@@ -571,3 +571,44 @@ async fn flags_and_the_inspection_index_are_restored_with_lifecycle_support() {
     drop(app);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The restore releases the import permit before the end of loading is
+/// visible: a feeder that imports as soon as `/v1/stats` stops reading
+/// `loading` is never refused with `import_in_progress`, whether the
+/// restore found nothing or published a graph.
+#[tokio::test]
+async fn an_import_right_after_loading_ends_is_never_refused() {
+    let restored = temp_dir("permit-restored");
+    first_life(&restored, EngineConfig::CompactBfs).await;
+    for round in 0..30 {
+        let empty = temp_dir(&format!("permit-{round}"));
+        let with_snapshot = round % 2 == 1;
+        let dir = if with_snapshot { &restored } else { &empty };
+        let app = app(config(EngineConfig::CompactBfs, false, dir));
+        settled_stats(&app).await;
+        let instance = instance(&app).await;
+        register(&app, &instance).await;
+        let request = Request::post("/v1/feeder/import")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-knotrel-instance-id", &instance)
+            .header(header::IF_MATCH, "\"1.0.pos-1\"");
+        let (mode, request) = if with_snapshot {
+            ("replace", request)
+        } else {
+            ("create_only", request)
+        };
+        let (status, body) = send(
+            &app,
+            request
+                .body(Body::from(
+                    import_body(&instance, mode, json!(["1"]), json!([])).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "round {round}: {body}");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+    std::fs::remove_dir_all(&restored).unwrap();
+}
