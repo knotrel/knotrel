@@ -182,6 +182,45 @@ fn run_with_watchdog(mut cmd: Command, timeout: Duration) -> WatchdogOutput {
     }
 }
 
+/// Upper bound for a step that only has to *finish* (start the driver, spawn the
+/// server, reach a hook). It detects hangs, it measures nothing: under coverage
+/// instrumentation and with these tests running in parallel, a shared CI runner
+/// has exceeded the former 8 to 10 second bounds without any hang.
+const HANG_BOUND: Duration = Duration::from_secs(60);
+
+/// Waits for a test-hook witness file holding the driver PID and the server PID,
+/// one per line. Fails at once, with the driver's output, if the driver exits
+/// before writing it, and after [`HANG_BOUND`] otherwise.
+fn await_hook_witness(
+    proc: &mut CancellableProcess,
+    witness_file: &Path,
+    hook: &str,
+) -> (u32, u32) {
+    let deadline = std::time::Instant::now() + HANG_BOUND;
+    loop {
+        if let Ok(content) = fs::read_to_string(witness_file) {
+            let mut lines = content.lines().map(|line| line.trim().parse::<u32>().ok());
+            if let (Some(Some(driver)), Some(Some(child))) = (lines.next(), lines.next()) {
+                return (driver, child);
+            }
+        }
+        if proc.has_exited() {
+            let child = proc.child.take().expect("child exists");
+            let output = child.wait_with_output().expect("collect driver output");
+            panic!(
+                "{hook} witness not written: driver exited with {} before reaching the hook\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{hook} witness not written within {HANG_BOUND:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Manages a running child process that can receive asynchronous cancellation signals,
 /// bounded by a strict watchdog that guarantees descendant process cleanup if hung.
 struct CancellableProcess {
@@ -1860,8 +1899,14 @@ fn test_normal_build_ignores_test_hooks_and_does_not_pause() {
 
     // If normal build inspected the hook, it would pause waiting for resume_file (which never exists).
     // Because normal build ignores hooks, it completes promptly.
-    let w_out = run_with_watchdog(cmd, Duration::from_secs(10));
-    assert!(!w_out.timed_out, "Normal build hung on test hook");
+    // A build that honored the hook would wait for `resume_file` forever, so any
+    // finite bound detects it; HANG_BOUND only avoids failing a slow runner.
+    let w_out = run_with_watchdog(cmd, HANG_BOUND);
+    assert!(
+        !w_out.timed_out,
+        "Normal build hung on test hook (killed after {:?})",
+        w_out.elapsed
+    );
     assert!(
         w_out.output.status.success(),
         "Normal build failed: {}",
@@ -1908,29 +1953,13 @@ fn test_regression_cancellation_during_spawn_transition_forces_reap_and_no_orpha
         cancel_witness_file.to_str().unwrap(),
     );
 
-    let proc = CancellableProcess::spawn(cmd, Duration::from_secs(25));
+    // Overall watchdog: reaching the hook, the cancellation witness, the 6 s pause
+    // below and the driver's exit, each with its own bound.
+    let mut proc = CancellableProcess::spawn(cmd, HANG_BOUND * 3);
 
     // 1. Await witness file produced by KNOTREL_TEST_HOOK_POST_SPAWN
-    let deadline = std::time::Instant::now() + Duration::from_secs(8);
-    let mut driver_pid: Option<u32> = None;
-    let mut child_pid: Option<u32> = None;
-    while std::time::Instant::now() < deadline {
-        if let Ok(content) = fs::read_to_string(&witness_file) {
-            let lines: Vec<&str> = content.lines().collect();
-            if lines.len() >= 2 {
-                let d_pid = lines[0].trim().parse::<u32>().ok();
-                let c_pid = lines[1].trim().parse::<u32>().ok();
-                if let (Some(d), Some(c)) = (d_pid, c_pid) {
-                    driver_pid = Some(d);
-                    child_pid = Some(c);
-                    break;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let driver_pid = driver_pid.expect("Spawn transition hook witness driver PID not found");
-    let child_pid = child_pid.expect("Spawn transition hook witness child PID not found");
+    let (driver_pid, child_pid) =
+        await_hook_witness(&mut proc, &witness_file, "KNOTREL_TEST_HOOK_POST_SPAWN");
     cleaner.track(driver_pid);
     cleaner.track(child_pid);
 
@@ -2051,29 +2080,13 @@ fn test_regression_cancellation_during_termination_transition_blocks_exit_until_
         cancel_witness_file.to_str().unwrap(),
     );
 
-    let proc = CancellableProcess::spawn(cmd, Duration::from_secs(25));
+    // Overall watchdog: run 1, reaching the hook, the cancellation witness and the
+    // driver's exit, each with its own bound.
+    let mut proc = CancellableProcess::spawn(cmd, HANG_BOUND * 3);
 
     // 1. Await witness file produced by KNOTREL_TEST_HOOK_TERMINATING at end of run 1 before recovery
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut driver_pid: Option<u32> = None;
-    let mut child_pid: Option<u32> = None;
-    while std::time::Instant::now() < deadline {
-        if let Ok(content) = fs::read_to_string(&witness_file) {
-            let lines: Vec<&str> = content.lines().collect();
-            if lines.len() >= 2 {
-                let d_pid = lines[0].trim().parse::<u32>().ok();
-                let c_pid = lines[1].trim().parse::<u32>().ok();
-                if let (Some(d), Some(c)) = (d_pid, c_pid) {
-                    driver_pid = Some(d);
-                    child_pid = Some(c);
-                    break;
-                }
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let driver_pid = driver_pid.expect("Terminating transition hook witness driver PID not found");
-    let child_pid = child_pid.expect("Terminating transition hook witness child PID not found");
+    let (driver_pid, child_pid) =
+        await_hook_witness(&mut proc, &witness_file, "KNOTREL_TEST_HOOK_TERMINATING");
     cleaner.track(driver_pid);
     cleaner.track(child_pid);
 
