@@ -462,6 +462,73 @@ impl ConnectivityGraph {
             Backend::ClusterForest(graph) => graph.edge_count(),
         }
     }
+
+    /// Calls `visit` once for every registered vertex, isolated ones included,
+    /// in unspecified order.
+    ///
+    /// **Experimental** (new in 1.3): a bulk read for snapshots and exports,
+    /// available on every engine. `O(V)` time; allocates nothing.
+    ///
+    /// ```rust
+    /// use knotrel_core::{ConnectivityGraph, EngineConfig};
+    ///
+    /// let mut graph = ConnectivityGraph::new(EngineConfig::Hdt);
+    /// graph.link(1, 2)?;
+    /// graph.add_node(7)?;
+    /// let mut nodes = Vec::new();
+    /// graph.for_each_node(|node| nodes.push(node));
+    /// nodes.sort_unstable();
+    /// assert_eq!(nodes, [1, 2, 7]);
+    /// # Ok::<(), knotrel_core::GraphError>(())
+    /// ```
+    pub fn for_each_node(&self, visit: impl FnMut(NodeId)) {
+        match &self.backend {
+            Backend::Compact(graph) => graph.for_each_node(visit),
+            Backend::EulerTour(graph) => graph.ids.keys().copied().for_each(visit),
+            Backend::Hdt(graph) => graph.ids.keys().copied().for_each(visit),
+            Backend::ClusterForest(graph) => graph.for_each_node(visit),
+        }
+    }
+
+    /// Calls `visit(low, high)` once for every undirected edge, with
+    /// `low < high`, in unspecified order.
+    ///
+    /// **Experimental** (new in 1.3): a bulk read for snapshots and exports,
+    /// available on every engine. `O(V + E)` time. It may allocate one
+    /// temporary vector of the vertex IDs (at most 8 bytes per vertex, or
+    /// per internal forest node on `cluster-forest`), freed before it returns.
+    ///
+    /// ```rust
+    /// use knotrel_core::{ConnectivityGraph, EngineConfig};
+    ///
+    /// let mut graph = ConnectivityGraph::new(EngineConfig::EulerTour);
+    /// graph.link(9, 4)?;
+    /// graph.link(4, 5)?;
+    /// let mut edges = Vec::new();
+    /// graph.for_each_edge(|low, high| edges.push((low, high)));
+    /// edges.sort_unstable();
+    /// assert_eq!(edges, [(4, 5), (4, 9)]);
+    /// # Ok::<(), knotrel_core::GraphError>(())
+    /// ```
+    pub fn for_each_edge(&self, visit: impl FnMut(NodeId, NodeId)) {
+        match &self.backend {
+            Backend::Compact(graph) => graph.for_each_edge(visit),
+            // Both engines key their edges by dense index pairs.
+            Backend::EulerTour(graph) => crate::visit_index_edges(
+                graph.ids.iter().map(|(&node, &index)| (node, index)),
+                graph.non_tree.len(),
+                graph.edges.keys().copied(),
+                visit,
+            ),
+            Backend::Hdt(graph) => crate::visit_index_edges(
+                graph.ids.iter().map(|(&node, &index)| (node, index)),
+                graph.ids.len(),
+                graph.edges.keys().copied(),
+                visit,
+            ),
+            Backend::ClusterForest(graph) => graph.for_each_edge(visit),
+        }
+    }
 }
 
 #[cfg(test)]

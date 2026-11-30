@@ -132,6 +132,7 @@ results were equivalent except one configuration (`mixed50-b64-c16`, about
 | Add nodes, link, cut, query | Yes | Yes: `/v1/operations`, `/v1/batch`, feeder events and imports |
 | Node and edge lifecycle (activate, enable, remove) | Yes: `LifecycleGraph::new(EngineConfig::ClusterForest)` | Yes: `KNOTREL_TOPOLOGY_LIFECYCLE=true` |
 | Neighbor listing | Only through `LifecycleGraph::incident_after`; `ConnectivityGraph::enable_neighbor_listing` returns `false` and `as_compact` returns `None` | Node listing and detail always; incident and edge listing (`KNOTREL_INSPECTION=true`) only with lifecycle support, otherwise 409 `inspection_unsupported` |
+| Bulk listing of every node and edge | Yes, on every engine (Experimental, new in 1.3): `ConnectivityGraph::for_each_node` / `for_each_edge`, and `LifecycleGraph::for_each_node` / `for_each_edge` with flags | Used by snapshots ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)) |
 | Engine statistics | None: the backend type is internal | None beyond the common stats |
 | Switch engine at runtime | Build a new graph | No: restart with another `KNOTREL_ENGINE`; the in-memory graph is lost and must be rebuilt or re-imported |
 

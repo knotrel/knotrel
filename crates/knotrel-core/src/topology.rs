@@ -1348,6 +1348,71 @@ impl LifecycleGraph {
         Some(EdgeState { enabled, effective })
     }
 
+    /// Calls `visit` once for every registered node with its flag, in
+    /// unspecified order.
+    ///
+    /// **Experimental** (new in 1.3): with [`for_each_edge`](Self::for_each_edge),
+    /// a bulk read whose output [`try_from_topology`](Self::try_from_topology)
+    /// accepts as is, for snapshots and exports. `O(V)` time; allocates
+    /// nothing.
+    ///
+    /// ```rust
+    /// use knotrel_core::{EngineConfig, LifecycleGraph, NodeSpec};
+    ///
+    /// let mut graph = LifecycleGraph::new(EngineConfig::CompactBfs)?;
+    /// graph.link(1, 2)?;
+    /// graph.set_node_active(2, false)?;
+    /// let mut nodes = Vec::new();
+    /// graph.for_each_node(|spec| nodes.push(spec));
+    /// nodes.sort_unstable_by_key(|spec| spec.node);
+    /// assert_eq!(
+    ///     nodes,
+    ///     [NodeSpec { node: 1, active: true }, NodeSpec { node: 2, active: false }]
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn for_each_node(&self, mut visit: impl FnMut(NodeSpec)) {
+        for (&node, record) in &self.nodes {
+            visit(NodeSpec {
+                node,
+                active: record.active,
+            });
+        }
+    }
+
+    /// Calls `visit` once for every registered edge with its own flag, with
+    /// `source < target`, in unspecified order.
+    ///
+    /// **Experimental** (new in 1.3): see [`for_each_node`](Self::for_each_node).
+    /// The flag is the edge's own `enabled` flag, independent of its
+    /// endpoints. `O(V + E)` time; allocates nothing.
+    ///
+    /// ```rust
+    /// use knotrel_core::{EdgeSpec, EngineConfig, LifecycleGraph};
+    ///
+    /// let mut graph = LifecycleGraph::new(EngineConfig::CompactBfs)?;
+    /// graph.link(9, 4)?;
+    /// graph.set_edge_enabled(4, 9, false)?;
+    /// let mut edges = Vec::new();
+    /// graph.for_each_edge(|spec| edges.push(spec));
+    /// assert_eq!(edges, [EdgeSpec { source: 4, target: 9, enabled: false }]);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn for_each_edge(&self, mut visit: impl FnMut(EdgeSpec)) {
+        for (&node, record) in &self.nodes {
+            let start = record
+                .incident
+                .partition_point(|incidence| incidence.neighbor <= node);
+            for incidence in &record.incident[start..] {
+                visit(EdgeSpec {
+                    source: node,
+                    target: incidence.neighbor,
+                    enabled: incidence.enabled,
+                });
+            }
+        }
+    }
+
     /// Returns the number of registered nodes, active or inactive.
     #[must_use]
     pub fn node_count(&self) -> usize {
