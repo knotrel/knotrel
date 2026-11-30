@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """
 End-to-End Recovery Simulation Test Suite for Knotrel release publishing.
-Simulates all 12 scenarios without actual registry uploads:
+Simulates all 12 scenarios without actual registry uploads. "Core" and "server" are the
+first and last crates of the publication order; knotrel-storage and knotrel-runtime, which
+sit between them, are already published with matching checksums in every scenario (their
+upload order is covered by tests/test_release_publishing.py):
 1. Neither crate is published.
 2. Core published, server absent.
 3. Both crates already published with matching checksums.
@@ -37,7 +40,7 @@ def compute_sha256(filepath):
             h.update(chunk)
     return h.hexdigest()
 
-def create_14_test_assets(assets_dir, version="0.1.0", dummy_content=b"sample-asset-bytes"):
+def create_release_test_assets(assets_dir, version="0.1.0", dummy_content=b"sample-asset-bytes"):
     tag_name = f"v{version}"
     expected_files = [
         f"knotrel-server-{tag_name}-x86_64-unknown-linux-gnu.tar.gz",
@@ -51,6 +54,10 @@ def create_14_test_assets(assets_dir, version="0.1.0", dummy_content=b"sample-as
         f"knotrel-server-{tag_name}-x86_64-pc-windows-msvc-metadata.json",
         f"knotrel-core-{version}.crate",
         f"knotrel-core-{version}.crate.sha256",
+        f"knotrel-storage-{version}.crate",
+        f"knotrel-storage-{version}.crate.sha256",
+        f"knotrel-runtime-{version}.crate",
+        f"knotrel-runtime-{version}.crate.sha256",
         f"knotrel-server-{version}.crate",
         f"knotrel-server-{version}.crate.sha256",
         "SHA256SUMS",
@@ -76,11 +83,12 @@ def setup_test_repo(path):
     with open(os.path.join(path, "crates", "knotrel-core", "Cargo.toml"), "w") as f:
         f.write('[package]\nname = "knotrel-core"\nversion = "0.1.0"\nedition = "2021"\n')
 
-    os.makedirs(os.path.join(path, "crates", "knotrel-server", "src"), exist_ok=True)
-    with open(os.path.join(path, "crates", "knotrel-server", "src", "lib.rs"), "w") as f:
-        f.write("pub fn server() {}\n")
-    with open(os.path.join(path, "crates", "knotrel-server", "Cargo.toml"), "w") as f:
-        f.write('[package]\nname = "knotrel-server"\nversion = "0.1.0"\nedition = "2021"\n')
+    for name in ("knotrel-storage", "knotrel-runtime", "knotrel-server"):
+        os.makedirs(os.path.join(path, "crates", name, "src"), exist_ok=True)
+        with open(os.path.join(path, "crates", name, "src", "lib.rs"), "w") as f:
+            f.write("pub fn crate_fn() {}\n")
+        with open(os.path.join(path, "crates", name, "Cargo.toml"), "w") as f:
+            f.write(f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n')
 
     subprocess.check_call(["git", "add", "."], cwd=path)
     subprocess.check_call(["git", "commit", "-m", "init"], cwd=path, stdout=subprocess.DEVNULL)
@@ -131,12 +139,18 @@ class TestEndToEndRecoveryScenarios(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
         self.assets_dir = os.path.join(self.temp_dir, "assets")
-        self.expected_files = create_14_test_assets(self.assets_dir, "0.1.0")
+        self.expected_files = create_release_test_assets(self.assets_dir, "0.1.0")
 
         self.core_crate = os.path.join(self.assets_dir, "knotrel-core-0.1.0.crate")
         self.server_crate = os.path.join(self.assets_dir, "knotrel-server-0.1.0.crate")
         self.core_sha = compute_sha256(self.core_crate)
         self.server_sha = compute_sha256(self.server_crate)
+        self.middle_shas = {c: compute_sha256(os.path.join(self.assets_dir, f"{c}-0.1.0.crate"))
+                            for c in ("knotrel-storage", "knotrel-runtime")}
+        self.middle_lock_entries = "".join(
+            f'\n[[package]]\nname = "{c}"\nversion = "0.1.0"\n'
+            f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{sha}"\n'
+            for c, sha in self.middle_shas.items())
 
         # Isolated clean git repository with valid workspace and member manifests
         self.test_repo = os.path.join(self.temp_dir, "test_repo")
@@ -155,6 +169,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -175,6 +190,7 @@ name = "knotrel-server"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "{self.server_sha}"
+{self.middle_lock_entries}
 EOF
     exit 0
 fi
@@ -223,6 +239,16 @@ exit 0
     def tearDown(self):
         shutil.rmtree(self.temp_dir)
 
+    def registry(self):
+        """A mock registry where knotrel-storage and knotrel-runtime are already published."""
+        server = MockStatefulServer()
+        for crate, sha in self.middle_shas.items():
+            api = json.dumps({"version": {"num": "0.1.0", "checksum": sha}})
+            index = json.dumps({"name": crate, "vers": "0.1.0", "cksum": sha}) + "\n"
+            server.routes[f"/{crate}/0.1.0"] = lambda path, body=api: (200, {"Content-Type": "application/json"}, body)
+            server.routes[f"/kn/ot/{crate}"] = lambda path, body=index: (200, {}, body)
+        return server
+
     def run_publish_crates(self, mock_server_url):
         env = os.environ.copy()
         env["CARGO_REGISTRY_TOKEN"] = "valid-token"
@@ -246,7 +272,7 @@ exit 0
     def test_scenario_1_neither_crate_published_both_upload_and_finalize(self):
         """Scenario 1: Neither crate published -> Preflight ok, core uploads, server uploads, finalizes."""
         published = set()
-        server = MockStatefulServer()
+        server = self.registry()
 
         def core_api(path):
             if "knotrel-core" in published:
@@ -282,6 +308,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -308,6 +335,7 @@ name = "knotrel-server"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "{self.server_sha}"
+{self.middle_lock_entries}
 EOF
     exit 0
 fi
@@ -329,7 +357,7 @@ exit 0
         try:
             res = self.run_publish_crates(server.url())
             self.assertEqual(res.returncode, 0, f"Publish failed: {res.stdout}\n{res.stderr}")
-            self.assertIn("Both crates successfully published and verified on crates.io", res.stdout)
+            self.assertIn("All 4 crates successfully published and verified on crates.io", res.stdout)
 
             # Now run finalization
             res_fin = self.run_finalize_release(server.url())
@@ -341,7 +369,7 @@ exit 0
     def test_scenario_2_core_published_server_absent_skips_core_and_publishes_server(self):
         """Scenario 2: Core published, server absent -> skips core upload, publishes server."""
         published = {"knotrel-core"}
-        server = MockStatefulServer()
+        server = self.registry()
 
         server.routes["/knotrel-core/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.core_sha}}))
         server.routes["/kn/ot/knotrel-core"] = lambda p: (200, {}, json.dumps({"name": "knotrel-core", "vers": "0.1.0", "cksum": self.core_sha}) + "\n")
@@ -369,6 +397,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -392,6 +421,7 @@ name = "knotrel-server"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "{self.server_sha}"
+{self.middle_lock_entries}
 EOF
     exit 0
 fi
@@ -409,7 +439,7 @@ exit 0
 
     def test_scenario_3_both_crates_already_published_safe_idempotent_noop(self):
         """Scenario 3: Both crates published with matching checksums -> Both skipped, verified, draft finalized safely."""
-        server = MockStatefulServer()
+        server = self.registry()
         server.routes["/knotrel-core/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.core_sha}}))
         server.routes["/knotrel-server/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.server_sha}}))
         server.routes["/kn/ot/knotrel-core"] = lambda p: (200, {}, json.dumps({"name": "knotrel-core", "vers": "0.1.0", "cksum": self.core_sha}) + "\n")
@@ -418,7 +448,7 @@ exit 0
         try:
             res = self.run_publish_crates(server.url())
             self.assertEqual(res.returncode, 0, f"Publish failed: {res.stdout}\n{res.stderr}")
-            self.assertIn("Both knotrel-core v0.1.0 and knotrel-server v0.1.0 already exist on crates.io with verified matching checksums", res.stdout)
+            self.assertIn("knotrel-core knotrel-storage knotrel-runtime knotrel-server v0.1.0 already exist on crates.io with verified matching checksums", res.stdout)
             # No publish calls in log
             self.assertFalse(os.path.exists(self.publish_log))
 
@@ -430,7 +460,7 @@ exit 0
 
     def test_scenario_4_core_has_conflicting_content_aborts_immediately(self):
         """Scenario 4: Core published with conflicting content -> Aborts in preflight, no publish executed."""
-        server = MockStatefulServer()
+        server = self.registry()
         server.routes["/knotrel-core/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": "wrong_sha"}}))
         server.routes["/knotrel-server/0.1.0"] = lambda p: (404, {}, "Not Found")
 
@@ -444,7 +474,7 @@ exit 0
 
     def test_scenario_5_server_has_conflicting_content_aborts_before_core_upload(self):
         """Scenario 5: Core absent, but Server published with conflicting content -> Aborts BEFORE uploading core."""
-        server = MockStatefulServer()
+        server = self.registry()
         server.routes["/knotrel-core/0.1.0"] = lambda p: (404, {}, "Not Found")
         server.routes["/knotrel-server/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": "wrong_sha"}}))
 
@@ -459,7 +489,7 @@ exit 0
     def test_scenario_6_core_publishes_but_server_publish_fails(self):
         """Scenario 6: Core uploads, but server upload fails -> Exits 101, subsequent run can resume."""
         published = set()
-        server = MockStatefulServer()
+        server = self.registry()
         server.routes["/knotrel-core/0.1.0"] = lambda p: (200 if "knotrel-core" in published else 404, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.core_sha}}))
         server.routes["/kn/ot/knotrel-core"] = lambda p: (200 if "knotrel-core" in published else 404, {}, json.dumps({"name": "knotrel-core", "vers": "0.1.0", "cksum": self.core_sha}) + "\n")
         server.routes["/knotrel-server/0.1.0"] = lambda p: (404, {}, "Not Found")
@@ -473,6 +503,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -493,6 +524,7 @@ name = "knotrel-core"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "{self.core_sha}"
+{self.middle_lock_entries}
 EOF
     exit 0
 fi
@@ -510,7 +542,7 @@ exit 0
 
     def test_scenario_7_crates_published_but_gh_finalization_fails_draft_preserved(self):
         """Scenario 7: Both crates publish, but GH finalization fails -> Draft preserved, recoverable on rerun."""
-        server = MockStatefulServer()
+        server = self.registry()
         server.routes["/knotrel-core/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.core_sha}}))
         server.routes["/knotrel-server/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.server_sha}}))
 
@@ -589,7 +621,7 @@ exit 0
 
     def test_scenario_10_registry_api_unavailable(self):
         """Scenario 10: Registry API returns HTTP 503 -> Fails preflight, aborts immediately."""
-        server = MockStatefulServer()
+        server = self.registry()
         server.routes["/knotrel-core/0.1.0"] = lambda p: (503, {}, "Service Unavailable")
         server.routes["/knotrel-server/0.1.0"] = lambda p: (503, {}, "Service Unavailable")
 
@@ -604,7 +636,7 @@ exit 0
     def test_scenario_11_cargo_index_propagation_delayed(self):
         """Scenario 11: Cargo index propagation delayed -> Polls until indexed and probe resolves."""
         published = set()
-        server = MockStatefulServer()
+        server = self.registry()
 
         poll_count = {"count": 0}
         def delayed_index(path):
@@ -646,6 +678,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -672,6 +705,7 @@ name = "knotrel-server"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "{self.server_sha}"
+{self.middle_lock_entries}
 EOF
     exit 0
 fi
@@ -690,7 +724,7 @@ exit 0
 
     def test_scenario_12_workflow_cancelled_after_first_crate_resumes_safely(self):
         """Scenario 12: Workflow cancelled after core published -> Rerun detects core published, uploads server."""
-        server = MockStatefulServer()
+        server = self.registry()
         published = {"knotrel-core"}
 
         server.routes["/knotrel-core/0.1.0"] = lambda p: (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.core_sha}}))
@@ -719,6 +753,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -742,6 +777,7 @@ name = "knotrel-server"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "{self.server_sha}"
+{self.middle_lock_entries}
 EOF
     exit 0
 fi
