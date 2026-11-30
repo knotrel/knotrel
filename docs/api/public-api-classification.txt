@@ -52,6 +52,8 @@ stable       knotrel_core::ConnectivityGraph::cut
 stable       knotrel_core::ConnectivityGraph::edge_count
 stable       knotrel_core::ConnectivityGraph::enable_neighbor_listing
 stable       knotrel_core::ConnectivityGraph::engine
+experimental knotrel_core::ConnectivityGraph::for_each_edge
+experimental knotrel_core::ConnectivityGraph::for_each_node
 stable       knotrel_core::ConnectivityGraph::limits
 stable       knotrel_core::ConnectivityGraph::link
 stable       knotrel_core::ConnectivityGraph::new
@@ -377,6 +379,8 @@ stable       knotrel_core::LifecycleGraph::effective_edge_count
 stable       knotrel_core::LifecycleGraph::enabled_edge_count
 stable       knotrel_core::LifecycleGraph::engine
 stable       knotrel_core::LifecycleGraph::engine_vertex_count
+experimental knotrel_core::LifecycleGraph::for_each_edge
+experimental knotrel_core::LifecycleGraph::for_each_node
 stable       knotrel_core::LifecycleGraph::incident_after
 stable       knotrel_core::LifecycleGraph::limits
 stable       knotrel_core::LifecycleGraph::link

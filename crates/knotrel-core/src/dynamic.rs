@@ -88,9 +88,10 @@ pub struct ForestStats {
 /// Queries allocate no scratch, cache no answers and use no internal locks.
 #[derive(Debug, Default)]
 pub struct ForestGraph {
-    ids: FxHashMap<NodeId, usize>,
-    non_tree: Vec<BTreeSet<usize>>,
-    edges: FxHashMap<(usize, usize), Option<(usize, usize)>>,
+    // Read by `ConnectivityGraph`'s bulk listing.
+    pub(crate) ids: FxHashMap<NodeId, usize>,
+    pub(crate) non_tree: Vec<BTreeSet<usize>>,
+    pub(crate) edges: FxHashMap<(usize, usize), Option<(usize, usize)>>,
     forest: Forest,
     stats: ForestStats,
 }
