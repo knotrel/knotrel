@@ -88,6 +88,24 @@ single_line KNOTREL_CONSOLE_LISTEN "$listen"
 printf '%s' "$listen" | grep -Eq '^(([0-9]{1,3}(\.[0-9]{1,3}){3}:|\[[0-9A-Fa-f:.]+\]:)?[0-9]{1,5})( ([0-9]{1,3}(\.[0-9]{1,3}){3}:|\[[0-9A-Fa-f:.]+\]:)?[0-9]{1,5})*$' ||
     fail "KNOTREL_CONSOLE_LISTEN must be space-separated port, IPv4:port or [IPv6]:port values"
 
+# Gateway identity relay (docs/console.md, "Gateway-verified identity"): off
+# unless explicitly enabled. Off sets the three identity headers empty, so no
+# X-Knotrel-Auth-* header reaches Knotrel whatever the client sends.
+forward_identity="${KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY:-off}"
+case "$forward_identity" in
+    on)
+        identity_headers='proxy_set_header X-Knotrel-Auth-Subject $http_x_knotrel_auth_subject;
+proxy_set_header X-Knotrel-Auth-Tenant $http_x_knotrel_auth_tenant;
+proxy_set_header X-Knotrel-Auth-Roles $http_x_knotrel_auth_roles;'
+        ;;
+    off)
+        identity_headers='proxy_set_header X-Knotrel-Auth-Subject "";
+proxy_set_header X-Knotrel-Auth-Tenant "";
+proxy_set_header X-Knotrel-Auth-Roles "";'
+        ;;
+    *) fail "KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY must be on or off" ;;
+esac
+
 label="${KNOTREL_CONSOLE_SERVER_LABEL:-$upstream}"
 single_line KNOTREL_CONSOLE_SERVER_LABEL "$label"
 printf '%s' "$label" | grep -Eq '^[][A-Za-z0-9 ._~:/@()-]{1,200}$' ||
@@ -116,11 +134,12 @@ for template in "$template_dir"/*.template; do
     KNOTREL_CONSOLE_UPSTREAM="$upstream" \
         KNOTREL_CONSOLE_UPSTREAM_TIMEOUT="$upstream_timeout" \
         KNOTREL_CONSOLE_SERVER_NAMES="$server_names" \
-        envsubst '${KNOTREL_CONSOLE_UPSTREAM} ${KNOTREL_CONSOLE_UPSTREAM_TIMEOUT} ${KNOTREL_CONSOLE_SERVER_NAMES}' \
+        KNOTREL_CONSOLE_IDENTITY_HEADERS="$identity_headers" \
+        envsubst '${KNOTREL_CONSOLE_UPSTREAM} ${KNOTREL_CONSOLE_UPSTREAM_TIMEOUT} ${KNOTREL_CONSOLE_SERVER_NAMES} ${KNOTREL_CONSOLE_IDENTITY_HEADERS}' \
         < "$template" > "$out/$name"
     rendered=$((rendered + 1))
 done
 [ "$rendered" -gt 0 ] || fail "no nginx templates found in $template_dir"
 
 printf '{"serverLabel":"%s","deployment":"container"}\n' "$label" > "$out/console-config.json"
-echo "knotrel-console: listening on $listen; forwarding /api to $upstream; accepted hosts: $server_names"
+echo "knotrel-console: listening on $listen; forwarding /api to $upstream; accepted hosts: $server_names; gateway identity relay: $forward_identity"

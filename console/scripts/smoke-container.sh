@@ -16,13 +16,21 @@ server="knotrel-smoke-server-$suffix"
 console="knotrel-smoke-console-$suffix"
 auth_server="knotrel-smoke-auth-server-$suffix"
 auth_console="knotrel-smoke-auth-console-$suffix"
+default_auth_console="knotrel-smoke-default-auth-console-$suffix"
+echo_upstream="knotrel-smoke-echo-$suffix"
+echo_off_console="knotrel-smoke-echo-off-console-$suffix"
+echo_on_console="knotrel-smoke-echo-on-console-$suffix"
 port="${SMOKE_PORT:-17381}"
 auth_port="$((port + 1))"
 base="http://127.0.0.1:$port"
 auth_base="http://127.0.0.1:$auth_port"
+default_auth_base="http://127.0.0.1:$((port + 2))"
+echo_off_base="http://127.0.0.1:$((port + 3))"
+echo_on_base="http://127.0.0.1:$((port + 4))"
 
 cleanup() {
-    docker rm -f "$console" "$server" "$auth_console" "$auth_server" >/dev/null 2>&1 || true
+    docker rm -f "$console" "$server" "$auth_console" "$auth_server" "$default_auth_console" \
+        "$echo_upstream" "$echo_off_console" "$echo_on_console" >/dev/null 2>&1 || true
     docker network rm "$network" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -121,14 +129,15 @@ server_request "$server" GET "/v1/graphs/$graph_id" | grep -q '"name":"smoke"' |
 pass "graph resources: GET list and GET one forwarded; POST, PATCH, DELETE and subpaths refused"
 
 # Gateway-verified identity (KNOTREL_AUTH=gateway-identity): a second server
-# and console. The console relays exactly X-Knotrel-Auth-Subject, -Tenant and
-# -Roles (as the authenticating gateway in front of it set them) and drops any
-# other header with the reserved prefix, which Knotrel would refuse with 401.
+# and a console with KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on. That console
+# relays exactly X-Knotrel-Auth-Subject, -Tenant and -Roles (as the
+# authenticating gateway in front of it set them) and drops any other header
+# with the reserved prefix, which Knotrel would refuse with 401.
 docker run -d --name "$auth_server" --network "$network" --network-alias knotrel-auth \
     -e KNOTREL_MODE=standalone -e KNOTREL_AUTH=gateway-identity \
     --read-only --cap-drop ALL "$server_image" >/dev/null
 docker run -d --name "$auth_console" --network "$network" -p "127.0.0.1:$auth_port:8080" \
-    -e KNOTREL_CONSOLE_UPSTREAM=http://knotrel-auth:8080 \
+    -e KNOTREL_CONSOLE_UPSTREAM=http://knotrel-auth:8080 -e KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
     "$console_image" >/dev/null
 probe=(-H 'X-Knotrel-Auth-Subject: smoke' -H 'X-Knotrel-Auth-Roles: probe')
@@ -149,6 +158,75 @@ curl -sf "${reader[@]}" "$auth_base/api/v1/info" | grep -q '"authentication":"ga
 [[ "$(status "${reader[@]}" -H 'X-Knotrel-Auth-Groups: admin' -H 'X-Knotrel-Auth-Tenant: smoke' "$auth_base/api/v1/graphs")" == 200 ]] || fail "other X-Knotrel-Auth-* headers not forwarded (graphs)"
 [[ "$(status "${reader[@]}" -H 'content-type: application/json' -d '{"op":"link","source":"1","target":"2"}' "$auth_base/api/v1/operations")" == 403 ]] || fail "mutation refused without the mutate role"
 pass "identity: exactly Subject, Tenant and Roles forwarded; other X-Knotrel-Auth-* headers dropped; 401/403 from Knotrel passed through"
+
+# Default configuration (relay off): no client identity reaches Knotrel. A
+# console with the default settings in front of the gateway-identity server
+# turns even a complete, valid identity into Knotrel's own 401.
+docker run -d --name "$default_auth_console" --network "$network" -p "127.0.0.1:$((port + 2)):8080" \
+    -e KNOTREL_CONSOLE_UPSTREAM=http://knotrel-auth:8080 \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+    "$console_image" >/dev/null
+for _ in $(seq 1 100); do
+    if [[ "$(status "$default_auth_base/healthz")" == 200 ]]; then break; fi
+    sleep 0.2
+done
+docker logs "$default_auth_console" 2>&1 | grep -q 'gateway identity relay: off' || fail "relay off by default (startup log)"
+full=(-H 'X-Knotrel-Auth-Subject: smoke operator' -H 'X-Knotrel-Auth-Roles: read,inspect,probe' -H 'X-Knotrel-Auth-Tenant: smoke')
+[[ "$(curl -s "${full[@]}" "$default_auth_base/api/v1/info")" == *'"code":"unauthenticated"'* ]] || fail "default console: identity not relayed (401 from Knotrel)"
+[[ "$(status "${full[@]}" "$default_auth_base/api/health")" == 401 ]] || fail "default console: probe identity not relayed"
+[[ "$(status "${full[@]}" "$default_auth_base/api/v1/graphs")" == 401 ]] || fail "default console: tenant identity not relayed"
+
+# What the upstream receives, observed directly: an nginx that answers every
+# request with the X-Knotrel-Auth-* headers it got (a joined value if a header
+# arrived twice) stands in for Knotrel behind two consoles, relay off and on.
+echo_conf='pid /tmp/echo.pid;
+error_log /dev/stderr;
+events {}
+http {
+    access_log off;
+    client_body_temp_path /tmp/echo-body;
+    proxy_temp_path /tmp/echo-proxy;
+    fastcgi_temp_path /tmp/echo-fastcgi;
+    uwsgi_temp_path /tmp/echo-uwsgi;
+    scgi_temp_path /tmp/echo-scgi;
+    server {
+        listen 8080;
+        location / {
+            default_type text/plain;
+            return 200 "subject=[$http_x_knotrel_auth_subject] tenant=[$http_x_knotrel_auth_tenant] roles=[$http_x_knotrel_auth_roles] groups=[$http_x_knotrel_auth_groups] debug=[$http_x_knotrel_auth_debug]";
+        }
+    }
+}'
+docker run -d --name "$echo_upstream" --network "$network" --network-alias identity-echo \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+    -e ECHO_CONF="$echo_conf" --entrypoint sh "$console_image" \
+    -c 'printf "%s\n" "$ECHO_CONF" > /tmp/echo.conf && exec nginx -c /tmp/echo.conf -g "daemon off;"' >/dev/null
+for pair in "$echo_off_console:3:off" "$echo_on_console:4:on"; do
+    IFS=: read -r name offset mode <<< "$pair"
+    docker run -d --name "$name" --network "$network" -p "127.0.0.1:$((port + offset)):8080" \
+        -e KNOTREL_CONSOLE_UPSTREAM=http://identity-echo:8080 -e KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY="$mode" \
+        --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+        "$console_image" >/dev/null
+done
+for base_url in "$echo_off_base" "$echo_on_base"; do
+    for _ in $(seq 1 100); do
+        if [[ "$(status "$base_url/api/health")" == 200 ]]; then break; fi
+        sleep 0.2
+    done
+done
+forged=(-H 'X-Knotrel-Auth-Subject: forged' -H 'X-Knotrel-Auth-Subject: twice'
+        -H 'X-Knotrel-Auth-Tenant: other' -H 'X-Knotrel-Auth-Roles: graph-admin,tenant-admin'
+        -H 'X-Knotrel-Auth-Groups: admin' -H 'X-Knotrel-Auth-Debug: 1')
+nothing='subject=[] tenant=[] roles=[] groups=[] debug=[]'
+for route in health v1/info v1/graphs; do
+    [[ "$(curl -s "${forged[@]}" "$echo_off_base/api/$route")" == "$nothing" ]] ||
+        fail "relay off: upstream received an identity header on /api/$route: $(curl -s "${forged[@]}" "$echo_off_base/api/$route")"
+done
+[[ "$(curl -s -H 'X-Knotrel-Auth-Subject: smoke' -H 'X-Knotrel-Auth-Tenant: t1' -H 'X-Knotrel-Auth-Roles: read' \
+      -H 'X-Knotrel-Auth-Groups: admin' -H 'X-Knotrel-Auth-Debug: 1' "$echo_on_base/api/v1/info")" == \
+   'subject=[smoke] tenant=[t1] roles=[read] groups=[] debug=[]' ]] || fail "relay on: exactly Subject, Tenant and Roles relayed"
+[[ "$(curl -s "$echo_on_base/api/v1/info")" == "$nothing" ]] || fail "relay on: an absent identity header stays absent"
+pass "default console relays no identity (401 from Knotrel; upstream saw no X-Knotrel-Auth-* header); relay on passes exactly Subject, Tenant and Roles"
 
 [[ "$(status -H 'Host: attacker.example' "$base/api/v1/info")" == 421 ]] || fail "Host check"
 [[ "$(status -X POST -H 'content-type: application/json' -H 'origin: http://evil.example' -d '{}' "$base/api/v1/operations")" == 403 ]] || fail "Origin check"

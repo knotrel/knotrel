@@ -349,7 +349,9 @@ examples/gateway/smoke-test.sh   # the checks below; also run by the gateway CI 
   curl in files, not on its command line.
 - **Console with gateway identity** (unreleased, [#226](https://github.com/knotrel/knotrel/issues/226)):
   the gateway overwrites the identity headers on the console location too, and
-  the console relays exactly those three to Knotrel. The console listens on
+  the console, with `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY: 'on'` set
+  explicitly in the example (it is off by default), relays exactly those three
+  to Knotrel. The console listens on
   loopback inside the shared namespace, so only the gateway reaches it
   ([console requirements](console.md#gateway-verified-identity)).
 - **Limit of the example:** HTTP Basic with static files is an example, not a
@@ -372,8 +374,9 @@ are therefore mandatory, and the startup log repeats them:
    forwards**, on every route, probes and the console included, whether or
    not the client sent one. Setting the headers only after a successful login,
    or appending them, lets a client forge an identity. The console location
-   counts: the console relays the three headers it receives to Knotrel
-   ([console](console.md#gateway-verified-identity)). With nginx,
+   counts when the console relays identity: with
+   `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on` it relays the three headers
+   it receives to Knotrel ([console](console.md#gateway-verified-identity)). With nginx,
    `proxy_set_header` replaces the client's value (an empty value removes the
    header); remember that nginx inherits `proxy_set_header` only into
    locations that set none, so include the identity headers in every
@@ -381,8 +384,9 @@ are therefore mandatory, and the startup log repeats them:
 2. **The listener is reachable only from trusted peers, in practice the
    gateway**: loopback in a network namespace shared only with the gateway
    (as in the example) or a network policy that admits only the gateway. A process that connects directly can send
-   any identity. The same holds for the console container's listener, since
-   the console relays identity headers.
+   any identity. The same holds for the console container's listener when
+   the console relays identity headers
+   ([how](console.md#making-the-console-reachable-only-by-the-gateway)).
 
 Knotrel adds two safeguards that do not replace the conditions: any
 `X-Knotrel-Auth-*` header sent twice, any unknown header with that prefix and

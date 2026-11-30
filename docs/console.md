@@ -102,6 +102,7 @@ unauthenticated server just to reach it.
 | `KNOTREL_CONSOLE_LISTEN` | `8080 [::]:8080` | Addresses the container listens on (space separated: port, `IPv4:port` or `[IPv6]:port`). Set `127.0.0.1:8080` when a gateway shares the container's network namespace, so only the gateway can reach it. The image's health check uses `127.0.0.1:8080`. |
 | `KNOTREL_CONSOLE_SERVER_NAMES` | `localhost 127.0.0.1 [::1]` | Accepted `Host` names (space separated). Requests for any other host get 421. Add the public name when a gateway forwards to the container. |
 | `KNOTREL_CONSOLE_SERVER_LABEL` | the upstream URL | Server name shown in the connection indicator (display only). |
+| `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY` | `off` | `on` relays `X-Knotrel-Auth-Subject`, `-Tenant` and `-Roles` to Knotrel; `off` sends no `X-Knotrel-Auth-*` header at all. Any other value stops the container. Enable it only behind an authenticating gateway that is the only client able to reach the console ([Gateway-verified identity](#gateway-verified-identity)). |
 | `KNOTREL_CONSOLE_UPSTREAM_TIMEOUT` | `35s` | Upstream send/read timeout. It exceeds the server's 30 s request timeout so that the server's `request_timeout` is reported when it applies. |
 
 Every console variable is named `KNOTREL_CONSOLE_*`. The server reserves that
@@ -231,31 +232,38 @@ probes and metrics included, from the identity headers a trusted gateway sets
 [wire contract](http-api.md#authentication-opt-in)). The console works with
 it as follows.
 
-- **Forwarding.** The container, and the archive's example gateway
-  (`nginx/knotrel-console.conf`), forward exactly `X-Knotrel-Auth-Subject`,
-  `X-Knotrel-Auth-Tenant` and `X-Knotrel-Auth-Roles` on every API route.
-  Every other header with the reserved `X-Knotrel-Auth-` prefix is dropped,
-  like every other client header. An absent header stays absent. Knotrel
-  ignores the three while the extension is off.
+- **Off by default.** Unless `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on`,
+  the container sends no `X-Knotrel-Auth-*` header to Knotrel, whatever the
+  client sends: the three identity headers are set empty and every other
+  client header is dropped. Against a server with `gateway-identity`, every
+  console API call then gets Knotrel's 401.
+- **Forwarding when enabled.** With the variable set to `on`, the container
+  forwards exactly `X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant` and
+  `X-Knotrel-Auth-Roles` on every API route. Every other header with the
+  reserved `X-Knotrel-Auth-` prefix is dropped, like every other client
+  header. An absent header stays absent. Knotrel ignores the three while the
+  extension is off.
 - **Who sets them.** The container relays the values it receives; it never
   authenticates and never invents an identity. Put the authenticating gateway
-  in front of it. The archive's example gateway *is* the authenticating
-  gateway: it sets the three headers from its own authentication result and
-  never copies them from the client.
+  in front of it. The archive's example gateway (`nginx/knotrel-console.conf`)
+  *is* the authenticating gateway: it sets the three headers from its own
+  authentication result (empty until you configure it, so nothing is sent by
+  default) and never copies them from the client.
 - **Both trust conditions apply to the console too.** (1) The authenticating
   gateway overwrites all three headers on the console location (UI and
   `/api/`), as on every other location; nginx inherits `proxy_set_header`
   only into locations that set none, so include them there explicitly
   (example: [`examples/gateway/identity-headers.conf`](../examples/gateway/identity-headers.conf)).
-  (2) The console listener is reachable only by that gateway: for example
-  `KNOTREL_CONSOLE_LISTEN=127.0.0.1:8080` in a network namespace shared only
-  with the gateway, as in the [gateway example](deployment.md#gateway-with-tls-and-authentication),
-  or a network policy. Anyone who can reach the console directly can claim
-  any identity, exactly as with a direct connection to Knotrel.
+  (2) The console listener is reachable only by that gateway. Anyone who can
+  reach the console directly can claim any identity, exactly as with a direct
+  connection to Knotrel. See [Making the console reachable only by the
+  gateway](#making-the-console-reachable-only-by-the-gateway).
 - **Repeated headers.** nginx joins a header sent twice into one
   comma-separated value before relaying it, so the console cannot reproduce
   Knotrel's refusal of repeated identity headers. Condition 1 prevents it:
-  a gateway that overwrites the headers sends each exactly once.
+  a gateway that overwrites the headers sends each exactly once. The gateway
+  example's smoke test checks this end to end: with forged or duplicated
+  client values, the upstream receives only the gateway's identity.
 - **Roles the console needs.** `probe` for the connection indicator and
   readiness, `read` for configuration, statistics, queries and the graph
   list, `inspect` for the Browser, `mutate` (with `read`) for topology
@@ -266,6 +274,26 @@ it as follows.
   authenticating gateway; a missing role (or, for graphs, a missing tenant) as
   *Not allowed (403)*. The Overview lists either condition under attention.
   Nothing is retried, and the browser never sends identity headers itself.
+
+### Making the console reachable only by the gateway
+
+Pick one; check it from another host or container before enabling the relay.
+
+- **Shared network namespace, loopback listener** (the
+  [gateway example](deployment.md#gateway-with-tls-and-authentication)): run
+  the gateway with `network_mode: service:<knotrel or console>`, set
+  `KNOTREL_CONSOLE_LISTEN=127.0.0.1:8080` and publish only the gateway's TLS
+  port. Other containers on the network and other hosts cannot connect.
+- **Private network:** put the console and the gateway alone on a Docker
+  network (or Kubernetes namespace) with `internal: true` / a
+  `NetworkPolicy` that admits only the gateway's pods, and publish no console
+  port (`ports:` absent, no `-p`).
+- **Host firewall:** if the console must listen on a host interface, bind it
+  to that interface only and allow its port from the gateway's address alone.
+
+Never publish the console port on a public interface while the relay is on.
+A quick check, from a container on the same network but outside the trusted
+set: `wget -T 3 http://<console>:8080/healthz` must fail.
 
 ## Graph resources
 

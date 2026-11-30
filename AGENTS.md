@@ -46,9 +46,10 @@
   `GET /v1/info`, `GET /v1/stats`, `POST /v1/operations`, `POST /v1/batch`,
   `GET /metrics` and the read-only inspection routes (`GET /v1/nodes`,
   `/v1/nodes/{id}`, `/v1/nodes/{id}/edges`, `/v1/edges`), plus `GET /v1/graphs` and
-  `GET /v1/graphs/{graph_id}` (no graph mutations). Of the request headers it relays
-  only `X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant` and `X-Knotrel-Auth-Roles`
-  (the gateway in front must overwrite them). Feeder routes are never
+  `GET /v1/graphs/{graph_id}` (no graph mutations). It relays no request
+  header with the `X-Knotrel-Auth-` prefix unless `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on`,
+  and then only `X-Knotrel-Auth-Subject`, `-Tenant` and `-Roles` (the gateway in
+  front must overwrite them). Feeder routes are never
   forwarded. Changing that list, the relayed headers, the `Host`/`Origin` checks or the upstream
   configuration is a security change: update `docs/console.md`,
   `console/deploy/nginx-gateway.conf` and `console/scripts/smoke-container.sh`.

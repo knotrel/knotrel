@@ -168,6 +168,47 @@ else
     fail "listen, server names and label"
 fi
 
+
+# --- Gateway identity relay (KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY) ----------
+# Off by default: the three identity headers are set empty and none is relayed.
+relays_identity() { grep -q 'proxy_set_header X-Knotrel-Auth-[A-Za-z]* \$http_' "$work/out/api-proxy.inc"; }
+run KNOTREL_CONSOLE_UPSTREAM="$new"
+if [[ "$status" == 0 ]] && ! relays_identity &&
+    rendered 'proxy_set_header X-Knotrel-Auth-Subject "";' api-proxy.inc &&
+    rendered 'proxy_set_header X-Knotrel-Auth-Tenant "";' api-proxy.inc &&
+    rendered 'proxy_set_header X-Knotrel-Auth-Roles "";' api-proxy.inc &&
+    rendered 'proxy_pass_request_headers off;' api-proxy.inc; then
+    pass "identity relay off by default: identity headers set empty, none relayed"
+else
+    fail "identity relay off by default"
+fi
+run KNOTREL_CONSOLE_UPSTREAM="$new" KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=off
+if [[ "$status" == 0 ]] && ! relays_identity; then
+    pass "identity relay off when set to off"
+else
+    fail "identity relay off when set to off"
+fi
+run KNOTREL_CONSOLE_UPSTREAM="$new" KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on
+if [[ "$status" == 0 ]] &&
+    rendered 'proxy_set_header X-Knotrel-Auth-Subject $http_x_knotrel_auth_subject;' api-proxy.inc &&
+    rendered 'proxy_set_header X-Knotrel-Auth-Tenant $http_x_knotrel_auth_tenant;' api-proxy.inc &&
+    rendered 'proxy_set_header X-Knotrel-Auth-Roles $http_x_knotrel_auth_roles;' api-proxy.inc &&
+    [[ "$(grep -v '^ *#' "$work/out/api-proxy.inc" | grep -c 'X-Knotrel-Auth-')" == 3 ]] &&
+    grep -q 'gateway identity relay: on' "$work/stdout"; then
+    pass "identity relay on: exactly Subject, Tenant and Roles relayed"
+else
+    fail "identity relay on"
+fi
+for value in yes true 1 ON ''; do
+    [[ -z "$value" ]] && continue
+    run KNOTREL_CONSOLE_UPSTREAM="$new" KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY="$value"
+    if [[ "$status" != 0 ]] && grep -q 'KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY must be on or off' "$work/stderr"; then
+        pass "identity relay value '$value' refused"
+    else
+        fail "identity relay value '$value' refused"
+    fi
+done
+
 if [[ "$failures" -gt 0 ]]; then
     echo "$failures entrypoint test(s) failed." >&2
     exit 1
