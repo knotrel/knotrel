@@ -4,6 +4,7 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::num::NonZeroUsize;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -57,7 +58,7 @@ pub(crate) trait WriteFile: Write + Send {
 
 /// The file-system operations of a [`LocalStore`], injectable for fault
 /// tests. Lock and directory creation use `std::fs` directly.
-pub(crate) trait Fs: Send + Sync + fmt::Debug {
+pub(crate) trait Fs: Send + Sync + UnwindSafe + RefUnwindSafe + fmt::Debug {
     /// Creates a new file for writing; fails if it exists.
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>>;
     /// Opens a file for reading and returns it with its length.

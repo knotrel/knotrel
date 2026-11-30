@@ -864,6 +864,7 @@ experimental knotrel_runtime::GraphSync::set_status
 experimental knotrel_runtime::GraphSync::source_epoch
 experimental knotrel_runtime::GraphSync::source_id
 experimental knotrel_runtime::GraphSync::source_position
+experimental knotrel_runtime::GraphSync::source_progress
 experimental knotrel_runtime::GraphSync::status
 experimental knotrel_runtime::GraphSync::validate_session
 experimental knotrel_runtime::GraphSync::version
@@ -1443,6 +1444,7 @@ stable       knotrel_server::ServerConfig::new
 stable       knotrel_server::ServerConfig::new_allowing_non_loopback
 stable       knotrel_server::ServerConfig::request_timeout
 stable       knotrel_server::ServerConfig::shutdown_timeout
+experimental knotrel_server::ServerConfig::snapshot_dir
 stable       knotrel_server::ServerConfig::topology_lifecycle
 experimental knotrel_server::ServerConfig::with_authentication
 stable       knotrel_server::ServerConfig::with_dedup_window_size
@@ -1457,6 +1459,7 @@ stable       knotrel_server::ServerConfig::with_metrics_enabled
 stable       knotrel_server::ServerConfig::with_mode
 stable       knotrel_server::ServerConfig::with_request_timeout
 stable       knotrel_server::ServerConfig::with_shutdown_timeout
+experimental knotrel_server::ServerConfig::with_snapshot_dir
 stable       knotrel_server::ServerConfig::with_topology_lifecycle
 stable       knotrel_server::ServerMode
 stable       impl core::clone::Clone for knotrel_server::ServerMode
@@ -1972,12 +1975,12 @@ experimental knotrel_storage::LocalStore::dir
 experimental knotrel_storage::LocalStore::open
 experimental knotrel_storage::LocalStore::options
 internal     impl !core::marker::Freeze for knotrel_storage::LocalStore
-internal     impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStore
-internal     impl !core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStore
 experimental impl core::fmt::Debug for knotrel_storage::LocalStore
 experimental impl core::marker::Send for knotrel_storage::LocalStore
 experimental impl core::marker::Sync for knotrel_storage::LocalStore
 experimental impl core::marker::Unpin for knotrel_storage::LocalStore
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStore
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStore
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::LocalStore
 experimental impl knotrel_storage::SnapshotStore for knotrel_storage::LocalStore
 experimental knotrel_storage::LocalStoreOptions

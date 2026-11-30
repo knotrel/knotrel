@@ -202,7 +202,7 @@ durable state. "Replacement" means publication of a new generation by import.
 | `requests_outcome_uncertain_total` | counter | How often may a state change have happened without its caller learning the result? | One per **observation**, not per distinct request (section 8): a caller stopped waiting for an admitted state-changing job (`request_timeout`, `cancelled`), or such a job's worker panicked (`worker_panic`). One request can contribute a caller observation and later a `worker_panic`. `http_requests_total{status_class="cancelled"}` is unchanged and counts every dropped request, including probes and reads. | `cause` ∈ {`request_timeout`, `cancelled`, `worker_panic`} | continues | **implemented** | E |
 | `graph_jobs_outstanding` | gauge, jobs | How deep is each lane's backlog? | Admission permits of the lane held at scrape (section 21): jobs admitted on the lane and not yet finished by their worker, queued or running, including jobs whose caller timed out or was cancelled; for the import lane, the import from permit acquisition (before body receipt) to its end. Never above `graph_job_capacity` of the same lane. The process-wide drain count (`Lifecycle::outstanding_jobs`) is not exported. | `lane` ∈ {`shared`, `feeder_data`, `feeder_control`, `import`} | unaffected | **implemented** | E |
 | `graph_job_capacity` | gauge, jobs | What is each lane's admission limit? | Permit limit of the lane, constant after startup: `shared` = `max_pending_jobs`, `feeder_data` = `KNOTREL_FEEDER_RESERVED_JOBS`, `feeder_control` = 2, `import` = 1 (section 21). | `lane`, same values and series as `graph_jobs_outstanding` | constant | **implemented** | E |
-| `graph_job_queue_seconds`, `graph_lock_wait_seconds`, `graph_job_execution_seconds` | histograms, s | Is latency queueing, contention or work? | Section 2 split, recorded inside the worker closure, so it is observed even when the caller has gone. Exact boundaries in section 11. | `kind` ∈ {`operation`, `batch`, `stats`, `feeder_session`, `feeder_heartbeat`, `feeder_events`, `feeder_gap`, `feeder_barrier`, `import_publish`, `inspect`} | continues | **implemented** | E |
+| `graph_job_queue_seconds`, `graph_lock_wait_seconds`, `graph_job_execution_seconds` | histograms, s | Is latency queueing, contention or work? | Section 2 split, recorded inside the worker closure, so it is observed even when the caller has gone. Exact boundaries in section 11. | `kind` ∈ {`operation`, `batch`, `stats`, `feeder_session`, `feeder_heartbeat`, `feeder_events`, `feeder_gap`, `feeder_barrier`, `import_publish`, `inspect`, `snapshot`} | continues | **implemented** | E |
 | `graph_operations_total` | counter | What mix of operations runs, and how many change the graph? | One per executed operation (section 3), counted by the worker when `GraphState::apply` returns, under the graph lock (section 12). Feeder events and imports are never counted here. | `op` ∈ {`add_node`, `link`, `cut`, `connected`, and with lifecycle support `set_node_active`, `set_edge_enabled`, `remove_node`, `node_state`, `edge_state`}; `outcome` ∈ {`changed`, `unchanged`, `error`} for mutations, {`true`, `false`, `error`} for `connected`, {`registered`, `unregistered`, `error`} for `node_state` and `edge_state` (section 19) | continues | **implemented** | E |
 | `graph_nodes`, `graph_edges` | gauges | How big is the graph? | Published by the worker, under the graph lock, when a state-changing job's graph work returns and at import publication; initialized at construction. Retains the last published values; not rolled back by a later worker panic. Read at scrape without the graph lock. Not a coherent pair (section 10). With lifecycle support they are registered counts, whatever the flags (section 19). | none | jump to published import counts | **implemented** | E |
 | `graph_active_nodes`, `graph_enabled_edges`, `graph_effective_edges` | gauges | How much of the registered topology takes part in connectivity? | Registered nodes whose flag is active; registered edges whose flag is enabled; edges in the effective graph (enabled, both endpoints active). Published together with `graph_nodes` and `graph_edges` at the same boundaries; same failure and coherence rules. Lifecycle support only (section 19). | none | jump to published import counts | **implemented** | E |
@@ -658,6 +658,7 @@ creates the job (`metrics::JobKind`), never by request content:
 | `feeder_events`, `feeder_gap`, `feeder_barrier` | `POST /v1/feeder/events`, `/gap`, `/barrier` | `Service::execute_feeder_worker` |
 | `import_publish` | `POST /v1/feeder/import` | `Service::import`, publication lock only |
 | `inspect` | `GET /v1/nodes`, `/v1/nodes/{node}`, `/v1/nodes/{node}/edges`, `/v1/edges` | `Service::run_read`, shared lock (section 20) |
+| `snapshot` | `POST /v1/snapshots`: the in-memory copy only; encoding and disk I/O run after the lock is released and are not timed here | `Service::run_read`, shared lock (section 23) |
 
 Series exist only for kinds reachable in the configured mode. In standalone
 mode the feeder and import endpoints refuse with `mode_conflict` before
@@ -1776,3 +1777,23 @@ The limiter wait happens before `knotrel_graph_job_queue_seconds` starts, so the
 four phases of an all-query request are disjoint: limiter wait, blocking-pool
 queue, lock wait, execution. A waiting request keeps its `shared` lane permit,
 so `knotrel_graph_jobs_outstanding{lane="shared"}` counts it.
+
+## 23. Snapshot metrics (experimental, new in 1.3)
+
+Registered only with `KNOTREL_SNAPSHOT_DIR`
+([ADR 0016](architecture/0016-authority-snapshots-and-restore.md),
+[http-api.md](http-api.md#snapshots-opt-in)); they are not among the stable
+families. Every series is created at startup, so a dashboard sees zeros
+before the first snapshot.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `knotrel_snapshot_operations_total{operation, outcome}` | counter | snapshot operations that reached the store: `operation="create"` counts `POST /v1/snapshots` that copied the graph, with `outcome="success"` once the snapshot is durable or `outcome="failure"` when encoding or the store failed (earlier snapshots kept); refusals before the copy (`409`) and admission refusals count nothing |
+| `knotrel_snapshot_last_success_timestamp_seconds` | gauge, s | wall-clock time (Unix seconds) at which the last successful snapshot became durable; `0` before the first |
+| `knotrel_snapshot_bytes` | gauge, bytes | size of the last successful snapshot; `0` before the first |
+
+The in-memory copy under the read lock is observed by the job-phase
+histograms with `kind="snapshot"` (section 11). Logs carry `snapshot_id`,
+`size_bytes`, `generation` and `pruned` on success, and the error on failure;
+a retention failure after a durable publication is a warning. No performance
+claim is made for snapshots (tracked by #187).

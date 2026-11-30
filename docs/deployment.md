@@ -250,6 +250,40 @@ After any restart:
 - the feeder must rediscover through `/v1/info` and perform an authoritative
   `create_only` import from the source.
 
+## Snapshot directory
+
+Experimental, new in 1.3 ([http-api.md](http-api.md#snapshots-opt-in)).
+Source-managed mode only:
+
+```sh
+mkdir -p /srv/knotrel/snapshots && sudo chown 10001:10001 /srv/knotrel/snapshots
+docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
+  -e KNOTREL_MODE=source_managed -e KNOTREL_SNAPSHOT_DIR=/snapshots \
+  -v /srv/knotrel/snapshots:/snapshots --stop-timeout 15 knotrel-server:example
+curl -s -X POST http://127.0.0.1:8080/v1/snapshots   # after the feeder's first import
+```
+
+The example image runs as UID 10001, so the mounted directory must be
+writable by that user.
+
+- **One owner.** The server creates the directory if missing and takes an
+  exclusive advisory lock on `store.lock` at startup. A second server, or any
+  other process holding the lock, makes startup fail; the operating system
+  releases the lock when the process exits, so there is no stale lock to clean
+  up. Never point two servers at one directory.
+- **Files.** `snapshot-<id>.knrs` files plus temporary files during a
+  publication. The two newest valid snapshots are kept; budget disk for three
+  snapshots (two kept plus one being written).
+- **Permissions.** The server's user needs read, write and execute on the
+  directory. Snapshots are not encrypted and hold every node and edge ID:
+  protect the directory like the source data (file-system permissions, an
+  encrypted volume if required).
+- **Failures.** A full disk or a permission error answers 503
+  `snapshot_failed`; earlier snapshots and the in-memory graph are unchanged.
+  `knotrel_snapshot_operations_total{outcome="failure"}` counts them.
+- **Restore** at startup is not part of this change yet (#157): after a
+  restart the feeder still bootstraps with a `create_only` import.
+
 ## Gateway with TLS and authentication
 
 Knotrel has no TLS or authentication of its own. The supported way to expose

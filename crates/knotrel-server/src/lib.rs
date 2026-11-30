@@ -110,6 +110,7 @@ mod logging;
 mod metrics;
 mod serve;
 mod service;
+mod snapshot;
 pub use configuration::{ConfigError, ServerConfig, ServerMode};
 #[cfg(feature = "test-support")]
 pub use lifecycle::{GateDecision, WorkerPauseHandle};
@@ -310,6 +311,7 @@ fn build_router_from_service(
         .route(api::Route::Node.as_str(), get(api::get_node))
         .route(api::Route::NodeEdges.as_str(), get(api::list_node_edges))
         .route(api::Route::Edges.as_str(), get(api::list_edges))
+        .route(api::Route::Snapshots.as_str(), post(api::create_snapshot))
         .route(
             api::Route::Operations.as_str(),
             post(api::single).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
@@ -426,6 +428,11 @@ pub(crate) struct ServerInfo {
     /// serialized only in source-managed mode.
     #[serde(skip_serializing_if = "Option::is_none")]
     feeder_reserved_jobs: Option<usize>,
+    /// Persistence of the default graph (ADR 0016): `snapshot` with
+    /// `KNOTREL_SNAPSHOT_DIR`, else `none`; serialized only in source-managed
+    /// mode. The directory path is never exposed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    persistence: Option<&'static str>,
 }
 
 #[cfg(test)]

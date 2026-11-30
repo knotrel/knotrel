@@ -21,6 +21,8 @@ test-support = []
 tokio = { version = "1", default-features = false, features = ["sync"] }
 parking_lot.workspace = true
 getrandom.workspace = true
+# Snapshot hooks (ADR 0016): the image types only; no I/O happens here.
+knotrel-storage.workspace = true
 
 [dev-dependencies]
 knotrel-core.workspace = true

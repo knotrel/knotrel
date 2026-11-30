@@ -18,6 +18,7 @@ test-support = ["knotrel-runtime/test-support"]
 [dependencies]
 knotrel-core.workspace = true
 knotrel-runtime.workspace = true
+knotrel-storage.workspace = true
 axum.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

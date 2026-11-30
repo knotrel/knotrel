@@ -20,13 +20,16 @@ non-guarantee. A machine-readable standard definition is available in the
   direct client mutations are rejected (see [Mode rules](#mode-rules)).
 - **Restart loses the whole graph.** Nothing is written to disk and nothing is
   recovered. A clean shutdown (SIGINT/SIGTERM) discards the graph too: the next
-  process always starts empty.
+  process always starts empty. The one exception is opt-in: in source-managed
+  mode with `KNOTREL_SNAPSHOT_DIR`, `POST /v1/snapshots` writes the graph to
+  disk on demand ([Snapshots](#snapshots-opt-in)).
 
 ## Non-guarantees
 
 The server does not provide any of the following:
 
-- persistence, snapshots, write-ahead logging or recovery after a restart or crash;
+- persistence, write-ahead logging or recovery after a restart or crash, beyond
+  the opt-in, on-demand [snapshots](#snapshots-opt-in) of a source-managed graph;
 - high availability, replication or failover;
 - rollback of earlier operations in a batch, or any transaction spanning
   several requests;
@@ -793,10 +796,10 @@ code, its status and where it comes from (the same table is in the
 | `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the route's role ([authentication](#authentication-opt-in)) |
 | `generation_exhausted` | 409 | import: the generation counter cannot advance |
 | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
-| `graph_desynchronized` | 409 | events, barrier: the graph is desynchronized |
+| `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
 | `graph_not_found` | 404 | [graph resources](#graph-resources-experimental-new-in-13): no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
 | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS` is reached (experimental) |
-| `graph_uninitialized` | 409 | events, gap, barrier: no baseline imported |
+| `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
 | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
 | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
 | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
@@ -821,6 +824,9 @@ code, its status and where it comes from (the same table is in the
 | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
 | `session_required` | 409 | heartbeat, import, events, gap, barrier: no registered session |
 | `shutting_down` | 503 | every request except `GET`/`HEAD` on `/health`, `/ready` and `/metrics`, while draining (also unknown routes and other methods on those paths) |
+| `snapshot_failed` | 503 | snapshots: encoding or the snapshot store failed (disk full, permissions); earlier snapshots and the graph are unchanged (experimental) |
+| `snapshot_in_progress` | 409 | snapshots: another snapshot is being taken (experimental) |
+| `snapshots_disabled` | 409 | snapshots: no `KNOTREL_SNAPSHOT_DIR` (experimental) |
 | `source_epoch_mismatch` | 409 | events: different `source_epoch`; desynchronizes |
 | `source_mismatch` | 409 | events: different `source_id` |
 | `source_predecessor_mismatch` | 409 | events: `prev_delivery_sequence` or `prev_source_position` does not match; desynchronizes |
@@ -869,6 +875,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3). Admitted jobs of one tenant over all its graph resources; the default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3). Running jobs of one tenant over all its graph resources; the default graph is exempt. Positive integer | available parallelism |
+| `KNOTREL_SNAPSHOT_DIR` | Experimental (new in 1.3, [ADR 0016](architecture/0016-authority-snapshots-and-restore.md)). Directory for the snapshots of the default graph ([Snapshots](#snapshots-opt-in)). Accepted only with `KNOTREL_MODE=source_managed`: with `standalone` startup fails, there is no fallback to persistence `none`. It is created if missing and locked at startup, after every other setting is validated; startup fails if another process holds the lock or the directory cannot be created or locked | unset (persistence `none`) |
 | `KNOTREL_MAX_NODES` | Nonnegative ASCII decimal integer fitting `usize`, or exactly `unlimited` | `100000` |
 | `KNOTREL_MAX_EDGES` | Nonnegative ASCII decimal integer fitting `usize`, or exactly `unlimited` | `500000` |
 | `KNOTREL_MAX_CONNECTIONS` | ASCII decimal integer from 1 through 1000000 | `1024` |
@@ -970,16 +977,6 @@ not bind the configured address: the caller owns its listener. The original
 default limits. Direct core callers use `ConnectivityGraph::new(EngineConfig)`;
 the core never loads server configuration or reads the environment.
 
-### Startup configuration planned for v1.3.0
-
-**Not implemented in this release.** Planned by
-[ADR 0016](architecture/0016-authority-snapshots-and-restore.md) (decision Q5);
-the variable is added to the table above when it ships.
-
-| Variable | Planned value | Planned default |
-| --- | --- | --- |
-| `KNOTREL_SNAPSHOT_DIR` | Directory that holds the snapshots of the default graph. Accepted only with `KNOTREL_MODE=source-managed` (snapshots require external authority); with `standalone` startup fails. Snapshots are taken on demand, not on a schedule. After a restore the graph stays unready until the feeder's barrier succeeds | Absent: persistence `none`, today's behavior |
-
 ## Authentication (opt-in)
 
 Experimental, new in 1.3 ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md),
@@ -1049,7 +1046,7 @@ the `default` graph belongs to no tenant.
 | `feeder-data` | `POST /v1/feeder/events` |
 | `import` | `POST /v1/feeder/import` |
 | `read` | also `GET /v1/graphs` and `GET /v1/graphs/{graph_id}` |
-| `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}` |
+| `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`; `POST /v1/snapshots` (new in 1.3) |
 | `tenant-admin` | the `tenant` parameter of the graph resource routes (acting on another tenant), together with the operation's own role |
 
 Probes and metrics need an identity too. A mutation needs both `read` and
@@ -1144,6 +1141,11 @@ share one instance. No hierarchy or typed-node model is introduced.
 In source-managed mode the object also contains `instance_id`, `generation`
 (a JSON integer up to 2^64 − 1, so JavaScript clients must parse it
 losslessly), `sync_status` and, once one exists, the raw `source_position`.
+Once a generation exists it also contains (experimental, new in 1.3) the
+generation's `source_id` and `source_epoch` and its
+`applied_delivery_sequence` (`0` right after an import; the next event carries
+this value plus one), so a feeder can decide after registering its session
+whether to resume with events or replace the graph.
 The response carries the same version headers as `/v1/operations`.
 
 With lifecycle support the object also contains `active_node_count`,
@@ -1199,6 +1201,49 @@ A partial mutation is not rolled back and cannot be read through `/v1/stats`.
 Recover by replacing/restarting the service; in-memory data is not persisted.
 Disconnecting an admitted stats caller does not release its permit before its worker finishes. `/v1/info`
 `/health` and `/ready` remain independent of this queue.
+
+## Snapshots (opt-in)
+
+Experimental, new in 1.3 ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md),
+issue [#157](https://github.com/knotrel/knotrel/issues/157)). Off by default.
+With `KNOTREL_MODE=source_managed` and `KNOTREL_SNAPSHOT_DIR=<dir>`, the
+default graph has persistence `snapshot` (`"persistence": "snapshot"` in
+`GET /v1/info`; `none` without a directory; the path is never exposed) and
+`POST /v1/snapshots` writes it to disk on demand. There is no schedule: the
+operator or the feeder decides when.
+
+`POST /v1/snapshots` (role `graph-admin`; the body is ignored):
+
+1. Answers 409 `snapshots_disabled` without a directory and 409
+   `snapshot_in_progress` while another snapshot runs, both before admission.
+2. Runs a read job on the shared admission lane (503 `busy` when it is full)
+   that answers 409 `graph_uninitialized` before the first import (also while
+   a baseline loads) and 409 `graph_desynchronized` on a desynchronized graph.
+   Otherwise, in `catching_up`, `ready` or `stale`, it copies every node and
+   edge with its flag, the configuration and the progress (generation,
+   `state_version`, source ID and epoch, applied source position and delivery
+   sequence) under the graph read lock. Queries keep running; feeder writes
+   wait only for this in-memory copy (about 16 bytes per node and 24 per
+   edge), never for disk I/O. The copy is exactly the graph at its applied
+   source position.
+3. Off the lock, sorts the copy into the engine-neutral format and publishes
+   it atomically: temporary file, `fsync`, rename, directory `fsync`. Then
+   retention keeps the two newest snapshots.
+4. Answers 200 with `snapshot_id` (a decimal string), `size_bytes`,
+   `generation`, `state_version`, `source_position`, `delivery_sequence`,
+   `node_count`, `edge_count` and `pruned` (older snapshots removed).
+
+A failure (disk full, permissions) answers 503 `snapshot_failed`; the earlier
+snapshots stay and the graph is never touched. A retention failure after a
+durable publication still answers 200 and is logged. A caller that times out
+or disconnects does not stop a started publication, and the next snapshot
+waits for it (`snapshot_in_progress`). A process killed during a publication
+leaves the earlier snapshots intact; the next start removes its temporary file.
+
+Restoring a snapshot at startup is the next step of #157 and is not part of
+this change yet: a restart still starts empty and the feeder bootstraps as
+before. Disk layout, locking and permissions:
+[deployment](deployment.md#snapshot-directory).
 
 ## Inspection (opt-in)
 

@@ -52,10 +52,11 @@ enum Setting {
     TenantMaxGraphs,
     TenantMaxPendingJobs,
     TenantMaxExecutingJobs,
+    SnapshotDir,
 }
 
 impl Setting {
-    const ALL: [Self; 23] = [
+    const ALL: [Self; 24] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -79,6 +80,7 @@ impl Setting {
         Self::TenantMaxGraphs,
         Self::TenantMaxPendingJobs,
         Self::TenantMaxExecutingJobs,
+        Self::SnapshotDir,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -106,6 +108,7 @@ impl Setting {
             Self::TenantMaxGraphs => "KNOTREL_TENANT_MAX_GRAPHS",
             Self::TenantMaxPendingJobs => "KNOTREL_TENANT_MAX_PENDING_JOBS",
             Self::TenantMaxExecutingJobs => "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
+            Self::SnapshotDir => "KNOTREL_SNAPSHOT_DIR",
         }
     }
 
@@ -147,6 +150,7 @@ pub struct ServerConfig {
     max_concurrent_queries: Option<usize>,
     authentication: Authentication,
     tenant_quotas: TenantQuotas,
+    snapshots: Option<std::sync::Arc<crate::snapshot::SnapshotDir>>,
 }
 
 /// A malformed or unsupported startup setting.
@@ -182,6 +186,7 @@ impl Default for ServerConfig {
             max_concurrent_queries: None,
             authentication: Authentication::none(),
             tenant_quotas: TenantQuotas::default(),
+            snapshots: None,
         }
     }
 }
@@ -313,6 +318,7 @@ impl ServerConfig {
             max_concurrent_queries: None,
             authentication: Authentication::none(),
             tenant_quotas: TenantQuotas::default(),
+            snapshots: None,
         })
     }
 
@@ -521,6 +527,56 @@ impl ServerConfig {
         &self.authentication
     }
 
+    /// Enables snapshots of the default graph in `dir` (experimental, new in
+    /// 1.3, [ADR 0016]): persistence `snapshot`, `POST /v1/snapshots` and,
+    /// at startup, restore from the newest valid snapshot.
+    ///
+    /// Opens the directory now, creating it if missing, and takes its
+    /// exclusive lock, held while this configuration or a router built from
+    /// it is alive: two servers never share one snapshot directory. Call it
+    /// last, after [`Self::with_mode`]. The router refuses to start in
+    /// standalone mode with a snapshot directory (see the routers' panic
+    /// sections); there is no fallback to persistence `none`.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_SNAPSHOT_DIR` unless the mode is
+    /// [`ServerMode::SourceManaged`] (authority `direct` with snapshots is
+    /// refused), when the path is empty, when another owner holds the
+    /// directory's lock, or when the directory cannot be created, read or
+    /// locked.
+    ///
+    /// [ADR 0016]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0016-authority-snapshots-and-restore.md
+    pub fn with_snapshot_dir(
+        mut self,
+        dir: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        if self.mode != ServerMode::SourceManaged {
+            return Err(ConfigError(format!(
+                "{} requires {}=source_managed: snapshots of a graph with direct \
+                 authority are refused (ADR 0016)",
+                Setting::SnapshotDir,
+                Setting::Mode
+            )));
+        }
+        let snapshots = crate::snapshot::SnapshotDir::open(dir.into(), self.graph_limits)
+            .map_err(|reason| ConfigError(format!("{}: {reason}", Setting::SnapshotDir)))?;
+        self.snapshots = Some(std::sync::Arc::new(snapshots));
+        Ok(self)
+    }
+
+    /// The snapshot directory set by [`Self::with_snapshot_dir`], if any
+    /// (experimental, new in 1.3).
+    pub fn snapshot_dir(&self) -> Option<&std::path::Path> {
+        self.snapshots
+            .as_deref()
+            .map(crate::snapshot::SnapshotDir::path)
+    }
+
+    pub(crate) fn snapshots(&self) -> Option<&std::sync::Arc<crate::snapshot::SnapshotDir>> {
+        self.snapshots.as_ref()
+    }
+
     /// Returns the operating mode of the server.
     pub fn mode(&self) -> ServerMode {
         self.mode
@@ -641,6 +697,11 @@ impl ServerConfig {
     /// (64) and `KNOTREL_TENANT_MAX_EXECUTING_JOBS` (available parallelism)
     /// are nonnegative integers (the last one positive); see
     /// [`Self::with_tenant_quotas`] (experimental, new in 1.3).
+    ///
+    /// `KNOTREL_SNAPSHOT_DIR` (experimental, new in 1.3) is a directory path,
+    /// accepted only with `KNOTREL_MODE=source_managed`; it is opened and
+    /// locked here, after every other setting is validated
+    /// ([`Self::with_snapshot_dir`]).
     ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
@@ -876,7 +937,7 @@ impl ServerConfig {
                 None => Ok(default),
             }
         };
-        Self::build(address, allow_non_loopback, engine, max_pending_jobs)?
+        let config = Self::build(address, allow_non_loopback, engine, max_pending_jobs)?
             .with_mode(mode)
             .with_authentication(authentication)
             .with_metrics_enabled(metrics_enabled)
@@ -904,7 +965,13 @@ impl ServerConfig {
             .with_shutdown_timeout(timeout(
                 Setting::ShutdownTimeoutMs,
                 defaults.shutdown_timeout,
-            )?)
+            )?)?;
+        // Last: opening the directory has effects (creation, lock), so it
+        // happens only once every other setting is valid.
+        match settings.get(&Setting::SnapshotDir) {
+            Some(dir) => config.with_snapshot_dir(dir),
+            None => Ok(config),
+        }
     }
 }
 
@@ -1012,6 +1079,7 @@ mod tests {
                 "KNOTREL_TENANT_MAX_GRAPHS",
                 "KNOTREL_TENANT_MAX_PENDING_JOBS",
                 "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
+                "KNOTREL_SNAPSHOT_DIR",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -1729,5 +1797,46 @@ mod tests {
             ServerConfig::DEFAULT_HEADER_READ_TIMEOUT
         );
         assert_eq!(defaults.mode(), ServerMode::Standalone);
+    }
+
+    #[test]
+    fn snapshot_dir_is_opened_last_and_only_in_source_managed_mode() {
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-config-snapshot-dir-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let variable = |mode: &str, extra: Option<(&str, &str)>| {
+            let mut variables: Vec<(OsString, OsString)> = vec![
+                ("KNOTREL_MODE".into(), mode.into()),
+                ("KNOTREL_SNAPSHOT_DIR".into(), dir.clone().into_os_string()),
+            ];
+            variables.extend(extra.map(|(name, value)| (name.into(), value.into())));
+            ServerConfig::from_variables(variables)
+        };
+        let error = variable("standalone", None).unwrap_err().to_string();
+        assert!(error.starts_with("KNOTREL_SNAPSHOT_DIR requires KNOTREL_MODE=source_managed"));
+        // Another invalid setting fails first: the directory is not created.
+        let error = variable("source_managed", Some(("KNOTREL_MAX_NODES", "x")))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("KNOTREL_MAX_NODES"), "{error}");
+        assert!(!dir.exists());
+
+        let config = variable("source_managed", Some(("KNOTREL_MAX_NODES", "5"))).unwrap();
+        assert_eq!(config.snapshot_dir(), Some(dir.as_path()));
+        assert!(dir.is_dir());
+        let error = variable("source-managed", None).unwrap_err().to_string();
+        assert!(error.starts_with("KNOTREL_SNAPSHOT_DIR: "), "{error}");
+        assert!(error.contains("locked"), "{error}");
+        drop(config);
+        assert!(ServerConfig::default().snapshot_dir().is_none());
+        let error = ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_snapshot_dir("")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nonempty"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

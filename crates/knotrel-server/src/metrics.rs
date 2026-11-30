@@ -236,10 +236,11 @@ pub(crate) enum JobKind {
     FeederBarrier,
     ImportPublish,
     Inspect,
+    Snapshot,
 }
 
 impl JobKind {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Operation,
         Self::Batch,
         Self::Stats,
@@ -250,6 +251,7 @@ impl JobKind {
         Self::FeederBarrier,
         Self::ImportPublish,
         Self::Inspect,
+        Self::Snapshot,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -264,16 +266,20 @@ impl JobKind {
             Self::FeederBarrier => "feeder_barrier",
             Self::ImportPublish => "import_publish",
             Self::Inspect => "inspect",
+            Self::Snapshot => "snapshot",
         }
     }
 
     /// Whether HTTP can create this job in `mode`; feeder and import
     /// endpoints answer `mode_conflict` in standalone mode before admission,
     /// and inspection routes answer `inspection_disabled` before admission
-    /// unless `inspection` is enabled.
-    fn reachable_in(self, mode: ServerMode, inspection: bool) -> bool {
+    /// unless `inspection` is enabled; `POST /v1/snapshots` answers
+    /// `snapshots_disabled` before admission without a snapshot directory,
+    /// which only source-managed mode accepts.
+    fn reachable_in(self, mode: ServerMode, inspection: bool, snapshots: bool) -> bool {
         match self {
             Self::Inspect => inspection,
+            Self::Snapshot => snapshots,
             Self::Operation | Self::Batch | Self::Stats => true,
             _ => mode == ServerMode::SourceManaged,
         }
@@ -768,6 +774,55 @@ pub(crate) struct ServiceTelemetry {
     catchup: Option<CatchupMetrics>,
     // Present only when `KNOTREL_MAX_CONCURRENT_QUERIES` is set (B2).
     query_limiter: Option<LimiterMetrics>,
+    // Present only with a snapshot directory (`KNOTREL_SNAPSHOT_DIR`).
+    snapshots: Option<SnapshotMetrics>,
+}
+
+/// Snapshot operation, the `operation` label of the snapshot counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotOperation {
+    /// `POST /v1/snapshots`.
+    Create,
+}
+
+impl SnapshotOperation {
+    const ALL: [Self; 1] = [Self::Create];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+        }
+    }
+}
+
+/// Terminal outcome of a snapshot operation, the `outcome` label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotOutcome {
+    /// Published durably.
+    Success,
+    /// Encoding or the store failed; earlier snapshots are unchanged.
+    Failure,
+}
+
+impl SnapshotOutcome {
+    const ALL: [Self; 2] = [Self::Success, Self::Failure];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+/// Pre-created snapshot series; present only with a snapshot directory.
+#[derive(Debug)]
+struct SnapshotMetrics {
+    family: Family<OperationLabels, Counter>,
+    // Indexed by `SnapshotOperation`, then `SnapshotOutcome`.
+    operations: [[Counter; SnapshotOutcome::ALL.len()]; SnapshotOperation::ALL.len()],
+    last_success: Gauge<f64, AtomicU64>,
+    bytes: Gauge,
 }
 
 /// B2 query limiter observations: wait for a permit, and requests waiting.
@@ -841,6 +896,7 @@ impl ServiceTelemetry {
         lifecycle: bool,
         inspection: bool,
         query_limiter: bool,
+        snapshots: bool,
     ) -> Arc<Self> {
         let rejected_family = Family::<RejectionLabels, Counter>::default();
         let uncertain_family = Family::<OutcomeLabels, Counter>::default();
@@ -862,7 +918,7 @@ impl ServiceTelemetry {
         let lock_wait_family: PhaseFamily = Family::new_with_constructor(job_phase_histogram);
         let execution_family: PhaseFamily = Family::new_with_constructor(job_phase_histogram);
         let phases = JobKind::ALL.map(|kind| {
-            kind.reachable_in(mode, inspection).then(|| {
+            kind.reachable_in(mode, inspection, snapshots).then(|| {
                 let labels = [("kind", kind.label())];
                 PhaseHistograms {
                     queue: queue_family.get_or_create(&labels).clone(),
@@ -962,6 +1018,25 @@ impl ServiceTelemetry {
             query_limiter: query_limiter.then(|| LimiterMetrics {
                 wait: job_phase_histogram(),
                 waiting: Gauge::default(),
+            }),
+            snapshots: snapshots.then(|| {
+                let family = Family::<OperationLabels, Counter>::default();
+                let operations = SnapshotOperation::ALL.map(|operation| {
+                    SnapshotOutcome::ALL.map(|outcome| {
+                        family
+                            .get_or_create(&[
+                                ("operation", operation.label()),
+                                ("outcome", outcome.label()),
+                            ])
+                            .clone()
+                    })
+                });
+                SnapshotMetrics {
+                    family,
+                    operations,
+                    last_success: Gauge::default(),
+                    bytes: Gauge::default(),
+                }
             }),
         })
     }
@@ -1072,12 +1147,60 @@ impl ServiceTelemetry {
                 limiter.waiting.clone(),
             );
         }
+        if let Some(snapshots) = &self.snapshots {
+            registry.register(
+                "knotrel_snapshot_operations",
+                "Snapshot operations that reached the store, by operation and terminal outcome: create counts POST /v1/snapshots that copied the graph (success once the snapshot is durable, failure when encoding or the store failed and earlier snapshots were kept); refusals before the copy (409) count nothing; present only with KNOTREL_SNAPSHOT_DIR",
+                snapshots.family.clone(),
+            );
+            registry.register(
+                "knotrel_snapshot_last_success_timestamp_seconds",
+                "Wall-clock time (Unix seconds) at which the last successful snapshot became durable, 0 before the first; present only with KNOTREL_SNAPSHOT_DIR",
+                snapshots.last_success.clone(),
+            );
+            registry.register(
+                "knotrel_snapshot_bytes",
+                "Size in bytes of the last successful snapshot, 0 before the first; present only with KNOTREL_SNAPSHOT_DIR",
+                snapshots.bytes.clone(),
+            );
+        }
         if let Some(catchup) = &self.catchup {
             registry.register(
                 "knotrel_catchup_duration_seconds",
                 "Completed catch-up intervals on the monotonic clock, by kind: from the publication of an import (initial for create_only, replacement for replace) to the first synchronized barrier in that generation, observed once per interval; includes any time the generation spent stale; an interval replaced by a newer import, left on a desynchronized graph, or whose barrier worker panicked is not observed; not source lag and not the time since the last event",
                 catchup.durations_family.clone(),
             );
+        }
+    }
+
+    /// Counts one snapshot operation that reached the store; a success also
+    /// publishes its size and the current wall-clock time.
+    pub(crate) fn snapshot(
+        &self,
+        operation: SnapshotOperation,
+        outcome: SnapshotOutcome,
+        size_bytes: u64,
+    ) {
+        let Some(snapshots) = &self.snapshots else {
+            return;
+        };
+        let operation_index = SnapshotOperation::ALL
+            .iter()
+            .position(|&known| known == operation)
+            .unwrap_or_default();
+        let outcome_index = SnapshotOutcome::ALL
+            .iter()
+            .position(|&known| known == outcome)
+            .unwrap_or_default();
+        snapshots.operations[operation_index][outcome_index].inc();
+        if outcome == SnapshotOutcome::Success {
+            snapshots
+                .bytes
+                .set(i64::try_from(size_bytes).unwrap_or(i64::MAX));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |elapsed| elapsed.as_secs_f64());
+            snapshots.last_success.set(now);
         }
     }
 
