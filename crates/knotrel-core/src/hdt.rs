@@ -76,7 +76,7 @@ pub struct HdtStats {
 }
 
 #[derive(Debug)]
-struct Edge {
+pub(crate) struct Edge {
     level: usize,
     // Empty for non-tree edges; otherwise one handle pair for each F_0..F_level.
     arcs: tinyvec::TinyVec<[Arcs; LEVEL_ARCS_INLINE_CAPACITY]>,
@@ -253,8 +253,9 @@ impl Level {
 /// Neither graph state nor query answers are protected by internal locks.
 #[derive(Debug, Default)]
 pub struct HdtGraph {
-    ids: FxHashMap<NodeId, usize>,
-    edges: FxHashMap<Key, Edge>,
+    // Read by `ConnectivityGraph`'s bulk listing.
+    pub(crate) ids: FxHashMap<NodeId, usize>,
+    pub(crate) edges: FxHashMap<Key, Edge>,
     levels: Vec<Level>,
     stats: HdtStats,
 }
@@ -270,18 +271,6 @@ impl HdtGraph {
             return false;
         };
         self.edges.contains_key(&(a.min(b), a.max(b)))
-    }
-
-    /// Calls `visit` once per registered vertex, in unspecified order; `O(V)`.
-    pub(crate) fn for_each_node(&self, visit: impl FnMut(NodeId)) {
-        self.ids.keys().copied().for_each(visit);
-    }
-
-    /// Calls `visit(low, high)` once per edge, `low < high`; see
-    /// [`crate::visit_index_edges`].
-    pub(crate) fn for_each_edge(&self, visit: impl FnMut(NodeId, NodeId)) {
-        let ids = self.ids.iter().map(|(&node, &index)| (node, index));
-        crate::visit_index_edges(ids, self.ids.len(), self.edges.keys().copied(), visit);
     }
 
     /// Creates an empty graph in O(1) time.

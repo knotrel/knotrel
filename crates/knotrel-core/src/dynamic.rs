@@ -88,9 +88,10 @@ pub struct ForestStats {
 /// Queries allocate no scratch, cache no answers and use no internal locks.
 #[derive(Debug, Default)]
 pub struct ForestGraph {
-    ids: FxHashMap<NodeId, usize>,
-    non_tree: Vec<BTreeSet<usize>>,
-    edges: FxHashMap<(usize, usize), Option<(usize, usize)>>,
+    // Read by `ConnectivityGraph`'s bulk listing.
+    pub(crate) ids: FxHashMap<NodeId, usize>,
+    pub(crate) non_tree: Vec<BTreeSet<usize>>,
+    pub(crate) edges: FxHashMap<(usize, usize), Option<(usize, usize)>>,
     forest: Forest,
     stats: ForestStats,
 }
@@ -105,18 +106,6 @@ impl ForestGraph {
             return false;
         };
         self.edges.contains_key(&(a.min(b), a.max(b)))
-    }
-
-    /// Calls `visit` once per registered vertex, in unspecified order; `O(V)`.
-    pub(crate) fn for_each_node(&self, visit: impl FnMut(NodeId)) {
-        self.ids.keys().copied().for_each(visit);
-    }
-
-    /// Calls `visit(low, high)` once per edge, `low < high`; see
-    /// [`crate::visit_index_edges`].
-    pub(crate) fn for_each_edge(&self, visit: impl FnMut(NodeId, NodeId)) {
-        let ids = self.ids.iter().map(|(&node, &index)| (node, index));
-        crate::visit_index_edges(ids, self.non_tree.len(), self.edges.keys().copied(), visit);
     }
 
     /// Creates an empty graph in O(1) time.

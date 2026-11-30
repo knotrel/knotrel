@@ -484,8 +484,8 @@ impl ConnectivityGraph {
     pub fn for_each_node(&self, visit: impl FnMut(NodeId)) {
         match &self.backend {
             Backend::Compact(graph) => graph.for_each_node(visit),
-            Backend::EulerTour(graph) => graph.for_each_node(visit),
-            Backend::Hdt(graph) => graph.for_each_node(visit),
+            Backend::EulerTour(graph) => graph.ids.keys().copied().for_each(visit),
+            Backend::Hdt(graph) => graph.ids.keys().copied().for_each(visit),
             Backend::ClusterForest(graph) => graph.for_each_node(visit),
         }
     }
@@ -513,8 +513,19 @@ impl ConnectivityGraph {
     pub fn for_each_edge(&self, visit: impl FnMut(NodeId, NodeId)) {
         match &self.backend {
             Backend::Compact(graph) => graph.for_each_edge(visit),
-            Backend::EulerTour(graph) => graph.for_each_edge(visit),
-            Backend::Hdt(graph) => graph.for_each_edge(visit),
+            // Both engines key their edges by dense index pairs.
+            Backend::EulerTour(graph) => crate::visit_index_edges(
+                graph.ids.iter().map(|(&node, &index)| (node, index)),
+                graph.non_tree.len(),
+                graph.edges.keys().copied(),
+                visit,
+            ),
+            Backend::Hdt(graph) => crate::visit_index_edges(
+                graph.ids.iter().map(|(&node, &index)| (node, index)),
+                graph.ids.len(),
+                graph.edges.keys().copied(),
+                visit,
+            ),
             Backend::ClusterForest(graph) => graph.for_each_edge(visit),
         }
     }
