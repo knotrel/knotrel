@@ -31,6 +31,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::deletion::DrainSignal;
 use crate::id::{GraphId, TenantId};
+use crate::record::GraphRecord;
 use crate::registry::RegistryInner;
 use crate::tenant::TenantAccount;
 use crate::{ImportPermit, LimitError};
@@ -262,8 +263,11 @@ pub(crate) struct GraphCell<S> {
     query_limiter: Option<Arc<Semaphore>>,
     registry: Weak<RegistryInner<S>>,
     pub(crate) drained: Arc<DrainSignal>,
-    /// The owning tenant's quotas; `None` for the local default tenant.
+    /// The owning tenant's quotas; `None` only for the default graph.
     account: Option<Arc<TenantAccount>>,
+    /// The descriptive record; changed only through
+    /// [`Runtime::update_record`](crate::Runtime::update_record).
+    pub(crate) record: parking_lot::Mutex<GraphRecord>,
 }
 
 impl<S> GraphCell<S> {
@@ -274,6 +278,7 @@ impl<S> GraphCell<S> {
         registry: Weak<RegistryInner<S>>,
         state: Option<S>,
         account: Option<Arc<TenantAccount>>,
+        record: GraphRecord,
     ) -> Self {
         Self {
             id,
@@ -294,6 +299,7 @@ impl<S> GraphCell<S> {
             registry,
             drained: Arc::new(DrainSignal::default()),
             account,
+            record: parking_lot::Mutex::new(record),
         }
     }
 
@@ -312,7 +318,7 @@ impl<S> GraphCell<S> {
         }
     }
 
-    fn status(&self) -> GraphStatus {
+    pub(crate) fn status(&self) -> GraphStatus {
         match self.lifecycle.load(Ordering::SeqCst) {
             LOADING => GraphStatus::Loading,
             DELETING => GraphStatus::Deleting,
@@ -340,11 +346,24 @@ impl<S> GraphCell<S> {
     /// Enters `Deleting`. Returns false if it already was. Removes the graph
     /// at once if nothing pins it.
     pub(crate) fn begin_deletion(self: &Arc<Self>) -> bool {
-        let first = self.lifecycle.swap(DELETING, Ordering::SeqCst) != DELETING;
+        let first = self.mark_deleting();
+        self.finalize_if_unpinned();
+        first
+    }
+
+    /// Writes `Deleting`; returns whether this call did (first request).
+    /// Takes no lock, so it may run under the record lock.
+    pub(crate) fn mark_deleting(&self) -> bool {
+        self.lifecycle.swap(DELETING, Ordering::SeqCst) != DELETING
+    }
+
+    /// The second half of [`Self::begin_deletion`]: removes the graph if no
+    /// pin is left. Takes the registry lock, so it must not run under the
+    /// record lock (listing takes the registry lock, then record locks).
+    pub(crate) fn finalize_if_unpinned(self: &Arc<Self>) {
         if self.pins.load(Ordering::SeqCst) == 0 {
             self.finalize();
         }
-        first
     }
 
     /// Removes the graph once: drops its state, erases its registry entry
@@ -509,7 +528,7 @@ impl<S> GraphHandle<S> {
         Self { pin }
     }
 
-    fn cell(&self) -> &GraphCell<S> {
+    pub(crate) fn cell(&self) -> &GraphCell<S> {
         self.pin.cell()
     }
 
@@ -526,6 +545,12 @@ impl<S> GraphHandle<S> {
     /// The graph's admission limits.
     pub fn limits(&self) -> AdmissionLimits {
         self.cell().limits
+    }
+
+    /// A copy of the graph's descriptive record. Takes the record's own
+    /// short lock, never the graph lock, so it does not wait for jobs.
+    pub fn record(&self) -> GraphRecord {
+        self.cell().record.lock().clone()
     }
 
     /// The current lifecycle status. Lock-free.
@@ -571,7 +596,7 @@ impl<S> GraphHandle<S> {
     /// once or the job is refused.
     ///
     /// Checks, in order: deletion, loading, failure, lane permits, then the
-    /// tenant's pending-job quota (none for the local default tenant). The
+    /// tenant's pending-job quota (none for the default graph). The
     /// returned [`Admitted`] owns the permits and a pin; move it into the
     /// worker, so that the permits stay taken and the graph stays pinned
     /// until the worker ends, whatever happens to the caller.
@@ -713,7 +738,7 @@ impl<S> GraphHandle<S> {
 pub struct Admitted<S> {
     pin: Pin<S>,
     _lane: Option<OwnedSemaphorePermit>,
-    /// The tenant's pending-job slot; `None` for the local default tenant.
+    /// The tenant's pending-job slot; `None` for the default graph.
     _pending: Option<OwnedSemaphorePermit>,
     query: Option<OwnedSemaphorePermit>,
 }
@@ -750,7 +775,7 @@ impl<S> Admitted<S> {
     /// Starts the job, returning the [`Job`] that runs it.
     ///
     /// Waits for one of the tenant's executing-job slots (first come, first
-    /// served), at once for the local default tenant. Await it on the async
+    /// served), at once for the default graph. Await it on the async
     /// side, then move the job into the worker, which keeps the slot until it
     /// ends. Cancel-safe: if the future is dropped, nothing ran and every
     /// permit is released.
@@ -778,7 +803,7 @@ impl<S> Admitted<S> {
 #[must_use = "a job holds its permits until it is dropped"]
 pub struct Job<S> {
     admitted: Admitted<S>,
-    /// The tenant's executing-job slot; `None` for the local default tenant.
+    /// The tenant's executing-job slot; `None` for the default graph.
     _executing: Option<OwnedSemaphorePermit>,
 }
 

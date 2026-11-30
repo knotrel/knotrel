@@ -1,7 +1,7 @@
 //! Functional tests of per-tenant quotas (issue #156, decision Q4 of
 //! ADR 0015): one tenant's exhaustion leaves another tenant served, quotas
-//! cover the total of a tenant's graphs, and the local default tenant is
-//! exempt. Functional checks only; no performance claim.
+//! cover the total of a tenant's graphs, and only the default graph is
+//! exempt (the local default tenant's other graphs count, #155). Functional checks only; no performance claim.
 
 use std::sync::mpsc;
 use std::thread;
@@ -180,7 +180,7 @@ fn executing_quota_makes_a_tenant_wait_while_another_runs() {
 }
 
 #[test]
-fn the_local_default_tenant_is_exempt() {
+fn only_the_default_graph_is_exempt() {
     let runtime = runtime(TenantQuotas::new(0, 0, 1).unwrap());
     let default = runtime.create_default(limits(), 0).unwrap();
     // No account and no quota: the default graph's lanes are the only bound.
@@ -201,12 +201,15 @@ fn the_local_default_tenant_is_exempt() {
         "several jobs start despite an executing quota of 1"
     );
     assert!(runtime.tenant_usage(&TenantId::local_default()).is_none());
-    // The local default tenant may own further graphs without a graph quota.
-    assert!(
+    // Further graphs of the local default tenant count against the graph
+    // quota (zero here), and no account is left behind.
+    assert_eq!(
         runtime
             .create(&TenantId::local_default(), limits(), 0)
-            .is_ok()
+            .unwrap_err(),
+        CreateError::TenantQuota
     );
+    assert!(runtime.tenant_usage(&TenantId::local_default()).is_none());
     // A named tenant with a zero graph quota gets nothing, and no account
     // is left behind.
     assert_eq!(

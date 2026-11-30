@@ -32,6 +32,10 @@ items = [
     "knotrel_runtime::LookupError",
     # Proposed in WP-R PR 3 (#156), for maintainer review in its pull request.
     "knotrel_runtime::SessionError",
+    # Proposed in WP-G G1 (#155), for maintainer review in its pull request:
+    # record bounds and update refusals may grow like the other runtime errors.
+    "knotrel_runtime::RecordError",
+    "knotrel_runtime::UpdateError",
     # Approved for v1.3.0 (#185 design note, maintainer approval of 2026-11-29):
     # experimental authentication extension; actions and resources grow with the
     # graph registry.

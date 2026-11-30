@@ -119,9 +119,12 @@ pub enum Action {
     FeederData,
     /// Feeder imports.
     Import,
-    /// Graph administration (reserved for the graph registry; no route yet).
+    /// Graph administration: creating, updating and deleting graph resources
+    /// (`POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`).
     GraphAdmin,
-    /// Tenant administration (reserved for the graph registry; no route yet).
+    /// Tenant administration: with [`RoleAuthorizer`], acting on the
+    /// resources of any tenant (the `tenant` query parameter of the graph
+    /// resource routes), still subject to each action's own role.
     TenantAdmin,
 }
 
@@ -362,6 +365,11 @@ fn is_subject(bytes: &[u8]) -> bool {
 pub enum Resource {
     /// The server as a whole (probes and metrics).
     Server,
+    /// The graph resources of one tenant: creating and listing graphs.
+    Tenant {
+        /// The tenant whose graphs are listed or created.
+        tenant: TenantId,
+    },
     /// One graph, optionally owned by a tenant.
     Graph {
         /// The graph identifier (`default` for the single graph of this release).
@@ -516,7 +524,8 @@ pub trait Authorizer: Send + Sync + RefUnwindSafe + 'static {
 }
 
 /// The default authorizer: a principal may perform an action iff it holds the
-/// role of the same name and, for a graph owned by a tenant, has that tenant.
+/// role of the same name and, for a graph owned by a tenant or a tenant's
+/// graph resources, has that tenant or holds [`Action::TenantAdmin`].
 ///
 /// ```rust
 /// use knotrel_server::auth::{Action, Authorizer, Principal, Resource, RoleAuthorizer, TenantId};
@@ -528,6 +537,13 @@ pub trait Authorizer: Send + Sync + RefUnwindSafe + 'static {
 /// assert!(RoleAuthorizer.authorize(&writer, Action::Mutate, &own).is_ok());
 /// assert!(RoleAuthorizer.authorize(&writer, Action::Read, &own).is_err());
 /// assert!(RoleAuthorizer.authorize(&writer, Action::Mutate, &other).is_err());
+///
+/// // A tenant administrator may act on another tenant's graphs, but only
+/// // with the role of the action itself.
+/// let admin = Principal::new("ops")?.with_role(Action::TenantAdmin).with_role(Action::Read);
+/// let globex = Resource::Tenant { tenant: TenantId::new("globex")? };
+/// assert!(RoleAuthorizer.authorize(&admin, Action::Read, &globex).is_ok());
+/// assert!(RoleAuthorizer.authorize(&admin, Action::GraphAdmin, &globex).is_err());
 /// # Ok::<(), knotrel_server::auth::IdentityError>(())
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
@@ -543,11 +559,17 @@ impl Authorizer for RoleAuthorizer {
         if !principal.has_role(action) {
             return Err(Forbidden::new("missing_role"));
         }
-        if let Resource::Graph {
-            tenant: Some(owner),
-            ..
-        } = resource
+        let owner = match resource {
+            Resource::Graph {
+                tenant: Some(owner),
+                ..
+            }
+            | Resource::Tenant { tenant: owner } => Some(owner),
+            _ => None,
+        };
+        if let Some(owner) = owner
             && principal.tenant() != Some(owner)
+            && !principal.has_role(Action::TenantAdmin)
         {
             return Err(Forbidden::new("tenant_mismatch"));
         }
@@ -886,9 +908,11 @@ fn default_graph() -> Resource {
     Resource::graph(crate::api::DEFAULT_GRAPH_ID, None)
 }
 
-/// The action and resource of a registered route (method checks stay with the router).
-fn route_action(route: Route) -> (Action, Resource) {
-    match route {
+/// The action and resource of a registered route (method checks stay with the
+/// router), or `None` for the graph resource routes, whose handlers resolve
+/// the tenant and authorize through [`graph_scope`].
+fn route_action(route: Route) -> Option<(Action, Resource)> {
+    Some(match route {
         Route::Health | Route::Ready => (Action::Probe, Resource::Server),
         Route::Metrics => (Action::Metrics, Resource::Server),
         Route::Info | Route::Stats | Route::Operations | Route::Batch => {
@@ -902,7 +926,89 @@ fn route_action(route: Route) -> (Action, Resource) {
         }
         Route::FeederEvents => (Action::FeederData, default_graph()),
         Route::FeederImport => (Action::Import, default_graph()),
+        Route::Graphs | Route::Graph => return None,
+    })
+}
+
+/// Why a graph resource request has no tenant scope.
+#[derive(Debug)]
+pub(crate) enum ScopeError {
+    /// The `tenant` parameter is malformed, or given without authentication.
+    InvalidSelection(&'static str),
+    /// 403 `forbidden` (already logged).
+    Forbidden,
+}
+
+/// Resolves the tenant that owns the graphs of a graph resource request and
+/// authorizes `action` on it (#155).
+///
+/// The tenant always comes from the authenticated principal, never from a
+/// body, metadata or header:
+///
+/// - without authentication (`grant` is `None`): the runtime's local default
+///   tenant; a `tenant` selection is refused (there is no identity to
+///   authorize it);
+/// - with a `selection` (the `tenant` query parameter): that tenant, only for
+///   a principal holding [`Action::TenantAdmin`] (403 otherwise);
+/// - otherwise the principal's tenant; a principal without one gets 403.
+///
+/// `action` is then authorized on [`Resource::Tenant`]. This runs before any
+/// graph lookup, so a missing role answers 403 whether or not the graph
+/// exists, and lookups happen only in the resolved tenant's scope.
+pub(crate) fn graph_scope(
+    grant: Option<&Grant>,
+    selection: Option<&str>,
+    action: Action,
+) -> Result<knotrel_runtime::TenantId, ScopeError> {
+    let Some(grant) = grant else {
+        return match selection {
+            Some(_) => Err(ScopeError::InvalidSelection(
+                "the tenant parameter requires authentication",
+            )),
+            None => Ok(knotrel_runtime::TenantId::local_default()),
+        };
+    };
+    let tenant = match selection {
+        Some(name) => {
+            let tenant = TenantId::new(name)
+                .map_err(|_| ScopeError::InvalidSelection("the tenant parameter is malformed"))?;
+            if !grant.principal.has_role(Action::TenantAdmin) {
+                tracing::warn!(
+                    action = action.as_str(),
+                    reason = "tenant_selection_denied",
+                    "request refused: forbidden"
+                );
+                return Err(ScopeError::Forbidden);
+            }
+            tenant
+        }
+        None => match grant.principal.tenant() {
+            Some(tenant) => tenant.clone(),
+            None => {
+                tracing::warn!(
+                    action = action.as_str(),
+                    reason = "tenant_required",
+                    "request refused: forbidden"
+                );
+                return Err(ScopeError::Forbidden);
+            }
+        },
+    };
+    let resource = Resource::Tenant {
+        tenant: tenant.clone(),
+    };
+    if grant.refusal(action, &resource).is_some() {
+        return Err(ScopeError::Forbidden);
     }
+    if selection.is_some() {
+        tracing::info!(
+            action = action.as_str(),
+            "tenant administrator acting on a selected tenant"
+        );
+    }
+    // The authentication grammar is a subset of the runtime's.
+    Ok(knotrel_runtime::TenantId::new(tenant.as_str())
+        .expect("an authenticated tenant is a valid runtime tenant"))
 }
 
 /// Authenticates every request and authorizes its route's action, before the
@@ -946,11 +1052,10 @@ pub(crate) async fn middleware(
         principal: Arc::new(principal),
         checks,
     };
-    if let Some(route) = route {
-        let (action, resource) = route_action(route);
-        if let Some(response) = grant.refusal(action, &resource) {
-            return response;
-        }
+    if let Some((action, resource)) = route.and_then(route_action)
+        && let Some(response) = grant.refusal(action, &resource)
+    {
+        return response;
     }
     request.extensions_mut().insert(grant);
     next.run(request).await
@@ -978,7 +1083,7 @@ fn unauthenticated_response() -> Response {
     response
 }
 
-fn forbidden_response() -> Response {
+pub(crate) fn forbidden_response() -> Response {
     error_response(
         StatusCode::FORBIDDEN,
         ErrorCode::Forbidden,
@@ -1323,7 +1428,11 @@ mod tests {
     #[test]
     fn every_route_has_an_action() {
         for route in Route::ALL {
-            let (action, resource) = route_action(route);
+            let Some((action, resource)) = route_action(route) else {
+                // Graph resource routes authorize in their handlers.
+                assert!(matches!(route, Route::Graphs | Route::Graph));
+                continue;
+            };
             let expected = match route {
                 Route::Health | Route::Ready => Action::Probe,
                 Route::Metrics => Action::Metrics,

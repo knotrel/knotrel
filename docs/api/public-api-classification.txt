@@ -617,6 +617,7 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Dedu
 experimental knotrel_runtime::DeleteError
 experimental knotrel_runtime::DeleteError::DefaultGraph
 experimental knotrel_runtime::DeleteError::NotFound
+experimental knotrel_runtime::DeleteError::RevisionMismatch
 experimental impl core::clone::Clone for knotrel_runtime::DeleteError
 internal     impl core::clone::TrivialClone for knotrel_runtime::DeleteError
 experimental impl core::cmp::Eq for knotrel_runtime::DeleteError
@@ -700,6 +701,22 @@ experimental impl core::marker::Unpin for knotrel_runtime::GenerationExhausted
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GenerationExhausted
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GenerationExhausted
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GenerationExhausted
+experimental knotrel_runtime::GraphEntry
+experimental knotrel_runtime::GraphEntry::id
+experimental knotrel_runtime::GraphEntry::record
+experimental knotrel_runtime::GraphEntry::status
+experimental impl core::clone::Clone for knotrel_runtime::GraphEntry
+experimental impl core::cmp::Eq for knotrel_runtime::GraphEntry
+experimental impl core::cmp::PartialEq for knotrel_runtime::GraphEntry
+experimental impl core::fmt::Debug for knotrel_runtime::GraphEntry
+internal     impl core::marker::Freeze for knotrel_runtime::GraphEntry
+experimental impl core::marker::Send for knotrel_runtime::GraphEntry
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::GraphEntry
+experimental impl core::marker::Sync for knotrel_runtime::GraphEntry
+experimental impl core::marker::Unpin for knotrel_runtime::GraphEntry
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphEntry
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphEntry
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphEntry
 experimental knotrel_runtime::GraphHandle
 experimental knotrel_runtime::GraphHandle::admit
 experimental knotrel_runtime::GraphHandle::admit_import
@@ -713,6 +730,7 @@ internal     knotrel_runtime::GraphHandle::query_limiter_for_test
 internal     knotrel_runtime::GraphHandle::raw_read
 internal     knotrel_runtime::GraphHandle::raw_write
 experimental knotrel_runtime::GraphHandle::read_now
+experimental knotrel_runtime::GraphHandle::record
 internal     knotrel_runtime::GraphHandle::set_failure_mark_for_test
 experimental knotrel_runtime::GraphHandle::status
 experimental knotrel_runtime::GraphHandle::tenant
@@ -749,6 +767,56 @@ experimental impl core::marker::Unpin for knotrel_runtime::GraphId
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphId
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphId
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphId
+experimental knotrel_runtime::GraphPage
+experimental knotrel_runtime::GraphPage::entries
+experimental knotrel_runtime::GraphPage::next_after
+experimental impl core::clone::Clone for knotrel_runtime::GraphPage
+experimental impl core::cmp::Eq for knotrel_runtime::GraphPage
+experimental impl core::cmp::PartialEq for knotrel_runtime::GraphPage
+experimental impl core::fmt::Debug for knotrel_runtime::GraphPage
+internal     impl core::marker::Freeze for knotrel_runtime::GraphPage
+experimental impl core::marker::Send for knotrel_runtime::GraphPage
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::GraphPage
+experimental impl core::marker::Sync for knotrel_runtime::GraphPage
+experimental impl core::marker::Unpin for knotrel_runtime::GraphPage
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphPage
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphPage
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphPage
+experimental knotrel_runtime::GraphRecord
+experimental knotrel_runtime::GraphRecord::MAX_DESCRIPTION_BYTES
+experimental knotrel_runtime::GraphRecord::MAX_ENVIRONMENT_BYTES
+experimental knotrel_runtime::GraphRecord::MAX_METADATA_BYTES
+experimental knotrel_runtime::GraphRecord::MAX_METADATA_ENTRIES
+experimental knotrel_runtime::GraphRecord::MAX_METADATA_KEY_BYTES
+experimental knotrel_runtime::GraphRecord::MAX_METADATA_VALUE_BYTES
+experimental knotrel_runtime::GraphRecord::MAX_NAME_BYTES
+experimental knotrel_runtime::GraphRecord::MAX_TOKEN_BYTES
+experimental knotrel_runtime::GraphRecord::RESERVED_PREFIX
+experimental knotrel_runtime::GraphRecord::apply
+experimental knotrel_runtime::GraphRecord::created_at
+experimental knotrel_runtime::GraphRecord::description
+experimental knotrel_runtime::GraphRecord::engine
+experimental knotrel_runtime::GraphRecord::environment
+experimental knotrel_runtime::GraphRecord::metadata
+experimental knotrel_runtime::GraphRecord::mode
+experimental knotrel_runtime::GraphRecord::name
+experimental knotrel_runtime::GraphRecord::new
+experimental knotrel_runtime::GraphRecord::revision
+experimental knotrel_runtime::GraphRecord::with_engine
+experimental knotrel_runtime::GraphRecord::with_mode
+experimental knotrel_runtime::GraphRecord::with_patch
+experimental impl core::clone::Clone for knotrel_runtime::GraphRecord
+experimental impl core::cmp::Eq for knotrel_runtime::GraphRecord
+experimental impl core::cmp::PartialEq for knotrel_runtime::GraphRecord
+experimental impl core::fmt::Debug for knotrel_runtime::GraphRecord
+internal     impl core::marker::Freeze for knotrel_runtime::GraphRecord
+experimental impl core::marker::Send for knotrel_runtime::GraphRecord
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::GraphRecord
+experimental impl core::marker::Sync for knotrel_runtime::GraphRecord
+experimental impl core::marker::Unpin for knotrel_runtime::GraphRecord
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphRecord
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphRecord
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphRecord
 experimental knotrel_runtime::GraphStatus
 experimental knotrel_runtime::GraphStatus::Active
 experimental knotrel_runtime::GraphStatus::Deleting
@@ -1002,21 +1070,72 @@ experimental impl core::marker::Unpin for knotrel_runtime::ReadinessWord
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::ReadinessWord
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::ReadinessWord
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::ReadinessWord
+experimental knotrel_runtime::RecordError
+experimental knotrel_runtime::RecordError::Description
+experimental knotrel_runtime::RecordError::Environment
+experimental knotrel_runtime::RecordError::MetadataKey
+experimental knotrel_runtime::RecordError::MetadataTooLarge
+experimental knotrel_runtime::RecordError::MetadataValue
+experimental knotrel_runtime::RecordError::Name
+experimental knotrel_runtime::RecordError::ReservedKey
+experimental knotrel_runtime::RecordError::RevisionExhausted
+experimental knotrel_runtime::RecordError::Token
+experimental knotrel_runtime::RecordError::TooManyEntries
+experimental impl core::clone::Clone for knotrel_runtime::RecordError
+internal     impl core::clone::TrivialClone for knotrel_runtime::RecordError
+experimental impl core::cmp::Eq for knotrel_runtime::RecordError
+experimental impl core::cmp::PartialEq for knotrel_runtime::RecordError
+experimental impl core::error::Error for knotrel_runtime::RecordError
+experimental impl core::fmt::Debug for knotrel_runtime::RecordError
+experimental impl core::fmt::Display for knotrel_runtime::RecordError
+experimental impl core::marker::Copy for knotrel_runtime::RecordError
+internal     impl core::marker::Freeze for knotrel_runtime::RecordError
+experimental impl core::marker::Send for knotrel_runtime::RecordError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::RecordError
+experimental impl core::marker::Sync for knotrel_runtime::RecordError
+experimental impl core::marker::Unpin for knotrel_runtime::RecordError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RecordError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecordError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecordError
+experimental knotrel_runtime::RecordPatch
+experimental knotrel_runtime::RecordPatch::clear_metadata
+experimental knotrel_runtime::RecordPatch::description
+experimental knotrel_runtime::RecordPatch::environment
+experimental knotrel_runtime::RecordPatch::is_empty
+experimental knotrel_runtime::RecordPatch::metadata
+experimental knotrel_runtime::RecordPatch::name
+experimental impl core::clone::Clone for knotrel_runtime::RecordPatch
+experimental impl core::cmp::Eq for knotrel_runtime::RecordPatch
+experimental impl core::cmp::PartialEq for knotrel_runtime::RecordPatch
+experimental impl core::default::Default for knotrel_runtime::RecordPatch
+experimental impl core::fmt::Debug for knotrel_runtime::RecordPatch
+internal     impl core::marker::Freeze for knotrel_runtime::RecordPatch
+experimental impl core::marker::Send for knotrel_runtime::RecordPatch
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::RecordPatch
+experimental impl core::marker::Sync for knotrel_runtime::RecordPatch
+experimental impl core::marker::Unpin for knotrel_runtime::RecordPatch
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RecordPatch
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecordPatch
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecordPatch
 experimental knotrel_runtime::Runtime
 experimental knotrel_runtime::Runtime::IMPORT_PERMITS
 experimental knotrel_runtime::Runtime::config
 experimental knotrel_runtime::Runtime::create
 experimental knotrel_runtime::Runtime::create_default
 experimental knotrel_runtime::Runtime::create_loading
+experimental knotrel_runtime::Runtime::create_with_record
 experimental knotrel_runtime::Runtime::default_graph
 experimental knotrel_runtime::Runtime::delete
+experimental knotrel_runtime::Runtime::delete_at_revision
 experimental knotrel_runtime::Runtime::get
 experimental knotrel_runtime::Runtime::graph_count
 experimental knotrel_runtime::Runtime::import_occupancy
 experimental knotrel_runtime::Runtime::list
+experimental knotrel_runtime::Runtime::list_page
 experimental knotrel_runtime::Runtime::new
 experimental knotrel_runtime::Runtime::try_acquire_import
 experimental knotrel_runtime::Runtime::tenant_usage
+experimental knotrel_runtime::Runtime::update_record
 experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Runtime<S>
 experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Runtime<S>
 experimental impl core::clone::Clone for knotrel_runtime::Runtime<S>
@@ -1174,6 +1293,27 @@ experimental impl core::marker::Unpin for knotrel_runtime::TenantUsage
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::TenantUsage
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::TenantUsage
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::TenantUsage
+experimental knotrel_runtime::UpdateError
+experimental knotrel_runtime::UpdateError::Invalid
+experimental knotrel_runtime::UpdateError::NotFound
+experimental knotrel_runtime::UpdateError::RevisionMismatch
+experimental impl core::clone::Clone for knotrel_runtime::UpdateError
+internal     impl core::clone::TrivialClone for knotrel_runtime::UpdateError
+experimental impl core::cmp::Eq for knotrel_runtime::UpdateError
+experimental impl core::cmp::PartialEq for knotrel_runtime::UpdateError
+experimental impl core::error::Error for knotrel_runtime::UpdateError
+experimental impl core::fmt::Debug for knotrel_runtime::UpdateError
+experimental impl core::fmt::Display for knotrel_runtime::UpdateError
+experimental impl core::marker::Copy for knotrel_runtime::UpdateError
+internal     impl core::marker::Freeze for knotrel_runtime::UpdateError
+experimental impl core::marker::Send for knotrel_runtime::UpdateError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::UpdateError
+experimental impl core::marker::Sync for knotrel_runtime::UpdateError
+experimental impl core::marker::Unpin for knotrel_runtime::UpdateError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::UpdateError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::UpdateError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::UpdateError
+experimental knotrel_runtime::UpdateError::Invalid::0
 
 # knotrel-server
 stable       knotrel_server::ConfigError
@@ -1252,6 +1392,10 @@ stable       knotrel_server::Phase::Draining
 stable       knotrel_server::Phase::Ready
 stable       knotrel_server::Phase::Starting
 stable       knotrel_server::ServerConfig
+experimental knotrel_server::ServerConfig::tenant_max_executing_jobs
+experimental knotrel_server::ServerConfig::tenant_max_graphs
+experimental knotrel_server::ServerConfig::tenant_max_pending_jobs
+experimental knotrel_server::ServerConfig::with_tenant_quotas
 stable       impl core::clone::Clone for knotrel_server::ServerConfig
 stable       impl core::default::Default for knotrel_server::ServerConfig
 stable       impl core::fmt::Debug for knotrel_server::ServerConfig
@@ -1519,6 +1663,7 @@ experimental knotrel_server::auth::RequestHead::method
 experimental knotrel_server::auth::RequestHead::path
 experimental knotrel_server::auth::RequestHead::peer
 experimental knotrel_server::auth::Resource
+experimental knotrel_server::auth::Resource::Tenant
 experimental impl core::clone::Clone for knotrel_server::auth::Resource
 experimental impl core::cmp::Eq for knotrel_server::auth::Resource
 experimental impl core::cmp::PartialEq for knotrel_server::auth::Resource
@@ -1536,6 +1681,7 @@ experimental knotrel_server::auth::Resource::Graph::id
 experimental knotrel_server::auth::Resource::Graph::tenant
 experimental knotrel_server::auth::Resource::Server
 experimental knotrel_server::auth::Resource::graph
+experimental knotrel_server::auth::Resource::Tenant::tenant
 experimental knotrel_server::auth::RoleAuthorizer
 experimental impl core::clone::Clone for knotrel_server::auth::RoleAuthorizer
 internal     impl core::clone::TrivialClone for knotrel_server::auth::RoleAuthorizer

@@ -2,6 +2,7 @@
 
 use crate::auth::{Authentication, GatewayIdentity, PeerRange};
 use knotrel_core::{EngineConfig, GraphLimits};
+use knotrel_runtime::TenantQuotas;
 use std::{
     collections::BTreeMap, error::Error, ffi::OsString, fmt, net::SocketAddr, time::Duration,
 };
@@ -48,10 +49,13 @@ enum Setting {
     MaxConcurrentQueries,
     Auth,
     AuthTrustedPeers,
+    TenantMaxGraphs,
+    TenantMaxPendingJobs,
+    TenantMaxExecutingJobs,
 }
 
 impl Setting {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 23] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -72,6 +76,9 @@ impl Setting {
         Self::MaxConcurrentQueries,
         Self::Auth,
         Self::AuthTrustedPeers,
+        Self::TenantMaxGraphs,
+        Self::TenantMaxPendingJobs,
+        Self::TenantMaxExecutingJobs,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -96,6 +103,9 @@ impl Setting {
             Self::MaxConcurrentQueries => "KNOTREL_MAX_CONCURRENT_QUERIES",
             Self::Auth => "KNOTREL_AUTH",
             Self::AuthTrustedPeers => "KNOTREL_AUTH_TRUSTED_PEERS",
+            Self::TenantMaxGraphs => "KNOTREL_TENANT_MAX_GRAPHS",
+            Self::TenantMaxPendingJobs => "KNOTREL_TENANT_MAX_PENDING_JOBS",
+            Self::TenantMaxExecutingJobs => "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
         }
     }
 
@@ -136,6 +146,7 @@ pub struct ServerConfig {
     feeder_reserved_jobs: usize,
     max_concurrent_queries: Option<usize>,
     authentication: Authentication,
+    tenant_quotas: TenantQuotas,
 }
 
 /// A malformed or unsupported startup setting.
@@ -170,6 +181,7 @@ impl Default for ServerConfig {
             feeder_reserved_jobs: Self::DEFAULT_FEEDER_RESERVED_JOBS,
             max_concurrent_queries: None,
             authentication: Authentication::none(),
+            tenant_quotas: TenantQuotas::default(),
         }
     }
 }
@@ -300,7 +312,58 @@ impl ServerConfig {
             feeder_reserved_jobs: Self::DEFAULT_FEEDER_RESERVED_JOBS,
             max_concurrent_queries: None,
             authentication: Authentication::none(),
+            tenant_quotas: TenantQuotas::default(),
         })
+    }
+
+    /// Sets the quotas of every tenant over all its graph resources
+    /// (experimental, new in 1.3, #155): at most `max_graphs` graphs created
+    /// through `POST /v1/graphs`, `max_pending_jobs` admitted and
+    /// `max_executing_jobs` running jobs over all of them. The default graph
+    /// of the single-graph routes is exempt. Defaults: 16 graphs, 64 pending
+    /// jobs, executing jobs equal to the available parallelism.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] if `max_executing_jobs` is zero or a job quota exceeds
+    /// [`tokio::sync::Semaphore::MAX_PERMITS`]. Zero graphs or zero pending
+    /// jobs are accepted and refuse every graph resource or job.
+    pub fn with_tenant_quotas(
+        mut self,
+        max_graphs: usize,
+        max_pending_jobs: usize,
+        max_executing_jobs: usize,
+    ) -> Result<Self, ConfigError> {
+        self.tenant_quotas = TenantQuotas::new(max_graphs, max_pending_jobs, max_executing_jobs)
+            .map_err(|_| {
+                ConfigError(format!(
+                    "{} must be between 1 and {}, and {} at most {}",
+                    Setting::TenantMaxExecutingJobs,
+                    tokio::sync::Semaphore::MAX_PERMITS,
+                    Setting::TenantMaxPendingJobs,
+                    tokio::sync::Semaphore::MAX_PERMITS
+                ))
+            })?;
+        Ok(self)
+    }
+
+    /// The per-tenant graph quota ([`Self::with_tenant_quotas`]).
+    pub fn tenant_max_graphs(&self) -> usize {
+        self.tenant_quotas.max_graphs()
+    }
+
+    /// The per-tenant pending-job quota ([`Self::with_tenant_quotas`]).
+    pub fn tenant_max_pending_jobs(&self) -> usize {
+        self.tenant_quotas.max_pending_jobs()
+    }
+
+    /// The per-tenant executing-job quota ([`Self::with_tenant_quotas`]).
+    pub fn tenant_max_executing_jobs(&self) -> usize {
+        self.tenant_quotas.max_executing_jobs()
+    }
+
+    pub(crate) fn tenant_quotas(&self) -> TenantQuotas {
+        self.tenant_quotas
     }
 
     /// Sets the operational mode (standalone or source-managed).
@@ -574,6 +637,11 @@ impl ServerConfig {
     /// addresses or CIDR ranges ([`crate::auth::GatewayIdentity::with_trusted_peers`]),
     /// accepted only with `KNOTREL_AUTH=gateway-identity`.
     ///
+    /// `KNOTREL_TENANT_MAX_GRAPHS` (16), `KNOTREL_TENANT_MAX_PENDING_JOBS`
+    /// (64) and `KNOTREL_TENANT_MAX_EXECUTING_JOBS` (available parallelism)
+    /// are nonnegative integers (the last one positive); see
+    /// [`Self::with_tenant_quotas`] (experimental, new in 1.3).
+    ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
     /// Unrelated environment variables are ignored, and so are the variables
@@ -738,6 +806,23 @@ impl ServerConfig {
             .get(&Setting::MaxConcurrentQueries)
             .map(|value| parse_decimal(Setting::MaxConcurrentQueries, value))
             .transpose()?;
+        let tenant_quota = |key: Setting, default: usize| -> Result<usize, ConfigError> {
+            settings
+                .get(&key)
+                .map_or(Ok(default), |value| parse_decimal(key, value))
+        };
+        let tenant_max_graphs = tenant_quota(
+            Setting::TenantMaxGraphs,
+            defaults.tenant_quotas.max_graphs(),
+        )?;
+        let tenant_max_pending_jobs = tenant_quota(
+            Setting::TenantMaxPendingJobs,
+            defaults.tenant_quotas.max_pending_jobs(),
+        )?;
+        let tenant_max_executing_jobs = tenant_quota(
+            Setting::TenantMaxExecutingJobs,
+            defaults.tenant_quotas.max_executing_jobs(),
+        )?;
         let feeder_reserved_jobs = match settings.get(&Setting::FeederReservedJobs) {
             Some(value) => parse_decimal(Setting::FeederReservedJobs, value)?,
             None => defaults.feeder_reserved_jobs,
@@ -801,6 +886,11 @@ impl ServerConfig {
             .with_dedup_window_size(dedup_window_size)?
             .with_feeder_reserved_jobs(feeder_reserved_jobs)?
             .with_max_concurrent_queries(max_concurrent_queries)?
+            .with_tenant_quotas(
+                tenant_max_graphs,
+                tenant_max_pending_jobs,
+                tenant_max_executing_jobs,
+            )?
             .with_graph_limits(limits)
             .with_max_connections(max_connections)?
             .with_header_read_timeout(timeout(
@@ -919,6 +1009,9 @@ mod tests {
                 "KNOTREL_MAX_CONCURRENT_QUERIES",
                 "KNOTREL_AUTH",
                 "KNOTREL_AUTH_TRUSTED_PEERS",
+                "KNOTREL_TENANT_MAX_GRAPHS",
+                "KNOTREL_TENANT_MAX_PENDING_JOBS",
+                "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -1294,6 +1387,39 @@ mod tests {
                 .is_err()
         );
         assert!(defaults.with_max_concurrent_queries(None).is_ok());
+    }
+
+    #[test]
+    fn tenant_quotas_configuration_and_limits() {
+        let defaults = ServerConfig::default();
+        assert_eq!(defaults.tenant_max_graphs(), 16);
+        assert_eq!(defaults.tenant_max_pending_jobs(), 64);
+        assert!(defaults.tenant_max_executing_jobs() >= 1);
+        let custom = ServerConfig::from_variables([
+            ("KNOTREL_TENANT_MAX_GRAPHS".into(), "0".into()),
+            ("KNOTREL_TENANT_MAX_PENDING_JOBS".into(), "5".into()),
+            ("KNOTREL_TENANT_MAX_EXECUTING_JOBS".into(), "2".into()),
+        ])
+        .unwrap();
+        assert_eq!(
+            (
+                custom.tenant_max_graphs(),
+                custom.tenant_max_pending_jobs(),
+                custom.tenant_max_executing_jobs()
+            ),
+            (0, 5, 2)
+        );
+        for (name, value) in [
+            ("KNOTREL_TENANT_MAX_EXECUTING_JOBS", "0"),
+            ("KNOTREL_TENANT_MAX_GRAPHS", "-1"),
+            ("KNOTREL_TENANT_MAX_PENDING_JOBS", "many"),
+        ] {
+            assert!(
+                ServerConfig::from_variables([(name.into(), value.into())]).is_err(),
+                "{name}={value}"
+            );
+        }
+        assert!(defaults.with_tenant_quotas(1, 1, usize::MAX).is_err());
     }
 
     #[test]

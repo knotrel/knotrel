@@ -32,10 +32,12 @@ pub(crate) enum Route {
     Node,
     NodeEdges,
     Edges,
+    Graphs,
+    Graph,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 17] = [
+    pub(crate) const ALL: [Self; 19] = [
         Self::Health,
         Self::Ready,
         Self::Metrics,
@@ -53,6 +55,8 @@ impl Route {
         Self::Node,
         Self::NodeEdges,
         Self::Edges,
+        Self::Graphs,
+        Self::Graph,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -74,6 +78,8 @@ impl Route {
             Self::Node => "/v1/nodes/{node}",
             Self::NodeEdges => "/v1/nodes/{node}/edges",
             Self::Edges => "/v1/edges",
+            Self::Graphs => "/v1/graphs",
+            Self::Graph => "/v1/graphs/{graph_id}",
         }
     }
 }
@@ -111,7 +117,10 @@ pub(crate) enum ErrorCode {
     GenerationExhausted,
     GraphAlreadyInitialized,
     GraphDesynchronized,
+    GraphNotFound,
+    GraphQuotaExceeded,
     GraphUninitialized,
+    IdempotencyKeyReused,
     ImportInProgress,
     InspectionDisabled,
     InspectionUnsupported,
@@ -153,7 +162,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 51] = [
+    pub(crate) const ALL: [Self; 54] = [
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
@@ -167,7 +176,10 @@ impl ErrorCode {
         Self::GenerationExhausted,
         Self::GraphAlreadyInitialized,
         Self::GraphDesynchronized,
+        Self::GraphNotFound,
+        Self::GraphQuotaExceeded,
         Self::GraphUninitialized,
+        Self::IdempotencyKeyReused,
         Self::ImportInProgress,
         Self::InspectionDisabled,
         Self::InspectionUnsupported,
@@ -222,7 +234,10 @@ impl ErrorCode {
             Self::GenerationExhausted => "generation_exhausted",
             Self::GraphAlreadyInitialized => "graph_already_initialized",
             Self::GraphDesynchronized => "graph_desynchronized",
+            Self::GraphNotFound => "graph_not_found",
+            Self::GraphQuotaExceeded => "graph_quota_exceeded",
             Self::GraphUninitialized => "graph_uninitialized",
+            Self::IdempotencyKeyReused => "idempotency_key_reused",
             Self::ImportInProgress => "import_in_progress",
             Self::InspectionDisabled => "inspection_disabled",
             Self::InspectionUnsupported => "inspection_unsupported",
@@ -2662,6 +2677,8 @@ mod tests {
                 "/v1/nodes/{node}",
                 "/v1/nodes/{node}/edges",
                 "/v1/edges",
+                "/v1/graphs",
+                "/v1/graphs/{graph_id}",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -2731,7 +2748,10 @@ mod tests {
                 "generation_exhausted",
                 "graph_already_initialized",
                 "graph_desynchronized",
+                "graph_not_found",
+                "graph_quota_exceeded",
                 "graph_uninitialized",
+                "idempotency_key_reused",
                 "import_in_progress",
                 "inspection_disabled",
                 "inspection_unsupported",

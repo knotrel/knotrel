@@ -398,10 +398,177 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/graphs': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List the caller's tenant's graphs
+     * @description Graph resources (experimental, new in 1.3). Lists the graphs owned by the caller's
+     *     tenant: the principal's tenant with `KNOTREL_AUTH=gateway-identity`, or the local
+     *     tenant without authentication. Another tenant's graphs are never listed. The default
+     *     graph of the single-graph routes is not a graph resource and is never listed; neither
+     *     is a graph being deleted. Ordered by identifier text (identifiers carry no order of
+     *     their own); a page reflects the registry at one instant. Reads graph records only,
+     *     never graph content or the graph lock. Records live in memory and are lost on restart.
+     */
+    get: operations['list_graphs'];
+    put?: never;
+    /**
+     * Create an empty graph owned by the caller's tenant
+     * @description Creates an empty graph with a server-generated identifier, owned by the caller's
+     *     tenant (never taken from the body). Engine and mode default to the server's
+     *     `KNOTREL_ENGINE` and `KNOTREL_MODE`; graph limits, topology lifecycle, inspection and
+     *     the deduplication window follow the server configuration. Every graph a tenant creates
+     *     counts against `KNOTREL_TENANT_MAX_GRAPHS` (409 `graph_quota_exceeded`; a graph being
+     *     deleted counts until it is removed).
+     *
+     *     **Idempotency.** With an `Idempotency-Key`, a retry with the same key and the same body
+     *     by the same tenant within 24 hours answers 201 with the graph the first request created
+     *     (its current record), or 404 `graph_not_found` if it was deleted meanwhile; the same key
+     *     with a different body answers 422 `idempotency_key_reused`. At most 256 keys are kept per
+     *     tenant (oldest evicted first), in memory: they are lost on restart. Failed creations are
+     *     not remembered.
+     */
+    post: operations['create_graph'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/graphs/{graph_id}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read one graph resource
+     * @description Reads the graph's record and status. Another tenant's graph, a graph being deleted,
+     *     an unknown and a malformed identifier all answer the same 404 `graph_not_found`.
+     */
+    get: operations['get_graph'];
+    put?: never;
+    post?: never;
+    /**
+     * Delete a graph
+     * @description The graph stops being found and refuses new work at once; admitted work finishes. The
+     *     request then waits up to half of `KNOTREL_REQUEST_TIMEOUT_MS` (at most 30 s) and answers
+     *     204 when the graph is removed, or 202 while admitted work still drains; after either,
+     *     the graph answers 404 and its quota slot is freed when the drain completes. There is no
+     *     soft delete: the graph's content and record are dropped. `If-Match` is optional and
+     *     works as for `PATCH` (412 `precondition_failed`, nothing deleted).
+     */
+    delete: operations['delete_graph'];
+    options?: never;
+    head?: never;
+    /**
+     * Change a graph's descriptive fields (JSON Merge Patch)
+     * @description JSON Merge Patch (RFC 7396) of `name`, `description`, `environment` and `metadata`:
+     *     a string sets a field, `null` removes it; inside `metadata`, a string sets a key and
+     *     `null` removes it, and `"metadata": null` removes every key. Any other member answers
+     *     422. A change increments `revision`; a patch that changes nothing keeps it.
+     *
+     *     **Conditional update.** `If-Match` is optional. With it, the patch applies only if one
+     *     of its strong tags equals the current `ETag` (`*` matches any existing graph), compared
+     *     atomically with the change; otherwise 412 `precondition_failed` and nothing changes.
+     *     Weak tags never match.
+     */
+    patch: operations['update_graph'];
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
   schemas: {
+    /**
+     * @description Opaque, server-generated graph identifier: `g_` followed by a lowercase, hyphenated
+     *     UUID v4. Do not parse or order it.
+     * @example g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90
+     */
+    GraphId: string;
+    /**
+     * @description Descriptive string metadata, returned to every principal that may read the graph: do
+     *     not store secrets. At most 16 entries; keys match `^[a-z0-9][a-z0-9._-]*$` with at most
+     *     64 bytes and must not start with the reserved prefix `knotrel.`; values are UTF-8
+     *     without control characters, at most 256 bytes; keys and values total at most 4096
+     *     bytes. Not indexed: there is no filtering by metadata.
+     */
+    GraphMetadata: {
+      [key: string]: string;
+    };
+    /** @description A graph resource (experimental, new in 1.3). Every member is always present. */
+    GraphResource: {
+      id: components['schemas']['GraphId'];
+      /** @constant */
+      object: 'graph';
+      /** @description The owning tenant; `null` for the local tenant (no authentication). */
+      tenant: string | null;
+      /**
+       * Format: date-time
+       * @description Creation time, RFC 3339 UTC with whole seconds.
+       * @example 2026-11-30T10:15:00Z
+       */
+      created_at: string;
+      /** @description Revision of the record (decimal string), starting at 1 and incremented by every change. Not the graph's state version. */
+      revision: string;
+      /** @enum {string|null} */
+      engine: 'compact-bfs' | 'ett' | 'hdt' | 'cluster-forest' | null;
+      /** @enum {string|null} */
+      mode: 'standalone' | 'source_managed' | null;
+      /** @enum {string} */
+      status: 'loading' | 'active' | 'failed' | 'deleting';
+      name: string | null;
+      description: string | null;
+      /** @description Descriptive label only; it grants and isolates nothing. */
+      environment: string | null;
+      metadata: components['schemas']['GraphMetadata'];
+    };
+    /** @description Every member is optional; server-generated fields cannot be set. */
+    GraphCreateRequest: {
+      /** @description UTF-8 without control characters, at most 128 bytes. */
+      name?: string;
+      /** @description UTF-8 without control characters, at most 256 bytes. */
+      description?: string;
+      environment?: string;
+      metadata?: components['schemas']['GraphMetadata'];
+      /**
+       * @description Defaults to `KNOTREL_ENGINE`. With `KNOTREL_TOPOLOGY_LIFECYCLE=true`, only `compact-bfs` and `cluster-forest`.
+       * @enum {string}
+       */
+      engine?: 'compact-bfs' | 'ett' | 'hdt' | 'cluster-forest';
+      /**
+       * @description Defaults to `KNOTREL_MODE`. Recorded on the resource.
+       * @enum {string}
+       */
+      mode?: 'standalone' | 'source_managed';
+    };
+    /** @description JSON Merge Patch (RFC 7396) of the descriptive fields. */
+    GraphPatchRequest: {
+      name?: string | null;
+      description?: string | null;
+      environment?: string | null;
+      metadata?: {
+        [key: string]: string | null;
+      } | null;
+    };
+    GraphList: {
+      graphs: components['schemas']['GraphResource'][];
+      /** @description Cursor of the next page, or `null` when this page is the last. */
+      next_after: components['schemas']['GraphId'] | null;
+    };
+    GraphDeleting: {
+      /** @constant */
+      status: 'deleting';
+    };
     /**
      * @description Nonempty string of ASCII decimal digits representing an unsigned 64-bit integer
      *     (0 through 18446744073709551615). Leading zeroes are accepted and normalized.
@@ -579,25 +746,28 @@ export interface components {
      *     | `generation_exhausted` | 409 | import: the generation counter cannot advance |
      *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
      *     | `graph_desynchronized` | 409 | events, barrier: the graph is desynchronized |
+     *     | `graph_not_found` | 404 | graph resources: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
+     *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS` is reached (experimental) |
      *     | `graph_uninitialized` | 409 | events, gap, barrier: no baseline imported |
+     *     | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
      *     | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
      *     | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
      *     | `inspection_unsupported` | 409 | `GET /v1/nodes/{node}/edges`, `GET /v1/edges` on an engine without adjacency (experimental) |
      *     | `invalid_batch_size` | 422 | batch: not 1–1024 operations |
-     *     | `invalid_cursor` | 422 | inspection: the cursor names an unregistered node (experimental) |
+     *     | `invalid_cursor` | 422 | inspection: the cursor names an unregistered node; `GET /v1/graphs`: a malformed `after` (experimental) |
      *     | `invalid_edge` | 422 | events, import: an edge the graph refuses for a reason other than a self-loop or a limit; with lifecycle support, a conflicting duplicate edge in an import |
      *     | `invalid_graph_id` | 400 | import, events, gap, barrier: `graph_id` other than `default` |
      *     | `invalid_instance_id` | 400 | every feeder route: `X-Knotrel-Instance-Id` missing or not a valid header value |
      *     | `invalid_lease_duration` | 400 | session: `lease_duration_ms` outside 1000–60000 |
      *     | `invalid_node` | 422 | events, import: a node the graph refuses for a reason other than a limit; with lifecycle support, a conflicting duplicate node in an import |
-     *     | `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection query errors (422) |
+     *     | `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection and graph resource query errors (422) |
      *     | `lease_expired` | 409 | import, events, gap, barrier: the feeder lease expired |
      *     | `loading` | 503 | operations in source-managed mode while a baseline loads; in a batch, every item of a 200 |
      *     | `mode_conflict` | 409 | every feeder route in standalone mode |
      *     | `node_limit_exceeded` | 422 | operations, batch items, events, import |
      *     | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
      *     | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
-     *     | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph |
+     *     | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
      *     | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
      *     | `self_loop` | 422 | operations, batch items, events, import |
      *     | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
@@ -612,7 +782,7 @@ export interface components {
      *     | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
      *     | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
      *     | `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or untrusted peer |
-     *     | `unavailable` | 503 | every graph route: the graph worker failed (restart required) |
+     *     | `unavailable` | 503 | every graph route: the graph worker failed (restart required); `POST /v1/graphs`: no identifier could be generated |
      *     | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
      *     | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
      *     | `unknown_node` | 404, 422 | operations: unknown query vertex or lifecycle node (404); the same as a batch item; inspection `GET /v1/nodes/{node}` and `/edges` (404); lifecycle events (422) |
@@ -633,7 +803,10 @@ export interface components {
       | 'generation_exhausted'
       | 'graph_already_initialized'
       | 'graph_desynchronized'
+      | 'graph_not_found'
+      | 'graph_quota_exceeded'
       | 'graph_uninitialized'
+      | 'idempotency_key_reused'
       | 'import_in_progress'
       | 'inspection_disabled'
       | 'inspection_unsupported'
@@ -1222,6 +1395,58 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
+    /** @description No graph with this identifier is visible to the caller's tenant (`graph_not_found`): another tenant's graph, a graph being deleted, an unknown or a malformed identifier, all alike. */
+    GraphNotFound: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "graph_not_found",
+         *       "message": "graph not found"
+         *     }
+         */
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description Only with `KNOTREL_AUTH=gateway-identity` (`forbidden`): the principal lacks the operation's role, has no tenant, or selects another tenant without `tenant-admin`. Checked before any graph lookup, so it reveals nothing about which graphs exist. */
+    GraphForbidden: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description `invalid_request`: a field or metadata bound, a reserved `knotrel.` key, an unknown member, an unsupported engine or mode, a malformed `Idempotency-Key`, `limit` or `tenant` parameter; `invalid_cursor`: a malformed `after`; `idempotency_key_reused`: the key was used with a different body. Messages name the rule, never the value. */
+    GraphInvalid: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description `invalid_request`: malformed JSON or an unreadable body (400), a body over 1 MiB (413), or a `Content-Type` other than JSON (415). */
+    GraphMalformed: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description `If-Match` matches no current revision (`precondition_failed`); nothing changed. */
+    GraphPreconditionFailed: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
   };
   parameters: {
     /** @description Node ID (ASCII decimal digits, u64; leading zeroes are normalized). A segment that does not percent-decode to UTF-8 (for example `%FF`) is an invalid node ID (422 `invalid_request`), or 409 `inspection_disabled` when inspection is off. */
@@ -1232,6 +1457,18 @@ export interface components {
     InspectionLimit: number;
     /** @description Edge filter. Without lifecycle support every edge is enabled and effective. */
     InspectionEdgeState: 'all' | 'enabled' | 'disabled' | 'effective' | 'ineffective';
+    /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+    GraphIdPath: string;
+    /**
+     * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+     *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+     *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+     *     otherwise). Without authentication, or when malformed, it answers 422
+     *     `invalid_request`.
+     */
+    TenantSelection: string;
+    /** @description Strong entity tags (`"<revision>"`) or `*`; see the operation description. */
+    GraphIfMatch: string;
   };
   requestBodies: never;
   headers: {
@@ -1257,6 +1494,13 @@ export interface components {
     /** @description Synchronization status. Present only in source-managed mode. */
     'X-Knotrel-Sync-Status':
       'uninitialized' | 'loading' | 'catching_up' | 'ready' | 'stale' | 'desynchronized';
+    /**
+     * @description Strong tag of the graph record's revision, `"<revision>"`. Usable in `If-Match` on
+     *     `PATCH` and `DELETE /v1/graphs/{graph_id}`. Unrelated to the graph state `ETag` of the
+     *     single-graph routes.
+     * @example "3"
+     */
+    GraphETag: string;
   };
   pathItems: never;
 }
@@ -2512,6 +2756,259 @@ export interface operations {
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['InspectionUnavailable'];
+    };
+  };
+  list_graphs: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+        /** @description Page size. */
+        limit?: number;
+        /**
+         * @description Exclusive cursor: the last `id` of the previous page (`next_after`). It must be a
+         *     well-formed graph identifier (422 `invalid_cursor` otherwise) but need not exist.
+         */
+        after?: components['schemas']['GraphId'];
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description One page of graphs */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphList'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      422: components['responses']['GraphInvalid'];
+      503: components['responses']['DrainingOrTimeout'];
+    };
+  };
+  create_graph: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header?: {
+        /** @description 1 to 64 bytes of printable ASCII, at most once. */
+        'Idempotency-Key'?: string;
+      };
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        /**
+         * @example {
+         *       "name": "billing",
+         *       "environment": "staging",
+         *       "metadata": {
+         *         "team": "payments"
+         *       }
+         *     }
+         */
+        'application/json': components['schemas']['GraphCreateRequest'];
+      };
+    };
+    responses: {
+      /** @description Created (or, for a retried idempotency key, the graph created before) */
+      201: {
+        headers: {
+          /** @description `/v1/graphs/{graph_id}` */
+          Location?: string;
+          ETag: components['headers']['GraphETag'];
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphResource'];
+        };
+      };
+      400: components['responses']['GraphMalformed'];
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /** @description The tenant's graph quota is reached (`graph_quota_exceeded`). */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      413: components['responses']['GraphMalformed'];
+      415: components['responses']['GraphMalformed'];
+      422: components['responses']['GraphInvalid'];
+      /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or no identifier could be generated (`unavailable`). */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  get_graph: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The graph resource */
+      200: {
+        headers: {
+          ETag: components['headers']['GraphETag'];
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphResource'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      422: components['responses']['GraphInvalid'];
+      503: components['responses']['DrainingOrTimeout'];
+    };
+  };
+  delete_graph: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header?: {
+        /** @description Strong entity tags (`"<revision>"`) or `*`; see the operation description. */
+        'If-Match'?: components['parameters']['GraphIfMatch'];
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description Deletion accepted; admitted work is still draining. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphDeleting'];
+        };
+      };
+      /** @description The graph was removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      412: components['responses']['GraphPreconditionFailed'];
+      422: components['responses']['GraphInvalid'];
+      503: components['responses']['DrainingOrTimeout'];
+    };
+  };
+  update_graph: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header?: {
+        /** @description Strong entity tags (`"<revision>"`) or `*`; see the operation description. */
+        'If-Match'?: components['parameters']['GraphIfMatch'];
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/merge-patch+json': components['schemas']['GraphPatchRequest'];
+        'application/json': components['schemas']['GraphPatchRequest'];
+      };
+    };
+    responses: {
+      /** @description The graph resource after the patch */
+      200: {
+        headers: {
+          ETag: components['headers']['GraphETag'];
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphResource'];
+        };
+      };
+      400: components['responses']['GraphMalformed'];
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      412: components['responses']['GraphPreconditionFailed'];
+      413: components['responses']['GraphMalformed'];
+      415: components['responses']['GraphMalformed'];
+      422: components['responses']['GraphInvalid'];
+      503: components['responses']['DrainingOrTimeout'];
     };
   };
 }

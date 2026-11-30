@@ -29,7 +29,11 @@
 //!   not multiply with the number of graphs.
 //! - Each named tenant has [`TenantQuotas`] over the total of its graphs:
 //!   graphs, pending jobs (refused when full) and executing jobs (waited
-//!   for). The internal local default tenant has none.
+//!   for). Only the default graph is exempt.
+//! - Each graph carries a descriptive [`GraphRecord`] (creation time, record
+//!   revision, engine and mode tokens, name, description, environment and
+//!   bounded metadata), changed with [`Runtime::update_record`] and listed
+//!   page by page with [`Runtime::list_page`]. It is never graph content.
 //! - A source-managed graph keeps its synchronization state in a
 //!   [`GraphSync`]: the [`StateVersion`], generation and source cursor, the
 //!   feeder session and lease, the [`SyncStatus`] with its lock-free
@@ -72,6 +76,7 @@
 mod deletion;
 mod graph;
 mod id;
+mod record;
 mod registry;
 mod sync;
 mod tenant;
@@ -82,9 +87,10 @@ pub use graph::{
     LockObserver,
 };
 pub use id::{GraphId, IdError, TenantId};
+pub use record::{GraphRecord, RecordError, RecordPatch};
 pub use registry::{
-    CreateError, DeleteError, DeletedWhileLoading, ImportBusy, ImportPermit, LoadingGraph,
-    LookupError, Runtime, RuntimeConfig,
+    CreateError, DeleteError, DeletedWhileLoading, GraphEntry, GraphPage, ImportBusy, ImportPermit,
+    LoadingGraph, LookupError, Runtime, RuntimeConfig, UpdateError,
 };
 #[cfg(feature = "test-support")]
 pub use sync::GraphSyncFields;

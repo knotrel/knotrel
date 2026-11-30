@@ -25,7 +25,10 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   generation_exhausted: 'The generation counter is exhausted; restart the server.',
   graph_already_initialized: 'The graph already has a published baseline.',
   graph_desynchronized: 'The graph is desynchronized; only a replacement import can recover it.',
+  graph_not_found: 'No such graph is visible to this identity.',
+  graph_quota_exceeded: "The tenant's graph quota is reached; delete a graph first.",
   graph_uninitialized: 'No baseline has been imported yet.',
+  idempotency_key_reused: 'This idempotency key was already used for a different request.',
   import_in_progress: 'An import is in progress; retry after it completes.',
   inspection_disabled:
     'The data browser needs the inspection routes: server 0.8 or later with KNOTREL_INSPECTION=true.',

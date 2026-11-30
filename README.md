@@ -157,7 +157,9 @@ and the restart/rebuild procedure.
 > Unreleased (planned for v1.3.0, experimental): `KNOTREL_AUTH=gateway-identity`
 > authorizes each request from an identity that a trusted gateway verifies and
 > forwards ([authentication](docs/http-api.md#authentication-opt-in)); it does not
-> make untrusted exposure supported. It
+> make untrusted exposure supported. Graph resources (`/v1/graphs`, same
+> release, experimental) are scoped to the tenant of that identity
+> ([graph resources](docs/http-api.md#graph-resources-experimental-new-in-13)). It
 > listens on loopback by default and refuses a non-loopback address unless
 > `KNOTREL_ALLOW_NON_LOOPBACK=true`. Run it inside a trusted deployment boundary,
 > or behind an external gateway that you configure separately; no gateway is

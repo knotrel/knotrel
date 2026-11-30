@@ -11,6 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::deletion::Deletion;
 use crate::graph::{AdmissionLimits, DELETING, GraphCell, GraphHandle, Pin};
 use crate::id::{GraphId, IdError, TenantId};
+use crate::record::{GraphRecord, RecordError, RecordPatch};
 use crate::tenant::{TenantAccount, TenantQuotas, TenantUsage};
 
 /// Process-wide settings of a [`Runtime`].
@@ -49,14 +50,14 @@ impl RuntimeConfig {
         self.deletion_drain_deadline
     }
 
-    /// Sets the quotas of every named tenant (the local default tenant has
-    /// none).
+    /// Sets the quotas of every tenant. The local default tenant's graphs
+    /// count against them too, except the default graph, which is exempt.
     pub fn with_tenant_quotas(mut self, quotas: TenantQuotas) -> Self {
         self.tenant_quotas = quotas;
         self
     }
 
-    /// The quotas of every named tenant.
+    /// The quotas of every tenant (the default graph is exempt).
     pub fn tenant_quotas(&self) -> TenantQuotas {
         self.tenant_quotas
     }
@@ -126,6 +127,9 @@ pub enum DeleteError {
     NotFound,
     /// The default graph cannot be deleted.
     DefaultGraph,
+    /// The graph's record is not at the expected revision
+    /// ([`Runtime::delete_at_revision`]); nothing changed.
+    RevisionMismatch,
 }
 
 impl std::fmt::Display for DeleteError {
@@ -133,11 +137,64 @@ impl std::fmt::Display for DeleteError {
         f.write_str(match self {
             Self::NotFound => "graph not found",
             Self::DefaultGraph => "the default graph cannot be deleted",
+            Self::RevisionMismatch => "the graph record is at another revision",
         })
     }
 }
 
 impl std::error::Error for DeleteError {}
+
+/// Why a graph's record could not be updated. Nothing changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UpdateError {
+    /// No graph with this identifier is visible to this tenant.
+    NotFound,
+    /// The record is not at the expected revision.
+    RevisionMismatch,
+    /// The patch breaks a bound of the record.
+    Invalid(RecordError),
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("graph not found"),
+            Self::RevisionMismatch => f.write_str("the graph record is at another revision"),
+            Self::Invalid(error) => write!(f, "invalid graph record: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for UpdateError {}
+
+/// One listed graph: identifier, status and a copy of its record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphEntry {
+    /// The graph's identifier.
+    pub id: GraphId,
+    /// Its lifecycle status when listed.
+    pub status: crate::GraphStatus,
+    /// A copy of its descriptive record.
+    pub record: GraphRecord,
+}
+
+/// One page of [`Runtime::list_page`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphPage {
+    /// The entries, in ascending identifier text.
+    pub entries: Vec<GraphEntry>,
+    /// The identifier to pass as `after` for the next page, or `None` when
+    /// this page is the last.
+    pub next_after: Option<GraphId>,
+}
+
+/// Seconds since the Unix epoch, or 0 if the clock is before it.
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
 
 /// The process's single import permit is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -366,8 +423,8 @@ impl<S> Runtime<S> {
         self.inner.state.read().graphs.len()
     }
 
-    /// `tenant`'s usage against its quotas, or `None` for the local default
-    /// tenant (no quotas) and for a tenant without registered graphs.
+    /// `tenant`'s usage against its quotas, or `None` for a tenant without
+    /// registered graphs (the exempt default graph does not count).
     pub fn tenant_usage(&self, tenant: &TenantId) -> Option<TenantUsage> {
         self.inner
             .state
@@ -408,11 +465,15 @@ impl<S> Runtime<S> {
         tenant: &TenantId,
         limits: AdmissionLimits,
         state: &mut Option<S>,
+        record: &mut Option<GraphRecord>,
     ) -> Result<Option<Pin<S>>, CreateError> {
         if registry.graphs.contains_key(&id) {
             return Ok(None);
         }
-        let account = if tenant.is_local_default() {
+        // Only the default graph is exempt from quotas, so the single-graph
+        // routes are never refused; every other graph, including those of
+        // the local default tenant, counts.
+        let account = if tenant.is_local_default() && id.is_default() {
             None
         } else {
             let quotas = self.inner.config.tenant_quotas;
@@ -436,6 +497,7 @@ impl<S> Runtime<S> {
             Arc::downgrade(&self.inner),
             state.take(),
             account,
+            record.take().expect("present until inserted"),
         ));
         let pin = Pin::first(Arc::clone(&cell));
         registry.graphs.insert(id, cell);
@@ -449,11 +511,15 @@ impl<S> Runtime<S> {
         tenant: &TenantId,
         limits: AdmissionLimits,
         mut state: Option<S>,
+        record: GraphRecord,
     ) -> Result<Pin<S>, CreateError> {
+        let mut record = Some(record);
         loop {
             let id = GraphId::generate().map_err(CreateError::Id)?;
             let mut registry = self.inner.state.write();
-            if let Some(pin) = self.insert(&mut registry, id, tenant, limits, &mut state)? {
+            if let Some(pin) =
+                self.insert(&mut registry, id, tenant, limits, &mut state, &mut record)?
+            {
                 return Ok(pin);
             }
         }
@@ -473,7 +539,7 @@ impl<S> Runtime<S> {
         tenant: &TenantId,
         limits: AdmissionLimits,
     ) -> Result<LoadingGraph<S>, CreateError> {
-        let pin = self.register_fresh(tenant, limits, None)?;
+        let pin = self.register_fresh(tenant, limits, None, GraphRecord::new(unix_now()))?;
         Ok(LoadingGraph { pin: Some(pin) })
     }
 
@@ -488,8 +554,24 @@ impl<S> Runtime<S> {
         limits: AdmissionLimits,
         state: S,
     ) -> Result<GraphHandle<S>, CreateError> {
+        self.create_with_record(tenant, limits, GraphRecord::new(unix_now()), state)
+    }
+
+    /// Creates an active graph of `tenant` holding `state`, described by
+    /// `record` (validated when it was built).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_loading`].
+    pub fn create_with_record(
+        &self,
+        tenant: &TenantId,
+        limits: AdmissionLimits,
+        record: GraphRecord,
+        state: S,
+    ) -> Result<GraphHandle<S>, CreateError> {
         // Registered already active: there is no loading window.
-        self.register_fresh(tenant, limits, Some(state))
+        self.register_fresh(tenant, limits, Some(state), record)
             .map(GraphHandle::from_pin)
     }
 
@@ -513,6 +595,7 @@ impl<S> Runtime<S> {
             &TenantId::local_default(),
             limits,
             &mut Some(state),
+            &mut Some(GraphRecord::new(unix_now())),
         )?
         .map(GraphHandle::from_pin)
         .ok_or(CreateError::DefaultExists)
@@ -557,6 +640,80 @@ impl<S> Runtime<S> {
         ids
     }
 
+    /// One page of `tenant`'s graphs that are not being deleted, in
+    /// ascending identifier text, starting after `after` (exclusive; it
+    /// need not exist), with at most `limit` entries. The default graph is
+    /// never listed: it is reached through [`Self::default_graph`].
+    ///
+    /// Each entry is read under the registry's read lock and the record's
+    /// own lock, never the graph lock. O(n + k log k) for n registered
+    /// graphs and k graphs of the tenant: the registry has no per-tenant
+    /// index, which tenant quotas keep small.
+    pub fn list_page(&self, tenant: &TenantId, after: Option<&GraphId>, limit: usize) -> GraphPage {
+        let mut entries: Vec<GraphEntry> = self
+            .inner
+            .state
+            .read()
+            .graphs
+            .values()
+            .filter(|cell| {
+                cell.tenant == *tenant
+                    && !cell.id.is_default()
+                    && cell.lifecycle.load(Ordering::SeqCst) != DELETING
+                    && after.is_none_or(|after| cell.id.as_str() > after.as_str())
+            })
+            .map(|cell| GraphEntry {
+                id: cell.id.clone(),
+                status: cell.status(),
+                record: cell.record.lock().clone(),
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| a.id.as_str().cmp(b.id.as_str()));
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        let next_after = if more {
+            entries.last().map(|entry| entry.id.clone())
+        } else {
+            None
+        };
+        GraphPage {
+            entries,
+            next_after,
+        }
+    }
+
+    /// Changes the descriptive record of a graph of `tenant` with `patch`.
+    ///
+    /// With `expected_revision`, the change applies only if the record is at
+    /// that revision (a compare-and-set under the record's lock). A patch
+    /// that changes nothing keeps the revision and succeeds. Returns the
+    /// record after the change.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::NotFound`] as [`Self::get`];
+    /// [`UpdateError::RevisionMismatch`] if `expected_revision` differs from
+    /// the current revision (nothing changed); [`UpdateError::Invalid`] if
+    /// the patch breaks a bound (nothing changed).
+    pub fn update_record(
+        &self,
+        tenant: &TenantId,
+        id: &GraphId,
+        expected_revision: Option<u64>,
+        patch: &RecordPatch,
+    ) -> Result<GraphRecord, UpdateError> {
+        let handle = self.get(tenant, id).map_err(|_| UpdateError::NotFound)?;
+        let cell = handle.cell();
+        let mut record = cell.record.lock();
+        if let Some(expected) = expected_revision
+            && expected != record.revision()
+        {
+            return Err(UpdateError::RevisionMismatch);
+        }
+        record.apply(patch).map_err(UpdateError::Invalid)?;
+        Ok(record.clone())
+    }
+
     /// Requests deletion of a graph of `tenant`.
     ///
     /// The graph enters [`GraphStatus::Deleting`](crate::GraphStatus::Deleting)
@@ -573,11 +730,47 @@ impl<S> Runtime<S> {
     /// exists) for `tenant`; [`DeleteError::DefaultGraph`] for the default
     /// graph.
     pub fn delete(&self, tenant: &TenantId, id: &GraphId) -> Result<Deletion, DeleteError> {
+        self.delete_checked(tenant, id, None)
+    }
+
+    /// Like [`Self::delete`], but only if the graph's record is at
+    /// `expected_revision`. The revision is compared under the record's lock
+    /// and deletion begins before it is released, so a concurrent
+    /// [`Self::update_record`] cannot slip in between.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::delete`], and [`DeleteError::RevisionMismatch`] if the
+    /// revision differs (the graph is left as it was).
+    pub fn delete_at_revision(
+        &self,
+        tenant: &TenantId,
+        id: &GraphId,
+        expected_revision: u64,
+    ) -> Result<Deletion, DeleteError> {
+        self.delete_checked(tenant, id, Some(expected_revision))
+    }
+
+    fn delete_checked(
+        &self,
+        tenant: &TenantId,
+        id: &GraphId,
+        expected_revision: Option<u64>,
+    ) -> Result<Deletion, DeleteError> {
         let cell = self.inner.find(tenant, id).ok_or(DeleteError::NotFound)?;
         if cell.tenant.is_local_default() && cell.id.is_default() {
             return Err(DeleteError::DefaultGraph);
         }
-        let first = cell.begin_deletion();
+        let record = cell.record.lock();
+        if expected_revision.is_some_and(|expected| expected != record.revision()) {
+            return Err(DeleteError::RevisionMismatch);
+        }
+        // Lock order: the registry lock before record locks (listing).
+        // `Deleting` is written under the record lock; removal, which takes
+        // the registry lock, only after releasing it.
+        let first = cell.mark_deleting();
+        drop(record);
+        cell.finalize_if_unpinned();
         Ok(Deletion::new(
             Arc::clone(&cell.drained),
             self.inner.config.deletion_drain_deadline(),

@@ -124,6 +124,9 @@ pub fn knotrel_server::ServerConfig::new(address: core::net::socket_addr::Socket
 pub fn knotrel_server::ServerConfig::new_allowing_non_loopback(address: core::net::socket_addr::SocketAddr, engine: knotrel_core::EngineConfig, max_pending_jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::request_timeout(&self) -> core::time::Duration
 pub fn knotrel_server::ServerConfig::shutdown_timeout(&self) -> core::time::Duration
+pub fn knotrel_server::ServerConfig::tenant_max_executing_jobs(&self) -> usize
+pub fn knotrel_server::ServerConfig::tenant_max_graphs(&self) -> usize
+pub fn knotrel_server::ServerConfig::tenant_max_pending_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::topology_lifecycle(&self) -> bool
 pub fn knotrel_server::ServerConfig::with_authentication(self, authentication: knotrel_server::auth::Authentication) -> Self
 pub fn knotrel_server::ServerConfig::with_dedup_window_size(self, size: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
@@ -138,6 +141,7 @@ pub fn knotrel_server::ServerConfig::with_metrics_enabled(self, enabled: bool) -
 pub fn knotrel_server::ServerConfig::with_mode(self, mode: knotrel_server::ServerMode) -> Self
 pub fn knotrel_server::ServerConfig::with_request_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_shutdown_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ServerConfig::with_tenant_quotas(self, max_graphs: usize, max_pending_jobs: usize, max_executing_jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_topology_lifecycle(self, enabled: bool) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub enum knotrel_server::ServerMode
 impl core::clone::Clone for knotrel_server::ServerMode
@@ -360,6 +364,8 @@ pub knotrel_server::auth::Resource::Graph { id, tenant }
 pub knotrel_server::auth::Resource::Graph::id: alloc::string::String
 pub knotrel_server::auth::Resource::Graph::tenant: core::option::Option<knotrel_server::auth::TenantId>
 pub knotrel_server::auth::Resource::Server
+pub knotrel_server::auth::Resource::Tenant { tenant }
+pub knotrel_server::auth::Resource::Tenant::tenant: knotrel_server::auth::TenantId
 pub fn knotrel_server::auth::Resource::graph(id: impl core::convert::Into<alloc::string::String>, tenant: core::option::Option<knotrel_server::auth::TenantId>) -> Self
 pub struct knotrel_server::auth::RoleAuthorizer;
 impl core::clone::Clone for knotrel_server::auth::RoleAuthorizer
