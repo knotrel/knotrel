@@ -395,3 +395,41 @@ async fn a_failed_snapshot_keeps_the_graph_and_earlier_snapshots() {
     drop(app);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A retention failure after a durable publication still answers 200: the
+/// new snapshot is safe, and the leftover is removed by a later prune.
+#[tokio::test]
+async fn a_retention_failure_keeps_the_published_snapshot() {
+    let dir = temp_dir("retention");
+    // An entry named like the oldest snapshot that cannot be removed as a file.
+    std::fs::create_dir_all(dir.join(format!("snapshot-{:020}.knrs", 1))).unwrap();
+    let app = app(config(EngineConfig::CompactBfs)
+        .with_metrics_enabled(true)
+        .with_snapshot_dir(&dir)
+        .unwrap());
+    bootstrap(&app).await;
+    for _ in 0..2 {
+        let (status, body) = snapshot(&app).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let response = app
+        .clone()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let text = String::from_utf8(
+        to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(
+        text.contains(
+            r#"knotrel_snapshot_operations_total{operation="create",outcome="success"} 2"#
+        ),
+        "{text}"
+    );
+    drop(app);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
