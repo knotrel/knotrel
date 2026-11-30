@@ -2612,10 +2612,14 @@ impl Service {
             // caller has gone.
             in_progress.dir().publish(copy)
         })
-        .await;
+        .await
+        // A panicking publication is a failed one: earlier snapshots are
+        // unchanged and the graph was never touched.
+        .map_err(|join| format!("snapshot publication stopped unexpectedly: {join}"))
+        .and_then(|published| published.map_err(|error| error.to_string()));
         let telemetry = self.telemetry.as_deref();
         let result = match published {
-            Ok(Ok(report)) => {
+            Ok(report) => {
                 if let Some(error) = &report.prune_error {
                     tracing::warn!(%error, snapshot_id = %report.snapshot.id, "snapshot retention failed; older snapshots kept until the next publication");
                 }
@@ -2635,15 +2639,9 @@ impl Service {
                 }
                 Ok(SnapshotCreated::from(&report))
             }
-            Ok(Err(error)) => {
-                tracing::error!(%error, "snapshot failed; earlier snapshots are unchanged");
-                Err(SnapshotRefusal::Failed(error.to_string()))
-            }
-            Err(join) => {
-                tracing::error!(error = %join, "snapshot publication panicked; earlier snapshots are unchanged");
-                Err(SnapshotRefusal::Failed(
-                    "snapshot publication stopped unexpectedly".into(),
-                ))
+            Err(reason) => {
+                tracing::error!(reason, "snapshot failed; earlier snapshots are unchanged");
+                Err(SnapshotRefusal::Failed(reason))
             }
         };
         if result.is_err()
@@ -3162,6 +3160,31 @@ mod tests {
             service.create_snapshot().await,
             Ok(Err(crate::snapshot::SnapshotRefusal::Uninitialized))
         ));
+        drop((service, config));
+
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Without admission capacity the copy is refused before any job.
+        // Another directory: a restore at startup may still hold the first.
+        let dir = dir.with_extension("busy");
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_snapshot_dir(&dir)
+            .unwrap();
+        let service =
+            Service::with_config(ConnectivityGraph::default(), 0, Lifecycle::new(), &config);
+        let response = crate::api::create_snapshot(axum::extract::State(service.clone()))
+            .await
+            .into_response();
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("busy"));
         drop((service, config));
         std::fs::remove_dir_all(&dir).unwrap();
     }
