@@ -2028,111 +2028,112 @@ impl Service {
         };
         let job_guard = self.lifecycle.track_job();
         let service = self.clone();
-        let spawned = std::thread::Builder::new()
+        // Like `std::thread::spawn`, a thread the OS cannot create is fatal.
+        std::thread::Builder::new()
             .name("knotrel-restore".into())
             .spawn(move || {
                 let _permit = permit;
                 let _job_guard = job_guard;
                 service.restore(&dir, settings);
-            });
-        if let Err(error) = spawned {
-            tracing::error!(%error, "cannot start the snapshot restore; starting uninitialized");
-            self.end_loading();
-        }
+            })
+            .expect("cannot start the snapshot restore thread");
     }
 
     /// Returns the published status from `loading` to `uninitialized`.
     fn end_loading(&self) {
-        let current_word = self.published_readiness_word();
-        let current = PublishedReadiness::unpack(current_word);
-        if current.status == SyncStatus::Loading {
-            let _ = self.published_readiness.compare_exchange(
-                current_word,
-                PublishedReadiness::pack(
-                    SyncStatus::Uninitialized,
-                    current.seq.wrapping_add(1),
-                    current.deadline_millis,
-                ),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
+        let _ = self
+            .published_readiness
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |word| {
+                let current = PublishedReadiness::unpack(word);
+                (current.status == SyncStatus::Loading).then(|| {
+                    PublishedReadiness::pack(
+                        SyncStatus::Uninitialized,
+                        current.seq.wrapping_add(1),
+                        current.deadline_millis,
+                    )
+                })
+            });
     }
 
-    /// The body of the restore thread.
+    /// The body of the restore thread: load, publish, or fall back.
     fn restore(
         &self,
         dir: &crate::snapshot::SnapshotDir,
         settings: crate::snapshot::GraphSettings,
     ) {
         use crate::metrics::{SnapshotOperation, SnapshotOutcome};
-        use crate::snapshot::Loaded;
+        let outcome = dir.load(settings).and_then(|loaded| {
+            loaded
+                .map(|restored| self.publish_restored(restored))
+                .transpose()
+        });
         let telemetry = self.telemetry.as_deref();
-        let fallback = |reason: &str| {
-            tracing::warn!(
-                reason,
-                "snapshot restore failed; falling back to a rebuild by the feeder"
-            );
-            if let Some(telemetry) = telemetry {
-                telemetry.snapshot(SnapshotOperation::Restore, SnapshotOutcome::Fallback, 0);
-            }
-            self.end_loading();
-        };
-        let restored = match dir.load(settings) {
-            Loaded::Nothing => {
+        let counted = match outcome {
+            Ok(None) => {
                 tracing::info!("no snapshot to restore; waiting for the feeder's import");
                 self.end_loading();
                 return;
             }
-            Loaded::Fallback(reason) => return fallback(&reason),
-            Loaded::Graph(restored) => *restored,
+            Ok(Some(())) => SnapshotOutcome::Success,
+            Err(reason) => {
+                tracing::warn!(
+                    reason,
+                    "snapshot restore failed; falling back to a rebuild by the feeder"
+                );
+                self.end_loading();
+                SnapshotOutcome::Fallback
+            }
         };
+        if let Some(telemetry) = telemetry {
+            telemetry.snapshot(SnapshotOperation::Restore, counted, 0);
+        }
+    }
+
+    /// Publishes a restored graph under the graph lock like an import
+    /// (contract §8.3). The graph is empty with generation 0: the restore
+    /// holds the import permit from construction.
+    fn publish_restored(&self, restored: crate::snapshot::RestoredGraph) -> Result<(), String> {
+        use crate::snapshot::because;
         let crate::snapshot::RestoredGraph {
             graph,
             progress,
             snapshot,
         } = restored;
+        let telemetry = self.telemetry.as_deref();
         let published_atomic = &self.published_readiness;
-        let published = self.graph.write_now(|state| {
-            if state.sync.generation() != 0 {
-                // Unreachable while the restore holds the import permit.
-                return Err("the graph already has a generation".to_owned());
-            }
-            let before = state.sync_point();
-            state
-                .sync
-                .begin_restored_generation(&progress)
-                .map_err(|error| error.to_string())?;
-            let empty = std::mem::replace(&mut state.graph, graph);
-            state.catchup = None;
-            state.completed_catchup = None;
-            state.restored = Some(snapshot.clone());
-            published_atomic.store(state.current_readiness_word(), Ordering::Release);
-            if let Some(telemetry) = telemetry {
-                telemetry.publish_graph_counts(&state.graph);
-            }
-            tracing::info!(
-                snapshot_id = %snapshot.snapshot_id,
-                generation = state.sync.generation(),
-                node_count = state.graph.node_count(),
-                edge_count = state.graph.edge_count(),
-                source_id = %crate::logging::sanitize(state.sync.source_id().unwrap_or("")),
-                source_position = %crate::logging::sanitize(state.sync.source_position().unwrap_or("")),
-                "graph restored from snapshot; catching up until the feeder's barrier"
-            );
-            before.log_transition(state.sync_point(), "snapshot_restore", state.sync.source_position());
-            Ok(empty)
-        });
-        match published {
-            Ok(Ok(empty)) => {
-                drop(empty);
+        let empty = self
+            .graph
+            .write_now(|state| {
+                debug_assert_eq!(state.sync.generation(), 0, "held by the import permit");
+                let before = state.sync_point();
+                state
+                    .sync
+                    .begin_restored_generation(&progress)
+                    .map_err(because("the snapshot cannot start a generation"))?;
+                let empty = std::mem::replace(&mut state.graph, graph);
+                state.catchup = None;
+                state.completed_catchup = None;
+                state.restored = Some(snapshot.clone());
+                published_atomic.store(state.current_readiness_word(), Ordering::Release);
                 if let Some(telemetry) = telemetry {
-                    telemetry.snapshot(SnapshotOperation::Restore, SnapshotOutcome::Success, 0);
+                    telemetry.publish_graph_counts(&state.graph);
                 }
-            }
-            Ok(Err(reason)) => fallback(&reason),
-            Err(GraphUnavailable) => fallback("the graph worker is unavailable"),
-        }
+                tracing::info!(
+                    snapshot_id = %snapshot.snapshot_id,
+                    generation = state.sync.generation(),
+                    node_count = state.graph.node_count(),
+                    edge_count = state.graph.edge_count(),
+                    source_id = %crate::logging::sanitize(state.sync.source_id().unwrap_or("")),
+                    source_position = %crate::logging::sanitize(state.sync.source_position().unwrap_or("")),
+                    "graph restored from snapshot; catching up until the feeder's barrier"
+                );
+                before.log_transition(state.sync_point(), "snapshot_restore", state.sync.source_position());
+                Ok::<_, String>(empty)
+            })
+            .map_err(because("cannot publish the restored graph"))??;
+        // The empty graph is freed after the lock is released.
+        drop(empty);
+        Ok(())
     }
 
     /// The graph runtime, whose registry also holds the graphs created

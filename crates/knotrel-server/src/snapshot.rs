@@ -103,17 +103,10 @@ impl SnapshotDir {
     }
 }
 
-/// What a startup restore found.
-#[derive(Debug)]
-pub(crate) enum Loaded {
-    /// The directory holds no valid snapshot: bootstrap as without one.
-    Nothing,
-    /// The newest valid snapshot, built into a graph off-lock.
-    Graph(Box<RestoredGraph>),
-    /// The snapshot cannot be used (corrupt, unsupported version,
-    /// incompatible, read error): fall back to a normal rebuild. The reason
-    /// is for the log.
-    Fallback(String),
+/// Prefixes an error with its context: `context: error`. The context is
+/// built where the error can occur, so failure paths share this one body.
+pub(crate) fn because<E: std::fmt::Display>(context: &str) -> impl FnOnce(E) -> String + '_ {
+    move |error| format!("{context}: {error}")
 }
 
 /// A graph built from a snapshot, ready to be published.
@@ -152,45 +145,41 @@ impl SnapshotDir {
     /// Corrupt newer snapshots are skipped by the store. The engine may
     /// differ from the one that took the snapshot: the image is
     /// engine-neutral. Files are never deleted here.
-    pub(crate) fn load(&self, settings: GraphSettings) -> Loaded {
-        let info = match self.store.latest() {
-            Ok(Some(info)) => info,
-            Ok(None) => return Loaded::Nothing,
-            Err(error) => return Loaded::Fallback(format!("cannot list snapshots: {error}")),
+    /// `Ok(None)` when the directory holds no valid snapshot; `Err` with the
+    /// reason, for the log, when the snapshot cannot be used (corrupt,
+    /// unsupported version, incompatible, read error): the caller falls
+    /// back to a rebuild by the feeder.
+    pub(crate) fn load(&self, settings: GraphSettings) -> Result<Option<RestoredGraph>, String> {
+        let Some(info) = self
+            .store
+            .latest()
+            .map_err(because("cannot list snapshots"))?
+        else {
+            return Ok(None);
         };
+        let context = format!("snapshot {}", info.id);
         // Refuse oversized snapshots from the header, before allocating.
         let over =
             |count: u64, limit: Option<usize>| limit.is_some_and(|limit| count > limit as u64);
         if over(info.header.node_count, settings.limits.max_nodes)
             || over(info.header.edge_count, settings.limits.max_edges)
         {
-            return Loaded::Fallback(format!(
-                "snapshot {} is incompatible: {} nodes and {} edges exceed the configured limits",
-                info.id, info.header.node_count, info.header.edge_count
+            return Err(format!(
+                "{context} is incompatible: {} nodes and {} edges exceed the configured limits",
+                info.header.node_count, info.header.edge_count
             ));
         }
         let mut sink = knotrel_storage::ImageCollector::new();
-        let image = match self
+        let image = self
             .store
             .restore(info.id, &mut sink)
             .and_then(|_| sink.into_image())
-        {
-            Ok(image) => image,
-            Err(error) => {
-                return Loaded::Fallback(format!("cannot read snapshot {}: {error}", info.id));
-            }
-        };
-        if let Err(reason) = check_compatible(&image, settings) {
-            return Loaded::Fallback(format!("snapshot {} is incompatible: {reason}", info.id));
-        }
-        let graph = match build_graph(&image, settings) {
-            Ok(graph) => graph,
-            Err(reason) => {
-                return Loaded::Fallback(format!("snapshot {} cannot be built: {reason}", info.id));
-            }
-        };
+            .map_err(because(&context))?;
+        check_compatible(&image, settings)
+            .map_err(because(&format!("{context} is incompatible")))?;
+        let graph = build_graph(&image, settings).map_err(because(&context))?;
         let progress = image.header().progress.clone();
-        Loaded::Graph(Box::new(RestoredGraph {
+        Ok(Some(RestoredGraph {
             graph,
             snapshot: RestoredSnapshot {
                 snapshot_id: info.id.to_string(),
@@ -267,7 +256,7 @@ fn build_graph(image: &LogicalImage, settings: GraphSettings) -> Result<ServiceG
                 &nodes,
                 &edges,
             )
-            .map_err(|error| error.to_string())?,
+            .map_err(because("the engine refused it"))?,
         )
     } else {
         let nodes: Vec<u64> = image.nodes().iter().map(|node| node.id).collect();
@@ -283,7 +272,7 @@ fn build_graph(image: &LogicalImage, settings: GraphSettings) -> Result<ServiceG
                 &nodes,
                 &edges,
             )
-            .map_err(|error| error.to_string())?,
+            .map_err(because("the engine refused it"))?,
         )
     };
     Ok(ServiceGraph::from_parts(topology, order))
@@ -647,14 +636,13 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let loaded = dir.load(SETTINGS);
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        match loaded {
-            Loaded::Fallback(reason) => {
-                assert!(reason.starts_with("cannot list snapshots"), "{reason}")
-            }
-            // A user that ignores permissions (root) lists the empty directory.
-            Loaded::Nothing => {}
-            Loaded::Graph(_) => panic!("an empty directory restores nothing"),
-        }
+        // A user that ignores permissions (root) lists the empty directory.
+        assert!(
+            loaded
+                .as_ref()
+                .is_err_and(|reason| reason.starts_with("cannot list snapshots"))
+                || loaded.is_ok_and(|graph| graph.is_none())
+        );
         drop(dir);
         std::fs::remove_dir_all(&path).unwrap();
     }
