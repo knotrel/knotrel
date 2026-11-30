@@ -1594,3 +1594,416 @@ stable       knotrel_server::router_with_lifecycle
 internal     knotrel_server::router_with_seeded_state
 internal     knotrel_server::router_with_seeded_version
 stable       knotrel_server::serve
+
+# knotrel-storage (Experimental, decision Q7 of 2026-11-29)
+experimental knotrel_storage::CorruptKind
+experimental knotrel_storage::CorruptKind::BadMagic
+experimental knotrel_storage::CorruptKind::Checksum
+experimental knotrel_storage::CorruptKind::FieldTooLong
+experimental knotrel_storage::CorruptKind::HeaderChecksum
+experimental knotrel_storage::CorruptKind::InvalidText
+experimental knotrel_storage::CorruptKind::InvalidValue
+experimental knotrel_storage::CorruptKind::LengthMismatch
+experimental knotrel_storage::CorruptKind::NonCanonicalEdge
+experimental knotrel_storage::CorruptKind::OutOfOrder
+experimental knotrel_storage::CorruptKind::Truncated
+experimental knotrel_storage::CorruptKind::UnknownEndpoint
+experimental knotrel_storage::CorruptKind::UnknownFlags
+experimental impl core::clone::Clone for knotrel_storage::CorruptKind
+internal     impl core::clone::TrivialClone for knotrel_storage::CorruptKind
+experimental impl core::cmp::Eq for knotrel_storage::CorruptKind
+experimental impl core::cmp::PartialEq for knotrel_storage::CorruptKind
+experimental impl core::fmt::Debug for knotrel_storage::CorruptKind
+experimental impl core::fmt::Display for knotrel_storage::CorruptKind
+experimental impl core::hash::Hash for knotrel_storage::CorruptKind
+experimental impl core::marker::Copy for knotrel_storage::CorruptKind
+internal     impl core::marker::Freeze for knotrel_storage::CorruptKind
+experimental impl core::marker::Send for knotrel_storage::CorruptKind
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::CorruptKind
+experimental impl core::marker::Sync for knotrel_storage::CorruptKind
+experimental impl core::marker::Unpin for knotrel_storage::CorruptKind
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::CorruptKind
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::CorruptKind
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::CorruptKind
+experimental knotrel_storage::DEFAULT_KEEP
+experimental knotrel_storage::EdgeRecord
+experimental knotrel_storage::EdgeRecord::enabled
+experimental knotrel_storage::EdgeRecord::high
+experimental knotrel_storage::EdgeRecord::low
+experimental knotrel_storage::EdgeRecord::new
+experimental impl core::clone::Clone for knotrel_storage::EdgeRecord
+internal     impl core::clone::TrivialClone for knotrel_storage::EdgeRecord
+experimental impl core::cmp::Eq for knotrel_storage::EdgeRecord
+experimental impl core::cmp::Ord for knotrel_storage::EdgeRecord
+experimental impl core::cmp::PartialEq for knotrel_storage::EdgeRecord
+experimental impl core::cmp::PartialOrd for knotrel_storage::EdgeRecord
+experimental impl core::fmt::Debug for knotrel_storage::EdgeRecord
+experimental impl core::hash::Hash for knotrel_storage::EdgeRecord
+experimental impl core::marker::Copy for knotrel_storage::EdgeRecord
+internal     impl core::marker::Freeze for knotrel_storage::EdgeRecord
+experimental impl core::marker::Send for knotrel_storage::EdgeRecord
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::EdgeRecord
+experimental impl core::marker::Sync for knotrel_storage::EdgeRecord
+experimental impl core::marker::Unpin for knotrel_storage::EdgeRecord
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::EdgeRecord
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::EdgeRecord
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::EdgeRecord
+experimental knotrel_storage::FORMAT_VERSION
+experimental knotrel_storage::GraphConfig
+experimental knotrel_storage::GraphConfig::authority
+experimental knotrel_storage::GraphConfig::engine
+experimental knotrel_storage::GraphConfig::max_edges
+experimental knotrel_storage::GraphConfig::max_nodes
+experimental knotrel_storage::GraphConfig::persistence
+experimental knotrel_storage::GraphConfig::topology_lifecycle
+experimental impl core::clone::Clone for knotrel_storage::GraphConfig
+experimental impl core::cmp::Eq for knotrel_storage::GraphConfig
+experimental impl core::cmp::PartialEq for knotrel_storage::GraphConfig
+experimental impl core::default::Default for knotrel_storage::GraphConfig
+experimental impl core::fmt::Debug for knotrel_storage::GraphConfig
+experimental impl core::hash::Hash for knotrel_storage::GraphConfig
+internal     impl core::marker::Freeze for knotrel_storage::GraphConfig
+experimental impl core::marker::Send for knotrel_storage::GraphConfig
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::GraphConfig
+experimental impl core::marker::Sync for knotrel_storage::GraphConfig
+experimental impl core::marker::Unpin for knotrel_storage::GraphConfig
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::GraphConfig
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::GraphConfig
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::GraphConfig
+experimental knotrel_storage::GraphIdentity
+experimental knotrel_storage::GraphIdentity::graph_id
+experimental knotrel_storage::GraphIdentity::metadata
+experimental knotrel_storage::GraphIdentity::store_key
+experimental knotrel_storage::GraphIdentity::tenant_id
+experimental impl core::clone::Clone for knotrel_storage::GraphIdentity
+experimental impl core::cmp::Eq for knotrel_storage::GraphIdentity
+experimental impl core::cmp::PartialEq for knotrel_storage::GraphIdentity
+experimental impl core::default::Default for knotrel_storage::GraphIdentity
+experimental impl core::fmt::Debug for knotrel_storage::GraphIdentity
+experimental impl core::hash::Hash for knotrel_storage::GraphIdentity
+internal     impl core::marker::Freeze for knotrel_storage::GraphIdentity
+experimental impl core::marker::Send for knotrel_storage::GraphIdentity
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::GraphIdentity
+experimental impl core::marker::Sync for knotrel_storage::GraphIdentity
+experimental impl core::marker::Unpin for knotrel_storage::GraphIdentity
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::GraphIdentity
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::GraphIdentity
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::GraphIdentity
+experimental knotrel_storage::ImageCollector
+experimental knotrel_storage::ImageCollector::into_image
+experimental knotrel_storage::ImageCollector::is_finished
+experimental knotrel_storage::ImageCollector::new
+experimental impl core::clone::Clone for knotrel_storage::ImageCollector
+experimental impl core::default::Default for knotrel_storage::ImageCollector
+experimental impl core::fmt::Debug for knotrel_storage::ImageCollector
+internal     impl core::marker::Freeze for knotrel_storage::ImageCollector
+experimental impl core::marker::Send for knotrel_storage::ImageCollector
+experimental impl core::marker::Sync for knotrel_storage::ImageCollector
+experimental impl core::marker::Unpin for knotrel_storage::ImageCollector
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::ImageCollector
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::ImageCollector
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::ImageCollector
+experimental impl knotrel_storage::ImageSink for knotrel_storage::ImageCollector
+experimental knotrel_storage::ImageError
+experimental knotrel_storage::ImageError::Cancelled
+experimental knotrel_storage::ImageError::Rejected
+experimental knotrel_storage::ImageError::Rejected::0
+experimental impl core::clone::Clone for knotrel_storage::ImageError
+experimental impl core::cmp::Eq for knotrel_storage::ImageError
+experimental impl core::cmp::PartialEq for knotrel_storage::ImageError
+experimental impl core::error::Error for knotrel_storage::ImageError
+experimental impl core::fmt::Debug for knotrel_storage::ImageError
+experimental impl core::fmt::Display for knotrel_storage::ImageError
+internal     impl core::marker::Freeze for knotrel_storage::ImageError
+experimental impl core::marker::Send for knotrel_storage::ImageError
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::ImageError
+experimental impl core::marker::Sync for knotrel_storage::ImageError
+experimental impl core::marker::Unpin for knotrel_storage::ImageError
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::ImageError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::ImageError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::ImageError
+experimental knotrel_storage::ImageHeader
+experimental knotrel_storage::ImageHeader::config
+experimental knotrel_storage::ImageHeader::edge_count
+experimental knotrel_storage::ImageHeader::identity
+experimental knotrel_storage::ImageHeader::node_count
+experimental knotrel_storage::ImageHeader::progress
+experimental impl core::clone::Clone for knotrel_storage::ImageHeader
+experimental impl core::cmp::Eq for knotrel_storage::ImageHeader
+experimental impl core::cmp::PartialEq for knotrel_storage::ImageHeader
+experimental impl core::default::Default for knotrel_storage::ImageHeader
+experimental impl core::fmt::Debug for knotrel_storage::ImageHeader
+experimental impl core::hash::Hash for knotrel_storage::ImageHeader
+internal     impl core::marker::Freeze for knotrel_storage::ImageHeader
+experimental impl core::marker::Send for knotrel_storage::ImageHeader
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::ImageHeader
+experimental impl core::marker::Sync for knotrel_storage::ImageHeader
+experimental impl core::marker::Unpin for knotrel_storage::ImageHeader
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::ImageHeader
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::ImageHeader
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::ImageHeader
+experimental knotrel_storage::ImageLimits
+experimental knotrel_storage::ImageLimits::max_edges
+experimental knotrel_storage::ImageLimits::max_nodes
+experimental impl core::clone::Clone for knotrel_storage::ImageLimits
+internal     impl core::clone::TrivialClone for knotrel_storage::ImageLimits
+experimental impl core::cmp::Eq for knotrel_storage::ImageLimits
+experimental impl core::cmp::PartialEq for knotrel_storage::ImageLimits
+experimental impl core::default::Default for knotrel_storage::ImageLimits
+experimental impl core::fmt::Debug for knotrel_storage::ImageLimits
+experimental impl core::hash::Hash for knotrel_storage::ImageLimits
+experimental impl core::marker::Copy for knotrel_storage::ImageLimits
+internal     impl core::marker::Freeze for knotrel_storage::ImageLimits
+experimental impl core::marker::Send for knotrel_storage::ImageLimits
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::ImageLimits
+experimental impl core::marker::Sync for knotrel_storage::ImageLimits
+experimental impl core::marker::Unpin for knotrel_storage::ImageLimits
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::ImageLimits
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::ImageLimits
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::ImageLimits
+experimental knotrel_storage::ImageSink
+experimental knotrel_storage::ImageSink::begin
+experimental knotrel_storage::ImageSink::edge
+experimental knotrel_storage::ImageSink::finish
+experimental knotrel_storage::ImageSink::node
+experimental knotrel_storage::ImageSource
+experimental knotrel_storage::ImageSource::header
+experimental knotrel_storage::ImageSource::next_edge
+experimental knotrel_storage::ImageSource::next_node
+experimental knotrel_storage::IoOp
+experimental knotrel_storage::IoOp::Create
+experimental knotrel_storage::IoOp::CreateDir
+experimental knotrel_storage::IoOp::List
+experimental knotrel_storage::IoOp::Lock
+experimental knotrel_storage::IoOp::Open
+experimental knotrel_storage::IoOp::Read
+experimental knotrel_storage::IoOp::Remove
+experimental knotrel_storage::IoOp::Rename
+experimental knotrel_storage::IoOp::Sync
+experimental knotrel_storage::IoOp::SyncDir
+experimental knotrel_storage::IoOp::Write
+experimental impl core::clone::Clone for knotrel_storage::IoOp
+internal     impl core::clone::TrivialClone for knotrel_storage::IoOp
+experimental impl core::cmp::Eq for knotrel_storage::IoOp
+experimental impl core::cmp::PartialEq for knotrel_storage::IoOp
+experimental impl core::fmt::Debug for knotrel_storage::IoOp
+experimental impl core::fmt::Display for knotrel_storage::IoOp
+experimental impl core::hash::Hash for knotrel_storage::IoOp
+experimental impl core::marker::Copy for knotrel_storage::IoOp
+internal     impl core::marker::Freeze for knotrel_storage::IoOp
+experimental impl core::marker::Send for knotrel_storage::IoOp
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::IoOp
+experimental impl core::marker::Sync for knotrel_storage::IoOp
+experimental impl core::marker::Unpin for knotrel_storage::IoOp
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::IoOp
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::IoOp
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::IoOp
+experimental knotrel_storage::Limit
+experimental knotrel_storage::Limit::Edges
+experimental knotrel_storage::Limit::Nodes
+experimental impl core::clone::Clone for knotrel_storage::Limit
+internal     impl core::clone::TrivialClone for knotrel_storage::Limit
+experimental impl core::cmp::Eq for knotrel_storage::Limit
+experimental impl core::cmp::PartialEq for knotrel_storage::Limit
+experimental impl core::fmt::Debug for knotrel_storage::Limit
+experimental impl core::fmt::Display for knotrel_storage::Limit
+experimental impl core::hash::Hash for knotrel_storage::Limit
+experimental impl core::marker::Copy for knotrel_storage::Limit
+internal     impl core::marker::Freeze for knotrel_storage::Limit
+experimental impl core::marker::Send for knotrel_storage::Limit
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::Limit
+experimental impl core::marker::Sync for knotrel_storage::Limit
+experimental impl core::marker::Unpin for knotrel_storage::Limit
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::Limit
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::Limit
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::Limit
+experimental knotrel_storage::LocalStore
+experimental knotrel_storage::LocalStore::dir
+experimental knotrel_storage::LocalStore::open
+experimental knotrel_storage::LocalStore::options
+internal     impl !core::marker::Freeze for knotrel_storage::LocalStore
+internal     impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStore
+internal     impl !core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStore
+experimental impl core::fmt::Debug for knotrel_storage::LocalStore
+experimental impl core::marker::Send for knotrel_storage::LocalStore
+experimental impl core::marker::Sync for knotrel_storage::LocalStore
+experimental impl core::marker::Unpin for knotrel_storage::LocalStore
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::LocalStore
+experimental impl knotrel_storage::SnapshotStore for knotrel_storage::LocalStore
+experimental knotrel_storage::LocalStoreOptions
+experimental knotrel_storage::LocalStoreOptions::keep
+experimental knotrel_storage::LocalStoreOptions::limits
+experimental impl core::clone::Clone for knotrel_storage::LocalStoreOptions
+internal     impl core::clone::TrivialClone for knotrel_storage::LocalStoreOptions
+experimental impl core::cmp::Eq for knotrel_storage::LocalStoreOptions
+experimental impl core::cmp::PartialEq for knotrel_storage::LocalStoreOptions
+experimental impl core::default::Default for knotrel_storage::LocalStoreOptions
+experimental impl core::fmt::Debug for knotrel_storage::LocalStoreOptions
+experimental impl core::marker::Copy for knotrel_storage::LocalStoreOptions
+internal     impl core::marker::Freeze for knotrel_storage::LocalStoreOptions
+experimental impl core::marker::Send for knotrel_storage::LocalStoreOptions
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::LocalStoreOptions
+experimental impl core::marker::Sync for knotrel_storage::LocalStoreOptions
+experimental impl core::marker::Unpin for knotrel_storage::LocalStoreOptions
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::LocalStoreOptions
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStoreOptions
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStoreOptions
+experimental knotrel_storage::LogicalImage
+experimental knotrel_storage::LogicalImage::edges
+experimental knotrel_storage::LogicalImage::header
+experimental knotrel_storage::LogicalImage::new
+experimental knotrel_storage::LogicalImage::nodes
+experimental knotrel_storage::LogicalImage::source
+experimental impl core::clone::Clone for knotrel_storage::LogicalImage
+experimental impl core::cmp::Eq for knotrel_storage::LogicalImage
+experimental impl core::cmp::PartialEq for knotrel_storage::LogicalImage
+experimental impl core::fmt::Debug for knotrel_storage::LogicalImage
+experimental impl core::hash::Hash for knotrel_storage::LogicalImage
+internal     impl core::marker::Freeze for knotrel_storage::LogicalImage
+experimental impl core::marker::Send for knotrel_storage::LogicalImage
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::LogicalImage
+experimental impl core::marker::Sync for knotrel_storage::LogicalImage
+experimental impl core::marker::Unpin for knotrel_storage::LogicalImage
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::LogicalImage
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LogicalImage
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::LogicalImage
+experimental knotrel_storage::MAX_METADATA_ENTRIES
+experimental knotrel_storage::MAX_METADATA_KEY_BYTES
+experimental knotrel_storage::MAX_TEXT_BYTES
+experimental knotrel_storage::MAX_TOKEN_BYTES
+experimental knotrel_storage::NodeRecord
+experimental knotrel_storage::NodeRecord::active
+experimental knotrel_storage::NodeRecord::id
+experimental impl core::clone::Clone for knotrel_storage::NodeRecord
+internal     impl core::clone::TrivialClone for knotrel_storage::NodeRecord
+experimental impl core::cmp::Eq for knotrel_storage::NodeRecord
+experimental impl core::cmp::Ord for knotrel_storage::NodeRecord
+experimental impl core::cmp::PartialEq for knotrel_storage::NodeRecord
+experimental impl core::cmp::PartialOrd for knotrel_storage::NodeRecord
+experimental impl core::fmt::Debug for knotrel_storage::NodeRecord
+experimental impl core::hash::Hash for knotrel_storage::NodeRecord
+experimental impl core::marker::Copy for knotrel_storage::NodeRecord
+internal     impl core::marker::Freeze for knotrel_storage::NodeRecord
+experimental impl core::marker::Send for knotrel_storage::NodeRecord
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::NodeRecord
+experimental impl core::marker::Sync for knotrel_storage::NodeRecord
+experimental impl core::marker::Unpin for knotrel_storage::NodeRecord
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::NodeRecord
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::NodeRecord
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::NodeRecord
+experimental knotrel_storage::PublishReport
+experimental knotrel_storage::PublishReport::prune_error
+experimental knotrel_storage::PublishReport::pruned
+experimental knotrel_storage::PublishReport::snapshot
+experimental impl core::clone::Clone for knotrel_storage::PublishReport
+experimental impl core::cmp::Eq for knotrel_storage::PublishReport
+experimental impl core::cmp::PartialEq for knotrel_storage::PublishReport
+experimental impl core::fmt::Debug for knotrel_storage::PublishReport
+internal     impl core::marker::Freeze for knotrel_storage::PublishReport
+experimental impl core::marker::Send for knotrel_storage::PublishReport
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::PublishReport
+experimental impl core::marker::Sync for knotrel_storage::PublishReport
+experimental impl core::marker::Unpin for knotrel_storage::PublishReport
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::PublishReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::PublishReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::PublishReport
+experimental knotrel_storage::SnapshotId
+experimental knotrel_storage::SnapshotId::get
+experimental knotrel_storage::SnapshotId::new
+experimental impl core::clone::Clone for knotrel_storage::SnapshotId
+internal     impl core::clone::TrivialClone for knotrel_storage::SnapshotId
+experimental impl core::cmp::Eq for knotrel_storage::SnapshotId
+experimental impl core::cmp::Ord for knotrel_storage::SnapshotId
+experimental impl core::cmp::PartialEq for knotrel_storage::SnapshotId
+experimental impl core::cmp::PartialOrd for knotrel_storage::SnapshotId
+experimental impl core::fmt::Debug for knotrel_storage::SnapshotId
+experimental impl core::fmt::Display for knotrel_storage::SnapshotId
+experimental impl core::hash::Hash for knotrel_storage::SnapshotId
+experimental impl core::marker::Copy for knotrel_storage::SnapshotId
+internal     impl core::marker::Freeze for knotrel_storage::SnapshotId
+experimental impl core::marker::Send for knotrel_storage::SnapshotId
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::SnapshotId
+experimental impl core::marker::Sync for knotrel_storage::SnapshotId
+experimental impl core::marker::Unpin for knotrel_storage::SnapshotId
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::SnapshotId
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::SnapshotId
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::SnapshotId
+experimental knotrel_storage::SnapshotInfo
+experimental knotrel_storage::SnapshotInfo::header
+experimental knotrel_storage::SnapshotInfo::id
+experimental knotrel_storage::SnapshotInfo::size_bytes
+experimental impl core::clone::Clone for knotrel_storage::SnapshotInfo
+experimental impl core::cmp::Eq for knotrel_storage::SnapshotInfo
+experimental impl core::cmp::PartialEq for knotrel_storage::SnapshotInfo
+experimental impl core::fmt::Debug for knotrel_storage::SnapshotInfo
+internal     impl core::marker::Freeze for knotrel_storage::SnapshotInfo
+experimental impl core::marker::Send for knotrel_storage::SnapshotInfo
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::SnapshotInfo
+experimental impl core::marker::Sync for knotrel_storage::SnapshotInfo
+experimental impl core::marker::Unpin for knotrel_storage::SnapshotInfo
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::SnapshotInfo
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::SnapshotInfo
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::SnapshotInfo
+experimental knotrel_storage::SnapshotStore
+experimental knotrel_storage::SnapshotStore::delete_all
+experimental knotrel_storage::SnapshotStore::latest
+experimental knotrel_storage::SnapshotStore::prune
+experimental knotrel_storage::SnapshotStore::publish
+experimental knotrel_storage::SnapshotStore::restore
+experimental knotrel_storage::SourceProgress
+experimental knotrel_storage::SourceProgress::delivery_sequence
+experimental knotrel_storage::SourceProgress::generation
+experimental knotrel_storage::SourceProgress::revision
+experimental knotrel_storage::SourceProgress::source_epoch
+experimental knotrel_storage::SourceProgress::source_id
+experimental knotrel_storage::SourceProgress::source_position
+experimental impl core::clone::Clone for knotrel_storage::SourceProgress
+experimental impl core::cmp::Eq for knotrel_storage::SourceProgress
+experimental impl core::cmp::PartialEq for knotrel_storage::SourceProgress
+experimental impl core::default::Default for knotrel_storage::SourceProgress
+experimental impl core::fmt::Debug for knotrel_storage::SourceProgress
+experimental impl core::hash::Hash for knotrel_storage::SourceProgress
+internal     impl core::marker::Freeze for knotrel_storage::SourceProgress
+experimental impl core::marker::Send for knotrel_storage::SourceProgress
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::SourceProgress
+experimental impl core::marker::Sync for knotrel_storage::SourceProgress
+experimental impl core::marker::Unpin for knotrel_storage::SourceProgress
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::SourceProgress
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::SourceProgress
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::SourceProgress
+experimental knotrel_storage::StoreError
+experimental knotrel_storage::StoreError::Cancelled
+experimental knotrel_storage::StoreError::Corrupt
+experimental knotrel_storage::StoreError::Corrupt::0
+experimental knotrel_storage::StoreError::InvalidImage
+experimental knotrel_storage::StoreError::InvalidImage::0
+experimental knotrel_storage::StoreError::Io
+experimental knotrel_storage::StoreError::Io::kind
+experimental knotrel_storage::StoreError::Io::op
+experimental knotrel_storage::StoreError::LimitExceeded
+experimental knotrel_storage::StoreError::LimitExceeded::found
+experimental knotrel_storage::StoreError::LimitExceeded::limit
+experimental knotrel_storage::StoreError::LimitExceeded::what
+experimental knotrel_storage::StoreError::Locked
+experimental knotrel_storage::StoreError::NotFound
+experimental knotrel_storage::StoreError::Rejected
+experimental knotrel_storage::StoreError::Rejected::0
+experimental knotrel_storage::StoreError::UnsupportedVersion
+experimental knotrel_storage::StoreError::UnsupportedVersion::found
+experimental impl core::clone::Clone for knotrel_storage::StoreError
+experimental impl core::cmp::Eq for knotrel_storage::StoreError
+experimental impl core::cmp::PartialEq for knotrel_storage::StoreError
+experimental impl core::convert::From<knotrel_storage::ImageError> for knotrel_storage::StoreError
+experimental impl core::error::Error for knotrel_storage::StoreError
+experimental impl core::fmt::Debug for knotrel_storage::StoreError
+experimental impl core::fmt::Display for knotrel_storage::StoreError
+internal     impl core::marker::Freeze for knotrel_storage::StoreError
+experimental impl core::marker::Send for knotrel_storage::StoreError
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::StoreError
+experimental impl core::marker::Sync for knotrel_storage::StoreError
+experimental impl core::marker::Unpin for knotrel_storage::StoreError
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::StoreError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::StoreError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::StoreError
+experimental knotrel_storage::decode
+experimental knotrel_storage::encode

@@ -509,9 +509,15 @@ fn second_signal_during_drain_forces_immediate_exit() {
     let mut server = Server::start(&[("KNOTREL_SHUTDOWN_TIMEOUT_MS", "5000")]);
     let mut stuck = TcpStream::connect(server.address).unwrap();
     stuck
-        .write_all(b"POST /v1/operations HTTP/1.1\r\nhost: knotrel\r\ncontent-type: application/json\r\ncontent-length: 40\r\n\r\n{")
+        .write_all(b"POST /v1/operations HTTP/1.1\r\nhost: knotrel\r\ncontent-type: application/json\r\ncontent-length: 40\r\nexpect: 100-continue\r\n\r\n")
         .unwrap();
-    // External admission boundary proxy (see note in sigterm_drains_an_admitted_request_before_exiting).
+    // Wait for `100 Continue` before the signal (see the note in
+    // sigterm_drains_an_admitted_request_before_exiting): it proves the request
+    // passed the shutdown gate and will keep the drain busy. Without it, a slow
+    // server can still be parsing the head when draining begins, close the
+    // connection as idle and exit 0 before the second signal.
+    assert_eq!(read_interim_continue(&mut stuck), "HTTP/1.1 100 Continue");
+    stuck.write_all(b"{").unwrap();
     assert_eq!(call(&server, "GET", "/ready", "").0, 200);
 
     server.signal("TERM");

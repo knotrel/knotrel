@@ -28,7 +28,8 @@ values*).
 
 The Rust tables below are checked in CI (job `public API`,
 `scripts/public-api.py`) against the committed public API snapshot
-(`docs/api/public-api-knotrel-core.txt`, `docs/api/public-api-knotrel-server.txt`,
+(`docs/api/public-api-knotrel-core.txt`, `docs/api/public-api-knotrel-runtime.txt`,
+`docs/api/public-api-knotrel-server.txt`, `docs/api/public-api-knotrel-storage.txt`,
 generated from rustdoc JSON) and the per-item classification
 `docs/api/public-api-classification.txt`, which is the machine-readable
 source of truth:
@@ -114,6 +115,27 @@ upgrades (axum 0.8.x, tokio 1.x) are ordinary dependency updates. No other
 dependency appears in a public signature; the snapshot in
 `docs/api/public-api-knotrel-server.txt` shows every foreign type used.
 
+## Rust: `knotrel-storage`
+
+**Unreleased, planned for v1.3.0.** Engine-neutral graph snapshots
+([ADR 0016](architecture/0016-authority-snapshots-and-restore.md); format and
+store details on [#157](https://github.com/knotrel/knotrel/issues/157)). The
+whole public API is **Experimental** (decision Q7 of 2026-11-29): it may
+change in a minor release. Stability is re-evaluated after experience with WAL
+and bounded residency (v1.4.0); promoting any item to Stable requires an
+explicit maintainer decision recorded on this page. The crate has no
+dependencies, so no foreign type appears in its API.
+
+| Item | Class | Notes |
+| --- | --- | --- |
+| `GraphIdentity`, `GraphConfig`, `SourceProgress`, `ImageHeader`, `NodeRecord`, `EdgeRecord` | Experimental | The logical image's content: public fields, built with struct literals |
+| `ImageSource`, `ImageSink`, `ImageError` | Experimental | Streaming publication and restore; a sink receives `finish` only after the checksum verified |
+| `LogicalImage`, `ImageCollector` | Experimental | In-memory image in canonical order (same content, same bytes) |
+| `encode`, `decode`, `ImageLimits`, `FORMAT_VERSION`, `MAX_TEXT_BYTES`, `MAX_TOKEN_BYTES`, `MAX_METADATA_ENTRIES`, `MAX_METADATA_KEY_BYTES` | Experimental | Snapshot format version 1. The byte format itself is versioned separately: a reader rejects unknown versions, and migration is forward-only ([#160](https://github.com/knotrel/knotrel/issues/160)) |
+| `SnapshotStore`, `SnapshotId`, `SnapshotInfo`, `PublishReport` | Experimental | Store interface |
+| `LocalStore`, `LocalStoreOptions`, `DEFAULT_KEEP` | Experimental | Local filesystem store: OS advisory lock, atomic publication, retention (default keep 2) |
+| `StoreError`, `CorruptKind`, `Limit`, `IoOp` | Experimental | Typed errors; the enums are exhaustive, and adding a variant is allowed because the class is Experimental |
+
 ## Exhaustiveness and `#[non_exhaustive]`
 
 From 1.0, `EngineConfig`, `GraphError`, `IncidenceError` and `Phase` (enums)
@@ -192,17 +214,6 @@ decision recorded on this page.
 | `TenantQuotas`, `TenantUsage` | Experimental | Per-tenant quotas over all of a tenant's graphs (decision Q4; defaults 16 graphs, 64 pending jobs, executing jobs = available CPUs, maintainer decision of 2026-11-29 on #156); the local default tenant has none |
 | `GraphSync`, `SyncStatus`, `ReadinessWord`, `StateVersion`, `CanonicalOp`, `DedupWindow`, `DedupEntry`, `DedupLookup`, `SessionError`, `GenerationExhausted` | Experimental | Per-graph synchronization state of a source-managed graph (WP-R PR 3 of #156): state version, generation and source cursor, feeder session and lease, status and readiness word, deduplication window; `SessionError` is `#[non_exhaustive]`. `SyncStatus` names and `ReadinessWord` layout follow the HTTP contract and the readiness probe |
 | `GraphHandle::raw_write`, `GraphHandle::raw_read`, `GraphHandle::try_raw_write`, `GraphHandle::try_raw_read`, `GraphHandle::set_failure_mark_for_test`, `GraphHandle::lane_semaphore_for_test`, `GraphHandle::query_limiter_for_test`, `GraphSync::fields_mut_for_test`, `GraphSyncFields` | Internal | Behind the `test-support` feature: test instrumentation for the server's unit tests, unsupported in production |
-
-## Planned crates (v1.3.0, unreleased)
-
-**Not published yet.** `knotrel-storage`
-([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)) is planned
-for v1.3.0. Its whole public API will be classified **Experimental**
-(decision Q7 of 2026-11-29) and will get its own `## Rust:` table here and
-entries in the classification file when the crate exists. Stability is
-re-evaluated after experience with WAL and bounded residency (v1.4.0);
-promoting any item to Stable requires an explicit maintainer decision
-recorded on this page.
 
 ## Reclassified from Stable to Experimental
 
