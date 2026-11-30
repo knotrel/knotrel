@@ -1788,12 +1788,14 @@ before the first snapshot.
 
 | Series | Type | Meaning |
 | --- | --- | --- |
-| `knotrel_snapshot_operations_total{operation, outcome}` | counter | snapshot operations that reached the store: `operation="create"` counts `POST /v1/snapshots` that copied the graph, with `outcome="success"` once the snapshot is durable or `outcome="failure"` when encoding or the store failed (earlier snapshots kept); refusals before the copy (`409`) and admission refusals count nothing |
+| `knotrel_snapshot_operations_total{operation, outcome}` | counter | snapshot operations that reached the store: `operation="create"` counts `POST /v1/snapshots` that copied the graph, with `outcome="success"` once the snapshot is durable or `outcome="failure"` when encoding or the store failed (earlier snapshots kept); `operation="restore"` counts the startup restore of a found snapshot, with `outcome="success"` once it is published or `outcome="fallback"` when it could not be used (the graph stays `uninitialized`). Only these four series exist. Refusals before the copy (`409`), admission refusals and a directory without a valid snapshot count nothing |
 | `knotrel_snapshot_last_success_timestamp_seconds` | gauge, s | wall-clock time (Unix seconds) at which the last successful snapshot became durable; `0` before the first |
 | `knotrel_snapshot_bytes` | gauge, bytes | size of the last successful snapshot; `0` before the first |
 
 The in-memory copy under the read lock is observed by the job-phase
-histograms with `kind="snapshot"` (section 11). Logs carry `snapshot_id`,
+histograms with `kind="snapshot"` (section 11). A restore publishes the graph
+gauges when it publishes the graph; its `loading` phase is visible in
+`knotrel_readiness_state`. Logs carry `snapshot_id`,
 `size_bytes`, `generation` and `pruned` on success, and the error on failure;
 a retention failure after a durable publication is a warning. No performance
 claim is made for snapshots (tracked by #187).

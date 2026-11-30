@@ -783,14 +783,25 @@ pub(crate) struct ServiceTelemetry {
 pub(crate) enum SnapshotOperation {
     /// `POST /v1/snapshots`.
     Create,
+    /// Restore of the newest valid snapshot at startup.
+    Restore,
 }
 
 impl SnapshotOperation {
-    const ALL: [Self; 1] = [Self::Create];
+    const ALL: [Self; 2] = [Self::Create, Self::Restore];
 
     fn label(self) -> &'static str {
         match self {
             Self::Create => "create",
+            Self::Restore => "restore",
+        }
+    }
+
+    /// The outcomes this operation can end with.
+    fn outcomes(self) -> &'static [SnapshotOutcome] {
+        match self {
+            Self::Create => &[SnapshotOutcome::Success, SnapshotOutcome::Failure],
+            Self::Restore => &[SnapshotOutcome::Success, SnapshotOutcome::Fallback],
         }
     }
 }
@@ -802,15 +813,19 @@ pub(crate) enum SnapshotOutcome {
     Success,
     /// Encoding or the store failed; earlier snapshots are unchanged.
     Failure,
+    /// A restore found a snapshot it could not use and fell back to a
+    /// rebuild by the feeder.
+    Fallback,
 }
 
 impl SnapshotOutcome {
-    const ALL: [Self; 2] = [Self::Success, Self::Failure];
+    const ALL: [Self; 3] = [Self::Success, Self::Failure, Self::Fallback];
 
     fn label(self) -> &'static str {
         match self {
             Self::Success => "success",
             Self::Failure => "failure",
+            Self::Fallback => "fallback",
         }
     }
 }
@@ -1021,14 +1036,20 @@ impl ServiceTelemetry {
             }),
             snapshots: snapshots.then(|| {
                 let family = Family::<OperationLabels, Counter>::default();
+                // Only the pairs an operation can produce are exposed; the
+                // others are unregistered counters.
                 let operations = SnapshotOperation::ALL.map(|operation| {
                     SnapshotOutcome::ALL.map(|outcome| {
-                        family
-                            .get_or_create(&[
-                                ("operation", operation.label()),
-                                ("outcome", outcome.label()),
-                            ])
-                            .clone()
+                        if operation.outcomes().contains(&outcome) {
+                            family
+                                .get_or_create(&[
+                                    ("operation", operation.label()),
+                                    ("outcome", outcome.label()),
+                                ])
+                                .clone()
+                        } else {
+                            Counter::default()
+                        }
                     })
                 });
                 SnapshotMetrics {
@@ -1150,7 +1171,7 @@ impl ServiceTelemetry {
         if let Some(snapshots) = &self.snapshots {
             registry.register(
                 "knotrel_snapshot_operations",
-                "Snapshot operations that reached the store, by operation and terminal outcome: create counts POST /v1/snapshots that copied the graph (success once the snapshot is durable, failure when encoding or the store failed and earlier snapshots were kept); refusals before the copy (409) count nothing; present only with KNOTREL_SNAPSHOT_DIR",
+                "Snapshot operations that reached the store, by operation and terminal outcome: create counts POST /v1/snapshots that copied the graph (success once the snapshot is durable, failure when encoding or the store failed and earlier snapshots were kept), restore counts the startup restore of a found snapshot (success once published as catching_up, fallback when it could not be used and the graph stayed uninitialized); refusals before the copy (409) and a directory without snapshots count nothing; present only with KNOTREL_SNAPSHOT_DIR",
                 snapshots.family.clone(),
             );
             registry.register(
@@ -1173,8 +1194,8 @@ impl ServiceTelemetry {
         }
     }
 
-    /// Counts one snapshot operation that reached the store; a success also
-    /// publishes its size and the current wall-clock time.
+    /// Counts one snapshot operation that reached the store; a successful
+    /// creation also publishes its size and the current wall-clock time.
     pub(crate) fn snapshot(
         &self,
         operation: SnapshotOperation,
@@ -1193,7 +1214,7 @@ impl ServiceTelemetry {
             .position(|&known| known == outcome)
             .unwrap_or_default();
         snapshots.operations[operation_index][outcome_index].inc();
-        if outcome == SnapshotOutcome::Success {
+        if operation == SnapshotOperation::Create && outcome == SnapshotOutcome::Success {
             snapshots
                 .bytes
                 .set(i64::try_from(size_bytes).unwrap_or(i64::MAX));

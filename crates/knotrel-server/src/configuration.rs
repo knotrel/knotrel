@@ -559,7 +559,7 @@ impl ServerConfig {
                 Setting::Mode
             )));
         }
-        let snapshots = crate::snapshot::SnapshotDir::open(dir.into(), self.graph_limits)
+        let snapshots = crate::snapshot::SnapshotDir::open(dir.into())
             .map_err(|reason| ConfigError(format!("{}: {reason}", Setting::SnapshotDir)))?;
         self.snapshots = Some(std::sync::Arc::new(snapshots));
         Ok(self)

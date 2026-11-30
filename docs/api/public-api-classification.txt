@@ -840,6 +840,7 @@ experimental knotrel_runtime::GraphSync
 experimental knotrel_runtime::GraphSync::DEFAULT_LEASE_DURATION
 experimental knotrel_runtime::GraphSync::applied_delivery_sequence
 experimental knotrel_runtime::GraphSync::begin_generation
+experimental knotrel_runtime::GraphSync::begin_restored_generation
 experimental knotrel_runtime::GraphSync::commit_event
 experimental knotrel_runtime::GraphSync::dedup
 experimental knotrel_runtime::GraphSync::desynchronize
@@ -1167,6 +1168,25 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::R
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RuntimeConfig
 experimental knotrel_runtime::RuntimeConfig::tenant_quotas
 experimental knotrel_runtime::RuntimeConfig::with_tenant_quotas
+experimental knotrel_runtime::RestoreError
+experimental knotrel_runtime::RestoreError::GenerationExhausted
+experimental knotrel_runtime::RestoreError::NoSourcePosition
+experimental impl core::clone::Clone for knotrel_runtime::RestoreError
+internal     impl core::clone::TrivialClone for knotrel_runtime::RestoreError
+experimental impl core::cmp::Eq for knotrel_runtime::RestoreError
+experimental impl core::cmp::PartialEq for knotrel_runtime::RestoreError
+experimental impl core::error::Error for knotrel_runtime::RestoreError
+experimental impl core::fmt::Debug for knotrel_runtime::RestoreError
+experimental impl core::fmt::Display for knotrel_runtime::RestoreError
+experimental impl core::marker::Copy for knotrel_runtime::RestoreError
+internal     impl core::marker::Freeze for knotrel_runtime::RestoreError
+experimental impl core::marker::Send for knotrel_runtime::RestoreError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::RestoreError
+experimental impl core::marker::Sync for knotrel_runtime::RestoreError
+experimental impl core::marker::Unpin for knotrel_runtime::RestoreError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RestoreError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RestoreError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RestoreError
 experimental knotrel_runtime::SessionError
 experimental knotrel_runtime::SessionError::Fenced
 experimental knotrel_runtime::SessionError::LeaseExpired

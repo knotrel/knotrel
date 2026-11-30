@@ -250,6 +250,10 @@ After any restart:
 - the feeder must rediscover through `/v1/info` and perform an authoritative
   `create_only` import from the source.
 
+With a [snapshot directory](#snapshot-directory) the graph is instead restored
+from the newest valid snapshot; the feeder resumes after its position or
+replaces it ([integration contract §8.3](integration-contract.md#83-publication-from-a-snapshot-at-startup-v130-experimental)).
+
 ## Snapshot directory
 
 Experimental, new in 1.3 ([http-api.md](http-api.md#snapshots-opt-in)).
@@ -281,8 +285,12 @@ writable by that user.
 - **Failures.** A full disk or a permission error answers 503
   `snapshot_failed`; earlier snapshots and the in-memory graph are unchanged.
   `knotrel_snapshot_operations_total{outcome="failure"}` counts them.
-- **Restore** at startup is not part of this change yet (#157): after a
-  restart the feeder still bootstraps with a `create_only` import.
+- **Restore.** At startup the newest valid snapshot is restored in the
+  background (`/ready` 503 `loading`, then `stale`/`catching_up` until the
+  feeder's barrier). A corrupt, incompatible or unreadable snapshot is logged
+  and counted (`knotrel_snapshot_operations_total{operation="restore",outcome="fallback"}`),
+  and the graph starts `uninitialized` as without snapshots; no file is
+  deleted. The engine may be changed between restarts.
 
 ## Gateway with TLS and authentication
 
