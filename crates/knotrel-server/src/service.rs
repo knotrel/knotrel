@@ -786,6 +786,9 @@ pub(crate) struct GraphState {
     // Handed from `declare_barrier` to the worker, which observes it after
     // releasing the lock.
     completed_catchup: Option<CompletedCatchup>,
+    /// The snapshot the current generation was restored from at startup;
+    /// `None` after an import.
+    restored: Option<crate::snapshot::RestoredSnapshot>,
 }
 
 /// Maps a runtime session or lease refusal to its feeder protocol error.
@@ -807,6 +810,7 @@ impl GraphState {
             sync: GraphSync::new(dedup_capacity),
             catchup: None,
             completed_catchup: None,
+            restored: None,
         }
     }
 
@@ -920,6 +924,7 @@ impl GraphState {
                 .flatten(),
             applied_delivery_sequence: has_generation
                 .then(|| self.sync.applied_delivery_sequence()),
+            restored_snapshot: has_generation.then(|| self.restored.clone()),
         }
     }
 
@@ -1662,6 +1667,11 @@ pub(crate) struct GraphSnapshot {
     source_epoch: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     applied_delivery_sequence: Option<u64>,
+    /// The snapshot the current generation was restored from at startup,
+    /// `null` when it was published by an import (experimental, new in 1.3).
+    /// Serialized only in source-managed mode once a generation exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restored_snapshot: Option<Option<crate::snapshot::RestoredSnapshot>>,
 }
 
 /// Coherent response metadata captured under the graph lock alongside outcomes.
@@ -1933,7 +1943,7 @@ impl Service {
             .create_default(limits, GraphState::new(graph, config.dedup_window_size()))
             .expect("a new runtime has no default graph yet");
 
-        Self(Arc::new(ServiceInner {
+        let service = Self(Arc::new(ServiceInner {
             info: crate::ServerInfo {
                 engine: engine.as_str(),
                 experimental: engine.is_experimental(),
@@ -1969,7 +1979,160 @@ impl Service {
             max_import_body_bytes,
             telemetry,
             snapshots: config.snapshots().cloned(),
-        }))
+        }));
+        if mode == ServerMode::SourceManaged && service.snapshots.is_some() {
+            service.start_restore();
+        }
+        service
+    }
+
+    /// Restores the default graph from the newest valid snapshot, in the
+    /// background (ADR 0016, decision Q3 of the design note on #157).
+    ///
+    /// The graph reads as `loading` (`/ready` 503) while the server already
+    /// serves probes and `/v1/info`. The restore holds the import permit, so
+    /// a feeder import meanwhile gets 503 `import_in_progress` and retries.
+    /// Reading, decoding, the compatibility check and building the graph run
+    /// off-lock on a dedicated thread (no async runtime is needed); the
+    /// result is published under the graph lock like an import: generation 1
+    /// of this instance, `state_version` 0, the snapshot's source ID, epoch
+    /// and applied position, delivery sequence 0, an empty deduplication
+    /// window and status `catching_up` (read as `stale` while no feeder lease
+    /// covers it). The graph is never ready until the feeder's barrier. Without a valid snapshot, or when it cannot be used,
+    /// the graph returns to `uninitialized` and the feeder bootstraps as
+    /// without snapshots; files are never deleted.
+    fn start_restore(&self) {
+        let Some(dir) = self.snapshots.clone() else {
+            return;
+        };
+        let Ok(permit) = self.runtime.try_acquire_import() else {
+            return;
+        };
+        let current = self.published_readiness();
+        self.published_readiness.store(
+            PublishedReadiness::pack(
+                SyncStatus::Loading,
+                current.seq.wrapping_add(1),
+                current.deadline_millis,
+            ),
+            Ordering::Release,
+        );
+        let settings = crate::snapshot::GraphSettings {
+            engine: engine_from_label(self.info.engine),
+            limits: knotrel_core::GraphLimits {
+                max_nodes: self.info.max_nodes,
+                max_edges: self.info.max_edges,
+            },
+            lifecycle: self.info.topology_lifecycle,
+            inspection: self.info.inspection,
+        };
+        let job_guard = self.lifecycle.track_job();
+        let service = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("knotrel-restore".into())
+            .spawn(move || {
+                let _permit = permit;
+                let _job_guard = job_guard;
+                service.restore(&dir, settings);
+            });
+        if let Err(error) = spawned {
+            tracing::error!(%error, "cannot start the snapshot restore; starting uninitialized");
+            self.end_loading();
+        }
+    }
+
+    /// Returns the published status from `loading` to `uninitialized`.
+    fn end_loading(&self) {
+        let current_word = self.published_readiness_word();
+        let current = PublishedReadiness::unpack(current_word);
+        if current.status == SyncStatus::Loading {
+            let _ = self.published_readiness.compare_exchange(
+                current_word,
+                PublishedReadiness::pack(
+                    SyncStatus::Uninitialized,
+                    current.seq.wrapping_add(1),
+                    current.deadline_millis,
+                ),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+    }
+
+    /// The body of the restore thread.
+    fn restore(
+        &self,
+        dir: &crate::snapshot::SnapshotDir,
+        settings: crate::snapshot::GraphSettings,
+    ) {
+        use crate::metrics::{SnapshotOperation, SnapshotOutcome};
+        use crate::snapshot::Loaded;
+        let telemetry = self.telemetry.as_deref();
+        let fallback = |reason: &str| {
+            tracing::warn!(
+                reason,
+                "snapshot restore failed; falling back to a rebuild by the feeder"
+            );
+            if let Some(telemetry) = telemetry {
+                telemetry.snapshot(SnapshotOperation::Restore, SnapshotOutcome::Fallback, 0);
+            }
+            self.end_loading();
+        };
+        let restored = match dir.load(settings) {
+            Loaded::Nothing => {
+                tracing::info!("no snapshot to restore; waiting for the feeder's import");
+                self.end_loading();
+                return;
+            }
+            Loaded::Fallback(reason) => return fallback(&reason),
+            Loaded::Graph(restored) => *restored,
+        };
+        let crate::snapshot::RestoredGraph {
+            graph,
+            progress,
+            snapshot,
+        } = restored;
+        let published_atomic = &self.published_readiness;
+        let published = self.graph.write_now(|state| {
+            if state.sync.generation() != 0 {
+                // Unreachable while the restore holds the import permit.
+                return Err("the graph already has a generation".to_owned());
+            }
+            let before = state.sync_point();
+            state
+                .sync
+                .begin_restored_generation(&progress)
+                .map_err(|error| error.to_string())?;
+            let empty = std::mem::replace(&mut state.graph, graph);
+            state.catchup = None;
+            state.completed_catchup = None;
+            state.restored = Some(snapshot.clone());
+            published_atomic.store(state.current_readiness_word(), Ordering::Release);
+            if let Some(telemetry) = telemetry {
+                telemetry.publish_graph_counts(&state.graph);
+            }
+            tracing::info!(
+                snapshot_id = %snapshot.snapshot_id,
+                generation = state.sync.generation(),
+                node_count = state.graph.node_count(),
+                edge_count = state.graph.edge_count(),
+                source_id = %crate::logging::sanitize(state.sync.source_id().unwrap_or("")),
+                source_position = %crate::logging::sanitize(state.sync.source_position().unwrap_or("")),
+                "graph restored from snapshot; catching up until the feeder's barrier"
+            );
+            before.log_transition(state.sync_point(), "snapshot_restore", state.sync.source_position());
+            Ok(empty)
+        });
+        match published {
+            Ok(Ok(empty)) => {
+                drop(empty);
+                if let Some(telemetry) = telemetry {
+                    telemetry.snapshot(SnapshotOperation::Restore, SnapshotOutcome::Success, 0);
+                }
+            }
+            Ok(Err(reason)) => fallback(&reason),
+            Err(GraphUnavailable) => fallback("the graph worker is unavailable"),
+        }
     }
 
     /// The graph runtime, whose registry also holds the graphs created
@@ -2390,6 +2553,7 @@ impl Service {
                 };
                 state.catchup = CatchupInterval::start(telemetry.as_deref(), kind);
                 state.completed_catchup = None;
+                state.restored = None;
 
                 initial_guard.success = true;
                 panic_guard.success = true;

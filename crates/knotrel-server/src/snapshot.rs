@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use knotrel_runtime::GraphSync;
 use knotrel_storage::{
-    EdgeRecord, GraphConfig, GraphIdentity, ImageLimits, LocalStore, LocalStoreOptions,
-    LogicalImage, NodeRecord, PublishReport, SnapshotStore, StoreError,
+    EdgeRecord, GraphConfig, GraphIdentity, LocalStore, LocalStoreOptions, LogicalImage,
+    NodeRecord, PublishReport, SnapshotStore, StoreError,
 };
 
 use crate::graph::{ServiceGraph, Topology};
@@ -38,20 +38,19 @@ pub(crate) struct SnapshotDir {
 
 impl SnapshotDir {
     /// Opens `path` (creating it if missing) and takes its lock, keeping the
-    /// default number of snapshots. `limits` bound what a restore reads.
+    /// default number of snapshots.
+    ///
+    /// The store itself applies no image limits: verification streams and
+    /// allocates nothing, so an oversized snapshot is still found by
+    /// [`Self::load`], which refuses it from its header before reading its
+    /// records (a logged, counted fallback instead of a silent skip).
     ///
     /// The error is the reason, for a configuration error message.
-    pub(crate) fn open(path: PathBuf, limits: knotrel_core::GraphLimits) -> Result<Self, String> {
+    pub(crate) fn open(path: PathBuf) -> Result<Self, String> {
         if path.as_os_str().is_empty() {
             return Err("must be a nonempty directory path".into());
         }
-        let options = LocalStoreOptions {
-            limits: ImageLimits {
-                max_nodes: limits.max_nodes.map(|limit| limit as u64),
-                max_edges: limits.max_edges.map(|limit| limit as u64),
-            },
-            ..LocalStoreOptions::default()
-        };
+        let options = LocalStoreOptions::default();
         let store = LocalStore::open(&path, options).map_err(|error| match error {
             StoreError::Locked => format!(
                 "{} is locked by another process or server: two servers never share \
@@ -98,6 +97,199 @@ impl SnapshotDir {
         )?;
         self.store.publish(&mut image.source())
     }
+}
+
+/// What a startup restore found.
+#[derive(Debug)]
+pub(crate) enum Loaded {
+    /// The directory holds no valid snapshot: bootstrap as without one.
+    Nothing,
+    /// The newest valid snapshot, built into a graph off-lock.
+    Graph(Box<RestoredGraph>),
+    /// The snapshot cannot be used (corrupt, unsupported version,
+    /// incompatible, read error): fall back to a normal rebuild. The reason
+    /// is for the log.
+    Fallback(String),
+}
+
+/// A graph built from a snapshot, ready to be published.
+#[derive(Debug)]
+pub(crate) struct RestoredGraph {
+    pub(crate) graph: ServiceGraph,
+    pub(crate) progress: knotrel_storage::SourceProgress,
+    pub(crate) snapshot: RestoredSnapshot,
+}
+
+/// The snapshot the current generation was restored from, as `GET /v1/stats`
+/// reports it (`restored_snapshot`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct RestoredSnapshot {
+    /// The snapshot's ID, a decimal string.
+    pub(crate) snapshot_id: String,
+    /// Generation of the process that took it (information only).
+    pub(crate) generation: u64,
+    /// Applied delivery sequence when it was taken (information only).
+    pub(crate) delivery_sequence: u64,
+}
+
+/// How the graph is configured now, for the compatibility check.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GraphSettings {
+    pub(crate) engine: knotrel_core::EngineConfig,
+    pub(crate) limits: knotrel_core::GraphLimits,
+    pub(crate) lifecycle: bool,
+    pub(crate) inspection: bool,
+}
+
+impl SnapshotDir {
+    /// Reads the newest valid snapshot and builds it into a graph for
+    /// `settings`, off-lock. Blocking: call it on a blocking thread.
+    ///
+    /// Corrupt newer snapshots are skipped by the store. The engine may
+    /// differ from the one that took the snapshot: the image is
+    /// engine-neutral. Files are never deleted here.
+    pub(crate) fn load(&self, settings: GraphSettings) -> Loaded {
+        let info = match self.store.latest() {
+            Ok(Some(info)) => info,
+            Ok(None) => return Loaded::Nothing,
+            Err(error) => return Loaded::Fallback(format!("cannot list snapshots: {error}")),
+        };
+        // Refuse oversized snapshots from the header, before allocating.
+        let over =
+            |count: u64, limit: Option<usize>| limit.is_some_and(|limit| count > limit as u64);
+        if over(info.header.node_count, settings.limits.max_nodes)
+            || over(info.header.edge_count, settings.limits.max_edges)
+        {
+            return Loaded::Fallback(format!(
+                "snapshot {} is incompatible: {} nodes and {} edges exceed the configured limits",
+                info.id, info.header.node_count, info.header.edge_count
+            ));
+        }
+        let mut sink = knotrel_storage::ImageCollector::new();
+        let image = match self
+            .store
+            .restore(info.id, &mut sink)
+            .and_then(|_| sink.into_image())
+        {
+            Ok(image) => image,
+            Err(error) => {
+                return Loaded::Fallback(format!("cannot read snapshot {}: {error}", info.id));
+            }
+        };
+        if let Err(reason) = check_compatible(&image, settings) {
+            return Loaded::Fallback(format!("snapshot {} is incompatible: {reason}", info.id));
+        }
+        let graph = match build_graph(&image, settings) {
+            Ok(graph) => graph,
+            Err(reason) => {
+                return Loaded::Fallback(format!("snapshot {} cannot be built: {reason}", info.id));
+            }
+        };
+        let progress = image.header().progress.clone();
+        Loaded::Graph(Box::new(RestoredGraph {
+            graph,
+            snapshot: RestoredSnapshot {
+                snapshot_id: info.id.to_string(),
+                generation: progress.generation,
+                delivery_sequence: progress.delivery_sequence,
+            },
+            progress,
+        }))
+    }
+}
+
+/// Checks that an image can become the default graph under `settings`.
+fn check_compatible(image: &LogicalImage, settings: GraphSettings) -> Result<(), String> {
+    let header = image.header();
+    let identity = &header.identity;
+    if identity.graph_id != crate::api::DEFAULT_GRAPH_ID || identity.tenant_id.is_some() {
+        return Err(format!(
+            "it belongs to graph {:?} of tenant {:?}, not the default graph",
+            identity.graph_id, identity.tenant_id
+        ));
+    }
+    let config = &header.config;
+    if config.authority != AUTHORITY || config.persistence != PERSISTENCE {
+        return Err(format!(
+            "authority {:?} and persistence {:?} are not external and snapshot",
+            config.authority, config.persistence
+        ));
+    }
+    let progress = &header.progress;
+    if progress.generation == 0
+        || progress.source_id.is_none()
+        || progress.source_epoch.is_none()
+        || progress.source_position.is_none()
+    {
+        return Err("it has no source position to resume from".into());
+    }
+    if progress
+        .source_position
+        .as_ref()
+        .is_some_and(|position| position.len() > crate::api::MAX_SOURCE_POSITION_BYTES)
+    {
+        return Err("its source position is longer than the API accepts".into());
+    }
+    let flagged = image.nodes().iter().any(|node| !node.active)
+        || image.edges().iter().any(|edge| !edge.enabled);
+    if flagged && !settings.lifecycle {
+        return Err(
+            "it has inactive nodes or disabled edges and KNOTREL_TOPOLOGY_LIFECYCLE is off".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Builds the service graph of a compatible image, off-lock.
+fn build_graph(image: &LogicalImage, settings: GraphSettings) -> Result<ServiceGraph, String> {
+    let order = settings
+        .inspection
+        .then(|| image.nodes().iter().map(|node| node.id).collect());
+    let topology = if settings.lifecycle {
+        let nodes: Vec<knotrel_core::NodeSpec> = image
+            .nodes()
+            .iter()
+            .map(|node| knotrel_core::NodeSpec {
+                node: node.id,
+                active: node.active,
+            })
+            .collect();
+        let edges: Vec<knotrel_core::EdgeSpec> = image
+            .edges()
+            .iter()
+            .map(|edge| knotrel_core::EdgeSpec {
+                source: edge.low,
+                target: edge.high,
+                enabled: edge.enabled,
+            })
+            .collect();
+        Topology::Lifecycle(
+            knotrel_core::LifecycleGraph::try_from_topology(
+                settings.engine,
+                settings.limits,
+                &nodes,
+                &edges,
+            )
+            .map_err(|error| error.to_string())?,
+        )
+    } else {
+        let nodes: Vec<u64> = image.nodes().iter().map(|node| node.id).collect();
+        let edges: Vec<(u64, u64)> = image
+            .edges()
+            .iter()
+            .map(|edge| (edge.low, edge.high))
+            .collect();
+        Topology::Plain(
+            knotrel_core::ConnectivityGraph::try_from_edges(
+                settings.engine,
+                settings.limits,
+                &nodes,
+                &edges,
+            )
+            .map_err(|error| error.to_string())?,
+        )
+    };
+    Ok(ServiceGraph::from_parts(topology, order))
 }
 
 /// The in-progress mark of one snapshot; dropping it clears the mark.
@@ -246,9 +438,9 @@ mod tests {
     #[test]
     fn a_directory_has_one_owner_and_one_snapshot_at_a_time() {
         let path = temp_dir("owner");
-        let dir = Arc::new(SnapshotDir::open(path.clone(), GraphLimits::default()).unwrap());
+        let dir = Arc::new(SnapshotDir::open(path.clone()).unwrap());
         assert_eq!(dir.path(), path);
-        let error = SnapshotDir::open(path.clone(), GraphLimits::default()).unwrap_err();
+        let error = SnapshotDir::open(path.clone()).unwrap_err();
         assert!(error.contains("is locked by another process"), "{error}");
         let first = dir.try_begin().expect("first snapshot");
         assert!(dir.try_begin().is_none(), "one snapshot at a time");
@@ -261,11 +453,11 @@ mod tests {
 
     #[test]
     fn unusable_paths_are_refused() {
-        let error = SnapshotDir::open(PathBuf::new(), GraphLimits::default()).unwrap_err();
+        let error = SnapshotDir::open(PathBuf::new()).unwrap_err();
         assert!(error.contains("nonempty"), "{error}");
         let file = temp_dir("file");
         std::fs::write(&file, b"not a directory").unwrap();
-        let error = SnapshotDir::open(file.clone(), GraphLimits::default()).unwrap_err();
+        let error = SnapshotDir::open(file.clone()).unwrap_err();
         assert!(error.starts_with("cannot open"), "{error}");
         std::fs::remove_file(&file).unwrap();
     }
@@ -273,7 +465,7 @@ mod tests {
     #[test]
     fn capture_and_publish_record_flags_and_progress() {
         let path = temp_dir("publish");
-        let dir = SnapshotDir::open(path.clone(), GraphLimits::default()).unwrap();
+        let dir = SnapshotDir::open(path.clone()).unwrap();
         let limits = GraphLimits {
             max_nodes: Some(10),
             max_edges: None,

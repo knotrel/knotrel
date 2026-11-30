@@ -22,7 +22,8 @@ non-guarantee. A machine-readable standard definition is available in the
   recovered. A clean shutdown (SIGINT/SIGTERM) discards the graph too: the next
   process always starts empty. The one exception is opt-in: in source-managed
   mode with `KNOTREL_SNAPSHOT_DIR`, `POST /v1/snapshots` writes the graph to
-  disk on demand ([Snapshots](#snapshots-opt-in)).
+  disk on demand and the next process restores the newest valid snapshot,
+  which still waits for the feeder's barrier ([Snapshots](#snapshots-opt-in)).
 
 ## Non-guarantees
 
@@ -1144,8 +1145,9 @@ losslessly), `sync_status` and, once one exists, the raw `source_position`.
 Once a generation exists it also contains (experimental, new in 1.3) the
 generation's `source_id` and `source_epoch` and its
 `applied_delivery_sequence` (`0` right after an import; the next event carries
-this value plus one), so a feeder can decide after registering its session
-whether to resume with events or replace the graph.
+this value plus one) and `restored_snapshot` (the snapshot the generation was
+restored from at startup, `null` after an import), so a feeder can decide after
+registering its session whether to resume with events or replace the graph.
 The response carries the same version headers as `/v1/operations`.
 
 With lifecycle support the object also contains `active_node_count`,
@@ -1240,9 +1242,20 @@ or disconnects does not stop a started publication, and the next snapshot
 waits for it (`snapshot_in_progress`). A process killed during a publication
 leaves the earlier snapshots intact; the next start removes its temporary file.
 
-Restoring a snapshot at startup is the next step of #157 and is not part of
-this change yet: a restart still starts empty and the feeder bootstraps as
-before. Disk layout, locking and permissions:
+**Restore at startup.** With a snapshot directory, the server restores the
+newest valid snapshot in the background: the graph reads `loading` (`/ready`
+503) while probes and `/v1/info` answer, then becomes generation 1 of the new
+instance in `catching_up` (read as `stale` until a feeder lease covers it) at
+the snapshot's source position, with `state_version` `"0"` and delivery
+sequence 0. It is never ready until the feeder's barrier. `GET /v1/stats`
+reports `restored_snapshot` (`snapshot_id`, and the snapshot's own
+`generation` and `delivery_sequence` for information), `null` after an
+import. A missing, corrupt, unsupported or incompatible snapshot, or a read
+error, leaves the graph `uninitialized` and the feeder bootstraps as before;
+no file is deleted. The engine may differ from the one that took the
+snapshot. Resumption rules for feeders:
+[integration contract §8.3](integration-contract.md#83-publication-from-a-snapshot-at-startup-v130-experimental).
+Disk layout, locking and permissions:
 [deployment](deployment.md#snapshot-directory).
 
 ## Inspection (opt-in)

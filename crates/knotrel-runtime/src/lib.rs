@@ -93,6 +93,7 @@ pub use registry::{
     CreateError, DeleteError, DeletedWhileLoading, GraphEntry, GraphPage, ImportBusy, ImportPermit,
     LoadingGraph, LookupError, Runtime, RuntimeConfig, UpdateError,
 };
+pub use snapshot::RestoreError;
 #[cfg(feature = "test-support")]
 pub use sync::GraphSyncFields;
 pub use sync::{

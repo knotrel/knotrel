@@ -543,6 +543,54 @@ Under a single graph mutex acquisition, the following fields are atomically upda
 9. `live.sync_status = CatchingUp`
 10. `live.feeder_session_id = import.feeder_session_id`, `live.feeder_epoch = import.feeder_epoch`
 
+### 8.3 Publication from a Snapshot at Startup (v1.3.0, experimental)
+
+With `KNOTREL_SNAPSHOT_DIR` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md),
+[http-api.md](http-api.md#snapshots-opt-in)), a new process instance may start
+from the newest valid snapshot instead of an empty graph. A snapshot
+guarantees only one thing: **the graph equals the source state at the
+snapshot's applied position.** It carries no feeder session, no delivery
+sequence to continue and no deduplication history.
+
+**State machine edge.** The graph starts in `Loading` (generation 0, `/ready`
+503 `loading`). The restore runs in the background while probes and
+`/v1/info` answer; it holds the import permit, so an import meanwhile gets
+`503 import_in_progress` and is retried. It then ends in one of two ways:
+
+- **Restored:** `Loading → CatchingUp`. Under one graph lock acquisition, the
+  package of §8.2 is published with the snapshot as the import:
+  `generation = 1` (of this `instance_id`), `state_version = "0"`,
+  `source_id`, `source_epoch` and `applied_source_position` from the snapshot,
+  `delivery_sequence = 0`, an empty deduplication window. No feeder session
+  is installed. Until a feeder lease covers the generation it reads as
+  `stale`, and registering the first session records that missing lease, so
+  the graph stays `stale` until the barrier. **The graph is never `ready` by
+  itself:** only a barrier (B1) makes it ready.
+- **Fallback:** `Loading → Uninitialized`. No snapshot, a corrupt or
+  unsupported one, an incompatible one (another graph or tenant, authority
+  other than `external`, no source position, flags without
+  `KNOTREL_TOPOLOGY_LIFECYCLE`, counts over the configured limits) or a read
+  error. The bootstrap of §8.1 proceeds as without snapshots. Corrupt newer
+  snapshots are skipped in favor of the newest valid one; a failed restore
+  deletes no file. The engine may differ from the one that took the snapshot.
+
+**Feeder resumption.** After registering its session, the feeder reads
+`GET /v1/stats`. A restored generation has `restored_snapshot` set (not
+`null`), and `source_id`, `source_epoch` and `source_position` are the
+snapshot's. The feeder then decides:
+
+| Feeder's source state | Action | Result |
+| --- | --- | --- |
+| Same `source_id` and `source_epoch`, history after `source_position` available, no changes since | Barrier `barrier_delivery_sequence = 0`, `barrier_source_position = source_position` | `ready` (B1) |
+| Same `source_id` and `source_epoch`, history after `source_position` available | Events from `delivery_sequence = 1`, `prev_delivery_sequence = 0`, the first with `prev_source_position = source_position`; then a barrier | `ready` at the barrier |
+| Different `source_epoch`, history after `source_position` expired, or a gap | `replace` import with `If-Match: "1.0.<percent-encoded source_position>"` | New generation 2 in `catching_up`, `restored_snapshot = null` |
+| Any | `create_only` import | `409 graph_already_initialized`, as for any published generation |
+
+The snapshot's own generation, revision and delivery sequence (reported in
+`restored_snapshot` and in the snapshot response) belong to the process that
+took it and are information only: there is exactly one resumption rule, the
+one that follows an import.
+
 ---
 
 ## 9. Partial Batch Failures, Rejected Events, and Remediation

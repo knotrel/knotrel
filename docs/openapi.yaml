@@ -3042,6 +3042,26 @@ components:
             Source-managed mode only, once a generation exists (experimental, new in 1.3): the
             last applied delivery sequence of the current generation, `0` right after an import.
             The next event carries this value plus one.
+        restored_snapshot:
+          description: |
+            Source-managed mode only, once a generation exists (experimental, new in 1.3): the
+            snapshot the current generation was restored from at startup, or `null` when it was
+            published by an import. `generation` and `delivery_sequence` are those of the process
+            that took the snapshot, for information only: the restored generation counts from 1
+            and its delivery sequence from 0.
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [snapshot_id, generation, delivery_sequence]
+              additionalProperties: false
+              properties:
+                snapshot_id:
+                  type: string
+                  pattern: '^[0-9]+$'
+                generation:
+                  $ref: '#/components/schemas/FeederU64'
+                delivery_sequence:
+                  $ref: '#/components/schemas/FeederU64'
 
     SnapshotCreated:
       type: object

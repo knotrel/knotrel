@@ -397,6 +397,7 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphSync
 pub const knotrel_runtime::GraphSync::DEFAULT_LEASE_DURATION: core::time::Duration
 pub fn knotrel_runtime::GraphSync::applied_delivery_sequence(&self) -> u64
 pub fn knotrel_runtime::GraphSync::begin_generation(&mut self, source_id: alloc::string::String, source_epoch: alloc::string::String, source_position: alloc::string::String) -> core::result::Result<u64, knotrel_runtime::GenerationExhausted>
+pub fn knotrel_runtime::GraphSync::begin_restored_generation(&mut self, progress: &knotrel_storage::image::SourceProgress) -> core::result::Result<u64, knotrel_runtime::RestoreError>
 pub fn knotrel_runtime::GraphSync::commit_event(&mut self, entry: knotrel_runtime::DedupEntry)
 pub fn knotrel_runtime::GraphSync::dedup(&self) -> &knotrel_runtime::DedupWindow
 pub fn knotrel_runtime::GraphSync::desynchronize(&mut self) -> bool
@@ -667,6 +668,25 @@ pub knotrel_runtime::RecordPatch::environment: core::option::Option<core::option
 pub fn knotrel_runtime::RecordPatch::is_empty(&self) -> bool
 pub knotrel_runtime::RecordPatch::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, core::option::Option<alloc::string::String>>
 pub knotrel_runtime::RecordPatch::name: core::option::Option<core::option::Option<alloc::string::String>>
+#[non_exhaustive] pub enum knotrel_runtime::RestoreError
+impl core::clone::Clone for knotrel_runtime::RestoreError
+impl core::clone::TrivialClone for knotrel_runtime::RestoreError
+impl core::cmp::Eq for knotrel_runtime::RestoreError
+impl core::cmp::PartialEq for knotrel_runtime::RestoreError
+impl core::error::Error for knotrel_runtime::RestoreError
+impl core::fmt::Debug for knotrel_runtime::RestoreError
+impl core::fmt::Display for knotrel_runtime::RestoreError
+impl core::marker::Copy for knotrel_runtime::RestoreError
+impl core::marker::Freeze for knotrel_runtime::RestoreError
+impl core::marker::Send for knotrel_runtime::RestoreError
+impl core::marker::StructuralPartialEq for knotrel_runtime::RestoreError
+impl core::marker::Sync for knotrel_runtime::RestoreError
+impl core::marker::Unpin for knotrel_runtime::RestoreError
+impl core::marker::UnsafeUnpin for knotrel_runtime::RestoreError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RestoreError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RestoreError
+pub knotrel_runtime::RestoreError::GenerationExhausted
+pub knotrel_runtime::RestoreError::NoSourcePosition
 pub struct knotrel_runtime::Runtime<S> { /* private fields */ }
 impl<S> core::clone::Clone for knotrel_runtime::Runtime<S>
 impl<S> core::fmt::Debug for knotrel_runtime::Runtime<S>

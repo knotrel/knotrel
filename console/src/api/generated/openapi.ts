@@ -1075,6 +1075,18 @@ export interface components {
        *     The next event carries this value plus one.
        */
       applied_delivery_sequence?: components['schemas']['FeederU64'];
+      /**
+       * @description Source-managed mode only, once a generation exists (experimental, new in 1.3): the
+       *     snapshot the current generation was restored from at startup, or `null` when it was
+       *     published by an import. `generation` and `delivery_sequence` are those of the process
+       *     that took the snapshot, for information only: the restored generation counts from 1
+       *     and its delivery sequence from 0.
+       */
+      restored_snapshot?: null | {
+        snapshot_id: string;
+        generation: components['schemas']['FeederU64'];
+        delivery_sequence: components['schemas']['FeederU64'];
+      };
     };
     /** @description A durable snapshot of the default graph (experimental, new in 1.3). */
     SnapshotCreated: {
