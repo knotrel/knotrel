@@ -25,7 +25,14 @@ fn config(engine: EngineConfig) -> ServerConfig {
         .with_mode(ServerMode::SourceManaged)
 }
 
+/// Logs to the test output, so the snapshot log events and their fields are
+/// evaluated (they are part of the observable behavior).
+fn logs() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+}
+
 fn app(config: ServerConfig) -> Router {
+    logs();
     let lifecycle = Lifecycle::new();
     lifecycle.mark_ready();
     router_with_lifecycle(config, lifecycle)

@@ -3129,6 +3129,43 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
+    #[tokio::test]
+    async fn a_second_snapshot_is_refused_while_one_is_in_progress() {
+        use axum::response::IntoResponse;
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-service-snapshot-busy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = crate::ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_snapshot_dir(&dir)
+            .unwrap();
+        let service =
+            Service::with_config(ConnectivityGraph::default(), 2, Lifecycle::new(), &config);
+        let mark = service.snapshots.as_ref().unwrap().try_begin().unwrap();
+        assert!(matches!(
+            service.create_snapshot().await,
+            Ok(Err(crate::snapshot::SnapshotRefusal::InProgress))
+        ));
+        let response = crate::api::create_snapshot(axum::extract::State(service.clone()))
+            .await
+            .into_response();
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("snapshot_in_progress"));
+        drop(mark);
+        // With the mark cleared, the graph's own state decides: no generation yet.
+        assert!(matches!(
+            service.create_snapshot().await,
+            Ok(Err(crate::snapshot::SnapshotRefusal::Uninitialized))
+        ));
+        drop((service, config));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     fn add(node: u64) -> Operation {
         Operation::AddNode {
             node: WireNode(node),

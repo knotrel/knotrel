@@ -1929,6 +1929,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn snapshot_outcomes_without_a_snapshot_directory_record_nothing() {
+        let telemetry =
+            ServiceTelemetry::new(ServerMode::SourceManaged, false, false, false, false);
+        telemetry.snapshot(SnapshotOperation::Create, SnapshotOutcome::Success, 10);
+        assert!(telemetry.snapshots.is_none());
+        let telemetry = ServiceTelemetry::new(ServerMode::SourceManaged, false, false, false, true);
+        telemetry.snapshot(SnapshotOperation::Create, SnapshotOutcome::Failure, 0);
+        let snapshots = telemetry.snapshots.as_ref().unwrap();
+        assert_eq!(snapshots.operations[0][1].get(), 1);
+        assert_eq!(snapshots.bytes.get(), 0, "a failure publishes no size");
+    }
+
+    #[test]
     fn labels_are_bounded() {
         assert_eq!(
             method_label(&Method::from_bytes(b"PURGE").unwrap()),
