@@ -23,7 +23,8 @@ the stable variables and metrics follow the [compatibility
 policy](docs/compatibility.md) for the whole 1.x series). Node/edge lifecycle
 is opt-in and supported on `compact-bfs` (and, since 1.1, on the
 experimental `cluster-forest`). v1.3.0 adds, all experimental and opt-in,
-several tenant-owned graphs per process, gateway-verified identity, and
+tenant-owned graph resources (managed through `/v1/graphs`; their content is
+not yet readable or writable over HTTP), gateway-verified identity, and
 snapshots of the default graph restored at startup
 ([release notes](docs/releases/v1.3.0-release-notes.md)).
 
