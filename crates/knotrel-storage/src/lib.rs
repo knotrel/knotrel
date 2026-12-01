@@ -1,6 +1,6 @@
 //! Engine-neutral graph snapshots for Knotrel.
 //!
-//! **Experimental, unreleased (planned for Knotrel 1.3).** The whole public
+//! **Experimental, first published with Knotrel 1.3.0.** The whole public
 //! API of this crate is classified Experimental: it may change in a minor
 //! release ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
 //!

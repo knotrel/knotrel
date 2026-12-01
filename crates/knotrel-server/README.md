@@ -15,7 +15,8 @@ the Knotrel in-memory dynamic graph connectivity engine ([`knotrel-core`](https:
 - **Node and edge lifecycle (opt-in, `compact-bfs`; `cluster-forest` from 1.1)**: With `KNOTREL_TOPOLOGY_LIFECYCLE=true` (which requires `KNOTREL_ENGINE=compact-bfs` or `cluster-forest`; the server refuses to start with `ett` or `hdt`), deactivate and reactivate nodes, disable and re-enable edges without deleting them, remove nodes permanently, and inspect node and edge state. Connectivity uses only enabled edges between active nodes.
 - **Inspection (opt-in, since 0.8)**: With `KNOTREL_INSPECTION=true`, read-only routes list nodes and edges with cursor paging and state filters (`GET /v1/nodes`, `/v1/nodes/{node}`, `/v1/nodes/{node}/edges`, `/v1/edges`), bounded per page and independent of graph size. They power the Knotrel console's data browser. When off (the default) the server keeps no extra state.
 - **Engine selection**: Built on `knotrel-core`, configurable with Compact BFS (default), experimental Euler Tour Trees (`ett`), experimental Holm–de Lichtenberg–Thorup (`hdt`), or, from 1.1, the experimental cluster forest (`cluster-forest`).
-- **Graph resources (unreleased, planned for the next minor release, experimental)**: `/v1/graphs` creates, lists, reads, updates (JSON Merge Patch, `If-Match`) and deletes graphs owned by the caller's tenant, with bounded descriptive metadata and per-tenant quotas (`KNOTREL_TENANT_MAX_GRAPHS`). The tenant comes only from the authenticated identity; another tenant's graph answers like a missing one ([graph resources](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#graph-resources-experimental-new-in-13)). The existing routes keep acting on the default graph.
+- **Graph resources (new in 1.3.0, experimental)**: `/v1/graphs` creates, lists, reads, updates (JSON Merge Patch, `If-Match`) and deletes graphs owned by the caller's tenant, with bounded descriptive metadata and per-tenant quotas (`KNOTREL_TENANT_MAX_GRAPHS`). The tenant comes only from the authenticated identity; another tenant's graph answers like a missing one ([graph resources](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#graph-resources-experimental-new-in-13)). The existing routes keep acting on the default graph.
+- **Snapshots (new in 1.3.0, experimental, source-managed mode)**: With `KNOTREL_SNAPSHOT_DIR`, `POST /v1/snapshots` writes a checksummed snapshot of the default graph and its source progress, and at startup the server restores the newest valid one in the background; the graph becomes ready only after the feeder catches up ([snapshots](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#snapshots-opt-in)).
 - **Telemetry and lifecycle**: Clean liveness (`/health`), readiness (`/ready`), instance configuration (`/v1/info`), and live graph snapshot stats (`/v1/stats`).
 - **Safe defaults**: Loopback-only binding by default, bounded request timeout, configurable queue limits, and graceful drain.
 
@@ -46,7 +47,10 @@ By default, the server binds to `127.0.0.1:8080`.
 | `KNOTREL_ALLOW_NON_LOOPBACK` | `false` | Set to `true` to permit non-loopback bind |
 | `KNOTREL_ENGINE` | `compact-bfs` | Dynamic connectivity engine (`compact-bfs`, `ett`, `hdt`, or `cluster-forest` from 1.1) |
 | `KNOTREL_MAX_PENDING_JOBS` | `32` | Maximum queued and concurrent graph operations |
-| `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (from 1.2): at most that many all-query requests run at once, to leave CPU to a feeder catching up; leave it unset for the qualified load ([bounded query concurrency](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
+| `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (from 1.2): at most that many all-query requests run at once, to leave CPU to a feeder catching up; unset is recommended for most loads; for feeder catch-up under a query load like the measured one, try `4` and evaluate it on your deployment ([bounded query concurrency](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
+| `KNOTREL_AUTH` | `none` | Experimental (from 1.3): `gateway-identity` authenticates every request from identity headers set by a trusted gateway ([authentication](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#authentication-opt-in)) |
+| `KNOTREL_TENANT_MAX_GRAPHS` | `16` | Experimental (from 1.3): graphs a tenant may own through `/v1/graphs` |
+| `KNOTREL_SNAPSHOT_DIR` | unset | Experimental (from 1.3), source-managed mode: directory for snapshots of the default graph |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | `4` | Source-managed mode: admission permits reserved for feeder events, barriers and gaps, which queries never use (since 0.9) |
 | `KNOTREL_MAX_NODES` | `100000` | Maximum registered node count (`unlimited` to remove ceiling) |
 | `KNOTREL_MAX_EDGES` | `500000` | Maximum registered edge count (`unlimited` to remove ceiling) |
@@ -103,8 +107,8 @@ stable API ([stability classification](https://github.com/knotrel/knotrel/blob/m
 ## Security Notice
 
 Knotrel does not include TLS, and by default no authentication or authorization. The service
-is intended for trusted internal networks or local process communication. Unreleased (planned
-for the next minor release, experimental): an optional authentication extension (module `auth`,
+is intended for trusted internal networks or local process communication. Since 1.3.0
+(experimental): an optional authentication extension (module `auth`,
 `KNOTREL_AUTH=gateway-identity`) trusts an identity verified and forwarded by a gateway; it is
 safe only when the gateway overwrites the `X-Knotrel-Auth-*` headers on every request and only
 the gateway can reach the listener, and it does not make untrusted exposure supported

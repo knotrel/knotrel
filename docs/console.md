@@ -11,7 +11,7 @@ Insight:
   equivalents.
 - **Performance:** request and error rates, admission rejections, latency and
   saturation computed from `/metrics`.
-- **Graphs** (unreleased, server 1.3): a read-only list of the experimental
+- **Graphs** (new in 1.3, needs server 1.3): a read-only list of the experimental
   graph resources owned by your tenant.
 - **Overview** and, for source-managed servers, **Synchronization.**
 
@@ -158,7 +158,7 @@ about the server.
    | `POST /api/v1/batch` | `POST /v1/batch` (allow 1 MiB bodies) | Workbench batches |
    | `GET /api/v1/nodes`, `GET /api/v1/nodes/{id}`, `GET /api/v1/nodes/{id}/edges`, `GET /api/v1/edges` | Same paths without `/api` | Browser |
    | `GET /api/metrics` | `GET /metrics` | Performance, Synchronization |
-   | `GET /api/v1/graphs`, `GET /api/v1/graphs/{graph_id}` | Same paths without `/api` | Graphs (unreleased, server 1.3) |
+   | `GET /api/v1/graphs`, `GET /api/v1/graphs/{graph_id}` | Same paths without `/api` | Graphs (new in 1.3, server 1.3) |
 
    Forward nothing else: feeder endpoints must not be reachable through the
    console origin, and graph resources only with `GET`
@@ -201,7 +201,7 @@ answer to a mutation is then treated as uncertain.
   operations, batches, inspection routes, `/metrics` and the two graph
   resource reads), without cookies, `Authorization` or forwarding headers.
   Feeder routes are never forwarded, and neither is any graph resource change.
-- **Identity headers** (unreleased, for `KNOTREL_AUTH=gateway-identity`): the
+- **Identity headers** (new in 1.3, for `KNOTREL_AUTH=gateway-identity`): the
   container relays exactly `X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant`
   and `X-Knotrel-Auth-Roles`, and drops every other `X-Knotrel-Auth-*`
   header. It does not authenticate anyone: the gateway in front of it must
@@ -225,7 +225,7 @@ answer to a mutation is then treated as uncertain.
 
 ## Gateway-verified identity
 
-Unreleased (planned for 1.3; [#226](https://github.com/knotrel/knotrel/issues/226)).
+New in 1.3 ([#226](https://github.com/knotrel/knotrel/issues/226)).
 With `KNOTREL_AUTH=gateway-identity` the server authenticates every request,
 probes and metrics included, from the identity headers a trusted gateway sets
 ([deployment requirements](deployment.md#gateway-verified-identity),
@@ -297,7 +297,7 @@ set: `wget -T 3 http://<console>:8080/healthz` must fail.
 
 ## Graph resources
 
-Unreleased (planned for 1.3; [#238](https://github.com/knotrel/knotrel/issues/238)).
+New in 1.3 ([#238](https://github.com/knotrel/knotrel/issues/238)).
 The experimental graph resource routes (`/v1/graphs`,
 [graph resources](http-api.md#graph-resources-experimental-new-in-13)) are
 partly available through the console.
@@ -505,8 +505,9 @@ see [Server flags, in short](#server-flags-in-short).
 
 The console declares the server versions it supports in
 `console/package.json` (`knotrel.supportedServer`, currently
-`>=1.1.0 <1.3.0`): servers 1.1.x and 1.2.x, the same and the previous
-minor. The range is read with npm (node-semver) rules, under which it admits
+`>=1.2.0 <1.4.0`): servers 1.2.x and 1.3.x, the same and the previous
+minor. With server 1.2 the Graphs page and gateway identity are not
+available: they need server 1.3. The range is read with npm (node-semver) rules, under which it admits
 no prerelease.
 It also records the SHA-256 of the `docs/openapi.yaml` revision it was
 generated from (`knotrel.openapiSha256`), which the archive's

@@ -35,7 +35,7 @@ Knotrel has **no authentication, authorization or TLS of its own**
 Native authentication is not part of 1.0; E4 stays unsupported. Opting in to a
 non-loopback bind is an operator acknowledgement, not a hardening step.
 
-**Unreleased (planned for v1.3.0, experimental): gateway-verified identity**
+**Since v1.3.0 (experimental): gateway-verified identity**
 (`KNOTREL_AUTH=gateway-identity`, [ADR 0017](architecture/0017-authentication-and-trust-boundary.md)).
 It refines E3: Knotrel authorizes each request by role from an identity the
 gateway verified and forwards in `X-Knotrel-Auth-*` headers (boundary B7).
@@ -156,7 +156,7 @@ deployment requirements: (1) the gateway overwrites or strips every identity
 header on every forwarded request; (2) only trusted peers (the gateway) reach
 the listener. With `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on` (off by
 default) the console container relays exactly the three headers to
-Knotrel (unreleased, [#226](https://github.com/knotrel/knotrel/issues/226)),
+Knotrel (since v1.3.0, [#226](https://github.com/knotrel/knotrel/issues/226)),
 so both conditions extend to it: (1) the gateway overwrites the headers on
 the console location too; (2) only the gateway reaches the console listener.
 
@@ -299,7 +299,7 @@ validated.**
 - **Proposed follow-up (documentation):** one sentence in
   [integration contract §4](integration-contract.md) and the
   [trust model](http-api.md#trust-model) linking here.
-- **Unreleased (planned for v1.3.0):** with `KNOTREL_AUTH=gateway-identity`
+- **Since v1.3.0:** with `KNOTREL_AUTH=gateway-identity`
   the feeder routes need the `feeder-control`, `feeder-data` or `import`
   role in Knotrel itself (T7.4), in addition to the gateway's routing; without
   the extension the mitigation is unchanged.

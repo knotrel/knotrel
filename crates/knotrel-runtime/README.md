@@ -6,9 +6,8 @@ lifecycle, pinning of in-use graphs, per-graph fail-stop and admission.
 
 [![License: ELv2](https://img.shields.io/badge/License-Elastic%202.0-blue.svg)](LICENSE.md)
 
-> **Unreleased and Experimental.** This crate is not published on crates.io
-> yet; it is planned for the next minor release. Its whole public API is
-> classified Experimental and may change in any minor release
+> **Experimental.** First published with Knotrel 1.3.0. Its whole public API
+> is classified Experimental and may change in any minor release
 > ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
 
 `knotrel-server` runs its graph through this crate; embedders can use it to

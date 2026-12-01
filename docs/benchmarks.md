@@ -14,9 +14,9 @@ Knotrel publishes reproducible workloads and release comparison evidence in the 
 
 ## Current release
 
-**v1.2.0** was measured against v1.1.0 on its candidate `96c0689`, whose release code it ships: the qualification is **accepted with exceptions**. No deciding result is a regression; `connected` queries of `compact-bfs` are much faster, and updates cost up to about 6 % more. Four inconclusive and eleven timer-limited results are accepted with disclosure, and Q3 fails with the experimental `KNOTREL_MAX_CONCURRENT_QUERIES=4` at 16 clients, while the recommended default configuration meets the thresholds. The [campaign page](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.2.0-qualification.html) links the plan, reports and evidence, the [1.2.0 page of the performance site](https://knotrel.github.io/knotrel-benchmarks/releases/1.2.0.html) shows every verdict as measured, and the [performance-by-version report](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) explains the results and limitations.
+**v1.3.0** was measured against v1.2.0 on its candidate `051afb7`, whose release code it ships: the qualification is **accepted with exceptions**. No deciding result is a regression; the existing server workloads, the authentication overhead, the registry with 64 empty graphs and all 23 deciding lifecycle cells pass. Q3 fails in the default configuration at 16 clients (47.9 % against 50 %, accepted) and passes with the experimental `KNOTREL_MAX_CONCURRENT_QUERIES=4` (53.9 %), which is worth trying, and evaluating on the deployment, to catch up a backlog under a similar query load. Two HTTP batch results are unresolved and the lifecycle readiness result is inconclusive, accepted with disclosure; their intervals leave open a relevant worsening. Hub 10k `events` stays unqualified. In the loopback test with 100,000 nodes, reaching `ready` from a snapshot took 1.07 to 1.50 times a full rebuild on three of four engines (descriptive). The [campaign page](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.3.0-qualification.html) links the plan, report and evidence, and the [release notes](releases/v1.3.0-release-notes.md#performance-qualification) list every exception next to its verdict.
 
-The previous qualified release is **v1.1.0 versus v1.0.0**, accepted with exceptions; see the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md#v110-compared-with-v100).
+The previous qualified release is **v1.2.0 versus v1.1.0**, accepted with exceptions; see the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md#v120-compared-with-v110).
 
 ## Choosing an engine
 
@@ -24,7 +24,7 @@ v1.1.0 adds the experimental `cluster-forest` engine; `compact-bfs` stays the de
 
 ## Explore the evidence
 
-- [Performance site](https://knotrel.github.io/knotrel-benchmarks/): release-to-release reports from 1.0.0 against v0.9.0 (1.2.0 against v1.1.0 is the latest), and engine comparisons.
+- [Performance site](https://knotrel.github.io/knotrel-benchmarks/): release-to-release reports from 1.0.0 against v0.9.0 (1.3.0 against v1.2.0 is the latest), and engine comparisons.
 - [Campaigns](https://knotrel.github.io/knotrel-benchmarks/campaigns.html): every qualification campaign, with its plan, reports and evidence.
 - [Performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md): earlier comparisons, each with its own conditions.
 - [Benchmark repository](https://github.com/knotrel/knotrel-benchmarks): workloads, tooling and campaign evidence.

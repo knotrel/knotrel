@@ -130,6 +130,15 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # Listing Every Node and Edge (experimental, since 1.3)
+//!
+//! [`ConnectivityGraph::for_each_node`] and [`ConnectivityGraph::for_each_edge`]
+//! visit every node and every undirected edge (`low < high`) once, in
+//! unspecified order, on every engine. [`LifecycleGraph::for_each_node`] and
+//! [`LifecycleGraph::for_each_edge`] also report each node's `active` and each
+//! edge's `enabled` flag. They are bulk reads for snapshots and exports,
+//! `O(V + E)`, and are classified Experimental.
+//!
 //! # Choosing a Backend Engine
 //!
 //! Knotrel provides four dynamic connectivity engines through [`EngineConfig`]; every engine

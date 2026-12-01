@@ -2,9 +2,8 @@
 //! tenant and graph identifier, the graph lifecycle, pinning of in-use
 //! graphs, per-graph fail-stop and admission.
 //!
-//! **Unreleased and Experimental.** This crate is not published yet (it is
-//! planned for the next minor release), and its whole public API is
-//! classified Experimental (decision Q7 of 2026-11-29): it may change in any
+//! **Experimental.** First published with Knotrel 1.3.0. Its whole public API
+//! is classified Experimental (decision Q7 of 2026-11-29): it may change in any
 //! minor release. Design:
 //! [ADR 0015](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0015-graph-runtime-and-registry.md).
 //!

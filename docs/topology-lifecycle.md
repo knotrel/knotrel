@@ -69,7 +69,7 @@ or disabling never frees capacity; only `remove_node` and `cut` do.
 
 **Configured versus enforced limits.** `LifecycleGraph::limits()` returns the
 limits as configured. The limits actually enforced are the same, except with
-the experimental `cluster-forest` engine (from 1.1, unreleased), where they
+the experimental `cluster-forest` engine (from 1.1), where they
 are at most 2²⁷ − 512 registered nodes and 2²⁸ registered edges whatever is
 configured (the engine's capacity, leaving room for retired slots). A
 rejected mutation returns `NodeLimitExceeded` or `EdgeLimitExceeded` carrying
@@ -108,7 +108,7 @@ edges are **exactly the effective edges**. No engine state machine is
 duplicated and no engine deletion invariant is modified.
 
 **Supported engines.** Lifecycle support is available with `compact-bfs` and,
-from 1.1 (unreleased), with the experimental `cluster-forest` (ADR 0014; the
+from 1.1, with the experimental `cluster-forest` (ADR 0014; the
 engine sees only the effective graph, rebuilt on compaction, and the enforced
 limits of section 3 apply). Lifecycle support for the experimental `ett` and
 `hdt` engines
@@ -272,7 +272,7 @@ pub enum LifecycleError {
 }
 
 impl LifecycleGraph {
-    pub const fn supports_engine(engine: EngineConfig) -> bool; // compact-bfs; cluster-forest from 1.1 (unreleased)
+    pub const fn supports_engine(engine: EngineConfig) -> bool; // compact-bfs; cluster-forest from 1.1
     pub fn new(engine: EngineConfig) -> Result<Self, LifecycleError>;
     pub fn with_limits(engine: EngineConfig, limits: GraphLimits)
         -> Result<Self, LifecycleError>;
@@ -315,8 +315,8 @@ notes (lifecycle request names, events and flagged import entries get 409
 `topology_lifecycle_disabled` instead of 422, and one more feeder-rejection
 series).
 
-`true` requires `KNOTREL_ENGINE=compact-bfs` (the default) or, from 1.1
-(unreleased), `cluster-forest`. With `ett` or `hdt`, `ServerConfig::from_env`
+`true` requires `KNOTREL_ENGINE=compact-bfs` (the default) or, from 1.1,
+`cluster-forest`. With `ett` or `hdt`, `ServerConfig::from_env`
 fails with "`KNOTREL_TOPOLOGY_LIFECYCLE` requires
 `KNOTREL_ENGINE=compact-bfs or cluster-forest`; node and edge lifecycle
 support for `<engine>` is not available in this release", so the executable exits with

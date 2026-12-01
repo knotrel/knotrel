@@ -63,7 +63,7 @@ configuration must keep their documented meaning.
 6. Graph IDs are opaque and server-generated; their format is part of the API
    contract ([graph resources](../http-api.md#graph-resources-experimental-new-in-13)).
    The stability class of the runtime's public API is in
-   [stability](../stability.md#planned-crates-v130-unreleased).
+   [stability](../stability.md#rust-knotrel-runtime).
 
 ## Alternatives considered
 

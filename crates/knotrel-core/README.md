@@ -116,6 +116,14 @@ one-time opt-in `ConnectivityGraph::enable_neighbor_listing`, which keeps an
 8-byte-per-node index), and `LifecycleGraph::incident_after`, which also
 reports each edge's state. A cursor is the last neighbor returned; pages are
 not a snapshot of a graph that changes between them.
+## Listing Every Node and Edge (experimental, since 1.3)
+
+`ConnectivityGraph::for_each_node` and `for_each_edge` visit every node and
+every undirected edge (`low < high`) once, in unspecified order, on every
+engine; `LifecycleGraph::for_each_node` and `for_each_edge` also report each
+node's `active` and each edge's `enabled` flag. They are bulk reads for
+snapshots and exports, `O(V + E)`, and are classified Experimental.
+
 ## Engine Selection
 
 Knotrel provides four dynamic connectivity engines via `EngineConfig`:

@@ -347,7 +347,7 @@ examples/gateway/smoke-test.sh   # the checks below; also run by the gateway CI 
   `KNOTREL_EXAMPLE_AUTH=none` and checks that identity headers are ignored and
   that the console API works through the gateway. Credentials are passed to
   curl in files, not on its command line.
-- **Console with gateway identity** (unreleased, [#226](https://github.com/knotrel/knotrel/issues/226)):
+- **Console with gateway identity** (since v1.3.0, [#226](https://github.com/knotrel/knotrel/issues/226)):
   the gateway overwrites the identity headers on the console location too, and
   the console, with `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY: 'on'` set
   explicitly in the example (it is off by default), relays exactly those three

@@ -120,7 +120,7 @@ dependency appears in a public signature; the snapshot in
 
 ## Rust: `knotrel-storage`
 
-**Unreleased, first published with v1.3.0** (with `knotrel-runtime`; the
+**First published with v1.3.0** (with `knotrel-runtime`; the
 server and the runtime depend on it). Engine-neutral graph snapshots
 ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md); format and
 store details on [#157](https://github.com/knotrel/knotrel/issues/157)). The
@@ -201,9 +201,8 @@ promoted, which the release notes and this page record, and never from
 
 ## Rust: `knotrel-runtime`
 
-**Unreleased: not published yet.** `knotrel-runtime`
-([ADR 0015](architecture/0015-graph-runtime-and-registry.md)) is planned for
-v1.3.0. Its whole public API is **Experimental** (decision Q7 of 2026-11-29).
+**First published with v1.3.0.** `knotrel-runtime`
+([ADR 0015](architecture/0015-graph-runtime-and-registry.md)). Its whole public API is **Experimental** (decision Q7 of 2026-11-29).
 Stability is re-evaluated after experience with WAL and bounded residency
 (v1.4.0); promoting any item to Stable requires an explicit maintainer
 decision recorded on this page.
