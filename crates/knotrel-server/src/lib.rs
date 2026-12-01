@@ -1,7 +1,7 @@
 //! Axum HTTP transport for a single in-memory Knotrel graph.
 //!
 //! The server uses exact connectivity with bounded blocking work.
-//! State is ephemeral and there is no TLS or persistence layer, and by default
+//! State is in memory and there is no TLS, and by default no persistence and
 //! no authentication or authorization: serve it only to trusted local clients.
 //! The optional [`auth`] extension (experimental, new in 1.3) authenticates
 //! requests from a gateway-verified identity; it does not make untrusted
@@ -15,6 +15,9 @@
 //! [`ServerMode::SourceManaged`] maintains derived state loaded by atomic import
 //! and updated through ordered feeder events. The external source remains
 //! authoritative; after restart, the graph must be rebuilt and synchronized.
+//! With `KNOTREL_SNAPSHOT_DIR` (experimental, new in 1.3) the default graph can
+//! be snapshotted on demand and restored from its newest snapshot at startup,
+//! then caught up by the feeder before it is ready.
 //!
 //! [`ServerConfig`] controls startup settings, including opt-in Prometheus metrics.
 //! Embedded callers can build a router with [`router_with_config`] or provide an

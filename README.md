@@ -17,14 +17,15 @@ Add or remove connections, take nodes offline and restore them, then check
 whether two endpoints remain connected. Use it as a Rust library or an HTTP
 service alongside your existing database.
 
-**Latest release: [v1.2.0](https://github.com/knotrel/knotrel/releases/tag/v1.2.0)**
+**Latest release: [v1.3.0](https://github.com/knotrel/knotrel/releases/tag/v1.3.0)**
 (stable contract: the public Rust API, the `/v1` HTTP API and feeder protocol,
 the stable variables and metrics follow the [compatibility
 policy](docs/compatibility.md) for the whole 1.x series). Node/edge lifecycle
 is opt-in and supported on `compact-bfs` (and, since 1.1, on the
-experimental `cluster-forest`). v1.2.0 makes `connected` queries of the
-default `compact-bfs` engine much faster on most graphs
-([release notes](docs/releases/v1.2.0-release-notes.md)).
+experimental `cluster-forest`). v1.3.0 adds, all experimental and opt-in,
+several tenant-owned graphs per process, gateway-verified identity, and
+snapshots of the default graph restored at startup
+([release notes](docs/releases/v1.3.0-release-notes.md)).
 
 ## Architecture
 
@@ -53,8 +54,8 @@ Take A offline: B keeps the endpoints connected. Take B offline too: the
 connection is lost. Restore A: the connection returns without recreating its
 configured edges.
 
-Download and extract the **v1.2.0** server for your platform from the
-[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.2.0),
+Download and extract the **v1.3.0** server for your platform from the
+[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.3.0),
 [verify its checksum](#installing-a-release), and clone this repository for the
 example. With Python 3.9 or newer, run from the repository root:
 
@@ -107,7 +108,7 @@ persistent graph storage, directed reachability or electrical simulation.
 
 ```toml
 [dependencies]
-knotrel-core = "1.2"
+knotrel-core = "1.3"
 ```
 
 ```rust
@@ -154,7 +155,7 @@ and the restart/rebuild procedure.
 
 > **Security boundary:** Knotrel has **no built-in authentication, authorization
 > or TLS** by default. Anyone who can reach the listener can read and mutate the graph.
-> Unreleased (planned for v1.3.0, experimental): `KNOTREL_AUTH=gateway-identity`
+> Since v1.3.0 (experimental): `KNOTREL_AUTH=gateway-identity`
 > authorizes each request from an identity that a trusted gateway verifies and
 > forwards ([authentication](docs/http-api.md#authentication-opt-in)); it does not
 > make untrusted exposure supported. Graph resources (`/v1/graphs`, same
@@ -216,7 +217,7 @@ regression qualification, engine/competitor comparisons and algorithm
 experiments, each labelled with the version and host it actually measured.
 [Performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) summarizes, for
 users, the comparison of the current release with the previous qualified
-release (v1.2.0 against v1.1.0), with its limits, and the
+release (v1.3.0 against v1.2.0), with its limits, and the
 [performance site](https://knotrel.github.io/knotrel-benchmarks/) publishes
 the release reports from 1.0.0. Earlier comparisons are
 kept separately in the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md);
@@ -287,6 +288,17 @@ recommended one, meets the thresholds
 ([release notes](docs/releases/v1.2.0-release-notes.md#performance-qualification),
 [campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.2.0-qualification.html),
 [performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md)).
+v1.3.0 was measured against v1.2.0 on its candidate `051afb7`; the
+maintainer decision on its qualification is **OPEN**. No deciding result is a
+regression, and the existing server workloads, the authentication overhead
+and the registry with 64 empty graphs pass. Feeder catch-up under query load
+in the default configuration fails Q3 at 16 clients (47.9 % against 50 %),
+while `KNOTREL_MAX_CONCURRENT_QUERIES=4` meets it; two HTTP batch results are
+unresolved and the lifecycle readiness result is inconclusive. Restoring a
+snapshot of 100 000 nodes reached ready more slowly than a full rebuild on
+three of four engines
+([release notes](docs/releases/v1.3.0-release-notes.md#performance-qualification),
+[campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.3.0-qualification.html)).
 
 ## Installing a release
 
@@ -301,28 +313,28 @@ the SHA-256 checksum before running.
 
 ```sh
 # Verify checksum on Linux:
-sha256sum -c knotrel-server-v1.2.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c knotrel-server-v1.3.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 # Or on macOS:
-# shasum -a 256 -c knotrel-server-v1.2.0-aarch64-apple-darwin.tar.gz.sha256
+# shasum -a 256 -c knotrel-server-v1.3.0-aarch64-apple-darwin.tar.gz.sha256
 
 # Extract and start on Linux (x86_64):
-tar -xzf knotrel-server-v1.2.0-x86_64-unknown-linux-gnu.tar.gz
-cd knotrel-server-v1.2.0-x86_64-unknown-linux-gnu
+tar -xzf knotrel-server-v1.3.0-x86_64-unknown-linux-gnu.tar.gz
+cd knotrel-server-v1.3.0-x86_64-unknown-linux-gnu
 ./knotrel-server
 
 # Or on macOS (Apple Silicon):
-# tar -xzf knotrel-server-v1.2.0-aarch64-apple-darwin.tar.gz
-# cd knotrel-server-v1.2.0-aarch64-apple-darwin
+# tar -xzf knotrel-server-v1.3.0-aarch64-apple-darwin.tar.gz
+# cd knotrel-server-v1.3.0-aarch64-apple-darwin
 # ./knotrel-server
 ```
 
 On Windows (PowerShell):
 ```powershell
 # Compare the displayed hash with the downloaded .sha256 file before extracting.
-Get-FileHash -Algorithm SHA256 knotrel-server-v1.2.0-x86_64-pc-windows-msvc.zip
-Get-Content knotrel-server-v1.2.0-x86_64-pc-windows-msvc.zip.sha256
-Expand-Archive knotrel-server-v1.2.0-x86_64-pc-windows-msvc.zip -DestinationPath .
-cd knotrel-server-v1.2.0-x86_64-pc-windows-msvc
+Get-FileHash -Algorithm SHA256 knotrel-server-v1.3.0-x86_64-pc-windows-msvc.zip
+Get-Content knotrel-server-v1.3.0-x86_64-pc-windows-msvc.zip.sha256
+Expand-Archive knotrel-server-v1.3.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+cd knotrel-server-v1.3.0-x86_64-pc-windows-msvc
 .\knotrel-server.exe
 ```
 
@@ -341,6 +353,9 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | `KNOTREL_ENGINE` | `compact-bfs` | `compact-bfs`, experimental `ett` or `hdt` (or `cluster-forest`, since 1.1); see [Choosing an engine](docs/choosing-an-engine.md) |
 | `KNOTREL_MAX_PENDING_JOBS` | `32` | Positive limit on queued plus running graph jobs |
 | `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (new in 1.2): bounds how many all-query requests run at once, to leave CPU to a feeder catching up; the default (unset) is the recommended configuration ([bounded query concurrency](docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
+| `KNOTREL_AUTH` | `none` | Experimental (new in 1.3): `gateway-identity` authorizes every request from identity headers set by a trusted gateway ([authentication](docs/http-api.md#authentication-opt-in)); `KNOTREL_AUTH_TRUSTED_PEERS` optionally restricts the peers that may send them |
+| `KNOTREL_TENANT_MAX_GRAPHS` | `16` | Experimental (new in 1.3): graphs a tenant may own through [`/v1/graphs`](docs/http-api.md#graph-resources-experimental-new-in-13); see also `KNOTREL_TENANT_MAX_PENDING_JOBS` and `KNOTREL_TENANT_MAX_EXECUTING_JOBS` |
+| `KNOTREL_SNAPSHOT_DIR` | unset | Experimental (new in 1.3), source-managed mode only: enables `POST /v1/snapshots` and restore of the newest snapshot at startup ([snapshots](docs/http-api.md#snapshots-opt-in)) |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | `4` | Source-managed mode: admission permits reserved for feeder events, barriers and gaps, which queries never use (since v0.9.0) |
 | `KNOTREL_MAX_NODES` | `100000` | Maximum registered nodes; zero allowed; `unlimited` opts out |
 | `KNOTREL_MAX_EDGES` | `500000` | Maximum live edges (registered edges with lifecycle support); zero allowed; `unlimited` opts out |
@@ -406,7 +421,7 @@ metrics. See [the console documentation](docs/console.md).
 - [Threat model](docs/threat-model.md) (since v1.0.0): threats per trust boundary for the supported exposure, each mitigation with the test that validates it, and residual risks. Vulnerability reporting: [SECURITY.md](SECURITY.md).
 - [Reproducible release builds](docs/releases/reproducible-build.md) (since v1.0.0): how to rebuild a release binary from its tag and compare it, Linux and macOS only.
 - [Architecture decisions](docs/architecture/0001-foundation.md): contracts, costs and scope, starting with ADR 0001.
-- [v1.2.0 release notes](docs/releases/v1.2.0-release-notes.md), [v1.1.0](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
+- [v1.3.0 release notes](docs/releases/v1.3.0-release-notes.md), [v1.2.0](docs/releases/v1.2.0-release-notes.md), [v1.1.0](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
 - [v0.2.0](docs/releases/v0.2.0-release-notes.md) and [v0.1.0](docs/releases/v0.1.0-release-notes.md) release notes, and the [v0.1.0 scope](docs/releases/v0.1.0-scope.md).
 - [Release procedure](docs/releases/release-procedure.md): verification, packaging and authorized publication.
 - [Contributing](CONTRIBUTING.md): quality and documentation requirements.

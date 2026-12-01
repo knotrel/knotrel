@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "knotrel-pg-feeder"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "pgwire-replication",
  "reqwest",

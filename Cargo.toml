@@ -3,7 +3,7 @@ members = ["crates/knotrel-core", "crates/knotrel-runtime", "crates/knotrel-serv
 resolver = "3"
 
 [workspace.package]
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.100.0"
 repository = "https://github.com/knotrel/knotrel"
@@ -11,9 +11,9 @@ license = "Elastic-2.0"
 publish = true
 
 [workspace.dependencies]
-knotrel-core = { path = "crates/knotrel-core", version = "1.2.0" }
-knotrel-runtime = { path = "crates/knotrel-runtime", version = "1.2.0" }
-knotrel-storage = { path = "crates/knotrel-storage", version = "1.2.0" }
+knotrel-core = { path = "crates/knotrel-core", version = "1.3.0" }
+knotrel-runtime = { path = "crates/knotrel-runtime", version = "1.3.0" }
+knotrel-storage = { path = "crates/knotrel-storage", version = "1.3.0" }
 # axum 0.8 and tokio 1 are public dependencies of knotrel-server: `axum::Router`
 # and `tokio::net::TcpListener` appear in its stable API (docs/stability.md).
 # An incompatible upgrade of either requires a SemVer assessment of Knotrel.

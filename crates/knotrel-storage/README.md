@@ -4,10 +4,10 @@ Engine-neutral graph snapshots for Knotrel.
 
 [![License: ELv2](https://img.shields.io/badge/License-Elastic%202.0-blue.svg)](LICENSE.md)
 
-**Experimental, unreleased: planned for Knotrel 1.3.** The whole public API is
+**Experimental, first published with Knotrel 1.3.0.** The whole public API is
 classified Experimental and may change in a minor release
 ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
-It is not yet used by `knotrel-server`.
+`knotrel-server` uses it for the opt-in snapshots of its default graph.
 
 `knotrel-storage` writes and reads *logical images* of a Knotrel graph
 ([ADR 0016](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0016-authority-snapshots-and-restore.md)):

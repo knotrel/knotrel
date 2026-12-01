@@ -19,12 +19,13 @@ it (the Compose example turns them all on):
 
 Why each is optional, and what it costs: [docs/console.md](../docs/console.md#server-flags-in-short).
 
-> **Status: released.** Console 1.2.0 was released together with server 1.2.0
-> (2026-11-29).
+> **Status: released.** Console 1.3.0 was released together with server 1.3.0
+> (YYYY-MM-DD).
 
 **Versions.** The console has the same version as the server (lockstep):
-use them at the same version. Console 1.2 also works with server 1.1
-(verified with the browser tests on Chromium and Firefox).
+use them at the same version. Console 1.3 also works with server 1.2
+(verified with the browser tests on Chromium and Firefox), except the Graphs
+page and gateway identity, which need server 1.3.
 
 The console ships as a container image (nginx serving the UI and forwarding
 `/api` to one Knotrel server) and as a static archive for your own web
@@ -83,7 +84,7 @@ repository root:
 Pull it from GitHub Container Registry:
 
 ```sh
-docker pull ghcr.io/knotrel/knotrel-console:1.2.0
+docker pull ghcr.io/knotrel/knotrel-console:1.3.0
 ```
 
 To test local changes, build it from the repository root:
@@ -92,7 +93,7 @@ To test local changes, build it from the repository root:
 docker build -t knotrel-console:dev console
 ```
 
-Use `knotrel-console:dev` in place of `ghcr.io/knotrel/knotrel-console:1.2.0`
+Use `knotrel-console:dev` in place of `ghcr.io/knotrel/knotrel-console:1.3.0`
 in the commands below. Images are tagged by version; `latest` is used only
 for stable releases.
 
@@ -110,7 +111,7 @@ docker run -d --name knotrel-console --network knotrel \
   -p 127.0.0.1:7380:8080 \
   -e KNOTREL_CONSOLE_UPSTREAM=http://knotrel:8080 \
   --read-only --tmpfs /tmp --cap-drop ALL \
-  ghcr.io/knotrel/knotrel-console:1.2.0
+  ghcr.io/knotrel/knotrel-console:1.3.0
 ```
 
 Open <http://127.0.0.1:7380/>. If your server already runs in another
