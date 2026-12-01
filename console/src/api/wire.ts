@@ -115,3 +115,20 @@ export const ENGINES = [
   'hdt',
   'cluster-forest',
 ] as const satisfies readonly EngineName[];
+
+/** Lifecycle status of a graph resource (experimental, new in 1.3). */
+export type GraphStatus = Schemas['GraphResource']['status'];
+
+/** Every graph resource status. */
+export const GRAPH_STATUSES = [
+  'loading',
+  'active',
+  'failed',
+  'deleting',
+] as const satisfies readonly GraphStatus[];
+
+/** Operating mode recorded on a graph resource. */
+export type GraphMode = NonNullable<Schemas['GraphResource']['mode']>;
+
+/** Every graph resource mode. */
+export const GRAPH_MODES = ['standalone', 'source_managed'] as const satisfies readonly GraphMode[];

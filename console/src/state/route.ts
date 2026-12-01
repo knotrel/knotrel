@@ -4,7 +4,14 @@
  */
 
 /** Navigable pages. */
-export const PAGE_IDS = ['overview', 'browser', 'workbench', 'performance', 'sync'] as const;
+export const PAGE_IDS = [
+  'overview',
+  'browser',
+  'graphs',
+  'workbench',
+  'performance',
+  'sync',
+] as const;
 
 /** Page identifier. */
 export type PageId = (typeof PAGE_IDS)[number];

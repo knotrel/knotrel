@@ -20,7 +20,7 @@ test.describe('accessibility and keyboard use', () => {
     await server?.stop();
   });
 
-  for (const page of ['overview', 'browser?node=4', 'workbench', 'performance']) {
+  for (const page of ['overview', 'browser?node=4', 'graphs', 'workbench', 'performance']) {
     test(`${page} has no serious or critical axe violations`, async ({ page: browser }) => {
       await browser.goto(`${ui.url}#/${page}`);
       await expect(browser.getByRole('status').getByText('Connected')).toBeVisible();
@@ -86,9 +86,12 @@ test.describe('accessibility and keyboard use', () => {
     await page.keyboard.press('ArrowLeft');
     await expect(splitter).toHaveAttribute('aria-valuenow', String(before + 16));
 
-    // Workbench query by keyboard.
+    // Workbench query by keyboard (Browser, Graphs, Workbench).
     await page.getByRole('tab', { name: 'Browser' }).focus();
     await page.keyboard.press('ArrowRight');
+    await expect(page.getByRole('tab', { name: 'Graphs' })).toBeFocused();
+    await page.keyboard.press('ArrowRight');
+    await expect(page.getByRole('tab', { name: 'Workbench' })).toBeFocused();
     const query = page.getByRole('region', { name: 'Query' });
     await query.getByLabel('Source').focus();
     await page.keyboard.type('4');

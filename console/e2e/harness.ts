@@ -81,7 +81,15 @@ export class KnotrelServer {
       env: { ...serverEnvironment(), ...this.env, KNOTREL_ADDR: `127.0.0.1:${this.port}` },
       stdio: 'ignore',
     });
-    await waitUntil(async () => (await fetch(`${this.url}/health`)).ok, 'knotrel-server');
+    // With gateway-identity, the probe needs an identity with the probe role.
+    const headers: Record<string, string> =
+      this.env.KNOTREL_AUTH === 'gateway-identity'
+        ? { 'x-knotrel-auth-subject': 'harness', 'x-knotrel-auth-roles': 'probe' }
+        : {};
+    await waitUntil(
+      async () => (await fetch(`${this.url}/health`, { headers })).ok,
+      'knotrel-server',
+    );
   }
 
   async stop(): Promise<void> {
@@ -120,9 +128,17 @@ function gatewayError(res: ServerResponse, status: number, condition: string): v
   res.end(JSON.stringify({ result: 'error', code: `console_${condition}`, message: condition }));
 }
 
-/** Serves dist/ and forwards /api/* to `upstream`, like the container gateway. */
+/**
+ * Serves dist/ and forwards /api/* to `upstream`, like the container gateway.
+ *
+ * `identity` plays the authenticating gateway in front of the console (for a
+ * server with `KNOTREL_AUTH=gateway-identity`): these headers are set on every
+ * forwarded request, overwriting any the browser sent. The container's own
+ * header allowlist is covered by `scripts/smoke-container.sh`.
+ */
 export async function startConsole(
   upstream: string,
+  identity: Record<string, string> = {},
 ): Promise<{ url: string; close: () => Promise<void> }> {
   const server: PreviewServer = await preview({
     root: consoleRoot,
@@ -135,6 +151,7 @@ export async function startConsole(
         '/api': {
           target: upstream,
           rewrite: (p) => p.replace(/^\/api/, ''),
+          headers: identity,
           // Mirror the gateway contract for unreachable upstreams.
           configure: (proxy) => {
             proxy.on('error', (error, _req, res) => {

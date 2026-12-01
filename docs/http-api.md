@@ -1073,9 +1073,12 @@ Probes and metrics need an identity too. A mutation needs both `read` and
   `missing_role`). Successful requests do not log the subject.
 - `GET /v1/info` adds `"authentication": "gateway-identity"` (or `"custom"`
   for an embedder's own authenticator) when the extension is enabled.
-- The operational console is not supported together with `gateway-identity`
-  in this release: its container forwards no identity headers
-  ([#226](https://github.com/knotrel/knotrel/issues/226)).
+- The operational console works with `gateway-identity`: its container
+  forwards exactly the three identity headers set by the authenticating
+  gateway in front of it, and no other `X-Knotrel-Auth-*` header; both trust
+  conditions then apply to the console listener too
+  ([console](console.md#gateway-verified-identity),
+  [#226](https://github.com/knotrel/knotrel/issues/226)).
 - Untrusted exposure stays unsupported even with this mode: rate limits,
   resource bounds and audit output for untrusted clients are not part of it.
 

@@ -17,6 +17,17 @@ if ($knotrel_cross_site) {
 proxy_pass_request_headers off;
 proxy_set_header Accept "application/json";
 proxy_set_header Content-Type $content_type;
+# Gateway-verified identity (KNOTREL_AUTH=gateway-identity; docs/console.md,
+# "Gateway-verified identity"). Rendered by the entrypoint from
+# KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY:
+#   off (default): the three identity headers are set empty, so no
+#     X-Knotrel-Auth-* header reaches Knotrel (the others are already dropped
+#     by proxy_pass_request_headers off);
+#   on: X-Knotrel-Auth-Subject, -Tenant and -Roles are relayed as received (an
+#     absent one stays absent); every other X-Knotrel-Auth-* header is dropped.
+#     Only for a console that nothing but an authenticating gateway can reach,
+#     and that gateway must overwrite the three headers on every request.
+${KNOTREL_CONSOLE_IDENTITY_HEADERS}
 proxy_http_version 1.1;
 proxy_set_header Connection "";
 proxy_next_upstream off;

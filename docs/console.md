@@ -11,6 +11,8 @@ Insight:
   equivalents.
 - **Performance:** request and error rates, admission rejections, latency and
   saturation computed from `/metrics`.
+- **Graphs** (unreleased, server 1.3): a read-only list of the experimental
+  graph resources owned by your tenant.
 - **Overview** and, for source-managed servers, **Synchronization.**
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
@@ -100,6 +102,7 @@ unauthenticated server just to reach it.
 | `KNOTREL_CONSOLE_LISTEN` | `8080 [::]:8080` | Addresses the container listens on (space separated: port, `IPv4:port` or `[IPv6]:port`). Set `127.0.0.1:8080` when a gateway shares the container's network namespace, so only the gateway can reach it. The image's health check uses `127.0.0.1:8080`. |
 | `KNOTREL_CONSOLE_SERVER_NAMES` | `localhost 127.0.0.1 [::1]` | Accepted `Host` names (space separated). Requests for any other host get 421. Add the public name when a gateway forwards to the container. |
 | `KNOTREL_CONSOLE_SERVER_LABEL` | the upstream URL | Server name shown in the connection indicator (display only). |
+| `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY` | `off` | `on` relays `X-Knotrel-Auth-Subject`, `-Tenant` and `-Roles` to Knotrel; `off` sends no `X-Knotrel-Auth-*` header at all. Any other value stops the container. Enable it only behind an authenticating gateway that is the only client able to reach the console ([Gateway-verified identity](#gateway-verified-identity)). |
 | `KNOTREL_CONSOLE_UPSTREAM_TIMEOUT` | `35s` | Upstream send/read timeout. It exceeds the server's 30 s request timeout so that the server's `request_timeout` is reported when it applies. |
 
 Every console variable is named `KNOTREL_CONSOLE_*`. The server reserves that
@@ -155,11 +158,16 @@ about the server.
    | `POST /api/v1/batch` | `POST /v1/batch` (allow 1 MiB bodies) | Workbench batches |
    | `GET /api/v1/nodes`, `GET /api/v1/nodes/{id}`, `GET /api/v1/nodes/{id}/edges`, `GET /api/v1/edges` | Same paths without `/api` | Browser |
    | `GET /api/metrics` | `GET /metrics` | Performance, Synchronization |
+   | `GET /api/v1/graphs`, `GET /api/v1/graphs/{graph_id}` | Same paths without `/api` | Graphs (unreleased, server 1.3) |
 
    Forward nothing else: feeder endpoints must not be reachable through the
-   console origin. Do not retry upstream requests (`proxy_next_upstream off`
+   console origin, and graph resources only with `GET`
+   ([graph resources](#graph-resources)). Do not retry upstream requests (`proxy_next_upstream off`
    in nginx): a retried mutation could be applied twice.
-4. Put TLS and access control in front of both the UI and `/api`.
+4. Put TLS and access control in front of both the UI and `/api`. Forward
+   no client headers except `Accept`, `Content-Type` and, for a server with
+   `KNOTREL_AUTH=gateway-identity`, the three identity headers your gateway
+   sets itself ([gateway-verified identity](#gateway-verified-identity)).
 5. Optionally serve `console-config.json` next to `index.html`, for example
    `{"serverLabel":"knotrel-prod-1"}`, to show which server the gateway uses.
 
@@ -190,8 +198,15 @@ answer to a mutation is then treated as uncertain.
   keep it on loopback for one trusted user.
 - **The upstream is fixed by operator configuration.** The browser cannot name a
   server. Only the allowlisted routes are forwarded (the console's reads,
-  operations, batches, inspection routes and `/metrics`), without cookies,
-  `Authorization` or forwarding headers. Feeder routes are never forwarded.
+  operations, batches, inspection routes, `/metrics` and the two graph
+  resource reads), without cookies, `Authorization` or forwarding headers.
+  Feeder routes are never forwarded, and neither is any graph resource change.
+- **Identity headers** (unreleased, for `KNOTREL_AUTH=gateway-identity`): the
+  container relays exactly `X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant`
+  and `X-Knotrel-Auth-Roles`, and drops every other `X-Knotrel-Auth-*`
+  header. It does not authenticate anyone: the gateway in front of it must
+  set the three headers, and only that gateway may reach the console
+  ([gateway-verified identity](#gateway-verified-identity)).
 - **Browser-origin attacks.** Binding to loopback does not stop a malicious web
   page from sending requests to `127.0.0.1`. The container answers only requests
   whose `Host` is an accepted name (421 otherwise), which defeats DNS rebinding.
@@ -203,10 +218,119 @@ answer to a mutation is then treated as uncertain.
   and read timeouts are bounded. Upstream responses are not size-limited by the
   container; the server's own responses are small.
 - **Logs.** The container logs client address, method, path without query string,
-  status, size and duration. It never logs bodies, headers, cookies or
-  credentials.
+  status, size and duration. It never logs bodies, headers (identity headers
+  included), cookies or credentials.
 - **Server-provided text** (error messages) is always rendered as text, never
   as HTML.
+
+## Gateway-verified identity
+
+Unreleased (planned for 1.3; [#226](https://github.com/knotrel/knotrel/issues/226)).
+With `KNOTREL_AUTH=gateway-identity` the server authenticates every request,
+probes and metrics included, from the identity headers a trusted gateway sets
+([deployment requirements](deployment.md#gateway-verified-identity),
+[wire contract](http-api.md#authentication-opt-in)). The console works with
+it as follows.
+
+- **Off by default.** Unless `KNOTREL_CONSOLE_FORWARD_GATEWAY_IDENTITY=on`,
+  the container sends no `X-Knotrel-Auth-*` header to Knotrel, whatever the
+  client sends: the three identity headers are set empty and every other
+  client header is dropped. Against a server with `gateway-identity`, every
+  console API call then gets Knotrel's 401.
+- **Forwarding when enabled.** With the variable set to `on`, the container
+  forwards exactly `X-Knotrel-Auth-Subject`, `X-Knotrel-Auth-Tenant` and
+  `X-Knotrel-Auth-Roles` on every API route. Every other header with the
+  reserved `X-Knotrel-Auth-` prefix is dropped, like every other client
+  header. An absent header stays absent. Knotrel ignores the three while the
+  extension is off.
+- **Who sets them.** The container relays the values it receives; it never
+  authenticates and never invents an identity. Put the authenticating gateway
+  in front of it. The archive's example gateway (`nginx/knotrel-console.conf`)
+  *is* the authenticating gateway: it sets the three headers from its own
+  authentication result (empty until you configure it, so nothing is sent by
+  default) and never copies them from the client.
+- **Both trust conditions apply to the console too.** (1) The authenticating
+  gateway overwrites all three headers on the console location (UI and
+  `/api/`), as on every other location; nginx inherits `proxy_set_header`
+  only into locations that set none, so include them there explicitly
+  (example: [`examples/gateway/identity-headers.conf`](../examples/gateway/identity-headers.conf)).
+  (2) The console listener is reachable only by that gateway. Anyone who can
+  reach the console directly can claim any identity, exactly as with a direct
+  connection to Knotrel. See [Making the console reachable only by the
+  gateway](#making-the-console-reachable-only-by-the-gateway).
+- **Repeated headers.** nginx joins a header sent twice into one
+  comma-separated value before relaying it, so the console cannot reproduce
+  Knotrel's refusal of repeated identity headers. Condition 1 prevents it:
+  a gateway that overwrites the headers sends each exactly once. The gateway
+  example's smoke test checks this end to end: with forged or duplicated
+  client values, the upstream receives only the gateway's identity.
+- **Roles the console needs.** `probe` for the connection indicator and
+  readiness, `read` for configuration, statistics, queries and the graph
+  list, `inspect` for the Browser, `mutate` (with `read`) for topology
+  changes, `metrics` for Performance and Synchronization. The graph list also
+  needs a tenant (`X-Knotrel-Auth-Tenant`).
+- **Errors.** A request without a valid identity is shown as *Not
+  authenticated (401)* with a hint to open the console through the
+  authenticating gateway; a missing role (or, for graphs, a missing tenant) as
+  *Not allowed (403)*. The Overview lists either condition under attention.
+  Nothing is retried, and the browser never sends identity headers itself.
+
+### Making the console reachable only by the gateway
+
+Pick one; check it from another host or container before enabling the relay.
+
+- **Shared network namespace, loopback listener** (the
+  [gateway example](deployment.md#gateway-with-tls-and-authentication)): run
+  the gateway with `network_mode: service:<knotrel or console>`, set
+  `KNOTREL_CONSOLE_LISTEN=127.0.0.1:8080` and publish only the gateway's TLS
+  port. Other containers on the network and other hosts cannot connect.
+- **Private network:** put the console and the gateway alone on a Docker
+  network (or Kubernetes namespace) with `internal: true` / a
+  `NetworkPolicy` that admits only the gateway's pods, and publish no console
+  port (`ports:` absent, no `-p`).
+- **Host firewall:** if the console must listen on a host interface, bind it
+  to that interface only and allow its port from the gateway's address alone.
+
+Never publish the console port on a public interface while the relay is on.
+A quick check, from a container on the same network but outside the trusted
+set: `wget -T 3 http://<console>:8080/healthz` must fail.
+
+## Graph resources
+
+Unreleased (planned for 1.3; [#238](https://github.com/knotrel/knotrel/issues/238)).
+The experimental graph resource routes (`/v1/graphs`,
+[graph resources](http-api.md#graph-resources-experimental-new-in-13)) are
+partly available through the console.
+
+**Forwarding decision ([#238](https://github.com/knotrel/knotrel/issues/238)).** The console gateway (the
+container and the archive's example gateway) forwards only the read routes:
+
+| Route | Forwarded | Otherwise |
+| --- | --- | --- |
+| `GET /v1/graphs` (with `limit`, `after` and `tenant` as sent) | yes | |
+| `GET /v1/graphs/{graph_id}` (identifier `g_` and a UUID) | yes | other paths below `/api/v1/graphs/` get 404 from the gateway |
+| `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}` | no | 405 from the container (`X-Knotrel-Console-Proxy: rejected`), 403 from the archive's example gateway |
+
+This matches the rest of the allowlist: the console forwards read-only routes
+plus queries and operations on the default graph, and creating, changing or
+deleting graphs needs the `graph-admin` role and stays with administrative
+clients. The `tenant` parameter is passed on: Knotrel honors it only for a
+principal with `tenant-admin` (and answers 422 without authentication).
+
+**Graphs page.** A read-only list of the caller's tenant's graphs, paged with
+the server's cursor (`limit=50`, then `after` = the previous `next_after`,
+until `next_after` is `null`; at most 1000 rows are kept), with name, ID,
+status, environment, engine and creation time. Selecting a graph reads its
+record again (`GET /v1/graphs/{graph_id}`) and shows every field, including
+metadata. Server text is rendered as text. Without authentication the list
+shows the local tenant's graphs. A server older than 1.3 answers 404 and the
+page says graph resources need server 1.3.
+
+**Out of scope.** Browsing a graph's nodes and edges: the server has no
+per-graph data routes yet (G2 of [#155](https://github.com/knotrel/knotrel/issues/155)),
+so the Browser, Workbench and the other pages keep acting on the default
+graph, which is not a graph resource and is never listed. Graph management
+(create, change, delete) is not offered.
 
 ## Capabilities and API mapping
 
@@ -223,6 +347,7 @@ shown as "Unavailable", with the reason; they are never inferred.
 | Browser and Workbench operations | `POST /v1/operations`, `POST /v1/batch` | `changed`, error envelopes, per-operation batch results, `X-Knotrel-State-Version` |
 | Workbench queries | `POST /v1/operations` | `connected`, `node_state`, `edge_state` and the version headers of the same response |
 | Performance | `GET /metrics` | `knotrel_http_requests_total`, `knotrel_http_request_duration_seconds`, `knotrel_requests_rejected_total` (by `reason` and, from 1.0.0, `lane`), `knotrel_requests_outcome_uncertain_total`, `knotrel_graph_jobs_outstanding` and `knotrel_graph_job_capacity` (one row per `lane` from 1.0.0, each lane's outstanding count over that lane's capacity; one unlabelled row for earlier servers), job queue/lock-wait/execution histograms |
+| Graphs | `GET /v1/graphs`, `GET /v1/graphs/{graph_id}` | `id`, `name`, `status`, `environment`, `engine`, `mode`, `tenant`, `created_at`, `revision`, `description`, `metadata`; cursor `next_after` |
 | Synchronization | `GET /v1/stats`, `GET /ready`, `GET /v1/info`, `GET /metrics` | `sync_status`, `generation`, `source_position`, state version, readiness label, `knotrel_feeder_lease_remaining_seconds`, `knotrel_feeder_last_applied_age_seconds` |
 
 Not exposed, so shown as unavailable:
@@ -402,7 +527,9 @@ compatibility at runtime; it reports incompatible responses instead.
 Out of scope: global graph visualization (a local neighborhood view is not
 implemented yet), path reconstruction, multi-server management, bulk import,
 log streaming or search, a request profiler, historical metrics, an audit
-system, authentication in the server, persistence and multi-graph.
+system, authentication in the console itself (it relies on the gateway in
+front of it), persistence, graph management (create, change, delete) and
+browsing the data of graph resources.
 
 ## Development
 

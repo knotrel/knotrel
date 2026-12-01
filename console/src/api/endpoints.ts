@@ -11,6 +11,8 @@ import {
   DecodeError,
   decodeBatch,
   decodeEdgePage,
+  decodeGraphPage,
+  decodeGraphResource,
   decodeHealth,
   decodeIncidentPage,
   decodeInspectedNode,
@@ -22,6 +24,8 @@ import {
   decodeStats,
   type BatchEntry,
   type EdgePage,
+  type GraphPage,
+  type GraphResource,
   type GraphStats,
   type Health,
   type IncidentPage,
@@ -207,6 +211,14 @@ export interface EdgeQuery {
   state: EdgeState;
 }
 
+/** Paging parameters of `GET /v1/graphs` (experimental, new in 1.3). */
+export interface GraphQuery {
+  /** Exclusive cursor: the `next_after` of the previous page. */
+  after?: string | undefined;
+  /** Page size, 1 to 100 (server default 50). */
+  limit: number;
+}
+
 function query(params: Record<string, string | number | undefined>): string {
   const search = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
@@ -258,6 +270,10 @@ export interface ConsoleApi {
     signal?: AbortSignal,
   ): Promise<Result<IncidentPage>>;
   listEdges(params: EdgeQuery, signal?: AbortSignal): Promise<Result<EdgePage>>;
+  /** One page of the caller's tenant's graph resources (read-only). */
+  listGraphs(params: GraphQuery, signal?: AbortSignal): Promise<Result<GraphPage>>;
+  /** One graph resource (read-only). */
+  getGraph(id: string, signal?: AbortSignal): Promise<Result<GraphResource>>;
   /** Raw Prometheus exposition of `GET /metrics` (404 when metrics are disabled). */
   metrics(signal?: AbortSignal): Promise<Result<string>>;
 }
@@ -342,6 +358,15 @@ export function createConsoleApi(client: ApiClient): ConsoleApi {
         decodeEdgePage,
         signal,
       ),
+    listGraphs: (params, signal) =>
+      read(
+        `v1/graphs${query({ limit: params.limit, after: params.after })}`,
+        [200],
+        decodeGraphPage,
+        signal,
+      ),
+    getGraph: (id, signal) =>
+      read(`v1/graphs/${encodeURIComponent(id)}`, [200], (b) => decodeGraphResource(b), signal),
     metrics: async (signal) => {
       const options = signal
         ? { timeoutMs: READ_TIMEOUT_MS, signal, text: true }

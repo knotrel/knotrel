@@ -4,7 +4,7 @@ import type { Health } from '../src/api/decode';
 import type { Operation } from '../src/api/wire';
 import { ERROR_CODES, READINESS_LABELS, SYNC_STATUSES } from '../src/api/wire';
 import { deriveCapabilities } from '../src/domain/capabilities';
-import { explainServerError, summarizeFailure } from '../src/domain/errors';
+import { authProblem, explainServerError, summarizeFailure } from '../src/domain/errors';
 import { appendHistory, HISTORY_LIMIT, type HistoryEntry } from '../src/domain/history';
 import { checkNodeId, hasLeadingZeroes } from '../src/domain/node-id';
 import { classifyMutation, describeOperation, planReadBack } from '../src/domain/outcomes';
@@ -84,6 +84,34 @@ describe('error explanations', () => {
     [{ kind: 'aborted' }, /superseded/],
   ])('summarizes %o', (failure, pattern) => {
     expect(summarizeFailure(failure).detail).toMatch(pattern);
+  });
+});
+
+describe('authentication failures', () => {
+  const serverError = (status: number, code: string): Failure => ({
+    kind: 'server-error',
+    status,
+    error: { code, known: true, message: 'm' },
+  });
+
+  it('recognizes 401 unauthenticated and 403 forbidden only', () => {
+    expect(authProblem(serverError(401, 'unauthenticated'))).toBe('unauthenticated');
+    expect(authProblem(serverError(403, 'forbidden'))).toBe('forbidden');
+    expect(authProblem(serverError(403, 'unauthenticated'))).toBeUndefined();
+    expect(authProblem(serverError(422, 'invalid_request'))).toBeUndefined();
+    expect(authProblem({ kind: 'gateway-rejected', status: 403, message: 'm' })).toBeUndefined();
+    expect(authProblem({ kind: 'http', status: 401 })).toBeUndefined();
+  });
+
+  it('gives each a clear title and guidance', () => {
+    const unauthenticated = summarizeFailure(serverError(401, 'unauthenticated'));
+    expect(unauthenticated.title).toBe('Not authenticated (401)');
+    expect(unauthenticated.detail).toMatch(/authenticating gateway/);
+    expect(unauthenticated.detail).toMatch(/X-Knotrel-Auth-/);
+    const forbidden = summarizeFailure(serverError(403, 'forbidden'));
+    expect(forbidden.title).toBe('Not allowed (403)');
+    expect(forbidden.detail).toMatch(/lacks the role/);
+    expect(summarizeFailure(serverError(422, 'self_loop')).title).toBe('Server error 422');
   });
 });
 

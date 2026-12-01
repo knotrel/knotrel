@@ -1,6 +1,6 @@
 import { vi } from 'vitest';
 import type { ConsoleApi, Failure, Result } from '../src/api/endpoints';
-import type { GraphStats, ServerInfo } from '../src/api/decode';
+import type { GraphResource, GraphStats, ServerInfo } from '../src/api/decode';
 import type { VersionMetadata } from '../src/api/metadata';
 
 export const EMPTY_METADATA: VersionMetadata = {
@@ -79,6 +79,25 @@ export function stats(patch: Partial<GraphStats> = {}): GraphStats {
   };
 }
 
+export const GRAPH_ID = 'g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90';
+
+export function graph(patch: Partial<GraphResource> = {}): GraphResource {
+  return {
+    id: GRAPH_ID,
+    tenant: null,
+    createdAt: '2026-11-30T10:15:00Z',
+    revision: '1',
+    engine: 'compact-bfs',
+    mode: 'standalone',
+    status: 'active',
+    name: 'billing',
+    description: null,
+    environment: 'staging',
+    metadata: [['team', 'payments']],
+    ...patch,
+  };
+}
+
 /** A healthy fake API; individual methods can be overridden. */
 export function fakeApi(
   overrides: Partial<ConsoleApi> = {},
@@ -128,6 +147,8 @@ export function fakeApi(
         nextAfterTarget: null,
       }),
     ),
+    listGraphs: vi.fn(async () => ok({ graphs: [graph()], nextAfter: null })),
+    getGraph: vi.fn(async (id: string) => ok(graph({ id }))),
     metrics: vi.fn(async () => failed<string>({ kind: 'http', status: 404 })),
     ...overrides,
   };

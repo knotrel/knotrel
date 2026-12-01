@@ -17,10 +17,16 @@ a web server or gateway you already operate.
    `GET /api/ready`, `GET /api/v1/info`, `GET /api/v1/stats`,
    `POST /api/v1/operations`, `POST /api/v1/batch`, `GET /api/metrics`,
    `GET /api/v1/nodes`, `GET /api/v1/nodes/{id}`,
-   `GET /api/v1/nodes/{id}/edges` and `GET /api/v1/edges`. Forward nothing else:
-   feeder routes stay private.
+   `GET /api/v1/nodes/{id}/edges`, `GET /api/v1/edges` and, for server 1.3,
+   `GET /api/v1/graphs` and `GET /api/v1/graphs/{graph_id}`. Forward nothing
+   else: feeder routes stay private, and graph resources are never created,
+   changed or deleted through the console.
 2. Provide TLS and access control at the gateway. The console adds no
-   authentication and the Knotrel API has none.
+   authentication and the Knotrel API has none by default. For a server with
+   `KNOTREL_AUTH=gateway-identity`, the gateway sets `X-Knotrel-Auth-Subject`,
+   `X-Knotrel-Auth-Tenant` and `X-Knotrel-Auth-Roles` from its own
+   authentication on every forwarded request and forwards no other client
+   `X-Knotrel-Auth-*` header (see `nginx/knotrel-console.conf`).
 3. Do not let browsers choose the upstream: it is fixed by your configuration.
 4. Optionally serve `console-config.json` next to `index.html`, for example
    `{"serverLabel":"knotrel-prod-1"}`, to show which server the gateway uses.

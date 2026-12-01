@@ -4,8 +4,9 @@
 # credentials separated, Knotrel unreachable except through the gateway, and
 # (ADR 0017, #185) the gateway-verified identity: client-supplied
 # X-Knotrel-Auth-* headers never reach Knotrel, roles are enforced by Knotrel,
-# probes included. A second phase restarts Knotrel with KNOTREL_AUTH=none and
-# checks the console API path.
+# probes included; through the console (#226) the operator's identity reaches
+# Knotrel and other reserved headers are dropped. A second phase restarts
+# Knotrel with KNOTREL_AUTH=none and checks the console API path.
 #
 #   examples/gateway/smoke-test.sh            # builds, starts, checks, stops
 #   KEEP_RUNNING=1 examples/gateway/smoke-test.sh
@@ -18,8 +19,10 @@ done
 compose=(docker compose -f compose.yaml)
 # Credentials go to curl in config files, never on its command line.
 auth_dir="$(mktemp -d)"
+echo_cid=""
 cleanup() {
   rm -rf "$auth_dir"
+  [[ -n "$echo_cid" ]] && docker rm -f "$echo_cid" >/dev/null 2>&1 || true
   if [[ "${KEEP_RUNNING:-0}" != "1" ]]; then
     "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
@@ -119,9 +122,17 @@ check "feeder identity has no read role in Knotrel" "403 forbidden" \
 check "probe without identity refused by Knotrel" "401 unauthenticated" \
   "$("${compose[@]}" exec -T knotrel bash -c "exec 3<>/dev/tcp/127.0.0.1/9080 && printf 'GET /health HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && cat <&3" | \
      awk 'NR==1 {status=$2} /"code"/ {match($0, /"code":"[a-z_]*"/); code=substr($0, RSTART+8, RLENGTH-9)} END {print status, code}')"
-# The console forwards no identity yet (#226): its API calls are refused by Knotrel.
-check "console API refused by Knotrel without a forwarded identity (#226)" "401 unauthenticated" \
-  "$(coded "${as_operator[@]}" "$base/api/v1/stats")"
+# Through the console (#226): the gateway sets the operator's identity on the
+# console location and the console relays exactly the three identity headers.
+check "console API carries the operator's identity" 200 "$(status "${as_operator[@]}" "$base/api/v1/stats")"
+check "console graph list with the operator's tenant" 200 "$(status "${as_operator[@]}" "$base/api/v1/graphs")"
+check "console: client identity headers overwritten" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Subject:  forged' -H 'X-Knotrel-Auth-Roles: not-a-role' \
+  -H 'X-Knotrel-Auth-Tenant: FORGED' "$base/api/v1/stats")"
+check "console refuses graph creation (read-only), forged roles or not" 405 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Roles: graph-admin' -H 'content-type: application/json' -d '{}' "$base/api/v1/graphs")"
+check "console drops other reserved identity headers" 200 "$(status "${as_operator[@]}" \
+  -H 'X-Knotrel-Auth-Groups: admin' "$base/api/v1/stats")"
 check "plain HTTP on the TLS port refused" 400 "$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:8443/health")"
 # Negotiated protocol, with OpenSSL (some curl builds cannot do TLS 1.3).
 negotiated() {
@@ -159,6 +170,53 @@ if docker run --rm --network "$network" --entrypoint wget "$gateway_image" -q -T
 else
   echo "PASS  console not reachable from another container on the network"
 fi
+
+# What reaches the upstream through gateway and console, observed directly: an
+# nginx in the shared namespace answers with the X-Knotrel-Auth-* headers it
+# received (a joined value if one arrived twice), and the console is recreated
+# to use it as its upstream. Whatever identity the client sends, forged or
+# duplicated, only the gateway's identity for the operator arrives.
+knotrel_cid="$("${compose[@]}" ps -q knotrel)"
+console_image="$(docker inspect -f '{{.Config.Image}}' "$("${compose[@]}" ps -q console)")"
+echo_conf='pid /tmp/echo.pid;
+error_log /dev/stderr;
+events {}
+http {
+    access_log off;
+    client_body_temp_path /tmp/echo-body;
+    proxy_temp_path /tmp/echo-proxy;
+    fastcgi_temp_path /tmp/echo-fastcgi;
+    uwsgi_temp_path /tmp/echo-uwsgi;
+    scgi_temp_path /tmp/echo-scgi;
+    server {
+        listen 127.0.0.1:9090;
+        location / {
+            default_type text/plain;
+            return 200 "subject=[$http_x_knotrel_auth_subject] tenant=[$http_x_knotrel_auth_tenant] roles=[$http_x_knotrel_auth_roles] groups=[$http_x_knotrel_auth_groups]";
+        }
+    }
+}'
+echo_cid="$(docker run -d --rm --network "container:$knotrel_cid" --read-only --tmpfs /tmp \
+  --cap-drop ALL --security-opt no-new-privileges:true -e ECHO_CONF="$echo_conf" --entrypoint sh "$console_image" \
+  -c 'printf "%s\n" "$ECHO_CONF" > /tmp/echo.conf && exec nginx -c /tmp/echo.conf -g "daemon off;"')"
+KNOTREL_EXAMPLE_CONSOLE_UPSTREAM=http://127.0.0.1:9090 "${compose[@]}" up -d --wait --no-deps --force-recreate console
+gateway_identity='subject=[operator] tenant=[example] roles=[read,inspect,mutate,metrics,probe] groups=[]'
+for _ in $(seq 1 60); do
+  [[ "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/api/v1/info")" == subject=* ]] && break
+  sleep 1
+done
+check "upstream gets the gateway's identity (no client headers)" "$gateway_identity" \
+  "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/api/v1/info")"
+check "upstream gets the gateway's identity (forged client values)" "$gateway_identity" \
+  "$(curl -s --cacert "$ca" "${as_operator[@]}" -H 'X-Knotrel-Auth-Subject: forged' \
+     -H 'X-Knotrel-Auth-Tenant: other' -H 'X-Knotrel-Auth-Roles: graph-admin,tenant-admin' \
+     -H 'X-Knotrel-Auth-Groups: admin' "$base/api/v1/graphs")"
+check "upstream gets the gateway's identity (duplicated client values)" "$gateway_identity" \
+  "$(curl -s --cacert "$ca" "${as_operator[@]}" -H 'X-Knotrel-Auth-Subject: forged' -H 'X-Knotrel-Auth-Subject: twice' \
+     -H 'X-Knotrel-Auth-Roles: graph-admin' -H 'X-Knotrel-Auth-Roles: tenant-admin' \
+     -H 'X-Knotrel-Auth-Tenant: a' -H 'X-Knotrel-Auth-Tenant: b' "$base/api/health")"
+docker rm -f "$echo_cid" >/dev/null 2>&1 || true
+"${compose[@]}" up -d --wait --no-deps --force-recreate console
 
 # Second phase: without the extension, the console API path works and Knotrel
 # ignores identity headers.

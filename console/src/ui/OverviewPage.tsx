@@ -4,6 +4,7 @@
  * demand.
  */
 import type { Result } from '../api/endpoints';
+import { authProblem } from '../domain/errors';
 import { readinessGuidance, syncGuidance, type Severity } from '../domain/sync';
 import type { MetricsState } from '../state/metrics';
 import { connectivityOf, isStale, type OverviewState } from '../state/overview';
@@ -43,6 +44,23 @@ export function attentionItems(
     items.push({
       severity: 'critical',
       text: 'Server responses do not match the API contract this console expects.',
+    });
+  }
+  const problems = new Set(
+    [state.health, state.ready, state.info, state.stats].map((result) =>
+      result && !result.ok ? authProblem(result.failure) : undefined,
+    ),
+  );
+  if (problems.has('unauthenticated')) {
+    items.push({
+      severity: 'critical',
+      text: 'Not authenticated: the server requires a gateway-verified identity (KNOTREL_AUTH=gateway-identity) and refused the request with 401. Open the console through the authenticating gateway, which must set the X-Knotrel-Auth-* headers.',
+    });
+  }
+  if (problems.has('forbidden')) {
+    items.push({
+      severity: 'warning',
+      text: 'Not allowed: your gateway identity lacks a role some console reads need (403; for example probe for health and readiness, read for configuration and statistics). Ask the gateway administrator.',
     });
   }
   if (isStale(state, now)) {

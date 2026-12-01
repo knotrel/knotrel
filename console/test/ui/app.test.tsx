@@ -132,6 +132,7 @@ describe('App shell and overview', () => {
     expect(tabs.map((t) => t.textContent)).toEqual([
       'Overview',
       'Browser',
+      'Graphs',
       'Workbench',
       'Performance',
     ]);
