@@ -448,12 +448,11 @@ Lanes only decide admission. Once admitted, query batches and feeder jobs
 compete for the same CPUs and the same graph lock, so a source-managed feeder
 that drains a backlog while many clients query can fall behind.
 
-**Recommended configuration: leave `KNOTREL_MAX_CONCURRENT_QUERIES` unset.**
-In 1.2.0 `connected` queries are much cheaper, and in the v1.2.0 qualification
-the default configuration met the feeder catch-up criterion Q3: the feeder kept
-60.2 % of its no-load rate under 16 query clients and 47.7 % under 64 (the
-thresholds are 50 % and 25 %). Before that change, on the 1.1 search, it kept
-16 % and 9 %.
+**Recommended configuration.** Leave `KNOTREL_MAX_CONCURRENT_QUERIES` unset
+for most loads. If a source-managed feeder must catch up a backlog under a
+query load similar to the measured one (below), try
+`KNOTREL_MAX_CONCURRENT_QUERIES=4`. The bound can reduce query throughput and
+add latency, so evaluate it on your own deployment before adopting it.
 
 `KNOTREL_MAX_CONCURRENT_QUERIES` (unset by default) bounds how many all-query
 requests run at once. These are `/v1/batch` and `/v1/operations` requests whose
@@ -467,28 +466,35 @@ operations are all queries.
   `knotrel_query_limiter_waiting` report the wait
   ([observability contract](observability-contract.md)).
 
-**Status: experimental, not recommended for the qualified load.** In the
-v1.2.0 qualification (Apple M3, 8 CPUs, `compact-bfs`, 100,000 nodes, the
-frozen block-Q procedure), `KNOTREL_MAX_CONCURRENT_QUERIES=4`:
-- **fails Q3 at 16 query clients**: 48.9 % of the no-load rate against the
-  50 % threshold, on a single observation with no interval. At 64 clients it
-  reaches 52.4 % and passes the 25 % threshold. The limit is tracked in
-  [#87](https://github.com/knotrel/knotrel/issues/87);
-- costs no regression against v1.1.0 at steady feeding (Q5, reported as the
-  option's cost).
+**Status: experimental.** Feeder catch-up under query load (criterion Q3:
+the feeder keeps at least 50 % of its no-load rate with 16 query clients and
+25 % with 64), measured on Apple M3, 8 CPUs, `compact-bfs`, 100,000 nodes,
+with the frozen block-Q procedure, one observation per configuration and no
+interval:
 
-An earlier estimate on a build before the faster queries passed Q3 with
-`K=4` ([B2 impact estimate](https://github.com/knotrel/knotrel-benchmarks/blob/main/results/v1.2.0-b2-estimate/REPORT.md));
-it does not describe 1.2.0. Consider the bound only if measurements on your
-own host show that the feeder cannot catch up under your query load. It trades
-query throughput and latency for CPU and lock time left to the feeder, and it
-has no effect in standalone mode or with fewer concurrent query clients than
-the bound. No value other than 4 was measured; start from about half the CPUs
-and measure on the target host.
+| Qualification | Unset, 16 / 64 clients | `K=4`, 16 / 64 clients |
+|---|---|---|
+| v1.3.0 (candidate `051afb7`) | 47.9 % / 43.9 %: **Q3 FAIL** at 16 clients, accepted by the maintainer | 53.9 % / 51.8 %: **Q3 PASS** |
+| v1.2.0 (candidate `96c0689`) | 60.2 % / 47.7 %: Q3 PASS | 48.9 % / 52.4 %: **Q3 FAIL** at 16 clients |
+
+Both configurations sit within a few points of the 50 % line, and the
+v1.3.0 report does not establish whether the change from v1.2.0 comes from the
+code (the feeder path moved to `knotrel-runtime`) or from run-to-run spread.
+In v1.3.0, Q1, Q2, Q4 and Q5 pass in both configurations; Q5 compares each
+with v1.2.0 in the same configuration, not the two configurations with each
+other. The limit is tracked in
+[#87](https://github.com/knotrel/knotrel/issues/87).
+
+The bound trades query throughput and latency for CPU and lock time left to
+the feeder, and it has no effect in standalone mode or with fewer concurrent
+query clients than the bound. No value other than 4 was measured; start from
+about half the CPUs and measure on the target host.
 
 Qualification results, with every class as measured:
+[v1.3.0 campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.3.0-qualification.html)
+and [release notes](releases/v1.3.0-release-notes.md#performance-qualification);
 [v1.2.0 campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.2.0-qualification.html)
-and the [v1.2.0 release notes](releases/v1.2.0-release-notes.md#performance-qualification).
+and [release notes](releases/v1.2.0-release-notes.md#performance-qualification).
 
 Once admitted, a job may complete after a client disconnects. A lost response or
 `unavailable` error leaves the mutation outcome uncertain. Mutations can be
@@ -870,7 +876,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_INSPECTION` | Exactly `true` or `false`; `true` enables the read-only [inspection routes](#inspection-opt-in) and keeps an ordered node index | `false` |
 | `KNOTREL_MAX_PENDING_JOBS` | ASCII decimal integer from 1 through Tokio's `Semaphore::MAX_PERMITS` | `32` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | ASCII decimal integer from 1 through 64; admission permits for feeder events, barriers and gaps, used in source-managed mode only | `4` |
-| `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Leave it unset for the qualified load (recommended); with `4` on 8 CPUs, Q3 failed at 16 clients in the v1.2.0 qualification. Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
+| `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Unset is recommended for most loads; for feeder catch-up under a query load like the measured one, try `4` and evaluate it on the deployment (in the v1.3.0 qualification, on 8 CPUs, Q3 failed unset at 16 clients and passed with `4`). Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
 | `KNOTREL_AUTH` | Experimental (new in 1.3). Exactly `none` or `gateway-identity`; `gateway-identity` authenticates every request from gateway-set identity headers ([authentication](#authentication-opt-in)). It does not relax the loopback rule of `KNOTREL_ADDR` | `none` |
 | `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3). Comma-separated IP addresses or CIDR ranges (such as `10.0.0.5,10.0.1.0/24,fd00::/8`); accepted only with `KNOTREL_AUTH=gateway-identity`. Requests from a connection whose peer address is not listed answer 401 | unset (no allowlist) |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |

@@ -288,15 +288,20 @@ recommended one, meets the thresholds
 ([release notes](docs/releases/v1.2.0-release-notes.md#performance-qualification),
 [campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.2.0-qualification.html),
 [performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md)).
-v1.3.0 was measured against v1.2.0 on its candidate `051afb7`; the
-maintainer decision on its qualification is **OPEN**. No deciding result is a
-regression, and the existing server workloads, the authentication overhead
-and the registry with 64 empty graphs pass. Feeder catch-up under query load
-in the default configuration fails Q3 at 16 clients (47.9 % against 50 %),
-while `KNOTREL_MAX_CONCURRENT_QUERIES=4` meets it; two HTTP batch results are
-unresolved and the lifecycle readiness result is inconclusive. Restoring a
-snapshot of 100 000 nodes reached ready more slowly than a full rebuild on
-three of four engines
+v1.3.0 was measured against v1.2.0 on its candidate `051afb7`, whose release
+code it ships: its qualification is **accepted with exceptions**. No deciding
+result is a regression, and the existing server workloads, the authentication
+overhead and the registry with 64 empty graphs pass. Feeder catch-up under
+query load in the default configuration fails Q3 at 16 clients (47.9 %
+against 50 %, accepted), while `KNOTREL_MAX_CONCURRENT_QUERIES=4` meets it
+(53.9 %): to catch up a backlog under a similar query load, try `4` and
+evaluate it on your deployment, since it can reduce query throughput. Two HTTP
+batch results are unresolved and the lifecycle readiness result is
+inconclusive, accepted with disclosure; their intervals leave open a relevant
+worsening. Hub 10k `events` stays unqualified. In the loopback test with
+100,000 nodes, reaching `ready` from a snapshot, including catching up the
+feeder's events, took 1.07 to 1.50 times a full rebuild on three of four
+engines
 ([release notes](docs/releases/v1.3.0-release-notes.md#performance-qualification),
 [campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.3.0-qualification.html)).
 
@@ -352,7 +357,7 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | `KNOTREL_MODE` | `standalone` | `standalone` or `source_managed` (alternative spelling `source-managed`); the latter requires an external feeder |
 | `KNOTREL_ENGINE` | `compact-bfs` | `compact-bfs`, experimental `ett` or `hdt` (or `cluster-forest`, since 1.1); see [Choosing an engine](docs/choosing-an-engine.md) |
 | `KNOTREL_MAX_PENDING_JOBS` | `32` | Positive limit on queued plus running graph jobs |
-| `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (new in 1.2): bounds how many all-query requests run at once, to leave CPU to a feeder catching up; the default (unset) is the recommended configuration ([bounded query concurrency](docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
+| `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (new in 1.2): bounds how many all-query requests run at once, to leave CPU to a feeder catching up; unset is recommended for most loads; for feeder catch-up under a query load like the measured one, try `4` and evaluate it on your deployment, since it can reduce query throughput ([bounded query concurrency](docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
 | `KNOTREL_AUTH` | `none` | Experimental (new in 1.3): `gateway-identity` authorizes every request from identity headers set by a trusted gateway ([authentication](docs/http-api.md#authentication-opt-in)); `KNOTREL_AUTH_TRUSTED_PEERS` optionally restricts the peers that may send them |
 | `KNOTREL_TENANT_MAX_GRAPHS` | `16` | Experimental (new in 1.3): graphs a tenant may own through [`/v1/graphs`](docs/http-api.md#graph-resources-experimental-new-in-13); see also `KNOTREL_TENANT_MAX_PENDING_JOBS` and `KNOTREL_TENANT_MAX_EXECUTING_JOBS` |
 | `KNOTREL_SNAPSHOT_DIR` | unset | Experimental (new in 1.3), source-managed mode only: enables `POST /v1/snapshots` and restore of the newest snapshot at startup ([snapshots](docs/http-api.md#snapshots-opt-in)) |
