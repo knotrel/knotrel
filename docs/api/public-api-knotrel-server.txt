@@ -227,6 +227,28 @@ pub knotrel_server::auth::Action::Read
 pub knotrel_server::auth::Action::TenantAdmin
 pub const fn knotrel_server::auth::Action::as_str(self) -> &'static str
 pub fn knotrel_server::auth::Action::parse(name: &str) -> core::option::Option<Self>
+#[non_exhaustive] pub enum knotrel_server::auth::AuditLevel
+impl core::clone::Clone for knotrel_server::auth::AuditLevel
+impl core::clone::TrivialClone for knotrel_server::auth::AuditLevel
+impl core::cmp::Eq for knotrel_server::auth::AuditLevel
+impl core::cmp::PartialEq for knotrel_server::auth::AuditLevel
+impl core::default::Default for knotrel_server::auth::AuditLevel
+impl core::fmt::Debug for knotrel_server::auth::AuditLevel
+impl core::hash::Hash for knotrel_server::auth::AuditLevel
+impl core::marker::Copy for knotrel_server::auth::AuditLevel
+impl core::marker::Freeze for knotrel_server::auth::AuditLevel
+impl core::marker::Send for knotrel_server::auth::AuditLevel
+impl core::marker::StructuralPartialEq for knotrel_server::auth::AuditLevel
+impl core::marker::Sync for knotrel_server::auth::AuditLevel
+impl core::marker::Unpin for knotrel_server::auth::AuditLevel
+impl core::marker::UnsafeUnpin for knotrel_server::auth::AuditLevel
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::AuditLevel
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::AuditLevel
+impl core::str::traits::FromStr for knotrel_server::auth::AuditLevel
+pub knotrel_server::auth::AuditLevel::All
+pub knotrel_server::auth::AuditLevel::Changes
+pub knotrel_server::auth::AuditLevel::Off
+pub const fn knotrel_server::auth::AuditLevel::as_str(self) -> &'static str
 pub struct knotrel_server::auth::Authentication { /* private fields */ }
 impl core::clone::Clone for knotrel_server::auth::Authentication
 impl core::default::Default for knotrel_server::auth::Authentication
@@ -238,16 +260,35 @@ impl core::marker::Unpin for knotrel_server::auth::Authentication
 impl core::marker::UnsafeUnpin for knotrel_server::auth::Authentication
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Authentication
 impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Authentication
+pub fn knotrel_server::auth::Authentication::audit(&self) -> knotrel_server::auth::AuditLevel
 pub fn knotrel_server::auth::Authentication::custom(authenticator: alloc::sync::Arc<dyn knotrel_server::auth::Authenticator>, authorizer: alloc::sync::Arc<dyn knotrel_server::auth::Authorizer>) -> Self
 pub fn knotrel_server::auth::Authentication::gateway(&self) -> core::option::Option<&knotrel_server::auth::GatewayIdentity>
 pub fn knotrel_server::auth::Authentication::gateway_identity(gateway: knotrel_server::auth::GatewayIdentity) -> Self
 pub fn knotrel_server::auth::Authentication::is_enabled(&self) -> bool
 pub fn knotrel_server::auth::Authentication::mode(&self) -> core::option::Option<&'static str>
 pub fn knotrel_server::auth::Authentication::none() -> Self
+pub fn knotrel_server::auth::Authentication::rate_limit(&self) -> core::option::Option<knotrel_server::auth::RateLimit>
+pub fn knotrel_server::auth::Authentication::with_audit(self, level: knotrel_server::auth::AuditLevel) -> core::result::Result<Self, knotrel_server::auth::ControlError>
+pub fn knotrel_server::auth::Authentication::with_rate_limit(self, limit: knotrel_server::auth::RateLimit) -> core::result::Result<Self, knotrel_server::auth::ControlError>
 pub trait knotrel_server::auth::Authenticator: core::marker::Send + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe + 'static
 pub fn knotrel_server::auth::Authenticator::authenticate(&self, request: &knotrel_server::auth::RequestHead<'_>) -> core::result::Result<knotrel_server::auth::Principal, knotrel_server::auth::Unauthenticated>
 pub trait knotrel_server::auth::Authorizer: core::marker::Send + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe + 'static
 pub fn knotrel_server::auth::Authorizer::authorize(&self, principal: &knotrel_server::auth::Principal, action: knotrel_server::auth::Action, resource: &knotrel_server::auth::Resource) -> core::result::Result<(), knotrel_server::auth::Forbidden>
+pub struct knotrel_server::auth::ControlError(_);
+impl core::clone::Clone for knotrel_server::auth::ControlError
+impl core::cmp::Eq for knotrel_server::auth::ControlError
+impl core::cmp::PartialEq for knotrel_server::auth::ControlError
+impl core::error::Error for knotrel_server::auth::ControlError
+impl core::fmt::Debug for knotrel_server::auth::ControlError
+impl core::fmt::Display for knotrel_server::auth::ControlError
+impl core::marker::Freeze for knotrel_server::auth::ControlError
+impl core::marker::Send for knotrel_server::auth::ControlError
+impl core::marker::StructuralPartialEq for knotrel_server::auth::ControlError
+impl core::marker::Sync for knotrel_server::auth::ControlError
+impl core::marker::Unpin for knotrel_server::auth::ControlError
+impl core::marker::UnsafeUnpin for knotrel_server::auth::ControlError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::ControlError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::ControlError
 pub struct knotrel_server::auth::Forbidden { /* private fields */ }
 impl core::clone::Clone for knotrel_server::auth::Forbidden
 impl core::cmp::Eq for knotrel_server::auth::Forbidden
@@ -336,6 +377,51 @@ pub fn knotrel_server::auth::Principal::tenant(&self) -> core::option::Option<&k
 pub fn knotrel_server::auth::Principal::with_role(self, role: knotrel_server::auth::Action) -> Self
 pub fn knotrel_server::auth::Principal::with_tenant(self, tenant: knotrel_server::auth::TenantId) -> Self
 pub const knotrel_server::auth::ROLES_HEADER: &str = "x-knotrel-auth-roles"
+pub struct knotrel_server::auth::RateLimit { /* private fields */ }
+impl core::clone::Clone for knotrel_server::auth::RateLimit
+impl core::clone::TrivialClone for knotrel_server::auth::RateLimit
+impl core::cmp::Eq for knotrel_server::auth::RateLimit
+impl core::cmp::PartialEq for knotrel_server::auth::RateLimit
+impl core::fmt::Debug for knotrel_server::auth::RateLimit
+impl core::hash::Hash for knotrel_server::auth::RateLimit
+impl core::marker::Copy for knotrel_server::auth::RateLimit
+impl core::marker::Freeze for knotrel_server::auth::RateLimit
+impl core::marker::Send for knotrel_server::auth::RateLimit
+impl core::marker::StructuralPartialEq for knotrel_server::auth::RateLimit
+impl core::marker::Sync for knotrel_server::auth::RateLimit
+impl core::marker::Unpin for knotrel_server::auth::RateLimit
+impl core::marker::UnsafeUnpin for knotrel_server::auth::RateLimit
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RateLimit
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RateLimit
+impl core::str::traits::FromStr for knotrel_server::auth::RateLimit
+pub const knotrel_server::auth::RateLimit::MAX_REQUESTS: u32 = 1_000_000
+pub const knotrel_server::auth::RateLimit::MAX_TRACKED_IDENTITIES: usize = 10_000
+pub fn knotrel_server::auth::RateLimit::burst(&self) -> u32
+pub fn knotrel_server::auth::RateLimit::per_minute(requests: u32) -> core::result::Result<Self, knotrel_server::auth::ControlError>
+pub fn knotrel_server::auth::RateLimit::per_second(requests: u32) -> core::result::Result<Self, knotrel_server::auth::ControlError>
+pub fn knotrel_server::auth::RateLimit::period(&self) -> knotrel_server::auth::RatePeriod
+pub fn knotrel_server::auth::RateLimit::requests(&self) -> u32
+pub fn knotrel_server::auth::RateLimit::with_burst(self, burst: u32) -> core::result::Result<Self, knotrel_server::auth::ControlError>
+#[non_exhaustive] pub enum knotrel_server::auth::RatePeriod
+impl core::clone::Clone for knotrel_server::auth::RatePeriod
+impl core::clone::TrivialClone for knotrel_server::auth::RatePeriod
+impl core::cmp::Eq for knotrel_server::auth::RatePeriod
+impl core::cmp::PartialEq for knotrel_server::auth::RatePeriod
+impl core::fmt::Debug for knotrel_server::auth::RatePeriod
+impl core::hash::Hash for knotrel_server::auth::RatePeriod
+impl core::marker::Copy for knotrel_server::auth::RatePeriod
+impl core::marker::Freeze for knotrel_server::auth::RatePeriod
+impl core::marker::Send for knotrel_server::auth::RatePeriod
+impl core::marker::StructuralPartialEq for knotrel_server::auth::RatePeriod
+impl core::marker::Sync for knotrel_server::auth::RatePeriod
+impl core::marker::Unpin for knotrel_server::auth::RatePeriod
+impl core::marker::UnsafeUnpin for knotrel_server::auth::RatePeriod
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RatePeriod
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RatePeriod
+pub knotrel_server::auth::RatePeriod::Minute
+pub knotrel_server::auth::RatePeriod::Second
+pub const fn knotrel_server::auth::RatePeriod::as_str(self) -> &'static str
+pub const fn knotrel_server::auth::RatePeriod::duration(self) -> core::time::Duration
 pub struct knotrel_server::auth::RequestHead<'a> { /* private fields */ }
 impl<'a> core::marker::Freeze for knotrel_server::auth::RequestHead<'a>
 impl<'a> core::marker::Send for knotrel_server::auth::RequestHead<'a>

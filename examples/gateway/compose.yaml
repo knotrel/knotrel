@@ -34,6 +34,12 @@ services:
       KNOTREL_INSPECTION: 'true'
       KNOTREL_METRICS_ENABLED: 'true'
       KNOTREL_AUTH: ${KNOTREL_EXAMPLE_AUTH:-gateway-identity}
+      # A request budget per identity and audit events for changes and
+      # refusals (new in 1.4); both need gateway-identity.
+      KNOTREL_RATE_LIMIT: ${KNOTREL_EXAMPLE_RATE_LIMIT:-6000/min}
+      KNOTREL_AUDIT: ${KNOTREL_EXAMPLE_AUDIT:-changes}
+      # JSON lines, so a log pipeline can route the knotrel::audit target.
+      LOG_FORMAT: json
     ports:
       # The gateway's listener, published from this shared namespace.
       - '127.0.0.1:8443:8443'

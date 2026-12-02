@@ -5,7 +5,9 @@
 //! no authentication or authorization: serve it only to trusted local clients.
 //! The optional [`auth`] extension (experimental, new in 1.3) authenticates
 //! requests from a gateway-verified identity; it does not make untrusted
-//! exposure supported. The experimental graph resource routes (`/v1/graphs`,
+//! exposure supported. With it, rate limits per identity and audit output
+//! (experimental, new in 1.4) can be enabled ([`auth::RateLimit`],
+//! [`auth::AuditLevel`]). The experimental graph resource routes (`/v1/graphs`,
 //! new in 1.3) create and manage further graphs owned by the caller's tenant;
 //! the other routes keep acting on the default graph. The standalone
 //! executable binds to loopback unless explicitly configured otherwise.
@@ -103,6 +105,7 @@
 //! for wire formats and batch semantics. That page tracks development on `main`;
 //! use the corresponding release tag when consulting a published version.
 
+mod abuse;
 mod api;
 pub mod auth;
 mod configuration;
@@ -384,9 +387,22 @@ fn build_router_from_service(
             lifecycle::shutdown_gate,
         ));
     if let Some(checks) = config.authentication().checks() {
+        if let Some(limit) = config.authentication().rate_limit() {
+            // Inside authentication (it needs the identity), outside the gate,
+            // timeout and handlers: throttled before the body and admission.
+            router = router.layer(middleware::from_fn_with_state(
+                std::sync::Arc::new(abuse::RateLimiter::new(limit)),
+                abuse::rate_limit,
+            ));
+        }
         // Outside the gate, timeout and handlers: identity is checked from the
         // headers alone, before any body is read and before admission.
         router = router.layer(middleware::from_fn_with_state(checks, auth::middleware));
+        let audit = config.authentication().audit();
+        if audit != auth::AuditLevel::Off {
+            // Outside authentication, so 401 responses are audited too.
+            router = router.layer(middleware::from_fn_with_state(audit, abuse::audit));
+        }
     }
     if let Some(metrics) = metrics {
         // Outside the gate and timeout, so their rejections are counted.

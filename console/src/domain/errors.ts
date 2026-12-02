@@ -49,6 +49,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   out_of_order_sequence: 'A feeder delivery sequence arrived out of order.',
   payload_too_large: 'The request body exceeded the server limit.',
   precondition_failed: 'The replacement precondition (If-Match) did not match.',
+  rate_limited:
+    'The request rate limit of this identity (KNOTREL_RATE_LIMIT) was reached; nothing was done. Retry after the time the server indicated.',
   request_timeout:
     'The server time limit expired. The effect is unknown: an admitted worker may still apply the change.',
   self_loop: 'Self-loops are not allowed: source and target must differ.',

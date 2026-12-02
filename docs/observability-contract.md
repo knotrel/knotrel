@@ -1435,14 +1435,15 @@ named `request`:
 | Field | Meaning |
 | --- | --- |
 | `request_id` | Unique within the process, increasing from 1. Not sent to clients and not a metric label; combine with `instance_id` (the `X-Knotrel-Instance-Id` response header and `/v1/info`) to correlate across processes. |
-| `method`, `route` | HTTP method and registered path, or `unmatched`. |
+| `method`, `route` | HTTP method and the route template the router matched (`/v1/nodes/{node}`, never the path with its parameters; since 1.4), or `unmatched`. |
 | `generation`, `state_version`, `sync_status` | Recorded by `api::inject_metadata_headers` when the response carries metadata: the same values as the response headers. Absent on requests that fail before metadata exists. |
 
 Exactly one line ends each request: `handled request` (`uri`, `status`,
 `latency_us`) at `info`, or `probe` at `trace` for `/health`, `/ready` and
 `/metrics`, or `request cancelled before response` (`latency_us`) at `info` if
-the request future is dropped first. Unregistered paths are logged
-sanitized.
+the request future is dropped first. `uri` is the route template for a
+registered route and the sanitized path for an unregistered one. The query
+string is never logged.
 
 **Workers.** `Service::run`, `Service::execute_feeder_worker` and
 `Service::import` capture the request span and enter it on the blocking
@@ -1468,8 +1469,24 @@ event bodies), feeder session IDs, error messages that quote caller input,
 and panic payloads. Caller-supplied identifiers that operators need
 (`source_id`, source positions, the gap `reason`, unregistered paths) are
 sanitized by `logging::sanitize`: control characters are escaped and the
-value is cut to 64 characters followed by `…`. Credentials do not exist in
-the protocol; if added later they must not be logged.
+value is cut to 64 characters followed by `…`. Knotrel holds no credentials;
+with gateway identity (new in 1.3) no identity header value is logged, and the
+verified subject and tenant appear only in audit events, when enabled.
+
+**Audit events (experimental, new in 1.4).** With `KNOTREL_AUDIT=changes` or
+`all` (requires `KNOTREL_AUTH=gateway-identity`), the middleware
+`abuse::audit` writes one event per selected request on the target
+**`knotrel::audit`** at level `info`, message `audit`, when the response is
+produced or the request is dropped. Fields: `identity` (`verified` or
+`unauthenticated`), `outcome` (`allowed`, `unauthenticated`, `forbidden`,
+`rate_limited`), `status`, `method`, `route`, `action`, `graph`,
+`graph_tenant`, `actor`, `actor_tenant` (only with `identity=verified`),
+`reason`, `request_id`, `latency_us`; absent values are omitted. The event
+inherits the request span. Selection, the field meanings and what is never
+recorded are specified in
+[audit output](http-api.md#audit-output). Rate-limit refusals also write a
+`request refused: rate limited` line (`warn`, fields `action`, `reason`)
+without the identity.
 
 **Cost.** With no subscriber or a filter above `info`, spans and events are
 disabled and allocate nothing. At the default `info` filter each API request
@@ -1486,6 +1503,11 @@ fields, the import publication and rejection lines, warn level on
 desynchronization, sanitized positions, reasons and paths, and that the
 session ID, node IDs and raw multi-line caller text never appear. Unit tests
 in `src/logging.rs` cover sanitization and transition detection.
+[`tests/abuse_logs.rs`](../crates/knotrel-server/tests/abuse_logs.rs) covers
+the audit events of every outcome and level, and that markers sent in bodies,
+headers (`Authorization`, `Cookie`, reserved and unknown headers), path
+parameters and query strings appear in no log line and no refusal, and the
+verified subject and tenant only in audit events.
 
 
 ## 18. M6.5 qualification: overhead and series count

@@ -142,6 +142,7 @@ pub(crate) enum ErrorCode {
     OutOfOrderSequence,
     PayloadTooLarge,
     PreconditionFailed,
+    RateLimited,
     RequestTimeout,
     SelfLoop,
     SequenceExhausted,
@@ -168,7 +169,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 57] = [
+    pub(crate) const ALL: [Self; 58] = [
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
@@ -204,6 +205,7 @@ impl ErrorCode {
         Self::OutOfOrderSequence,
         Self::PayloadTooLarge,
         Self::PreconditionFailed,
+        Self::RateLimited,
         Self::RequestTimeout,
         Self::SelfLoop,
         Self::SequenceExhausted,
@@ -265,6 +267,7 @@ impl ErrorCode {
             Self::OutOfOrderSequence => "out_of_order_sequence",
             Self::PayloadTooLarge => "payload_too_large",
             Self::PreconditionFailed => "precondition_failed",
+            Self::RateLimited => "rate_limited",
             Self::RequestTimeout => "request_timeout",
             Self::SelfLoop => "self_loop",
             Self::SequenceExhausted => "sequence_exhausted",
@@ -1195,17 +1198,20 @@ pub(crate) fn check_json_content_type(headers: &HeaderMap) -> Option<Response> {
 /// instead, so every request leaves exactly one completion or cancellation
 /// line. Unregistered paths are logged sanitized (escaped, truncated).
 pub(crate) async fn logging_middleware(
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     use tracing::Instrument;
 
     let method = request.method().clone();
     let path = request.uri().path();
-    let route = Route::ALL
-        .into_iter()
-        .map(Route::as_str)
-        .find(|route| *route == path);
+    // The route template the router matched (a cheap shared string), so a
+    // path parameter (a node or graph ID) never reaches the log.
+    let matched = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .cloned();
+    let route: Option<&str> = matched.as_ref().map(axum::extract::MatchedPath::as_str);
     // Unknown paths are copied (the request is moved into the handler) and
     // only then sanitized, so raw caller text never reaches the log.
     let unmatched: Option<String> = match route {
@@ -1217,6 +1223,9 @@ pub(crate) async fn logging_middleware(
         || crate::lifecycle::is_metrics_scrape(&request);
     let route_label = route.unwrap_or("unmatched");
     let request_id = crate::logging::next_request_id();
+    request
+        .extensions_mut()
+        .insert(crate::logging::RequestId(request_id));
     let span = if probe {
         tracing::trace_span!(
             crate::logging::REQUEST_SPAN,
@@ -1958,6 +1967,27 @@ pub(crate) struct InfoBody {
     /// Serialized only when an authentication extension is enabled.
     #[serde(skip_serializing_if = "Option::is_none")]
     authentication: Option<&'static str>,
+    /// Serialized only when a rate limit is configured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_limit: Option<RateLimitInfo>,
+}
+
+/// The `rate_limit` member of `GET /v1/info`.
+#[derive(Serialize)]
+pub(crate) struct RateLimitInfo {
+    requests: u32,
+    per: &'static str,
+    burst: u32,
+}
+
+impl From<crate::auth::RateLimit> for RateLimitInfo {
+    fn from(limit: crate::auth::RateLimit) -> Self {
+        Self {
+            requests: limit.requests(),
+            per: limit.period().as_str(),
+            burst: limit.burst(),
+        }
+    }
 }
 
 /// Returns startup metadata without taking the graph lock or a worker permit.
@@ -1967,7 +1997,11 @@ pub(crate) async fn info(
 ) -> Json<InfoBody> {
     Json(InfoBody {
         info: service.info(),
-        authentication: grant.map(|grant| grant.mode()),
+        authentication: grant.as_ref().map(|grant| grant.mode()),
+        rate_limit: grant
+            .as_ref()
+            .and_then(|grant| grant.rate_limit())
+            .map(RateLimitInfo::from),
     })
 }
 
@@ -2829,6 +2863,7 @@ mod tests {
                 "out_of_order_sequence",
                 "payload_too_large",
                 "precondition_failed",
+                "rate_limited",
                 "request_timeout",
                 "self_loop",
                 "sequence_exhausted",

@@ -158,6 +158,39 @@ export interface ServerInfo {
    * when none is enabled.
    */
   authentication: 'gateway-identity' | 'custom' | undefined;
+  /**
+   * Rate limit per authenticated identity (new in 1.4); `undefined` when none
+   * is configured.
+   */
+  rateLimit: RateLimitInfo | undefined;
+}
+
+/** The `rate_limit` member of `GET /v1/info`. */
+export interface RateLimitInfo {
+  /** Requests refilled per period, as an exact decimal string. */
+  requests: string;
+  /** Refill period. */
+  per: 'second' | 'minute';
+  /** Bucket size, as an exact decimal string. */
+  burst: string;
+}
+
+const MAX_RATE = 1_000_000n;
+
+function decodeRateLimit(value: JsonValue, path: string): RateLimitInfo {
+  const body = object(value, path);
+  const positive = (key: string): string => {
+    const text = unsigned(body[key], `${path}.${key}`, MAX_RATE);
+    if (text === '0') {
+      fail(`${path}.${key}`, 'must be at least 1');
+    }
+    return text;
+  };
+  return {
+    requests: positive('requests'),
+    per: oneOf(['second', 'minute'] as const, body.per, `${path}.per`),
+    burst: positive('burst'),
+  };
 }
 
 /** Decodes the effective configuration. */
@@ -187,6 +220,7 @@ export function decodeInfo(value: JsonValue): ServerInfo {
     authentication: optional(body, 'authentication', 'info', (v, p) =>
       oneOf(['gateway-identity', 'custom'] as const, v, p),
     ),
+    rateLimit: optional(body, 'rate_limit', 'info', decodeRateLimit),
   };
 }
 
