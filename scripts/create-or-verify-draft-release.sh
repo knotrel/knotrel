@@ -187,7 +187,7 @@ if [[ "$RELEASE_EXISTS" -eq 0 ]]; then
         release create "$TAG_NAME"
         --verify-tag
         --target "$CANDIDATE_SHA"
-        --title "Knotrel $TAG_NAME Preview"
+        --title "Knotrel $VERSION"
         --draft
     )
     if [[ "$PRERELEASE" == "true" ]]; then
