@@ -333,6 +333,12 @@ server.
 
 The PostgreSQL reference feeder (`integrations/postgres-feeder`) and other
 examples are examples: their code, configuration and output carry no
-stability promise. Persistent formats do not exist (Knotrel keeps no state on
-disk). Performance is not part of compatibility; it is reported per release in
+stability promise. On-disk formats (the snapshot format of 1.3 and, planned
+for 1.4.0, the log, checkpoint, catalog and backup formats) are versioned
+files outside the API compatibility rules above: a reader refuses a version it
+does not know. Which versions a release reads, when it may write a newer one
+and how an operator rolls back are decided in
+[ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md); the
+supported version matrix is added here with its implementation. Performance
+is not part of compatibility; it is reported per release in
 [performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md).
