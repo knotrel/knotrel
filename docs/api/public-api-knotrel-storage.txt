@@ -27,6 +27,7 @@ pub knotrel_storage::CorruptKind::InvalidValue
 pub knotrel_storage::CorruptKind::LengthMismatch
 pub knotrel_storage::CorruptKind::NonCanonicalEdge
 pub knotrel_storage::CorruptKind::OutOfOrder
+pub knotrel_storage::CorruptKind::PositionGap
 pub knotrel_storage::CorruptKind::Truncated
 pub knotrel_storage::CorruptKind::UnknownEndpoint
 pub knotrel_storage::CorruptKind::UnknownFlags
@@ -203,6 +204,7 @@ pub knotrel_storage::IoOp::Remove
 pub knotrel_storage::IoOp::Rename
 pub knotrel_storage::IoOp::Sync
 pub knotrel_storage::IoOp::SyncDir
+pub knotrel_storage::IoOp::Truncate
 pub knotrel_storage::IoOp::Write
 pub enum knotrel_storage::Limit
 impl core::clone::Clone for knotrel_storage::Limit
@@ -233,6 +235,7 @@ impl core::marker::UnsafeUnpin for knotrel_storage::LocalStore
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStore
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStore
 impl knotrel_storage::SnapshotStore for knotrel_storage::LocalStore
+impl knotrel_storage::checkpoint::CheckpointStore for knotrel_storage::LocalStore
 pub fn knotrel_storage::LocalStore::dir(&self) -> &std::path::Path
 pub fn knotrel_storage::LocalStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::LocalStoreOptions) -> core::result::Result<Self, knotrel_storage::StoreError>
 pub fn knotrel_storage::LocalStore::options(&self) -> &knotrel_storage::LocalStoreOptions
@@ -396,6 +399,9 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::StoreError
 pub knotrel_storage::StoreError::Cancelled
 pub knotrel_storage::StoreError::Corrupt(knotrel_storage::CorruptKind)
 pub knotrel_storage::StoreError::Corrupt::0: knotrel_storage::CorruptKind
+pub knotrel_storage::StoreError::GraphMismatch { expected, found }
+pub knotrel_storage::StoreError::GraphMismatch::expected: alloc::string::String
+pub knotrel_storage::StoreError::GraphMismatch::found: alloc::string::String
 pub knotrel_storage::StoreError::InvalidImage(alloc::string::String)
 pub knotrel_storage::StoreError::InvalidImage::0: alloc::string::String
 pub knotrel_storage::StoreError::Io { op, kind }
@@ -406,10 +412,561 @@ pub knotrel_storage::StoreError::LimitExceeded::found: u64
 pub knotrel_storage::StoreError::LimitExceeded::limit: u64
 pub knotrel_storage::StoreError::LimitExceeded::what: knotrel_storage::Limit
 pub knotrel_storage::StoreError::Locked
+pub knotrel_storage::StoreError::NotACheckpoint
 pub knotrel_storage::StoreError::NotFound
 pub knotrel_storage::StoreError::Rejected(alloc::string::String)
 pub knotrel_storage::StoreError::Rejected::0: alloc::string::String
 pub knotrel_storage::StoreError::UnsupportedVersion { found }
 pub knotrel_storage::StoreError::UnsupportedVersion::found: u16
+pub mod knotrel_storage::catalog
+pub const knotrel_storage::catalog::CATALOG_FORMAT_VERSION: u16 = 1u16
+pub const knotrel_storage::catalog::CREATION_WINDOW_MS: u64 = 86_400_000u64
+pub struct knotrel_storage::catalog::Catalog { /* private fields */ }
+impl core::clone::Clone for knotrel_storage::catalog::Catalog
+impl core::cmp::Eq for knotrel_storage::catalog::Catalog
+impl core::cmp::PartialEq for knotrel_storage::catalog::Catalog
+impl core::default::Default for knotrel_storage::catalog::Catalog
+impl core::fmt::Debug for knotrel_storage::catalog::Catalog
+impl core::marker::Freeze for knotrel_storage::catalog::Catalog
+impl core::marker::Send for knotrel_storage::catalog::Catalog
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::Catalog
+impl core::marker::Sync for knotrel_storage::catalog::Catalog
+impl core::marker::Unpin for knotrel_storage::catalog::Catalog
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::Catalog
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::Catalog
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::Catalog
+pub fn knotrel_storage::catalog::Catalog::create_graph(&mut self, graph: knotrel_storage::catalog::CatalogGraph, creation: core::option::Option<knotrel_storage::catalog::CreationEntry>, now_ms: u64) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::Catalog::creations(&self) -> &[knotrel_storage::catalog::CreationEntry]
+pub fn knotrel_storage::catalog::Catalog::decide_creation(&self, tenant_id: core::option::Option<&str>, key: &str, request_digest: &[u8], now_ms: u64) -> knotrel_storage::catalog::CreationDecision
+pub fn knotrel_storage::catalog::Catalog::expire_creations(&mut self, now_ms: u64) -> usize
+pub fn knotrel_storage::catalog::Catalog::from_parts(graphs: impl core::iter::traits::collect::IntoIterator<Item = knotrel_storage::catalog::CatalogGraph>, creations: impl core::iter::traits::collect::IntoIterator<Item = knotrel_storage::catalog::CreationEntry>) -> core::result::Result<Self, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::Catalog::graph(&self, graph_id: &str) -> core::option::Option<&knotrel_storage::catalog::CatalogGraph>
+pub fn knotrel_storage::catalog::Catalog::graphs(&self) -> impl core::iter::traits::iterator::Iterator<Item = &knotrel_storage::catalog::CatalogGraph>
+pub fn knotrel_storage::catalog::Catalog::is_empty(&self) -> bool
+pub fn knotrel_storage::catalog::Catalog::len(&self) -> usize
+pub fn knotrel_storage::catalog::Catalog::mark_deleting(&mut self, graph_id: &str) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::Catalog::new() -> Self
+pub fn knotrel_storage::catalog::Catalog::remove_graph(&mut self, graph_id: &str) -> core::result::Result<knotrel_storage::catalog::CatalogGraph, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::Catalog::update_graph(&mut self, graph: knotrel_storage::catalog::CatalogGraph) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
+pub enum knotrel_storage::catalog::CatalogError
+impl core::clone::Clone for knotrel_storage::catalog::CatalogError
+impl core::cmp::Eq for knotrel_storage::catalog::CatalogError
+impl core::cmp::PartialEq for knotrel_storage::catalog::CatalogError
+impl core::error::Error for knotrel_storage::catalog::CatalogError
+impl core::fmt::Debug for knotrel_storage::catalog::CatalogError
+impl core::fmt::Display for knotrel_storage::catalog::CatalogError
+impl core::marker::Freeze for knotrel_storage::catalog::CatalogError
+impl core::marker::Send for knotrel_storage::catalog::CatalogError
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CatalogError
+impl core::marker::Sync for knotrel_storage::catalog::CatalogError
+impl core::marker::Unpin for knotrel_storage::catalog::CatalogError
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CatalogError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CatalogError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CatalogError
+pub knotrel_storage::catalog::CatalogError::Corrupt(knotrel_storage::CorruptKind)
+pub knotrel_storage::catalog::CatalogError::Corrupt::0: knotrel_storage::CorruptKind
+pub knotrel_storage::catalog::CatalogError::CreationRefused(knotrel_storage::catalog::CreationDecision)
+pub knotrel_storage::catalog::CatalogError::CreationRefused::0: knotrel_storage::catalog::CreationDecision
+pub knotrel_storage::catalog::CatalogError::DuplicateGraph(alloc::string::String)
+pub knotrel_storage::catalog::CatalogError::DuplicateGraph::0: alloc::string::String
+pub knotrel_storage::catalog::CatalogError::GraphDeleting(alloc::string::String)
+pub knotrel_storage::catalog::CatalogError::GraphDeleting::0: alloc::string::String
+pub knotrel_storage::catalog::CatalogError::Invalid(alloc::string::String)
+pub knotrel_storage::catalog::CatalogError::Invalid::0: alloc::string::String
+pub knotrel_storage::catalog::CatalogError::Io { op, kind }
+pub knotrel_storage::catalog::CatalogError::Io::kind: core::io::error::ErrorKind
+pub knotrel_storage::catalog::CatalogError::Io::op: knotrel_storage::IoOp
+pub knotrel_storage::catalog::CatalogError::LimitExceeded { limit, found }
+pub knotrel_storage::catalog::CatalogError::LimitExceeded::found: u64
+pub knotrel_storage::catalog::CatalogError::LimitExceeded::limit: u64
+pub knotrel_storage::catalog::CatalogError::Locked
+pub knotrel_storage::catalog::CatalogError::UnknownGraph(alloc::string::String)
+pub knotrel_storage::catalog::CatalogError::UnknownGraph::0: alloc::string::String
+pub knotrel_storage::catalog::CatalogError::UnsupportedVersion { found }
+pub knotrel_storage::catalog::CatalogError::UnsupportedVersion::found: u16
+pub struct knotrel_storage::catalog::CatalogGraph
+impl core::clone::Clone for knotrel_storage::catalog::CatalogGraph
+impl core::cmp::Eq for knotrel_storage::catalog::CatalogGraph
+impl core::cmp::PartialEq for knotrel_storage::catalog::CatalogGraph
+impl core::default::Default for knotrel_storage::catalog::CatalogGraph
+impl core::fmt::Debug for knotrel_storage::catalog::CatalogGraph
+impl core::hash::Hash for knotrel_storage::catalog::CatalogGraph
+impl core::marker::Freeze for knotrel_storage::catalog::CatalogGraph
+impl core::marker::Send for knotrel_storage::catalog::CatalogGraph
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CatalogGraph
+impl core::marker::Sync for knotrel_storage::catalog::CatalogGraph
+impl core::marker::Unpin for knotrel_storage::catalog::CatalogGraph
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CatalogGraph
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CatalogGraph
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CatalogGraph
+pub knotrel_storage::catalog::CatalogGraph::authority: alloc::string::String
+pub knotrel_storage::catalog::CatalogGraph::created_at_ms: u64
+pub knotrel_storage::catalog::CatalogGraph::description: core::option::Option<alloc::string::String>
+pub knotrel_storage::catalog::CatalogGraph::engine: alloc::string::String
+pub knotrel_storage::catalog::CatalogGraph::environment: core::option::Option<alloc::string::String>
+pub knotrel_storage::catalog::CatalogGraph::graph_id: alloc::string::String
+pub knotrel_storage::catalog::CatalogGraph::lifecycle: knotrel_storage::catalog::GraphLifecycle
+pub knotrel_storage::catalog::CatalogGraph::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
+pub knotrel_storage::catalog::CatalogGraph::name: core::option::Option<alloc::string::String>
+pub knotrel_storage::catalog::CatalogGraph::persistence: alloc::string::String
+pub knotrel_storage::catalog::CatalogGraph::residency: alloc::string::String
+pub knotrel_storage::catalog::CatalogGraph::revision: u64
+pub knotrel_storage::catalog::CatalogGraph::tenant_id: core::option::Option<alloc::string::String>
+pub fn knotrel_storage::catalog::CatalogGraph::validate(&self) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
+pub trait knotrel_storage::catalog::CatalogStore: core::marker::Send + core::marker::Sync + core::fmt::Debug
+pub fn knotrel_storage::catalog::CatalogStore::load(&self) -> core::result::Result<knotrel_storage::catalog::Catalog, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::CatalogStore::publish(&self, catalog: &knotrel_storage::catalog::Catalog) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
+pub enum knotrel_storage::catalog::CreationDecision
+impl core::clone::Clone for knotrel_storage::catalog::CreationDecision
+impl core::cmp::Eq for knotrel_storage::catalog::CreationDecision
+impl core::cmp::PartialEq for knotrel_storage::catalog::CreationDecision
+impl core::fmt::Debug for knotrel_storage::catalog::CreationDecision
+impl core::marker::Freeze for knotrel_storage::catalog::CreationDecision
+impl core::marker::Send for knotrel_storage::catalog::CreationDecision
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CreationDecision
+impl core::marker::Sync for knotrel_storage::catalog::CreationDecision
+impl core::marker::Unpin for knotrel_storage::catalog::CreationDecision
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CreationDecision
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CreationDecision
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CreationDecision
+pub knotrel_storage::catalog::CreationDecision::Deleted { graph_id }
+pub knotrel_storage::catalog::CreationDecision::Deleted::graph_id: alloc::string::String
+pub knotrel_storage::catalog::CreationDecision::New
+pub knotrel_storage::catalog::CreationDecision::Replay { graph_id }
+pub knotrel_storage::catalog::CreationDecision::Replay::graph_id: alloc::string::String
+pub knotrel_storage::catalog::CreationDecision::Reused { graph_id }
+pub knotrel_storage::catalog::CreationDecision::Reused::graph_id: alloc::string::String
+pub knotrel_storage::catalog::CreationDecision::WindowFull
+pub struct knotrel_storage::catalog::CreationEntry
+impl core::clone::Clone for knotrel_storage::catalog::CreationEntry
+impl core::cmp::Eq for knotrel_storage::catalog::CreationEntry
+impl core::cmp::PartialEq for knotrel_storage::catalog::CreationEntry
+impl core::default::Default for knotrel_storage::catalog::CreationEntry
+impl core::fmt::Debug for knotrel_storage::catalog::CreationEntry
+impl core::hash::Hash for knotrel_storage::catalog::CreationEntry
+impl core::marker::Freeze for knotrel_storage::catalog::CreationEntry
+impl core::marker::Send for knotrel_storage::catalog::CreationEntry
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CreationEntry
+impl core::marker::Sync for knotrel_storage::catalog::CreationEntry
+impl core::marker::Unpin for knotrel_storage::catalog::CreationEntry
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CreationEntry
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CreationEntry
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CreationEntry
+pub knotrel_storage::catalog::CreationEntry::created_at_ms: u64
+pub knotrel_storage::catalog::CreationEntry::graph_id: alloc::string::String
+pub fn knotrel_storage::catalog::CreationEntry::is_live(&self, now_ms: u64) -> bool
+pub knotrel_storage::catalog::CreationEntry::key: alloc::string::String
+pub knotrel_storage::catalog::CreationEntry::request_digest: alloc::vec::Vec<u8>
+pub knotrel_storage::catalog::CreationEntry::tenant_id: core::option::Option<alloc::string::String>
+pub fn knotrel_storage::catalog::CreationEntry::validate(&self) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
+pub const knotrel_storage::catalog::DEFAULT_MAX_CATALOG_GRAPHS: u64 = 10_000u64
+pub enum knotrel_storage::catalog::GraphLifecycle
+impl core::clone::Clone for knotrel_storage::catalog::GraphLifecycle
+impl core::clone::TrivialClone for knotrel_storage::catalog::GraphLifecycle
+impl core::cmp::Eq for knotrel_storage::catalog::GraphLifecycle
+impl core::cmp::PartialEq for knotrel_storage::catalog::GraphLifecycle
+impl core::default::Default for knotrel_storage::catalog::GraphLifecycle
+impl core::fmt::Debug for knotrel_storage::catalog::GraphLifecycle
+impl core::hash::Hash for knotrel_storage::catalog::GraphLifecycle
+impl core::marker::Copy for knotrel_storage::catalog::GraphLifecycle
+impl core::marker::Freeze for knotrel_storage::catalog::GraphLifecycle
+impl core::marker::Send for knotrel_storage::catalog::GraphLifecycle
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::GraphLifecycle
+impl core::marker::Sync for knotrel_storage::catalog::GraphLifecycle
+impl core::marker::Unpin for knotrel_storage::catalog::GraphLifecycle
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::GraphLifecycle
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::GraphLifecycle
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::GraphLifecycle
+pub knotrel_storage::catalog::GraphLifecycle::Active
+pub knotrel_storage::catalog::GraphLifecycle::Deleting
+pub struct knotrel_storage::catalog::LocalCatalogOptions
+impl core::clone::Clone for knotrel_storage::catalog::LocalCatalogOptions
+impl core::clone::TrivialClone for knotrel_storage::catalog::LocalCatalogOptions
+impl core::cmp::Eq for knotrel_storage::catalog::LocalCatalogOptions
+impl core::cmp::PartialEq for knotrel_storage::catalog::LocalCatalogOptions
+impl core::default::Default for knotrel_storage::catalog::LocalCatalogOptions
+impl core::fmt::Debug for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Copy for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Freeze for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Send for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Sync for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Unpin for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::LocalCatalogOptions
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::LocalCatalogOptions
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogOptions
+pub knotrel_storage::catalog::LocalCatalogOptions::max_graphs: u64
+pub struct knotrel_storage::catalog::LocalCatalogStore { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::catalog::LocalCatalogStore
+impl !core::marker::Freeze for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::Send for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::Sync for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::Unpin for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::LocalCatalogStore
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::LocalCatalogStore
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogStore
+impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::LocalCatalogStore
+pub fn knotrel_storage::catalog::LocalCatalogStore::dir(&self) -> &std::path::Path
+pub fn knotrel_storage::catalog::LocalCatalogStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::catalog::LocalCatalogOptions) -> core::result::Result<Self, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::LocalCatalogStore::options(&self) -> &knotrel_storage::catalog::LocalCatalogOptions
+pub const knotrel_storage::catalog::MAX_CATALOG_BYTES: u64 = 67_108_864u64
+pub const knotrel_storage::catalog::MAX_CREATION_ENTRIES_PER_TENANT: usize = 256usize
+pub const knotrel_storage::catalog::MAX_CREATION_KEY_BYTES: usize = 256usize
+pub struct knotrel_storage::catalog::MemoryCatalogStore { /* private fields */ }
+impl core::default::Default for knotrel_storage::catalog::MemoryCatalogStore
+impl core::fmt::Debug for knotrel_storage::catalog::MemoryCatalogStore
+impl !core::marker::Freeze for knotrel_storage::catalog::MemoryCatalogStore
+impl core::marker::Send for knotrel_storage::catalog::MemoryCatalogStore
+impl core::marker::Sync for knotrel_storage::catalog::MemoryCatalogStore
+impl core::marker::Unpin for knotrel_storage::catalog::MemoryCatalogStore
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::MemoryCatalogStore
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::MemoryCatalogStore
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::MemoryCatalogStore
+impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::MemoryCatalogStore
+pub fn knotrel_storage::catalog::MemoryCatalogStore::fail_next_publish(&self, kind: core::io::error::ErrorKind)
+pub fn knotrel_storage::catalog::MemoryCatalogStore::new() -> Self
+pub fn knotrel_storage::catalog::MemoryCatalogStore::publications(&self) -> u64
+pub fn knotrel_storage::catalog::decode_catalog(bytes: &[u8], max_graphs: u64) -> core::result::Result<knotrel_storage::catalog::Catalog, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::encode_catalog(catalog: &knotrel_storage::catalog::Catalog) -> alloc::vec::Vec<u8>
+pub mod knotrel_storage::checkpoint
+pub const knotrel_storage::checkpoint::CHECKPOINT_FORMAT_VERSION: u16 = 2u16
+pub struct knotrel_storage::checkpoint::CheckpointInfo
+impl core::clone::Clone for knotrel_storage::checkpoint::CheckpointInfo
+impl core::cmp::Eq for knotrel_storage::checkpoint::CheckpointInfo
+impl core::cmp::PartialEq for knotrel_storage::checkpoint::CheckpointInfo
+impl core::fmt::Debug for knotrel_storage::checkpoint::CheckpointInfo
+impl core::marker::Freeze for knotrel_storage::checkpoint::CheckpointInfo
+impl core::marker::Send for knotrel_storage::checkpoint::CheckpointInfo
+impl core::marker::StructuralPartialEq for knotrel_storage::checkpoint::CheckpointInfo
+impl core::marker::Sync for knotrel_storage::checkpoint::CheckpointInfo
+impl core::marker::Unpin for knotrel_storage::checkpoint::CheckpointInfo
+impl core::marker::UnsafeUnpin for knotrel_storage::checkpoint::CheckpointInfo
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::checkpoint::CheckpointInfo
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::checkpoint::CheckpointInfo
+pub knotrel_storage::checkpoint::CheckpointInfo::position: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::checkpoint::CheckpointInfo::snapshot: knotrel_storage::SnapshotInfo
+pub knotrel_storage::checkpoint::CheckpointInfo::window_keys: usize
+pub struct knotrel_storage::checkpoint::CheckpointState
+impl core::clone::Clone for knotrel_storage::checkpoint::CheckpointState
+impl core::cmp::Eq for knotrel_storage::checkpoint::CheckpointState
+impl core::cmp::PartialEq for knotrel_storage::checkpoint::CheckpointState
+impl core::default::Default for knotrel_storage::checkpoint::CheckpointState
+impl core::fmt::Debug for knotrel_storage::checkpoint::CheckpointState
+impl core::marker::Freeze for knotrel_storage::checkpoint::CheckpointState
+impl core::marker::Send for knotrel_storage::checkpoint::CheckpointState
+impl core::marker::StructuralPartialEq for knotrel_storage::checkpoint::CheckpointState
+impl core::marker::Sync for knotrel_storage::checkpoint::CheckpointState
+impl core::marker::Unpin for knotrel_storage::checkpoint::CheckpointState
+impl core::marker::UnsafeUnpin for knotrel_storage::checkpoint::CheckpointState
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::checkpoint::CheckpointState
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::checkpoint::CheckpointState
+pub knotrel_storage::checkpoint::CheckpointState::position: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::checkpoint::CheckpointState::window: knotrel_storage::wal::IdempotencyWindow
+pub trait knotrel_storage::checkpoint::CheckpointStore
+pub fn knotrel_storage::checkpoint::CheckpointStore::checkpoints(&self) -> core::result::Result<alloc::vec::Vec<knotrel_storage::checkpoint::CheckpointInfo>, knotrel_storage::StoreError>
+pub fn knotrel_storage::checkpoint::CheckpointStore::publish_checkpoint(&self, state: &knotrel_storage::checkpoint::CheckpointState, source: &mut dyn knotrel_storage::ImageSource) -> core::result::Result<knotrel_storage::PublishReport, knotrel_storage::StoreError>
+pub fn knotrel_storage::checkpoint::CheckpointStore::restore_checkpoint(&self, info: &knotrel_storage::checkpoint::CheckpointInfo, expected_graph_id: &str, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<knotrel_storage::wal::IdempotencyWindow, knotrel_storage::StoreError>
+pub fn knotrel_storage::checkpoint::CheckpointStore::retained_floor(&self) -> core::result::Result<core::option::Option<knotrel_storage::wal::CommitPosition>, knotrel_storage::StoreError>
+pub fn knotrel_storage::checkpoint::decode_checkpoint<R: alloc::io::read::Read>(reader: R, file_len: u64, limits: &knotrel_storage::ImageLimits, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<(knotrel_storage::ImageHeader, core::option::Option<knotrel_storage::checkpoint::CheckpointState>), knotrel_storage::StoreError>
+pub fn knotrel_storage::checkpoint::encode_checkpoint<W: core::io::write::Write>(state: &knotrel_storage::checkpoint::CheckpointState, source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
 pub fn knotrel_storage::decode<R: alloc::io::read::Read>(reader: R, file_len: u64, limits: &knotrel_storage::ImageLimits, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<knotrel_storage::ImageHeader, knotrel_storage::StoreError>
 pub fn knotrel_storage::encode<W: core::io::write::Write>(source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
+pub mod knotrel_storage::wal
+pub struct knotrel_storage::wal::CommitPosition(_);
+impl core::clone::Clone for knotrel_storage::wal::CommitPosition
+impl core::clone::TrivialClone for knotrel_storage::wal::CommitPosition
+impl core::cmp::Eq for knotrel_storage::wal::CommitPosition
+impl core::cmp::Ord for knotrel_storage::wal::CommitPosition
+impl core::cmp::PartialEq for knotrel_storage::wal::CommitPosition
+impl core::cmp::PartialOrd for knotrel_storage::wal::CommitPosition
+impl core::default::Default for knotrel_storage::wal::CommitPosition
+impl core::fmt::Debug for knotrel_storage::wal::CommitPosition
+impl core::fmt::Display for knotrel_storage::wal::CommitPosition
+impl core::hash::Hash for knotrel_storage::wal::CommitPosition
+impl core::marker::Copy for knotrel_storage::wal::CommitPosition
+impl core::marker::Freeze for knotrel_storage::wal::CommitPosition
+impl core::marker::Send for knotrel_storage::wal::CommitPosition
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::CommitPosition
+impl core::marker::Sync for knotrel_storage::wal::CommitPosition
+impl core::marker::Unpin for knotrel_storage::wal::CommitPosition
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::CommitPosition
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::CommitPosition
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::CommitPosition
+pub const knotrel_storage::wal::CommitPosition::ZERO: Self
+pub const fn knotrel_storage::wal::CommitPosition::get(self) -> u64
+pub const fn knotrel_storage::wal::CommitPosition::new(state_version: u64) -> Self
+pub const knotrel_storage::wal::DEFAULT_MAX_RECORD_BYTES: u32 = 67_108_864u32
+pub const knotrel_storage::wal::DEFAULT_SEGMENT_BYTES: u64 = 67_108_864u64
+pub struct knotrel_storage::wal::HoldId(_);
+impl core::clone::Clone for knotrel_storage::wal::HoldId
+impl core::clone::TrivialClone for knotrel_storage::wal::HoldId
+impl core::cmp::Eq for knotrel_storage::wal::HoldId
+impl core::cmp::Ord for knotrel_storage::wal::HoldId
+impl core::cmp::PartialEq for knotrel_storage::wal::HoldId
+impl core::cmp::PartialOrd for knotrel_storage::wal::HoldId
+impl core::fmt::Debug for knotrel_storage::wal::HoldId
+impl core::hash::Hash for knotrel_storage::wal::HoldId
+impl core::marker::Copy for knotrel_storage::wal::HoldId
+impl core::marker::Freeze for knotrel_storage::wal::HoldId
+impl core::marker::Send for knotrel_storage::wal::HoldId
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::HoldId
+impl core::marker::Sync for knotrel_storage::wal::HoldId
+impl core::marker::Unpin for knotrel_storage::wal::HoldId
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::HoldId
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::HoldId
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::HoldId
+pub const fn knotrel_storage::wal::HoldId::get(self) -> u64
+pub const fn knotrel_storage::wal::HoldId::new(number: u64) -> Self
+pub const knotrel_storage::wal::IDEMPOTENCY_WINDOW_KEYS: usize = 10_000usize
+pub enum knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::clone::Clone for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::clone::TrivialClone for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::cmp::Eq for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::cmp::PartialEq for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::fmt::Debug for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::marker::Copy for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::marker::Freeze for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::marker::Send for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::marker::Sync for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::marker::Unpin for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyLookup<'a>
+impl<'a> core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyLookup<'a>
+pub knotrel_storage::wal::IdempotencyLookup::Absent
+pub knotrel_storage::wal::IdempotencyLookup::Conflict(&'a knotrel_storage::wal::WindowEntry)
+pub knotrel_storage::wal::IdempotencyLookup::Conflict::0: &'a knotrel_storage::wal::WindowEntry
+pub knotrel_storage::wal::IdempotencyLookup::Replay(&'a knotrel_storage::wal::WindowEntry)
+pub knotrel_storage::wal::IdempotencyLookup::Replay::0: &'a knotrel_storage::wal::WindowEntry
+pub struct knotrel_storage::wal::IdempotencyStamp
+impl core::clone::Clone for knotrel_storage::wal::IdempotencyStamp
+impl core::cmp::Eq for knotrel_storage::wal::IdempotencyStamp
+impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyStamp
+impl core::fmt::Debug for knotrel_storage::wal::IdempotencyStamp
+impl core::hash::Hash for knotrel_storage::wal::IdempotencyStamp
+impl core::marker::Freeze for knotrel_storage::wal::IdempotencyStamp
+impl core::marker::Send for knotrel_storage::wal::IdempotencyStamp
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyStamp
+impl core::marker::Sync for knotrel_storage::wal::IdempotencyStamp
+impl core::marker::Unpin for knotrel_storage::wal::IdempotencyStamp
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyStamp
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyStamp
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyStamp
+pub knotrel_storage::wal::IdempotencyStamp::key: alloc::string::String
+pub knotrel_storage::wal::IdempotencyStamp::request_digest: alloc::vec::Vec<u8>
+pub struct knotrel_storage::wal::IdempotencyWindow { /* private fields */ }
+impl core::clone::Clone for knotrel_storage::wal::IdempotencyWindow
+impl core::cmp::Eq for knotrel_storage::wal::IdempotencyWindow
+impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyWindow
+impl core::default::Default for knotrel_storage::wal::IdempotencyWindow
+impl core::fmt::Debug for knotrel_storage::wal::IdempotencyWindow
+impl core::marker::Freeze for knotrel_storage::wal::IdempotencyWindow
+impl core::marker::Send for knotrel_storage::wal::IdempotencyWindow
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyWindow
+impl core::marker::Sync for knotrel_storage::wal::IdempotencyWindow
+impl core::marker::Unpin for knotrel_storage::wal::IdempotencyWindow
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyWindow
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyWindow
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyWindow
+pub fn knotrel_storage::wal::IdempotencyWindow::capacity(&self) -> usize
+pub fn knotrel_storage::wal::IdempotencyWindow::get(&self, key: &str) -> core::option::Option<&knotrel_storage::wal::WindowEntry>
+pub fn knotrel_storage::wal::IdempotencyWindow::insert(&mut self, entry: knotrel_storage::wal::WindowEntry) -> core::result::Result<(), knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::IdempotencyWindow::is_empty(&self) -> bool
+pub fn knotrel_storage::wal::IdempotencyWindow::iter(&self) -> impl core::iter::traits::iterator::Iterator<Item = &knotrel_storage::wal::WindowEntry>
+pub fn knotrel_storage::wal::IdempotencyWindow::len(&self) -> usize
+pub fn knotrel_storage::wal::IdempotencyWindow::lookup(&self, key: &str, request_digest: &[u8]) -> knotrel_storage::wal::IdempotencyLookup<'_>
+pub fn knotrel_storage::wal::IdempotencyWindow::new() -> Self
+pub fn knotrel_storage::wal::IdempotencyWindow::observe(&mut self, record: &knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::IdempotencyWindow::with_capacity(capacity: usize) -> Self
+pub struct knotrel_storage::wal::LocalLogOptions
+impl core::clone::Clone for knotrel_storage::wal::LocalLogOptions
+impl core::clone::TrivialClone for knotrel_storage::wal::LocalLogOptions
+impl core::cmp::Eq for knotrel_storage::wal::LocalLogOptions
+impl core::cmp::PartialEq for knotrel_storage::wal::LocalLogOptions
+impl core::default::Default for knotrel_storage::wal::LocalLogOptions
+impl core::fmt::Debug for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Copy for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Freeze for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Send for knotrel_storage::wal::LocalLogOptions
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Sync for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Unpin for knotrel_storage::wal::LocalLogOptions
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::LocalLogOptions
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LocalLogOptions
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LocalLogOptions
+pub knotrel_storage::wal::LocalLogOptions::max_record_bytes: u32
+pub knotrel_storage::wal::LocalLogOptions::segment_bytes: u64
+pub struct knotrel_storage::wal::LocalLogStore { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::wal::LocalLogStore
+impl !core::marker::Freeze for knotrel_storage::wal::LocalLogStore
+impl core::marker::Send for knotrel_storage::wal::LocalLogStore
+impl core::marker::Sync for knotrel_storage::wal::LocalLogStore
+impl core::marker::Unpin for knotrel_storage::wal::LocalLogStore
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::LocalLogStore
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LocalLogStore
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LocalLogStore
+impl knotrel_storage::wal::LogStore for knotrel_storage::wal::LocalLogStore
+pub fn knotrel_storage::wal::LocalLogStore::create(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, base: knotrel_storage::wal::CommitPosition, options: knotrel_storage::wal::LocalLogOptions) -> core::result::Result<Self, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LocalLogStore::dir(&self) -> &std::path::Path
+pub fn knotrel_storage::wal::LocalLogStore::is_failed(&self) -> bool
+pub fn knotrel_storage::wal::LocalLogStore::open(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::wal::LocalLogOptions) -> core::result::Result<(Self, knotrel_storage::wal::RecoveryReport), knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LocalLogStore::options(&self) -> &knotrel_storage::wal::LocalLogOptions
+pub fn knotrel_storage::wal::LocalLogStore::segment_path(&self, segment: &knotrel_storage::wal::SegmentInfo) -> std::path::PathBuf
+pub struct knotrel_storage::wal::LogRecord
+impl core::clone::Clone for knotrel_storage::wal::LogRecord
+impl core::cmp::Eq for knotrel_storage::wal::LogRecord
+impl core::cmp::PartialEq for knotrel_storage::wal::LogRecord
+impl core::fmt::Debug for knotrel_storage::wal::LogRecord
+impl core::hash::Hash for knotrel_storage::wal::LogRecord
+impl core::marker::Freeze for knotrel_storage::wal::LogRecord
+impl core::marker::Send for knotrel_storage::wal::LogRecord
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::LogRecord
+impl core::marker::Sync for knotrel_storage::wal::LogRecord
+impl core::marker::Unpin for knotrel_storage::wal::LogRecord
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::LogRecord
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LogRecord
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LogRecord
+pub knotrel_storage::wal::LogRecord::after: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::LogRecord::before: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::LogRecord::idempotency: core::option::Option<knotrel_storage::wal::IdempotencyStamp>
+pub knotrel_storage::wal::LogRecord::operations: alloc::vec::Vec<u8>
+pub knotrel_storage::wal::LogRecord::outcomes: alloc::vec::Vec<u8>
+pub fn knotrel_storage::wal::LogRecord::outcomes_digest(&self) -> u32
+pub fn knotrel_storage::wal::LogRecord::validate(&self) -> core::result::Result<(), knotrel_storage::wal::WalError>
+pub trait knotrel_storage::wal::LogStore: core::marker::Send + core::marker::Sync + core::fmt::Debug
+pub fn knotrel_storage::wal::LogStore::append(&self, record: &knotrel_storage::wal::LogRecord) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LogStore::appended_position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_storage::wal::LogStore::durable_position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_storage::wal::LogStore::first_position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_storage::wal::LogStore::graph_id(&self) -> &str
+pub fn knotrel_storage::wal::LogStore::holds(&self) -> alloc::vec::Vec<knotrel_storage::wal::CommitPosition>
+pub fn knotrel_storage::wal::LogStore::place_hold(&self, position: knotrel_storage::wal::CommitPosition) -> core::result::Result<knotrel_storage::wal::HoldId, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LogStore::read_from(&self, position: knotrel_storage::wal::CommitPosition, visit: &mut dyn core::ops::function::FnMut(knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_storage::wal::WalError>) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LogStore::release_hold(&self, hold: knotrel_storage::wal::HoldId) -> core::result::Result<(), knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LogStore::remove_segments(&self, floor: knotrel_storage::wal::CommitPosition) -> core::result::Result<usize, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LogStore::segments_from(&self, position: knotrel_storage::wal::CommitPosition) -> core::result::Result<alloc::vec::Vec<knotrel_storage::wal::SegmentInfo>, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LogStore::sync(&self) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_storage::wal::WalError>
+pub const knotrel_storage::wal::MAX_IDEMPOTENCY_KEY_BYTES: usize = 256usize
+pub const knotrel_storage::wal::MAX_OUTCOMES_BYTES: usize = 16_777_216usize
+pub const knotrel_storage::wal::MAX_REQUEST_DIGEST_BYTES: usize = 64usize
+pub struct knotrel_storage::wal::MemoryLogStore { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::wal::MemoryLogStore
+impl !core::marker::Freeze for knotrel_storage::wal::MemoryLogStore
+impl core::marker::Send for knotrel_storage::wal::MemoryLogStore
+impl core::marker::Sync for knotrel_storage::wal::MemoryLogStore
+impl core::marker::Unpin for knotrel_storage::wal::MemoryLogStore
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::MemoryLogStore
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::MemoryLogStore
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::MemoryLogStore
+impl knotrel_storage::wal::LogStore for knotrel_storage::wal::MemoryLogStore
+pub fn knotrel_storage::wal::MemoryLogStore::crash(&self) -> Self
+pub fn knotrel_storage::wal::MemoryLogStore::fail_next_append(&self, kind: core::io::error::ErrorKind)
+pub fn knotrel_storage::wal::MemoryLogStore::fail_next_sync(&self, kind: core::io::error::ErrorKind)
+pub fn knotrel_storage::wal::MemoryLogStore::is_failed(&self) -> bool
+pub fn knotrel_storage::wal::MemoryLogStore::new(graph_id: &str, base: knotrel_storage::wal::CommitPosition, records_per_segment: usize) -> Self
+pub const knotrel_storage::wal::RETAINED_CHECKPOINTS: usize = 2usize
+pub struct knotrel_storage::wal::RecoveryReport
+impl core::clone::Clone for knotrel_storage::wal::RecoveryReport
+impl core::clone::TrivialClone for knotrel_storage::wal::RecoveryReport
+impl core::cmp::Eq for knotrel_storage::wal::RecoveryReport
+impl core::cmp::PartialEq for knotrel_storage::wal::RecoveryReport
+impl core::fmt::Debug for knotrel_storage::wal::RecoveryReport
+impl core::marker::Copy for knotrel_storage::wal::RecoveryReport
+impl core::marker::Freeze for knotrel_storage::wal::RecoveryReport
+impl core::marker::Send for knotrel_storage::wal::RecoveryReport
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::RecoveryReport
+impl core::marker::Sync for knotrel_storage::wal::RecoveryReport
+impl core::marker::Unpin for knotrel_storage::wal::RecoveryReport
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::RecoveryReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::RecoveryReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::RecoveryReport
+pub knotrel_storage::wal::RecoveryReport::first: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::RecoveryReport::last: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::RecoveryReport::records: u64
+pub knotrel_storage::wal::RecoveryReport::segments: usize
+pub knotrel_storage::wal::RecoveryReport::truncated_bytes: u64
+pub const knotrel_storage::wal::SEGMENT_FORMAT_VERSION: u16 = 1u16
+pub struct knotrel_storage::wal::SegmentInfo
+impl core::clone::Clone for knotrel_storage::wal::SegmentInfo
+impl core::clone::TrivialClone for knotrel_storage::wal::SegmentInfo
+impl core::cmp::Eq for knotrel_storage::wal::SegmentInfo
+impl core::cmp::PartialEq for knotrel_storage::wal::SegmentInfo
+impl core::fmt::Debug for knotrel_storage::wal::SegmentInfo
+impl core::hash::Hash for knotrel_storage::wal::SegmentInfo
+impl core::marker::Copy for knotrel_storage::wal::SegmentInfo
+impl core::marker::Freeze for knotrel_storage::wal::SegmentInfo
+impl core::marker::Send for knotrel_storage::wal::SegmentInfo
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::SegmentInfo
+impl core::marker::Sync for knotrel_storage::wal::SegmentInfo
+impl core::marker::Unpin for knotrel_storage::wal::SegmentInfo
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::SegmentInfo
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::SegmentInfo
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::SegmentInfo
+pub knotrel_storage::wal::SegmentInfo::active: bool
+pub knotrel_storage::wal::SegmentInfo::base: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::SegmentInfo::end: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::SegmentInfo::records: u64
+pub knotrel_storage::wal::SegmentInfo::size_bytes: u64
+pub enum knotrel_storage::wal::WalError
+impl core::clone::Clone for knotrel_storage::wal::WalError
+impl core::cmp::Eq for knotrel_storage::wal::WalError
+impl core::cmp::PartialEq for knotrel_storage::wal::WalError
+impl core::error::Error for knotrel_storage::wal::WalError
+impl core::fmt::Debug for knotrel_storage::wal::WalError
+impl core::fmt::Display for knotrel_storage::wal::WalError
+impl core::marker::Freeze for knotrel_storage::wal::WalError
+impl core::marker::Send for knotrel_storage::wal::WalError
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::WalError
+impl core::marker::Sync for knotrel_storage::wal::WalError
+impl core::marker::Unpin for knotrel_storage::wal::WalError
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::WalError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::WalError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::WalError
+pub knotrel_storage::wal::WalError::Corrupt { segment, offset, kind }
+pub knotrel_storage::wal::WalError::Corrupt::kind: knotrel_storage::CorruptKind
+pub knotrel_storage::wal::WalError::Corrupt::offset: u64
+pub knotrel_storage::wal::WalError::Corrupt::segment: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::WalError::Failed
+pub knotrel_storage::wal::WalError::GraphMismatch { expected, found }
+pub knotrel_storage::wal::WalError::GraphMismatch::expected: alloc::string::String
+pub knotrel_storage::wal::WalError::GraphMismatch::found: alloc::string::String
+pub knotrel_storage::wal::WalError::InvalidRecord(alloc::string::String)
+pub knotrel_storage::wal::WalError::InvalidRecord::0: alloc::string::String
+pub knotrel_storage::wal::WalError::Io { op, kind }
+pub knotrel_storage::wal::WalError::Io::kind: core::io::error::ErrorKind
+pub knotrel_storage::wal::WalError::Io::op: knotrel_storage::IoOp
+pub knotrel_storage::wal::WalError::Locked
+pub knotrel_storage::wal::WalError::NotFound
+pub knotrel_storage::wal::WalError::PositionMismatch { expected, found }
+pub knotrel_storage::wal::WalError::PositionMismatch::expected: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::WalError::PositionMismatch::found: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::WalError::PositionUnavailable { requested, first, last }
+pub knotrel_storage::wal::WalError::PositionUnavailable::first: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::WalError::PositionUnavailable::last: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::WalError::PositionUnavailable::requested: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::WalError::RecordTooLarge { limit, found }
+pub knotrel_storage::wal::WalError::RecordTooLarge::found: u64
+pub knotrel_storage::wal::WalError::RecordTooLarge::limit: u64
+pub knotrel_storage::wal::WalError::UnknownHold
+pub knotrel_storage::wal::WalError::UnsupportedVersion { found }
+pub knotrel_storage::wal::WalError::UnsupportedVersion::found: u16
+pub struct knotrel_storage::wal::WindowEntry
+impl core::clone::Clone for knotrel_storage::wal::WindowEntry
+impl core::cmp::Eq for knotrel_storage::wal::WindowEntry
+impl core::cmp::PartialEq for knotrel_storage::wal::WindowEntry
+impl core::fmt::Debug for knotrel_storage::wal::WindowEntry
+impl core::hash::Hash for knotrel_storage::wal::WindowEntry
+impl core::marker::Freeze for knotrel_storage::wal::WindowEntry
+impl core::marker::Send for knotrel_storage::wal::WindowEntry
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::WindowEntry
+impl core::marker::Sync for knotrel_storage::wal::WindowEntry
+impl core::marker::Unpin for knotrel_storage::wal::WindowEntry
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::WindowEntry
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::WindowEntry
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::WindowEntry
+pub knotrel_storage::wal::WindowEntry::key: alloc::string::String
+pub knotrel_storage::wal::WindowEntry::outcomes: alloc::vec::Vec<u8>
+pub knotrel_storage::wal::WindowEntry::position: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::WindowEntry::request_digest: alloc::vec::Vec<u8>
+pub fn knotrel_storage::wal::retained_floor(published: &[knotrel_storage::wal::CommitPosition]) -> core::option::Option<knotrel_storage::wal::CommitPosition>
+pub fn knotrel_storage::wal::segment_deletable(segment: &knotrel_storage::wal::SegmentInfo, floor: core::option::Option<knotrel_storage::wal::CommitPosition>, holds: &[knotrel_storage::wal::CommitPosition]) -> bool

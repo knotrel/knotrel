@@ -26,14 +26,14 @@ impl fmt::Display for ImageError {
 
 impl std::error::Error for ImageError {}
 
-/// Why stored bytes are not a valid snapshot.
+/// Why stored bytes are not a valid snapshot, log segment or catalog.
 ///
-/// Every kind means "this file cannot be restored"; the distinction is for
+/// Every kind means "these bytes cannot be used"; the distinction is for
 /// diagnostics and tests. Checksums detect accidental corruption, not
 /// tampering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CorruptKind {
-    /// The file does not start with the snapshot magic bytes.
+    /// The file does not start with the magic bytes of its format.
     BadMagic,
     /// The header checksum does not match the header.
     HeaderChecksum,
@@ -61,12 +61,15 @@ pub enum CorruptKind {
     NonCanonicalEdge,
     /// An edge endpoint is not one of the image's nodes.
     UnknownEndpoint,
+    /// A log record does not continue the commit positions before it, or a
+    /// segment does not continue the previous segment.
+    PositionGap,
 }
 
 impl fmt::Display for CorruptKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::BadMagic => "not a snapshot (bad magic)",
+            Self::BadMagic => "bad magic (not a file of this format)",
             Self::HeaderChecksum => "header checksum mismatch",
             Self::Checksum => "checksum mismatch",
             Self::Truncated => "truncated",
@@ -78,6 +81,7 @@ impl fmt::Display for CorruptKind {
             Self::OutOfOrder => "records not strictly ascending",
             Self::NonCanonicalEdge => "edge not canonical",
             Self::UnknownEndpoint => "edge endpoint is not a node",
+            Self::PositionGap => "commit positions not contiguous",
         })
     }
 }
@@ -125,6 +129,8 @@ pub enum IoOp {
     Read,
     /// Removing a file.
     Remove,
+    /// Truncating a file (the torn tail of a log segment).
+    Truncate,
 }
 
 impl fmt::Display for IoOp {
@@ -141,6 +147,7 @@ impl fmt::Display for IoOp {
             Self::Open => "open",
             Self::Read => "read",
             Self::Remove => "remove",
+            Self::Truncate => "truncate",
         })
     }
 }
@@ -189,6 +196,16 @@ pub enum StoreError {
     },
     /// The source or sink cancelled the operation ([`ImageError::Cancelled`]).
     Cancelled,
+    /// The checkpoint belongs to another graph than the one expected
+    /// (integration specification, section 2.1).
+    GraphMismatch {
+        /// The graph expected.
+        expected: String,
+        /// The graph recorded in the checkpoint.
+        found: String,
+    },
+    /// The snapshot is a plain snapshot, not a checkpoint.
+    NotACheckpoint,
 }
 
 impl StoreError {
@@ -226,6 +243,13 @@ impl fmt::Display for StoreError {
             Self::Locked => f.write_str("snapshot store is locked by another owner"),
             Self::Io { op, kind } => write!(f, "snapshot store {op} failed: {kind}"),
             Self::Cancelled => f.write_str("cancelled"),
+            Self::GraphMismatch { expected, found } => {
+                write!(
+                    f,
+                    "checkpoint belongs to graph {found:?}, expected {expected:?}"
+                )
+            }
+            Self::NotACheckpoint => f.write_str("snapshot is not a checkpoint"),
         }
     }
 }
@@ -254,6 +278,7 @@ mod tests {
             CorruptKind::OutOfOrder,
             CorruptKind::NonCanonicalEdge,
             CorruptKind::UnknownEndpoint,
+            CorruptKind::PositionGap,
         ]
         .map(StoreError::Corrupt);
         let io = [
@@ -268,6 +293,7 @@ mod tests {
             IoOp::Open,
             IoOp::Read,
             IoOp::Remove,
+            IoOp::Truncate,
         ]
         .map(|op| StoreError::Io {
             op,
@@ -290,6 +316,11 @@ mod tests {
             StoreError::Rejected("no".into()),
             StoreError::Locked,
             StoreError::Cancelled,
+            StoreError::GraphMismatch {
+                expected: "a".into(),
+                found: "b".into(),
+            },
+            StoreError::NotACheckpoint,
         ];
         let messages: Vec<String> = corrupt
             .iter()

@@ -136,10 +136,13 @@ dependencies, so no foreign type appears in its API.
 | `GraphIdentity`, `GraphConfig`, `SourceProgress`, `ImageHeader`, `NodeRecord`, `EdgeRecord` | Experimental | The logical image's content: public fields, built with struct literals |
 | `ImageSource`, `ImageSink`, `ImageError` | Experimental | Streaming publication and restore; a sink receives `finish` only after the checksum verified |
 | `LogicalImage`, `ImageCollector` | Experimental | In-memory image in canonical order (same content, same bytes) |
-| `encode`, `decode`, `ImageLimits`, `FORMAT_VERSION`, `MAX_TEXT_BYTES`, `MAX_TOKEN_BYTES`, `MAX_METADATA_ENTRIES`, `MAX_METADATA_KEY_BYTES` | Experimental | Snapshot format version 1. The byte format itself is versioned separately: a reader rejects unknown versions, and migration is forward-only ([#160](https://github.com/knotrel/knotrel/issues/160)) |
+| `encode`, `decode`, `ImageLimits`, `FORMAT_VERSION`, `MAX_TEXT_BYTES`, `MAX_TOKEN_BYTES`, `MAX_METADATA_ENTRIES`, `MAX_METADATA_KEY_BYTES` | Experimental | Snapshot format version 1 (`encode` writes it; `decode` also reads checkpoints, version 2). The byte format itself is versioned separately: a reader rejects unknown versions, and migration is forward-only ([#160](https://github.com/knotrel/knotrel/issues/160)) |
 | `SnapshotStore`, `SnapshotId`, `SnapshotInfo`, `PublishReport` | Experimental | Store interface |
 | `LocalStore`, `LocalStoreOptions`, `DEFAULT_KEEP` | Experimental | Local filesystem store: OS advisory lock, atomic publication, retention (default keep 2) |
 | `StoreError`, `CorruptKind`, `Limit`, `IoOp` | Experimental | Typed errors; the enums are exhaustive, and adding a variant is allowed because the class is Experimental |
+| `wal`, `wal::*` | Experimental | Write-ahead log contract of v1.4.0 (planned; [ADR 0019](architecture/0019-durable-writes.md), [integration specification](design/v1.4-durable-storage-integration.md) sections 2.2 and 2.4): log store interface, commit positions, segments, truncation holds, retention rule, idempotency window, local and in-memory stores, segment format version 1 |
+| `checkpoint`, `checkpoint::*` | Experimental | Durable checkpoint publication of v1.4.0 (planned; integration specification section 2.3): checkpoint store interface (implemented by `LocalStore`), checkpoint state, snapshot format version 2 with `encode_checkpoint` and `decode_checkpoint`; version 1 snapshots stay readable |
+| `catalog`, `catalog::*` | Experimental | Persistent catalog of v1.4.0 (planned; [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md), integration specification section 3): graph and creation entries, creation idempotency rule, catalog store interface, local and in-memory stores, catalog format version 1 |
 
 ## Exhaustiveness and `#[non_exhaustive]`
 

@@ -33,6 +33,15 @@ deduplication window or readiness: a restored graph is never ready by itself.
   retention of the newest two valid snapshots by default, applied only after
   the new snapshot is durable. A failed or interrupted publication keeps the
   previous snapshots.
+- **Durable storage (unreleased, not used by the server yet):** the
+  write-ahead log of a durable graph (`wal`: log store interface, commit
+  positions, segments, truncation holds, retention rule, idempotency window,
+  and a local store with CRC-32C framed segments, torn-tail truncation and
+  corruption detection), durable checkpoints (`checkpoint`: snapshot format
+  version 2 with the commit position and the idempotency window; 1.3
+  snapshots stay readable) and the persistent catalog of graphs with creation
+  idempotency (`catalog`: atomic publication in the data directory). The log
+  and the catalog also come with in-memory implementations for tests.
 - **No dependencies**, synchronous, no `unsafe`.
 
 ## Example
