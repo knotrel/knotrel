@@ -38,7 +38,7 @@ prometheus-client = { version = "0.26", default-features = false }
 tinyvec = { version = "1.8", features = ["alloc"] }
 fixedbitset = "0.5"
 # Graph ID generation in knotrel-runtime (UUID v4 from the OS source).
-getrandom = "0.3"
+getrandom = "0.4"
 
 [workspace.lints.rust]
 missing_docs = "deny"
