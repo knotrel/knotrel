@@ -3596,8 +3596,9 @@ async fn series_count_is_constant_under_sustained_churn() {
     // Source-managed maximum without lifecycle support or inspection
     // (observability contract section 21): 2187 after the inspection routes,
     // plus 8 per-lane admission series, plus 617 for the per-graph data
-    // routes and the `tenant_quota` rejection (section 24).
-    const CALCULATED_MAX: usize = 2812;
+    // routes and the `tenant_quota` rejection, plus 528 for the per-graph
+    // feeder routes (section 24).
+    const CALCULATED_MAX: usize = 3340;
     let app = router_with_config(graph_counts::source_managed());
     let instance = graph_counts::instance_id(&app).await;
     let mut epoch = 0_u64;

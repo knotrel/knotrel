@@ -774,6 +774,262 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/graphs/{graph_id}/feeder/session': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Acquire or supersede a feeder session
+     * @description Experimental, new in 1.4 (#155). `POST /v1/feeder/session` on the `source_managed` graph
+     *     `graph_id` created through `POST /v1/graphs`, with the body, headers, validation order,
+     *     errors and synchronization rules of `POST /v1/feeder/session`, except:
+     *
+     *     - the tenant comes from the authenticated principal (the local default tenant without
+     *       authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+     *       that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+     *       graph exists;
+     *     - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+     *       deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+     *       `graph_not_found`;
+     *     - the graph's recorded mode decides: a `standalone` graph answers 409 `mode_conflict`, a
+     *       `source_managed` graph accepts feeder requests on a standalone server too;
+     *     - the session, lease, generation, sequence and synchronization status are the graph's own,
+     *       and `/ready` keeps describing the default graph;
+     *     - `X-Knotrel-Graph-Id` is the graph's identifier;
+     *     - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+     *       serving);
+     *     - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+     *       that quota is answered 503 `busy`, as for a full admission lane.
+     */
+    post: operations['graph_feeder_session'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/graphs/{graph_id}/feeder/heartbeat': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Renew the current feeder lease
+     * @description Experimental, new in 1.4 (#155). `POST /v1/feeder/heartbeat` on the `source_managed` graph
+     *     `graph_id` created through `POST /v1/graphs`, with the body, headers, validation order,
+     *     errors and synchronization rules of `POST /v1/feeder/heartbeat`, except:
+     *
+     *     - the tenant comes from the authenticated principal (the local default tenant without
+     *       authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+     *       that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+     *       graph exists;
+     *     - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+     *       deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+     *       `graph_not_found`;
+     *     - the graph's recorded mode decides: a `standalone` graph answers 409 `mode_conflict`, a
+     *       `source_managed` graph accepts feeder requests on a standalone server too;
+     *     - the session, lease, generation, sequence and synchronization status are the graph's own,
+     *       and `/ready` keeps describing the default graph;
+     *     - `X-Knotrel-Graph-Id` is the graph's identifier;
+     *     - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+     *       serving);
+     *     - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+     *       that quota is answered 503 `busy`, as for a full admission lane.
+     */
+    post: operations['graph_feeder_heartbeat'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/graphs/{graph_id}/feeder/import': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Publish a complete graph atomically
+     * @description Experimental, new in 1.4 (#155). `POST /v1/feeder/import` on the `source_managed` graph
+     *     `graph_id` created through `POST /v1/graphs`, with the body, headers, validation order,
+     *     errors and synchronization rules of `POST /v1/feeder/import`, except:
+     *
+     *     - the tenant comes from the authenticated principal (the local default tenant without
+     *       authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+     *       that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+     *       graph exists;
+     *     - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+     *       deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+     *       `graph_not_found`;
+     *     - the graph's recorded mode decides: a `standalone` graph answers 409 `mode_conflict`, a
+     *       `source_managed` graph accepts feeder requests on a standalone server too;
+     *     - the body's `graph_id` must equal the graph in the path, else 400 `invalid_graph_id`;
+     *     - the session, lease, generation, sequence and synchronization status are the graph's own,
+     *       and `/ready` keeps describing the default graph;
+     *     - `X-Knotrel-Graph-Id` is the graph's identifier;
+     *     - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+     *       serving);
+     *     - the tenant is authorized and the graph looked up before the server-wide import permit is
+     *       taken and before any body byte is read; the single import permit is shared by all graphs.
+     */
+    post: operations['graph_feeder_import'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/graphs/{graph_id}/feeder/events': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Apply ordered source events
+     * @description Experimental, new in 1.4 (#155). `POST /v1/feeder/events` on the `source_managed` graph
+     *     `graph_id` created through `POST /v1/graphs`, with the body, headers, validation order,
+     *     errors and synchronization rules of `POST /v1/feeder/events`, except:
+     *
+     *     - the tenant comes from the authenticated principal (the local default tenant without
+     *       authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+     *       that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+     *       graph exists;
+     *     - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+     *       deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+     *       `graph_not_found`;
+     *     - the graph's recorded mode decides: a `standalone` graph answers 409 `mode_conflict`, a
+     *       `source_managed` graph accepts feeder requests on a standalone server too;
+     *     - the body's `graph_id` must equal the graph in the path, else 400 `invalid_graph_id`;
+     *     - the session, lease, generation, sequence and synchronization status are the graph's own,
+     *       and `/ready` keeps describing the default graph;
+     *     - `X-Knotrel-Graph-Id` is the graph's identifier;
+     *     - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+     *       serving);
+     *     - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+     *       that quota is answered 503 `busy`, as for a full admission lane.
+     */
+    post: operations['graph_feeder_events'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/graphs/{graph_id}/feeder/gap': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Declare an unrecoverable source gap
+     * @description Experimental, new in 1.4 (#155). `POST /v1/feeder/gap` on the `source_managed` graph
+     *     `graph_id` created through `POST /v1/graphs`, with the body, headers, validation order,
+     *     errors and synchronization rules of `POST /v1/feeder/gap`, except:
+     *
+     *     - the tenant comes from the authenticated principal (the local default tenant without
+     *       authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+     *       that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+     *       graph exists;
+     *     - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+     *       deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+     *       `graph_not_found`;
+     *     - the graph's recorded mode decides: a `standalone` graph answers 409 `mode_conflict`, a
+     *       `source_managed` graph accepts feeder requests on a standalone server too;
+     *     - the body's `graph_id` must equal the graph in the path, else 400 `invalid_graph_id`;
+     *     - the session, lease, generation, sequence and synchronization status are the graph's own,
+     *       and `/ready` keeps describing the default graph;
+     *     - `X-Knotrel-Graph-Id` is the graph's identifier;
+     *     - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+     *       serving);
+     *     - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+     *       that quota is answered 503 `busy`, as for a full admission lane.
+     */
+    post: operations['graph_feeder_gap'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/graphs/{graph_id}/feeder/barrier': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Verify synchronization completion
+     * @description Experimental, new in 1.4 (#155). `POST /v1/feeder/barrier` on the `source_managed` graph
+     *     `graph_id` created through `POST /v1/graphs`, with the body, headers, validation order,
+     *     errors and synchronization rules of `POST /v1/feeder/barrier`, except:
+     *
+     *     - the tenant comes from the authenticated principal (the local default tenant without
+     *       authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+     *       that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+     *       graph exists;
+     *     - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+     *       deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+     *       `graph_not_found`;
+     *     - the graph's recorded mode decides: a `standalone` graph answers 409 `mode_conflict`, a
+     *       `source_managed` graph accepts feeder requests on a standalone server too;
+     *     - the body's `graph_id` must equal the graph in the path, else 400 `invalid_graph_id`;
+     *     - the session, lease, generation, sequence and synchronization status are the graph's own,
+     *       and `/ready` keeps describing the default graph;
+     *     - `X-Knotrel-Graph-Id` is the graph's identifier;
+     *     - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+     *       serving);
+     *     - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+     *       that quota is answered 503 `busy`, as for a full admission lane.
+     */
+    post: operations['graph_feeder_barrier'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/v1/snapshots': {
     parameters: {
       query?: never;
@@ -1691,6 +1947,95 @@ export interface components {
       instance_id: string;
       /** @constant */
       graph_id: 'default';
+      generation: components['schemas']['FeederU64'];
+      state_version: string;
+      applied_source_position: string;
+      /** @enum {string} */
+      status: 'ready';
+    };
+    /**
+     * @description As `ImportRequest`, on `/v1/graphs/{graph_id}/feeder/...` (experimental, new in 1.4).
+     *     Body of `POST /v1/feeder/import`. It must carry the complete registered topology,
+     *     including isolated and inactive nodes and disabled edges. Repeated entries must
+     *     agree; a conflicting flag is 422 `invalid_node` or `invalid_edge`.
+     */
+    GraphImportRequest: {
+      /** @enum {string} */
+      mode: 'create_only' | 'replace';
+      instance_id: string;
+      /** @description The graph in the path; any other value is refused with 400 `invalid_graph_id`, not 422. */
+      graph_id: components['schemas']['GraphId'];
+      source_id: string;
+      source_epoch: string;
+      /** @description Opaque source cursor of the imported snapshot, 1 to 256 bytes of UTF-8. The limit counts UTF-8 bytes, which the server enforces; `minLength`/`maxLength` count characters, so a multibyte string can be refused (422 `invalid_request`) below the character limit. */
+      source_position: string;
+      feeder_session_id: string;
+      feeder_epoch: components['schemas']['FeederU64'];
+      nodes: components['schemas']['ImportNode'][];
+      edges: components['schemas']['ImportEdge'][];
+    };
+    /** @description Successful import publication (`201 Created`) on `/v1/graphs/{graph_id}/feeder/import` (experimental, new in 1.4); as `ImportResponse`. */
+    GraphImportResponse: {
+      /** @enum {string} */
+      result: 'published';
+      instance_id: string;
+      /** @description The graph in the path. */
+      graph_id: components['schemas']['GraphId'];
+      generation: components['schemas']['FeederU64'] & unknown;
+      state_version: string;
+      /** @description Registered nodes. */
+      node_count: number;
+      /** @description Registered edges. */
+      edge_count: number;
+      active_node_count?: components['schemas']['ActiveNodeCount'];
+      enabled_edge_count?: components['schemas']['EnabledEdgeCount'];
+      effective_edge_count?: components['schemas']['EffectiveEdgeCount'];
+      source_position: string;
+      /** @enum {string} */
+      status: 'uninitialized' | 'loading' | 'catching_up' | 'ready' | 'stale' | 'desynchronized';
+    };
+    /** @description As `FeederEventsRequest`, on `/v1/graphs/{graph_id}/feeder/...` (experimental, new in 1.4). */
+    GraphFeederEventsRequest: {
+      instance_id: string;
+      feeder_session_id: string;
+      feeder_epoch: components['schemas']['FeederU64'];
+      /** @description The graph in the path; any other value is refused with 400 `invalid_graph_id`, not 422. */
+      graph_id: components['schemas']['GraphId'];
+      generation: components['schemas']['FeederU64'];
+      source_id: string;
+      source_epoch: string;
+      events: components['schemas']['FeederEvent'][];
+    };
+    /** @description As `GapRequest`, on `/v1/graphs/{graph_id}/feeder/...` (experimental, new in 1.4). */
+    GraphGapRequest: {
+      instance_id: string;
+      feeder_session_id: string;
+      feeder_epoch: components['schemas']['FeederU64'];
+      /** @description The graph in the path; any other value is refused with 400 `invalid_graph_id`, not 422. */
+      graph_id: components['schemas']['GraphId'];
+      generation: components['schemas']['FeederU64'];
+      failed_delivery_sequence: components['schemas']['FeederU64'];
+      reason?: string | null;
+    };
+    /** @description As `BarrierRequest`, on `/v1/graphs/{graph_id}/feeder/...` (experimental, new in 1.4). */
+    GraphBarrierRequest: {
+      instance_id: string;
+      feeder_session_id: string;
+      feeder_epoch: components['schemas']['FeederU64'];
+      /** @description The graph in the path; any other value is refused with 400 `invalid_graph_id`, not 422. */
+      graph_id: components['schemas']['GraphId'];
+      generation: components['schemas']['FeederU64'];
+      barrier_delivery_sequence: components['schemas']['FeederU64'];
+      /** @description Optional; when absent or null, only the delivery sequence is validated. When present, 1 to 256 bytes of UTF-8 and must equal the applied source position. The limit counts UTF-8 bytes, which the server enforces; `minLength`/`maxLength` count characters, so a multibyte string can be refused (422 `invalid_request`) below the character limit. */
+      barrier_source_position?: string | null;
+    };
+    /** @description As `BarrierResponse`, on `/v1/graphs/{graph_id}/feeder/...` (experimental, new in 1.4). */
+    GraphBarrierResponse: {
+      /** @enum {string} */
+      result: 'synchronized' | 'already_synchronized';
+      instance_id: string;
+      /** @description The graph in the path. */
+      graph_id: components['schemas']['GraphId'];
       generation: components['schemas']['FeederU64'];
       state_version: string;
       applied_source_position: string;
@@ -3877,6 +4222,639 @@ export interface operations {
       409: components['responses']['GraphInspectionConflict'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['GraphDataUnavailable'];
+    };
+  };
+  graph_feeder_session: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header: {
+        /** @description Current process instance ID from GET /v1/info. */
+        'X-Knotrel-Instance-Id': string;
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['SessionRequest'];
+      };
+    };
+    responses: {
+      /** @description Successful feeder operation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['SessionResponse'];
+        };
+      };
+      /** @description Malformed JSON or a body that could not be read before its end (client abort, malformed chunked encoding; `invalid_request`), missing or invalid `X-Knotrel-Instance-Id` (`invalid_instance_id`) or `lease_duration_ms` outside 1000–60000 (`invalid_lease_duration`; checked by the server, not as a 422). */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict` (standalone mode), `stale_instance_id`, `fenced_feeder_session` (an older epoch than the registered one). */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Request body exceeds 1 MiB (`invalid_request`); only the limit answers 413, an unreadable body answers 400. */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Content-Type is not application/json. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Invalid payload shape (`invalid_request`). */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description The feeder control lane (session and heartbeat, 2 permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; retry later. This route never answers `import_in_progress`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  graph_feeder_heartbeat: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header: {
+        /** @description Current process instance ID from GET /v1/info. */
+        'X-Knotrel-Instance-Id': string;
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['HeartbeatRequest'];
+      };
+    };
+    responses: {
+      /** @description Successful feeder operation. */
+      200: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['HeartbeatResponse'];
+        };
+      };
+      /** @description Malformed JSON (`invalid_request`) or missing or invalid `X-Knotrel-Instance-Id` (`invalid_instance_id`). */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Request body exceeds 1 MiB (`invalid_request`); only the limit answers 413, an unreadable body answers 400. */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Content-Type is not application/json. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Invalid payload shape (`invalid_request`). */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description The feeder control lane (session and heartbeat, 2 permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; retry later. This route never answers `import_in_progress`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  graph_feeder_import: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header: {
+        /** @description Current process instance ID from GET /v1/info. */
+        'X-Knotrel-Instance-Id': string;
+        /** @description Required for mode=replace; one exact quoted composite ETag from /v1/stats. Missing or mismatching replacement preconditions return 412. */
+        'If-Match'?: string;
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['GraphImportRequest'];
+      };
+    };
+    responses: {
+      /** @description Published graph. */
+      201: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Scoped-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphImportResponse'];
+        };
+      };
+      /** @description Malformed JSON or a body that could not be read before its end (client abort, malformed chunked encoding; `invalid_request`), missing or invalid `X-Knotrel-Instance-Id` (`invalid_instance_id`) or `graph_id` other than `default` (`invalid_graph_id`). */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `graph_already_initialized` (`create_only` on an initialized graph), `generation_exhausted`, `topology_lifecycle_disabled` (lifecycle flags without lifecycle support). */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Missing or mismatching replacement precondition. */
+      412: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Body exceeds `KNOTREL_MAX_IMPORT_BODY_BYTES` (`payload_too_large`, unlike the 1 MiB limit of the other routes, which answers `invalid_request`), either by its declared `Content-Length` (refused before any body byte is read) or while it is received, chunked bodies included. Only the limit answers 413; a body that could not be read for another reason answers 400 `invalid_request`. */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Content-Type is not application/json. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Invalid payload shape, IDs or bounds (`invalid_request`), or a topology the graph refuses (`self_loop`, `node_limit_exceeded`, `edge_limit_exceeded`, `invalid_node`, `invalid_edge`). */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Another import holds the single import permit (`import_in_progress`, answered before the body is read), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). Imports use no feeder admission lane and never answer `busy`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  graph_feeder_events: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header: {
+        /** @description Current process instance ID from GET /v1/info. */
+        'X-Knotrel-Instance-Id': string;
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['GraphFeederEventsRequest'];
+      };
+    };
+    responses: {
+      /** @description Successful feeder operation. */
+      200: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Scoped-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json':
+            | components['schemas']['FeederEventsResponse']
+            | components['schemas']['FeederDuplicateResponse'];
+        };
+      };
+      /** @description Malformed JSON or a body that could not be read before its end (client abort, malformed chunked encoding; `invalid_request`), missing or invalid `X-Knotrel-Instance-Id` (`invalid_instance_id`) or `graph_id` other than `default` (`invalid_graph_id`; a 400, although the schema declares `const`). */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `source_mismatch`, `source_epoch_mismatch`, `out_of_order_sequence`, `source_predecessor_mismatch`, `conflicting_duplicate`, `unverifiable_duplicate`, `sequence_exhausted`, `topology_lifecycle_disabled`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. */
+      409: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Scoped-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json':
+            components['schemas']['ErrorOutcome'] | components['schemas']['PartialBatchFailure'];
+        };
+      };
+      /** @description Request body exceeds 1 MiB (`invalid_request`); only the limit answers 413, an unreadable body answers 400. */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Content-Type is not application/json. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Invalid payload shape, operands or bounds (`invalid_request`); a single-event domain error carries its own code (`self_loop`, `node_limit_exceeded`, `edge_limit_exceeded`, `invalid_node`, `invalid_edge`, and with lifecycle support `unknown_node`, `unknown_edge`); a multi-event partial failure has `code: event_failed` and the domain code in `error.code`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. */
+      422: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Scoped-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json':
+            components['schemas']['ErrorOutcome'] | components['schemas']['PartialBatchFailure'];
+        };
+      };
+      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  graph_feeder_gap: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header: {
+        /** @description Current process instance ID from GET /v1/info. */
+        'X-Knotrel-Instance-Id': string;
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['GraphGapRequest'];
+      };
+    };
+    responses: {
+      /** @description Successful feeder operation. */
+      200: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Scoped-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GapResponse'];
+        };
+      };
+      /** @description Malformed JSON or a body that could not be read before its end (client abort, malformed chunked encoding; `invalid_request`), missing or invalid `X-Knotrel-Instance-Id` (`invalid_instance_id`) or `graph_id` other than `default` (`invalid_graph_id`; a 400, although the schema declares `const`). */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Request body exceeds 1 MiB (`invalid_request`); only the limit answers 413, an unreadable body answers 400. */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Content-Type is not application/json. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Invalid payload shape or bounds (`invalid_request`). */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  graph_feeder_barrier: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header: {
+        /** @description Current process instance ID from GET /v1/info. */
+        'X-Knotrel-Instance-Id': string;
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['GraphBarrierRequest'];
+      };
+    };
+    responses: {
+      /** @description Successful feeder operation. */
+      200: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Scoped-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphBarrierResponse'];
+        };
+      };
+      /** @description Malformed JSON or a body that could not be read before its end (client abort, malformed chunked encoding; `invalid_request`), missing or invalid `X-Knotrel-Instance-Id` (`invalid_instance_id`) or `graph_id` other than `default` (`invalid_graph_id`; a 400, although the schema declares `const`). */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `barrier_not_reached`, `superseded_barrier`, `barrier_position_mismatch`. After a lease expiry, a barrier under `feeder_epoch <= last_expired_epoch` gets `fenced_feeder_session` whatever its sequence and position: the precedence is failed (503 `unavailable`), session and lease, generation, `graph_uninitialized`, `graph_desynchronized`, the recovery fence, the `barrier_source_position` bound (422), `barrier_not_reached`, `superseded_barrier`, `barrier_position_mismatch`. Every rejection leaves the state unchanged. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Request body exceeds 1 MiB (`invalid_request`); only the limit answers 413, an unreadable body answers 400. */
+      413: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Content-Type is not application/json. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description Invalid payload shape or bounds (`invalid_request`), including a `barrier_source_position` outside 1 to 256 bytes. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
     };
   };
   create_snapshot: {

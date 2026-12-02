@@ -386,6 +386,30 @@ fn build_router_from_service(
             get(graph_data::list_node_edges),
         )
         .route(api::GraphRoute::Edges.as_str(), get(graph_data::list_edges))
+        .route(
+            api::GraphRoute::FeederSession.as_str(),
+            post(graph_data::feeder_session).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::FeederHeartbeat.as_str(),
+            post(graph_data::feeder_heartbeat).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::FeederImport.as_str(),
+            post(graph_data::feeder_import).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
+            api::GraphRoute::FeederEvents.as_str(),
+            post(graph_data::feeder_events).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::FeederGap.as_str(),
+            post(graph_data::feeder_gap).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::FeederBarrier.as_str(),
+            post(graph_data::feeder_barrier).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
         .layer(axum::Extension(graph_resources));
     if let Some(metrics) = &metrics {
         let scrape = std::sync::Arc::clone(metrics);
