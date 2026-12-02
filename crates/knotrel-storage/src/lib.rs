@@ -36,22 +36,29 @@
 //! ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md),
 //! [ADR 0022](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md)
 //! and the [integration specification](https://github.com/knotrel/knotrel/blob/main/docs/design/v1.4-durable-storage-integration.md)).
-//! They are interfaces with in-memory implementations so far; no server or
-//! runtime uses them yet.
+//! No server or runtime uses them yet.
 //!
 //! - [`wal`]: the write-ahead log of a durable graph. [`wal::LogStore`]
 //!   appends and syncs records at contiguous [`wal::CommitPosition`]s, lists
 //!   segments from a position, places and releases truncation holds, and
 //!   removes segments by the retention rule [`wal::segment_deletable`].
 //!   [`wal::IdempotencyWindow`] keeps the last 10 000 mutation keys.
+//!   [`wal::LocalLogStore`] keeps the log in segment files with CRC-32C
+//!   framing, truncates a torn tail and reports any other invalid record as
+//!   corruption.
 //! - [`checkpoint`]: durable checkpoint publication.
 //!   [`checkpoint::CheckpointStore`] publishes a snapshot with its commit
 //!   position and idempotency window ([`checkpoint::CheckpointState`]) in a
-//!   new format version, and gives the retention floor of the log.
+//!   new format version, and gives the retention floor of the log;
+//!   [`LocalStore`] implements it, and still reads 1.3 snapshots.
 //! - [`catalog`]: the persistent catalog of graphs. [`catalog::Catalog`]
 //!   holds the graph entries and the creation idempotency entries, with the
 //!   24-hour, 256-keys-per-tenant rule; [`catalog::CatalogStore`] publishes it
-//!   atomically.
+//!   atomically, and [`catalog::LocalCatalogStore`] keeps it in the data
+//!   directory.
+//!
+//! The log and the catalog also have in-memory implementations with fault
+//! injection ([`wal::MemoryLogStore`], [`catalog::MemoryCatalogStore`]).
 //!
 //! # Guarantees and limits
 //!
@@ -109,9 +116,12 @@ pub mod checkpoint;
 mod crc;
 mod error;
 mod format;
+mod fsio;
 mod image;
 mod local;
 mod store;
+#[cfg(test)]
+mod testfs;
 pub mod wal;
 
 pub use error::{CorruptKind, ImageError, IoOp, Limit, StoreError};

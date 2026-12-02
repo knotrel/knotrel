@@ -256,9 +256,17 @@ impl LogStore for MemoryLogStore {
         let state = self.lock();
         state.check_usable()?;
         let last = state.segments.len() - 1;
+        // The durable view, as a real store reports it.
         Ok(state
             .segments
             .iter()
+            .map(|segment| {
+                let mut durable = segment.clone();
+                durable
+                    .records
+                    .retain(|record| record.after <= state.durable);
+                durable
+            })
             .enumerate()
             .filter(|(index, segment)| segment.end() > position || *index == last)
             .map(|(index, segment)| SegmentInfo {

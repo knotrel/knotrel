@@ -30,8 +30,10 @@
 //! canonical encoding belongs to the runtime, so this crate stays independent
 //! of `knotrel-core` and of the engines.
 //!
-//! [`MemoryLogStore`] is an in-memory implementation with fault injection, for
-//! tests of the packages that build on this contract.
+//! [`LocalLogStore`] keeps the log in local segment files (format version
+//! [`SEGMENT_FORMAT_VERSION`]); [`MemoryLogStore`] is an in-memory
+//! implementation with fault injection, for tests of the packages that build
+//! on this contract.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -40,9 +42,15 @@ use std::io;
 use crate::crc::crc32c;
 use crate::error::{CorruptKind, IoOp};
 
+mod local;
 mod memory;
+mod segment;
 
+pub use local::{
+    DEFAULT_MAX_RECORD_BYTES, DEFAULT_SEGMENT_BYTES, LocalLogOptions, LocalLogStore, RecoveryReport,
+};
 pub use memory::MemoryLogStore;
+pub use segment::SEGMENT_FORMAT_VERSION;
 
 /// Maximum length in bytes of an idempotency key in a record or a window.
 /// The server applies its own, smaller bound to request headers.
@@ -197,6 +205,9 @@ pub struct SegmentInfo {
     /// Number of records in the segment.
     pub records: u64,
     /// Size of the segment in bytes, as stored.
+    ///
+    /// [`LogStore::segments_from`] reports the durable part of each segment:
+    /// `end`, `records` and `size_bytes` cover the synced records only.
     pub size_bytes: u64,
     /// Whether this is the active segment, the one appends go to. The active
     /// segment is never removed.
@@ -462,6 +473,16 @@ pub enum WalError {
     },
     /// The hold is not placed.
     UnknownHold,
+}
+
+impl WalError {
+    /// Builds a [`WalError::Io`] from an I/O error.
+    pub(crate) fn io(op: IoOp, error: &io::Error) -> Self {
+        Self::Io {
+            op,
+            kind: error.kind(),
+        }
+    }
 }
 
 impl fmt::Display for WalError {

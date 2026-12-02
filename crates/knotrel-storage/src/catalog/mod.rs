@@ -22,8 +22,9 @@
 //! The catalog stores engine, authority, persistence and residency as tokens
 //! that the runtime maps to its own types, as snapshots do.
 //!
-//! [`MemoryCatalogStore`] is an in-memory implementation with fault
-//! injection.
+//! [`LocalCatalogStore`] keeps the catalog in the data directory, in the
+//! format of [`encode_catalog`]; [`MemoryCatalogStore`] is an in-memory
+//! implementation with fault injection.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -33,8 +34,13 @@ use crate::error::{CorruptKind, IoOp};
 use crate::image::{MAX_METADATA_ENTRIES, MAX_METADATA_KEY_BYTES, MAX_TEXT_BYTES, check_token};
 use crate::wal::MAX_REQUEST_DIGEST_BYTES;
 
+mod local;
 mod memory;
 
+pub use local::{
+    DEFAULT_MAX_CATALOG_GRAPHS, LocalCatalogOptions, LocalCatalogStore, MAX_CATALOG_BYTES,
+    decode_catalog, encode_catalog,
+};
 pub use memory::MemoryCatalogStore;
 
 /// The catalog format version written by this build.
