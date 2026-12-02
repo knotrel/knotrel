@@ -453,25 +453,21 @@ mod checkpoints {
             }
             let faults = FaultFs::default();
             faults.crash_after(calls);
-            let workload = || -> Result<(), String> {
+            let workload = || -> Result<(), Box<dyn std::error::Error>> {
                 let (log, _) =
-                    LocalLogStore::open_with(&wal, "g", LOG_OPTIONS, Box::new(faults.clone()))
-                        .map_err(|e| e.to_string())?;
+                    LocalLogStore::open_with(&wal, "g", LOG_OPTIONS, Box::new(faults.clone()))?;
                 let store = LocalStore::open_with(
                     &snapshots,
                     LocalStoreOptions::default(),
                     Box::new(faults.clone()),
-                )
-                .map_err(|e| e.to_string())?;
+                )?;
                 for position in [6, 9, 12] {
-                    store
-                        .publish_checkpoint(
-                            &state(position),
-                            &mut checkpoint_image("g", position).source(),
-                        )
-                        .map_err(|e| e.to_string())?;
-                    if let Some(floor) = store.retained_floor().map_err(|e| e.to_string())? {
-                        log.remove_segments(floor).map_err(|e| e.to_string())?;
+                    store.publish_checkpoint(
+                        &state(position),
+                        &mut checkpoint_image("g", position).source(),
+                    )?;
+                    if let Some(floor) = store.retained_floor()? {
+                        log.remove_segments(floor)?;
                     }
                 }
                 Ok(())
@@ -483,8 +479,9 @@ mod checkpoints {
                 return;
             }
 
-            let (log, report) = LocalLogStore::open(&wal, "g", LOG_OPTIONS)
-                .unwrap_or_else(|e| panic!("crash after {calls} calls: {e}"));
+            let opened = LocalLogStore::open(&wal, "g", LOG_OPTIONS);
+            assert!(opened.is_ok(), "crash after {calls} calls: {opened:?}");
+            let (log, report) = opened.unwrap();
             assert_eq!(report.last, p(12), "crash after {calls} calls");
             let store = LocalStore::open(&snapshots, LocalStoreOptions::default()).unwrap();
             let checkpoints = store.checkpoints().unwrap();

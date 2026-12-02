@@ -52,6 +52,8 @@ const MIN_GRAPH_LEN: usize = 3 + 1 + 16 + 4 * 3 + 3 + 2 + 1;
 const MIN_ENTRY_LEN: usize = 1 + 3 + 3 + 3 + 8;
 /// Name of the lock file in the data directory.
 const LOCK_FILE: &str = "store.lock";
+/// The refusal of a catalog whose encoding exceeds [`MAX_CATALOG_BYTES`].
+const TOO_LARGE: &str = "catalog exceeds MAX_CATALOG_BYTES";
 /// Prefix of catalog file names.
 const CATALOG_PREFIX: &str = "catalog-";
 /// Extension of catalog file names.
@@ -561,9 +563,7 @@ impl CatalogStore for LocalCatalogStore {
         }
         let bytes = encode_catalog(catalog);
         if bytes.len() as u64 > MAX_CATALOG_BYTES {
-            return Err(CatalogError::Invalid(
-                "catalog exceeds MAX_CATALOG_BYTES".into(),
-            ));
+            return Err(CatalogError::Invalid(TOO_LARGE.into()));
         }
         let mut next = self.lock();
         let sequence = *next;

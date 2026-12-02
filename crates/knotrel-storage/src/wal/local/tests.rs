@@ -470,8 +470,9 @@ fn a_crash_at_every_call_keeps_acknowledged_records() {
             // Creation never returned: the graph was never created.
             continue;
         };
-        let (log, report) = LocalLogStore::open(&dir.0, "g", small())
-            .unwrap_or_else(|e| panic!("crash after {calls} calls: {e}"));
+        let opened = LocalLogStore::open(&dir.0, "g", small());
+        assert!(opened.is_ok(), "crash after {calls} calls: {opened:?}");
+        let (log, report) = opened.unwrap();
         assert!(report.last >= acknowledged, "crash after {calls} calls");
         assert!(report.first <= p(6));
         let records = read_all(&log, report.first.get()).unwrap();
@@ -517,8 +518,15 @@ fn open_faults_are_reported() {
             ..
         })
     ));
-    let (_, report) = LocalLogStore::open(&dir.0, "g", LocalLogOptions::default()).unwrap();
+    let (_, report) = LocalLogStore::open_with(
+        &dir.0,
+        "g",
+        LocalLogOptions::default(),
+        Box::new(FaultFs::default()),
+    )
+    .unwrap();
     assert_eq!(report.truncated_bytes, 9);
+    assert_eq!(Op::Append.io_op(), IoOp::Open);
 }
 
 #[test]

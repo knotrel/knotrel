@@ -293,7 +293,7 @@ impl LocalLogStore {
     /// - [`WalError::Io`] with kind `AlreadyExists` and [`IoOp::Create`] if
     ///   the directory already holds a segment;
     /// - [`WalError::InvalidRecord`] if `graph_id` is empty or longer than
-    ///   [`MAX_TEXT_BYTES`](crate::MAX_TEXT_BYTES);
+    ///   [`MAX_TEXT_BYTES`];
     /// - [`WalError::Io`] for any other file-system failure.
     pub fn create(
         dir: impl AsRef<Path>,
