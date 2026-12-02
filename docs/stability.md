@@ -140,6 +140,9 @@ dependencies, so no foreign type appears in its API.
 | `SnapshotStore`, `SnapshotId`, `SnapshotInfo`, `PublishReport` | Experimental | Store interface |
 | `LocalStore`, `LocalStoreOptions`, `DEFAULT_KEEP` | Experimental | Local filesystem store: OS advisory lock, atomic publication, retention (default keep 2) |
 | `StoreError`, `CorruptKind`, `Limit`, `IoOp` | Experimental | Typed errors; the enums are exhaustive, and adding a variant is allowed because the class is Experimental |
+| `wal`, `wal::*` | Experimental | Write-ahead log contract of v1.4.0 (planned; [ADR 0019](architecture/0019-durable-writes.md), [integration specification](design/v1.4-durable-storage-integration.md) sections 2.2 and 2.4): log store interface, commit positions, segments, truncation holds, retention rule, idempotency window, in-memory store |
+| `checkpoint`, `checkpoint::*` | Experimental | Durable checkpoint publication of v1.4.0 (planned; integration specification section 2.3): checkpoint store interface, checkpoint state, format version 2 |
+| `catalog`, `catalog::*` | Experimental | Persistent catalog of v1.4.0 (planned; [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md), integration specification section 3): graph and creation entries, creation idempotency rule, catalog store interface, in-memory store |
 
 ## Exhaustiveness and `#[non_exhaustive]`
 

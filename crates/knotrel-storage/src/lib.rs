@@ -1,4 +1,4 @@
-//! Engine-neutral graph snapshots for Knotrel.
+//! Engine-neutral graph snapshots, and durable storage contracts, for Knotrel.
 //!
 //! **Experimental, first published with Knotrel 1.3.0.** The whole public
 //! API of this crate is classified Experimental: it may change in a minor
@@ -29,6 +29,29 @@
 //!   CRC-32C checksums and bounded validation before allocation.
 //! - [`SnapshotStore`] is the store interface; [`LocalStore`] keeps snapshots
 //!   in a local directory with atomic publication, a lock and retention.
+//!
+//! # Durable storage (unreleased)
+//!
+//! The contracts shared by the durable storage packages
+//! ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md),
+//! [ADR 0022](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md)
+//! and the [integration specification](https://github.com/knotrel/knotrel/blob/main/docs/design/v1.4-durable-storage-integration.md)).
+//! They are interfaces with in-memory implementations so far; no server or
+//! runtime uses them yet.
+//!
+//! - [`wal`]: the write-ahead log of a durable graph. [`wal::LogStore`]
+//!   appends and syncs records at contiguous [`wal::CommitPosition`]s, lists
+//!   segments from a position, places and releases truncation holds, and
+//!   removes segments by the retention rule [`wal::segment_deletable`].
+//!   [`wal::IdempotencyWindow`] keeps the last 10 000 mutation keys.
+//! - [`checkpoint`]: durable checkpoint publication.
+//!   [`checkpoint::CheckpointStore`] publishes a snapshot with its commit
+//!   position and idempotency window ([`checkpoint::CheckpointState`]) in a
+//!   new format version, and gives the retention floor of the log.
+//! - [`catalog`]: the persistent catalog of graphs. [`catalog::Catalog`]
+//!   holds the graph entries and the creation idempotency entries, with the
+//!   24-hour, 256-keys-per-tenant rule; [`catalog::CatalogStore`] publishes it
+//!   atomically.
 //!
 //! # Guarantees and limits
 //!
@@ -81,12 +104,15 @@
 //! # Ok::<(), knotrel_storage::StoreError>(())
 //! ```
 
+pub mod catalog;
+pub mod checkpoint;
 mod crc;
 mod error;
 mod format;
 mod image;
 mod local;
 mod store;
+pub mod wal;
 
 pub use error::{CorruptKind, ImageError, IoOp, Limit, StoreError};
 pub use format::{FORMAT_VERSION, ImageLimits, decode, encode};

@@ -2266,3 +2266,466 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::S
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::StoreError
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
+# knotrel-storage durable storage contracts (Experimental, v1.4.0 planned, #158)
+internal     impl !core::marker::Freeze for knotrel_storage::catalog::MemoryCatalogStore
+internal     impl !core::marker::Freeze for knotrel_storage::wal::MemoryLogStore
+experimental impl core::clone::Clone for knotrel_storage::catalog::Catalog
+experimental impl core::clone::Clone for knotrel_storage::catalog::CatalogError
+experimental impl core::clone::Clone for knotrel_storage::catalog::CatalogGraph
+experimental impl core::clone::Clone for knotrel_storage::catalog::CreationDecision
+experimental impl core::clone::Clone for knotrel_storage::catalog::CreationEntry
+experimental impl core::clone::Clone for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::clone::Clone for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::clone::Clone for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::clone::Clone for knotrel_storage::wal::CommitPosition
+experimental impl core::clone::Clone for knotrel_storage::wal::HoldId
+experimental impl core::clone::Clone for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::clone::Clone for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::clone::Clone for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::clone::Clone for knotrel_storage::wal::LogRecord
+experimental impl core::clone::Clone for knotrel_storage::wal::SegmentInfo
+experimental impl core::clone::Clone for knotrel_storage::wal::WalError
+experimental impl core::clone::Clone for knotrel_storage::wal::WindowEntry
+internal     impl core::clone::TrivialClone for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::clone::TrivialClone for knotrel_storage::wal::CommitPosition
+internal     impl core::clone::TrivialClone for knotrel_storage::wal::HoldId
+internal     impl core::clone::TrivialClone for knotrel_storage::wal::IdempotencyLookup<'a>
+internal     impl core::clone::TrivialClone for knotrel_storage::wal::SegmentInfo
+experimental impl core::cmp::Eq for knotrel_storage::catalog::Catalog
+experimental impl core::cmp::Eq for knotrel_storage::catalog::CatalogError
+experimental impl core::cmp::Eq for knotrel_storage::catalog::CatalogGraph
+experimental impl core::cmp::Eq for knotrel_storage::catalog::CreationDecision
+experimental impl core::cmp::Eq for knotrel_storage::catalog::CreationEntry
+experimental impl core::cmp::Eq for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::cmp::Eq for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::cmp::Eq for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::cmp::Eq for knotrel_storage::wal::CommitPosition
+experimental impl core::cmp::Eq for knotrel_storage::wal::HoldId
+experimental impl core::cmp::Eq for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::cmp::Eq for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::cmp::Eq for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::cmp::Eq for knotrel_storage::wal::LogRecord
+experimental impl core::cmp::Eq for knotrel_storage::wal::SegmentInfo
+experimental impl core::cmp::Eq for knotrel_storage::wal::WalError
+experimental impl core::cmp::Eq for knotrel_storage::wal::WindowEntry
+experimental impl core::cmp::Ord for knotrel_storage::wal::CommitPosition
+experimental impl core::cmp::Ord for knotrel_storage::wal::HoldId
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::Catalog
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::CatalogError
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::CatalogGraph
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::CreationDecision
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::CreationEntry
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::cmp::PartialEq for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::cmp::PartialEq for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::CommitPosition
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::HoldId
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::LogRecord
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::SegmentInfo
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::WalError
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::WindowEntry
+experimental impl core::cmp::PartialOrd for knotrel_storage::wal::CommitPosition
+experimental impl core::cmp::PartialOrd for knotrel_storage::wal::HoldId
+experimental impl core::default::Default for knotrel_storage::catalog::Catalog
+experimental impl core::default::Default for knotrel_storage::catalog::CatalogGraph
+experimental impl core::default::Default for knotrel_storage::catalog::CreationEntry
+experimental impl core::default::Default for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::default::Default for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl core::default::Default for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::default::Default for knotrel_storage::wal::CommitPosition
+experimental impl core::default::Default for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::error::Error for knotrel_storage::catalog::CatalogError
+experimental impl core::error::Error for knotrel_storage::wal::WalError
+experimental impl core::fmt::Debug for knotrel_storage::catalog::Catalog
+experimental impl core::fmt::Debug for knotrel_storage::catalog::CatalogError
+experimental impl core::fmt::Debug for knotrel_storage::catalog::CatalogGraph
+experimental impl core::fmt::Debug for knotrel_storage::catalog::CreationDecision
+experimental impl core::fmt::Debug for knotrel_storage::catalog::CreationEntry
+experimental impl core::fmt::Debug for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::fmt::Debug for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl core::fmt::Debug for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::fmt::Debug for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::fmt::Debug for knotrel_storage::wal::CommitPosition
+experimental impl core::fmt::Debug for knotrel_storage::wal::HoldId
+experimental impl core::fmt::Debug for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::fmt::Debug for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::fmt::Debug for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::fmt::Debug for knotrel_storage::wal::LogRecord
+experimental impl core::fmt::Debug for knotrel_storage::wal::MemoryLogStore
+experimental impl core::fmt::Debug for knotrel_storage::wal::SegmentInfo
+experimental impl core::fmt::Debug for knotrel_storage::wal::WalError
+experimental impl core::fmt::Debug for knotrel_storage::wal::WindowEntry
+experimental impl core::fmt::Display for knotrel_storage::catalog::CatalogError
+experimental impl core::fmt::Display for knotrel_storage::wal::CommitPosition
+experimental impl core::fmt::Display for knotrel_storage::wal::WalError
+experimental impl core::hash::Hash for knotrel_storage::catalog::CatalogGraph
+experimental impl core::hash::Hash for knotrel_storage::catalog::CreationEntry
+experimental impl core::hash::Hash for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::hash::Hash for knotrel_storage::wal::CommitPosition
+experimental impl core::hash::Hash for knotrel_storage::wal::HoldId
+experimental impl core::hash::Hash for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::hash::Hash for knotrel_storage::wal::LogRecord
+experimental impl core::hash::Hash for knotrel_storage::wal::SegmentInfo
+experimental impl core::hash::Hash for knotrel_storage::wal::WindowEntry
+experimental impl core::marker::Copy for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Copy for knotrel_storage::wal::CommitPosition
+experimental impl core::marker::Copy for knotrel_storage::wal::HoldId
+experimental impl core::marker::Copy for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::marker::Copy for knotrel_storage::wal::SegmentInfo
+internal     impl core::marker::Freeze for knotrel_storage::catalog::Catalog
+internal     impl core::marker::Freeze for knotrel_storage::catalog::CatalogError
+internal     impl core::marker::Freeze for knotrel_storage::catalog::CatalogGraph
+internal     impl core::marker::Freeze for knotrel_storage::catalog::CreationDecision
+internal     impl core::marker::Freeze for knotrel_storage::catalog::CreationEntry
+internal     impl core::marker::Freeze for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::marker::Freeze for knotrel_storage::checkpoint::CheckpointInfo
+internal     impl core::marker::Freeze for knotrel_storage::checkpoint::CheckpointState
+internal     impl core::marker::Freeze for knotrel_storage::wal::CommitPosition
+internal     impl core::marker::Freeze for knotrel_storage::wal::HoldId
+internal     impl core::marker::Freeze for knotrel_storage::wal::IdempotencyLookup<'a>
+internal     impl core::marker::Freeze for knotrel_storage::wal::IdempotencyStamp
+internal     impl core::marker::Freeze for knotrel_storage::wal::IdempotencyWindow
+internal     impl core::marker::Freeze for knotrel_storage::wal::LogRecord
+internal     impl core::marker::Freeze for knotrel_storage::wal::SegmentInfo
+internal     impl core::marker::Freeze for knotrel_storage::wal::WalError
+internal     impl core::marker::Freeze for knotrel_storage::wal::WindowEntry
+experimental impl core::marker::Send for knotrel_storage::catalog::Catalog
+experimental impl core::marker::Send for knotrel_storage::catalog::CatalogError
+experimental impl core::marker::Send for knotrel_storage::catalog::CatalogGraph
+experimental impl core::marker::Send for knotrel_storage::catalog::CreationDecision
+experimental impl core::marker::Send for knotrel_storage::catalog::CreationEntry
+experimental impl core::marker::Send for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Send for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl core::marker::Send for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::marker::Send for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::marker::Send for knotrel_storage::wal::CommitPosition
+experimental impl core::marker::Send for knotrel_storage::wal::HoldId
+experimental impl core::marker::Send for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::marker::Send for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::marker::Send for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::marker::Send for knotrel_storage::wal::LogRecord
+experimental impl core::marker::Send for knotrel_storage::wal::MemoryLogStore
+experimental impl core::marker::Send for knotrel_storage::wal::SegmentInfo
+experimental impl core::marker::Send for knotrel_storage::wal::WalError
+experimental impl core::marker::Send for knotrel_storage::wal::WindowEntry
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::Catalog
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CatalogError
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CatalogGraph
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CreationDecision
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CreationEntry
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::checkpoint::CheckpointInfo
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::checkpoint::CheckpointState
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::CommitPosition
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::HoldId
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyLookup<'a>
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyStamp
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyWindow
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::LogRecord
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::SegmentInfo
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::WalError
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::WindowEntry
+experimental impl core::marker::Sync for knotrel_storage::catalog::Catalog
+experimental impl core::marker::Sync for knotrel_storage::catalog::CatalogError
+experimental impl core::marker::Sync for knotrel_storage::catalog::CatalogGraph
+experimental impl core::marker::Sync for knotrel_storage::catalog::CreationDecision
+experimental impl core::marker::Sync for knotrel_storage::catalog::CreationEntry
+experimental impl core::marker::Sync for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Sync for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl core::marker::Sync for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::marker::Sync for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::marker::Sync for knotrel_storage::wal::CommitPosition
+experimental impl core::marker::Sync for knotrel_storage::wal::HoldId
+experimental impl core::marker::Sync for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::marker::Sync for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::marker::Sync for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::marker::Sync for knotrel_storage::wal::LogRecord
+experimental impl core::marker::Sync for knotrel_storage::wal::MemoryLogStore
+experimental impl core::marker::Sync for knotrel_storage::wal::SegmentInfo
+experimental impl core::marker::Sync for knotrel_storage::wal::WalError
+experimental impl core::marker::Sync for knotrel_storage::wal::WindowEntry
+experimental impl core::marker::Unpin for knotrel_storage::catalog::Catalog
+experimental impl core::marker::Unpin for knotrel_storage::catalog::CatalogError
+experimental impl core::marker::Unpin for knotrel_storage::catalog::CatalogGraph
+experimental impl core::marker::Unpin for knotrel_storage::catalog::CreationDecision
+experimental impl core::marker::Unpin for knotrel_storage::catalog::CreationEntry
+experimental impl core::marker::Unpin for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Unpin for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl core::marker::Unpin for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::marker::Unpin for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::marker::Unpin for knotrel_storage::wal::CommitPosition
+experimental impl core::marker::Unpin for knotrel_storage::wal::HoldId
+experimental impl core::marker::Unpin for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::marker::Unpin for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::marker::Unpin for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::marker::Unpin for knotrel_storage::wal::LogRecord
+experimental impl core::marker::Unpin for knotrel_storage::wal::MemoryLogStore
+experimental impl core::marker::Unpin for knotrel_storage::wal::SegmentInfo
+experimental impl core::marker::Unpin for knotrel_storage::wal::WalError
+experimental impl core::marker::Unpin for knotrel_storage::wal::WindowEntry
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::Catalog
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CatalogError
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CatalogGraph
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CreationDecision
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CreationEntry
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::MemoryCatalogStore
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::checkpoint::CheckpointInfo
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::checkpoint::CheckpointState
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::CommitPosition
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::HoldId
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyLookup<'a>
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyStamp
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyWindow
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::LogRecord
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::MemoryLogStore
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::SegmentInfo
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::WalError
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::WindowEntry
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::Catalog
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CatalogError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CatalogGraph
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CreationDecision
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CreationEntry
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::CommitPosition
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::HoldId
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LogRecord
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::MemoryLogStore
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::SegmentInfo
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::WalError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::WindowEntry
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::Catalog
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CatalogError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CatalogGraph
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CreationDecision
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CreationEntry
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::checkpoint::CheckpointInfo
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::checkpoint::CheckpointState
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::CommitPosition
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::HoldId
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyStamp
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LogRecord
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::MemoryLogStore
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::SegmentInfo
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::WalError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::WindowEntry
+experimental impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl knotrel_storage::wal::LogStore for knotrel_storage::wal::MemoryLogStore
+experimental knotrel_storage::CorruptKind::PositionGap
+experimental knotrel_storage::StoreError::GraphMismatch
+experimental knotrel_storage::StoreError::GraphMismatch::expected
+experimental knotrel_storage::StoreError::GraphMismatch::found
+experimental knotrel_storage::StoreError::NotACheckpoint
+experimental knotrel_storage::catalog
+experimental knotrel_storage::catalog::CATALOG_FORMAT_VERSION
+experimental knotrel_storage::catalog::CREATION_WINDOW_MS
+experimental knotrel_storage::catalog::Catalog
+experimental knotrel_storage::catalog::Catalog::create_graph
+experimental knotrel_storage::catalog::Catalog::creations
+experimental knotrel_storage::catalog::Catalog::decide_creation
+experimental knotrel_storage::catalog::Catalog::expire_creations
+experimental knotrel_storage::catalog::Catalog::from_parts
+experimental knotrel_storage::catalog::Catalog::graph
+experimental knotrel_storage::catalog::Catalog::graphs
+experimental knotrel_storage::catalog::Catalog::is_empty
+experimental knotrel_storage::catalog::Catalog::len
+experimental knotrel_storage::catalog::Catalog::mark_deleting
+experimental knotrel_storage::catalog::Catalog::new
+experimental knotrel_storage::catalog::Catalog::remove_graph
+experimental knotrel_storage::catalog::Catalog::update_graph
+experimental knotrel_storage::catalog::CatalogError
+experimental knotrel_storage::catalog::CatalogError::Corrupt
+experimental knotrel_storage::catalog::CatalogError::Corrupt::0
+experimental knotrel_storage::catalog::CatalogError::CreationRefused
+experimental knotrel_storage::catalog::CatalogError::CreationRefused::0
+experimental knotrel_storage::catalog::CatalogError::DuplicateGraph
+experimental knotrel_storage::catalog::CatalogError::DuplicateGraph::0
+experimental knotrel_storage::catalog::CatalogError::GraphDeleting
+experimental knotrel_storage::catalog::CatalogError::GraphDeleting::0
+experimental knotrel_storage::catalog::CatalogError::Invalid
+experimental knotrel_storage::catalog::CatalogError::Invalid::0
+experimental knotrel_storage::catalog::CatalogError::Io
+experimental knotrel_storage::catalog::CatalogError::Io::kind
+experimental knotrel_storage::catalog::CatalogError::Io::op
+experimental knotrel_storage::catalog::CatalogError::LimitExceeded
+experimental knotrel_storage::catalog::CatalogError::LimitExceeded::found
+experimental knotrel_storage::catalog::CatalogError::LimitExceeded::limit
+experimental knotrel_storage::catalog::CatalogError::Locked
+experimental knotrel_storage::catalog::CatalogError::UnknownGraph
+experimental knotrel_storage::catalog::CatalogError::UnknownGraph::0
+experimental knotrel_storage::catalog::CatalogError::UnsupportedVersion
+experimental knotrel_storage::catalog::CatalogError::UnsupportedVersion::found
+experimental knotrel_storage::catalog::CatalogGraph
+experimental knotrel_storage::catalog::CatalogGraph::authority
+experimental knotrel_storage::catalog::CatalogGraph::created_at_ms
+experimental knotrel_storage::catalog::CatalogGraph::description
+experimental knotrel_storage::catalog::CatalogGraph::engine
+experimental knotrel_storage::catalog::CatalogGraph::environment
+experimental knotrel_storage::catalog::CatalogGraph::graph_id
+experimental knotrel_storage::catalog::CatalogGraph::lifecycle
+experimental knotrel_storage::catalog::CatalogGraph::metadata
+experimental knotrel_storage::catalog::CatalogGraph::name
+experimental knotrel_storage::catalog::CatalogGraph::persistence
+experimental knotrel_storage::catalog::CatalogGraph::residency
+experimental knotrel_storage::catalog::CatalogGraph::revision
+experimental knotrel_storage::catalog::CatalogGraph::tenant_id
+experimental knotrel_storage::catalog::CatalogGraph::validate
+experimental knotrel_storage::catalog::CatalogStore
+experimental knotrel_storage::catalog::CatalogStore::load
+experimental knotrel_storage::catalog::CatalogStore::publish
+experimental knotrel_storage::catalog::CreationDecision
+experimental knotrel_storage::catalog::CreationDecision::Deleted
+experimental knotrel_storage::catalog::CreationDecision::Deleted::graph_id
+experimental knotrel_storage::catalog::CreationDecision::New
+experimental knotrel_storage::catalog::CreationDecision::Replay
+experimental knotrel_storage::catalog::CreationDecision::Replay::graph_id
+experimental knotrel_storage::catalog::CreationDecision::Reused
+experimental knotrel_storage::catalog::CreationDecision::Reused::graph_id
+experimental knotrel_storage::catalog::CreationDecision::WindowFull
+experimental knotrel_storage::catalog::CreationEntry
+experimental knotrel_storage::catalog::CreationEntry::created_at_ms
+experimental knotrel_storage::catalog::CreationEntry::graph_id
+experimental knotrel_storage::catalog::CreationEntry::is_live
+experimental knotrel_storage::catalog::CreationEntry::key
+experimental knotrel_storage::catalog::CreationEntry::request_digest
+experimental knotrel_storage::catalog::CreationEntry::tenant_id
+experimental knotrel_storage::catalog::CreationEntry::validate
+experimental knotrel_storage::catalog::GraphLifecycle
+experimental knotrel_storage::catalog::GraphLifecycle::Active
+experimental knotrel_storage::catalog::GraphLifecycle::Deleting
+experimental knotrel_storage::catalog::MAX_CREATION_ENTRIES_PER_TENANT
+experimental knotrel_storage::catalog::MAX_CREATION_KEY_BYTES
+experimental knotrel_storage::catalog::MemoryCatalogStore
+experimental knotrel_storage::catalog::MemoryCatalogStore::fail_next_publish
+experimental knotrel_storage::catalog::MemoryCatalogStore::new
+experimental knotrel_storage::catalog::MemoryCatalogStore::publications
+experimental knotrel_storage::checkpoint
+experimental knotrel_storage::checkpoint::CHECKPOINT_FORMAT_VERSION
+experimental knotrel_storage::checkpoint::CheckpointInfo
+experimental knotrel_storage::checkpoint::CheckpointInfo::position
+experimental knotrel_storage::checkpoint::CheckpointInfo::snapshot
+experimental knotrel_storage::checkpoint::CheckpointInfo::window_keys
+experimental knotrel_storage::checkpoint::CheckpointState
+experimental knotrel_storage::checkpoint::CheckpointState::position
+experimental knotrel_storage::checkpoint::CheckpointState::window
+experimental knotrel_storage::checkpoint::CheckpointStore
+experimental knotrel_storage::checkpoint::CheckpointStore::checkpoints
+experimental knotrel_storage::checkpoint::CheckpointStore::publish_checkpoint
+experimental knotrel_storage::checkpoint::CheckpointStore::restore_checkpoint
+experimental knotrel_storage::checkpoint::CheckpointStore::retained_floor
+experimental knotrel_storage::wal
+experimental knotrel_storage::wal::CommitPosition
+experimental knotrel_storage::wal::CommitPosition::ZERO
+experimental knotrel_storage::wal::CommitPosition::get
+experimental knotrel_storage::wal::CommitPosition::new
+experimental knotrel_storage::wal::HoldId
+experimental knotrel_storage::wal::HoldId::get
+experimental knotrel_storage::wal::HoldId::new
+experimental knotrel_storage::wal::IDEMPOTENCY_WINDOW_KEYS
+experimental knotrel_storage::wal::IdempotencyLookup
+experimental knotrel_storage::wal::IdempotencyLookup::Absent
+experimental knotrel_storage::wal::IdempotencyLookup::Conflict
+experimental knotrel_storage::wal::IdempotencyLookup::Conflict::0
+experimental knotrel_storage::wal::IdempotencyLookup::Replay
+experimental knotrel_storage::wal::IdempotencyLookup::Replay::0
+experimental knotrel_storage::wal::IdempotencyStamp
+experimental knotrel_storage::wal::IdempotencyStamp::key
+experimental knotrel_storage::wal::IdempotencyStamp::request_digest
+experimental knotrel_storage::wal::IdempotencyWindow
+experimental knotrel_storage::wal::IdempotencyWindow::capacity
+experimental knotrel_storage::wal::IdempotencyWindow::get
+experimental knotrel_storage::wal::IdempotencyWindow::insert
+experimental knotrel_storage::wal::IdempotencyWindow::is_empty
+experimental knotrel_storage::wal::IdempotencyWindow::iter
+experimental knotrel_storage::wal::IdempotencyWindow::len
+experimental knotrel_storage::wal::IdempotencyWindow::lookup
+experimental knotrel_storage::wal::IdempotencyWindow::new
+experimental knotrel_storage::wal::IdempotencyWindow::observe
+experimental knotrel_storage::wal::IdempotencyWindow::with_capacity
+experimental knotrel_storage::wal::LogRecord
+experimental knotrel_storage::wal::LogRecord::after
+experimental knotrel_storage::wal::LogRecord::before
+experimental knotrel_storage::wal::LogRecord::idempotency
+experimental knotrel_storage::wal::LogRecord::operations
+experimental knotrel_storage::wal::LogRecord::outcomes
+experimental knotrel_storage::wal::LogRecord::outcomes_digest
+experimental knotrel_storage::wal::LogRecord::validate
+experimental knotrel_storage::wal::LogStore
+experimental knotrel_storage::wal::LogStore::append
+experimental knotrel_storage::wal::LogStore::appended_position
+experimental knotrel_storage::wal::LogStore::durable_position
+experimental knotrel_storage::wal::LogStore::first_position
+experimental knotrel_storage::wal::LogStore::graph_id
+experimental knotrel_storage::wal::LogStore::holds
+experimental knotrel_storage::wal::LogStore::place_hold
+experimental knotrel_storage::wal::LogStore::read_from
+experimental knotrel_storage::wal::LogStore::release_hold
+experimental knotrel_storage::wal::LogStore::remove_segments
+experimental knotrel_storage::wal::LogStore::segments_from
+experimental knotrel_storage::wal::LogStore::sync
+experimental knotrel_storage::wal::MAX_IDEMPOTENCY_KEY_BYTES
+experimental knotrel_storage::wal::MAX_OUTCOMES_BYTES
+experimental knotrel_storage::wal::MAX_REQUEST_DIGEST_BYTES
+experimental knotrel_storage::wal::MemoryLogStore
+experimental knotrel_storage::wal::MemoryLogStore::crash
+experimental knotrel_storage::wal::MemoryLogStore::fail_next_append
+experimental knotrel_storage::wal::MemoryLogStore::fail_next_sync
+experimental knotrel_storage::wal::MemoryLogStore::is_failed
+experimental knotrel_storage::wal::MemoryLogStore::new
+experimental knotrel_storage::wal::RETAINED_CHECKPOINTS
+experimental knotrel_storage::wal::SegmentInfo
+experimental knotrel_storage::wal::SegmentInfo::active
+experimental knotrel_storage::wal::SegmentInfo::base
+experimental knotrel_storage::wal::SegmentInfo::end
+experimental knotrel_storage::wal::SegmentInfo::records
+experimental knotrel_storage::wal::SegmentInfo::size_bytes
+experimental knotrel_storage::wal::WalError
+experimental knotrel_storage::wal::WalError::Corrupt
+experimental knotrel_storage::wal::WalError::Corrupt::kind
+experimental knotrel_storage::wal::WalError::Corrupt::offset
+experimental knotrel_storage::wal::WalError::Corrupt::segment
+experimental knotrel_storage::wal::WalError::Failed
+experimental knotrel_storage::wal::WalError::GraphMismatch
+experimental knotrel_storage::wal::WalError::GraphMismatch::expected
+experimental knotrel_storage::wal::WalError::GraphMismatch::found
+experimental knotrel_storage::wal::WalError::InvalidRecord
+experimental knotrel_storage::wal::WalError::InvalidRecord::0
+experimental knotrel_storage::wal::WalError::Io
+experimental knotrel_storage::wal::WalError::Io::kind
+experimental knotrel_storage::wal::WalError::Io::op
+experimental knotrel_storage::wal::WalError::Locked
+experimental knotrel_storage::wal::WalError::NotFound
+experimental knotrel_storage::wal::WalError::PositionMismatch
+experimental knotrel_storage::wal::WalError::PositionMismatch::expected
+experimental knotrel_storage::wal::WalError::PositionMismatch::found
+experimental knotrel_storage::wal::WalError::PositionUnavailable
+experimental knotrel_storage::wal::WalError::PositionUnavailable::first
+experimental knotrel_storage::wal::WalError::PositionUnavailable::last
+experimental knotrel_storage::wal::WalError::PositionUnavailable::requested
+experimental knotrel_storage::wal::WalError::RecordTooLarge
+experimental knotrel_storage::wal::WalError::RecordTooLarge::found
+experimental knotrel_storage::wal::WalError::RecordTooLarge::limit
+experimental knotrel_storage::wal::WalError::UnknownHold
+experimental knotrel_storage::wal::WalError::UnsupportedVersion
+experimental knotrel_storage::wal::WalError::UnsupportedVersion::found
+experimental knotrel_storage::wal::WindowEntry
+experimental knotrel_storage::wal::WindowEntry::key
+experimental knotrel_storage::wal::WindowEntry::outcomes
+experimental knotrel_storage::wal::WindowEntry::position
+experimental knotrel_storage::wal::WindowEntry::request_digest
+experimental knotrel_storage::wal::retained_floor
+experimental knotrel_storage::wal::segment_deletable
