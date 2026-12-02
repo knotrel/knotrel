@@ -20,7 +20,7 @@ it (the Compose example turns them all on):
 Why each is optional, and what it costs: [docs/console.md](../docs/console.md#server-flags-in-short).
 
 > **Status: released.** Console 1.3.0 was released together with server 1.3.0
-> (2026-12-01).
+> (2026-12-02).
 
 **Versions.** The console has the same version as the server (lockstep):
 use them at the same version. Console 1.3 also works with server 1.2
