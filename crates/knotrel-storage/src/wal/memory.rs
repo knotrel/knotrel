@@ -233,9 +233,8 @@ impl LogStore for MemoryLogStore {
                 records: Vec::new(),
             });
         }
-        if let Some(active) = state.segments.last_mut() {
-            active.records.push(record.clone());
-        }
+        let last = state.segments.len() - 1;
+        state.segments[last].records.push(record.clone());
         Ok(record.after)
     }
 

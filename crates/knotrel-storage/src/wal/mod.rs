@@ -675,10 +675,11 @@ impl IdempotencyWindow {
         }
         self.by_key.insert(entry.key.clone(), entry.position);
         self.by_position.insert(entry.position, entry);
-        while self.by_position.len() > self.capacity {
-            if let Some((_, evicted)) = self.by_position.pop_first() {
-                self.by_key.remove(&evicted.key);
-            }
+        // One insertion exceeds the capacity by at most one key.
+        if self.by_position.len() > self.capacity
+            && let Some((_, evicted)) = self.by_position.pop_first()
+        {
+            self.by_key.remove(&evicted.key);
         }
         Ok(())
     }

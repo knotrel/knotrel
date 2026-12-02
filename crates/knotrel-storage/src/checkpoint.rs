@@ -121,3 +121,88 @@ pub trait CheckpointStore {
         Ok(retained_floor(&positions))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::ImageHeader;
+    use crate::store::SnapshotId;
+
+    /// A store that only lists checkpoints, to test the provided method.
+    struct Listed(Vec<u64>);
+
+    impl CheckpointStore for Listed {
+        fn publish_checkpoint(
+            &self,
+            _state: &CheckpointState,
+            _source: &mut dyn ImageSource,
+        ) -> Result<PublishReport, StoreError> {
+            Err(StoreError::Cancelled)
+        }
+
+        fn checkpoints(&self) -> Result<Vec<CheckpointInfo>, StoreError> {
+            Ok(self
+                .0
+                .iter()
+                .map(|&position| CheckpointInfo {
+                    snapshot: SnapshotInfo {
+                        id: SnapshotId::new(position),
+                        size_bytes: 0,
+                        header: ImageHeader::default(),
+                    },
+                    position: CommitPosition::new(position),
+                    window_keys: 0,
+                })
+                .collect())
+        }
+
+        fn restore_checkpoint(
+            &self,
+            _info: &CheckpointInfo,
+            _expected_graph_id: &str,
+            _sink: &mut dyn ImageSink,
+        ) -> Result<IdempotencyWindow, StoreError> {
+            Err(StoreError::NotACheckpoint)
+        }
+    }
+
+    #[test]
+    fn the_retained_floor_is_the_older_of_the_two_newest() {
+        assert_eq!(Listed(vec![]).retained_floor(), Ok(None));
+        assert_eq!(Listed(vec![7]).retained_floor(), Ok(None));
+        assert_eq!(
+            Listed(vec![9, 7, 3]).retained_floor(),
+            Ok(Some(CommitPosition::new(7)))
+        );
+        let store = Listed(vec![]);
+        let state = CheckpointState::default();
+        assert_eq!(state.position, CommitPosition::ZERO);
+        let mut collector = crate::ImageCollector::new();
+        let config = crate::GraphConfig {
+            engine: "compact-bfs".into(),
+            authority: "knotrel".into(),
+            persistence: "wal".into(),
+            ..crate::GraphConfig::default()
+        };
+        let image = crate::LogicalImage::new(
+            crate::GraphIdentity::default(),
+            config,
+            crate::SourceProgress::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(
+            store
+                .publish_checkpoint(&state, &mut image.source())
+                .is_err()
+        );
+        assert!(store.checkpoints().unwrap().is_empty());
+        let info = Listed(vec![1]).checkpoints().unwrap().remove(0);
+        assert!(
+            store
+                .restore_checkpoint(&info, "g", &mut collector)
+                .is_err()
+        );
+    }
+}

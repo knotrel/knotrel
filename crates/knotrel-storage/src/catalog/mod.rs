@@ -468,16 +468,14 @@ impl Catalog {
     /// [`CatalogError::UnknownGraph`] if it is not catalogued;
     /// [`CatalogError::Invalid`] if it is not marked `deleting`.
     pub fn remove_graph(&mut self, graph_id: &str) -> Result<CatalogGraph, CatalogError> {
-        match self.graphs.get(graph_id) {
-            None => Err(CatalogError::UnknownGraph(graph_id.to_owned())),
-            Some(graph) if graph.lifecycle != GraphLifecycle::Deleting => {
-                Err(invalid("only a deleting graph can be removed"))
-            }
-            Some(_) => self
-                .graphs
-                .remove(graph_id)
-                .ok_or_else(|| CatalogError::UnknownGraph(graph_id.to_owned())),
+        let Some(graph) = self.graphs.remove(graph_id) else {
+            return Err(CatalogError::UnknownGraph(graph_id.to_owned()));
+        };
+        if graph.lifecycle != GraphLifecycle::Deleting {
+            self.graphs.insert(graph.graph_id.clone(), graph);
+            return Err(invalid("only a deleting graph can be removed"));
         }
+        Ok(graph)
     }
 }
 

@@ -1,6 +1,7 @@
 use std::io::ErrorKind;
 
 use super::*;
+use crate::crc::crc32c;
 
 fn p(n: u64) -> CommitPosition {
     CommitPosition::new(n)
@@ -31,6 +32,7 @@ fn read_all(log: &dyn LogStore, from: u64) -> Result<Vec<LogRecord>, WalError> {
 #[test]
 fn record_validation() {
     assert_eq!(record(0, Some("k")).validate(), Ok(()));
+    assert_eq!(record(0, None).outcomes_digest(), crc32c(&[9, 9]));
     let mut bad = record(3, None);
     bad.after = p(3);
     assert!(matches!(bad.validate(), Err(WalError::InvalidRecord(_))));
@@ -110,8 +112,12 @@ fn window_keeps_the_last_keys_in_commit_order() {
 
 #[test]
 fn window_refuses_duplicates_and_disorder() {
-    let mut window = IdempotencyWindow::new();
+    let mut window = IdempotencyWindow::default();
+    assert_eq!(window, IdempotencyWindow::new());
     assert_eq!(window.capacity(), IDEMPOTENCY_WINDOW_KEYS);
+    let mut huge = record(1, Some("big"));
+    huge.outcomes = vec![0; MAX_OUTCOMES_BYTES + 1];
+    assert!(window.observe(&huge).is_err());
     assert_eq!(IdempotencyWindow::with_capacity(0).capacity(), 1);
     window.observe(&record(5, Some("a"))).unwrap();
     let before = window.clone();
