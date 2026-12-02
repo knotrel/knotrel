@@ -198,7 +198,7 @@ durable state. "Replacement" means publication of a new generation by import.
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `http_requests_total` | counter | What are callers sending and receiving? | One per request (section 3), recorded by `metrics::track_http` when the inner service returns a response, or by its drop guard as `cancelled` if the future is dropped first. Never both. | section 7 | continues | **implemented** | E |
 | `http_request_duration_seconds` | histogram, s | How long does the server take to produce a response? | Server-side, from middleware entry to response construction (section 2). Includes `request_timeout` and `shutting_down` responses. Excludes body transmission, cancelled requests and worker time after the caller has gone. | `route` | continues | **implemented** | E |
-| `requests_rejected_total` | counter | Is work refused before execution, why, and on which admission lane? | One per request refused before its graph job or import runs, at the boundary that refuses it (section 8). At most one per request. `lane` names the admission lane whose permits were exhausted (section 21). | `reason` ∈ {`busy`, `import_capacity`, `shutting_down`, `unavailable`}; `lane` ∈ {`shared`, `feeder_data`, `feeder_control`, `import`, `none`}, only the 6 combinations of section 21 | continues | **implemented** | E |
+| `requests_rejected_total` | counter | Is work refused before execution, why, and on which admission lane? | One per request refused before its graph job or import runs, at the boundary that refuses it (section 8). At most one per request. `lane` names the admission lane whose permits were exhausted (section 21). | `reason` ∈ {`busy`, `import_capacity`, `shutting_down`, `unavailable`, `tenant_quota`}; `lane` ∈ {`shared`, `feeder_data`, `feeder_control`, `import`, `none`}, only the 7 combinations of sections 21 and 24 | continues | **implemented** | E |
 | `requests_outcome_uncertain_total` | counter | How often may a state change have happened without its caller learning the result? | One per **observation**, not per distinct request (section 8): a caller stopped waiting for an admitted state-changing job (`request_timeout`, `cancelled`), or such a job's worker panicked (`worker_panic`). One request can contribute a caller observation and later a `worker_panic`. `http_requests_total{status_class="cancelled"}` is unchanged and counts every dropped request, including probes and reads. | `cause` ∈ {`request_timeout`, `cancelled`, `worker_panic`} | continues | **implemented** | E |
 | `graph_jobs_outstanding` | gauge, jobs | How deep is each lane's backlog? | Admission permits of the lane held at scrape (section 21): jobs admitted on the lane and not yet finished by their worker, queued or running, including jobs whose caller timed out or was cancelled; for the import lane, the import from permit acquisition (before body receipt) to its end. Never above `graph_job_capacity` of the same lane. The process-wide drain count (`Lifecycle::outstanding_jobs`) is not exported. | `lane` ∈ {`shared`, `feeder_data`, `feeder_control`, `import`} | unaffected | **implemented** | E |
 | `graph_job_capacity` | gauge, jobs | What is each lane's admission limit? | Permit limit of the lane, constant after startup: `shared` = `max_pending_jobs`, `feeder_data` = `KNOTREL_FEEDER_RESERVED_JOBS`, `feeder_control` = 2, `import` = 1 (section 21). | `lane`, same values and series as `graph_jobs_outstanding` | constant | **implemented** | E |
@@ -470,6 +470,7 @@ jobs are state-changing.
 | --- | --- | --- | --- | --- |
 | Admission capacity exhausted | `try_acquire_owned` failure of the request's lane in `Service::admit_in` (shared, feeder data or feeder control) | `requests_rejected_total{reason="busy",lane=<that lane>}` (section 21). HTTP `503 busy` on every lane, including feeder session, heartbeat, events, gap and barrier calls (section 2; `503 import_in_progress` until v0.9.x). | request | caller |
 | Import permit exhausted | `Service::acquire_import_permit` | `requests_rejected_total{reason="import_capacity",lane="import"}` | request | caller |
+| Tenant pending-job quota (new in 1.4) | `Service::admit_on` for a job on a created graph whose tenant holds its `KNOTREL_TENANT_MAX_PENDING_JOBS` slots (section 24) | `requests_rejected_total{reason="tenant_quota",lane="none"}`. HTTP `503 busy`. | request | caller |
 | Shutdown | `lifecycle::shutdown_gate` refusing a non-probe request while draining. This includes requests that would never create a graph job, such as `/v1/info` and unmatched routes. | `requests_rejected_total{reason="shutting_down",lane="none"}` | request | caller |
 | Service already unavailable | The first check that refuses: `api::check_service_available`; the entry checks of `Service::run` and `execute_feeder_worker`; or the in-worker check under the graph lock (`graph.failed` or the unavailable flag) in `run`, `execute_feeder_worker` and `Service::import`. That check refuses before any change is applied to the live graph or a candidate is published; for import, JSON parsing and candidate construction may already have happened off-lock. | `requests_rejected_total{reason="unavailable",lane="none"}` | request | caller, or worker for the in-worker check |
 | Request timeout | `lifecycle::request_timeout` drops a caller that is still waiting for an admitted state-changing job | `requests_outcome_uncertain_total{cause="request_timeout"}` | observation | caller-side drop guard |
@@ -531,7 +532,7 @@ already disarmed its drop guard.
 
 | Series | Type | Values |
 | --- | --- | --- |
-| `knotrel_requests_rejected_total{reason,lane}` | counter | 4 (`lane` added in v1.0.0; 6 series in source-managed mode: section 21) |
+| `knotrel_requests_rejected_total{reason,lane}` | counter | 4 (`lane` added in v1.0.0; 6 series in source-managed mode: section 21; one more in both modes from 1.4: section 24) |
 | `knotrel_requests_outcome_uncertain_total{cause}` | counter | 3 |
 
 These add 7 series. The maximum becomes **1247 standalone, 1252
@@ -1821,3 +1822,53 @@ gauges when it publishes the graph; its `loading` phase is visible in
 `size_bytes`, `generation` and `pruned` on success, and the error on failure;
 a retention failure after a durable publication is a warning. No performance
 claim is made for snapshots (tracked by #187).
+
+## 24. Per-graph data routes (experimental, new in 1.4)
+
+The per-graph data routes of #155 G2 (`docs/http-api.md`, "Per-graph data
+routes") run the jobs of the single-graph routes on graphs created through
+`/v1/graphs`. No metric gains a graph or tenant label: every series stays
+bounded by compile-time sets, whatever the number of graphs or tenants.
+
+- **`route`** gains the seven templates `/v1/graphs/{graph_id}/operations`,
+  `/batch`, `/stats`, `/nodes`, `/nodes/{node}`, `/nodes/{node}/edges` and
+  `/edges` (always registered). Graph and node identifiers never appear in
+  the label. The bound grows by 7 × 10 × 7 = 490 series for
+  `http_requests_total` and 7 × 18 = 126 for
+  `http_request_duration_seconds`.
+- **`requests_rejected_total`** gains `reason="tenant_quota"`, `lane="none"`,
+  in both modes: a job on a created graph refused at admission because its
+  tenant holds all its `KNOTREL_TENANT_MAX_PENDING_JOBS` slots over all its
+  graphs (HTTP `503 busy`). A tenant quota is not an admission lane, so it is
+  not split by lane, and it carries no tenant label. Like every rejection it
+  is one atomic increment of a pre-created counter, created at zero. The
+  default graph has no tenant quota and never produces it. A job waiting for
+  one of the tenant's `KNOTREL_TENANT_MAX_EXECUTING_JOBS` slots is not
+  refused and is not counted; the wait is part of the request's time.
+- A created graph that starts deleting between its lookup and the admission
+  of the job answers 404 `graph_not_found`, which is not a rejection. A job
+  on a failed created graph is counted as `reason="unavailable"` and answered
+  409 `graph_unavailable`.
+- **Other families.** Operation, job-phase and uncertain-outcome observations
+  of created graphs go into the existing unlabeled series. Their series sets
+  stay those of the server's mode (sections 11 and 12): an observation of a
+  created graph whose recorded mode differs from the server's, such as a
+  mutation of a `standalone` graph on a source-managed server, is recorded
+  only where the server's mode has that series. `knotrel_graph_nodes`,
+  `knotrel_graph_edges`, the lane gauges, readiness, the unavailable flag and
+  the feeder metrics keep describing the default graph.
+
+The calculated maximum grows by 617 series in both modes (490 + 126 + 1).
+The seven-template growth applies whether or not inspection is enabled,
+because the routes are always registered.
+
+**Tests.** `tests/graph_data.rs`
+(`metrics_label_per_graph_routes_and_expose_the_tenant_quota_reason`) checks
+the route templates and the zero-valued `tenant_quota` series;
+`service::per_graph_tests` checks that a refused job is counted once, without
+labels, and that a deleted graph is not counted. The label values are pinned
+by `metrics::tests::rejection_series_pair_each_reason_with_its_lane` and
+`api::GraphRoute`.
+
+**Overhead.** Not measured here: the request-path cost of scoped routes is
+tracked by #188, and no performance claim is made.

@@ -27,6 +27,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   graph_desynchronized: 'The graph is desynchronized; only a replacement import can recover it.',
   graph_not_found: 'No such graph is visible to this identity.',
   graph_quota_exceeded: "The tenant's graph quota is reached; delete a graph first.",
+  graph_unavailable: 'The graph has failed and refuses all work; delete and recreate it.',
   graph_uninitialized: 'No baseline has been imported yet.',
   idempotency_key_reused: 'This idempotency key was already used for a different request.',
   import_in_progress: 'An import is in progress; retry after it completes.',
