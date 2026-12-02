@@ -901,6 +901,11 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_DATA_DIR` | **Planned for 1.4.0, not implemented** ([durable graphs](#durable-graphs-planned-for-140)). Path of the data directory: catalog, checkpoints and logs. Required by `KNOTREL_MODE=durable`; startup fails if it is missing, inaccessible, locked by another process or cannot be opened safely. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR` | unset (nothing persisted) |
 | `KNOTREL_WAL_CHECKPOINT_BYTES` | **Planned for 1.4.0, not implemented.** Log size since the last checkpoint that triggers an automatic checkpoint of a durable graph; range and default set by #158 | to be set by #158 |
 | `KNOTREL_MAX_GRAPHS` | **Planned for 1.4.0, not implemented.** Process-wide maximum number of graphs, bounding the catalog; range and default set by #155/#157 | to be set by #155/#157 |
+| `KNOTREL_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented** ([memory budgets and residency](#memory-budgets-and-residency-planned-for-140)). Global budget of accounted bytes for all graphs and reservations; not an RSS limit. Unset turns residency off | unset (off) |
+| `KNOTREL_TENANT_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented.** Budget of accounted bytes per tenant; the default graph is exempt. Requires `KNOTREL_MEMORY_BUDGET` | the global budget |
+| `KNOTREL_GRAPH_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented.** Budget of accounted bytes per graph. Requires `KNOTREL_MEMORY_BUDGET` | the tenant budget |
+| `KNOTREL_MAX_CONCURRENT_LOADS` | **Planned for 1.4.0, not implemented.** Process-wide number of graph loads running at once; range and default set by #159 | to be set by #159 |
+| `KNOTREL_RESIDENCY_COOLDOWN_MS` | **Planned for 1.4.0, not implemented.** Time after a load during which a graph is not evicted, except as a last resort; range and default set by #159 | to be set by #159 |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3). Admitted jobs of one tenant over all its graph resources; the default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3). Running jobs of one tenant over all its graph resources; the default graph is exempt. Positive integer | available parallelism |
@@ -1429,6 +1434,39 @@ on that graph; `POST /v1/snapshots` for the default graph).
 | `persistence_unavailable` | 409 | creating a `durable` graph without `KNOTREL_DATA_DIR` |
 | `idempotency_window_full` | 409 | `POST /v1/graphs`: the tenant already has 256 valid creation keys |
 | `idempotency_key_reused` | 422 | already defined; extended to mutations of durable graphs |
+
+## Memory budgets and residency (planned for 1.4.0)
+
+**Planned, not implemented.** Decision:
+[ADR 0020](architecture/0020-memory-budgets-and-whole-graph-residency.md).
+Names, defaults and codes below may change until the implementation on
+[#159](https://github.com/knotrel/knotrel/issues/159); `docs/openapi.yaml`
+is updated with it.
+
+**Off by default.** Without `KNOTREL_MEMORY_BUDGET` nothing is accounted or
+evicted, as in 1.3. With it, the global, tenant and graph budgets bound
+*accounted bytes* (engine estimates of resident graphs plus reservations of
+loads, imports and restores). They are not an RSS limit: set the cgroup or
+container memory limit above the global budget, with room for allocator
+overhead and request memory.
+
+**Residency.** A graph's `residency` is fixed at creation: `resident` (never
+unloaded) or `bounded` (may be unloaded while inactive). `bounded` is
+accepted only for `durable` graphs and `source_managed` graphs with
+persistence `snapshot`; anything else is 422. The graph resource will report
+a `residency_state`: `resident`, `unloading`, `unloaded` or `loading`. A
+request to an unloaded graph waits for its load. An unloaded
+`source_managed` graph comes back catching up, and is ready after the
+feeder's barrier.
+
+**Planned error codes.**
+
+| Code | Status | When |
+| --- | --- | --- |
+| `memory_busy` | 503, with `Retry-After` | a load waited for room until the request timeout, or a creation, import or restore could not reserve its peak |
+| `memory_budget_exceeded` | 409 | a write would grow the graph or its tenant beyond its budget; reads are still served |
+| `graph_too_large` | 409 | the graph cannot fit in its graph, tenant or global budget even after every possible eviction |
+| `graph_load_failed` | 503 | loading the graph from disk failed; other graphs are unaffected |
 
 ## Inspection (opt-in)
 
