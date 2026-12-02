@@ -2264,6 +2264,239 @@ experimental impl core::marker::Unpin for knotrel_storage::StoreError
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::StoreError
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::StoreError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::StoreError
+experimental knotrel_storage::backup
+experimental knotrel_storage::backup::BackupError
+experimental knotrel_storage::backup::BackupError::AlreadyExists
+experimental knotrel_storage::backup::BackupError::CorruptManifest
+experimental knotrel_storage::backup::BackupError::CorruptManifest::0
+experimental knotrel_storage::backup::BackupError::DigestMismatch
+experimental knotrel_storage::backup::BackupError::DigestMismatch::path
+experimental knotrel_storage::backup::BackupError::Incomplete
+experimental knotrel_storage::backup::BackupError::InvalidBackupId
+experimental knotrel_storage::backup::BackupError::InvalidManifest
+experimental knotrel_storage::backup::BackupError::InvalidManifest::0
+experimental knotrel_storage::backup::BackupError::Io
+experimental knotrel_storage::backup::BackupError::Io::kind
+experimental knotrel_storage::backup::BackupError::Io::message
+experimental knotrel_storage::backup::BackupError::Io::op
+experimental knotrel_storage::backup::BackupError::LengthMismatch
+experimental knotrel_storage::backup::BackupError::LengthMismatch::expected
+experimental knotrel_storage::backup::BackupError::LengthMismatch::found
+experimental knotrel_storage::backup::BackupError::LengthMismatch::path
+experimental knotrel_storage::backup::BackupError::MissingFile
+experimental knotrel_storage::backup::BackupError::MissingFile::path
+experimental knotrel_storage::backup::BackupError::UnsupportedVersion
+experimental knotrel_storage::backup::BackupError::UnsupportedVersion::found
+experimental knotrel_storage::backup::BackupError::UnsupportedVersion::supported
+experimental impl core::clone::Clone for knotrel_storage::backup::BackupError
+experimental impl core::cmp::Eq for knotrel_storage::backup::BackupError
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupError
+experimental impl core::error::Error for knotrel_storage::backup::BackupError
+experimental impl core::fmt::Debug for knotrel_storage::backup::BackupError
+experimental impl core::fmt::Display for knotrel_storage::backup::BackupError
+internal     impl core::marker::Freeze for knotrel_storage::backup::BackupError
+experimental impl core::marker::Send for knotrel_storage::backup::BackupError
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupError
+experimental impl core::marker::Sync for knotrel_storage::backup::BackupError
+experimental impl core::marker::Unpin for knotrel_storage::backup::BackupError
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupError
+experimental knotrel_storage::backup::BackupFile
+experimental knotrel_storage::backup::BackupFile::format_version
+experimental knotrel_storage::backup::BackupFile::length
+experimental knotrel_storage::backup::BackupFile::path
+experimental knotrel_storage::backup::BackupFile::role
+experimental knotrel_storage::backup::BackupFile::sha256
+experimental impl core::clone::Clone for knotrel_storage::backup::BackupFile
+experimental impl core::cmp::Eq for knotrel_storage::backup::BackupFile
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupFile
+experimental impl core::fmt::Debug for knotrel_storage::backup::BackupFile
+experimental impl core::hash::Hash for knotrel_storage::backup::BackupFile
+internal     impl core::marker::Freeze for knotrel_storage::backup::BackupFile
+experimental impl core::marker::Send for knotrel_storage::backup::BackupFile
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupFile
+experimental impl core::marker::Sync for knotrel_storage::backup::BackupFile
+experimental impl core::marker::Unpin for knotrel_storage::backup::BackupFile
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupFile
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupFile
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupFile
+experimental knotrel_storage::backup::BackupGraphRecord
+experimental knotrel_storage::backup::BackupGraphRecord::authority
+experimental knotrel_storage::backup::BackupGraphRecord::created_at_ms
+experimental knotrel_storage::backup::BackupGraphRecord::description
+experimental knotrel_storage::backup::BackupGraphRecord::engine
+experimental knotrel_storage::backup::BackupGraphRecord::environment
+experimental knotrel_storage::backup::BackupGraphRecord::graph_id
+experimental knotrel_storage::backup::BackupGraphRecord::metadata
+experimental knotrel_storage::backup::BackupGraphRecord::name
+experimental knotrel_storage::backup::BackupGraphRecord::persistence
+experimental knotrel_storage::backup::BackupGraphRecord::residency
+experimental knotrel_storage::backup::BackupGraphRecord::revision
+experimental knotrel_storage::backup::BackupGraphRecord::tenant_id
+experimental impl core::clone::Clone for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::cmp::Eq for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::default::Default for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::fmt::Debug for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::hash::Hash for knotrel_storage::backup::BackupGraphRecord
+internal     impl core::marker::Freeze for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::marker::Send for knotrel_storage::backup::BackupGraphRecord
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::marker::Sync for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::marker::Unpin for knotrel_storage::backup::BackupGraphRecord
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupGraphRecord
+experimental knotrel_storage::backup::BackupKind
+experimental knotrel_storage::backup::BackupKind::Durable
+experimental knotrel_storage::backup::BackupKind::ExternalSnapshot
+experimental impl core::clone::Clone for knotrel_storage::backup::BackupKind
+internal     impl core::clone::TrivialClone for knotrel_storage::backup::BackupKind
+experimental impl core::cmp::Eq for knotrel_storage::backup::BackupKind
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupKind
+experimental impl core::fmt::Debug for knotrel_storage::backup::BackupKind
+experimental impl core::hash::Hash for knotrel_storage::backup::BackupKind
+experimental impl core::marker::Copy for knotrel_storage::backup::BackupKind
+internal     impl core::marker::Freeze for knotrel_storage::backup::BackupKind
+experimental impl core::marker::Send for knotrel_storage::backup::BackupKind
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupKind
+experimental impl core::marker::Sync for knotrel_storage::backup::BackupKind
+experimental impl core::marker::Unpin for knotrel_storage::backup::BackupKind
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupKind
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupKind
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupKind
+experimental knotrel_storage::backup::BackupManifest
+experimental knotrel_storage::backup::BackupManifest::backup_id
+experimental knotrel_storage::backup::BackupManifest::checkpoint_position
+experimental knotrel_storage::backup::BackupManifest::completed_at_ms
+experimental knotrel_storage::backup::BackupManifest::decode
+experimental knotrel_storage::backup::BackupManifest::encode
+experimental knotrel_storage::backup::BackupManifest::end_position
+experimental knotrel_storage::backup::BackupManifest::files
+experimental knotrel_storage::backup::BackupManifest::kind
+experimental knotrel_storage::backup::BackupManifest::record
+experimental knotrel_storage::backup::BackupManifest::segment_path
+experimental knotrel_storage::backup::BackupManifest::sha256sums
+experimental knotrel_storage::backup::BackupManifest::source
+experimental knotrel_storage::backup::BackupManifest::validate
+experimental knotrel_storage::backup::BackupManifest::writer_version
+experimental impl core::clone::Clone for knotrel_storage::backup::BackupManifest
+experimental impl core::cmp::Eq for knotrel_storage::backup::BackupManifest
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupManifest
+experimental impl core::fmt::Debug for knotrel_storage::backup::BackupManifest
+experimental impl core::hash::Hash for knotrel_storage::backup::BackupManifest
+internal     impl core::marker::Freeze for knotrel_storage::backup::BackupManifest
+experimental impl core::marker::Send for knotrel_storage::backup::BackupManifest
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupManifest
+experimental impl core::marker::Sync for knotrel_storage::backup::BackupManifest
+experimental impl core::marker::Unpin for knotrel_storage::backup::BackupManifest
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupManifest
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupManifest
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupManifest
+experimental knotrel_storage::backup::CHECKPOINT_FILE
+experimental knotrel_storage::backup::FileDigester
+experimental knotrel_storage::backup::FileDigester::finish
+experimental knotrel_storage::backup::FileDigester::new
+experimental knotrel_storage::backup::FileDigester::update
+experimental impl core::clone::Clone for knotrel_storage::backup::FileDigester
+experimental impl core::default::Default for knotrel_storage::backup::FileDigester
+experimental impl core::fmt::Debug for knotrel_storage::backup::FileDigester
+internal     impl core::marker::Freeze for knotrel_storage::backup::FileDigester
+experimental impl core::marker::Send for knotrel_storage::backup::FileDigester
+experimental impl core::marker::Sync for knotrel_storage::backup::FileDigester
+experimental impl core::marker::Unpin for knotrel_storage::backup::FileDigester
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::FileDigester
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::FileDigester
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::FileDigester
+experimental knotrel_storage::backup::FileRole
+experimental knotrel_storage::backup::FileRole::Checkpoint
+experimental knotrel_storage::backup::FileRole::Segment
+experimental knotrel_storage::backup::FileRole::Segment::first
+experimental knotrel_storage::backup::FileRole::Segment::last
+experimental impl core::clone::Clone for knotrel_storage::backup::FileRole
+internal     impl core::clone::TrivialClone for knotrel_storage::backup::FileRole
+experimental impl core::cmp::Eq for knotrel_storage::backup::FileRole
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::FileRole
+experimental impl core::fmt::Debug for knotrel_storage::backup::FileRole
+experimental impl core::hash::Hash for knotrel_storage::backup::FileRole
+experimental impl core::marker::Copy for knotrel_storage::backup::FileRole
+internal     impl core::marker::Freeze for knotrel_storage::backup::FileRole
+experimental impl core::marker::Send for knotrel_storage::backup::FileRole
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::FileRole
+experimental impl core::marker::Sync for knotrel_storage::backup::FileRole
+experimental impl core::marker::Unpin for knotrel_storage::backup::FileRole
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::FileRole
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::FileRole
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::FileRole
+experimental knotrel_storage::backup::MANIFEST_FILE
+experimental knotrel_storage::backup::MANIFEST_FORMAT_VERSION
+experimental knotrel_storage::backup::MAX_BACKUP_FILES
+experimental knotrel_storage::backup::MAX_BACKUP_ID_BYTES
+experimental knotrel_storage::backup::MAX_MANIFEST_BYTES
+experimental knotrel_storage::backup::SEGMENTS_DIR
+experimental knotrel_storage::backup::SHA256SUMS_FILE
+experimental knotrel_storage::backup::Sha256Digest
+experimental knotrel_storage::backup::Sha256Digest::as_bytes
+experimental knotrel_storage::backup::Sha256Digest::from_bytes
+experimental knotrel_storage::backup::Sha256Digest::of
+experimental knotrel_storage::backup::Sha256Digest::to_hex
+experimental impl core::clone::Clone for knotrel_storage::backup::Sha256Digest
+internal     impl core::clone::TrivialClone for knotrel_storage::backup::Sha256Digest
+experimental impl core::cmp::Eq for knotrel_storage::backup::Sha256Digest
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::Sha256Digest
+experimental impl core::fmt::Debug for knotrel_storage::backup::Sha256Digest
+experimental impl core::fmt::Display for knotrel_storage::backup::Sha256Digest
+experimental impl core::hash::Hash for knotrel_storage::backup::Sha256Digest
+experimental impl core::marker::Copy for knotrel_storage::backup::Sha256Digest
+internal     impl core::marker::Freeze for knotrel_storage::backup::Sha256Digest
+experimental impl core::marker::Send for knotrel_storage::backup::Sha256Digest
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::Sha256Digest
+experimental impl core::marker::Sync for knotrel_storage::backup::Sha256Digest
+experimental impl core::marker::Unpin for knotrel_storage::backup::Sha256Digest
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::Sha256Digest
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::Sha256Digest
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::Sha256Digest
+experimental knotrel_storage::backup::SourceReference
+experimental knotrel_storage::backup::SourceReference::snapshot_sequence
+experimental knotrel_storage::backup::SourceReference::source_epoch
+experimental knotrel_storage::backup::SourceReference::source_id
+experimental knotrel_storage::backup::SourceReference::source_position
+experimental impl core::clone::Clone for knotrel_storage::backup::SourceReference
+experimental impl core::cmp::Eq for knotrel_storage::backup::SourceReference
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::SourceReference
+experimental impl core::default::Default for knotrel_storage::backup::SourceReference
+experimental impl core::fmt::Debug for knotrel_storage::backup::SourceReference
+experimental impl core::hash::Hash for knotrel_storage::backup::SourceReference
+internal     impl core::marker::Freeze for knotrel_storage::backup::SourceReference
+experimental impl core::marker::Send for knotrel_storage::backup::SourceReference
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::SourceReference
+experimental impl core::marker::Sync for knotrel_storage::backup::SourceReference
+experimental impl core::marker::Unpin for knotrel_storage::backup::SourceReference
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::SourceReference
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::SourceReference
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::SourceReference
+experimental knotrel_storage::backup::VerifiedBackup
+experimental knotrel_storage::backup::VerifiedBackup::bytes_checked
+experimental knotrel_storage::backup::VerifiedBackup::dir
+experimental knotrel_storage::backup::VerifiedBackup::manifest
+experimental impl core::clone::Clone for knotrel_storage::backup::VerifiedBackup
+experimental impl core::cmp::Eq for knotrel_storage::backup::VerifiedBackup
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::VerifiedBackup
+experimental impl core::fmt::Debug for knotrel_storage::backup::VerifiedBackup
+internal     impl core::marker::Freeze for knotrel_storage::backup::VerifiedBackup
+experimental impl core::marker::Send for knotrel_storage::backup::VerifiedBackup
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::VerifiedBackup
+experimental impl core::marker::Sync for knotrel_storage::backup::VerifiedBackup
+experimental impl core::marker::Unpin for knotrel_storage::backup::VerifiedBackup
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::VerifiedBackup
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::VerifiedBackup
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::VerifiedBackup
+experimental knotrel_storage::backup::check_backup_id
+experimental knotrel_storage::backup::create_backup_dir
+experimental knotrel_storage::backup::publish_manifest
+experimental knotrel_storage::backup::read_manifest
+experimental knotrel_storage::backup::verify_backup_set
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
 # knotrel-storage durable storage contracts (Experimental, v1.4.0 planned, #158)

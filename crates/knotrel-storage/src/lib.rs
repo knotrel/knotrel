@@ -57,6 +57,12 @@
 //!   atomically, and [`catalog::LocalCatalogStore`] keeps it in the data
 //!   directory.
 //!
+//! - [`backup`]: backup sets of one graph at one commit position
+//!   ([ADR 0021](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0021-backup-restore-and-format-upgrade.md)).
+//!   [`backup::BackupManifest`] lists the checkpoint and segment copies with
+//!   their SHA-256 digests and is published last;
+//!   [`backup::verify_backup_set`] checks every file against it.
+//!
 //! The log and the catalog also have in-memory implementations with fault
 //! injection ([`wal::MemoryLogStore`], [`catalog::MemoryCatalogStore`]).
 //!
@@ -111,6 +117,7 @@
 //! # Ok::<(), knotrel_storage::StoreError>(())
 //! ```
 
+pub mod backup;
 pub mod catalog;
 pub mod checkpoint;
 mod crc;
