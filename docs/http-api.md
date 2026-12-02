@@ -1443,29 +1443,34 @@ Names, defaults and codes below may change until the implementation on
 [#159](https://github.com/knotrel/knotrel/issues/159); `docs/openapi.yaml`
 is updated with it.
 
-**Off by default.** Without `KNOTREL_MEMORY_BUDGET` nothing is accounted or
-evicted, as in 1.3. With it, the global, tenant and graph budgets bound
-*accounted bytes* (engine estimates of resident graphs plus reservations of
-loads, imports and restores). They are not an RSS limit: set the cgroup or
-container memory limit above the global budget, with room for allocator
+**Off by default.** Without `KNOTREL_MEMORY_BUDGET` the server behaves as in
+1.3.0: nothing is accounted, reserved or evicted, and no request is refused
+for memory. With it, the global, tenant and graph budgets bound *accounted
+bytes*: each engine's report of its own allocations, plus a fixed amount per
+graph and the reservations of loads, imports, restores and growing batches.
+They are not an RSS limit: the cgroup or container memory limit protects the
+whole process; set it above the global budget, with room for allocator
 overhead and request memory.
 
 **Residency.** A graph's `residency` is fixed at creation: `resident` (never
 unloaded) or `bounded` (may be unloaded while inactive). `bounded` is
 accepted only for `durable` graphs and `source_managed` graphs with
-persistence `snapshot`; anything else is 422. The graph resource will report
-a `residency_state`: `resident`, `unloading`, `unloaded` or `loading`. A
-request to an unloaded graph waits for its load. An unloaded
-`source_managed` graph comes back catching up, and is ready after the
-feeder's barrier.
+persistence `snapshot`; anything else is 422. Without a budget, `bounded` is
+accepted and recorded, but the graph is never unloaded. The default graph is
+`resident`. The graph resource will report a `residency_state`: `resident`,
+`unloading`, `unloaded` or `loading`. A request to an unloaded graph waits
+for its load, within its timeout. An unloaded `source_managed` graph was
+unloaded only after a fresh snapshot was published; its feeder session ended,
+and after the load it is catching up until a new barrier.
 
-**Planned error codes.**
+**Planned error codes.** `memory_busy` is temporary saturation, retryable;
+`graph_too_large` and `memory_budget_exceeded` do not go away by waiting.
 
 | Code | Status | When |
 | --- | --- | --- |
-| `memory_busy` | 503, with `Retry-After` | a load waited for room until the request timeout, or a creation, import or restore could not reserve its peak |
-| `memory_budget_exceeded` | 409 | a write would grow the graph or its tenant beyond its budget; reads are still served |
-| `graph_too_large` | 409 | the graph cannot fit in its graph, tenant or global budget even after every possible eviction |
+| `memory_busy` | 503, with `Retry-After` | temporary saturation of the global budget: a load waited for room until the request's deadline, or no eviction could make room now; a creation, import or restore could not reserve its peak (refused before any change); a write would exceed only the global budget |
+| `graph_too_large` | 409 | the graph's estimate alone exceeds its graph, tenant or global budget; returned at once, without waiting |
+| `memory_budget_exceeded` | 409 | a write's growth bound does not fit in its graph or tenant budget; nothing is applied, the revision is unchanged and reads are still served |
 | `graph_load_failed` | 503 | loading the graph from disk failed; other graphs are unaffected |
 
 ## Inspection (opt-in)

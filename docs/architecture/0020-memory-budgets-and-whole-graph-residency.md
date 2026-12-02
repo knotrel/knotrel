@@ -1,7 +1,9 @@
 # ADR 0020: memory budgets and whole-graph residency
 
-Status: Proposed (knotrel/knotrel#159). Scope decisions Q1–Q6 are open for
-the maintainer in the pull request.
+Status: Accepted on 2026-12-02 (knotrel/knotrel#259). Scope decisions
+Q1–Q6 approved by the maintainer on 2026-12-02, with the refinements recorded
+in decisions 1, 3, 5, 7, 8 and 9. Issue:
+[#159](https://github.com/knotrel/knotrel/issues/159).
 
 Related: [ADR 0015](0015-graph-runtime-and-registry.md) (runtime and
 registry), [ADR 0016](0016-authority-snapshots-and-restore.md) (authority,
@@ -34,60 +36,81 @@ system.
 
 1. **Budgets in accounted bytes, at three scopes.** A global budget for the
    process, a budget per tenant and a budget per graph. Each one bounds
-   *accounted bytes*: the sum of the estimates of resident graphs plus the
-   *reservations* of work in progress (loads, imports, restores, replays and
-   rebuilds), each reserved for its expected peak before it starts. The
-   default graph and every other graph count against the global budget; the
-   default graph is exempt from tenant budgets, as from tenant quotas.
-   **Q1:** each engine reports an estimate of the bytes it has allocated; the
-   runtime reads it through the graph state and never measures RSS.
+   *accounted bytes*. The default graph and every other graph count against
+   the global budget; the default graph is exempt from tenant budgets, as
+   from tenant quotas. **Q1:** accounted bytes have two disjoint parts, so
+   nothing is counted twice:
+   - **the engine's part.** Each engine in `knotrel-core` reports the bytes
+     of its own allocations: the capacity of the containers that the graph
+     owns (adjacency, indexes, forests, the optional node index). It is an
+     additive method (ADR 0018), added in a separate PR limited to the core.
+   - **the runtime's part.** The runtime adds what lives outside the engine:
+     a fixed amount per graph for its registry entry, record, admission
+     lanes and synchronization state (including the bounded deduplication or
+     idempotency window), and the *reservations* of work in progress (loads,
+     imports, restores, replays, rebuilds and growing batches), each
+     reserved for its expected peak before it starts.
 
-2. **Accounted bytes are not RSS.** Knotrel does not promise a process RSS
-   cap. The hard limit is the container or cgroup limit; the global budget is
-   set below it, leaving room for allocator overhead, request memory and
+   The runtime never measures RSS. Request bodies and response buffers are
+   not accounted: they are bounded by the existing request limits.
+
+2. **Accounted bytes are not RSS.** The budget governs accounted bytes; the
+   container or cgroup limit remains the protection of the whole process.
+   Knotrel does not promise a process RSS cap. The global budget is set below
+   the cgroup limit, leaving room for allocator overhead, request memory and
    anything the estimates miss. Exceeding the cgroup limit ends the process as
    any OOM kill does: durable graphs recover from disk, catalogued external
    graphs come back through their source, and `direct/none` graphs are lost.
    The deployment guide documents this, and the margin is calibrated in
    [#188](https://github.com/knotrel/knotrel/issues/188), not promised here.
 
-3. **Only whole, inactive, recoverable graphs are evicted.** **Q2:** a graph
-   is evictable only if its residency, fixed at creation (ADR 0016
-   decision 1), is `bounded`, and `bounded` is accepted only for combinations
-   that are recoverable by section 2.5. A `resident` graph counts against the
-   budgets and is never unloaded. A graph is inactive when nothing pins it:
-   no handle, no admitted or queued job, no feeder session for an external
-   graph, no load, checkpoint or backup in progress. Before it is unloaded:
-   - a `knotrel/wal` graph needs nothing more, because every visible change
-     is already durable (ADR 0019 decision 3); a checkpoint is taken first
-     if the log since the last one exceeds the automatic checkpoint size;
-   - **Q5:** an `external/snapshot` graph publishes a snapshot first if it
-     changed since the last one, and is not unloaded if that fails.
-
-   An unloaded graph keeps its registry entry and record; only its state
-   leaves memory. A graph is never partly unloaded.
+3. **Only whole, inactive, recoverable `bounded` graphs are evicted.**
+   **Q2:** a graph is a candidate only if its residency, fixed at creation
+   (ADR 0016 decision 1), is `bounded`, and `bounded` is accepted only for
+   combinations that are recoverable by section 2.5 (`knotrel/wal`, and
+   `external/snapshot`). The default graph is `resident`. A `resident` graph
+   counts against the budgets and is never unloaded. A graph is inactive when
+   nothing pins it: no handle, no admitted or queued job, no feeder session
+   for an external graph, no load, checkpoint or backup in progress. A worker
+   that keeps running after its HTTP request timed out keeps its pin until it
+   ends (ADR 0015). A `knotrel/wal` graph needs nothing before it is unloaded,
+   because every visible change is already durable (ADR 0019 decision 3); a
+   checkpoint is taken first if the log since the last one exceeds the
+   automatic checkpoint size. An unloaded graph keeps its registry entry and
+   record; only its state leaves memory. A graph is never partly unloaded.
 
 4. **Residency states.** A `bounded` graph is `resident`, `unloading`,
    `unloaded` or `loading`. A job for an unloaded graph starts a load, and
-   concurrent jobs for the same graph share that load. A loaded
-   `knotrel/wal` graph serves at its last commit position; a loaded
-   `external/snapshot` graph starts a new generation in the catching-up state
-   and is ready only after the feeder's barrier (ADR 0016 decision 5). A load
-   that fails leaves the graph unloaded and visible as failed to load, without
-   affecting other graphs; deletion during a load cancels it and releases its
-   reservation.
+   concurrent jobs for the same graph share that load. A loaded `knotrel/wal`
+   graph serves at its last commit position. A load that fails leaves the
+   graph unloaded and visible as failed to load, without affecting other
+   graphs; deletion during a load cancels it and releases its reservation.
 
-5. **Admission against the budgets.** Loads, imports, restores and creations
-   take a reservation of their expected peak from the graph, tenant and
-   global budgets before they start, and give back the difference once the
-   graph's estimate is known. Loads are bounded by a process-wide number of
-   concurrent loads, separate from the import permit. When a reservation does
-   not fit, the runtime evicts inactive `bounded` graphs, least recently used
-   first: for a tenant over its own budget, only that tenant's graphs; for the
-   global budget, any tenant's. **Q4:** a write to a resident graph is
-   admitted only while the graph and its tenant have room for the growth of
-   one batch; otherwise it is refused with an explicit error, and reads keep
-   being served.
+5. **Reservations are atomic over the three budgets.** A reservation checks
+   the graph, tenant and global budgets and takes the bytes from all three in
+   one step, or from none. Two reservations competing for the last bytes of
+   a budget cannot both succeed. Loads, imports, restores and creations
+   reserve their expected peak before they start, before any state changes,
+   and give back the difference once the graph's estimate is known. Loads are
+   bounded by a process-wide number of concurrent loads, separate from the
+   import permit. When a reservation does not fit, the runtime evicts
+   inactive `bounded` graphs, least recently used first: for a tenant over
+   its own budget, only that tenant's graphs; for the global budget, any
+   tenant's.
+
+   **Q4, writes.** Before a batch that can make a graph grow, the worker
+   holds the graph write lock and reserves an upper bound of that growth.
+   The engine computes the bound from the batch's possible new nodes and edges
+   (at most two nodes and one edge per link, one node per node addition)
+   and from its current container capacities, so a reallocation that the
+   batch would trigger is counted at its peak, old and new buffers together.
+   A batch with no operation that can add a node or an edge reserves nothing.
+   The reservation is released after the batch: after its commit for a
+   durable graph (ADR 0019 decision 3), after the apply otherwise, and also
+   when the batch fails. The graph's accounted bytes are then set to its new
+   estimate. A batch whose reservation is refused is refused before it
+   applies anything: data and revision are unchanged, and reads keep being
+   served. A write never waits for an eviction while it holds the graph lock.
 
 6. **Hysteresis and cooldown.** Eviction starts when accounted bytes exceed a
    high watermark of the global budget and continues down to a lower one, so
@@ -95,21 +118,46 @@ system.
    been loaded is not evicted again for a cooldown period, unless nothing
    else can be evicted for a reservation that would otherwise be refused.
 
-7. **A graph that cannot fit is rejected or waits.** **Q3:** a load waits in
-   a bounded first-come, first-served queue, within the request timeout,
-   while evictions or finishing work free room, and is then refused with a
-   retryable error. A creation, import or restore that cannot reserve its
-   peak is refused at once. A graph whose estimate exceeds its graph budget,
-   its tenant budget, or the global budget minus what cannot be evicted is
-   refused permanently: Knotrel does not support a graph larger than the
-   resident budget.
+7. **Temporary saturation is distinct from a graph that is too large.**
+   **Q3:**
+   - A graph whose estimate alone exceeds an applicable budget (its graph
+     budget, its tenant's, or the global one) is refused at once as
+     `graph_too_large` (409). Waiting cannot help it.
+   - A load that fits alone waits, in a bounded first-come, first-served
+     queue and until the request's deadline, as long as evicting inactive
+     graphs or finishing work could make room. If nothing evictable or in
+     progress could, or the deadline passes, it is refused as temporarily
+     saturated (`memory_busy`, 503, retryable).
+   - A creation, import or restore whose reservation is refused is refused at
+     once, before it changes any state: no catalog entry, no graph, no change
+     to an existing graph.
+   - A write refused under decision 5 is refused as `memory_budget_exceeded`
+     (409) when its graph or tenant budget is the limit, and as `memory_busy`
+     (503) when only the global budget is.
 
-**Q6:** residency is off by default. Without a global budget, nothing is
-accounted or evicted and 1.3 behavior is unchanged. Variables, error codes
-and the residency state in the graph resource are in the
-[API contract](../http-api.md#memory-budgets-and-residency-planned-for-140),
-marked as planned. Default values, watermarks, cooldown and the estimate of
-each engine are settled on [#159](https://github.com/knotrel/knotrel/issues/159).
+   Knotrel does not support a graph larger than the resident budget.
+
+8. **Q5: an `external/snapshot` graph is evicted only after a fresh snapshot
+   is published durably.** If the graph changed since its last published
+   snapshot, a snapshot is published first. If that publication fails, the
+   graph stays resident and its feeder session stays valid. When the eviction
+   succeeds the feeder session ends; after the reload the graph starts a new
+   generation in the catching-up state and becomes `ready` only after a new
+   barrier from the feeder (ADR 0016 decision 5).
+
+9. **Q6: off by default.** Without `KNOTREL_MEMORY_BUDGET` the server keeps
+   the behavior of v1.3.0: nothing is accounted, reserved or evicted, and no
+   request is refused for memory. A request for residency `bounded` is still
+   validated (it is refused for a combination that is not recoverable) and
+   recorded, but the graph is never unloaded while no budget is set; it
+   reports residency `bounded` and residency state `resident`. A later start
+   with a budget makes it a candidate for eviction.
+
+Variables, error codes and the residency state in the graph resource are in
+the [API contract](../http-api.md#memory-budgets-and-residency-planned-for-140),
+marked as planned. Default values, watermarks, cooldown and the fixed
+per-graph amount are settled on
+[#159](https://github.com/knotrel/knotrel/issues/159).
 
 ## Alternatives considered
 
@@ -133,6 +181,12 @@ each engine are settled on [#159](https://github.com/knotrel/knotrel/issues/159)
 - **Queueing every request that cannot fit.** Creations and imports carry
   large bodies; holding them while waiting moves the memory pressure into
   request buffers. Rejected for Q3.
+- **Checking writes against the budget after they apply.** No growth bound
+  needed, but a batch cannot be undone, so an over-budget graph would keep
+  its growth. Rejected for Q4.
+- **Refusing `bounded` when no budget is set** (ADR 0016's rule against
+  mapping combinations). `bounded` is a valid, recoverable combination; only
+  the pressure is missing. Rejected for Q6.
 
 ## Consequences
 
