@@ -1,0 +1,123 @@
+//! Durable checkpoint publication.
+//!
+//! **Experimental, planned for Knotrel 1.4.0.** A checkpoint is a snapshot of
+//! a durable graph at a commit position that also carries the idempotency
+//! window at that position (integration specification, section 2.3;
+//! [ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md),
+//! decision 7).
+//!
+//! - **Contents.** The image header carries the `GraphId`
+//!   ([`GraphIdentity::graph_id`](crate::GraphIdentity::graph_id)); the
+//!   [`CheckpointState`] adds the commit position and the window. They are
+//!   stored in snapshot format version [`CHECKPOINT_FORMAT_VERSION`]; plain
+//!   snapshots keep format version 1, which 1.3 wrote and every later reader
+//!   still reads.
+//! - **Publication.** A checkpoint counts only once it is published durably:
+//!   temporary file, sync, rename, directory sync. An unpublished or invalid
+//!   checkpoint is ignored.
+//! - **Taking it.** The runtime copies the graph under the read lock; every
+//!   visible change is already durable, so the copy holds nothing that is
+//!   missing from the log.
+//! - **Retention.** The [`RETAINED_CHECKPOINTS`](crate::wal::RETAINED_CHECKPOINTS)
+//!   newest published checkpoints are kept, and
+//!   [`CheckpointStore::retained_floor`] gives the floor that
+//!   [`LogStore::remove_segments`](crate::wal::LogStore::remove_segments)
+//!   needs.
+//! - **Recovery.** Restore the newest checkpoint that verifies, falling back
+//!   to the older retained one, then replay every later record.
+
+use crate::error::StoreError;
+use crate::image::{ImageSink, ImageSource};
+use crate::store::{PublishReport, SnapshotInfo};
+use crate::wal::{CommitPosition, IdempotencyWindow, retained_floor};
+
+/// The snapshot format version of a checkpoint. Version 1 is the plain
+/// snapshot of 1.3 ([`FORMAT_VERSION`](crate::FORMAT_VERSION)).
+pub const CHECKPOINT_FORMAT_VERSION: u16 = 2;
+
+/// What a checkpoint adds to a snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckpointState {
+    /// The commit position the checkpoint covers: the image is the graph
+    /// after the record at this position.
+    pub position: CommitPosition,
+    /// The idempotency window at that position.
+    pub window: IdempotencyWindow,
+}
+
+/// A published checkpoint that verifies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointInfo {
+    /// The snapshot: ID, size and header, whose identity carries the
+    /// `GraphId`.
+    pub snapshot: SnapshotInfo,
+    /// The commit position it covers.
+    pub position: CommitPosition,
+    /// Number of keys in its idempotency window.
+    pub window_keys: usize,
+}
+
+/// A place that publishes a durable graph's checkpoints.
+///
+/// One store holds the checkpoints of one graph (`graphs/<graph_id>/snapshots/`
+/// in the data directory). Implementations publish atomically and durably,
+/// never let a failed publication change the checkpoints published before it,
+/// and apply retention only after the new checkpoint is durable.
+pub trait CheckpointStore {
+    /// Encodes the image from `source` with `state` as a new checkpoint,
+    /// publishes it atomically and durably, then keeps the
+    /// [`RETAINED_CHECKPOINTS`](crate::wal::RETAINED_CHECKPOINTS) newest
+    /// checkpoints that verify.
+    ///
+    /// # Errors
+    ///
+    /// Any [`StoreError`] of the encoder or the storage; the checkpoints
+    /// published before stay unchanged and the new one is not visible.
+    fn publish_checkpoint(
+        &self,
+        state: &CheckpointState,
+        source: &mut dyn ImageSource,
+    ) -> Result<PublishReport, StoreError>;
+
+    /// The published checkpoints that verify (checksums, structure and the
+    /// checkpoint section), newest first. Plain snapshots and invalid files
+    /// are skipped.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Io`] if the store cannot be read.
+    fn checkpoints(&self) -> Result<Vec<CheckpointInfo>, StoreError>;
+
+    /// Restores checkpoint `info` into `sink` and returns its idempotency
+    /// window. [`ImageSink::finish`] is called only if every check passes,
+    /// including that the checkpoint belongs to `expected_graph_id`.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NotFound`]; [`StoreError::GraphMismatch`] if the
+    /// checkpoint belongs to another graph; [`StoreError::NotACheckpoint`]
+    /// for a plain snapshot; any decoding, limit, sink or I/O error. The sink
+    /// must then be discarded.
+    fn restore_checkpoint(
+        &self,
+        info: &CheckpointInfo,
+        expected_graph_id: &str,
+        sink: &mut dyn ImageSink,
+    ) -> Result<IdempotencyWindow, StoreError>;
+
+    /// The retention floor of the published checkpoints
+    /// ([`retained_floor`]): the position up to which log segments may be
+    /// removed, or `None` while fewer than two checkpoints verify.
+    ///
+    /// # Errors
+    ///
+    /// As [`checkpoints`](Self::checkpoints).
+    fn retained_floor(&self) -> Result<Option<CommitPosition>, StoreError> {
+        let positions: Vec<CommitPosition> = self
+            .checkpoints()?
+            .iter()
+            .map(|checkpoint| checkpoint.position)
+            .collect();
+        Ok(retained_floor(&positions))
+    }
+}
