@@ -6,6 +6,9 @@
 # With <dist-dir>, also checks that the image serves byte-identical assets
 # (for example the files of the released static archive).
 set -euo pipefail
+# Checks pipe a producer into grep. Under pipefail, `grep -q` would exit at the first match and
+# the producer (docker logs, curl) could die of SIGPIPE, failing a check whose line was found;
+# a plain grep reads all its input, so only its own status decides.
 
 console_image="$1"
 server_image="$2"
@@ -62,7 +65,7 @@ done
 [[ "$(status "$base/api/health")" == 200 ]] || fail "console did not reach the server"
 pass "console started read-only and reached the server"
 
-curl -sf "$base/" | grep -q '<div id="root">' || fail "index.html"
+curl -sf "$base/" | grep '<div id="root">' >/dev/null || fail "index.html"
 [[ "$(header content-security-policy "$base/")" == *"frame-ancestors 'none'"* ]] || fail "CSP header"
 asset="$(curl -sf "$base/" | grep -o 'assets/[^"]*\.js' | head -n 1)"
 [[ "$(status "$base/$asset")" == 200 ]] || fail "asset $asset"
@@ -70,15 +73,15 @@ asset="$(curl -sf "$base/" | grep -o 'assets/[^"]*\.js' | head -n 1)"
 pass "static console, assets and security headers"
 
 [[ "$(curl -sf "$base/console-config.json")" == '{"serverLabel":"smoke server","deployment":"container"}' ]] || fail "console-config.json"
-curl -sf "$base/api/v1/info" | grep -q '"topology_lifecycle":true' || fail "info"
+curl -sf "$base/api/v1/info" | grep '"topology_lifecycle":true' >/dev/null || fail "info"
 op() { curl -s -X POST -H 'content-type: application/json' -H "origin: $base" -H 'sec-fetch-site: same-origin' -d "$1" "$base/api/v1/operations"; }
 [[ "$(op '{"op":"link","source":"1","target":"18446744073709551615"}')" == '{"result":"changed","changed":true}' ]] || fail "link"
 [[ "$(op '{"op":"connected","source":"18446744073709551615","target":"1"}')" == '{"result":"connected","connected":true}' ]] || fail "connected"
 [[ "$(header x-knotrel-state-version -X POST -H 'content-type: application/json' -d '{"op":"connected","source":"1","target":"18446744073709551615"}' "$base/api/v1/operations")" == 1 ]] || fail "version header"
 [[ "$(op '{"op":"link","source":"2","target":"2"}')" == *'"code":"self_loop"'* ]] || fail "server error passthrough"
-curl -sf "$base/api/v1/nodes?limit=1" | grep -q '"next_after":"18446744073709551615"\|"node":"1"' || fail "node listing"
-curl -sf "$base/api/v1/nodes/18446744073709551615/edges" | grep -q '"neighbor":"1"' || fail "incident listing"
-curl -sf "$base/api/v1/edges" | grep -q '"source":"1"' || fail "edge listing"
+curl -sf "$base/api/v1/nodes?limit=1" | grep '"next_after":"18446744073709551615"\|"node":"1"' >/dev/null || fail "node listing"
+curl -sf "$base/api/v1/nodes/18446744073709551615/edges" | grep '"neighbor":"1"' >/dev/null || fail "incident listing"
+curl -sf "$base/api/v1/edges" | grep '"source":"1"' >/dev/null || fail "edge listing"
 [[ "$(status "$base/api/v1/nodes/999")" == 404 ]] || fail "unknown node passes through"
 [[ "$(header x-knotrel-console-proxy "$base/api/v1/nodes/999")" == "" ]] || fail "server 404 is not a gateway answer"
 # Consume the full metrics response: grep -q can close the pipe early and
@@ -115,8 +118,8 @@ server_request() {
 }
 graph_id="$(server_request "$server" POST /v1/graphs '' '{"name":"smoke"}' | grep -o '"id":"g_[0-9a-f-]*"' | cut -d'"' -f4)"
 [[ -n "$graph_id" ]] || fail "graph created on the server"
-curl -sf "$base/api/v1/graphs?limit=1" | grep -q "\"id\":\"$graph_id\"" || fail "graph list forwarded with its paging parameters"
-curl -sf "$base/api/v1/graphs/$graph_id" | grep -q '"object":"graph"' || fail "graph resource forwarded"
+curl -sf "$base/api/v1/graphs?limit=1" | grep "\"id\":\"$graph_id\"" >/dev/null || fail "graph list forwarded with its paging parameters"
+curl -sf "$base/api/v1/graphs/$graph_id" | grep '"object":"graph"' >/dev/null || fail "graph resource forwarded"
 [[ "$(status "$base/api/v1/graphs/g_00000000-0000-4000-8000-000000000000")" == 404 ]] || fail "unknown graph passes through"
 [[ "$(header x-knotrel-console-proxy "$base/api/v1/graphs/g_00000000-0000-4000-8000-000000000000")" == "" ]] || fail "server graph 404 is not a gateway answer"
 [[ "$(status -X POST -H 'content-type: application/json' -d '{}' "$base/api/v1/graphs")" == 405 ]] || fail "graph creation not forwarded"
@@ -125,7 +128,7 @@ curl -sf "$base/api/v1/graphs/$graph_id" | grep -q '"object":"graph"' || fail "g
 [[ "$(status -X DELETE "$base/api/v1/graphs/$graph_id")" == 405 ]] || fail "graph deletion not forwarded"
 [[ "$(header x-knotrel-console-proxy "$base/api/v1/graphs/$graph_id/nodes")" == rejected ]] || fail "path below a graph rejected"
 [[ "$(header x-knotrel-console-proxy "$base/api/v1/graphs/default")" == rejected ]] || fail "malformed graph identifier rejected"
-server_request "$server" GET "/v1/graphs/$graph_id" | grep -q '"name":"smoke"' || fail "graph unchanged after refused PATCH and DELETE"
+server_request "$server" GET "/v1/graphs/$graph_id" | grep '"name":"smoke"' >/dev/null || fail "graph unchanged after refused PATCH and DELETE"
 pass "graph resources: GET list and GET one forwarded; POST, PATCH, DELETE and subpaths refused"
 
 # Gateway-verified identity (KNOTREL_AUTH=gateway-identity): a second server
@@ -150,7 +153,7 @@ reader=(-H 'X-Knotrel-Auth-Subject: smoke operator' -H 'X-Knotrel-Auth-Roles: re
 [[ "$(curl -s "$auth_base/api/v1/info")" == *'"code":"unauthenticated"'* ]] || fail "request without identity refused by Knotrel (401)"
 [[ "$(status "$auth_base/api/v1/info")" == 401 ]] || fail "401 status passed through"
 [[ "$(header x-knotrel-console-proxy "$auth_base/api/v1/info")" == "" ]] || fail "401 is Knotrel's answer, not the gateway's"
-curl -sf "${reader[@]}" "$auth_base/api/v1/info" | grep -q '"authentication":"gateway-identity"' || fail "subject and roles forwarded"
+curl -sf "${reader[@]}" "$auth_base/api/v1/info" | grep '"authentication":"gateway-identity"' >/dev/null || fail "subject and roles forwarded"
 [[ "$(curl -s "${probe[@]}" "$auth_base/api/v1/info")" == *'"code":"forbidden"'* ]] || fail "roles value forwarded unchanged (403 without read)"
 [[ "$(status "${reader[@]}" "$auth_base/api/v1/graphs")" == 403 ]] || fail "graph list refused without a tenant"
 [[ "$(status "${reader[@]}" -H 'X-Knotrel-Auth-Tenant: smoke' "$auth_base/api/v1/graphs")" == 200 ]] || fail "tenant forwarded"
@@ -170,7 +173,7 @@ for _ in $(seq 1 100); do
     if [[ "$(status "$default_auth_base/healthz")" == 200 ]]; then break; fi
     sleep 0.2
 done
-docker logs "$default_auth_console" 2>&1 | grep -q 'gateway identity relay: off' || fail "relay off by default (startup log)"
+docker logs "$default_auth_console" 2>&1 | grep 'gateway identity relay: off' >/dev/null || fail "relay off by default (startup log)"
 full=(-H 'X-Knotrel-Auth-Subject: smoke operator' -H 'X-Knotrel-Auth-Roles: read,inspect,probe' -H 'X-Knotrel-Auth-Tenant: smoke')
 [[ "$(curl -s "${full[@]}" "$default_auth_base/api/v1/info")" == *'"code":"unauthenticated"'* ]] || fail "default console: identity not relayed (401 from Knotrel)"
 [[ "$(status "${full[@]}" "$default_auth_base/api/health")" == 401 ]] || fail "default console: probe identity not relayed"
