@@ -308,3 +308,25 @@ equivalent after excluding only `LC_UUID` and the ad-hoc signature, is
 accepted, as for v1.0.0. The maintainer authorized tagging and publication
 after this result was reported to them. Linux is byte-identical. Windows
 remains untested.
+
+## Result for v1.3.0 (2026-12-02)
+
+Rebuilt on GitHub's runners from a clean export of `3db99e5`, the commit
+tagged `v1.3.0`, against the release dry-run bundle of that commit (run
+[46823712454](https://github.com/knotrel/knotrel/actions/runs/46823712454)):
+
+| Run | Reference | Linux x86-64 | macOS arm64 |
+|---|---|---|---|
+| [46825012329](https://github.com/knotrel/knotrel/actions/runs/46825012329) | release dry-run bundle on `3db99e5`, `accept: equivalent` | byte-identical | not byte-identical; equivalent after excluding `LC_UUID` (16 bytes at offset 2024) and `LC_CODE_SIGNATURE` (37,216 bytes at offset 4744720); 48 differing bytes in total; both ad-hoc signatures verified (1159 page hashes each), equal apart from the page hashes; code section identical |
+
+An earlier run on `22951cf`
+([46760377716](https://github.com/knotrel/knotrel/actions/runs/46760377716))
+gave the same verdicts. The release commit then moved to `3db99e5` (the tag
+date in the release notes, #251), so the gate was rerun there.
+
+**Maintainer decision (2026-12-02):** for v1.3.0 the macOS arm64 result,
+equivalent after excluding only `LC_UUID` and the ad-hoc signature, is
+accepted, as for v1.0.0 and v1.2.0
+([#187](https://github.com/knotrel/knotrel/issues/187#issuecomment-7328702745)).
+Linux is byte-identical. Windows remains untested.
+
