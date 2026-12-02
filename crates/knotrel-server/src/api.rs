@@ -2005,6 +2005,15 @@ fn service_error(error: ServiceError) -> Response {
     service_error_on(&Target::Default, error)
 }
 
+/// The `X-Knotrel-Graph-Id` value: the default graph's static identifier
+/// without copying, or a created graph's (always a valid header value).
+fn graph_id_value(id: std::borrow::Cow<'static, str>) -> Option<axum::http::HeaderValue> {
+    match id {
+        std::borrow::Cow::Borrowed(id) => Some(axum::http::HeaderValue::from_static(id)),
+        std::borrow::Cow::Owned(id) => axum::http::HeaderValue::try_from(id).ok(),
+    }
+}
+
 /// The response to a refused or failed job on `target`.
 ///
 /// A full lane and a tenant at its pending-job quota both answer 503 `busy`.
@@ -2629,11 +2638,7 @@ pub(crate) fn inject_metadata_headers(
     if let Ok(val) = HeaderValue::try_from(metadata.instance_id) {
         headers.insert(INSTANCE_ID_HEADER, val);
     }
-    let graph_id = match metadata.graph_id {
-        std::borrow::Cow::Borrowed(id) => Some(HeaderValue::from_static(id)),
-        std::borrow::Cow::Owned(id) => HeaderValue::try_from(id).ok(),
-    };
-    if let Some(graph_id) = graph_id {
+    if let Some(graph_id) = graph_id_value(metadata.graph_id) {
         headers.insert(GRAPH_ID_HEADER, graph_id);
     }
     headers.insert(GENERATION_HEADER, HeaderValue::from(metadata.generation));

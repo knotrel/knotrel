@@ -277,6 +277,18 @@ async fn a_source_managed_graph_refuses_direct_mutations() {
     let stats = send(&app, "GET", &format!("{base}/stats"), &[], None).await;
     assert_eq!(stats.body["sync_status"], "uninitialized");
     assert_eq!(stats.body["generation"], 0);
+    // A batch of queries answers each item `uninitialized`, as on `/v1/batch`.
+    let batch = send(
+        &app,
+        "POST",
+        &format!("{base}/batch"),
+        &[],
+        Some(json!({"operations": [connected("1", "2")]})),
+    )
+    .await;
+    assert_eq!(batch.status, StatusCode::OK);
+    assert_eq!(batch.body["results"][0]["code"], "uninitialized");
+    assert_eq!(batch.header("x-knotrel-graph-id"), id);
 
     // And a standalone graph accepts them on a source-managed server.
     let server = router_with_config(ServerConfig::default().with_mode(ServerMode::SourceManaged));
@@ -453,6 +465,47 @@ async fn roles_are_checked_on_the_tenant_before_lookup() {
     )
     .await;
     assert_eq!(repeated.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let admin = who("acme", "read,mutate,inspect,tenant-admin");
+    for (method, route, body) in [
+        ("POST", "operations", Some(connected("1", "2"))),
+        (
+            "POST",
+            "batch",
+            Some(json!({"operations": [connected("1", "2")]})),
+        ),
+        ("GET", "stats", None),
+    ] {
+        let path = format!("{base}/{route}?tenant=acme&tenant=acme");
+        let repeated = send(&app, method, &path, &admin, body).await;
+        assert_eq!(repeated.status, StatusCode::UNPROCESSABLE_ENTITY, "{route}");
+    }
+
+    // A malformed body is refused after the lookup, as on `/v1/batch`.
+    let mut request = axum::http::Request::post(format!("{base}/batch"))
+        .header("content-type", "application/json");
+    for (name, value) in &writer {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::from("{")).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    // A node segment that is not UTF-8 is refused without a lookup, after
+    // the role check.
+    for route in ["nodes/%FF", "nodes/%FF/edges"] {
+        let path = format!("{never}/{route}");
+        let inspector = send(&app, "GET", &path, &who("acme", "inspect"), None).await;
+        assert_eq!(
+            inspector.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{route}"
+        );
+        let refused = send(&app, "GET", &path, &reader, None).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{route}");
+    }
 }
 
 #[tokio::test]

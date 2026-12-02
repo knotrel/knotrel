@@ -38,7 +38,7 @@ use crate::ServerMode;
 use crate::api::{
     self, Batch, ErrorCode, InspectPairs, Operation, QueryPairs, SimdJson, error_response,
 };
-use crate::auth::{Action, Grant, ScopeError, graph_scope};
+use crate::auth::{Action, Grant, graph_scope};
 use crate::graphs::{graph_id, not_found, scope_error};
 use crate::service::{ScopedGraph, Service, Target};
 
@@ -92,15 +92,20 @@ fn resolve(
     let handle = graph_id(id)
         .and_then(|id| service.runtime().get(&tenant, &id).ok())
         .ok_or_else(|| Box::new(not_found()))?;
-    // Recorded at creation; a record without one has the server's mode.
-    let mode = match handle.record().mode() {
-        Some("standalone") => ServerMode::Standalone,
-        Some("source_managed") => ServerMode::SourceManaged,
-        _ => service.mode(),
-    };
+    let mode = recorded_mode(handle.record().mode(), service.mode());
     Ok(Target::Graph(std::sync::Arc::new(ScopedGraph::new(
         handle, mode,
     ))))
+}
+
+/// The mode recorded at creation; a record without one has the server's
+/// mode.
+fn recorded_mode(recorded: Option<&str>, server: ServerMode) -> ServerMode {
+    match recorded {
+        Some("standalone") => ServerMode::Standalone,
+        Some("source_managed") => ServerMode::SourceManaged,
+        _ => server,
+    }
 }
 
 /// The 403 response when a request containing a mutation lacks `mutate` on
@@ -114,11 +119,11 @@ fn mutation_refusal(
     if !mutates || grant.is_none() {
         return None;
     }
-    match graph_scope(grant, selection, Action::Mutate) {
-        Ok(_) => None,
-        Err(ScopeError::Forbidden) => Some(crate::auth::forbidden_response()),
-        Err(error) => Some(scope_error(error)),
-    }
+    // The route's role was authorized on the same selection, so only
+    // `ScopeError::Forbidden` (403) can occur here.
+    graph_scope(grant, selection, Action::Mutate)
+        .err()
+        .map(scope_error)
 }
 
 /// The `tenant` selection of a route whose other query parameters are
@@ -216,15 +221,11 @@ fn resolve_inspection(
     id: &str,
     query: QueryPairs,
 ) -> Result<(Target, InspectPairs), Refused> {
-    let (selection, pairs) = match api::query_pairs(query) {
-        Ok(pairs) => {
-            let (selection, rest) = split_tenant(pairs)?;
-            (selection, Ok(rest))
-        }
-        // A malformed query string has no readable selection: the request
-        // is authorized as the caller's own tenant, then answered 422.
-        Err(message) => (None, Err(message)),
-    };
+    // A malformed query string has no readable selection: the request is
+    // authorized as the caller's own tenant, then answered 422.
+    let split = api::query_pairs(query).map(split_tenant);
+    let (selection, pairs) = split.map_or(Ok((None, Err(()))), |s| s.map(|(t, r)| (t, Ok(r))))?;
+    let pairs = pairs.map_err(|()| "malformed query string".to_owned());
     let target = resolve(service, grant, selection.as_deref(), id, Action::Inspect)?;
     Ok((target, pairs))
 }
@@ -309,6 +310,21 @@ mod tests {
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect()
+    }
+
+    #[test]
+    fn a_record_without_a_mode_has_the_servers_mode() {
+        for server in [ServerMode::Standalone, ServerMode::SourceManaged] {
+            assert_eq!(recorded_mode(None, server), server);
+            assert_eq!(
+                recorded_mode(Some("standalone"), server),
+                ServerMode::Standalone
+            );
+            assert_eq!(
+                recorded_mode(Some("source_managed"), server),
+                ServerMode::SourceManaged
+            );
+        }
     }
 
     #[test]

@@ -3202,18 +3202,14 @@ impl Service {
                 // The local default tenant's default graph has no quota, so
                 // only created graphs reach this.
                 AdmitError::TenantQuota => {
-                    tracing::warn!(
-                        lane = lane.label(),
-                        "tenant pending-job quota reached; rejecting with 503 busy"
-                    );
+                    tracing::warn!(lane = lane.label(), "tenant quota reached; 503 busy");
                     self.count_rejection(Rejection::TenantQuota);
                     ServiceError::TenantQuota
                 }
                 // The default graph is never loading or deleting; a created
-                // graph is never loading (it is created with its state).
-                AdmitError::Deleting | AdmitError::Loading if !target.is_default() => {
-                    ServiceError::GraphGone
-                }
+                // graph is never loading (it is created with its state), so
+                // `Loading` falls through to `unavailable` should it occur.
+                AdmitError::Deleting if !target.is_default() => ServiceError::GraphGone,
                 _ => {
                     self.count_rejection(Rejection::Unavailable);
                     ServiceError::Unavailable
@@ -8796,13 +8792,8 @@ mod query_limiter_tests {
         let waiter = {
             let service = service.clone();
             let ran = Arc::clone(&ran);
-            tokio::spawn(async move {
-                service
-                    .run_read_in(JobKind::Batch, true, move |_| {
-                        ran.store(true, Ordering::SeqCst)
-                    })
-                    .await
-            })
+            let work = move |_: &GraphState| ran.store(true, Ordering::SeqCst);
+            tokio::spawn(async move { service.run_read_in(JobKind::Batch, true, work).await })
         };
         until(|| telemetry.query_limiter_waiting() == Some(1)).await;
         assert_eq!(service.permits().available_permits(), 4 - 2);
@@ -8964,6 +8955,7 @@ mod per_graph_tests {
     fn config(max_pending_jobs: usize) -> crate::ServerConfig {
         crate::ServerConfig::default()
             .with_metrics_enabled(true)
+            .with_inspection(true)
             .with_tenant_quotas(4, max_pending_jobs, 1)
             .expect("valid quotas")
     }
@@ -8973,6 +8965,10 @@ mod per_graph_tests {
     }
 
     fn created(service: &Service) -> Target {
+        created_with_handle(service).0
+    }
+
+    fn created_with_handle(service: &Service) -> (Target, GraphHandle<GraphState>) {
         let tenant = knotrel_runtime::TenantId::new("acme").expect("valid tenant");
         let limits = AdmissionLimits::new(8, 1, FEEDER_CONTROL_PERMITS).expect("valid limits");
         let state = GraphState::new(ServiceGraph::from(ConnectivityGraph::default()), 16);
@@ -8980,7 +8976,11 @@ mod per_graph_tests {
             .runtime()
             .create(&tenant, limits, state)
             .expect("quota allows a graph");
-        Target::Graph(Arc::new(ScopedGraph::new(handle, ServerMode::Standalone)))
+        let target = Target::Graph(Arc::new(ScopedGraph::new(
+            handle.clone(),
+            ServerMode::Standalone,
+        )));
+        (target, handle)
     }
 
     fn add(node: u64) -> Operation {
@@ -9002,7 +9002,7 @@ mod per_graph_tests {
             format!(r#"knotrel_requests_rejected_total{{reason="{reason}",lane="none"}} "#);
         text.lines()
             .find_map(|line| line.strip_prefix(&series))
-            .unwrap_or_else(|| panic!("missing {series} in {text}"))
+            .expect("the rejection series is exported")
             .to_owned()
     }
 
@@ -9051,6 +9051,8 @@ mod per_graph_tests {
         );
         let response = crate::api::service_error_on(&failed, ServiceError::Unavailable);
         assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let inspected = crate::api::list_edges_on(&service, &failed, Ok(Vec::new())).await;
+        assert_eq!(inspected.status(), axum::http::StatusCode::CONFLICT);
         let default = crate::api::service_error_on(&Target::Default, ServiceError::Unavailable);
         assert_eq!(
             default.status(),
@@ -9062,11 +9064,7 @@ mod per_graph_tests {
     async fn a_graph_deleted_after_its_lookup_is_gone() {
         let config = config(8);
         let service = service(&config);
-        let target = created(&service);
-        let Target::Graph(scoped) = &target else {
-            unreachable!("a created graph")
-        };
-        let handle = scoped.handle.clone();
+        let (target, handle) = created_with_handle(&service);
         let _deletion = service
             .runtime()
             .delete(handle.tenant(), handle.id())
