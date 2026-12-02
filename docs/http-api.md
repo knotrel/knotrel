@@ -906,6 +906,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_GRAPH_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented.** Budget of accounted bytes per graph. Requires `KNOTREL_MEMORY_BUDGET` | the tenant budget |
 | `KNOTREL_MAX_CONCURRENT_LOADS` | **Planned for 1.4.0, not implemented.** Process-wide number of graph loads running at once; range and default set by #159 | to be set by #159 |
 | `KNOTREL_RESIDENCY_COOLDOWN_MS` | **Planned for 1.4.0, not implemented.** Time after a load during which a graph is not evicted, except as a last resort; range and default set by #159 | to be set by #159 |
+| `KNOTREL_BACKUP_DIR` | **Planned for 1.4.0, not implemented** ([backup and restore](#backup-and-restore-planned-for-140)). Directory where backups are written and from which restores read; outside the data directory. Name, validation and default set by #160 | to be set by #160 |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3). Admitted jobs of one tenant over all its graph resources; the default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3). Running jobs of one tenant over all its graph resources; the default graph is exempt. Positive integer | available parallelism |
@@ -1472,6 +1473,31 @@ and after the load it is catching up until a new barrier.
 | `graph_too_large` | 409 | the graph's estimate alone exceeds its graph, tenant or global budget; returned at once, without waiting |
 | `memory_budget_exceeded` | 409 | a write's growth bound does not fit in its graph or tenant budget; nothing is applied, the revision is unchanged and reads are still served |
 | `graph_load_failed` | 503 | loading the graph from disk failed; other graphs are unaffected |
+
+## Backup and restore (planned for 1.4.0)
+
+**Planned, not implemented.**
+Decision: [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md).
+Routes, request and response members, roles and error codes are settled on
+[#160](https://github.com/knotrel/knotrel/issues/160) and added here and to
+`docs/openapi.yaml` with their implementation.
+
+- **Backup.** On demand, by a principal authorized on the graph, for durable
+  and `external/snapshot` graphs. The backup is written into the server's
+  backup directory and contains everything needed to verify and restore it.
+  Writes continue during the backup; the backup ends at the durable position
+  read when it started.
+- **Restore.** By default into a new graph with a new `GraphId`, owned by the
+  backup's tenant. Recovering the original `GraphId` on a rebuilt node is an
+  explicit request, accepted only if the catalog does not hold that ID.
+  Replacing an existing graph is a separate, explicit request: it keeps the
+  graph's ID, publishes the restored content at a later position (revisions
+  never go back), and leaves the graph unchanged if it fails before then.
+  Routes name backups inside the backup directory and never accept a
+  filesystem path. A corrupt or incompatible backup is refused before anything
+  is written.
+- **No point-in-time recovery.** A backup restores to its end position only;
+  writes acknowledged after it are lost.
 
 ## Inspection (opt-in)
 
