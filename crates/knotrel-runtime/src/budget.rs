@@ -378,6 +378,9 @@ pub(crate) struct LedgerState {
     queue: VecDeque<u64>,
     next_ticket: u64,
     loads_running: usize,
+    /// Incremented under the lock by every notification, so a waiter that
+    /// released the lock in between can tell that something changed.
+    changes: u64,
 }
 
 impl LedgerState {
@@ -418,6 +421,11 @@ impl LedgerState {
 
     pub(crate) fn global_reserved(&self) -> u64 {
         self.global.reserved
+    }
+
+    /// The number of notifications so far.
+    pub(crate) fn changes(&self) -> u64 {
+        self.changes
     }
 
     pub(crate) fn graph_settled(&self, graph: &GraphId) -> u64 {
@@ -553,8 +561,9 @@ impl Ledger {
             });
         }
         state.prune(account.tenant.as_ref(), Some(graph));
-        drop(state);
         if bytes < previous {
+            state.changes += 1;
+            drop(state);
             self.changed.notify_all();
         }
     }
@@ -591,8 +600,9 @@ impl Ledger {
         }
     }
 
-    /// Wakes every waiter (bytes or a load slot were given back).
+    /// Wakes every waiter (bytes, a load slot or a pin were given back).
     pub(crate) fn notify(&self) {
+        self.state.lock().changes += 1;
         self.changed.notify_all();
     }
 
@@ -859,6 +869,42 @@ mod tests {
         assert!(second.may_start(&ledger.lock()));
         drop(second);
         assert!(ledger.lock().queue.is_empty());
+    }
+
+    #[test]
+    fn settings_and_reservations_are_readable() {
+        let budgets = MemoryBudgets::new(10).unwrap();
+        let config = ResidencyConfig::default().with_budgets(budgets);
+        assert_eq!(config.budgets(), Some(budgets));
+        assert_eq!(
+            config.max_concurrent_loads(),
+            ResidencyConfig::DEFAULT_MAX_CONCURRENT_LOADS
+        );
+        assert_eq!(
+            config.max_queued_loads(),
+            ResidencyConfig::DEFAULT_MAX_QUEUED_LOADS
+        );
+        assert_eq!(config.cooldown(), ResidencyConfig::DEFAULT_COOLDOWN);
+        assert_eq!(
+            config.graph_overhead(),
+            ResidencyConfig::DEFAULT_GRAPH_OVERHEAD
+        );
+        let ledger = Arc::new(Ledger::new(config));
+        let reservation = ledger.try_reserve(&account("a", G1), 4).unwrap();
+        let debug = format!("{reservation:?}");
+        assert!(debug.contains("bytes: 4") && debug.contains("tenant"));
+        {
+            let state = ledger.lock();
+            assert_eq!((state.global_total(), state.global_reserved()), (4, 4));
+            assert_eq!(state.tenant_reserved(&TenantId::new("a").unwrap()), 4);
+        }
+        // Settling needs a graph; a creation's account has none.
+        let creation = Account {
+            tenant: Some(TenantId::new("a").unwrap()),
+            graph: None,
+        };
+        ledger.settle(&creation, 99);
+        assert_eq!(ledger.usage().unwrap().accounted_bytes, 4);
     }
 
     #[test]

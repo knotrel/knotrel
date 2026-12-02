@@ -490,7 +490,6 @@ impl<S> GraphCell<S> {
             return Err(ResidencyError::TooLarge(scope));
         }
         let ticket = ledger.enqueue().ok_or(ResidencyError::Busy)?;
-        let mut evicted_for_this_shortfall = false;
         loop {
             let mut state = ledger.lock();
             if !ticket.may_start(&state) {
@@ -508,6 +507,7 @@ impl<S> GraphCell<S> {
                     return Err(ResidencyError::TooLarge(refusal.scope));
                 }
                 Err(refusal) => {
+                    let seen = state.changes();
                     let (need, tenant) = match refusal.scope {
                         BudgetScope::Tenant => (
                             state
@@ -529,24 +529,24 @@ impl<S> GraphCell<S> {
                         None => state.global_reserved(),
                     };
                     drop(state);
-                    if !evicted_for_this_shortfall {
-                        evicted_for_this_shortfall = true;
-                        let cells = self.registry_cells();
-                        let mut report =
-                            evict(core, &cells, tenant.as_ref(), Some(&self.id), need, false);
-                        if report.freed_bytes < need {
-                            report += evict(
-                                core,
-                                &cells,
-                                tenant.as_ref(),
-                                Some(&self.id),
-                                need - report.freed_bytes,
-                                true,
-                            );
-                        }
-                        if report.freed_bytes > 0 {
-                            continue;
-                        }
+                    // Each refusal gets an eviction pass: the next refusal may
+                    // concern another scope (tenant first, then global). The
+                    // loop continues only after freed bytes, so it ends.
+                    let cells = self.registry_cells();
+                    let mut report =
+                        evict(core, &cells, tenant.as_ref(), Some(&self.id), need, false);
+                    if report.freed_bytes < need {
+                        report += evict(
+                            core,
+                            &cells,
+                            tenant.as_ref(),
+                            Some(&self.id),
+                            need - report.freed_bytes,
+                            true,
+                        );
+                    }
+                    if report.freed_bytes > 0 {
+                        continue;
                     }
                     // Could anything still free room? Resident bounded graphs
                     // that are pinned now may become inactive, and
@@ -558,10 +558,11 @@ impl<S> GraphCell<S> {
                         return Err(ResidencyError::Busy);
                     }
                     let mut state = ledger.lock();
-                    if !ledger.wait_until(&mut state, deadline) {
+                    // A change since the refusal (the lock was released
+                    // meanwhile) is checked again instead of waited for.
+                    if state.changes() == seen && !ledger.wait_until(&mut state, deadline) {
                         return Err(ResidencyError::Busy);
                     }
-                    evicted_for_this_shortfall = false;
                 }
             }
         }
@@ -570,10 +571,12 @@ impl<S> GraphCell<S> {
     /// Steps 1 to 3 of the unload protocol (module documentation), adding
     /// what it did to `report`. A graph whose deletion began meanwhile is
     /// left to its removal.
-    fn try_unload(&self, core: &ResidencyCore<S>, report: &mut EvictionReport) {
-        let Some(loader) = core.loader.as_ref() else {
-            return;
-        };
+    fn try_unload(
+        &self,
+        core: &ResidencyCore<S>,
+        loader: &dyn GraphLoader<S>,
+        report: &mut EvictionReport,
+    ) {
         if self
             .residency_state
             .compare_exchange(RESIDENT, UNLOADING, Ordering::SeqCst, Ordering::SeqCst)
@@ -674,7 +677,10 @@ pub(crate) fn evict<S>(
     ignore_cooldown: bool,
 ) -> EvictionReport {
     let mut report = EvictionReport::default();
-    if need == 0 || core.loader.is_none() || core.ledger.budgets().is_none() {
+    let Some(loader) = core.loader.as_deref() else {
+        return report;
+    };
+    if need == 0 || core.ledger.budgets().is_none() {
         return report;
     }
     let mut candidates: Vec<&Arc<GraphCell<S>>> = cells
@@ -686,7 +692,7 @@ pub(crate) fn evict<S>(
         if report.freed_bytes >= need {
             break;
         }
-        cell.try_unload(core, &mut report);
+        cell.try_unload(core, loader, &mut report);
     }
     if report.freed_bytes > 0 {
         core.ledger.notify();

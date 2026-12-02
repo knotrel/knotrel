@@ -906,3 +906,120 @@ fn errors_have_messages() {
     }
     assert_eq!(BudgetScope::Global.to_string(), "global");
 }
+
+#[test]
+fn a_load_short_in_both_tenant_and_global_budgets_evicts_for_each() {
+    let loader = Arc::new(MockLoader::default());
+    let budgets = MemoryBudgets::new(120).unwrap().with_tenant(100).unwrap();
+    let runtime = runtime(config(120).with_budgets(budgets), &loader);
+    let (a, b) = (tenant("a"), tenant("b"));
+    let mine = unloaded(&runtime, &loader, &a, 60);
+    let theirs = unloaded(&runtime, &loader, &b, 50);
+    touch(&runtime, &a, &mine).unwrap();
+    touch(&runtime, &b, &theirs).unwrap();
+    let next = unloaded(&runtime, &loader, &a, 60);
+    // Tenant a: 60 + 60 > 100, so the first pass evicts a's own graph. Then
+    // globally 50 + 60 = 110 fits in 120.
+    assert_eq!(touch(&runtime, &a, &next), Ok(60));
+    assert_eq!(state_of(&runtime, &a, &mine), ResidencyState::Unloaded);
+    assert_eq!(state_of(&runtime, &b, &theirs), ResidencyState::Resident);
+
+    // b loads 70 more: short in its tenant budget (50 + 70 > 100), so the
+    // first pass evicts b's own `theirs`; then still short globally
+    // (60 + 70 > 120), so a second pass must evict a's `next` instead of
+    // waiting for the deadline.
+    let big = unloaded(&runtime, &loader, &b, 70);
+    let started = Instant::now();
+    assert_eq!(touch(&runtime, &b, &big), Ok(70));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(state_of(&runtime, &b, &theirs), ResidencyState::Unloaded);
+    assert_eq!(state_of(&runtime, &a, &next), ResidencyState::Unloaded);
+    assert_eq!(accounted(&runtime), 70);
+}
+
+#[test]
+fn a_waiter_gives_up_at_its_deadline_while_the_shared_load_continues() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(100), &loader);
+    let owner = tenant("a");
+    let graph = unloaded(&runtime, &loader, &owner, 30);
+    let gate = loader.gate_loads();
+    let leader = {
+        let (runtime, owner, graph) = (runtime.clone(), owner.clone(), graph.clone());
+        thread::spawn(move || touch(&runtime, &owner, &graph))
+    };
+    gate.wait_entered();
+    assert_eq!(
+        touch_until(
+            &runtime,
+            &owner,
+            &graph,
+            Instant::now() + Duration::from_millis(50)
+        ),
+        Err(ResidencyError::Busy)
+    );
+    gate.open();
+    assert_eq!(leader.join().unwrap(), Ok(30));
+}
+
+#[test]
+fn a_queued_load_gives_up_at_its_deadline() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(1000).with_max_concurrent_loads(1).unwrap(), &loader);
+    let owner = tenant("a");
+    let first = unloaded(&runtime, &loader, &owner, 10);
+    let second = unloaded(&runtime, &loader, &owner, 10);
+    let gate = loader.gate_loads();
+    let running = {
+        let (runtime, owner, first) = (runtime.clone(), owner.clone(), first.clone());
+        thread::spawn(move || touch(&runtime, &owner, &first))
+    };
+    gate.wait_entered();
+    assert_eq!(
+        touch_until(
+            &runtime,
+            &owner,
+            &second,
+            Instant::now() + Duration::from_millis(50)
+        ),
+        Err(ResidencyError::Busy)
+    );
+    assert_eq!(
+        state_of(&runtime, &owner, &second),
+        ResidencyState::Unloaded
+    );
+    gate.open();
+    assert_eq!(running.join().unwrap(), Ok(10));
+}
+
+#[test]
+fn a_graph_failed_after_admission_is_not_loaded_or_written() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(100), &loader);
+    let owner = tenant("a");
+    let graph = unloaded(&runtime, &loader, &owner, 10);
+    let handle = runtime.get(&owner, &graph).unwrap();
+    let job = block_on(handle.admit(Lane::Shared).unwrap().start());
+    handle.fail();
+    assert_eq!(
+        job.ensure_resident(Instant::now() + Duration::from_secs(1)),
+        Err(ResidencyError::Unavailable)
+    );
+    assert_eq!(
+        job.write_reserving(&(), |_| 1, |state| state.revision += 1),
+        Err(WriteError::Unavailable)
+    );
+    assert_eq!(loader.loads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_runtime_without_residency_reserves_and_evicts_nothing() {
+    let runtime: Runtime<State> = Runtime::new(RuntimeConfig::default());
+    let reservation = runtime.try_reserve(&tenant("a"), None, u64::MAX).unwrap();
+    assert_eq!(reservation.bytes(), 0);
+    assert!(!runtime.eviction_needed());
+    assert_eq!(
+        runtime.evict_to_low_watermark(),
+        knotrel_runtime::EvictionReport::default()
+    );
+}
