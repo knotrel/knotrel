@@ -418,6 +418,239 @@ pub knotrel_storage::StoreError::Rejected(alloc::string::String)
 pub knotrel_storage::StoreError::Rejected::0: alloc::string::String
 pub knotrel_storage::StoreError::UnsupportedVersion { found }
 pub knotrel_storage::StoreError::UnsupportedVersion::found: u16
+pub mod knotrel_storage::backup
+pub enum knotrel_storage::backup::BackupError
+impl core::clone::Clone for knotrel_storage::backup::BackupError
+impl core::cmp::Eq for knotrel_storage::backup::BackupError
+impl core::cmp::PartialEq for knotrel_storage::backup::BackupError
+impl core::error::Error for knotrel_storage::backup::BackupError
+impl core::fmt::Debug for knotrel_storage::backup::BackupError
+impl core::fmt::Display for knotrel_storage::backup::BackupError
+impl core::marker::Freeze for knotrel_storage::backup::BackupError
+impl core::marker::Send for knotrel_storage::backup::BackupError
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupError
+impl core::marker::Sync for knotrel_storage::backup::BackupError
+impl core::marker::Unpin for knotrel_storage::backup::BackupError
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupError
+pub knotrel_storage::backup::BackupError::AlreadyExists
+pub knotrel_storage::backup::BackupError::CorruptManifest(alloc::string::String)
+pub knotrel_storage::backup::BackupError::CorruptManifest::0: alloc::string::String
+pub knotrel_storage::backup::BackupError::DigestMismatch { path }
+pub knotrel_storage::backup::BackupError::DigestMismatch::path: alloc::string::String
+pub knotrel_storage::backup::BackupError::Incomplete
+pub knotrel_storage::backup::BackupError::InvalidBackupId
+pub knotrel_storage::backup::BackupError::InvalidManifest(alloc::string::String)
+pub knotrel_storage::backup::BackupError::InvalidManifest::0: alloc::string::String
+pub knotrel_storage::backup::BackupError::Io { op, kind, message }
+pub knotrel_storage::backup::BackupError::Io::kind: core::io::error::ErrorKind
+pub knotrel_storage::backup::BackupError::Io::message: alloc::string::String
+pub knotrel_storage::backup::BackupError::Io::op: knotrel_storage::IoOp
+pub knotrel_storage::backup::BackupError::LengthMismatch { path, expected, found }
+pub knotrel_storage::backup::BackupError::LengthMismatch::expected: u64
+pub knotrel_storage::backup::BackupError::LengthMismatch::found: u64
+pub knotrel_storage::backup::BackupError::LengthMismatch::path: alloc::string::String
+pub knotrel_storage::backup::BackupError::MissingFile { path }
+pub knotrel_storage::backup::BackupError::MissingFile::path: alloc::string::String
+pub knotrel_storage::backup::BackupError::UnsupportedVersion { found, supported }
+pub knotrel_storage::backup::BackupError::UnsupportedVersion::found: u16
+pub knotrel_storage::backup::BackupError::UnsupportedVersion::supported: u16
+pub struct knotrel_storage::backup::BackupFile
+impl core::clone::Clone for knotrel_storage::backup::BackupFile
+impl core::cmp::Eq for knotrel_storage::backup::BackupFile
+impl core::cmp::PartialEq for knotrel_storage::backup::BackupFile
+impl core::fmt::Debug for knotrel_storage::backup::BackupFile
+impl core::hash::Hash for knotrel_storage::backup::BackupFile
+impl core::marker::Freeze for knotrel_storage::backup::BackupFile
+impl core::marker::Send for knotrel_storage::backup::BackupFile
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupFile
+impl core::marker::Sync for knotrel_storage::backup::BackupFile
+impl core::marker::Unpin for knotrel_storage::backup::BackupFile
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupFile
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupFile
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupFile
+pub knotrel_storage::backup::BackupFile::format_version: u16
+pub knotrel_storage::backup::BackupFile::length: u64
+pub knotrel_storage::backup::BackupFile::path: alloc::string::String
+pub knotrel_storage::backup::BackupFile::role: knotrel_storage::backup::FileRole
+pub knotrel_storage::backup::BackupFile::sha256: knotrel_storage::backup::Sha256Digest
+pub struct knotrel_storage::backup::BackupGraphRecord
+impl core::clone::Clone for knotrel_storage::backup::BackupGraphRecord
+impl core::cmp::Eq for knotrel_storage::backup::BackupGraphRecord
+impl core::cmp::PartialEq for knotrel_storage::backup::BackupGraphRecord
+impl core::default::Default for knotrel_storage::backup::BackupGraphRecord
+impl core::fmt::Debug for knotrel_storage::backup::BackupGraphRecord
+impl core::hash::Hash for knotrel_storage::backup::BackupGraphRecord
+impl core::marker::Freeze for knotrel_storage::backup::BackupGraphRecord
+impl core::marker::Send for knotrel_storage::backup::BackupGraphRecord
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupGraphRecord
+impl core::marker::Sync for knotrel_storage::backup::BackupGraphRecord
+impl core::marker::Unpin for knotrel_storage::backup::BackupGraphRecord
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupGraphRecord
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupGraphRecord
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupGraphRecord
+pub knotrel_storage::backup::BackupGraphRecord::authority: alloc::string::String
+pub knotrel_storage::backup::BackupGraphRecord::created_at_ms: u64
+pub knotrel_storage::backup::BackupGraphRecord::description: core::option::Option<alloc::string::String>
+pub knotrel_storage::backup::BackupGraphRecord::engine: alloc::string::String
+pub knotrel_storage::backup::BackupGraphRecord::environment: core::option::Option<alloc::string::String>
+pub knotrel_storage::backup::BackupGraphRecord::graph_id: alloc::string::String
+pub knotrel_storage::backup::BackupGraphRecord::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
+pub knotrel_storage::backup::BackupGraphRecord::name: core::option::Option<alloc::string::String>
+pub knotrel_storage::backup::BackupGraphRecord::persistence: alloc::string::String
+pub knotrel_storage::backup::BackupGraphRecord::residency: alloc::string::String
+pub knotrel_storage::backup::BackupGraphRecord::revision: u64
+pub knotrel_storage::backup::BackupGraphRecord::tenant_id: core::option::Option<alloc::string::String>
+pub enum knotrel_storage::backup::BackupKind
+impl core::clone::Clone for knotrel_storage::backup::BackupKind
+impl core::clone::TrivialClone for knotrel_storage::backup::BackupKind
+impl core::cmp::Eq for knotrel_storage::backup::BackupKind
+impl core::cmp::PartialEq for knotrel_storage::backup::BackupKind
+impl core::fmt::Debug for knotrel_storage::backup::BackupKind
+impl core::hash::Hash for knotrel_storage::backup::BackupKind
+impl core::marker::Copy for knotrel_storage::backup::BackupKind
+impl core::marker::Freeze for knotrel_storage::backup::BackupKind
+impl core::marker::Send for knotrel_storage::backup::BackupKind
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupKind
+impl core::marker::Sync for knotrel_storage::backup::BackupKind
+impl core::marker::Unpin for knotrel_storage::backup::BackupKind
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupKind
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupKind
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupKind
+pub knotrel_storage::backup::BackupKind::Durable
+pub knotrel_storage::backup::BackupKind::ExternalSnapshot
+pub struct knotrel_storage::backup::BackupManifest
+impl core::clone::Clone for knotrel_storage::backup::BackupManifest
+impl core::cmp::Eq for knotrel_storage::backup::BackupManifest
+impl core::cmp::PartialEq for knotrel_storage::backup::BackupManifest
+impl core::fmt::Debug for knotrel_storage::backup::BackupManifest
+impl core::hash::Hash for knotrel_storage::backup::BackupManifest
+impl core::marker::Freeze for knotrel_storage::backup::BackupManifest
+impl core::marker::Send for knotrel_storage::backup::BackupManifest
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupManifest
+impl core::marker::Sync for knotrel_storage::backup::BackupManifest
+impl core::marker::Unpin for knotrel_storage::backup::BackupManifest
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupManifest
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupManifest
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupManifest
+pub knotrel_storage::backup::BackupManifest::backup_id: alloc::string::String
+pub knotrel_storage::backup::BackupManifest::checkpoint_position: u64
+pub knotrel_storage::backup::BackupManifest::completed_at_ms: u64
+pub fn knotrel_storage::backup::BackupManifest::decode(bytes: &[u8]) -> core::result::Result<Self, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::BackupManifest::encode(&self) -> core::result::Result<alloc::vec::Vec<u8>, knotrel_storage::backup::BackupError>
+pub knotrel_storage::backup::BackupManifest::end_position: u64
+pub knotrel_storage::backup::BackupManifest::files: alloc::vec::Vec<knotrel_storage::backup::BackupFile>
+pub knotrel_storage::backup::BackupManifest::kind: knotrel_storage::backup::BackupKind
+pub knotrel_storage::backup::BackupManifest::record: knotrel_storage::backup::BackupGraphRecord
+pub fn knotrel_storage::backup::BackupManifest::segment_path(first: u64) -> alloc::string::String
+pub fn knotrel_storage::backup::BackupManifest::sha256sums(&self) -> alloc::string::String
+pub knotrel_storage::backup::BackupManifest::source: core::option::Option<knotrel_storage::backup::SourceReference>
+pub fn knotrel_storage::backup::BackupManifest::validate(&self) -> core::result::Result<(), knotrel_storage::backup::BackupError>
+pub knotrel_storage::backup::BackupManifest::writer_version: alloc::string::String
+pub const knotrel_storage::backup::CHECKPOINT_FILE: &str = "checkpoint"
+pub struct knotrel_storage::backup::FileDigester(_);
+impl core::clone::Clone for knotrel_storage::backup::FileDigester
+impl core::default::Default for knotrel_storage::backup::FileDigester
+impl core::fmt::Debug for knotrel_storage::backup::FileDigester
+impl core::marker::Freeze for knotrel_storage::backup::FileDigester
+impl core::marker::Send for knotrel_storage::backup::FileDigester
+impl core::marker::Sync for knotrel_storage::backup::FileDigester
+impl core::marker::Unpin for knotrel_storage::backup::FileDigester
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::FileDigester
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::FileDigester
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::FileDigester
+pub fn knotrel_storage::backup::FileDigester::finish(self) -> knotrel_storage::backup::Sha256Digest
+pub fn knotrel_storage::backup::FileDigester::new() -> Self
+pub fn knotrel_storage::backup::FileDigester::update(&mut self, bytes: &[u8])
+pub enum knotrel_storage::backup::FileRole
+impl core::clone::Clone for knotrel_storage::backup::FileRole
+impl core::clone::TrivialClone for knotrel_storage::backup::FileRole
+impl core::cmp::Eq for knotrel_storage::backup::FileRole
+impl core::cmp::PartialEq for knotrel_storage::backup::FileRole
+impl core::fmt::Debug for knotrel_storage::backup::FileRole
+impl core::hash::Hash for knotrel_storage::backup::FileRole
+impl core::marker::Copy for knotrel_storage::backup::FileRole
+impl core::marker::Freeze for knotrel_storage::backup::FileRole
+impl core::marker::Send for knotrel_storage::backup::FileRole
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::FileRole
+impl core::marker::Sync for knotrel_storage::backup::FileRole
+impl core::marker::Unpin for knotrel_storage::backup::FileRole
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::FileRole
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::FileRole
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::FileRole
+pub knotrel_storage::backup::FileRole::Checkpoint
+pub knotrel_storage::backup::FileRole::Segment { first, last }
+pub knotrel_storage::backup::FileRole::Segment::first: u64
+pub knotrel_storage::backup::FileRole::Segment::last: u64
+pub const knotrel_storage::backup::MANIFEST_FILE: &str = "MANIFEST"
+pub const knotrel_storage::backup::MANIFEST_FORMAT_VERSION: u16 = 1u16
+pub const knotrel_storage::backup::MAX_BACKUP_FILES: usize = 65_536usize
+pub const knotrel_storage::backup::MAX_BACKUP_ID_BYTES: usize = 128usize
+pub const knotrel_storage::backup::MAX_MANIFEST_BYTES: u64 = 16_777_216u64
+pub const knotrel_storage::backup::SEGMENTS_DIR: &str = "segments"
+pub const knotrel_storage::backup::SHA256SUMS_FILE: &str = "SHA256SUMS"
+pub struct knotrel_storage::backup::Sha256Digest(_);
+impl core::clone::Clone for knotrel_storage::backup::Sha256Digest
+impl core::clone::TrivialClone for knotrel_storage::backup::Sha256Digest
+impl core::cmp::Eq for knotrel_storage::backup::Sha256Digest
+impl core::cmp::PartialEq for knotrel_storage::backup::Sha256Digest
+impl core::fmt::Debug for knotrel_storage::backup::Sha256Digest
+impl core::fmt::Display for knotrel_storage::backup::Sha256Digest
+impl core::hash::Hash for knotrel_storage::backup::Sha256Digest
+impl core::marker::Copy for knotrel_storage::backup::Sha256Digest
+impl core::marker::Freeze for knotrel_storage::backup::Sha256Digest
+impl core::marker::Send for knotrel_storage::backup::Sha256Digest
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::Sha256Digest
+impl core::marker::Sync for knotrel_storage::backup::Sha256Digest
+impl core::marker::Unpin for knotrel_storage::backup::Sha256Digest
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::Sha256Digest
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::Sha256Digest
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::Sha256Digest
+pub const fn knotrel_storage::backup::Sha256Digest::as_bytes(&self) -> &[u8; 32]
+pub const fn knotrel_storage::backup::Sha256Digest::from_bytes(bytes: [u8; 32]) -> Self
+pub fn knotrel_storage::backup::Sha256Digest::of(bytes: &[u8]) -> Self
+pub fn knotrel_storage::backup::Sha256Digest::to_hex(&self) -> alloc::string::String
+pub struct knotrel_storage::backup::SourceReference
+impl core::clone::Clone for knotrel_storage::backup::SourceReference
+impl core::cmp::Eq for knotrel_storage::backup::SourceReference
+impl core::cmp::PartialEq for knotrel_storage::backup::SourceReference
+impl core::default::Default for knotrel_storage::backup::SourceReference
+impl core::fmt::Debug for knotrel_storage::backup::SourceReference
+impl core::hash::Hash for knotrel_storage::backup::SourceReference
+impl core::marker::Freeze for knotrel_storage::backup::SourceReference
+impl core::marker::Send for knotrel_storage::backup::SourceReference
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::SourceReference
+impl core::marker::Sync for knotrel_storage::backup::SourceReference
+impl core::marker::Unpin for knotrel_storage::backup::SourceReference
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::SourceReference
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::SourceReference
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::SourceReference
+pub knotrel_storage::backup::SourceReference::snapshot_sequence: u64
+pub knotrel_storage::backup::SourceReference::source_epoch: core::option::Option<alloc::string::String>
+pub knotrel_storage::backup::SourceReference::source_id: core::option::Option<alloc::string::String>
+pub knotrel_storage::backup::SourceReference::source_position: core::option::Option<alloc::string::String>
+pub struct knotrel_storage::backup::VerifiedBackup
+impl core::clone::Clone for knotrel_storage::backup::VerifiedBackup
+impl core::cmp::Eq for knotrel_storage::backup::VerifiedBackup
+impl core::cmp::PartialEq for knotrel_storage::backup::VerifiedBackup
+impl core::fmt::Debug for knotrel_storage::backup::VerifiedBackup
+impl core::marker::Freeze for knotrel_storage::backup::VerifiedBackup
+impl core::marker::Send for knotrel_storage::backup::VerifiedBackup
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::VerifiedBackup
+impl core::marker::Sync for knotrel_storage::backup::VerifiedBackup
+impl core::marker::Unpin for knotrel_storage::backup::VerifiedBackup
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::VerifiedBackup
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::VerifiedBackup
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::VerifiedBackup
+pub knotrel_storage::backup::VerifiedBackup::bytes_checked: u64
+pub knotrel_storage::backup::VerifiedBackup::dir: std::path::PathBuf
+pub knotrel_storage::backup::VerifiedBackup::manifest: knotrel_storage::backup::BackupManifest
+pub fn knotrel_storage::backup::check_backup_id(id: &str) -> core::result::Result<(), knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::create_backup_dir(root: &std::path::Path, backup_id: &str) -> core::result::Result<std::path::PathBuf, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::publish_manifest(dir: &std::path::Path, manifest: &knotrel_storage::backup::BackupManifest) -> core::result::Result<(), knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::read_manifest(dir: &std::path::Path) -> core::result::Result<knotrel_storage::backup::BackupManifest, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::verify_backup_set(dir: &std::path::Path) -> core::result::Result<knotrel_storage::backup::VerifiedBackup, knotrel_storage::backup::BackupError>
 pub mod knotrel_storage::catalog
 pub const knotrel_storage::catalog::CATALOG_FORMAT_VERSION: u16 = 1u16
 pub const knotrel_storage::catalog::CREATION_WINDOW_MS: u64 = 86_400_000u64
