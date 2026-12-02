@@ -503,10 +503,9 @@ impl<S> GraphCell<S> {
                     let slot = ticket.start(&mut state);
                     return Ok((reservation, slot));
                 }
-                Err(refusal) if refusal.alone => {
-                    return Err(ResidencyError::TooLarge(refusal.scope));
-                }
                 Err(refusal) => {
+                    // `too_large` refused these bytes before the loop.
+                    debug_assert!(!refusal.alone);
                     let seen = state.changes();
                     let (need, tenant) = match refusal.scope {
                         BudgetScope::Tenant => (
@@ -593,22 +592,25 @@ impl<S> GraphCell<S> {
                 Ordering::SeqCst,
             );
         };
-        if self.pin_count() > 0 || self.lifecycle.load(Ordering::SeqCst) != ACTIVE {
-            revert();
-            return;
-        }
         {
             let guard = self.slot.read();
-            let Some(state) = guard.state.as_ref() else {
-                drop(guard);
-                revert();
-                return;
+            // Pinned, being deleted or failed: never unloaded. A resident
+            // graph of an active cell always has its state.
+            let state = match guard.state.as_ref() {
+                Some(state)
+                    if self.pin_count() == 0
+                        && self.lifecycle.load(Ordering::SeqCst) == ACTIVE
+                        && !guard.failed
+                        && !self.failed_flag() =>
+                {
+                    state
+                }
+                _ => {
+                    drop(guard);
+                    revert();
+                    return;
+                }
             };
-            if guard.failed || self.failed_flag() {
-                drop(guard);
-                revert();
-                return;
-            }
             if loader.prepare_unload(&self.key(), state).is_err() {
                 drop(guard);
                 revert();
@@ -641,7 +643,9 @@ impl<S> GraphCell<S> {
     }
 }
 
-/// Whether `cell` may be evicted now.
+/// Whether `cell` is selected for eviction. `try_unload` then checks its
+/// residency state, pins, lifecycle and failure, which can change at any
+/// time.
 fn candidate<S>(
     core: &ResidencyCore<S>,
     cell: &GraphCell<S>,
@@ -651,10 +655,6 @@ fn candidate<S>(
 ) -> bool {
     let cooldown = u64::try_from(core.ledger.config.cooldown().as_millis()).unwrap_or(u64::MAX);
     cell.residency == Residency::Bounded
-        && cell.residency_state.load(Ordering::SeqCst) == RESIDENT
-        && cell.lifecycle.load(Ordering::SeqCst) == ACTIVE
-        && !cell.failed_flag()
-        && cell.pin_count() == 0
         && tenant.is_none_or(|tenant| cell.tenant == *tenant)
         && exclude.is_none_or(|id| cell.id != *id)
         && (ignore_cooldown

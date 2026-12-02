@@ -1023,3 +1023,39 @@ fn a_runtime_without_residency_reserves_and_evicts_nothing() {
         knotrel_runtime::EvictionReport::default()
     );
 }
+
+#[test]
+fn a_budgeted_runtime_without_a_loader_evicts_nothing() {
+    let runtime: Runtime<State> =
+        Runtime::with_residency(RuntimeConfig::default(), config(100), None);
+    let handle = runtime
+        .create(&tenant("a"), limits(), State::of(95))
+        .unwrap();
+    assert_eq!(handle.accounted_bytes(), Some(95));
+    assert!(runtime.eviction_needed());
+    assert_eq!(
+        runtime.evict_to_low_watermark(),
+        knotrel_runtime::EvictionReport::default()
+    );
+    assert_eq!(handle.residency_state(), ResidencyState::Resident);
+}
+
+#[test]
+fn eviction_passes_over_graphs_that_are_already_unloaded() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(100), &loader);
+    let owner = tenant("a");
+    let cold = unloaded(&runtime, &loader, &owner, 10);
+    let hot = unloaded(&runtime, &loader, &owner, 95);
+    assert_eq!(touch(&runtime, &owner, &hot), Ok(95));
+    assert!(runtime.eviction_needed());
+    let report = runtime.evict_to_low_watermark();
+    assert_eq!(report.unloaded, 1);
+    assert_eq!(report.freed_bytes, 95);
+    for id in [&cold, &hot] {
+        assert_eq!(
+            runtime.get(&owner, id).unwrap().residency_state(),
+            ResidencyState::Unloaded
+        );
+    }
+}
