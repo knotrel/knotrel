@@ -1,158 +1,8 @@
 //! Fault injection at every publication step through the private I/O layer.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use super::*;
 use crate::image::{GraphConfig, GraphIdentity, ImageCollector, LogicalImage, SourceProgress};
-
-/// A unique temporary directory, removed on drop.
-struct TestDir(PathBuf);
-
-impl TestDir {
-    fn new() -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let name = format!(
-            "knotrel-storage-unit-{}-{}-{nanos}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        Self(std::env::temp_dir().join(name))
-    }
-}
-
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
-    Create,
-    Write,
-    Sync,
-    Rename,
-    SyncDir,
-    Remove,
-    List,
-    Open,
-}
-
-#[derive(Debug, Default)]
-struct Plan {
-    /// Fail the matching call after skipping this many of them.
-    fail: Option<(Op, usize, io::ErrorKind)>,
-    /// After the fault, every later call fails too, as if the process died
-    /// (no cleanup reaches the disk).
-    crash: bool,
-    dead: Option<io::ErrorKind>,
-}
-
-#[derive(Debug, Clone, Default)]
-struct FaultFs {
-    plan: Arc<Mutex<Plan>>,
-}
-
-impl FaultFs {
-    fn arm(&self, op: Op, skip: usize, kind: io::ErrorKind, crash: bool) {
-        let mut plan = self.plan.lock().unwrap();
-        plan.fail = Some((op, skip, kind));
-        plan.crash = crash;
-        plan.dead = None;
-    }
-
-    /// Whether the armed fault has not fired yet.
-    fn pending(&self) -> bool {
-        self.plan.lock().unwrap().fail.is_some()
-    }
-
-    fn check(&self, op: Op) -> io::Result<()> {
-        let mut plan = self.plan.lock().unwrap();
-        if let Some(kind) = plan.dead {
-            return Err(kind.into());
-        }
-        if let Some((fault, skip, kind)) = plan.fail
-            && fault == op
-        {
-            if skip == 0 {
-                plan.fail = None;
-                if plan.crash {
-                    plan.dead = Some(kind);
-                }
-                return Err(kind.into());
-            }
-            plan.fail = Some((fault, skip - 1, kind));
-        }
-        Ok(())
-    }
-}
-
-/// Writes at most 7 bytes per call, so a publication makes many write calls
-/// and a fault at call `n` leaves a partial file.
-struct FaultFile {
-    file: File,
-    fs: FaultFs,
-}
-
-impl Write for FaultFile {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.fs.check(Op::Write)?;
-        self.file.write(&buf[..buf.len().min(7)])
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.file.flush()
-    }
-}
-
-impl WriteFile for FaultFile {
-    fn sync(&mut self) -> io::Result<()> {
-        self.fs.check(Op::Sync)?;
-        self.file.sync_all()
-    }
-}
-
-impl Fs for FaultFs {
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>> {
-        self.check(Op::Create)?;
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        Ok(Box::new(FaultFile {
-            file,
-            fs: self.clone(),
-        }))
-    }
-
-    fn open(&self, path: &Path) -> io::Result<(Box<dyn Read + Send>, u64)> {
-        self.check(Op::Open)?;
-        RealFs.open(path)
-    }
-
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        self.check(Op::Rename)?;
-        RealFs.rename(from, to)
-    }
-
-    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        self.check(Op::SyncDir)?;
-        RealFs.sync_dir(dir)
-    }
-
-    fn remove(&self, path: &Path) -> io::Result<()> {
-        self.check(Op::Remove)?;
-        RealFs.remove(path)
-    }
-
-    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
-        self.check(Op::List)?;
-        RealFs.list(dir)
-    }
-}
+use crate::testfs::{FaultFs, Op, TestDir};
 
 fn image(marker: u64) -> LogicalImage {
     let config = GraphConfig {
@@ -193,16 +43,7 @@ fn temp_files(dir: &Path) -> Vec<String> {
 }
 
 fn expected_op(op: Op) -> IoOp {
-    match op {
-        Op::Create => IoOp::Create,
-        Op::Write => IoOp::Write,
-        Op::Sync => IoOp::Sync,
-        Op::Rename => IoOp::Rename,
-        Op::SyncDir => IoOp::SyncDir,
-        Op::Remove => IoOp::Remove,
-        Op::List => IoOp::List,
-        Op::Open => IoOp::Open,
-    }
+    op.io_op()
 }
 
 /// A fault at every call of every publication step (disk full, permission
@@ -405,4 +246,289 @@ fn file_names_round_trip() {
     );
     assert!(is_temp_name("snapshot-00000000000000000007.knrs.tmp"));
     assert!(!is_temp_name("other.tmp"));
+}
+
+mod checkpoints {
+    use std::io::ErrorKind;
+
+    use super::*;
+    use crate::checkpoint::{CHECKPOINT_FORMAT_VERSION, CheckpointState, CheckpointStore};
+    use crate::wal::{
+        CommitPosition, IdempotencyStamp, LocalLogOptions, LocalLogStore, LogRecord, LogStore,
+        WindowEntry,
+    };
+
+    fn p(n: u64) -> CommitPosition {
+        CommitPosition::new(n)
+    }
+
+    fn checkpoint_image(graph_id: &str, marker: u64) -> LogicalImage {
+        let identity = GraphIdentity {
+            graph_id: graph_id.into(),
+            ..GraphIdentity::default()
+        };
+        let config = GraphConfig {
+            engine: "compact-bfs".into(),
+            authority: "knotrel".into(),
+            persistence: "wal".into(),
+            ..GraphConfig::default()
+        };
+        let progress = SourceProgress {
+            revision: marker.to_string(),
+            ..SourceProgress::default()
+        };
+        let nodes = (1..=marker + 1).map(|id| NodeRecord { id, active: true });
+        LogicalImage::new(identity, config, progress, nodes, None).unwrap()
+    }
+
+    fn state(position: u64) -> CheckpointState {
+        let mut window = crate::wal::IdempotencyWindow::with_capacity(3);
+        for n in 1..=position.min(5) {
+            window
+                .insert(WindowEntry {
+                    key: format!("k{n}"),
+                    request_digest: vec![n as u8; 4],
+                    position: p(n),
+                    outcomes: vec![n as u8; n as usize],
+                })
+                .unwrap();
+        }
+        CheckpointState {
+            position: p(position),
+            window,
+        }
+    }
+
+    #[test]
+    fn checkpoints_round_trip_and_snapshots_stay_readable() {
+        let dir = TestDir::new();
+        let store = LocalStore::open(&dir.0, LocalStoreOptions::default()).unwrap();
+        // A plain snapshot (format version 1, as 1.3 wrote it).
+        let plain = store.publish(&mut image(1).source()).unwrap();
+        assert!(store.checkpoints().unwrap().is_empty());
+        assert_eq!(store.retained_floor().unwrap(), None);
+
+        let published = store
+            .publish_checkpoint(&state(4), &mut checkpoint_image("g", 4).source())
+            .unwrap();
+        let bytes = fs::read(store.path(published.snapshot.id.get())).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([bytes[8], bytes[9]]),
+            CHECKPOINT_FORMAT_VERSION
+        );
+        let found = store.checkpoints().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].position, found[0].window_keys), (p(4), 3));
+        // The plain snapshot is still listed by `latest`-based APIs.
+        assert_eq!(restored(&store, plain.snapshot.id), image(1));
+        // The checkpoint restores through both APIs.
+        assert_eq!(
+            restored(&store, published.snapshot.id),
+            checkpoint_image("g", 4)
+        );
+        let mut collector = ImageCollector::new();
+        let window = store
+            .restore_checkpoint(&found[0], "g", &mut collector)
+            .unwrap();
+        assert_eq!(window, state(4).window);
+        assert_eq!(collector.into_image().unwrap(), checkpoint_image("g", 4));
+
+        // Another graph's checkpoint is refused before the sink sees it.
+        let mut collector = ImageCollector::new();
+        assert_eq!(
+            store.restore_checkpoint(&found[0], "other", &mut collector),
+            Err(StoreError::GraphMismatch {
+                expected: "other".into(),
+                found: "g".into()
+            })
+        );
+        assert!(!collector.is_finished());
+        // A plain snapshot is not a checkpoint.
+        let pretend = CheckpointInfo {
+            snapshot: plain.snapshot.clone(),
+            position: p(0),
+            window_keys: 0,
+        };
+        assert_eq!(
+            store.restore_checkpoint(&pretend, "", &mut ImageCollector::new()),
+            Err(StoreError::NotACheckpoint)
+        );
+
+        // Retention keeps the two newest: the floor is the older one.
+        store
+            .publish_checkpoint(&state(8), &mut checkpoint_image("g", 8).source())
+            .unwrap();
+        assert_eq!(store.retained_floor().unwrap(), Some(p(4)));
+        store
+            .publish_checkpoint(&state(9), &mut checkpoint_image("g", 9).source())
+            .unwrap();
+        let positions: Vec<_> = store
+            .checkpoints()
+            .unwrap()
+            .iter()
+            .map(|c| c.position)
+            .collect();
+        assert_eq!(positions, [p(9), p(8)]);
+        assert_eq!(store.retained_floor().unwrap(), Some(p(8)));
+    }
+
+    #[test]
+    fn invalid_checkpoint_states_are_refused() {
+        let dir = TestDir::new();
+        let store = LocalStore::open(&dir.0, LocalStoreOptions::default()).unwrap();
+        let mut bad = state(5);
+        bad.position = p(2); // window entries after the position
+        assert!(matches!(
+            store.publish_checkpoint(&bad, &mut checkpoint_image("g", 1).source()),
+            Err(StoreError::InvalidImage(_))
+        ));
+        assert!(store.checkpoints().unwrap().is_empty());
+    }
+
+    /// A corrupt newest checkpoint is ignored and recovery falls back to the
+    /// older retained one.
+    #[test]
+    fn a_corrupt_checkpoint_is_ignored() {
+        let dir = TestDir::new();
+        let store = LocalStore::open(&dir.0, LocalStoreOptions::default()).unwrap();
+        store
+            .publish_checkpoint(&state(3), &mut checkpoint_image("g", 3).source())
+            .unwrap();
+        let newest = store
+            .publish_checkpoint(&state(6), &mut checkpoint_image("g", 6).source())
+            .unwrap();
+        let path = store.path(newest.snapshot.id.get());
+        let mut bytes = fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x20;
+        fs::write(&path, &bytes).unwrap();
+        let found = store.checkpoints().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].position, p(3));
+        assert_eq!(store.retained_floor().unwrap(), None);
+    }
+
+    fn log_record(before: u64) -> LogRecord {
+        LogRecord {
+            before: p(before),
+            after: p(before + 1),
+            operations: vec![before as u8; 20],
+            idempotency: Some(IdempotencyStamp {
+                key: format!("k{before}"),
+                request_digest: vec![1; 8],
+            }),
+            outcomes: vec![2; 4],
+        }
+    }
+
+    const LOG_OPTIONS: LocalLogOptions = LocalLogOptions {
+        segment_bytes: 150,
+        max_record_bytes: 1024,
+    };
+
+    /// Storage-level support for recovery check R2: a process death at every
+    /// mutating file-system call while checkpoints are published and the
+    /// log is truncated behind them (during the write, before the rename,
+    /// after the rename and before the directory sync, during segment
+    /// removal). After a restart the log still holds every committed record,
+    /// and every checkpoint that verifies can be rolled forward from the log:
+    /// no segment it needs is missing.
+    #[test]
+    fn a_crash_during_checkpoints_and_truncation_loses_nothing() {
+        for (crash_points, calls) in (0..).enumerate() {
+            let dir = TestDir::new();
+            let snapshots = dir.0.join("snapshots");
+            let wal = dir.0.join("wal");
+            {
+                // Setup without faults: 12 committed records, one checkpoint.
+                let log = LocalLogStore::create(&wal, "g", p(0), LOG_OPTIONS).unwrap();
+                for n in 0..12 {
+                    log.append(&log_record(n)).unwrap();
+                }
+                log.sync().unwrap();
+                let store = LocalStore::open(&snapshots, LocalStoreOptions::default()).unwrap();
+                store
+                    .publish_checkpoint(&state(3), &mut checkpoint_image("g", 3).source())
+                    .unwrap();
+            }
+            let faults = FaultFs::default();
+            faults.crash_after(calls);
+            let workload = || -> Result<(), Box<dyn std::error::Error>> {
+                let (log, _) =
+                    LocalLogStore::open_with(&wal, "g", LOG_OPTIONS, Box::new(faults.clone()))?;
+                let store = LocalStore::open_with(
+                    &snapshots,
+                    LocalStoreOptions::default(),
+                    Box::new(faults.clone()),
+                )?;
+                for position in [6, 9, 12] {
+                    store.publish_checkpoint(
+                        &state(position),
+                        &mut checkpoint_image("g", position).source(),
+                    )?;
+                    if let Some(floor) = store.retained_floor()? {
+                        log.remove_segments(floor)?;
+                    }
+                }
+                Ok(())
+            };
+            let result = workload();
+            if !faults.dead() {
+                result.unwrap();
+                assert!(crash_points > 30, "{crash_points}");
+                return;
+            }
+
+            let opened = LocalLogStore::open(&wal, "g", LOG_OPTIONS);
+            assert!(opened.is_ok(), "crash after {calls} calls: {opened:?}");
+            let (log, report) = opened.unwrap();
+            assert_eq!(report.last, p(12), "crash after {calls} calls");
+            let store = LocalStore::open(&snapshots, LocalStoreOptions::default()).unwrap();
+            let checkpoints = store.checkpoints().unwrap();
+            assert!(!checkpoints.is_empty(), "crash after {calls} calls");
+            for checkpoint in &checkpoints {
+                assert!(
+                    log.first_position() <= checkpoint.position,
+                    "crash after {calls} calls: checkpoint at {} but log starts at {}",
+                    checkpoint.position,
+                    log.first_position()
+                );
+                let mut collector = ImageCollector::new();
+                let window = store
+                    .restore_checkpoint(checkpoint, "g", &mut collector)
+                    .unwrap();
+                assert_eq!(window, state(checkpoint.position.get()).window);
+                let mut replayed = 0;
+                log.read_from(checkpoint.position, &mut |_| {
+                    replayed += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(replayed, 12 - checkpoint.position.get());
+            }
+        }
+    }
+
+    #[test]
+    fn checkpoint_listing_reports_io_errors() {
+        let dir = TestDir::new();
+        let faults = FaultFs::default();
+        let store = LocalStore::open_with(
+            &dir.0,
+            LocalStoreOptions::default(),
+            Box::new(faults.clone()),
+        )
+        .unwrap();
+        store
+            .publish_checkpoint(&state(1), &mut checkpoint_image("g", 1).source())
+            .unwrap();
+        faults.arm(Op::Open, 0, ErrorKind::PermissionDenied, false);
+        assert_eq!(
+            store.checkpoints(),
+            Err(StoreError::Io {
+                op: IoOp::Open,
+                kind: ErrorKind::PermissionDenied
+            })
+        );
+    }
 }
