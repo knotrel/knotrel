@@ -2266,3 +2266,305 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::S
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::StoreError
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Reservation
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Reservation
+experimental impl core::clone::Clone for knotrel_runtime::BudgetError
+experimental impl core::clone::Clone for knotrel_runtime::BudgetScope
+experimental impl core::clone::Clone for knotrel_runtime::EvictionReport
+experimental impl core::clone::Clone for knotrel_runtime::GraphKey
+experimental impl core::clone::Clone for knotrel_runtime::LoadError
+experimental impl core::clone::Clone for knotrel_runtime::MemoryBudgets
+experimental impl core::clone::Clone for knotrel_runtime::MemoryError
+experimental impl core::clone::Clone for knotrel_runtime::MemoryUsage
+experimental impl core::clone::Clone for knotrel_runtime::Residency
+experimental impl core::clone::Clone for knotrel_runtime::ResidencyConfig
+experimental impl core::clone::Clone for knotrel_runtime::ResidencyError
+experimental impl core::clone::Clone for knotrel_runtime::ResidencyState
+experimental impl core::clone::Clone for knotrel_runtime::WriteError
+internal     impl core::clone::TrivialClone for knotrel_runtime::BudgetError
+internal     impl core::clone::TrivialClone for knotrel_runtime::BudgetScope
+internal     impl core::clone::TrivialClone for knotrel_runtime::EvictionReport
+internal     impl core::clone::TrivialClone for knotrel_runtime::MemoryBudgets
+internal     impl core::clone::TrivialClone for knotrel_runtime::MemoryError
+internal     impl core::clone::TrivialClone for knotrel_runtime::MemoryUsage
+internal     impl core::clone::TrivialClone for knotrel_runtime::Residency
+internal     impl core::clone::TrivialClone for knotrel_runtime::ResidencyConfig
+internal     impl core::clone::TrivialClone for knotrel_runtime::ResidencyState
+internal     impl core::clone::TrivialClone for knotrel_runtime::WriteError
+experimental impl core::cmp::Eq for knotrel_runtime::BudgetError
+experimental impl core::cmp::Eq for knotrel_runtime::BudgetScope
+experimental impl core::cmp::Eq for knotrel_runtime::EvictionReport
+experimental impl core::cmp::Eq for knotrel_runtime::GraphKey
+experimental impl core::cmp::Eq for knotrel_runtime::LoadError
+experimental impl core::cmp::Eq for knotrel_runtime::MemoryBudgets
+experimental impl core::cmp::Eq for knotrel_runtime::MemoryError
+experimental impl core::cmp::Eq for knotrel_runtime::MemoryUsage
+experimental impl core::cmp::Eq for knotrel_runtime::Residency
+experimental impl core::cmp::Eq for knotrel_runtime::ResidencyConfig
+experimental impl core::cmp::Eq for knotrel_runtime::ResidencyError
+experimental impl core::cmp::Eq for knotrel_runtime::ResidencyState
+experimental impl core::cmp::Eq for knotrel_runtime::WriteError
+experimental impl core::cmp::PartialEq for knotrel_runtime::BudgetError
+experimental impl core::cmp::PartialEq for knotrel_runtime::BudgetScope
+experimental impl core::cmp::PartialEq for knotrel_runtime::EvictionReport
+experimental impl core::cmp::PartialEq for knotrel_runtime::GraphKey
+experimental impl core::cmp::PartialEq for knotrel_runtime::LoadError
+experimental impl core::cmp::PartialEq for knotrel_runtime::MemoryBudgets
+experimental impl core::cmp::PartialEq for knotrel_runtime::MemoryError
+experimental impl core::cmp::PartialEq for knotrel_runtime::MemoryUsage
+experimental impl core::cmp::PartialEq for knotrel_runtime::Residency
+experimental impl core::cmp::PartialEq for knotrel_runtime::ResidencyConfig
+experimental impl core::cmp::PartialEq for knotrel_runtime::ResidencyError
+experimental impl core::cmp::PartialEq for knotrel_runtime::ResidencyState
+experimental impl core::cmp::PartialEq for knotrel_runtime::WriteError
+experimental impl core::default::Default for knotrel_runtime::EvictionReport
+experimental impl core::default::Default for knotrel_runtime::ResidencyConfig
+experimental impl core::error::Error for knotrel_runtime::BudgetError
+experimental impl core::error::Error for knotrel_runtime::LoadError
+experimental impl core::error::Error for knotrel_runtime::MemoryError
+experimental impl core::error::Error for knotrel_runtime::ResidencyError
+experimental impl core::error::Error for knotrel_runtime::WriteError
+experimental impl core::fmt::Debug for knotrel_runtime::BudgetError
+experimental impl core::fmt::Debug for knotrel_runtime::BudgetScope
+experimental impl core::fmt::Debug for knotrel_runtime::EvictionReport
+experimental impl core::fmt::Debug for knotrel_runtime::GraphKey
+experimental impl core::fmt::Debug for knotrel_runtime::LoadError
+experimental impl core::fmt::Debug for knotrel_runtime::MemoryBudgets
+experimental impl core::fmt::Debug for knotrel_runtime::MemoryError
+experimental impl core::fmt::Debug for knotrel_runtime::MemoryUsage
+experimental impl core::fmt::Debug for knotrel_runtime::Reservation
+experimental impl core::fmt::Debug for knotrel_runtime::Residency
+experimental impl core::fmt::Debug for knotrel_runtime::ResidencyConfig
+experimental impl core::fmt::Debug for knotrel_runtime::ResidencyError
+experimental impl core::fmt::Debug for knotrel_runtime::ResidencyState
+experimental impl core::fmt::Debug for knotrel_runtime::WriteError
+experimental impl core::fmt::Display for knotrel_runtime::BudgetError
+experimental impl core::fmt::Display for knotrel_runtime::BudgetScope
+experimental impl core::fmt::Display for knotrel_runtime::LoadError
+experimental impl core::fmt::Display for knotrel_runtime::MemoryError
+experimental impl core::fmt::Display for knotrel_runtime::ResidencyError
+experimental impl core::fmt::Display for knotrel_runtime::WriteError
+experimental impl core::hash::Hash for knotrel_runtime::BudgetScope
+experimental impl core::hash::Hash for knotrel_runtime::GraphKey
+experimental impl core::hash::Hash for knotrel_runtime::Residency
+experimental impl core::hash::Hash for knotrel_runtime::ResidencyState
+experimental impl core::marker::Copy for knotrel_runtime::BudgetError
+experimental impl core::marker::Copy for knotrel_runtime::BudgetScope
+experimental impl core::marker::Copy for knotrel_runtime::EvictionReport
+experimental impl core::marker::Copy for knotrel_runtime::MemoryBudgets
+experimental impl core::marker::Copy for knotrel_runtime::MemoryError
+experimental impl core::marker::Copy for knotrel_runtime::MemoryUsage
+experimental impl core::marker::Copy for knotrel_runtime::Residency
+experimental impl core::marker::Copy for knotrel_runtime::ResidencyConfig
+experimental impl core::marker::Copy for knotrel_runtime::ResidencyState
+experimental impl core::marker::Copy for knotrel_runtime::WriteError
+internal     impl core::marker::Freeze for knotrel_runtime::BudgetError
+internal     impl core::marker::Freeze for knotrel_runtime::BudgetScope
+internal     impl core::marker::Freeze for knotrel_runtime::EvictionReport
+internal     impl core::marker::Freeze for knotrel_runtime::GraphKey
+internal     impl core::marker::Freeze for knotrel_runtime::LoadError
+internal     impl core::marker::Freeze for knotrel_runtime::MemoryBudgets
+internal     impl core::marker::Freeze for knotrel_runtime::MemoryError
+internal     impl core::marker::Freeze for knotrel_runtime::MemoryUsage
+internal     impl core::marker::Freeze for knotrel_runtime::Reservation
+internal     impl core::marker::Freeze for knotrel_runtime::Residency
+internal     impl core::marker::Freeze for knotrel_runtime::ResidencyConfig
+internal     impl core::marker::Freeze for knotrel_runtime::ResidencyError
+internal     impl core::marker::Freeze for knotrel_runtime::ResidencyState
+internal     impl core::marker::Freeze for knotrel_runtime::WriteError
+experimental impl core::marker::Send for knotrel_runtime::BudgetError
+experimental impl core::marker::Send for knotrel_runtime::BudgetScope
+experimental impl core::marker::Send for knotrel_runtime::EvictionReport
+experimental impl core::marker::Send for knotrel_runtime::GraphKey
+experimental impl core::marker::Send for knotrel_runtime::LoadError
+experimental impl core::marker::Send for knotrel_runtime::MemoryBudgets
+experimental impl core::marker::Send for knotrel_runtime::MemoryError
+experimental impl core::marker::Send for knotrel_runtime::MemoryUsage
+experimental impl core::marker::Send for knotrel_runtime::Reservation
+experimental impl core::marker::Send for knotrel_runtime::Residency
+experimental impl core::marker::Send for knotrel_runtime::ResidencyConfig
+experimental impl core::marker::Send for knotrel_runtime::ResidencyError
+experimental impl core::marker::Send for knotrel_runtime::ResidencyState
+experimental impl core::marker::Send for knotrel_runtime::WriteError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::BudgetError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::BudgetScope
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::EvictionReport
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::GraphKey
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::LoadError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::MemoryBudgets
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::MemoryError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::MemoryUsage
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::Residency
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::ResidencyConfig
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::ResidencyError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::ResidencyState
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::WriteError
+experimental impl core::marker::Sync for knotrel_runtime::BudgetError
+experimental impl core::marker::Sync for knotrel_runtime::BudgetScope
+experimental impl core::marker::Sync for knotrel_runtime::EvictionReport
+experimental impl core::marker::Sync for knotrel_runtime::GraphKey
+experimental impl core::marker::Sync for knotrel_runtime::LoadError
+experimental impl core::marker::Sync for knotrel_runtime::MemoryBudgets
+experimental impl core::marker::Sync for knotrel_runtime::MemoryError
+experimental impl core::marker::Sync for knotrel_runtime::MemoryUsage
+experimental impl core::marker::Sync for knotrel_runtime::Reservation
+experimental impl core::marker::Sync for knotrel_runtime::Residency
+experimental impl core::marker::Sync for knotrel_runtime::ResidencyConfig
+experimental impl core::marker::Sync for knotrel_runtime::ResidencyError
+experimental impl core::marker::Sync for knotrel_runtime::ResidencyState
+experimental impl core::marker::Sync for knotrel_runtime::WriteError
+experimental impl core::marker::Unpin for knotrel_runtime::BudgetError
+experimental impl core::marker::Unpin for knotrel_runtime::BudgetScope
+experimental impl core::marker::Unpin for knotrel_runtime::EvictionReport
+experimental impl core::marker::Unpin for knotrel_runtime::GraphKey
+experimental impl core::marker::Unpin for knotrel_runtime::LoadError
+experimental impl core::marker::Unpin for knotrel_runtime::MemoryBudgets
+experimental impl core::marker::Unpin for knotrel_runtime::MemoryError
+experimental impl core::marker::Unpin for knotrel_runtime::MemoryUsage
+experimental impl core::marker::Unpin for knotrel_runtime::Reservation
+experimental impl core::marker::Unpin for knotrel_runtime::Residency
+experimental impl core::marker::Unpin for knotrel_runtime::ResidencyConfig
+experimental impl core::marker::Unpin for knotrel_runtime::ResidencyError
+experimental impl core::marker::Unpin for knotrel_runtime::ResidencyState
+experimental impl core::marker::Unpin for knotrel_runtime::WriteError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::BudgetError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::BudgetScope
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::EvictionReport
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphKey
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::LoadError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::MemoryBudgets
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::MemoryError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::MemoryUsage
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Reservation
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Residency
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::ResidencyConfig
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::ResidencyError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::ResidencyState
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::WriteError
+experimental impl core::ops::arith::AddAssign for knotrel_runtime::EvictionReport
+experimental impl core::ops::drop::Drop for knotrel_runtime::Reservation
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::BudgetError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::BudgetScope
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::EvictionReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphKey
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::LoadError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::MemoryBudgets
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::MemoryError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::MemoryUsage
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Residency
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::ResidencyConfig
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::ResidencyError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::ResidencyState
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::WriteError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::BudgetError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::BudgetScope
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::EvictionReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphKey
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::LoadError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::MemoryBudgets
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::MemoryError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::MemoryUsage
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Residency
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::ResidencyConfig
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::ResidencyError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::ResidencyState
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::WriteError
+experimental knotrel_runtime::BudgetError
+experimental knotrel_runtime::BudgetError::Watermarks
+experimental knotrel_runtime::BudgetError::ZeroBudget
+experimental knotrel_runtime::BudgetError::ZeroLoads
+experimental knotrel_runtime::BudgetScope
+experimental knotrel_runtime::BudgetScope::Global
+experimental knotrel_runtime::BudgetScope::Graph
+experimental knotrel_runtime::BudgetScope::Tenant
+experimental knotrel_runtime::CreateError::IdTaken
+experimental knotrel_runtime::CreateError::NoLoader
+experimental knotrel_runtime::EvictionReport
+experimental knotrel_runtime::EvictionReport::freed_bytes
+experimental knotrel_runtime::EvictionReport::prepare_failures
+experimental knotrel_runtime::EvictionReport::unloaded
+experimental knotrel_runtime::Footprint
+experimental knotrel_runtime::Footprint::accounted_bytes
+experimental knotrel_runtime::GraphHandle::accounted_bytes
+experimental knotrel_runtime::GraphHandle::load_failure
+experimental knotrel_runtime::GraphHandle::residency
+experimental knotrel_runtime::GraphHandle::residency_state
+experimental knotrel_runtime::GraphKey
+experimental knotrel_runtime::GraphKey::id
+experimental knotrel_runtime::GraphKey::tenant
+experimental knotrel_runtime::GraphLoader
+experimental knotrel_runtime::GraphLoader::load
+experimental knotrel_runtime::GraphLoader::load_estimate
+experimental knotrel_runtime::GraphLoader::prepare_unload
+experimental knotrel_runtime::Job::ensure_resident
+experimental knotrel_runtime::Job::write_reserving
+experimental knotrel_runtime::LoadError
+experimental knotrel_runtime::LoadError::message
+experimental knotrel_runtime::LoadError::new
+experimental knotrel_runtime::MemoryBudgets
+experimental knotrel_runtime::MemoryBudgets::global
+experimental knotrel_runtime::MemoryBudgets::graph
+experimental knotrel_runtime::MemoryBudgets::new
+experimental knotrel_runtime::MemoryBudgets::tenant
+experimental knotrel_runtime::MemoryBudgets::with_graph
+experimental knotrel_runtime::MemoryBudgets::with_tenant
+experimental knotrel_runtime::MemoryError
+experimental knotrel_runtime::MemoryError::BudgetExceeded
+experimental knotrel_runtime::MemoryError::BudgetExceeded::0
+experimental knotrel_runtime::MemoryError::Busy
+experimental knotrel_runtime::MemoryError::TooLarge
+experimental knotrel_runtime::MemoryError::TooLarge::0
+experimental knotrel_runtime::MemoryUsage
+experimental knotrel_runtime::MemoryUsage::accounted_bytes
+experimental knotrel_runtime::MemoryUsage::budgets
+experimental knotrel_runtime::MemoryUsage::reserved_bytes
+experimental knotrel_runtime::Reservation
+experimental knotrel_runtime::Reservation::bytes
+experimental knotrel_runtime::Residency
+experimental knotrel_runtime::Residency::Bounded
+experimental knotrel_runtime::Residency::Resident
+experimental knotrel_runtime::ResidencyConfig
+experimental knotrel_runtime::ResidencyConfig::DEFAULT_COOLDOWN
+experimental knotrel_runtime::ResidencyConfig::DEFAULT_GRAPH_OVERHEAD
+experimental knotrel_runtime::ResidencyConfig::DEFAULT_HIGH_WATERMARK
+experimental knotrel_runtime::ResidencyConfig::DEFAULT_LOW_WATERMARK
+experimental knotrel_runtime::ResidencyConfig::DEFAULT_MAX_CONCURRENT_LOADS
+experimental knotrel_runtime::ResidencyConfig::DEFAULT_MAX_QUEUED_LOADS
+experimental knotrel_runtime::ResidencyConfig::budgets
+experimental knotrel_runtime::ResidencyConfig::cooldown
+experimental knotrel_runtime::ResidencyConfig::graph_overhead
+experimental knotrel_runtime::ResidencyConfig::max_concurrent_loads
+experimental knotrel_runtime::ResidencyConfig::max_queued_loads
+experimental knotrel_runtime::ResidencyConfig::watermarks
+experimental knotrel_runtime::ResidencyConfig::with_budgets
+experimental knotrel_runtime::ResidencyConfig::with_cooldown
+experimental knotrel_runtime::ResidencyConfig::with_graph_overhead
+experimental knotrel_runtime::ResidencyConfig::with_max_concurrent_loads
+experimental knotrel_runtime::ResidencyConfig::with_max_queued_loads
+experimental knotrel_runtime::ResidencyConfig::with_watermarks
+experimental knotrel_runtime::ResidencyError
+experimental knotrel_runtime::ResidencyError::Busy
+experimental knotrel_runtime::ResidencyError::Deleted
+experimental knotrel_runtime::ResidencyError::LoadFailed
+experimental knotrel_runtime::ResidencyError::LoadFailed::0
+experimental knotrel_runtime::ResidencyError::TooLarge
+experimental knotrel_runtime::ResidencyError::TooLarge::0
+experimental knotrel_runtime::ResidencyError::Unavailable
+experimental knotrel_runtime::ResidencyState
+experimental knotrel_runtime::ResidencyState::Loading
+experimental knotrel_runtime::ResidencyState::Resident
+experimental knotrel_runtime::ResidencyState::Unloaded
+experimental knotrel_runtime::ResidencyState::Unloading
+experimental knotrel_runtime::Runtime::create_bounded
+experimental knotrel_runtime::Runtime::evict_to_low_watermark
+experimental knotrel_runtime::Runtime::eviction_needed
+experimental knotrel_runtime::Runtime::memory_usage
+experimental knotrel_runtime::Runtime::register_unloaded
+experimental knotrel_runtime::Runtime::residency_config
+experimental knotrel_runtime::Runtime::tenant_accounted_bytes
+experimental knotrel_runtime::Runtime::try_reserve
+experimental knotrel_runtime::Runtime::with_residency
+experimental knotrel_runtime::WriteError
+experimental knotrel_runtime::WriteError::Memory
+experimental knotrel_runtime::WriteError::Memory::0
+experimental knotrel_runtime::WriteError::Unavailable

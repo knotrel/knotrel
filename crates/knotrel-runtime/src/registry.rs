@@ -8,10 +8,14 @@ use std::time::Duration;
 use parking_lot::RwLock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::budget::{Account, Ledger, MemoryUsage, Reservation, ResidencyConfig};
 use crate::deletion::Deletion;
-use crate::graph::{AdmissionLimits, DELETING, GraphCell, GraphHandle, Pin};
+use crate::graph::{AdmissionLimits, CellInit, DELETING, GraphCell, GraphHandle, Pin};
 use crate::id::{GraphId, IdError, TenantId};
 use crate::record::{GraphRecord, RecordError, RecordPatch};
+use crate::residency::{
+    self, EvictionReport, Footprint, GraphLoader, MemoryError, Residency, ResidencyCore,
+};
 use crate::tenant::{TenantAccount, TenantQuotas, TenantUsage};
 
 /// Process-wide settings of a [`Runtime`].
@@ -84,6 +88,12 @@ pub enum CreateError {
     /// The tenant already has its quota of graphs (graphs being deleted
     /// count until they are removed).
     TenantQuota,
+    /// [`Runtime::register_unloaded`]: a graph with this identifier is
+    /// already registered.
+    IdTaken,
+    /// [`Runtime::register_unloaded`]: the runtime has no [`GraphLoader`]
+    /// to load the graph with.
+    NoLoader,
 }
 
 impl std::fmt::Display for CreateError {
@@ -92,6 +102,8 @@ impl std::fmt::Display for CreateError {
             Self::DefaultExists => f.write_str("the default graph already exists"),
             Self::Id(error) => write!(f, "cannot create graph: {error}"),
             Self::TenantQuota => f.write_str("tenant graph quota reached"),
+            Self::IdTaken => f.write_str("a graph with this identifier is already registered"),
+            Self::NoLoader => f.write_str("the runtime has no graph loader"),
         }
     }
 }
@@ -299,9 +311,16 @@ pub(crate) struct RegistryInner<S> {
     state: RwLock<RegistryState<S>>,
     import: Arc<Semaphore>,
     config: RuntimeConfig,
+    /// `None` for a runtime built with [`Runtime::new`].
+    residency: Option<Arc<ResidencyCore<S>>>,
 }
 
 impl<S> RegistryInner<S> {
+    /// Every registered cell. O(n) under the registry's read lock.
+    pub(crate) fn cells(&self) -> Vec<Arc<GraphCell<S>>> {
+        self.state.read().graphs.values().cloned().collect()
+    }
+
     /// Erases `cell`'s entry, and its tenant's account with its last graph.
     /// Called once per cell (`finalize`), and an identifier is never reused,
     /// so the entry under `cell.id` is `cell`. An account is registered from
@@ -408,8 +427,152 @@ impl<S> Runtime<S> {
                 }),
                 import: Arc::new(Semaphore::new(Self::IMPORT_PERMITS)),
                 config,
+                residency: None,
             }),
         }
+    }
+
+    /// An empty runtime with residency ([ADR 0020](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0020-memory-budgets-and-whole-graph-residency.md)).
+    ///
+    /// With budgets in `residency`, the runtime accounts every graph's
+    /// [`Footprint`] plus a fixed amount, takes reservations for loads,
+    /// imports, restores, creations and growing batches, and evicts
+    /// inactive [`Residency::Bounded`] graphs through `loader`. Without
+    /// budgets it behaves as [`Self::new`], except that graphs registered
+    /// unloaded ([`Self::register_unloaded`]) are loaded on demand. Without
+    /// a loader nothing is ever unloaded or loaded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use knotrel_runtime::{
+    ///     AdmissionLimits, Footprint, MemoryBudgets, ResidencyConfig, Runtime, RuntimeConfig,
+    ///     TenantId,
+    /// };
+    ///
+    /// struct Nodes(Vec<u64>);
+    /// impl Footprint for Nodes {
+    ///     fn accounted_bytes(&self) -> u64 {
+    ///         (self.0.capacity() * 8) as u64
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let residency = ResidencyConfig::default()
+    ///     .with_budgets(MemoryBudgets::new(1 << 20)?)
+    ///     .with_graph_overhead(0);
+    /// let runtime = Runtime::with_residency(RuntimeConfig::default(), residency, None);
+    /// let graph = runtime.create(
+    ///     &TenantId::new("acme")?,
+    ///     AdmissionLimits::new(8, 0, 0)?,
+    ///     Nodes(Vec::with_capacity(16)),
+    /// )?;
+    /// assert_eq!(graph.accounted_bytes(), Some(128));
+    /// assert_eq!(runtime.memory_usage().unwrap().accounted_bytes, 128);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_residency(
+        config: RuntimeConfig,
+        residency: ResidencyConfig,
+        loader: Option<Arc<dyn GraphLoader<S>>>,
+    ) -> Self
+    where
+        S: Footprint,
+    {
+        let core = ResidencyCore::new(
+            Arc::new(Ledger::new(residency)),
+            loader,
+            <S as Footprint>::accounted_bytes,
+        );
+        Self {
+            inner: Arc::new(RegistryInner {
+                state: RwLock::new(RegistryState {
+                    graphs: HashMap::new(),
+                    tenants: HashMap::new(),
+                }),
+                import: Arc::new(Semaphore::new(Self::IMPORT_PERMITS)),
+                config,
+                residency: Some(Arc::new(core)),
+            }),
+        }
+    }
+
+    /// The residency settings, if the runtime has residency.
+    pub fn residency_config(&self) -> Option<ResidencyConfig> {
+        self.inner.residency.as_ref().map(|core| core.ledger.config)
+    }
+
+    /// The process's accounted memory, or `None` when no budgets are set.
+    pub fn memory_usage(&self) -> Option<MemoryUsage> {
+        self.inner.residency.as_ref()?.ledger.usage()
+    }
+
+    /// `tenant`'s accounted bytes, or `None` when no budgets are set. The
+    /// default graph is not counted (it is exempt from tenant budgets).
+    pub fn tenant_accounted_bytes(&self, tenant: &TenantId) -> Option<u64> {
+        let core = self.inner.residency.as_ref()?;
+        core.ledger.budgets()?;
+        Some(core.ledger.lock().tenant_total(tenant))
+    }
+
+    /// Reserves `bytes` for work that will add memory before any state
+    /// changes: a creation (`graph` is `None`), or an import or a restore
+    /// into `graph` (ADR 0020 decisions 5 and 7). The graph, tenant and
+    /// global budgets are checked and charged in one step. Never waits and
+    /// never evicts: the caller refuses the request on error, and
+    /// [`Self::evict_to_low_watermark`] frees room in the background. Drop
+    /// the reservation once the work is done; the graph's real size is
+    /// accounted from then on. Always succeeds, holding nothing, when no
+    /// budgets are set.
+    ///
+    /// # Errors
+    ///
+    /// [`MemoryError::TooLarge`] if `bytes` alone exceed an applicable
+    /// budget; [`MemoryError::Busy`] if only the global budget has no room
+    /// (temporary saturation); [`MemoryError::BudgetExceeded`] if the graph
+    /// or tenant budget has no room.
+    pub fn try_reserve(
+        &self,
+        tenant: &TenantId,
+        graph: Option<&GraphId>,
+        bytes: u64,
+    ) -> Result<Reservation, MemoryError> {
+        let ledger = match &self.inner.residency {
+            Some(core) => Arc::clone(&core.ledger),
+            None => Arc::new(Ledger::new(ResidencyConfig::default())),
+        };
+        let exempt = tenant.is_local_default() && graph.is_some_and(GraphId::is_default);
+        let account = Account {
+            tenant: (!exempt).then(|| tenant.clone()),
+            graph: graph.cloned(),
+        };
+        ledger
+            .try_reserve(&account, bytes)
+            .map_err(residency::memory_error)
+    }
+
+    /// Whether accounted bytes are above the high watermark, so that
+    /// [`Self::evict_to_low_watermark`] has work to do.
+    pub fn eviction_needed(&self) -> bool {
+        self.inner
+            .residency
+            .as_ref()
+            .is_some_and(|core| core.ledger.excess() > 0)
+    }
+
+    /// Evicts inactive `bounded` graphs, least recently used first and
+    /// outside their cooldown, until accounted bytes are at the low
+    /// watermark; does nothing below the high watermark (ADR 0020 decision
+    /// 6). Blocking: it publishes checkpoints or snapshots through the
+    /// loader, so run it on a worker thread, for example when
+    /// [`Self::eviction_needed`] turns true.
+    pub fn evict_to_low_watermark(&self) -> EvictionReport {
+        let Some(core) = &self.inner.residency else {
+            return EvictionReport::default();
+        };
+        let excess = core.ledger.excess();
+        residency::evict(core, &self.inner.cells(), None, None, excess, false)
     }
 
     /// The runtime's settings.
@@ -464,8 +627,8 @@ impl<S> Runtime<S> {
         id: GraphId,
         tenant: &TenantId,
         limits: AdmissionLimits,
-        state: &mut Option<S>,
-        record: &mut Option<GraphRecord>,
+        pending: &mut Pending<S>,
+        placement: Placement,
     ) -> Result<Option<Pin<S>>, CreateError> {
         if registry.graphs.contains_key(&id) {
             return Ok(None);
@@ -495,10 +658,21 @@ impl<S> Runtime<S> {
             tenant.clone(),
             limits,
             Arc::downgrade(&self.inner),
-            state.take(),
+            CellInit {
+                state: None,
+                residency: placement.residency,
+                unloaded: placement.unloaded,
+                residency_core: self.inner.residency.clone(),
+            },
             account,
-            record.take().expect("present until inserted"),
+            pending.record.take().expect("present until inserted"),
         ));
+        if let Some(state) = pending.state.take() {
+            // Installed after construction so that its bytes are settled
+            // with the cell's ledger account.
+            let installed = cell.install(state);
+            debug_assert!(installed, "a new cell is not deleting");
+        }
         let pin = Pin::first(Arc::clone(&cell));
         registry.graphs.insert(id, cell);
         Ok(Some(pin))
@@ -510,16 +684,25 @@ impl<S> Runtime<S> {
         &self,
         tenant: &TenantId,
         limits: AdmissionLimits,
-        mut state: Option<S>,
+        state: Option<S>,
         record: GraphRecord,
+        residency: Residency,
     ) -> Result<Pin<S>, CreateError> {
-        let mut record = Some(record);
+        let mut pending = Pending {
+            state,
+            record: Some(record),
+        };
         loop {
             let id = GraphId::generate().map_err(CreateError::Id)?;
             let mut registry = self.inner.state.write();
-            if let Some(pin) =
-                self.insert(&mut registry, id, tenant, limits, &mut state, &mut record)?
-            {
+            if let Some(pin) = self.insert(
+                &mut registry,
+                id,
+                tenant,
+                limits,
+                &mut pending,
+                Placement::resident(residency),
+            )? {
                 return Ok(pin);
             }
         }
@@ -539,7 +722,13 @@ impl<S> Runtime<S> {
         tenant: &TenantId,
         limits: AdmissionLimits,
     ) -> Result<LoadingGraph<S>, CreateError> {
-        let pin = self.register_fresh(tenant, limits, None, GraphRecord::new(unix_now()))?;
+        let pin = self.register_fresh(
+            tenant,
+            limits,
+            None,
+            GraphRecord::new(unix_now()),
+            Residency::Resident,
+        )?;
         Ok(LoadingGraph { pin: Some(pin) })
     }
 
@@ -571,8 +760,84 @@ impl<S> Runtime<S> {
         state: S,
     ) -> Result<GraphHandle<S>, CreateError> {
         // Registered already active: there is no loading window.
-        self.register_fresh(tenant, limits, Some(state), record)
+        self.register_fresh(tenant, limits, Some(state), record, Residency::Resident)
             .map(GraphHandle::from_pin)
+    }
+
+    /// Creates an active [`Residency::Bounded`] graph of `tenant` holding
+    /// `state`: it may be unloaded while inactive when budgets are set
+    /// (ADR 0020 decision 3). Accept it only for a graph that can be
+    /// recovered from disk; the runtime does not know authority or
+    /// persistence. Without budgets it is never unloaded (decision 9). The
+    /// state's bytes are accounted, but no reservation is taken: reserve
+    /// the creation's peak with [`Self::try_reserve`] first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_loading`].
+    pub fn create_bounded(
+        &self,
+        tenant: &TenantId,
+        limits: AdmissionLimits,
+        record: GraphRecord,
+        state: S,
+    ) -> Result<GraphHandle<S>, CreateError> {
+        self.register_fresh(tenant, limits, Some(state), record, Residency::Bounded)
+            .map(GraphHandle::from_pin)
+    }
+
+    /// Registers an existing [`Residency::Bounded`] graph of `tenant` under
+    /// its recorded identifier, without loading it: it is `Active` and
+    /// [`ResidencyState::Unloaded`](crate::ResidencyState::Unloaded), and
+    /// the first job that calls
+    /// [`Job::ensure_resident`](crate::Job::ensure_resident) loads it
+    /// through the runtime's [`GraphLoader`]. For graphs recovered from the
+    /// catalog at startup. The tenant's graph quota applies.
+    ///
+    /// # Errors
+    ///
+    /// [`CreateError::NoLoader`] without a loader;
+    /// [`CreateError::IdTaken`] if `id` is registered (the default graph's
+    /// identifier included); [`CreateError::TenantQuota`].
+    pub fn register_unloaded(
+        &self,
+        tenant: &TenantId,
+        id: GraphId,
+        limits: AdmissionLimits,
+        record: GraphRecord,
+    ) -> Result<(), CreateError> {
+        if self
+            .inner
+            .residency
+            .as_ref()
+            .is_none_or(|core| core.loader.is_none())
+        {
+            return Err(CreateError::NoLoader);
+        }
+        if id.is_default() {
+            return Err(CreateError::IdTaken);
+        }
+        let mut registry = self.inner.state.write();
+        let pin = self
+            .insert(
+                &mut registry,
+                id,
+                tenant,
+                limits,
+                &mut Pending {
+                    state: None,
+                    record: Some(record),
+                },
+                Placement {
+                    residency: Residency::Bounded,
+                    unloaded: true,
+                },
+            )?
+            .ok_or(CreateError::IdTaken)?;
+        drop(registry);
+        // The first pin is released at once: an unloaded graph is inactive.
+        drop(pin);
+        Ok(())
     }
 
     /// Creates the default graph: identifier [`GraphId::DEFAULT`], owned by
@@ -594,8 +859,11 @@ impl<S> Runtime<S> {
             GraphId::default_graph(),
             &TenantId::local_default(),
             limits,
-            &mut Some(state),
-            &mut Some(GraphRecord::new(unix_now())),
+            &mut Pending {
+                state: Some(state),
+                record: Some(GraphRecord::new(unix_now())),
+            },
+            Placement::resident(Residency::Resident),
         )?
         .map(GraphHandle::from_pin)
         .ok_or(CreateError::DefaultExists)
@@ -777,4 +1045,28 @@ impl<S> Runtime<S> {
             !first,
         ))
     }
+}
+
+/// How [`Runtime::insert`] places a new graph.
+#[derive(Clone, Copy)]
+struct Placement {
+    residency: Residency,
+    /// Registered active with no state, loaded on demand.
+    unloaded: bool,
+}
+
+impl Placement {
+    fn resident(residency: Residency) -> Self {
+        Self {
+            residency,
+            unloaded: false,
+        }
+    }
+}
+
+/// The state and record of a graph not yet inserted; taken by the insertion
+/// that succeeds.
+struct Pending<S> {
+    state: Option<S>,
+    record: Option<GraphRecord>,
 }

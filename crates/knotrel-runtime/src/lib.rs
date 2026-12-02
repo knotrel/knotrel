@@ -33,6 +33,15 @@
 //!   revision, engine and mode tokens, name, description, environment and
 //!   bounded metadata), changed with [`Runtime::update_record`] and listed
 //!   page by page with [`Runtime::list_page`]. It is never graph content.
+//! - With [`Runtime::with_residency`] and [`MemoryBudgets`], memory is
+//!   bounded in accounted bytes (ADR 0020): each graph's [`Footprint`] plus
+//!   a fixed amount, and [`Reservation`]s taken before loads, imports,
+//!   restores, creations and growing batches ([`Job::write_reserving`]),
+//!   checked against the graph, tenant and global budgets in one step.
+//!   Inactive [`Residency::Bounded`] graphs are unloaded, least recently
+//!   used first, and loaded again through a [`GraphLoader`] by
+//!   [`Job::ensure_resident`]. Accounted bytes are not RSS: the container
+//!   limit protects the whole process.
 //! - A source-managed graph keeps its synchronization state in a
 //!   [`GraphSync`]: the [`StateVersion`], generation and source cursor, the
 //!   feeder session and lease, the [`SyncStatus`] with its lock-free
@@ -72,15 +81,20 @@
 //! # }
 //! ```
 
+mod budget;
 mod deletion;
 mod graph;
 mod id;
 mod record;
 mod registry;
+mod residency;
 mod snapshot;
 mod sync;
 mod tenant;
 
+pub use budget::{
+    BudgetError, BudgetScope, MemoryBudgets, MemoryUsage, Reservation, ResidencyConfig,
+};
 pub use deletion::{Deletion, DrainOutcome};
 pub use graph::{
     AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphStatus, GraphUnavailable, Job, Lane,
@@ -91,6 +105,10 @@ pub use record::{GraphRecord, RecordError, RecordPatch};
 pub use registry::{
     CreateError, DeleteError, DeletedWhileLoading, GraphEntry, GraphPage, ImportBusy, ImportPermit,
     LoadingGraph, LookupError, Runtime, RuntimeConfig, UpdateError,
+};
+pub use residency::{
+    EvictionReport, Footprint, GraphKey, GraphLoader, LoadError, MemoryError, Residency,
+    ResidencyError, ResidencyState, WriteError,
 };
 pub use snapshot::RestoreError;
 #[cfg(feature = "test-support")]
