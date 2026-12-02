@@ -1245,6 +1245,9 @@ exit 0
         self.assertIn("--prerelease", create[0])
         self.assertIn("--draft", create[0])
         self.assertIn(f"knotrel-server-v{self.RC}-x86_64-unknown-linux-gnu.tar.gz", create[0])
+        # The title names the published version, not the tag: "Knotrel 1.0.0-rc.1", never "v…" or "Preview".
+        self.assertIn(f"--title Knotrel {self.RC} --draft", create[0])
+        self.assertNotIn("Preview", create[0])
 
     def test_existing_rc_draft_must_be_a_prerelease(self):
         self.write_mock_gh(self.view(isPrerelease=True))
