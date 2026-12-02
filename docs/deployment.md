@@ -340,11 +340,16 @@ examples/gateway/smoke-test.sh   # the checks below; also run by the gateway CI 
   be refused) never reach Knotrel on the API, mutation, probe and metrics
   routes; another reserved header fails closed (401 from Knotrel); inside the
   namespace Knotrel refuses the feeder's identity on `/v1/info` (403) and a
-  probe without identity (401). Through the console: the operator's identity
+  probe without identity (401). Knotrel reports its rate limit
+  (`KNOTREL_RATE_LIMIT=6000/min` in the example), and with
+  `KNOTREL_AUDIT=changes` (JSON logs, `LOG_FORMAT=json`) the operator's
+  mutation is audited under the identity the gateway verified, never under a
+  forged one. Through the console: the operator's identity
   reaches Knotrel (statistics and the graph list answer 200), forged client
   identity values are overwritten, and another reserved header is dropped by
   the console instead of reaching Knotrel. A second phase restarts Knotrel with
-  `KNOTREL_EXAMPLE_AUTH=none` and checks that identity headers are ignored and
+  `KNOTREL_EXAMPLE_AUTH=none` (rate limit and audit off, as they require the
+  extension) and checks that identity headers are ignored, that no rate limit is reported, and
   that the console API works through the gateway. Credentials are passed to
   curl in files, not on its command line.
 - **Console with gateway identity** (since v1.3.0, [#226](https://github.com/knotrel/knotrel/issues/226)):
@@ -439,11 +444,65 @@ proxy_set_header X-Knotrel-Auth-Tenant  $knotrel_auth_tenant;
   probe through the gateway.
 - **Errors:** 401 `unauthenticated`, 403 `forbidden`; neither the response
   nor the log contains the subject, tenant, roles or any header value.
-- **Not covered:** this mode does not make untrusted exposure (E4)
-  supported, does not add TLS between the gateway and Knotrel (native TLS is
-  evaluated in [#223](https://github.com/knotrel/knotrel/issues/223)), and
-  the console does not forward identities yet
-  ([#226](https://github.com/knotrel/knotrel/issues/226)).
+- **Rate limits and audit** (experimental, new in 1.4): add
+  `KNOTREL_RATE_LIMIT` (and optionally `KNOTREL_RATE_LIMIT_BURST`) for a
+  request budget per identity `(tenant, subject)`, and `KNOTREL_AUDIT=changes`
+  for one audit event per change or refusal on the `knotrel::audit` log target
+  ([rate limits](http-api.md#rate-limits), [audit output](http-api.md#audit-output)).
+  Both need this mode. Probes, metrics and feeder routes are never rate
+  limited. Size the rate from the clients' expected load; a rate limit at the
+  gateway (per client address or credential) remains useful for traffic that
+  never authenticates, which Knotrel answers with 401 at no token cost.
+- **Not covered:** this mode does not make direct untrusted exposure (E4)
+  supported and does not add TLS between the gateway and Knotrel (native TLS
+  is evaluated in [#223](https://github.com/knotrel/knotrel/issues/223)).
+
+### Supported deployment for untrusted clients
+
+Experimental, new in 1.4 (issue [#185](https://github.com/knotrel/knotrel/issues/185),
+criteria M8.2–M8.5). Clients that are not trusted (for example users of a
+public application) may use Knotrel **only through a gateway, and only when
+every condition below holds.** Exposing the Knotrel listener itself to them
+(E4) stays unsupported in every configuration.
+
+1. **Gateway-verified identity** (`KNOTREL_AUTH=gateway-identity`) with both
+   [requirements](#gateway-verified-identity): the gateway overwrites every
+   `X-Knotrel-Auth-*` header on every forwarded request, and only the gateway
+   can reach the listener. The gateway authenticates every request with a
+   standard mechanism (OIDC, client certificates, …) and terminates TLS.
+2. **Least-privilege roles and tenants per credential**: untrusted clients get
+   only the roles they need (typically `read`, perhaps `inspect`); never
+   `feeder-control`, `feeder-data`, `import`, `graph-admin` or `tenant-admin`.
+   The feeder uses its own credential, reachable only from the trusted side.
+3. **A rate limit per identity** (`KNOTREL_RATE_LIMIT`), sized for the
+   expected load, plus a rate or connection limit at the gateway for traffic
+   that does not authenticate.
+4. **Audit output** (`KNOTREL_AUDIT=changes` at least), shipped to a log
+   pipeline that retains and protects it.
+5. **The default resource bounds or tighter ones**: finite
+   `KNOTREL_MAX_NODES` and `KNOTREL_MAX_EDGES`, the 1 MiB body and 1024-operation
+   batch limits, `KNOTREL_MAX_PENDING_JOBS`, `KNOTREL_MAX_CONNECTIONS`, the
+   header and request timeouts, and the per-tenant quotas
+   ([resource bounds](http-api.md#resource-bounds)); body limits and timeouts at
+   the gateway as well.
+
+**Residual limits, stated explicitly:**
+
+- **CPU time and graph-lock time per request are not bounded.** The rate
+  limit bounds how many requests an identity sends, not what each one costs:
+  a batch of 1024 operations, a costly query on a large graph or an import
+  holds the graph lock (exclusively, for writes) for its whole run, and every
+  request of that graph waits behind it until `KNOTREL_REQUEST_TIMEOUT_MS`.
+  Mitigations are deployment choices: small graphs per tenant, few clients
+  with `mutate`, `KNOTREL_MAX_CONCURRENT_QUERIES`, and the gateway's own
+  limits ([threat model](threat-model.md) G2).
+- The identity table of the rate limiter is global (10 000 identities): a
+  tenant with many active identities can delay the first request of a new
+  identity of another tenant, for at most `burst / rate`.
+- Audit events are log output, not a tamper-evident record.
+- Untrusted clients that reach the console reach it through the same
+  gateway; the console's own requirements apply
+  ([console](console.md#gateway-verified-identity)).
 
 ## Upgrade between minor versions
 

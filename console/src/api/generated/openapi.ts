@@ -802,6 +802,7 @@ export interface components {
      *     | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
      *     | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
      *     | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
+     *     | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity exceeded its rate, or the identity table is full; with `Retry-After` (experimental) |
      *     | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
      *     | `self_loop` | 422 | operations, batch items, events, import |
      *     | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
@@ -862,6 +863,7 @@ export interface components {
       | 'out_of_order_sequence'
       | 'payload_too_large'
       | 'precondition_failed'
+      | 'rate_limited'
       | 'request_timeout'
       | 'self_loop'
       | 'sequence_exhausted'
@@ -1010,6 +1012,18 @@ export interface components {
        * @enum {string}
        */
       authentication?: 'gateway-identity' | 'custom';
+      /**
+       * @description Present only when a rate limit per authenticated identity is configured
+       *     (`KNOTREL_RATE_LIMIT`, experimental, new in 1.4): each identity `(tenant, subject)` may
+       *     send `burst` requests at once, refilled continuously at `requests` per `per`. Over the
+       *     limit, requests answer 429 `rate_limited` with `Retry-After`. Absent otherwise.
+       */
+      rate_limit?: {
+        requests: number;
+        /** @enum {string} */
+        per: 'second' | 'minute';
+        burst: number;
+      };
       /**
        * @description Present only in source-managed mode (experimental, new in 1.3, ADR 0016): `snapshot`
        *     with `KNOTREL_SNAPSHOT_DIR` (`POST /v1/snapshots` and restore at startup), `none`
@@ -1428,6 +1442,24 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
+    /** @description Only with `KNOTREL_RATE_LIMIT` (experimental, new in 1.4; requires `KNOTREL_AUTH=gateway-identity`): the authenticated identity `(tenant, subject)` exceeded its request rate, or the table of tracked identities is full (at most 10 000) and none of its entries can be reclaimed yet (`rate_limited`). Checked after authentication and before the body is read or the request admitted. Probes, metrics scrapes and feeder routes are never rate limited. The message is fixed and never names the identity. */
+    RateLimited: {
+      headers: {
+        /** @description Whole seconds, at least 1, until a retry can succeed: the next token of the identity's bucket, or, for a full table, the first entry that can be reclaimed. */
+        'Retry-After'?: number;
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "rate_limited",
+         *       "message": "request rate limit exceeded"
+         *     }
+         */
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
     /** @description The request exceeded `KNOTREL_REQUEST_TIMEOUT_MS` (`request_timeout`, with `Connection: close`). */
     RequestTimeout: {
       headers: {
@@ -1745,6 +1777,7 @@ export interface operations {
       };
       401: components['responses']['Unauthenticated'];
       403: components['responses']['Forbidden'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['DrainingOrTimeout'];
     };
   };
@@ -1787,6 +1820,7 @@ export interface operations {
       };
       401: components['responses']['Unauthenticated'];
       403: components['responses']['Forbidden'];
+      429: components['responses']['RateLimited'];
       /**
        * @description Request capacity exhausted (`busy`), graph worker unavailable (`unavailable`), server
        *     draining (`shutting_down`) or request timed out (`request_timeout`). No version headers.
@@ -1942,6 +1976,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      429: components['responses']['RateLimited'];
       /**
        * @description Server busy (`busy`), graph worker unavailable (`unavailable`), draining
        *     (`shutting_down`) or request timed out (`request_timeout`; the effect of a mutation is
@@ -2106,6 +2141,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      429: components['responses']['RateLimited'];
       /**
        * @description Server busy, unavailable, shutting down, or request timed out. After
        *     `request_timeout`, the effect of the batch is unknown: an admitted worker
@@ -2730,6 +2766,7 @@ export interface operations {
       403: components['responses']['Forbidden'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['InspectionUnavailable'];
     };
   };
@@ -2767,6 +2804,7 @@ export interface operations {
       404: components['responses']['InspectionUnknownNode'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['InspectionUnavailable'];
     };
   };
@@ -2811,6 +2849,7 @@ export interface operations {
       404: components['responses']['InspectionUnknownNode'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['InspectionUnavailable'];
     };
   };
@@ -2853,6 +2892,7 @@ export interface operations {
       403: components['responses']['Forbidden'];
       409: components['responses']['InspectionConflict'];
       422: components['responses']['InspectionInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['InspectionUnavailable'];
     };
   };
@@ -2894,6 +2934,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       422: components['responses']['GraphInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['DrainingOrTimeout'];
     };
   };
@@ -2960,6 +3001,7 @@ export interface operations {
       413: components['responses']['GraphMalformed'];
       415: components['responses']['GraphMalformed'];
       422: components['responses']['GraphInvalid'];
+      429: components['responses']['RateLimited'];
       /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or no identifier could be generated (`unavailable`). */
       503: {
         headers: {
@@ -3007,6 +3049,7 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
       422: components['responses']['GraphInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['DrainingOrTimeout'];
     };
   };
@@ -3055,6 +3098,7 @@ export interface operations {
       404: components['responses']['GraphNotFound'];
       412: components['responses']['GraphPreconditionFailed'];
       422: components['responses']['GraphInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['DrainingOrTimeout'];
     };
   };
@@ -3106,6 +3150,7 @@ export interface operations {
       413: components['responses']['GraphMalformed'];
       415: components['responses']['GraphMalformed'];
       422: components['responses']['GraphInvalid'];
+      429: components['responses']['RateLimited'];
       503: components['responses']['DrainingOrTimeout'];
     };
   };
@@ -3144,6 +3189,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      429: components['responses']['RateLimited'];
       /**
        * @description `snapshot_failed` (encoding or the store failed; earlier snapshots are unchanged),
        *     admission exhausted (`busy`), worker unavailable (`unavailable`), draining

@@ -31,6 +31,10 @@ static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// Relaxed ordering suffices: only uniqueness is required, not ordering with
 /// other memory operations. Wrapping after 2^64 requests is not a concern.
+/// The request's `request_id`, in its extensions (read by the audit layer).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RequestId(pub(crate) u64);
+
 pub(crate) fn next_request_id() -> u64 {
     NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
 }

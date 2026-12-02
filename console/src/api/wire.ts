@@ -65,6 +65,7 @@ export const ERROR_CODES = [
   'out_of_order_sequence',
   'payload_too_large',
   'precondition_failed',
+  'rate_limited',
   'request_timeout',
   'self_loop',
   'sequence_exhausted',
