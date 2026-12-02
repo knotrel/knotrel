@@ -1433,7 +1433,7 @@ on that graph; `POST /v1/snapshots` for the default graph).
 
 ## Backup and restore (planned for 1.4.0)
 
-**Planned, not implemented; the decisions are proposed, not accepted.**
+**Planned, not implemented.**
 Decision: [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md).
 Routes, request and response members, roles and error codes are settled on
 [#160](https://github.com/knotrel/knotrel/issues/160) and added here and to
@@ -1445,7 +1445,11 @@ Routes, request and response members, roles and error codes are settled on
   Writes continue during the backup; the backup ends at the durable position
   read when it started.
 - **Restore.** By default into a new graph with a new `GraphId`, owned by the
-  backup's tenant. Replacing an existing graph is a separate, explicit request.
+  backup's tenant. Recovering the original `GraphId` on a rebuilt node is an
+  explicit request, accepted only if the catalog does not hold that ID.
+  Replacing an existing graph is a separate, explicit request: it keeps the
+  graph's ID, publishes the restored content at a later position (revisions
+  never go back), and leaves the graph unchanged if it fails before then.
   Routes name backups inside the backup directory and never accept a
   filesystem path. A corrupt or incompatible backup is refused before anything
   is written.

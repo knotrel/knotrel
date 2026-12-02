@@ -1,7 +1,8 @@
 # ADR 0021: backup, restore and storage format upgrade
 
-Status: Proposed on 2026-12-02 (knotrel/knotrel#260). Scope decisions B1–B8
-are open for the maintainer. Issue:
+Status: Accepted on 2026-12-02 (knotrel/knotrel#260). Scope decisions B1–B8
+approved by the maintainer on 2026-12-02 as proposed, with the restore
+contract made explicit in decisions 1, 3, 5 and 6. Issue:
 [#160](https://github.com/knotrel/knotrel/issues/160).
 
 Related: [ADR 0019](0019-durable-writes.md) (durable writes),
@@ -42,13 +43,18 @@ and how an operator goes back.
    with its length and digest, the format version of every file, and the time
    the backup completed. It is written last and published like a checkpoint
    (temporary file, sync, rename, directory sync). A backup set without a
-   published, valid manifest does not exist. Restoring it yields exactly the
-   graph at position E: every mutation acknowledged up to E, nothing after.
-   Creation idempotency entries are not part of a backup.
+   published, valid manifest does not exist. Creation idempotency entries are
+   not part of a backup.
 
    Backups cover one graph each (B2), durable graphs and `external/snapshot`
-   graphs (B1). For an `external/snapshot` graph the copy is its published
-   snapshot and no segment, and E is the snapshot's position.
+   graphs (B1):
+   - **Durable graph.** Restoring the backup rebuilds exactly the state at
+     commit position E, with every mutation acknowledged up to E and nothing
+     after, even when writes committed after E while the copy ran.
+   - **`external/snapshot` graph.** The backup holds its published snapshot and
+     no segment. The manifest identifies the snapshot and the source position
+     it records. The restored graph is never ready by itself: it becomes
+     `ready` only after the feeder's barrier (ADR 0016, decision 5).
 
 2. **Backups are taken online without blocking writes.** The backup places a
    truncation hold (specification, section 2.4) before it reads C, so no
@@ -67,10 +73,12 @@ and how an operator goes back.
    operator copies it off the host with any tool. HTTP routes never accept a
    filesystem path; they name backups inside the server's backup directory,
    and a backup brought back from elsewhere is copied there first (B3).
-   Every file is digested with SHA-256 so that an export can be checked with
-   standard tools before it is trusted (B4). Digests detect corruption, not
-   tampering: backups are neither authenticated nor encrypted by Knotrel
-   (B8).
+   Every file is digested with SHA-256 in the manifest, and the manifest is
+   published last, so that an export can be checked with standard tools
+   before it is trusted (B4). The digests detect corruption, not tampering:
+   backups are neither authenticated nor encrypted by Knotrel. For copies off
+   the host, protecting the manifest, controlling access and encrypting are
+   the operator's responsibility (B8).
 
 4. **A corrupt or incompatible backup is refused before anything is
    written.** Restore first verifies the whole set: the manifest, the length
@@ -93,17 +101,23 @@ and how an operator goes back.
    if it still exists, is untouched. Only a principal of the backup's tenant
    may restore it.
 
+   Recovering the **original** `GraphId` on a rebuilt node needs an explicit
+   request, and the catalog must not hold that `GraphId` in any state.
+   Knotrel cannot fence another host: the operator makes sure the old node is
+   gone (B5).
+
 6. **Replacing an existing graph is a separate, explicit operation.** It names
-   the graph to replace, which must have the backup's `GraphId`. It runs as
-   one exclusive job on that graph: writes admitted before it complete first,
-   later ones see the restored graph. The graph keeps its `GraphId`, its
-   commit position moves forward and never back, and its generation
-   increments, so no position or revision a client has seen is reused for
-   different content (B6). For a `knotrel` graph the restored log becomes the
-   only authority. For an `external/snapshot` graph the restored graph starts
-   catching up and becomes ready only after the feeder's barrier (ADR 0016,
-   decision 5). Restoring under the original `GraphId` into a store that does
-   not hold it, after the loss of a node, is the same explicit operation (B5).
+   the graph to replace, which must have the backup's `GraphId`, and keeps
+   that `GraphId`. The backup is verified and staged first, while the graph
+   keeps serving. Publication is one exclusive job on that graph: writes
+   admitted before it complete first, later ones see the restored graph. The
+   restored content is published at a position after the graph's current
+   one, and the generation increments, so no position or revision a client
+   has seen is reused for different content (B6). If the restore fails before
+   the publication, the previous graph stays usable and unchanged. For a
+   `knotrel` graph the restored log becomes the only authority. For an
+   `external/snapshot` graph the restored graph starts catching up and becomes
+   ready only after the feeder's barrier (ADR 0016, decision 5).
 
 7. **Format upgrades are explicit and bounded by backups.**
    - A release reads every storage format version that the releases in its
@@ -174,4 +188,6 @@ open for review are on [#160](https://github.com/knotrel/knotrel/issues/160).
   runtime gains the backup and restore jobs. Both crates stay Experimental.
 - `docs/compatibility.md` gains the storage format rules and the supported
   version matrix. Restore tests cover node loss, accidental deletion and each
-  kind of corruption.
+  kind of corruption, a backup taken during concurrent writes that restores
+  exactly E, a truncated segment refused before a replace, and an
+  interruption before the manifest is published.
