@@ -2,7 +2,8 @@
 
 Status: Accepted on 2026-12-02 (knotrel/knotrel#255). Scope decisions Q1–Q8
 approved by the maintainer on 2026-12-02. Q3 was decided differently from the
-draft: changes become visible only after they are durable. Issues:
+draft: changes become visible only after they are durable. The addition to Q7
+(creation idempotency in the catalog, decision 14) was confirmed the same day. Issues:
 [#158](https://github.com/knotrel/knotrel/issues/158) (durable mode and WAL),
 [#155](https://github.com/knotrel/knotrel/issues/155) and
 [#157](https://github.com/knotrel/knotrel/issues/157) (persistence of graph
@@ -244,10 +245,9 @@ the lock and sent after the lock is released.
       (decision 3).
     - **When creation becomes durable.** When the catalog that contains the
       new record has been published, which happens before the 201. For a
-      `durable` graph, its empty log is created before that publication. The
-      `POST /v1/graphs` idempotency key and its request digest are stored in
-      the record, so a retry within 24 hours finds the graph even after a
-      crash between the publication and the response.
+      `durable` graph, its empty log is created before that publication.
+      Creation idempotency (decision 14) is published in the same catalog
+      publication.
     - **When an update becomes durable.** The new record revision is
       published before the 200.
     - **When deletion becomes durable.** When the catalog that marks the graph
@@ -257,7 +257,34 @@ the lock and sent after the lock is released.
       without a catalog entry is never loaded and is removed. A deleted graph
       therefore cannot come back after a crash.
 
-14. **Q8: created `source_managed` graphs get snapshots by default.**
+14. **Creation idempotency is a catalog rule.** It is separate from the Q5
+    window, which covers data mutations of one graph.
+    - **What is published.** When a persisted graph is created with an
+      `Idempotency-Key`, the same catalog publication that adds the graph's
+      record also adds a creation entry: tenant, key, a digest of the
+      canonical request, the `GraphId` and the creation time. Either both
+      become durable or neither does.
+    - **Retry.** An authorized retry by the same tenant with the same key and
+      the same request returns the same outcome: 201 with the same `GraphId`
+      and the graph's current record. This holds after a restart, and also
+      when the first 201 was lost. The same key with a different request
+      answers 422 `idempotency_key_reused`. Nothing is created in either
+      case.
+    - **Duration.** A creation entry is kept for 24 hours after the creation
+      time, as in 1.3, and at most 256 entries per tenant, the oldest removed
+      first. Expiry uses the wall clock recorded in the catalog. A clock that
+      jumps forward ends the window early, and the HTTP API documents that.
+      After expiry, or after removal by the per-tenant bound, the key is new
+      again and deduplication is no longer guaranteed.
+    - **Deleted graph.** The creation entry outlives the deletion of its
+      graph until it expires. Within the window, a retry of the same request
+      answers 404 `graph_not_found` and does not create a new graph, as in
+      1.3.
+    - **Graphs that are not persisted.** For `direct/none` graphs, and for
+      every graph when no data directory is set, creation keys stay in memory
+      as in 1.3 and are lost on restart.
+
+15. **Q8: created `source_managed` graphs get snapshots by default.**
     `POST /v1/graphs` accepts an optional `persistence` member. For
     `source_managed`, the allowed values are `none` and `snapshot`, and the
     default is `snapshot` when a data directory is set, `none` otherwise. An
@@ -266,12 +293,12 @@ the lock and sent after the lock is released.
     barrier. For `durable` the persistence is always `wal`; any other value
     is 422.
 
-15. **Authority is enforced per route.** Feeder routes on a `knotrel` graph
+16. **Authority is enforced per route.** Feeder routes on a `knotrel` graph
     answer 409 `authority_mismatch`, as direct mutations already do on an
     `external` graph. An import that replaces a `durable` graph is logged as
     one replace record and follows decision 5, so replay reproduces it.
 
-16. **Versioned files.** Segments, checkpoints and the catalog each start with
+17. **Versioned files.** Segments, checkpoints and the catalog each start with
     a magic number and a format version. A reader refuses a version it does
     not know and never rewrites a file to upgrade it. The checkpoint format
     gains the idempotency window and the commit position, which is a new
@@ -280,7 +307,7 @@ the lock and sent after the lock is released.
 
 ### Recovery verification
 
-17. **The implementation includes deterministic fault-injection tests.** Each
+18. **The implementation includes deterministic fault-injection tests.** Each
     runs on every supported engine.
     - **R1, crash after commit, before the response.** Stop the process after
       the sync and before the response. After restart the mutation is
@@ -297,6 +324,12 @@ the lock and sent after the lock is released.
       either fully present (crash before the `deleting` mark was published)
       or gone, with its directory removed. It never comes back after the mark
       was published.
+    - **R4, crash after the catalog publication, before the 201.** Create a
+      persisted graph with an `Idempotency-Key` and stop the process after the
+      catalog publication and before the response. After restart, a retry of
+      the same request by the same tenant answers 201 with the same `GraphId`
+      and creates nothing. The same key with a different request answers 422
+      `idempotency_key_reused`.
 
     The plan also covers a torn tail, a sync failure (no state with an
     uncertain outcome is served), a full disk, a corrupt record in the middle
@@ -349,7 +382,7 @@ the lock and sent after the lock is released.
   nothing is promised before that.
 - Power-loss safety depends on the filesystem and the device honoring syncs.
   It is documented as an assumption. Process-kill safety is tested by
-  decision 17.
+  decision 18.
 - Logs, checkpoints and the catalog are neither encrypted nor authenticated.
   Checksums detect accidental corruption, not tampering. The threat model
   gains "tampered data directory" with that disposition.
