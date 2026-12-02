@@ -98,6 +98,8 @@ check "console UI refused without credentials" 401 "$(status "$base/")"
 # Gateway-verified identity (KNOTREL_AUTH=gateway-identity).
 check "Knotrel reports gateway identity" '"authentication":"gateway-identity"' \
   "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/v1/info" | grep -o '"authentication":"[a-z-]*"')"
+check "Knotrel reports its rate limit" '"rate_limit":{"requests":6000,"per":"minute","burst":6000}' \
+  "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/v1/info" | grep -o '"rate_limit":{[^}]*}')"
 # Each forged value below would make Knotrel refuse the request if it arrived
 # (malformed subject or tenant, unknown role, or a role set without the one the
 # route needs), so a success proves the gateway overwrote it.
@@ -111,6 +113,13 @@ check "client identity headers overwritten (probe)" 200 "$(status "${as_feeder[@
   -H 'X-Knotrel-Auth-Roles: read' "$base/ready")"
 check "client identity headers overwritten (metrics)" 200 "$(status "${as_operator[@]}" \
   -H 'X-Knotrel-Auth-Subject: forged' -H 'X-Knotrel-Auth-Subject: twice' "$base/metrics")"
+# KNOTREL_AUDIT=changes: the operator's mutations are audited under the
+# identity the gateway verified, never under a client-supplied one.
+audit_lines="$("${compose[@]}" logs --no-log-prefix knotrel 2>&1 | grep '"target":"knotrel::audit"' || true)"
+check "audit records the operator's mutation" present "$(printf '%s\n' "$audit_lines" | \
+  grep '"action":"mutate"' | grep -q '"actor":"operator"' && echo present || echo absent)"
+check "audit never names a forged subject" absent "$(printf '%s\n' "$audit_lines" | \
+  grep -q 'forged' && echo present || echo absent)"
 check "other reserved identity header fails closed in Knotrel" "401 unauthenticated" \
   "$(coded "${as_operator[@]}" -H 'X-Knotrel-Auth-Groups: admin' "$base/v1/info")"
 # Inside the shared namespace (where only trusted processes run), Knotrel
@@ -220,13 +229,16 @@ docker rm -f "$echo_cid" >/dev/null 2>&1 || true
 
 # Second phase: without the extension, the console API path works and Knotrel
 # ignores identity headers.
-KNOTREL_EXAMPLE_AUTH=none "${compose[@]}" up -d --wait --force-recreate
+KNOTREL_EXAMPLE_AUTH=none KNOTREL_EXAMPLE_RATE_LIMIT=off KNOTREL_EXAMPLE_AUDIT=off \
+  "${compose[@]}" up -d --wait --force-recreate
 for _ in $(seq 1 60); do
   [[ "$(status "${as_operator[@]}" "$base/health")" == "200" ]] && break
   sleep 1
 done
 check "no authentication field without the extension" "" \
   "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/v1/info" | grep -o '"authentication"')"
+check "no rate limit without the extension" "" \
+  "$(curl -s --cacert "$ca" "${as_operator[@]}" "$base/v1/info" | grep -o '"rate_limit"')"
 check "identity headers ignored without the extension" 200 "$(status "${as_operator[@]}" \
   -H 'X-Knotrel-Auth-Groups: admin' "$base/v1/info")"
 check "console API through the gateway" 200 "$(status "${as_operator[@]}" "$base/api/v1/stats")"

@@ -130,6 +130,16 @@ describe('decoders', () => {
       ),
     );
     expect(info.authentication).toBe('gateway-identity');
+    expect(info.rateLimit).toBeUndefined();
+  });
+
+  it('decodes the rate limit', () => {
+    const info = decodeInfo(
+      j(
+        '{"engine":"compact-bfs","experimental":false,"max_pending_jobs":32,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":5,"max_edges":6,"authentication":"gateway-identity","rate_limit":{"requests":6000,"per":"minute","burst":200}}',
+      ),
+    );
+    expect(info.rateLimit).toEqual({ requests: '6000', per: 'minute', burst: '200' });
   });
 
   it.each([
@@ -139,6 +149,18 @@ describe('decoders', () => {
       /inspection/,
     ],
     ['[]', /expected an object/],
+    [
+      '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"rate_limit":{"requests":0,"per":"second","burst":1}}',
+      /rate_limit\.requests/,
+    ],
+    [
+      '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"rate_limit":{"requests":1,"per":"hour","burst":1}}',
+      /rate_limit\.per/,
+    ],
+    [
+      '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"rate_limit":{"requests":1,"per":"second","burst":1000001}}',
+      /rate_limit\.burst/,
+    ],
     [
       '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"authentication":"basic"}',
       /authentication/,

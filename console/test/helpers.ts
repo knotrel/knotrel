@@ -55,6 +55,7 @@ export function info(patch: Partial<ServerInfo> = {}): ServerInfo {
     topologyLifecycle: true,
     inspection: true,
     authentication: undefined,
+    rateLimit: undefined,
     ...patch,
   };
 }

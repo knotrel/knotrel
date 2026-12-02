@@ -1,6 +1,6 @@
 //! Startup-only configuration loading and validation.
 
-use crate::auth::{Authentication, GatewayIdentity, PeerRange};
+use crate::auth::{AuditLevel, Authentication, GatewayIdentity, PeerRange, RateLimit};
 use knotrel_core::{EngineConfig, GraphLimits};
 use knotrel_runtime::TenantQuotas;
 use std::{
@@ -53,10 +53,13 @@ enum Setting {
     TenantMaxPendingJobs,
     TenantMaxExecutingJobs,
     SnapshotDir,
+    RateLimit,
+    RateLimitBurst,
+    Audit,
 }
 
 impl Setting {
-    const ALL: [Self; 24] = [
+    const ALL: [Self; 27] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -81,6 +84,9 @@ impl Setting {
         Self::TenantMaxPendingJobs,
         Self::TenantMaxExecutingJobs,
         Self::SnapshotDir,
+        Self::RateLimit,
+        Self::RateLimitBurst,
+        Self::Audit,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -109,6 +115,9 @@ impl Setting {
             Self::TenantMaxPendingJobs => "KNOTREL_TENANT_MAX_PENDING_JOBS",
             Self::TenantMaxExecutingJobs => "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
             Self::SnapshotDir => "KNOTREL_SNAPSHOT_DIR",
+            Self::RateLimit => "KNOTREL_RATE_LIMIT",
+            Self::RateLimitBurst => "KNOTREL_RATE_LIMIT_BURST",
+            Self::Audit => "KNOTREL_AUDIT",
         }
     }
 
@@ -693,6 +702,15 @@ impl ServerConfig {
     /// addresses or CIDR ranges ([`crate::auth::GatewayIdentity::with_trusted_peers`]),
     /// accepted only with `KNOTREL_AUTH=gateway-identity`.
     ///
+    /// `KNOTREL_RATE_LIMIT` (experimental, new in 1.4) is `off` (default),
+    /// `<n>/s` or `<n>/min`, and `KNOTREL_RATE_LIMIT_BURST` (default `n`) a
+    /// bucket size; both from 1 to 1 000 000
+    /// ([`crate::auth::Authentication::with_rate_limit`]). `KNOTREL_AUDIT`
+    /// (experimental, new in 1.4) is `off` (default), `changes` or `all`
+    /// ([`crate::auth::Authentication::with_audit`]). A rate limit and an
+    /// audit level other than `off` require `KNOTREL_AUTH=gateway-identity`;
+    /// the burst requires a rate limit.
+    ///
     /// `KNOTREL_TENANT_MAX_GRAPHS` (16), `KNOTREL_TENANT_MAX_PENDING_JOBS`
     /// (64) and `KNOTREL_TENANT_MAX_EXECUTING_JOBS` (available parallelism)
     /// are nonnegative integers (the last one positive); see
@@ -863,6 +881,7 @@ impl ServerConfig {
                 )));
             }
         };
+        let authentication = with_controls(authentication, &settings)?;
         let max_concurrent_queries = settings
             .get(&Setting::MaxConcurrentQueries)
             .map(|value| parse_decimal(Setting::MaxConcurrentQueries, value))
@@ -975,6 +994,80 @@ impl ServerConfig {
     }
 }
 
+/// Attaches `KNOTREL_RATE_LIMIT`, `KNOTREL_RATE_LIMIT_BURST` and
+/// `KNOTREL_AUDIT` to `authentication`. Both controls need a verified
+/// identity, so they are refused with `KNOTREL_AUTH=none`.
+fn with_controls(
+    authentication: Authentication,
+    settings: &BTreeMap<Setting, String>,
+) -> Result<Authentication, ConfigError> {
+    let requires_auth = |key: Setting| {
+        ConfigError(format!(
+            "{key} requires {} with a verified identity (gateway-identity)",
+            Setting::Auth
+        ))
+    };
+    let rate_limit = match settings.get(&Setting::RateLimit).map(String::as_str) {
+        None | Some("off") => None,
+        Some(value) => Some(value.parse::<RateLimit>().map_err(|_| {
+            ConfigError(format!(
+                "{} must be off, <n>/s or <n>/min with n from 1 to {}",
+                Setting::RateLimit,
+                RateLimit::MAX_REQUESTS
+            ))
+        })?),
+    };
+    let burst = settings
+        .get(&Setting::RateLimitBurst)
+        .map(|value| {
+            value
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| value.parse::<u32>().ok())
+                .flatten()
+                .filter(|burst| (1..=RateLimit::MAX_REQUESTS).contains(burst))
+                .ok_or_else(|| {
+                    ConfigError(format!(
+                        "{} must be between 1 and {}",
+                        Setting::RateLimitBurst,
+                        RateLimit::MAX_REQUESTS
+                    ))
+                })
+        })
+        .transpose()?;
+    let authentication = match (rate_limit, burst) {
+        (None, Some(_)) => {
+            return Err(ConfigError(format!(
+                "{} requires {}",
+                Setting::RateLimitBurst,
+                Setting::RateLimit
+            )));
+        }
+        (None, None) => authentication,
+        (Some(limit), burst) => {
+            let limit = match burst {
+                // Range checked above, so this cannot fail.
+                Some(burst) => limit
+                    .with_burst(burst)
+                    .map_err(|error| ConfigError(error.to_string()))?,
+                None => limit,
+            };
+            authentication
+                .with_rate_limit(limit)
+                .map_err(|_| requires_auth(Setting::RateLimit))?
+        }
+    };
+    let audit = match settings.get(&Setting::Audit) {
+        None => AuditLevel::Off,
+        Some(value) => value
+            .parse::<AuditLevel>()
+            .map_err(|_| ConfigError(format!("{} must be off, changes or all", Setting::Audit)))?,
+    };
+    authentication
+        .with_audit(audit)
+        .map_err(|_| requires_auth(Setting::Audit))
+}
+
 /// A nonempty comma-separated list of IP addresses or CIDR ranges.
 fn parse_peers(value: &str) -> Result<Vec<PeerRange>, ConfigError> {
     let invalid = || {
@@ -1080,6 +1173,9 @@ mod tests {
                 "KNOTREL_TENANT_MAX_PENDING_JOBS",
                 "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
                 "KNOTREL_SNAPSHOT_DIR",
+                "KNOTREL_RATE_LIMIT",
+                "KNOTREL_RATE_LIMIT_BURST",
+                "KNOTREL_AUDIT",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -1660,6 +1756,116 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn rate_limit_and_audit_settings_require_a_verified_identity() {
+        use crate::auth::RatePeriod;
+        let vars = |pairs: &[(&str, &str)]| {
+            ServerConfig::from_variables(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            )
+        };
+        let gateway = ("KNOTREL_AUTH", "gateway-identity");
+        let defaults = vars(&[gateway]).unwrap();
+        assert_eq!(defaults.authentication().rate_limit(), None);
+        assert_eq!(defaults.authentication().audit(), AuditLevel::Off);
+
+        let limited = vars(&[gateway, ("KNOTREL_RATE_LIMIT", "120/min")]).unwrap();
+        let limit = limited.authentication().rate_limit().unwrap();
+        assert_eq!(
+            (limit.requests(), limit.period(), limit.burst()),
+            (120, RatePeriod::Minute, 120)
+        );
+        let burst = vars(&[
+            gateway,
+            ("KNOTREL_RATE_LIMIT", "50/s"),
+            ("KNOTREL_RATE_LIMIT_BURST", "7"),
+            ("KNOTREL_AUDIT", "changes"),
+        ])
+        .unwrap();
+        let limit = burst.authentication().rate_limit().unwrap();
+        assert_eq!(
+            (limit.requests(), limit.period(), limit.burst()),
+            (50, RatePeriod::Second, 7)
+        );
+        assert_eq!(burst.authentication().audit(), AuditLevel::Changes);
+        assert_eq!(
+            vars(&[gateway, ("KNOTREL_AUDIT", "all")])
+                .unwrap()
+                .authentication()
+                .audit(),
+            AuditLevel::All
+        );
+        // `off` is accepted without authentication; nothing else is.
+        assert!(vars(&[("KNOTREL_RATE_LIMIT", "off"), ("KNOTREL_AUDIT", "off")]).is_ok());
+
+        let cases: Vec<(Vec<(&str, &str)>, &str)> = vec![
+            (
+                vec![("KNOTREL_RATE_LIMIT", "10/s")],
+                "KNOTREL_RATE_LIMIT requires KNOTREL_AUTH",
+            ),
+            (
+                vec![("KNOTREL_AUTH", "none"), ("KNOTREL_AUDIT", "changes")],
+                "KNOTREL_AUDIT requires KNOTREL_AUTH",
+            ),
+            (
+                vec![gateway, ("KNOTREL_RATE_LIMIT_BURST", "5")],
+                "KNOTREL_RATE_LIMIT_BURST requires KNOTREL_RATE_LIMIT",
+            ),
+            (
+                vec![
+                    gateway,
+                    ("KNOTREL_RATE_LIMIT", "off"),
+                    ("KNOTREL_RATE_LIMIT_BURST", "5"),
+                ],
+                "KNOTREL_RATE_LIMIT_BURST requires KNOTREL_RATE_LIMIT",
+            ),
+            (
+                vec![gateway, ("KNOTREL_AUDIT", "Changes")],
+                "KNOTREL_AUDIT must be",
+            ),
+        ];
+        for (pairs, expected) in cases {
+            let error = vars(&pairs).unwrap_err().to_string();
+            assert!(error.contains(expected), "{pairs:?}: {error}");
+        }
+        for bad in [
+            "",
+            "0/s",
+            "1000001/s",
+            "10",
+            "10/h",
+            "10/sec",
+            "+10/s",
+            " 10/s",
+            "10 /s",
+            "1e3/s",
+            "18446744073709551616/s",
+        ] {
+            let error = vars(&[gateway, ("KNOTREL_RATE_LIMIT", bad)])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.starts_with("KNOTREL_RATE_LIMIT must be"),
+                "{bad:?}: {error}"
+            );
+        }
+        for bad in ["", "0", "1000001", "-1", "x", "18446744073709551616"] {
+            let error = vars(&[
+                gateway,
+                ("KNOTREL_RATE_LIMIT", "10/s"),
+                ("KNOTREL_RATE_LIMIT_BURST", bad),
+            ])
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.starts_with("KNOTREL_RATE_LIMIT_BURST must be"),
+                "{bad:?}: {error}"
+            );
+        }
     }
 
     #[test]

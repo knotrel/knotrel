@@ -54,6 +54,7 @@
 //! [deployment guide](https://github.com/knotrel/knotrel/blob/main/docs/deployment.md#gateway-verified-identity)
 //! for the gateway configuration.
 
+use crate::abuse::AuditSlot;
 use crate::api::{ErrorCode, Route, error_response};
 use axum::{
     extract::{MatchedPath, Request, State},
@@ -754,6 +755,238 @@ fn single_value<'a>(
     Ok(first)
 }
 
+/// The length of a [`RateLimit`]'s period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum RatePeriod {
+    /// One second (`<n>/s`).
+    Second,
+    /// One minute (`<n>/min`).
+    Minute,
+}
+
+impl RatePeriod {
+    /// The period's name in `GET /v1/info`: `second` or `minute`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Second => "second",
+            Self::Minute => "minute",
+        }
+    }
+
+    /// The period's duration.
+    pub const fn duration(self) -> std::time::Duration {
+        match self {
+            Self::Second => std::time::Duration::from_secs(1),
+            Self::Minute => std::time::Duration::from_secs(60),
+        }
+    }
+}
+
+/// A request rate limit per authenticated identity (experimental, new in 1.4;
+/// issue #185, M8.4).
+///
+/// Each identity, the pair `(tenant, subject)` of its [`Principal`], gets its
+/// own bucket of [`Self::burst`] requests, refilled continuously at
+/// [`Self::requests`] per [`Self::period`]. A request over the limit answers
+/// 429 `rate_limited` with `Retry-After`, before its body is read and before
+/// admission. Probes, metrics scrapes and the feeder routes are not limited:
+/// the feeder is bounded by its session fence and reserved admission lanes.
+///
+/// A rate limit needs an identity that an authenticator verified, so it is
+/// attached to an enabled [`Authentication`] with
+/// [`Authentication::with_rate_limit`]. At most
+/// [`Self::MAX_TRACKED_IDENTITIES`] identities are tracked; see that constant
+/// for what a new identity gets when the table is full.
+///
+/// ```rust
+/// use knotrel_server::auth::{Authentication, GatewayIdentity, RateLimit, RatePeriod};
+///
+/// let limit: RateLimit = "100/s".parse()?;
+/// assert_eq!((limit.requests(), limit.period(), limit.burst()), (100, RatePeriod::Second, 100));
+/// let limit = limit.with_burst(20)?;
+/// let auth = Authentication::gateway_identity(GatewayIdentity::new()).with_rate_limit(limit)?;
+/// assert_eq!(auth.rate_limit(), Some(limit));
+/// assert!(Authentication::none().with_rate_limit(limit).is_err());
+/// assert!("0/s".parse::<RateLimit>().is_err());
+/// # Ok::<(), knotrel_server::auth::ControlError>(())
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct RateLimit {
+    requests: u32,
+    period: RatePeriod,
+    burst: u32,
+}
+
+impl RateLimit {
+    /// Largest accepted request count per period and bucket size.
+    pub const MAX_REQUESTS: u32 = 1_000_000;
+
+    /// Largest number of identities tracked at once.
+    ///
+    /// Identities already tracked are always served according to their own
+    /// budget. An entry can be reclaimed once it has been idle long enough
+    /// for its bucket to be full again; dropping it then loses nothing,
+    /// because a new bucket starts full. When the table is full and no entry
+    /// can be reclaimed, a request from an identity that is not tracked
+    /// answers 429 `rate_limited`, with `Retry-After` set to the time until
+    /// the first entry can be reclaimed.
+    pub const MAX_TRACKED_IDENTITIES: usize = 10_000;
+
+    /// A limit of `requests` per second, with a burst of the same size.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError`] unless `requests` is between 1 and [`Self::MAX_REQUESTS`].
+    pub fn per_second(requests: u32) -> Result<Self, ControlError> {
+        Self::new(requests, RatePeriod::Second)
+    }
+
+    /// A limit of `requests` per minute, with a burst of the same size.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError`] unless `requests` is between 1 and [`Self::MAX_REQUESTS`].
+    pub fn per_minute(requests: u32) -> Result<Self, ControlError> {
+        Self::new(requests, RatePeriod::Minute)
+    }
+
+    fn new(requests: u32, period: RatePeriod) -> Result<Self, ControlError> {
+        if !(1..=Self::MAX_REQUESTS).contains(&requests) {
+            return Err(ControlError(
+                "the request rate must be between 1 and 1000000",
+            ));
+        }
+        Ok(Self {
+            requests,
+            period,
+            burst: requests,
+        })
+    }
+
+    /// The same rate with a bucket of `burst` requests.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError`] unless `burst` is between 1 and [`Self::MAX_REQUESTS`].
+    pub fn with_burst(mut self, burst: u32) -> Result<Self, ControlError> {
+        if !(1..=Self::MAX_REQUESTS).contains(&burst) {
+            return Err(ControlError("the burst must be between 1 and 1000000"));
+        }
+        self.burst = burst;
+        Ok(self)
+    }
+
+    /// Requests refilled per period.
+    pub fn requests(&self) -> u32 {
+        self.requests
+    }
+
+    /// The refill period.
+    pub fn period(&self) -> RatePeriod {
+        self.period
+    }
+
+    /// The bucket size: requests an idle identity may send at once.
+    pub fn burst(&self) -> u32 {
+        self.burst
+    }
+}
+
+impl FromStr for RateLimit {
+    type Err = ControlError;
+
+    /// Parses `<n>/s` or `<n>/min` (`n` a decimal integer from 1 to
+    /// [`RateLimit::MAX_REQUESTS`], no sign or spaces).
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let invalid = ControlError("the rate limit must be <n>/s or <n>/min");
+        let (count, period) = text.split_once('/').ok_or(invalid.clone())?;
+        if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid);
+        }
+        let count: u32 = count
+            .parse()
+            .map_err(|_| ControlError("the request rate must be between 1 and 1000000"))?;
+        match period {
+            "s" => Self::per_second(count),
+            "min" => Self::per_minute(count),
+            _ => Err(invalid),
+        }
+    }
+}
+
+/// Which requests produce an audit event (experimental, new in 1.4; issue
+/// #185, M8.4).
+///
+/// Audit events are structured log events on the `knotrel::audit` target at
+/// level INFO, written once per request when its response is produced. They
+/// carry the verified actor (subject and tenant), the action, the graph and
+/// the outcome; never a body, a header value other than the verified subject
+/// and tenant, a role list or a peer address. A request that fails
+/// authentication is never attributed to the subject it claimed. Audit events
+/// are log output, not a tamper-evident store. Like a rate limit, audit needs
+/// a verified identity and is attached with [`Authentication::with_audit`].
+///
+/// ```rust
+/// use knotrel_server::auth::AuditLevel;
+///
+/// assert_eq!("changes".parse::<AuditLevel>()?, AuditLevel::Changes);
+/// assert_eq!(AuditLevel::default(), AuditLevel::Off);
+/// # Ok::<(), knotrel_server::auth::ControlError>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AuditLevel {
+    /// No audit events (the default).
+    #[default]
+    Off,
+    /// Every request whose action changes state ([`Action::Mutate`],
+    /// [`Action::FeederControl`], [`Action::FeederData`], [`Action::Import`],
+    /// [`Action::GraphAdmin`], [`Action::TenantAdmin`]), allowed or refused,
+    /// and every other refusal (401, 403, 429), probes included.
+    Changes,
+    /// Like [`Self::Changes`], plus allowed reads and inspection. Successful
+    /// probes and metrics scrapes are never audited.
+    All,
+}
+
+impl AuditLevel {
+    /// The level's name: `off`, `changes` or `all`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Changes => "changes",
+            Self::All => "all",
+        }
+    }
+}
+
+impl FromStr for AuditLevel {
+    type Err = ControlError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "off" => Ok(Self::Off),
+            "changes" => Ok(Self::Changes),
+            "all" => Ok(Self::All),
+            _ => Err(ControlError("the audit level must be off, changes or all")),
+        }
+    }
+}
+
+/// An invalid rate limit or audit setting, or one attached to
+/// [`Authentication::none`], which has no verified identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ControlError(&'static str);
+
+impl fmt::Display for ControlError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl Error for ControlError {}
+
 #[derive(Clone)]
 enum Kind {
     None,
@@ -770,31 +1003,81 @@ enum Kind {
 #[derive(Clone)]
 pub struct Authentication {
     kind: Kind,
+    rate_limit: Option<RateLimit>,
+    audit: AuditLevel,
 }
 
 impl Authentication {
     /// No authentication: every request is served as in earlier releases and
     /// identity headers are ignored (`KNOTREL_AUTH=none`).
     pub fn none() -> Self {
-        Self { kind: Kind::None }
+        Self::of(Kind::None)
     }
 
     /// Gateway-verified identity with [`RoleAuthorizer`]
     /// (`KNOTREL_AUTH=gateway-identity`).
     pub fn gateway_identity(gateway: GatewayIdentity) -> Self {
-        Self {
-            kind: Kind::Gateway(gateway),
-        }
+        Self::of(Kind::Gateway(gateway))
     }
 
     /// A caller-supplied authenticator and authorizer.
     pub fn custom(authenticator: Arc<dyn Authenticator>, authorizer: Arc<dyn Authorizer>) -> Self {
+        Self::of(Kind::Custom {
+            authenticator,
+            authorizer,
+        })
+    }
+
+    fn of(kind: Kind) -> Self {
         Self {
-            kind: Kind::Custom {
-                authenticator,
-                authorizer,
-            },
+            kind,
+            rate_limit: None,
+            audit: AuditLevel::Off,
         }
+    }
+
+    /// Limits the request rate of each authenticated identity
+    /// (`KNOTREL_RATE_LIMIT`, `KNOTREL_RATE_LIMIT_BURST`); see [`RateLimit`].
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError`] for [`Self::none`]: without a verified identity there
+    /// is no trustworthy key to limit by.
+    pub fn with_rate_limit(mut self, limit: RateLimit) -> Result<Self, ControlError> {
+        if !self.is_enabled() {
+            return Err(ControlError(
+                "a rate limit requires an authentication mode with a verified identity",
+            ));
+        }
+        self.rate_limit = Some(limit);
+        Ok(self)
+    }
+
+    /// Selects which requests produce audit events (`KNOTREL_AUDIT`); see
+    /// [`AuditLevel`].
+    ///
+    /// # Errors
+    ///
+    /// [`ControlError`] for [`Self::none`] with a level other than
+    /// [`AuditLevel::Off`]: audit events record a verified actor.
+    pub fn with_audit(mut self, level: AuditLevel) -> Result<Self, ControlError> {
+        if !self.is_enabled() && level != AuditLevel::Off {
+            return Err(ControlError(
+                "audit requires an authentication mode with a verified identity",
+            ));
+        }
+        self.audit = level;
+        Ok(self)
+    }
+
+    /// The rate limit, if one is configured.
+    pub fn rate_limit(&self) -> Option<RateLimit> {
+        self.rate_limit
+    }
+
+    /// The audit level ([`AuditLevel::Off`] by default).
+    pub fn audit(&self) -> AuditLevel {
+        self.audit
     }
 
     /// Whether requests are authenticated.
@@ -835,6 +1118,7 @@ impl Authentication {
             authenticator,
             authorizer,
             mode: self.mode().unwrap_or("custom"),
+            rate_limit: self.rate_limit,
         }))
     }
 
@@ -860,7 +1144,20 @@ impl fmt::Debug for Authentication {
                 .field(gateway)
                 .finish(),
             Kind::Custom { .. } => formatter.write_str("Authentication::Custom"),
+        }?;
+        if let Some(limit) = self.rate_limit {
+            write!(
+                formatter,
+                " rate_limit={}/{} burst={}",
+                limit.requests,
+                limit.period.as_str(),
+                limit.burst
+            )?;
         }
+        if self.audit != AuditLevel::Off {
+            write!(formatter, " audit={}", self.audit.as_str())?;
+        }
+        Ok(())
     }
 }
 
@@ -869,6 +1166,7 @@ pub(crate) struct Checks {
     authenticator: Arc<dyn Authenticator>,
     authorizer: Arc<dyn Authorizer>,
     mode: &'static str,
+    rate_limit: Option<RateLimit>,
 }
 
 /// The connection's peer address, attached by [`crate::serve()`] when needed.
@@ -880,6 +1178,8 @@ pub(crate) struct PeerAddr(pub(crate) SocketAddr);
 pub(crate) struct Grant {
     principal: Arc<Principal>,
     checks: Arc<Checks>,
+    /// The request's audit record, when audit is enabled.
+    audit: Option<AuditSlot>,
 }
 
 impl Grant {
@@ -888,19 +1188,44 @@ impl Grant {
         self.checks.mode
     }
 
+    /// The rate limit reported by `GET /v1/info`.
+    pub(crate) fn rate_limit(&self) -> Option<RateLimit> {
+        self.checks.rate_limit
+    }
+
+    /// The verified principal.
+    pub(crate) fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
     /// Authorizes `action` on `resource`; returns the 403 response on refusal.
+    /// Every decision is recorded for the audit event.
     fn refusal(&self, action: Action, resource: &Resource) -> Option<Response> {
-        let denied = self
+        let decision = self
             .checks
             .authorizer
-            .authorize(&self.principal, action, resource)
-            .err()?;
+            .authorize(&self.principal, action, resource);
+        if let Some(audit) = &self.audit {
+            audit.decide(
+                action,
+                Some(resource),
+                decision.as_ref().err().map(Forbidden::reason),
+            );
+        }
+        let denied = decision.err()?;
         tracing::warn!(
             action = action.as_str(),
             reason = denied.reason(),
             "request refused: forbidden"
         );
         Some(forbidden_response())
+    }
+
+    /// Records a refusal decided outside the authorizer (graph scope checks).
+    fn record_denial(&self, action: Action, reason: &'static str) {
+        if let Some(audit) = &self.audit {
+            audit.decide(action, None, Some(reason));
+        }
     }
 }
 
@@ -912,7 +1237,7 @@ fn default_graph() -> Resource {
 /// The action and resource of a registered route (method checks stay with the
 /// router), or `None` for the graph resource routes, whose handlers resolve
 /// the tenant and authorize through [`graph_scope`].
-fn route_action(route: Route) -> Option<(Action, Resource)> {
+pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
     Some(match route {
         Route::Health | Route::Ready => (Action::Probe, Resource::Server),
         Route::Metrics => (Action::Metrics, Resource::Server),
@@ -975,6 +1300,7 @@ pub(crate) fn graph_scope(
             let tenant = TenantId::new(name)
                 .map_err(|_| ScopeError::InvalidSelection("the tenant parameter is malformed"))?;
             if !grant.principal.has_role(Action::TenantAdmin) {
+                grant.record_denial(action, "tenant_selection_denied");
                 tracing::warn!(
                     action = action.as_str(),
                     reason = "tenant_selection_denied",
@@ -987,6 +1313,7 @@ pub(crate) fn graph_scope(
         None => match grant.principal.tenant() {
             Some(tenant) => tenant.clone(),
             None => {
+                grant.record_denial(action, "tenant_required");
                 tracing::warn!(
                     action = action.as_str(),
                     reason = "tenant_required",
@@ -1032,16 +1359,23 @@ pub(crate) async fn middleware(
         headers: request.headers(),
         peer,
     };
+    let audit = request.extensions().get::<AuditSlot>().cloned();
     let principal = match checks.authenticator.authenticate(&head) {
-        Ok(principal) => principal,
+        Ok(principal) => Arc::new(principal),
         Err(failure) => {
             tracing::warn!(
                 reason = failure.reason(),
                 "request refused: unauthenticated"
             );
+            if let Some(audit) = &audit {
+                audit.unauthenticated(failure.reason());
+            }
             return unauthenticated_response();
         }
     };
+    if let Some(audit) = &audit {
+        audit.verified(Arc::clone(&principal));
+    }
     let route = request
         .extensions()
         .get::<MatchedPath>()
@@ -1051,8 +1385,9 @@ pub(crate) async fn middleware(
                 .find(|route| route.as_str() == matched.as_str())
         });
     let grant = Grant {
-        principal: Arc::new(principal),
+        principal,
         checks,
+        audit,
     };
     if let Some((action, resource)) = route.and_then(route_action)
         && let Some(response) = grant.refusal(action, &resource)

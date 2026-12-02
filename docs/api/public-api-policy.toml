@@ -44,6 +44,11 @@ items = [
     # graph registry.
     "knotrel_server::auth::Action",
     "knotrel_server::auth::Resource",
+    # Approved for v1.4.0 (#185 WP-A design note, maintainer approval of
+    # 2026-12-02): experimental rate limits and audit output; periods and audit
+    # levels may grow.
+    "knotrel_server::auth::AuditLevel",
+    "knotrel_server::auth::RatePeriod",
 ]
 
 # Narrowings: a stable item or implementation made experimental, internal or

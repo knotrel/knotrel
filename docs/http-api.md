@@ -58,13 +58,20 @@ The server does not provide any of the following:
 | Feeder source positions | event `source_position` and `prev_source_position`, import `source_position`, `barrier_source_position` (when present): 1 to 256 **bytes** of UTF-8; otherwise 422 `invalid_request`, after the earlier checks of the request (see `applied_source_position` under "Graph identity") |
 | Feeder `event_id` | at most 64 **bytes** of UTF-8; otherwise 422 `invalid_request` |
 | Shutdown drain | `KNOTREL_SHUTDOWN_TIMEOUT_MS`, default 10000 ms |
-| Write timeouts, per-request memory and CPU | not bounded beyond the limits above |
+| Request rate per identity | Experimental, new in 1.4, only with `KNOTREL_AUTH=gateway-identity`: `KNOTREL_RATE_LIMIT` (off by default) and `KNOTREL_RATE_LIMIT_BURST` per authenticated `(tenant, subject)`, at most 10 000 identities tracked; excess gets 429 `rate_limited` with `Retry-After` ([rate limits](#rate-limits)). Probes, metrics and feeder routes are not limited |
+| Graphs and jobs per tenant | `KNOTREL_TENANT_MAX_GRAPHS`, `KNOTREL_TENANT_MAX_PENDING_JOBS`, `KNOTREL_TENANT_MAX_EXECUTING_JOBS` ([graph resources](#graph-resources-experimental-new-in-13)) |
+| Write timeouts, per-request memory, CPU and graph-lock time | **not bounded** beyond the limits above |
 
 The body and batch limits are enforced before the request is parsed or
 admitted to the graph worker. Graph limits are cardinalities, not memory, CPU or
 RSS ceilings. Connection and time bounds limit idle and stalled clients, but a
-client can still consume CPU within them and a slow reader is not detected. This
-is why untrusted exposure is unsupported.
+client can still consume CPU and graph-lock time within them (a batch of 1024
+operations or an import holds the graph lock for its whole run), and a slow
+reader is not detected. This is why direct untrusted exposure is unsupported,
+and why the [supported deployment for untrusted clients](deployment.md#supported-deployment-for-untrusted-clients)
+puts a gateway, a rate limit and these bounds in front of every request: the
+rate limit bounds how many requests an identity sends, not what each one
+costs.
 Embedders that call `router(Graph)` keep the supplied graph's own (unlimited)
 limits; only `router_with_config` and the standalone executable apply the
 defaults above.
@@ -91,9 +98,14 @@ the listener is therefore trusted. The supported exposures for 1.0 are
   with feeder routes on a separate credential
   ([deployment guide](deployment.md#gateway-with-tls-and-authentication)).
 
-Exposure to any client that is not trusted, including the public internet or a
-shared network, is unsupported, with or without the authentication extension. A private network is sufficient only when every
-host on it is trusted.
+Exposing the listener directly to any client that is not trusted, including
+the public internet or a shared network, is unsupported, with or without the
+authentication extension. A private network is sufficient only when every
+host on it is trusted. Since 1.4 (experimental), clients that are not trusted
+may use Knotrel **only through a gateway** that meets the conditions listed in
+the [deployment guide](deployment.md#supported-deployment-for-untrusted-clients):
+gateway-verified identity with its two trust conditions, a rate limit per
+identity and audit output, with the residual limits stated there.
 
 **Web pages are not trusted clients, and Knotrel does not check `Host`.** A
 page opened in a browser that can reach the listener (for example a browser on
@@ -120,9 +132,11 @@ the host nor other containers. Knotrel 1.0 has no `Host` validation of its own
   only the gateway reaches Knotrel.
 - The [threat model](threat-model.md) lists the threats per trust boundary
   and the test that validates each mitigation.
-- Logs contain the method, path, status and latency of each request and the
-  startup settings. They never contain request bodies, node IDs or parser
-  messages.
+- Logs contain the method, route template (for an unregistered path, the
+  sanitized path), status and latency of each request and the startup
+  settings. They never contain request bodies, node IDs, query strings or
+  parser messages. Since 1.4, a request to a route with path parameters, such
+  as `/v1/nodes/{node}`, is logged with its template, not its path.
 - Client error messages are **not** free of client data; what they exclude
   is precise. They never quote a string taken from the current request:
   identifiers (instance, session, source, graph and event IDs), source
@@ -142,6 +156,7 @@ the response, and nothing is executed unless every step passes:
 | --- | --- | --- |
 | 1 | Route and method | 404 / 405 (Axum default, empty body) |
 | 1a | Only with `KNOTREL_AUTH=gateway-identity`: a valid identity (checked before routing, so it precedes 404/405) with the `read` role | 401 `unauthenticated` / 403 `forbidden` |
+| 1b | Only with `KNOTREL_RATE_LIMIT`: a token in the identity's bucket (also before the body is read) | 429 `rate_limited` |
 | 2 | `Content-Type` is a JSON media type | 415 `invalid_request` |
 | 3 | Body is at most 1 MiB | 413 `invalid_request` |
 | 3a | Body is read to its end (no client abort, malformed chunked encoding or receive error) | 400 `invalid_request` |
@@ -826,6 +841,7 @@ code, its status and where it comes from (the same table is in the
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
 | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
 | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
+| `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity's budget is spent, or the identity table is full; sent with `Retry-After` ([rate limits](#rate-limits)) |
 | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
 | `self_loop` | 422 | operations, batch items, events, import |
 | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
@@ -879,6 +895,9 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Unset is recommended for most loads; for feeder catch-up under a query load like the measured one, try `4` and evaluate it on the deployment (in the v1.3.0 qualification, on 8 CPUs, Q3 failed unset at 16 clients and passed with `4`). Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
 | `KNOTREL_AUTH` | Experimental (new in 1.3). Exactly `none` or `gateway-identity`; `gateway-identity` authenticates every request from gateway-set identity headers ([authentication](#authentication-opt-in)). It does not relax the loopback rule of `KNOTREL_ADDR` | `none` |
 | `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3). Comma-separated IP addresses or CIDR ranges (such as `10.0.0.5,10.0.1.0/24,fd00::/8`); accepted only with `KNOTREL_AUTH=gateway-identity`. Requests from a connection whose peer address is not listed answer 401 | unset (no allowlist) |
+| `KNOTREL_RATE_LIMIT` | Experimental (new in 1.4). `off`, `<n>/s` or `<n>/min` with `n` from 1 to 1 000 000: requests per authenticated identity `(tenant, subject)`, refilled continuously ([rate limits](#rate-limits)). Requires `KNOTREL_AUTH=gateway-identity` (startup fails otherwise) | `off` |
+| `KNOTREL_RATE_LIMIT_BURST` | Experimental (new in 1.4). Bucket size from 1 to 1 000 000: requests an idle identity may send at once. Requires `KNOTREL_RATE_LIMIT` | `n` of `KNOTREL_RATE_LIMIT` |
+| `KNOTREL_AUDIT` | Experimental (new in 1.4). `off`, `changes` or `all`: which requests write an [audit event](#audit-output). A level other than `off` requires `KNOTREL_AUTH=gateway-identity` | `off` |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3). Admitted jobs of one tenant over all its graph resources; the default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3). Running jobs of one tenant over all its graph resources; the default graph is exempt. Positive integer | available parallelism |
@@ -1076,7 +1095,8 @@ Probes and metrics need an identity too. A mutation needs both `read` and
   ever contains a header value, subject, tenant, role or peer address**; the log
   line of a refusal records only a reason category (such as `missing_subject`,
   `duplicate_identity_header`, `unknown_role`, `peer_not_trusted`,
-  `missing_role`). Successful requests do not log the subject.
+  `missing_role`). Successful requests do not log the subject; only
+  [audit events](#audit-output), when enabled, record the verified subject and tenant.
 - `GET /v1/info` adds `"authentication": "gateway-identity"` (or `"custom"`
   for an embedder's own authenticator) when the extension is enabled.
 - The operational console works with `gateway-identity`: its container
@@ -1085,8 +1105,86 @@ Probes and metrics need an identity too. A mutation needs both `read` and
   conditions then apply to the console listener too
   ([console](console.md#gateway-verified-identity),
   [#226](https://github.com/knotrel/knotrel/issues/226)).
-- Untrusted exposure stays unsupported even with this mode: rate limits,
-  resource bounds and audit output for untrusted clients are not part of it.
+- `GET /v1/info` adds `"rate_limit": {"requests": n, "per": "second" | "minute", "burst": b}`
+  when a rate limit is configured.
+- Direct untrusted exposure stays unsupported even with this mode. Clients
+  that are not trusted are supported only through a gateway that meets the
+  conditions of the [deployment guide](deployment.md#supported-deployment-for-untrusted-clients).
+
+### Rate limits
+
+Experimental, new in 1.4 (issue [#185](https://github.com/knotrel/knotrel/issues/185), M8.4).
+`KNOTREL_RATE_LIMIT=<n>/s` or `<n>/min` gives every authenticated identity, the
+pair `(tenant, subject)` of its verified principal, a bucket of
+`KNOTREL_RATE_LIMIT_BURST` requests (default `n`) refilled continuously at `n`
+per period (a token bucket, implemented as GCRA). Embedded callers use
+`Authentication::with_rate_limit`.
+
+- **A rate limit needs a verified identity**: it is refused at startup with
+  `KNOTREL_AUTH=none`, and the embedded API cannot attach one to
+  `Authentication::none()`. There is no shared anonymous bucket; a request that
+  fails authentication answers 401 and costs no token.
+- **Scope:** every route except `GET /health`, `GET /ready`, `GET /metrics` and
+  the feeder routes, which are bounded by the session fence and their reserved
+  admission lanes. Requests to unregistered paths are limited too.
+- **Order:** after authentication and the route's role, **before the body is
+  read and before admission**, so a throttled import or batch transfers no
+  body and takes no job slot.
+- **Refusal:** 429 `rate_limited` with the fixed message
+  `request rate limit exceeded` and `Retry-After` in whole seconds (at least
+  1) until a retry can succeed. The log line records the action and the reason
+  (`rate_limited` or `rate_table_full`), never the identity.
+- **Bounded state:** at most 10 000 identities are tracked. Identities already
+  tracked are always served according to their own budget; the cap never
+  evicts or throttles them. An entry can be reclaimed once it has been idle
+  long enough for its bucket to be full again (`burst / rate`), which loses
+  nothing because a new bucket starts full. **When the table is full and no
+  entry can be reclaimed, a new identity, of any tenant, gets 429
+  `rate_limited` with `Retry-After` set to the time until the first entry can
+  be reclaimed**, and is admitted as soon as one is. The cap is global: a
+  tenant with many active identities can delay new identities of other
+  tenants by at most `burst / rate`, never the identities already tracked.
+- The rate limit bounds the number of requests, not their cost: see
+  [resource bounds](#resource-bounds) for what is not bounded.
+
+### Audit output
+
+Experimental, new in 1.4 (issue [#185](https://github.com/knotrel/knotrel/issues/185), M8.4).
+`KNOTREL_AUDIT` (embedded: `Authentication::with_audit`) writes one structured
+log event per selected request on the **`knotrel::audit`** target at level
+INFO, when the response is produced (or when the request is dropped, then
+without `status`). It needs a verified identity, so a level other than `off`
+requires `KNOTREL_AUTH=gateway-identity`.
+
+| Level | Recorded |
+| --- | --- |
+| `off` (default) | nothing |
+| `changes` | every request whose action is `mutate`, `feeder-control`, `feeder-data`, `import`, `graph-admin` or `tenant-admin`, **allowed or refused**; every other refusal (401, 403, 429), probes included |
+| `all` | as `changes`, plus allowed `read` and `inspect` requests |
+
+Successful probes and metrics scrapes are never recorded.
+
+| Field | Value |
+| --- | --- |
+| `identity` | `verified` (an authenticator accepted the identity) or `unauthenticated` (401) |
+| `outcome` | `allowed`, `unauthenticated`, `forbidden` or `rate_limited` |
+| `status` | HTTP status of the response; absent if the request was dropped first. For `allowed` it tells whether the request then succeeded |
+| `method`, `route` | HTTP method and route template (`unmatched` for an unregistered path) |
+| `action` | the deciding action: the one refused, or the most significant one allowed (a batch with a mutation records `mutate`) |
+| `graph`, `graph_tenant` | the graph the action applied to and its owning tenant, when there is one |
+| `actor`, `actor_tenant` | the verified subject and its tenant; **only with `identity=verified`**. A 401 is never attributed to the subject the client claimed |
+| `reason` | the reason category of a refusal (`missing_subject`, `unknown_role`, `missing_role`, `tenant_mismatch`, `rate_limited`, `rate_table_full`…) |
+| `request_id` | the `request_id` of the request's log lines |
+| `latency_us` | request duration |
+
+An audit event never contains a request or response body, a node ID, an
+operation, a session ID, a source position, an `If-Match` value, a query
+string, a header value other than the verified subject and tenant, a role list
+or a peer address. Audit events are the only log lines that contain the
+subject or tenant. They are log output, not a tamper-evident store: retention,
+integrity and access control belong to the log pipeline, which can route the
+`knotrel::audit` target separately (for example `RUST_LOG=info,knotrel::audit=info`
+keeps audit events when other targets are filtered).
 
 ## Graph capacity errors
 
