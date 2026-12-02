@@ -195,10 +195,22 @@ async fn audit_events_record_verified_actors_and_never_leak_secrets() {
     let app = audited(AuditLevel::All, None);
     send(&app, "GET", "/v1/info", &reader, None).await;
     send(&app, "GET", "/health", &reader, None).await;
+    // A graph route records the graph and tenant it resolved.
+    let (status, _) = send(&app, "GET", "/v1/graphs/default", &reader, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // Selecting another tenant without `tenant-admin` is a recorded refusal.
+    let (status, _) = send(&app, "GET", "/v1/graphs?tenant=globex", &reader, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let events = audit_events(&capture.take());
-    assert_eq!(events.len(), 1, "{events:#?}");
+    assert_eq!(events.len(), 3, "{events:#?}");
     assert_eq!(events[0]["action"], "read");
     assert_eq!(events[0]["outcome"], "allowed");
+    assert_eq!(events[1]["route"], "/v1/graphs/{graph_id}");
+    assert_eq!(events[1]["graph"], "default");
+    assert_eq!(events[1]["graph_tenant"], "acme");
+    assert_eq!(events[2]["outcome"], "forbidden");
+    assert_eq!(events[2]["reason"], "tenant_selection_denied");
+    assert_eq!(events[2]["actor"], "app-reader");
 
     // -- Sanitization: payloads and credentials never reach logs or bodies --
     let markers = [

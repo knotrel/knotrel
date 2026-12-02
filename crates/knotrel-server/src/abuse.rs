@@ -196,15 +196,13 @@ pub(crate) async fn rate_limit(
     request: Request,
     next: Next,
 ) -> Response {
-    if exempt(&request) {
-        return next.run(request).await;
-    }
     // The authentication middleware runs first and inserts the grant of every
     // request it lets through.
-    let Some(grant) = request.extensions().get::<Grant>() else {
-        return next.run(request).await;
-    };
-    let Err(throttled) = limiter.check(grant.principal()) else {
+    let grant = request.extensions().get::<Grant>();
+    let throttled = grant
+        .filter(|_| !exempt(&request))
+        .and_then(|grant| limiter.check(grant.principal()).err());
+    let Some(throttled) = throttled else {
         return next.run(request).await;
     };
     let action = request
@@ -343,13 +341,13 @@ pub(crate) async fn audit(
         .get::<MatchedPath>()
         .map_or("unmatched", MatchedPath::as_str)
         .to_owned();
-    let graph_param = match request.extract_parts::<RawPathParams>().await {
-        Ok(params) => params
+    let params = request.extract_parts::<RawPathParams>().await.ok();
+    let graph_param = params.as_ref().and_then(|params| {
+        params
             .iter()
             .find(|(name, _)| *name == "graph_id")
-            .map(|(_, value)| crate::logging::sanitize(value).to_string()),
-        Err(_) => None,
-    };
+            .map(|(_, value)| crate::logging::sanitize(value).to_string())
+    });
     let mut pending = Pending {
         slot,
         level,
@@ -402,9 +400,9 @@ fn emit(pending: &Pending) {
             Some(principal.subject()),
             principal.tenant().map(|tenant| tenant.as_str()),
         ),
-        // A 401 is never attributed to the subject the client claimed.
-        Identity::Unauthenticated(_) => ("unauthenticated", None, None),
-        Identity::Pending => ("pending", None, None),
+        // A 401 is never attributed to the subject the client claimed, and a
+        // request authentication never saw has no verified identity either.
+        Identity::Unauthenticated(_) | Identity::Pending => ("unauthenticated", None, None),
     };
     let (graph, graph_tenant) = match decision.and_then(|decision| decision.resource.as_ref()) {
         Some(Resource::Graph { id, tenant }) => (

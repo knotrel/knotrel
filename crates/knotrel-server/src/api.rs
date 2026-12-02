@@ -1205,34 +1205,23 @@ pub(crate) async fn logging_middleware(
 
     let method = request.method().clone();
     let path = request.uri().path();
-    // The route template the router matched, so a path parameter (a node or
-    // graph ID) never reaches the log; templates outside `Route` are copied.
-    let template = request
+    // The route template the router matched (a cheap shared string), so a
+    // path parameter (a node or graph ID) never reaches the log.
+    let matched = request
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .map_or(path, axum::extract::MatchedPath::as_str);
-    let route: Option<std::borrow::Cow<'static, str>> = Route::ALL
-        .into_iter()
-        .map(Route::as_str)
-        .find(|route| *route == template)
-        .map(std::borrow::Cow::Borrowed)
-        .or_else(|| {
-            request
-                .extensions()
-                .get::<axum::extract::MatchedPath>()
-                .map(|matched| std::borrow::Cow::Owned(matched.as_str().to_owned()))
-        });
+        .cloned();
+    let route: Option<&str> = matched.as_ref().map(axum::extract::MatchedPath::as_str);
     // Unknown paths are copied (the request is moved into the handler) and
     // only then sanitized, so raw caller text never reaches the log.
     let unmatched: Option<String> = match route {
         Some(_) => None,
         None => Some(crate::logging::sanitize(path).to_string()),
     };
-    let probe = route.as_deref() == Some(Route::Health.as_str())
-        || route.as_deref() == Some(Route::Ready.as_str())
+    let probe = route == Some(Route::Health.as_str())
+        || route == Some(Route::Ready.as_str())
         || crate::lifecycle::is_metrics_scrape(&request);
-    let route_label = route.unwrap_or(std::borrow::Cow::Borrowed("unmatched"));
-    let route_label = route_label.as_ref();
+    let route_label = route.unwrap_or("unmatched");
     let request_id = crate::logging::next_request_id();
     request
         .extensions_mut()

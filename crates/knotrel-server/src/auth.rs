@@ -1783,4 +1783,66 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rate_limits_and_audit_levels_parse_and_describe_themselves() {
+        assert_eq!(RatePeriod::Second.as_str(), "second");
+        assert_eq!(RatePeriod::Minute.as_str(), "minute");
+        assert_eq!(
+            RatePeriod::Second.duration(),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            RatePeriod::Minute.duration(),
+            std::time::Duration::from_secs(60)
+        );
+        let limit: RateLimit = "5/s".parse().unwrap();
+        assert_eq!((limit.requests(), limit.period()), (5, RatePeriod::Second));
+        for bad in [
+            "5",
+            "5/h",
+            "/s",
+            "+5/s",
+            "0/s",
+            "1000001/min",
+            "99999999999/s",
+        ] {
+            assert!(bad.parse::<RateLimit>().is_err(), "{bad}");
+        }
+        assert!(RateLimit::per_second(1).unwrap().with_burst(0).is_err());
+        assert!(RateLimit::per_minute(0).is_err());
+
+        for (text, level) in [
+            ("off", AuditLevel::Off),
+            ("changes", AuditLevel::Changes),
+            ("all", AuditLevel::All),
+        ] {
+            assert_eq!(text.parse::<AuditLevel>().unwrap(), level);
+            assert_eq!(level.as_str(), text);
+        }
+        assert!("ALL".parse::<AuditLevel>().is_err());
+
+        // Both controls need a verified identity.
+        assert!(Authentication::none().with_audit(AuditLevel::Off).is_ok());
+        assert!(Authentication::none().with_audit(AuditLevel::All).is_err());
+        assert!(Authentication::none().with_rate_limit(limit).is_err());
+        let gateway = Authentication::gateway_identity(GatewayIdentity::new())
+            .with_rate_limit(limit.with_burst(9).unwrap())
+            .unwrap()
+            .with_audit(AuditLevel::Changes)
+            .unwrap();
+        let text = format!("{gateway:?}");
+        assert!(
+            text.ends_with(" rate_limit=5/second burst=9 audit=changes"),
+            "{text}"
+        );
+        let plain = format!(
+            "{:?}",
+            Authentication::gateway_identity(GatewayIdentity::new())
+        );
+        assert!(
+            !plain.contains("rate_limit") && !plain.contains("audit"),
+            "{plain}"
+        );
+    }
 }

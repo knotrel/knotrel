@@ -1017,25 +1017,14 @@ fn with_controls(
             ))
         })?),
     };
-    let burst = settings
-        .get(&Setting::RateLimitBurst)
-        .map(|value| {
-            value
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-                .then(|| value.parse::<u32>().ok())
-                .flatten()
-                .filter(|burst| (1..=RateLimit::MAX_REQUESTS).contains(burst))
-                .ok_or_else(|| {
-                    ConfigError(format!(
-                        "{} must be between 1 and {}",
-                        Setting::RateLimitBurst,
-                        RateLimit::MAX_REQUESTS
-                    ))
-                })
-        })
-        .transpose()?;
-    let authentication = match (rate_limit, burst) {
+    let invalid_burst = || {
+        ConfigError(format!(
+            "{} must be between 1 and {}",
+            Setting::RateLimitBurst,
+            RateLimit::MAX_REQUESTS
+        ))
+    };
+    let authentication = match (rate_limit, settings.get(&Setting::RateLimitBurst)) {
         (None, Some(_)) => {
             return Err(ConfigError(format!(
                 "{} requires {}",
@@ -1046,10 +1035,14 @@ fn with_controls(
         (None, None) => authentication,
         (Some(limit), burst) => {
             let limit = match burst {
-                // Range checked above, so this cannot fail.
-                Some(burst) => limit
-                    .with_burst(burst)
-                    .map_err(|error| ConfigError(error.to_string()))?,
+                // Digits only, so `+5` is refused like `5x`.
+                Some(burst) => burst
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                    .then(|| burst.parse::<u32>().ok())
+                    .flatten()
+                    .and_then(|burst| limit.with_burst(burst).ok())
+                    .ok_or_else(invalid_burst)?,
                 None => limit,
             };
             authentication
