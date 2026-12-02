@@ -901,6 +901,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_DATA_DIR` | **Planned for 1.4.0, not implemented** ([durable graphs](#durable-graphs-planned-for-140)). Path of the data directory: catalog, checkpoints and logs. Required by `KNOTREL_MODE=durable`; startup fails if it is missing, inaccessible, locked by another process or cannot be opened safely. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR` | unset (nothing persisted) |
 | `KNOTREL_WAL_CHECKPOINT_BYTES` | **Planned for 1.4.0, not implemented.** Log size since the last checkpoint that triggers an automatic checkpoint of a durable graph; range and default set by #158 | to be set by #158 |
 | `KNOTREL_MAX_GRAPHS` | **Planned for 1.4.0, not implemented.** Process-wide maximum number of graphs, bounding the catalog; range and default set by #155/#157 | to be set by #155/#157 |
+| `KNOTREL_BACKUP_DIR` | **Planned for 1.4.0, not implemented** ([backup and restore](#backup-and-restore-planned-for-140)). Directory where backups are written and from which restores read; outside the data directory. Name, validation and default set by #160 | to be set by #160 |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3). Admitted jobs of one tenant over all its graph resources; the default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3). Running jobs of one tenant over all its graph resources; the default graph is exempt. Positive integer | available parallelism |
@@ -1429,6 +1430,31 @@ on that graph; `POST /v1/snapshots` for the default graph).
 | `persistence_unavailable` | 409 | creating a `durable` graph without `KNOTREL_DATA_DIR` |
 | `idempotency_window_full` | 409 | `POST /v1/graphs`: the tenant already has 256 valid creation keys |
 | `idempotency_key_reused` | 422 | already defined; extended to mutations of durable graphs |
+
+## Backup and restore (planned for 1.4.0)
+
+**Planned, not implemented.**
+Decision: [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md).
+Routes, request and response members, roles and error codes are settled on
+[#160](https://github.com/knotrel/knotrel/issues/160) and added here and to
+`docs/openapi.yaml` with their implementation.
+
+- **Backup.** On demand, by a principal authorized on the graph, for durable
+  and `external/snapshot` graphs. The backup is written into the server's
+  backup directory and contains everything needed to verify and restore it.
+  Writes continue during the backup; the backup ends at the durable position
+  read when it started.
+- **Restore.** By default into a new graph with a new `GraphId`, owned by the
+  backup's tenant. Recovering the original `GraphId` on a rebuilt node is an
+  explicit request, accepted only if the catalog does not hold that ID.
+  Replacing an existing graph is a separate, explicit request: it keeps the
+  graph's ID, publishes the restored content at a later position (revisions
+  never go back), and leaves the graph unchanged if it fails before then.
+  Routes name backups inside the backup directory and never accept a
+  filesystem path. A corrupt or incompatible backup is refused before anything
+  is written.
+- **No point-in-time recovery.** A backup restores to its end position only;
+  writes acknowledged after it are lost.
 
 ## Inspection (opt-in)
 
