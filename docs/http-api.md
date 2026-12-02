@@ -898,6 +898,9 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_RATE_LIMIT` | Experimental (new in 1.4). `off`, `<n>/s` or `<n>/min` with `n` from 1 to 1 000 000: requests per authenticated identity `(tenant, subject)`, refilled continuously ([rate limits](#rate-limits)). Requires `KNOTREL_AUTH=gateway-identity` (startup fails otherwise) | `off` |
 | `KNOTREL_RATE_LIMIT_BURST` | Experimental (new in 1.4). Bucket size from 1 to 1 000 000: requests an idle identity may send at once. Requires `KNOTREL_RATE_LIMIT` | `n` of `KNOTREL_RATE_LIMIT` |
 | `KNOTREL_AUDIT` | Experimental (new in 1.4). `off`, `changes` or `all`: which requests write an [audit event](#audit-output). A level other than `off` requires `KNOTREL_AUTH=gateway-identity` | `off` |
+| `KNOTREL_DATA_DIR` | **Planned for 1.4.0, not implemented** ([durable graphs](#durable-graphs-planned-for-140)). Path of the data directory: catalog, checkpoints and logs. Required by `KNOTREL_MODE=durable`; startup fails if it is missing, inaccessible, locked by another process or cannot be opened safely. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR` | unset (nothing persisted) |
+| `KNOTREL_WAL_CHECKPOINT_BYTES` | **Planned for 1.4.0, not implemented.** Log size since the last checkpoint that triggers an automatic checkpoint of a durable graph; range and default set by #158 | to be set by #158 |
+| `KNOTREL_MAX_GRAPHS` | **Planned for 1.4.0, not implemented.** Process-wide maximum number of graphs, bounding the catalog; range and default set by #155/#157 | to be set by #155/#157 |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3). Admitted jobs of one tenant over all its graph resources; the default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3). Running jobs of one tenant over all its graph resources; the default graph is exempt. Positive integer | available parallelism |
@@ -1364,6 +1367,68 @@ snapshot. Resumption rules for feeders:
 [integration contract §8.3](integration-contract.md#83-publication-from-a-snapshot-at-startup-v130-experimental).
 Disk layout, locking and permissions:
 [deployment](deployment.md#snapshot-directory).
+
+## Durable graphs (planned for 1.4.0)
+
+**Planned, not implemented.** Decisions: [ADR 0019](architecture/0019-durable-writes.md)
+(durable writes) and [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)
+(persistent catalog and idempotent creation). Contracts and recovery checks:
+[integration specification](design/v1.4-durable-storage-integration.md).
+`docs/openapi.yaml` is updated together with each route's implementation;
+until then this section is the reference and may change.
+
+**Modes.**
+
+| `mode` | Authority | Persistence | Survives a restart |
+| --- | --- | --- | --- |
+| `standalone` | `direct` | `none` | no |
+| `source_managed` | `external` | `none` or `snapshot` | record yes with a data directory; content from the source or the snapshot, then feeder catch-up |
+| `durable` (planned) | `knotrel` | `wal` | yes: every acknowledged mutation |
+
+`GET /v1/info` and the graph resource will report `authority` and
+`persistence` next to `mode`. `POST /v1/graphs` will accept an optional
+`persistence` member: for `source_managed`, `none` or `snapshot`, default
+`snapshot` with `KNOTREL_DATA_DIR` and `none` without; for `durable` only
+`wal`; anything else is 422. `KNOTREL_MODE=durable` makes the default graph
+durable.
+
+**Acknowledgment.** A success response to a mutation of a durable graph means
+the change is synced to disk; it was not visible to any reader before that.
+A crash after the sync and before the response can leave the mutation applied:
+retry it with the same `Idempotency-Key`.
+
+**Mutation idempotency.** `POST /v1/operations` and `POST /v1/batch` on a
+durable graph will accept an optional `Idempotency-Key`. The last 10 000
+distinct keys of each graph are kept, ordered by commit, with no time limit,
+across restarts and checkpoints. Same key and same request: the original
+outcome, nothing applied. Same key, different request: 422
+`idempotency_key_reused`. A key evicted from the window is no longer
+deduplicated.
+
+**Creation idempotency.** For a persisted graph, the `Idempotency-Key` of
+`POST /v1/graphs` is stored in the catalog with the graph's record, for 24
+hours, at most 256 per tenant. A retry of the same request returns 201 with
+the same `GraphId`, also after a crash that lost the first response; after the
+graph's deletion, 404 `graph_not_found` until the key expires. A 257th new key
+while all 256 are still valid answers 409 `idempotency_window_full` before
+anything is written; retries of present keys keep working. Expiry follows the
+wall clock recorded in the catalog: a clock jump forward can end the window
+early. Without a data directory, or for `standalone` graphs, keys keep the 1.3
+in-memory behavior.
+
+**Checkpoints.** Automatic when the log exceeds `KNOTREL_WAL_CHECKPOINT_BYTES`,
+and on demand with `POST /v1/graphs/{graph_id}/snapshots` (role `graph-admin`
+on that graph; `POST /v1/snapshots` for the default graph).
+
+**Planned error codes.**
+
+| Code | Status | When |
+| --- | --- | --- |
+| `durability_failed` | 503 | a log write or sync failed; the graph is failed until recovered from disk and serves nothing meanwhile. The outcome of the request is unknown: retry with the same key after recovery |
+| `authority_mismatch` | 409 | feeder routes on a `durable` graph |
+| `persistence_unavailable` | 409 | creating a `durable` graph without `KNOTREL_DATA_DIR` |
+| `idempotency_window_full` | 409 | `POST /v1/graphs`: the tenant already has 256 valid creation keys |
+| `idempotency_key_reused` | 422 | already defined; extended to mutations of durable graphs |
 
 ## Inspection (opt-in)
 
