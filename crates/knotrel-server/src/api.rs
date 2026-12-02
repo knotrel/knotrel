@@ -210,7 +210,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 58] = [
+    pub(crate) const ALL: [Self; 59] = [
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
