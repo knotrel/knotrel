@@ -1,6 +1,6 @@
 # ADR 0021: backup, restore and storage format upgrade
 
-Status: Proposed on 2026-12-02 (knotrel/knotrel#PR). Scope decisions B1–B8
+Status: Proposed on 2026-12-02 (knotrel/knotrel#260). Scope decisions B1–B8
 are open for the maintainer. Issue:
 [#160](https://github.com/knotrel/knotrel/issues/160).
 
