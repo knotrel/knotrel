@@ -3364,6 +3364,17 @@ impl Service {
         self.run_read_in(kind, false, work).await
     }
 
+    /// [`Service::run_read`] for all-query requests, through the B2 limiter
+    /// when it is configured (tests).
+    #[cfg(test)]
+    async fn run_read_limited<R: Send + 'static>(
+        &self,
+        kind: JobKind,
+        work: impl FnOnce(&GraphState) -> R + Send + 'static,
+    ) -> Result<R, ServiceError> {
+        self.run_read_in(kind, true, work).await
+    }
+
     async fn run_read_in<R: Send + 'static>(
         &self,
         kind: JobKind,
@@ -8792,8 +8803,11 @@ mod query_limiter_tests {
         let waiter = {
             let service = service.clone();
             let ran = Arc::clone(&ran);
-            let work = move |_: &GraphState| ran.store(true, Ordering::SeqCst);
-            tokio::spawn(async move { service.run_read_in(JobKind::Batch, true, work).await })
+            tokio::spawn(async move {
+                service
+                    .run_read_limited(JobKind::Batch, move |_| ran.store(true, Ordering::SeqCst))
+                    .await
+            })
         };
         until(|| telemetry.query_limiter_waiting() == Some(1)).await;
         assert_eq!(service.permits().available_permits(), 4 - 2);
@@ -8960,8 +8974,12 @@ mod per_graph_tests {
             .expect("valid quotas")
     }
 
+    /// A service whose default graph keeps the inspection order, so the
+    /// inspection routes are enabled.
     fn service(config: &crate::ServerConfig) -> Service {
-        Service::with_config(ConnectivityGraph::default(), 8, Lifecycle::ready(), config)
+        let topology = crate::graph::Topology::Plain(ConnectivityGraph::default());
+        let graph = ServiceGraph::from_parts(topology, Some(Default::default()));
+        Service::with_config(graph, 8, Lifecycle::ready(), config)
     }
 
     fn created(service: &Service) -> Target {
@@ -8969,6 +8987,10 @@ mod per_graph_tests {
     }
 
     fn created_with_handle(service: &Service) -> (Target, GraphHandle<GraphState>) {
+        created_in_mode(service, ServerMode::Standalone)
+    }
+
+    fn created_in_mode(service: &Service, mode: ServerMode) -> (Target, GraphHandle<GraphState>) {
         let tenant = knotrel_runtime::TenantId::new("acme").expect("valid tenant");
         let limits = AdmissionLimits::new(8, 1, FEEDER_CONTROL_PERMITS).expect("valid limits");
         let state = GraphState::new(ServiceGraph::from(ConnectivityGraph::default()), 16);
@@ -8976,10 +8998,7 @@ mod per_graph_tests {
             .runtime()
             .create(&tenant, limits, state)
             .expect("quota allows a graph");
-        let target = Target::Graph(Arc::new(ScopedGraph::new(
-            handle.clone(),
-            ServerMode::Standalone,
-        )));
+        let target = Target::Graph(Arc::new(ScopedGraph::new(handle.clone(), mode)));
         (target, handle)
     }
 
@@ -9053,11 +9072,31 @@ mod per_graph_tests {
         assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
         let inspected = crate::api::list_edges_on(&service, &failed, Ok(Vec::new())).await;
         assert_eq!(inspected.status(), axum::http::StatusCode::CONFLICT);
+        let body = to_bytes(inspected.into_body(), 1 << 16).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("graph_unavailable"));
         let default = crate::api::service_error_on(&Target::Default, ServiceError::Unavailable);
         assert_eq!(
             default.status(),
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    /// A job reaching an uninitialized `source_managed` graph is refused by
+    /// the graph's own synchronization state, with its identifier.
+    #[tokio::test]
+    async fn an_uninitialized_source_managed_graph_refuses_jobs_with_its_identifier() {
+        let config = config(8);
+        let service = service(&config);
+        let (target, _) = created_in_mode(&service, ServerMode::SourceManaged);
+        let refused = service.execute(&target, vec![add(1)]).await.unwrap();
+        assert_eq!(refused.metadata.graph_id, target.graph_id());
+        assert!(matches!(
+            refused.outcomes.as_slice(),
+            [Outcome::Error {
+                code: ErrorCode::Uninitialized,
+                ..
+            }]
+        ));
     }
 
     #[tokio::test]
