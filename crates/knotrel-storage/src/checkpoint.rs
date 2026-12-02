@@ -26,14 +26,92 @@
 //! - **Recovery.** Restore the newest checkpoint that verifies, falling back
 //!   to the older retained one, then replay every later record.
 
+use std::io::{Read, Write};
+
 use crate::error::StoreError;
-use crate::image::{ImageSink, ImageSource};
+use crate::format::{ImageLimits, decode_with, encode_with};
+use crate::image::{ImageHeader, ImageSink, ImageSource};
 use crate::store::{PublishReport, SnapshotInfo};
 use crate::wal::{CommitPosition, IdempotencyWindow, retained_floor};
 
 /// The snapshot format version of a checkpoint. Version 1 is the plain
 /// snapshot of 1.3 ([`FORMAT_VERSION`](crate::FORMAT_VERSION)).
 pub const CHECKPOINT_FORMAT_VERSION: u16 = 2;
+
+/// Encodes the image from `source` with `state` as a checkpoint (format
+/// version [`CHECKPOINT_FORMAT_VERSION`]) into `writer`, and returns the
+/// number of bytes written. Deterministic like [`encode`](crate::encode):
+/// the same image and state always give the same bytes.
+///
+/// # Errors
+///
+/// As [`encode`](crate::encode), plus [`StoreError::InvalidImage`] if a
+/// window entry is after `state.position`.
+pub fn encode_checkpoint<W: Write>(
+    state: &CheckpointState,
+    source: &mut dyn ImageSource,
+    writer: W,
+) -> Result<u64, StoreError> {
+    encode_with(source, Some(state), writer)
+}
+
+/// Decodes a snapshot or checkpoint of `file_len` bytes into `sink`, and
+/// returns its header and, for a checkpoint, its [`CheckpointState`]. Reads
+/// format versions 1 (plain snapshots, as written by 1.3) and
+/// [`CHECKPOINT_FORMAT_VERSION`].
+///
+/// The checkpoint section is validated (bounds checked before allocation,
+/// entries in commit order, distinct keys, no entry after the checkpoint
+/// position) before [`ImageSink::begin`], and [`ImageSink::finish`] is called
+/// only after the file checksum verified.
+///
+/// ```
+/// use knotrel_storage::checkpoint::{CheckpointState, decode_checkpoint, encode_checkpoint};
+/// use knotrel_storage::wal::{CommitPosition, IdempotencyWindow, WindowEntry};
+/// use knotrel_storage::{
+///     GraphConfig, GraphIdentity, ImageCollector, ImageLimits, LogicalImage, NodeRecord,
+///     SourceProgress,
+/// };
+///
+/// let identity = GraphIdentity { graph_id: "g_1".into(), ..GraphIdentity::default() };
+/// let config = GraphConfig {
+///     engine: "compact-bfs".into(),
+///     authority: "knotrel".into(),
+///     persistence: "wal".into(),
+///     ..GraphConfig::default()
+/// };
+/// let nodes = [NodeRecord { id: 1, active: true }];
+/// let image = LogicalImage::new(identity, config, SourceProgress::default(), nodes, None)?;
+/// let mut window = IdempotencyWindow::new();
+/// window.insert(WindowEntry {
+///     key: "k".into(),
+///     request_digest: vec![1; 32],
+///     position: CommitPosition::new(7),
+///     outcomes: b"ok".to_vec(),
+/// })?;
+/// let state = CheckpointState { position: CommitPosition::new(9), window };
+/// let mut bytes = Vec::new();
+/// encode_checkpoint(&state, &mut image.source(), &mut bytes)?;
+///
+/// let mut collector = ImageCollector::new();
+/// let (header, restored) =
+///     decode_checkpoint(&bytes[..], bytes.len() as u64, &ImageLimits::default(), &mut collector)?;
+/// assert_eq!(header.identity.graph_id, "g_1");
+/// assert_eq!(restored, Some(state));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+///
+/// As [`decode`](crate::decode).
+pub fn decode_checkpoint<R: Read>(
+    reader: R,
+    file_len: u64,
+    limits: &ImageLimits,
+    sink: &mut dyn ImageSink,
+) -> Result<(ImageHeader, Option<CheckpointState>), StoreError> {
+    decode_with(reader, file_len, limits, sink, &mut |_, _| Ok(()))
+}
 
 /// What a checkpoint adds to a snapshot.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

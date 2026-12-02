@@ -204,6 +204,7 @@ pub knotrel_storage::IoOp::Remove
 pub knotrel_storage::IoOp::Rename
 pub knotrel_storage::IoOp::Sync
 pub knotrel_storage::IoOp::SyncDir
+pub knotrel_storage::IoOp::Truncate
 pub knotrel_storage::IoOp::Write
 pub enum knotrel_storage::Limit
 impl core::clone::Clone for knotrel_storage::Limit
@@ -234,6 +235,7 @@ impl core::marker::UnsafeUnpin for knotrel_storage::LocalStore
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LocalStore
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::LocalStore
 impl knotrel_storage::SnapshotStore for knotrel_storage::LocalStore
+impl knotrel_storage::checkpoint::CheckpointStore for knotrel_storage::LocalStore
 pub fn knotrel_storage::LocalStore::dir(&self) -> &std::path::Path
 pub fn knotrel_storage::LocalStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::LocalStoreOptions) -> core::result::Result<Self, knotrel_storage::StoreError>
 pub fn knotrel_storage::LocalStore::options(&self) -> &knotrel_storage::LocalStoreOptions
@@ -557,6 +559,7 @@ pub knotrel_storage::catalog::CreationEntry::key: alloc::string::String
 pub knotrel_storage::catalog::CreationEntry::request_digest: alloc::vec::Vec<u8>
 pub knotrel_storage::catalog::CreationEntry::tenant_id: core::option::Option<alloc::string::String>
 pub fn knotrel_storage::catalog::CreationEntry::validate(&self) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
+pub const knotrel_storage::catalog::DEFAULT_MAX_CATALOG_GRAPHS: u64 = 10_000u64
 pub enum knotrel_storage::catalog::GraphLifecycle
 impl core::clone::Clone for knotrel_storage::catalog::GraphLifecycle
 impl core::clone::TrivialClone for knotrel_storage::catalog::GraphLifecycle
@@ -576,6 +579,37 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::Graph
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::GraphLifecycle
 pub knotrel_storage::catalog::GraphLifecycle::Active
 pub knotrel_storage::catalog::GraphLifecycle::Deleting
+pub struct knotrel_storage::catalog::LocalCatalogOptions
+impl core::clone::Clone for knotrel_storage::catalog::LocalCatalogOptions
+impl core::clone::TrivialClone for knotrel_storage::catalog::LocalCatalogOptions
+impl core::cmp::Eq for knotrel_storage::catalog::LocalCatalogOptions
+impl core::cmp::PartialEq for knotrel_storage::catalog::LocalCatalogOptions
+impl core::default::Default for knotrel_storage::catalog::LocalCatalogOptions
+impl core::fmt::Debug for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Copy for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Freeze for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Send for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Sync for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::Unpin for knotrel_storage::catalog::LocalCatalogOptions
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::LocalCatalogOptions
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::LocalCatalogOptions
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogOptions
+pub knotrel_storage::catalog::LocalCatalogOptions::max_graphs: u64
+pub struct knotrel_storage::catalog::LocalCatalogStore { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::catalog::LocalCatalogStore
+impl !core::marker::Freeze for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::Send for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::Sync for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::Unpin for knotrel_storage::catalog::LocalCatalogStore
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::LocalCatalogStore
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::LocalCatalogStore
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogStore
+impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::LocalCatalogStore
+pub fn knotrel_storage::catalog::LocalCatalogStore::dir(&self) -> &std::path::Path
+pub fn knotrel_storage::catalog::LocalCatalogStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::catalog::LocalCatalogOptions) -> core::result::Result<Self, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::LocalCatalogStore::options(&self) -> &knotrel_storage::catalog::LocalCatalogOptions
+pub const knotrel_storage::catalog::MAX_CATALOG_BYTES: u64 = 67_108_864u64
 pub const knotrel_storage::catalog::MAX_CREATION_ENTRIES_PER_TENANT: usize = 256usize
 pub const knotrel_storage::catalog::MAX_CREATION_KEY_BYTES: usize = 256usize
 pub struct knotrel_storage::catalog::MemoryCatalogStore { /* private fields */ }
@@ -592,6 +626,8 @@ impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::Memory
 pub fn knotrel_storage::catalog::MemoryCatalogStore::fail_next_publish(&self, kind: core::io::error::ErrorKind)
 pub fn knotrel_storage::catalog::MemoryCatalogStore::new() -> Self
 pub fn knotrel_storage::catalog::MemoryCatalogStore::publications(&self) -> u64
+pub fn knotrel_storage::catalog::decode_catalog(bytes: &[u8], max_graphs: u64) -> core::result::Result<knotrel_storage::catalog::Catalog, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::encode_catalog(catalog: &knotrel_storage::catalog::Catalog) -> alloc::vec::Vec<u8>
 pub mod knotrel_storage::checkpoint
 pub const knotrel_storage::checkpoint::CHECKPOINT_FORMAT_VERSION: u16 = 2u16
 pub struct knotrel_storage::checkpoint::CheckpointInfo
@@ -631,6 +667,8 @@ pub fn knotrel_storage::checkpoint::CheckpointStore::checkpoints(&self) -> core:
 pub fn knotrel_storage::checkpoint::CheckpointStore::publish_checkpoint(&self, state: &knotrel_storage::checkpoint::CheckpointState, source: &mut dyn knotrel_storage::ImageSource) -> core::result::Result<knotrel_storage::PublishReport, knotrel_storage::StoreError>
 pub fn knotrel_storage::checkpoint::CheckpointStore::restore_checkpoint(&self, info: &knotrel_storage::checkpoint::CheckpointInfo, expected_graph_id: &str, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<knotrel_storage::wal::IdempotencyWindow, knotrel_storage::StoreError>
 pub fn knotrel_storage::checkpoint::CheckpointStore::retained_floor(&self) -> core::result::Result<core::option::Option<knotrel_storage::wal::CommitPosition>, knotrel_storage::StoreError>
+pub fn knotrel_storage::checkpoint::decode_checkpoint<R: alloc::io::read::Read>(reader: R, file_len: u64, limits: &knotrel_storage::ImageLimits, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<(knotrel_storage::ImageHeader, core::option::Option<knotrel_storage::checkpoint::CheckpointState>), knotrel_storage::StoreError>
+pub fn knotrel_storage::checkpoint::encode_checkpoint<W: core::io::write::Write>(state: &knotrel_storage::checkpoint::CheckpointState, source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
 pub fn knotrel_storage::decode<R: alloc::io::read::Read>(reader: R, file_len: u64, limits: &knotrel_storage::ImageLimits, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<knotrel_storage::ImageHeader, knotrel_storage::StoreError>
 pub fn knotrel_storage::encode<W: core::io::write::Write>(source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
 pub mod knotrel_storage::wal
@@ -657,6 +695,8 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::CommitPositi
 pub const knotrel_storage::wal::CommitPosition::ZERO: Self
 pub const fn knotrel_storage::wal::CommitPosition::get(self) -> u64
 pub const fn knotrel_storage::wal::CommitPosition::new(state_version: u64) -> Self
+pub const knotrel_storage::wal::DEFAULT_MAX_RECORD_BYTES: u32 = 67_108_864u32
+pub const knotrel_storage::wal::DEFAULT_SEGMENT_BYTES: u64 = 67_108_864u64
 pub struct knotrel_storage::wal::HoldId(_);
 impl core::clone::Clone for knotrel_storage::wal::HoldId
 impl core::clone::TrivialClone for knotrel_storage::wal::HoldId
@@ -738,6 +778,40 @@ pub fn knotrel_storage::wal::IdempotencyWindow::lookup(&self, key: &str, request
 pub fn knotrel_storage::wal::IdempotencyWindow::new() -> Self
 pub fn knotrel_storage::wal::IdempotencyWindow::observe(&mut self, record: &knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_storage::wal::WalError>
 pub fn knotrel_storage::wal::IdempotencyWindow::with_capacity(capacity: usize) -> Self
+pub struct knotrel_storage::wal::LocalLogOptions
+impl core::clone::Clone for knotrel_storage::wal::LocalLogOptions
+impl core::clone::TrivialClone for knotrel_storage::wal::LocalLogOptions
+impl core::cmp::Eq for knotrel_storage::wal::LocalLogOptions
+impl core::cmp::PartialEq for knotrel_storage::wal::LocalLogOptions
+impl core::default::Default for knotrel_storage::wal::LocalLogOptions
+impl core::fmt::Debug for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Copy for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Freeze for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Send for knotrel_storage::wal::LocalLogOptions
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Sync for knotrel_storage::wal::LocalLogOptions
+impl core::marker::Unpin for knotrel_storage::wal::LocalLogOptions
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::LocalLogOptions
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LocalLogOptions
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LocalLogOptions
+pub knotrel_storage::wal::LocalLogOptions::max_record_bytes: u32
+pub knotrel_storage::wal::LocalLogOptions::segment_bytes: u64
+pub struct knotrel_storage::wal::LocalLogStore { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::wal::LocalLogStore
+impl !core::marker::Freeze for knotrel_storage::wal::LocalLogStore
+impl core::marker::Send for knotrel_storage::wal::LocalLogStore
+impl core::marker::Sync for knotrel_storage::wal::LocalLogStore
+impl core::marker::Unpin for knotrel_storage::wal::LocalLogStore
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::LocalLogStore
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LocalLogStore
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LocalLogStore
+impl knotrel_storage::wal::LogStore for knotrel_storage::wal::LocalLogStore
+pub fn knotrel_storage::wal::LocalLogStore::create(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, base: knotrel_storage::wal::CommitPosition, options: knotrel_storage::wal::LocalLogOptions) -> core::result::Result<Self, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LocalLogStore::dir(&self) -> &std::path::Path
+pub fn knotrel_storage::wal::LocalLogStore::is_failed(&self) -> bool
+pub fn knotrel_storage::wal::LocalLogStore::open(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::wal::LocalLogOptions) -> core::result::Result<(Self, knotrel_storage::wal::RecoveryReport), knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LocalLogStore::options(&self) -> &knotrel_storage::wal::LocalLogOptions
+pub fn knotrel_storage::wal::LocalLogStore::segment_path(&self, segment: &knotrel_storage::wal::SegmentInfo) -> std::path::PathBuf
 pub struct knotrel_storage::wal::LogRecord
 impl core::clone::Clone for knotrel_storage::wal::LogRecord
 impl core::cmp::Eq for knotrel_storage::wal::LogRecord
@@ -791,6 +865,27 @@ pub fn knotrel_storage::wal::MemoryLogStore::fail_next_sync(&self, kind: core::i
 pub fn knotrel_storage::wal::MemoryLogStore::is_failed(&self) -> bool
 pub fn knotrel_storage::wal::MemoryLogStore::new(graph_id: &str, base: knotrel_storage::wal::CommitPosition, records_per_segment: usize) -> Self
 pub const knotrel_storage::wal::RETAINED_CHECKPOINTS: usize = 2usize
+pub struct knotrel_storage::wal::RecoveryReport
+impl core::clone::Clone for knotrel_storage::wal::RecoveryReport
+impl core::clone::TrivialClone for knotrel_storage::wal::RecoveryReport
+impl core::cmp::Eq for knotrel_storage::wal::RecoveryReport
+impl core::cmp::PartialEq for knotrel_storage::wal::RecoveryReport
+impl core::fmt::Debug for knotrel_storage::wal::RecoveryReport
+impl core::marker::Copy for knotrel_storage::wal::RecoveryReport
+impl core::marker::Freeze for knotrel_storage::wal::RecoveryReport
+impl core::marker::Send for knotrel_storage::wal::RecoveryReport
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::RecoveryReport
+impl core::marker::Sync for knotrel_storage::wal::RecoveryReport
+impl core::marker::Unpin for knotrel_storage::wal::RecoveryReport
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::RecoveryReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::RecoveryReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::RecoveryReport
+pub knotrel_storage::wal::RecoveryReport::first: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::RecoveryReport::last: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::RecoveryReport::records: u64
+pub knotrel_storage::wal::RecoveryReport::segments: usize
+pub knotrel_storage::wal::RecoveryReport::truncated_bytes: u64
+pub const knotrel_storage::wal::SEGMENT_FORMAT_VERSION: u16 = 1u16
 pub struct knotrel_storage::wal::SegmentInfo
 impl core::clone::Clone for knotrel_storage::wal::SegmentInfo
 impl core::clone::TrivialClone for knotrel_storage::wal::SegmentInfo

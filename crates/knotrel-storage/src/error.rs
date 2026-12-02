@@ -129,6 +129,8 @@ pub enum IoOp {
     Read,
     /// Removing a file.
     Remove,
+    /// Truncating a file (the torn tail of a log segment).
+    Truncate,
 }
 
 impl fmt::Display for IoOp {
@@ -145,6 +147,7 @@ impl fmt::Display for IoOp {
             Self::Open => "open",
             Self::Read => "read",
             Self::Remove => "remove",
+            Self::Truncate => "truncate",
         })
     }
 }
@@ -290,6 +293,7 @@ mod tests {
             IoOp::Open,
             IoOp::Read,
             IoOp::Remove,
+            IoOp::Truncate,
         ]
         .map(|op| StoreError::Io {
             op,

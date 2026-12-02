@@ -2267,7 +2267,9 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::Stor
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
 # knotrel-storage durable storage contracts (Experimental, v1.4.0 planned, #158)
+internal     impl !core::marker::Freeze for knotrel_storage::catalog::LocalCatalogStore
 internal     impl !core::marker::Freeze for knotrel_storage::catalog::MemoryCatalogStore
+internal     impl !core::marker::Freeze for knotrel_storage::wal::LocalLogStore
 internal     impl !core::marker::Freeze for knotrel_storage::wal::MemoryLogStore
 experimental impl core::clone::Clone for knotrel_storage::catalog::Catalog
 experimental impl core::clone::Clone for knotrel_storage::catalog::CatalogError
@@ -2275,6 +2277,7 @@ experimental impl core::clone::Clone for knotrel_storage::catalog::CatalogGraph
 experimental impl core::clone::Clone for knotrel_storage::catalog::CreationDecision
 experimental impl core::clone::Clone for knotrel_storage::catalog::CreationEntry
 experimental impl core::clone::Clone for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::clone::Clone for knotrel_storage::catalog::LocalCatalogOptions
 experimental impl core::clone::Clone for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::clone::Clone for knotrel_storage::checkpoint::CheckpointState
 experimental impl core::clone::Clone for knotrel_storage::wal::CommitPosition
@@ -2282,14 +2285,19 @@ experimental impl core::clone::Clone for knotrel_storage::wal::HoldId
 experimental impl core::clone::Clone for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::clone::Clone for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::clone::Clone for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::clone::Clone for knotrel_storage::wal::LocalLogOptions
 experimental impl core::clone::Clone for knotrel_storage::wal::LogRecord
+experimental impl core::clone::Clone for knotrel_storage::wal::RecoveryReport
 experimental impl core::clone::Clone for knotrel_storage::wal::SegmentInfo
 experimental impl core::clone::Clone for knotrel_storage::wal::WalError
 experimental impl core::clone::Clone for knotrel_storage::wal::WindowEntry
 internal     impl core::clone::TrivialClone for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::clone::TrivialClone for knotrel_storage::catalog::LocalCatalogOptions
 internal     impl core::clone::TrivialClone for knotrel_storage::wal::CommitPosition
 internal     impl core::clone::TrivialClone for knotrel_storage::wal::HoldId
 internal     impl core::clone::TrivialClone for knotrel_storage::wal::IdempotencyLookup<'a>
+internal     impl core::clone::TrivialClone for knotrel_storage::wal::LocalLogOptions
+internal     impl core::clone::TrivialClone for knotrel_storage::wal::RecoveryReport
 internal     impl core::clone::TrivialClone for knotrel_storage::wal::SegmentInfo
 experimental impl core::cmp::Eq for knotrel_storage::catalog::Catalog
 experimental impl core::cmp::Eq for knotrel_storage::catalog::CatalogError
@@ -2297,6 +2305,7 @@ experimental impl core::cmp::Eq for knotrel_storage::catalog::CatalogGraph
 experimental impl core::cmp::Eq for knotrel_storage::catalog::CreationDecision
 experimental impl core::cmp::Eq for knotrel_storage::catalog::CreationEntry
 experimental impl core::cmp::Eq for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::cmp::Eq for knotrel_storage::catalog::LocalCatalogOptions
 experimental impl core::cmp::Eq for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::cmp::Eq for knotrel_storage::checkpoint::CheckpointState
 experimental impl core::cmp::Eq for knotrel_storage::wal::CommitPosition
@@ -2304,7 +2313,9 @@ experimental impl core::cmp::Eq for knotrel_storage::wal::HoldId
 experimental impl core::cmp::Eq for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::cmp::Eq for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::cmp::Eq for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::cmp::Eq for knotrel_storage::wal::LocalLogOptions
 experimental impl core::cmp::Eq for knotrel_storage::wal::LogRecord
+experimental impl core::cmp::Eq for knotrel_storage::wal::RecoveryReport
 experimental impl core::cmp::Eq for knotrel_storage::wal::SegmentInfo
 experimental impl core::cmp::Eq for knotrel_storage::wal::WalError
 experimental impl core::cmp::Eq for knotrel_storage::wal::WindowEntry
@@ -2316,6 +2327,7 @@ experimental impl core::cmp::PartialEq for knotrel_storage::catalog::CatalogGrap
 experimental impl core::cmp::PartialEq for knotrel_storage::catalog::CreationDecision
 experimental impl core::cmp::PartialEq for knotrel_storage::catalog::CreationEntry
 experimental impl core::cmp::PartialEq for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::LocalCatalogOptions
 experimental impl core::cmp::PartialEq for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::cmp::PartialEq for knotrel_storage::checkpoint::CheckpointState
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::CommitPosition
@@ -2323,7 +2335,9 @@ experimental impl core::cmp::PartialEq for knotrel_storage::wal::HoldId
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::LocalLogOptions
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::LogRecord
+experimental impl core::cmp::PartialEq for knotrel_storage::wal::RecoveryReport
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::SegmentInfo
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::WalError
 experimental impl core::cmp::PartialEq for knotrel_storage::wal::WindowEntry
@@ -2333,10 +2347,12 @@ experimental impl core::default::Default for knotrel_storage::catalog::Catalog
 experimental impl core::default::Default for knotrel_storage::catalog::CatalogGraph
 experimental impl core::default::Default for knotrel_storage::catalog::CreationEntry
 experimental impl core::default::Default for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::default::Default for knotrel_storage::catalog::LocalCatalogOptions
 experimental impl core::default::Default for knotrel_storage::catalog::MemoryCatalogStore
 experimental impl core::default::Default for knotrel_storage::checkpoint::CheckpointState
 experimental impl core::default::Default for knotrel_storage::wal::CommitPosition
 experimental impl core::default::Default for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::default::Default for knotrel_storage::wal::LocalLogOptions
 experimental impl core::error::Error for knotrel_storage::catalog::CatalogError
 experimental impl core::error::Error for knotrel_storage::wal::WalError
 experimental impl core::fmt::Debug for knotrel_storage::catalog::Catalog
@@ -2345,6 +2361,8 @@ experimental impl core::fmt::Debug for knotrel_storage::catalog::CatalogGraph
 experimental impl core::fmt::Debug for knotrel_storage::catalog::CreationDecision
 experimental impl core::fmt::Debug for knotrel_storage::catalog::CreationEntry
 experimental impl core::fmt::Debug for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::fmt::Debug for knotrel_storage::catalog::LocalCatalogOptions
+experimental impl core::fmt::Debug for knotrel_storage::catalog::LocalCatalogStore
 experimental impl core::fmt::Debug for knotrel_storage::catalog::MemoryCatalogStore
 experimental impl core::fmt::Debug for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::fmt::Debug for knotrel_storage::checkpoint::CheckpointState
@@ -2353,8 +2371,11 @@ experimental impl core::fmt::Debug for knotrel_storage::wal::HoldId
 experimental impl core::fmt::Debug for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::fmt::Debug for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::fmt::Debug for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::fmt::Debug for knotrel_storage::wal::LocalLogOptions
+experimental impl core::fmt::Debug for knotrel_storage::wal::LocalLogStore
 experimental impl core::fmt::Debug for knotrel_storage::wal::LogRecord
 experimental impl core::fmt::Debug for knotrel_storage::wal::MemoryLogStore
+experimental impl core::fmt::Debug for knotrel_storage::wal::RecoveryReport
 experimental impl core::fmt::Debug for knotrel_storage::wal::SegmentInfo
 experimental impl core::fmt::Debug for knotrel_storage::wal::WalError
 experimental impl core::fmt::Debug for knotrel_storage::wal::WindowEntry
@@ -2371,9 +2392,12 @@ experimental impl core::hash::Hash for knotrel_storage::wal::LogRecord
 experimental impl core::hash::Hash for knotrel_storage::wal::SegmentInfo
 experimental impl core::hash::Hash for knotrel_storage::wal::WindowEntry
 experimental impl core::marker::Copy for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Copy for knotrel_storage::catalog::LocalCatalogOptions
 experimental impl core::marker::Copy for knotrel_storage::wal::CommitPosition
 experimental impl core::marker::Copy for knotrel_storage::wal::HoldId
 experimental impl core::marker::Copy for knotrel_storage::wal::IdempotencyLookup<'a>
+experimental impl core::marker::Copy for knotrel_storage::wal::LocalLogOptions
+experimental impl core::marker::Copy for knotrel_storage::wal::RecoveryReport
 experimental impl core::marker::Copy for knotrel_storage::wal::SegmentInfo
 internal     impl core::marker::Freeze for knotrel_storage::catalog::Catalog
 internal     impl core::marker::Freeze for knotrel_storage::catalog::CatalogError
@@ -2381,6 +2405,7 @@ internal     impl core::marker::Freeze for knotrel_storage::catalog::CatalogGrap
 internal     impl core::marker::Freeze for knotrel_storage::catalog::CreationDecision
 internal     impl core::marker::Freeze for knotrel_storage::catalog::CreationEntry
 internal     impl core::marker::Freeze for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::marker::Freeze for knotrel_storage::catalog::LocalCatalogOptions
 internal     impl core::marker::Freeze for knotrel_storage::checkpoint::CheckpointInfo
 internal     impl core::marker::Freeze for knotrel_storage::checkpoint::CheckpointState
 internal     impl core::marker::Freeze for knotrel_storage::wal::CommitPosition
@@ -2388,7 +2413,9 @@ internal     impl core::marker::Freeze for knotrel_storage::wal::HoldId
 internal     impl core::marker::Freeze for knotrel_storage::wal::IdempotencyLookup<'a>
 internal     impl core::marker::Freeze for knotrel_storage::wal::IdempotencyStamp
 internal     impl core::marker::Freeze for knotrel_storage::wal::IdempotencyWindow
+internal     impl core::marker::Freeze for knotrel_storage::wal::LocalLogOptions
 internal     impl core::marker::Freeze for knotrel_storage::wal::LogRecord
+internal     impl core::marker::Freeze for knotrel_storage::wal::RecoveryReport
 internal     impl core::marker::Freeze for knotrel_storage::wal::SegmentInfo
 internal     impl core::marker::Freeze for knotrel_storage::wal::WalError
 internal     impl core::marker::Freeze for knotrel_storage::wal::WindowEntry
@@ -2398,6 +2425,8 @@ experimental impl core::marker::Send for knotrel_storage::catalog::CatalogGraph
 experimental impl core::marker::Send for knotrel_storage::catalog::CreationDecision
 experimental impl core::marker::Send for knotrel_storage::catalog::CreationEntry
 experimental impl core::marker::Send for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Send for knotrel_storage::catalog::LocalCatalogOptions
+experimental impl core::marker::Send for knotrel_storage::catalog::LocalCatalogStore
 experimental impl core::marker::Send for knotrel_storage::catalog::MemoryCatalogStore
 experimental impl core::marker::Send for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::marker::Send for knotrel_storage::checkpoint::CheckpointState
@@ -2406,8 +2435,11 @@ experimental impl core::marker::Send for knotrel_storage::wal::HoldId
 experimental impl core::marker::Send for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::marker::Send for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::marker::Send for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::marker::Send for knotrel_storage::wal::LocalLogOptions
+experimental impl core::marker::Send for knotrel_storage::wal::LocalLogStore
 experimental impl core::marker::Send for knotrel_storage::wal::LogRecord
 experimental impl core::marker::Send for knotrel_storage::wal::MemoryLogStore
+experimental impl core::marker::Send for knotrel_storage::wal::RecoveryReport
 experimental impl core::marker::Send for knotrel_storage::wal::SegmentInfo
 experimental impl core::marker::Send for knotrel_storage::wal::WalError
 experimental impl core::marker::Send for knotrel_storage::wal::WindowEntry
@@ -2417,6 +2449,7 @@ internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CreationDecision
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::CreationEntry
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::catalog::LocalCatalogOptions
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::checkpoint::CheckpointInfo
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::checkpoint::CheckpointState
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::CommitPosition
@@ -2424,7 +2457,9 @@ internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::Ho
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyLookup<'a>
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyStamp
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::IdempotencyWindow
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::LocalLogOptions
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::LogRecord
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::RecoveryReport
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::SegmentInfo
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::WalError
 internal     impl core::marker::StructuralPartialEq for knotrel_storage::wal::WindowEntry
@@ -2434,6 +2469,8 @@ experimental impl core::marker::Sync for knotrel_storage::catalog::CatalogGraph
 experimental impl core::marker::Sync for knotrel_storage::catalog::CreationDecision
 experimental impl core::marker::Sync for knotrel_storage::catalog::CreationEntry
 experimental impl core::marker::Sync for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Sync for knotrel_storage::catalog::LocalCatalogOptions
+experimental impl core::marker::Sync for knotrel_storage::catalog::LocalCatalogStore
 experimental impl core::marker::Sync for knotrel_storage::catalog::MemoryCatalogStore
 experimental impl core::marker::Sync for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::marker::Sync for knotrel_storage::checkpoint::CheckpointState
@@ -2442,8 +2479,11 @@ experimental impl core::marker::Sync for knotrel_storage::wal::HoldId
 experimental impl core::marker::Sync for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::marker::Sync for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::marker::Sync for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::marker::Sync for knotrel_storage::wal::LocalLogOptions
+experimental impl core::marker::Sync for knotrel_storage::wal::LocalLogStore
 experimental impl core::marker::Sync for knotrel_storage::wal::LogRecord
 experimental impl core::marker::Sync for knotrel_storage::wal::MemoryLogStore
+experimental impl core::marker::Sync for knotrel_storage::wal::RecoveryReport
 experimental impl core::marker::Sync for knotrel_storage::wal::SegmentInfo
 experimental impl core::marker::Sync for knotrel_storage::wal::WalError
 experimental impl core::marker::Sync for knotrel_storage::wal::WindowEntry
@@ -2453,6 +2493,8 @@ experimental impl core::marker::Unpin for knotrel_storage::catalog::CatalogGraph
 experimental impl core::marker::Unpin for knotrel_storage::catalog::CreationDecision
 experimental impl core::marker::Unpin for knotrel_storage::catalog::CreationEntry
 experimental impl core::marker::Unpin for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::marker::Unpin for knotrel_storage::catalog::LocalCatalogOptions
+experimental impl core::marker::Unpin for knotrel_storage::catalog::LocalCatalogStore
 experimental impl core::marker::Unpin for knotrel_storage::catalog::MemoryCatalogStore
 experimental impl core::marker::Unpin for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::marker::Unpin for knotrel_storage::checkpoint::CheckpointState
@@ -2461,8 +2503,11 @@ experimental impl core::marker::Unpin for knotrel_storage::wal::HoldId
 experimental impl core::marker::Unpin for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::marker::Unpin for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::marker::Unpin for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::marker::Unpin for knotrel_storage::wal::LocalLogOptions
+experimental impl core::marker::Unpin for knotrel_storage::wal::LocalLogStore
 experimental impl core::marker::Unpin for knotrel_storage::wal::LogRecord
 experimental impl core::marker::Unpin for knotrel_storage::wal::MemoryLogStore
+experimental impl core::marker::Unpin for knotrel_storage::wal::RecoveryReport
 experimental impl core::marker::Unpin for knotrel_storage::wal::SegmentInfo
 experimental impl core::marker::Unpin for knotrel_storage::wal::WalError
 experimental impl core::marker::Unpin for knotrel_storage::wal::WindowEntry
@@ -2472,6 +2517,8 @@ internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::Catalo
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CreationDecision
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CreationEntry
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::GraphLifecycle
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::LocalCatalogOptions
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::LocalCatalogStore
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::catalog::MemoryCatalogStore
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::checkpoint::CheckpointInfo
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::checkpoint::CheckpointState
@@ -2480,8 +2527,11 @@ internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::HoldId
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyLookup<'a>
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyStamp
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyWindow
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::LocalLogOptions
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::LocalLogStore
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::LogRecord
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::MemoryLogStore
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::RecoveryReport
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::SegmentInfo
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::WalError
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::wal::WindowEntry
@@ -2491,6 +2541,8 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::c
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CreationDecision
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CreationEntry
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::LocalCatalogOptions
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::LocalCatalogStore
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::MemoryCatalogStore
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::checkpoint::CheckpointState
@@ -2499,8 +2551,11 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::w
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LocalLogOptions
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LocalLogStore
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LogRecord
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::MemoryLogStore
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::RecoveryReport
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::SegmentInfo
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::WalError
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::WindowEntry
@@ -2510,6 +2565,8 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::cata
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CreationDecision
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CreationEntry
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::GraphLifecycle
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogOptions
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogStore
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::MemoryCatalogStore
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::checkpoint::CheckpointInfo
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::checkpoint::CheckpointState
@@ -2518,14 +2575,21 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal:
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyLookup<'a>
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyStamp
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyWindow
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LocalLogOptions
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LocalLogStore
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LogRecord
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::MemoryLogStore
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::RecoveryReport
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::SegmentInfo
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::WalError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::WindowEntry
+experimental impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::LocalCatalogStore
 experimental impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::MemoryCatalogStore
+experimental impl knotrel_storage::checkpoint::CheckpointStore for knotrel_storage::LocalStore
+experimental impl knotrel_storage::wal::LogStore for knotrel_storage::wal::LocalLogStore
 experimental impl knotrel_storage::wal::LogStore for knotrel_storage::wal::MemoryLogStore
 experimental knotrel_storage::CorruptKind::PositionGap
+experimental knotrel_storage::IoOp::Truncate
 experimental knotrel_storage::StoreError::GraphMismatch
 experimental knotrel_storage::StoreError::GraphMismatch::expected
 experimental knotrel_storage::StoreError::GraphMismatch::found
@@ -2604,15 +2668,25 @@ experimental knotrel_storage::catalog::CreationEntry::key
 experimental knotrel_storage::catalog::CreationEntry::request_digest
 experimental knotrel_storage::catalog::CreationEntry::tenant_id
 experimental knotrel_storage::catalog::CreationEntry::validate
+experimental knotrel_storage::catalog::DEFAULT_MAX_CATALOG_GRAPHS
 experimental knotrel_storage::catalog::GraphLifecycle
 experimental knotrel_storage::catalog::GraphLifecycle::Active
 experimental knotrel_storage::catalog::GraphLifecycle::Deleting
+experimental knotrel_storage::catalog::LocalCatalogOptions
+experimental knotrel_storage::catalog::LocalCatalogOptions::max_graphs
+experimental knotrel_storage::catalog::LocalCatalogStore
+experimental knotrel_storage::catalog::LocalCatalogStore::dir
+experimental knotrel_storage::catalog::LocalCatalogStore::open
+experimental knotrel_storage::catalog::LocalCatalogStore::options
+experimental knotrel_storage::catalog::MAX_CATALOG_BYTES
 experimental knotrel_storage::catalog::MAX_CREATION_ENTRIES_PER_TENANT
 experimental knotrel_storage::catalog::MAX_CREATION_KEY_BYTES
 experimental knotrel_storage::catalog::MemoryCatalogStore
 experimental knotrel_storage::catalog::MemoryCatalogStore::fail_next_publish
 experimental knotrel_storage::catalog::MemoryCatalogStore::new
 experimental knotrel_storage::catalog::MemoryCatalogStore::publications
+experimental knotrel_storage::catalog::decode_catalog
+experimental knotrel_storage::catalog::encode_catalog
 experimental knotrel_storage::checkpoint
 experimental knotrel_storage::checkpoint::CHECKPOINT_FORMAT_VERSION
 experimental knotrel_storage::checkpoint::CheckpointInfo
@@ -2627,11 +2701,15 @@ experimental knotrel_storage::checkpoint::CheckpointStore::checkpoints
 experimental knotrel_storage::checkpoint::CheckpointStore::publish_checkpoint
 experimental knotrel_storage::checkpoint::CheckpointStore::restore_checkpoint
 experimental knotrel_storage::checkpoint::CheckpointStore::retained_floor
+experimental knotrel_storage::checkpoint::decode_checkpoint
+experimental knotrel_storage::checkpoint::encode_checkpoint
 experimental knotrel_storage::wal
 experimental knotrel_storage::wal::CommitPosition
 experimental knotrel_storage::wal::CommitPosition::ZERO
 experimental knotrel_storage::wal::CommitPosition::get
 experimental knotrel_storage::wal::CommitPosition::new
+experimental knotrel_storage::wal::DEFAULT_MAX_RECORD_BYTES
+experimental knotrel_storage::wal::DEFAULT_SEGMENT_BYTES
 experimental knotrel_storage::wal::HoldId
 experimental knotrel_storage::wal::HoldId::get
 experimental knotrel_storage::wal::HoldId::new
@@ -2656,6 +2734,16 @@ experimental knotrel_storage::wal::IdempotencyWindow::lookup
 experimental knotrel_storage::wal::IdempotencyWindow::new
 experimental knotrel_storage::wal::IdempotencyWindow::observe
 experimental knotrel_storage::wal::IdempotencyWindow::with_capacity
+experimental knotrel_storage::wal::LocalLogOptions
+experimental knotrel_storage::wal::LocalLogOptions::max_record_bytes
+experimental knotrel_storage::wal::LocalLogOptions::segment_bytes
+experimental knotrel_storage::wal::LocalLogStore
+experimental knotrel_storage::wal::LocalLogStore::create
+experimental knotrel_storage::wal::LocalLogStore::dir
+experimental knotrel_storage::wal::LocalLogStore::is_failed
+experimental knotrel_storage::wal::LocalLogStore::open
+experimental knotrel_storage::wal::LocalLogStore::options
+experimental knotrel_storage::wal::LocalLogStore::segment_path
 experimental knotrel_storage::wal::LogRecord
 experimental knotrel_storage::wal::LogRecord::after
 experimental knotrel_storage::wal::LogRecord::before
@@ -2687,6 +2775,13 @@ experimental knotrel_storage::wal::MemoryLogStore::fail_next_sync
 experimental knotrel_storage::wal::MemoryLogStore::is_failed
 experimental knotrel_storage::wal::MemoryLogStore::new
 experimental knotrel_storage::wal::RETAINED_CHECKPOINTS
+experimental knotrel_storage::wal::RecoveryReport
+experimental knotrel_storage::wal::RecoveryReport::first
+experimental knotrel_storage::wal::RecoveryReport::last
+experimental knotrel_storage::wal::RecoveryReport::records
+experimental knotrel_storage::wal::RecoveryReport::segments
+experimental knotrel_storage::wal::RecoveryReport::truncated_bytes
+experimental knotrel_storage::wal::SEGMENT_FORMAT_VERSION
 experimental knotrel_storage::wal::SegmentInfo
 experimental knotrel_storage::wal::SegmentInfo::active
 experimental knotrel_storage::wal::SegmentInfo::base

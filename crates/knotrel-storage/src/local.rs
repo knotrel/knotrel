@@ -1,17 +1,18 @@
 //! Local filesystem store.
 
-use std::fmt;
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufWriter};
 use std::num::NonZeroUsize;
-use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+use crate::checkpoint::{CheckpointInfo, CheckpointState, CheckpointStore};
 use crate::error::{ImageError, IoOp, StoreError};
-use crate::format::{ImageLimits, VerifySink, decode, encode};
+use crate::format::{ImageLimits, PreCheck, VerifySink, decode_with, encode_with};
+use crate::fsio::{Fs, RealFs};
 use crate::image::{EdgeRecord, ImageHeader, ImageSink, ImageSource, NodeRecord};
 use crate::store::{PublishReport, SnapshotId, SnapshotInfo, SnapshotStore};
+use crate::wal::IdempotencyWindow;
 
 /// Default number of verified snapshots kept by retention: the newest one and
 /// one earlier known-good snapshot.
@@ -47,85 +48,6 @@ impl Default for LocalStoreOptions {
             keep: DEFAULT_KEEP,
             limits: ImageLimits::default(),
         }
-    }
-}
-
-/// A file being written by a publication.
-pub(crate) trait WriteFile: Write + Send {
-    /// Flushes the file's data and metadata to stable storage.
-    fn sync(&mut self) -> io::Result<()>;
-}
-
-/// The file-system operations of a [`LocalStore`], injectable for fault
-/// tests. Lock and directory creation use `std::fs` directly.
-pub(crate) trait Fs: Send + Sync + UnwindSafe + RefUnwindSafe + fmt::Debug {
-    /// Creates a new file for writing; fails if it exists.
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>>;
-    /// Opens a file for reading and returns it with its length.
-    fn open(&self, path: &Path) -> io::Result<(Box<dyn Read + Send>, u64)>;
-    /// Renames `from` to `to`.
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
-    /// Flushes the directory's entries to stable storage.
-    fn sync_dir(&self, dir: &Path) -> io::Result<()>;
-    /// Removes a file.
-    fn remove(&self, path: &Path) -> io::Result<()>;
-    /// The names of the directory's entries that are valid UTF-8.
-    fn list(&self, dir: &Path) -> io::Result<Vec<String>>;
-}
-
-/// The real file system.
-#[derive(Debug, Default)]
-pub(crate) struct RealFs;
-
-impl WriteFile for File {
-    fn sync(&mut self) -> io::Result<()> {
-        // On Apple platforms std uses F_FULLFSYNC, which also flushes the
-        // drive cache.
-        self.sync_all()
-    }
-}
-
-impl Fs for RealFs {
-    fn create_new(&self, path: &Path) -> io::Result<Box<dyn WriteFile>> {
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        Ok(Box::new(file))
-    }
-
-    fn open(&self, path: &Path) -> io::Result<(Box<dyn Read + Send>, u64)> {
-        let file = File::open(path)?;
-        let len = file.metadata()?.len();
-        Ok((Box::new(BufReader::with_capacity(WRITE_BUFFER, file)), len))
-    }
-
-    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        fs::rename(from, to)
-    }
-
-    #[cfg(unix)]
-    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        File::open(dir)?.sync_all()
-    }
-
-    /// std cannot open a directory on Windows without `unsafe` flags, so the
-    /// directory entry is not flushed explicitly there (documented platform
-    /// assumption).
-    #[cfg(not(unix))]
-    fn sync_dir(&self, _dir: &Path) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn remove(&self, path: &Path) -> io::Result<()> {
-        fs::remove_file(path)
-    }
-
-    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
-        let mut names = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            if let Ok(name) = entry?.file_name().into_string() {
-                names.push(name);
-            }
-        }
-        Ok(names)
     }
 }
 
@@ -303,6 +225,18 @@ impl LocalStore {
 
     /// Decodes snapshot `sequence` into `sink`.
     fn read(&self, sequence: u64, sink: &mut dyn ImageSink) -> Result<SnapshotInfo, StoreError> {
+        self.read_with(sequence, sink, &mut |_, _| Ok(()))
+            .map(|(info, _)| info)
+    }
+
+    /// Decodes snapshot or checkpoint `sequence` into `sink`, running `check`
+    /// before the sink receives anything.
+    fn read_with(
+        &self,
+        sequence: u64,
+        sink: &mut dyn ImageSink,
+        check: &mut PreCheck<'_>,
+    ) -> Result<(SnapshotInfo, Option<CheckpointState>), StoreError> {
         let (reader, len) = self.fs.open(&self.path(sequence)).map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 StoreError::NotFound
@@ -310,12 +244,13 @@ impl LocalStore {
                 StoreError::io(IoOp::Open, &e)
             }
         })?;
-        let header = decode(reader, len, &self.options.limits, sink)?;
-        Ok(SnapshotInfo {
+        let (header, checkpoint) = decode_with(reader, len, &self.options.limits, sink, check)?;
+        let info = SnapshotInfo {
             id: SnapshotId::new(sequence),
             size_bytes: len,
             header,
-        })
+        };
+        Ok((info, checkpoint))
     }
 
     /// Verifies snapshot `sequence`: `Ok(None)` if it is unusable (corrupt,
@@ -334,13 +269,14 @@ impl LocalStore {
         temp: &Path,
         target: &Path,
         source: &mut dyn ImageSource,
+        checkpoint: Option<&CheckpointState>,
     ) -> Result<u64, StoreError> {
         let file = self
             .fs
             .create_new(temp)
             .map_err(|e| StoreError::io(IoOp::Create, &e))?;
         let mut writer = BufWriter::with_capacity(WRITE_BUFFER, file);
-        let size = encode(source, &mut writer)?;
+        let size = encode_with(source, checkpoint, &mut writer)?;
         // `encode` flushed the writer on success, so nothing is left buffered.
         let (mut file, _) = writer.into_parts();
         file.sync().map_err(|e| StoreError::io(IoOp::Sync, &e))?;
@@ -398,8 +334,14 @@ fn remove_if_present(fs: &dyn Fs, path: &Path) -> Result<bool, StoreError> {
     }
 }
 
-impl SnapshotStore for LocalStore {
-    fn publish(&self, source: &mut dyn ImageSource) -> Result<PublishReport, StoreError> {
+impl LocalStore {
+    /// Publishes a snapshot or, with `checkpoint`, a checkpoint, then applies
+    /// retention.
+    fn publish_inner(
+        &self,
+        source: &mut dyn ImageSource,
+        checkpoint: Option<&CheckpointState>,
+    ) -> Result<PublishReport, StoreError> {
         let mut next = self.lock();
         let sequence = *next;
         // Never reuse a number, even after a failed attempt.
@@ -412,7 +354,7 @@ impl SnapshotStore for LocalStore {
             inner: source,
             header: None,
         };
-        let size = match self.write_snapshot(&temp, &target, &mut recording) {
+        let size = match self.write_snapshot(&temp, &target, &mut recording, checkpoint) {
             Ok(size) => size,
             Err(error) => {
                 // Best effort; a leftover is removed at the next open.
@@ -435,6 +377,12 @@ impl SnapshotStore for LocalStore {
             pruned,
             prune_error,
         })
+    }
+}
+
+impl SnapshotStore for LocalStore {
+    fn publish(&self, source: &mut dyn ImageSource) -> Result<PublishReport, StoreError> {
+        self.publish_inner(source, None)
     }
 
     fn latest(&self) -> Result<Option<SnapshotInfo>, StoreError> {
@@ -475,6 +423,66 @@ impl SnapshotStore for LocalStore {
         self.fs
             .sync_dir(&self.dir)
             .map_err(|e| StoreError::io(IoOp::SyncDir, &e))
+    }
+}
+
+/// Checkpoints in the same directory and with the same publication,
+/// retention and durability rules as snapshots. Retention keeps
+/// [`LocalStoreOptions::keep`] verified files (default 2, the
+/// [`RETAINED_CHECKPOINTS`](crate::wal::RETAINED_CHECKPOINTS) of the
+/// integration specification); a durable graph's store holds only
+/// checkpoints.
+impl CheckpointStore for LocalStore {
+    fn publish_checkpoint(
+        &self,
+        state: &CheckpointState,
+        source: &mut dyn ImageSource,
+    ) -> Result<PublishReport, StoreError> {
+        self.publish_inner(source, Some(state))
+    }
+
+    fn checkpoints(&self) -> Result<Vec<CheckpointInfo>, StoreError> {
+        let _guard = self.lock();
+        let mut found = Vec::new();
+        for sequence in self.sequences()? {
+            match self.read_with(sequence, &mut VerifySink, &mut |_, _| Ok(())) {
+                Ok((snapshot, Some(state))) => found.push(CheckpointInfo {
+                    snapshot,
+                    position: state.position,
+                    window_keys: state.window.len(),
+                }),
+                Ok((_, None)) => {}
+                Err(StoreError::Io { op, kind }) => return Err(StoreError::Io { op, kind }),
+                // Unpublished or invalid: ignored (section 2.3).
+                Err(_) => {}
+            }
+        }
+        Ok(found)
+    }
+
+    fn restore_checkpoint(
+        &self,
+        info: &CheckpointInfo,
+        expected_graph_id: &str,
+        sink: &mut dyn ImageSink,
+    ) -> Result<IdempotencyWindow, StoreError> {
+        let _guard = self.lock();
+        let mut check = |header: &ImageHeader, state: Option<&CheckpointState>| {
+            if header.identity.graph_id != expected_graph_id {
+                return Err(StoreError::GraphMismatch {
+                    expected: expected_graph_id.to_owned(),
+                    found: header.identity.graph_id.clone(),
+                });
+            }
+            if state.is_none() {
+                return Err(StoreError::NotACheckpoint);
+            }
+            Ok(())
+        };
+        let (_, state) = self.read_with(info.snapshot.id.get(), sink, &mut check)?;
+        state
+            .map(|state| state.window)
+            .ok_or(StoreError::NotACheckpoint)
     }
 }
 
