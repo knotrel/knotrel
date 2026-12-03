@@ -58,7 +58,8 @@ pub(crate) async fn replace(
     };
     let started = Instant::now();
     let replaced = joined(
-        tokio::task::spawn_blocking(move || replace_blocking(&graphs, &request, started)).await,
+        tokio::task::spawn_blocking(move || replace_blocking(&service, &graphs, &request, started))
+            .await,
     );
     match replaced {
         Ok((response, report)) => {
@@ -160,6 +161,7 @@ fn current_graph(
 
 /// Replaces the graph (module documentation). Blocking.
 fn replace_blocking(
+    service: &Service,
     graphs: &Graphs,
     request: &ReplaceRequest,
     started: Instant,
@@ -203,6 +205,12 @@ fn replace_blocking(
             .map_err(refused)?
             .expect("a catalogued knotrel/wal graph has a log");
         let staged = stage(position)?;
+        // The restored graph's full size, held until the swap settles: the
+        // previous content stays counted meanwhile (ADR 0020, decision 5).
+        let stored = manifest.files.iter().map(|file| file.length).sum();
+        let estimate = crate::residency::restore_estimate(stored);
+        let reservation = crate::residency::reserve(service, &request.tenant, Some(id), estimate)
+            .map_err(memory_refusal)?;
         let published = request.handle.write_now(|state| {
             let current = state
                 .durable_position()
@@ -224,7 +232,9 @@ fn replace_blocking(
             *state = reopened.map_err(|reason| unrecoverable(&request.handle, &reason))?;
             swapped.map(|()| report).map_err(failed)
         });
-        published.map_err(graph_unavailable).map_err(refused)?
+        let report = published.map_err(graph_unavailable).map_err(refused)?;
+        drop(reservation);
+        report
     };
     let published = publish();
     // Moved into place by a published replace; a leftover otherwise.

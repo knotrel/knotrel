@@ -1091,3 +1091,36 @@ async fn a_graph_comes_back_after_the_loss_of_its_whole_data_directory() {
     let app = server(&dir);
     assert_eq!(stats(&app, &id).await["node_count"], 4);
 }
+
+#[tokio::test]
+async fn a_replace_over_the_memory_budget_leaves_the_graph_unchanged() {
+    let dir = TempDir::new("replace-memory");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "b").await;
+    drop(app);
+    quiet();
+    let app = router_with_config(
+        ServerConfig::default()
+            .with_memory_budget(512)
+            .unwrap()
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap(),
+    );
+    let refused = post(
+        &app,
+        &format!("/v1/graphs/{id}/replace"),
+        Some(json!({"backup_id": "b"})),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+    assert_eq!(refused.code(), "memory_budget_exceeded");
+    assert_eq!(stats(&app, &id).await["node_count"], 4);
+    assert!(
+        !dir.data()
+            .join("graphs")
+            .join(format!("{id}.replace"))
+            .exists()
+    );
+}
