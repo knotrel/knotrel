@@ -819,3 +819,553 @@ fn a_failed_log_refuses_every_later_call() {
     assert!(log.is_failed());
     let _ = graph;
 }
+
+/// A log store with injectable faults: a sync that reports the wrong
+/// position, a read that stops short, and segment removal that fails.
+#[derive(Debug)]
+struct Faulty {
+    inner: MemoryLogStore,
+    wrong_sync: std::sync::atomic::AtomicBool,
+    short_read: bool,
+    fail_remove: bool,
+}
+
+impl Faulty {
+    fn new(short_read: bool, fail_remove: bool) -> Self {
+        Self {
+            inner: MemoryLogStore::new(GRAPH, CommitPosition::ZERO, 2),
+            wrong_sync: std::sync::atomic::AtomicBool::new(false),
+            short_read,
+            fail_remove,
+        }
+    }
+}
+
+impl LogStore for Faulty {
+    fn graph_id(&self) -> &str {
+        self.inner.graph_id()
+    }
+    fn first_position(&self) -> CommitPosition {
+        self.inner.first_position()
+    }
+    fn appended_position(&self) -> CommitPosition {
+        self.inner.appended_position()
+    }
+    fn durable_position(&self) -> CommitPosition {
+        self.inner.durable_position()
+    }
+    fn append(&self, record: &LogRecord) -> Result<CommitPosition, WalError> {
+        self.inner.append(record)
+    }
+    fn sync(&self) -> Result<CommitPosition, WalError> {
+        let durable = self.inner.sync()?;
+        if self.wrong_sync.load(Ordering::SeqCst) {
+            return Ok(CommitPosition::new(durable.get() + 1));
+        }
+        Ok(durable)
+    }
+    fn segments_from(&self, position: CommitPosition) -> Result<Vec<SegmentInfo>, WalError> {
+        self.inner.segments_from(position)
+    }
+    fn read_from(
+        &self,
+        position: CommitPosition,
+        visit: &mut dyn FnMut(LogRecord) -> Result<(), WalError>,
+    ) -> Result<CommitPosition, WalError> {
+        if self.short_read {
+            return Ok(position);
+        }
+        self.inner.read_from(position, visit)
+    }
+    fn place_hold(&self, position: CommitPosition) -> Result<HoldId, WalError> {
+        self.inner.place_hold(position)
+    }
+    fn release_hold(&self, hold: HoldId) -> Result<(), WalError> {
+        self.inner.release_hold(hold)
+    }
+    fn holds(&self) -> Vec<CommitPosition> {
+        self.inner.holds()
+    }
+    fn remove_segments(&self, floor: CommitPosition) -> Result<usize, WalError> {
+        if self.fail_remove {
+            return Err(WalError::InvalidRecord("removal refused".into()));
+        }
+        self.inner.remove_segments(floor)
+    }
+}
+
+/// A checkpoint store whose listing fails, either always or only when
+/// retention asks for the floor (after `allowed` listings).
+struct FailingList {
+    inner: LocalStore,
+    allowed: AtomicUsize,
+}
+
+impl CheckpointStore for FailingList {
+    fn publish_checkpoint(
+        &self,
+        state: &CheckpointState,
+        source: &mut dyn knotrel_storage::ImageSource,
+    ) -> Result<knotrel_storage::PublishReport, knotrel_storage::StoreError> {
+        self.inner.publish_checkpoint(state, source)
+    }
+    fn checkpoints(
+        &self,
+    ) -> Result<Vec<knotrel_storage::checkpoint::CheckpointInfo>, knotrel_storage::StoreError> {
+        let allowed = self.allowed.load(Ordering::SeqCst);
+        if allowed == 0 {
+            return Err(knotrel_storage::StoreError::NotFound);
+        }
+        self.allowed.store(allowed - 1, Ordering::SeqCst);
+        self.inner.checkpoints()
+    }
+    fn restore_checkpoint(
+        &self,
+        info: &knotrel_storage::checkpoint::CheckpointInfo,
+        expected_graph_id: &str,
+        sink: &mut dyn knotrel_storage::ImageSink,
+    ) -> Result<knotrel_storage::wal::IdempotencyWindow, knotrel_storage::StoreError> {
+        self.inner.restore_checkpoint(info, expected_graph_id, sink)
+    }
+}
+
+fn record(before: u64, after: u64, key: Option<&str>) -> LogRecord {
+    LogRecord {
+        before: CommitPosition::new(before),
+        after: CommitPosition::new(after),
+        operations: encode(&[after]),
+        idempotency: key.map(|key| IdempotencyStamp {
+            key: key.into(),
+            request_digest: vec![1; 8],
+        }),
+        outcomes: vec![1],
+    }
+}
+
+#[test]
+fn accessors_and_messages_describe_the_log() {
+    let dir = TempDir::new("accessors");
+    let options = DurableOptions {
+        checkpoint_bytes: 1,
+        window_keys: 7,
+    };
+    let mut graph = open_with(&dir, options).unwrap();
+    commit(&mut graph, &[1], None);
+    let log = graph.log.as_ref().unwrap();
+    assert_eq!(log.graph_id(), GRAPH);
+    assert_eq!(log.options(), options);
+    let debug = format!("{log:?}");
+    assert!(
+        debug.contains(GRAPH) && debug.contains("window_keys"),
+        "{debug}"
+    );
+    let ticket = log.begin_checkpoint().unwrap();
+    assert_eq!(ticket.position(), CommitPosition::new(1));
+    assert_eq!(ticket.graph_id(), GRAPH);
+    assert!(format!("{ticket:?}").contains("CheckpointTicket"));
+    // An image of another graph is refused before anything is written.
+    let mut other = image(&graph.nodes, 1);
+    other = LogicalImage::new(
+        GraphIdentity {
+            graph_id: "another".into(),
+            ..other.header().identity.clone()
+        },
+        other.header().config.clone(),
+        other.header().progress.clone(),
+        other.nodes().iter().copied(),
+        [],
+    )
+    .unwrap();
+    let error = ticket.publish(&other).unwrap_err();
+    assert!(matches!(
+        error,
+        knotrel_runtime::CheckpointError::Mismatch(_)
+    ));
+    assert!(error.to_string().contains("another"), "{error}");
+    let store = knotrel_runtime::CheckpointError::Store(knotrel_storage::StoreError::NotFound);
+    assert!(
+        store
+            .to_string()
+            .starts_with("checkpoint publication failed")
+    );
+
+    let stores = stores(
+        Arc::new(MemoryLogStore::new(GRAPH, CommitPosition::ZERO, 2)),
+        checkpoint_store(&TempDir::new("accessors-debug")),
+        options,
+    );
+    assert!(format!("{stores:?}").contains(GRAPH));
+
+    let at = CommitPosition::new;
+    for (error, text) in [
+        (
+            RecoveryError::Log(WalError::NotFound),
+            "cannot read the log",
+        ),
+        (
+            RecoveryError::Checkpoints(knotrel_storage::StoreError::NotFound),
+            "cannot list the checkpoints",
+        ),
+        (
+            RecoveryError::Gap {
+                needed: at(1),
+                first: at(2),
+                durable: at(3),
+            },
+            "cannot replay from position 1",
+        ),
+        (RecoveryError::Restore("torn".into()), "no checkpoint"),
+        (
+            RecoveryError::Replay {
+                position: at(4),
+                reason: "differs".into(),
+            },
+            "ending at 4 failed: differs",
+        ),
+    ] {
+        assert!(error.to_string().contains(text), "{error}");
+    }
+    for (error, text) in [
+        (GroupWriteError::<String>::Unavailable, "unavailable"),
+        (
+            GroupWriteError::Commit("disk".into()),
+            "commit failed: disk",
+        ),
+    ] {
+        assert!(error.to_string().contains(text), "{error}");
+    }
+}
+
+#[test]
+fn staging_a_key_already_in_the_window_fails_the_log() {
+    let (mut graph, _) = memory_graph(&TempDir::new("duplicate-key"));
+    let log = graph.log.as_mut().unwrap();
+    log.stage(record(0, 1, Some("k"))).unwrap();
+    let error = log.stage(record(1, 2, Some("k"))).unwrap_err();
+    assert!(matches!(error.cause(), WalError::InvalidRecord(_)));
+    assert!(log.is_failed());
+    assert!(error.to_string().starts_with("the graph's log failed"));
+}
+
+#[test]
+fn a_sync_reporting_another_position_fails_the_log() {
+    let faulty = Arc::new(Faulty::new(false, false));
+    let mut graph = recover_nodes(stores(
+        Arc::clone(&faulty) as Arc<dyn LogStore>,
+        checkpoint_store(&TempDir::new("wrong-sync")),
+        DurableOptions::default(),
+    ))
+    .unwrap();
+    faulty.wrong_sync.store(true, Ordering::SeqCst);
+    let log = graph.log.as_mut().unwrap();
+    log.stage(record(0, 1, None)).unwrap();
+    let error = log.sync().unwrap_err();
+    assert!(matches!(error.cause(), WalError::PositionMismatch { .. }));
+    assert!(log.is_failed());
+}
+
+#[test]
+fn retention_errors_do_not_fail_the_checkpoint() {
+    // Segment removal fails.
+    let faulty = Arc::new(Faulty::new(false, true));
+    let remove_dir = TempDir::new("retention-remove");
+    let mut graph = recover_nodes(stores(
+        Arc::clone(&faulty) as Arc<dyn LogStore>,
+        checkpoint_store(&remove_dir),
+        DurableOptions::default(),
+    ))
+    .unwrap();
+    // The second checkpoint sets a retained floor.
+    commit(&mut graph, &[1], None);
+    assert_eq!(checkpoint(&graph).retention_error, None);
+    commit(&mut graph, &[2], None);
+    let report = checkpoint(&graph);
+    assert!(report.retention_error.is_some());
+    assert_eq!(report.removed_segments, 0);
+
+    // The listing behind the retained floor fails (recovery lists once).
+    let dir = TempDir::new("retention-floor");
+    let list = FailingList {
+        inner: checkpoint_store(&dir),
+        allowed: AtomicUsize::new(1),
+    };
+    let mut graph = recover_nodes(DurableStores {
+        graph_id: GRAPH.into(),
+        log: Arc::new(MemoryLogStore::new(GRAPH, CommitPosition::ZERO, 2)),
+        checkpoints: Arc::new(list),
+        options: DurableOptions::default(),
+    })
+    .unwrap();
+    commit(&mut graph, &[1], None);
+    let report = checkpoint(&graph);
+    assert!(report.retention_error.is_some());
+    drop(graph);
+
+    // A listing failure at open refuses recovery.
+    let list = FailingList {
+        inner: checkpoint_store(&dir),
+        allowed: AtomicUsize::new(0),
+    };
+    let result = recover_nodes(DurableStores {
+        graph_id: GRAPH.into(),
+        log: Arc::new(MemoryLogStore::new(GRAPH, CommitPosition::ZERO, 2)),
+        checkpoints: Arc::new(list),
+        options: DurableOptions::default(),
+    });
+    assert!(
+        matches!(result, Err(RecoveryError::Checkpoints(_))),
+        "{result:?}"
+    );
+}
+
+/// A graph at position 3 with a checkpoint at 3, in `dir`.
+fn checkpointed_at_3(dir: &TempDir) {
+    let mut graph = open(dir);
+    commit(&mut graph, &[1, 2, 3], None);
+    checkpoint(&graph);
+}
+
+#[test]
+fn recovery_refuses_checkpoints_the_log_does_not_match() {
+    // A checkpoint beyond the durable log: acknowledged records were lost.
+    let dir = TempDir::new("beyond");
+    checkpointed_at_3(&dir);
+    let result = recover_nodes(stores(
+        Arc::new(MemoryLogStore::new(GRAPH, CommitPosition::ZERO, 2)),
+        checkpoint_store(&dir),
+        DurableOptions::default(),
+    ));
+    assert!(
+        matches!(result, Err(RecoveryError::Gap { needed, .. }) if needed == CommitPosition::new(3)),
+        "{result:?}"
+    );
+
+    // A checkpoint older than the log's first record is skipped; with no
+    // other, the graph cannot be restored.
+    let log = MemoryLogStore::new(GRAPH, CommitPosition::new(5), 2);
+    log.append(&record(5, 6, None)).unwrap();
+    log.sync().unwrap();
+    let result = recover_nodes(stores(
+        Arc::new(log),
+        checkpoint_store(&dir),
+        DurableOptions::default(),
+    ));
+    assert!(
+        matches!(&result, Err(RecoveryError::Restore(reason)) if reason.contains("no longer")),
+        "{result:?}"
+    );
+
+    // A log starting after zero without any checkpoint has a gap.
+    let log = MemoryLogStore::new(GRAPH, CommitPosition::new(5), 2);
+    let result = recover_nodes(stores(
+        Arc::new(log),
+        checkpoint_store(&TempDir::new("no-checkpoint")),
+        DurableOptions::default(),
+    ));
+    assert!(
+        matches!(result, Err(RecoveryError::Gap { .. })),
+        "{result:?}"
+    );
+
+    // A log whose read stops before its durable end has a gap.
+    let faulty = Faulty::new(true, false);
+    faulty.inner.append(&record(0, 1, None)).unwrap();
+    faulty.inner.sync().unwrap();
+    let result = recover_nodes(stores(
+        Arc::new(faulty),
+        checkpoint_store(&TempDir::new("short-read")),
+        DurableOptions::default(),
+    ));
+    assert!(
+        matches!(result, Err(RecoveryError::Gap { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn recovery_falls_back_when_a_checkpoint_cannot_be_built_and_reports_replay_errors() {
+    let dir = TempDir::new("build-fails");
+    checkpointed_at_3(&dir);
+    let open_log = || {
+        LocalLogStore::open(dir.wal(), GRAPH, log_options())
+            .unwrap()
+            .0
+    };
+    // The checkpoint restores, but the state cannot be built from it: the
+    // log, which starts at zero, is replayed instead.
+    let recovered = recover(
+        stores(
+            Arc::new(open_log()),
+            checkpoint_store(&dir),
+            DurableOptions::default(),
+        ),
+        |image, _| match image {
+            Some(_) => Err("unbuildable".to_owned()),
+            None => Ok(0u64),
+        },
+        |count, record| {
+            *count += 1;
+            Ok(record.after)
+        },
+    )
+    .unwrap();
+    assert_eq!(recovered.state, 1);
+    assert_eq!(recovered.report.checkpoint, None);
+    assert_eq!(recovered.report.skipped_checkpoints.len(), 1);
+    drop(recovered);
+
+    // A listed checkpoint that the store refuses to restore (here: of
+    // another graph) is skipped as well.
+    let log = MemoryLogStore::new("other", CommitPosition::ZERO, 2);
+    for after in 1..=3 {
+        log.append(&record(after - 1, after, None)).unwrap();
+    }
+    log.sync().unwrap();
+    let recovered = recover(
+        DurableStores {
+            graph_id: "other".into(),
+            log: Arc::new(log),
+            checkpoints: Arc::new(checkpoint_store(&dir)),
+            options: DurableOptions::default(),
+        },
+        |image, _| {
+            assert!(image.is_none());
+            Ok(())
+        },
+        |(), record| Ok(record.after),
+    )
+    .unwrap();
+    assert_eq!(recovered.report.skipped_checkpoints.len(), 1);
+    drop(recovered);
+
+    // A replay error names the record.
+    let result = recover(
+        stores(
+            Arc::new(open_log()),
+            checkpoint_store(&TempDir::new("replay-empty")),
+            DurableOptions::default(),
+        ),
+        |_, _| Ok(()),
+        |(), _| Err::<CommitPosition, _>("bad record".to_owned()),
+    );
+    assert!(
+        matches!(&result, Err(RecoveryError::Replay { reason, .. }) if reason == "bad record"),
+        "{:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn a_restored_window_takes_the_configured_capacity() {
+    let dir = TempDir::new("resize");
+    let three = DurableOptions {
+        window_keys: 3,
+        ..DurableOptions::default()
+    };
+    let mut graph = open_with(&dir, three).unwrap();
+    commit(&mut graph, &[1], Some("a"));
+    commit(&mut graph, &[2], Some("b"));
+    commit(&mut graph, &[3], Some("c"));
+    checkpoint(&graph);
+    drop(graph);
+    let two = DurableOptions {
+        window_keys: 2,
+        ..DurableOptions::default()
+    };
+    let graph = open_with(&dir, two).unwrap();
+    let window = graph.log.as_ref().unwrap().window();
+    let keys: Vec<&str> = window.iter().map(|entry| entry.key.as_str()).collect();
+    assert_eq!(keys, ["b", "c"]);
+}
+
+#[test]
+fn state_versions_convert_from_integers_and_restore() {
+    use knotrel_runtime::{GraphSync, StateVersion};
+    assert_eq!(StateVersion::from(0).to_string(), "0");
+    assert_eq!(StateVersion::from(1207).to_string(), "1207");
+    assert_eq!(
+        StateVersion::from(u64::MAX).to_string(),
+        u64::MAX.to_string()
+    );
+    let mut sync = GraphSync::new(4);
+    sync.restore_version(StateVersion::from(42));
+    assert_eq!(sync.version().to_string(), "42");
+}
+
+impl knotrel_runtime::Footprint for Nodes {
+    fn accounted_bytes(&self) -> u64 {
+        self.nodes.len() as u64
+    }
+}
+
+#[test]
+fn a_group_write_above_the_memory_budget_is_refused_and_changes_nothing() {
+    let (graph, counting) = memory_graph(&TempDir::new("budget"));
+    let budgets = knotrel_runtime::MemoryBudgets::new(1000)
+        .unwrap()
+        .with_graph(100)
+        .unwrap();
+    let residency = knotrel_runtime::ResidencyConfig::default()
+        .with_budgets(budgets)
+        .with_graph_overhead(0);
+    let runtime: Runtime<Nodes> =
+        Runtime::with_residency(RuntimeConfig::default(), residency, None);
+    let handle = runtime
+        .create(
+            &TenantId::new("t").unwrap(),
+            AdmissionLimits::new(8, 4, 2).unwrap(),
+            graph,
+        )
+        .unwrap();
+    let job = block_on(handle.admit(Lane::Shared).unwrap().start());
+    let refused = job.write_group(
+        &(),
+        |_| Growth::at_most(500),
+        |state| write(state, &[1], None),
+    );
+    match refused {
+        Err(error @ GroupWriteError::Memory(_)) => assert!(!error.to_string().is_empty()),
+        other => panic!("expected a memory refusal, got {other:?}"),
+    }
+    drop(job);
+    assert_eq!(handle.read_now(|state| state.nodes.len()).unwrap(), 0);
+    assert_eq!(counting.syncs.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn queued_group_writes_are_refused_when_the_writer_ahead_panics() {
+    let (graph, counting) = memory_graph(&TempDir::new("panic"));
+    let quotas = TenantQuotas::new(4, 64, 16).unwrap();
+    let runtime: Runtime<Nodes> = Runtime::new(RuntimeConfig::default().with_tenant_quotas(quotas));
+    let handle = runtime
+        .create(
+            &TenantId::new("t").unwrap(),
+            AdmissionLimits::new(64, 4, 2).unwrap(),
+            graph,
+        )
+        .unwrap();
+    let holder = block_on(handle.admit(Lane::Shared).unwrap().start());
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            holder.write(&(), |_| {
+                locked_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                panic!("writer panics while a group write is queued");
+            })
+        }));
+    });
+    locked_rx.recv().unwrap();
+    let job = block_on(handle.admit(Lane::Shared).unwrap().start());
+    let writer = std::thread::spawn(move || {
+        job.write_group(&(), |_| Growth::NONE, |state| write(state, &[1], None))
+    });
+    // Let the writer reach the queue.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    release_tx.send(()).unwrap();
+    holder.join().unwrap();
+    assert_eq!(writer.join().unwrap(), Err(GroupWriteError::Unavailable));
+    assert!(handle.is_failed());
+    assert_eq!(counting.syncs.load(Ordering::SeqCst), 0);
+}
