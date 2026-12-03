@@ -615,6 +615,9 @@ pub(crate) enum FeederError {
     LaneBusy(Lane),
     Unavailable,
     ModeMismatch,
+    /// Feeder request on a durable (`knotrel/wal`) graph, whose own log is
+    /// the source of truth (HTTP 409 `authority_mismatch`, ADR 0019).
+    AuthorityMismatch,
     StaleInstanceId(String),
     InvalidInstanceId(String),
     InvalidGraphId(String),
@@ -713,7 +716,11 @@ impl FeederError {
     pub(crate) fn from_service(err: ServiceError, lane: Lane) -> Self {
         match err {
             ServiceError::Busy | ServiceError::TenantQuota => Self::LaneBusy(lane),
-            ServiceError::Unavailable => Self::Unavailable,
+            // A durable graph accepts no feeder request, so its errors
+            // never reach one; a failed graph is unavailable.
+            ServiceError::Unavailable
+            | ServiceError::DurabilityFailed
+            | ServiceError::IdempotencyKeyReused => Self::Unavailable,
             ServiceError::GraphGone => Self::GraphGone,
         }
     }
@@ -765,6 +772,8 @@ pub(crate) struct ServiceInner {
     /// The snapshot directory (`KNOTREL_SNAPSHOT_DIR`), shared with the
     /// configuration that opened and locked it.
     snapshots: Option<Arc<crate::snapshot::SnapshotDir>>,
+    /// Whether the default graph is durable (ADR 0019 decision 2).
+    durable: bool,
 }
 
 /// Graph and revision share one read-write lock: snapshots cannot split a batch
@@ -796,6 +805,36 @@ pub(crate) struct GraphState {
     /// The graph identifier of responses: `default`, or a created graph's
     /// identifier, set once at creation ([`GraphState::set_graph_id`]).
     id: std::borrow::Cow<'static, str>,
+    /// The commit path of a durable (`knotrel/wal`) graph (ADR 0019); `None`
+    /// for every other graph. Its position is `sync`'s version.
+    durable: Option<knotrel_runtime::DurableLog>,
+}
+
+/// Group commit of a durable graph's writes (ADR 0019 decision 4): one sync
+/// for every batch staged in the critical section. A graph without a log
+/// has nothing to commit.
+impl knotrel_runtime::GroupCommit for GraphState {
+    type Error = knotrel_runtime::DurabilityError;
+
+    fn commit(&mut self) -> Result<(), Self::Error> {
+        match &mut self.durable {
+            Some(log) => log.sync().map(|_| ()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// What a durable write answered (see [`GraphState::apply_durable`]).
+pub(crate) enum DurableAnswer {
+    /// The batch ran; `checkpoint_due` asks for an automatic checkpoint.
+    Applied {
+        result: ExecutionResult,
+        checkpoint_due: bool,
+    },
+    /// A retry of a committed request: its stored outcomes, nothing applied.
+    Replayed(ExecutionResult),
+    /// The key was committed with a different request: nothing applied.
+    KeyReused,
 }
 
 /// Maps a runtime session or lease refusal to its feeder protocol error.
@@ -819,6 +858,104 @@ impl GraphState {
             completed_catchup: None,
             restored: None,
             id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
+            durable: None,
+        }
+    }
+
+    /// The state of a recovered durable graph (ADR 0019); `id` is
+    /// [`DEFAULT_GRAPH_ID`] or the created graph's identifier.
+    pub(crate) fn durable(opened: crate::durable::OpenedGraph, id: &str) -> Self {
+        let mut state = Self {
+            graph: opened.graph,
+            sync: opened.sync,
+            catchup: None,
+            completed_catchup: None,
+            restored: None,
+            id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
+            durable: Some(opened.log),
+        };
+        if id != DEFAULT_GRAPH_ID {
+            state.set_graph_id(id);
+        }
+        state
+    }
+
+    /// Whether this is a durable graph.
+    pub(crate) fn is_durable(&self) -> bool {
+        self.durable.is_some()
+    }
+
+    /// One mutating request on a durable graph, under the exclusive lock and
+    /// inside a group commit ([`knotrel_runtime::Job::write_group`]): the
+    /// sync and the response follow once the whole group is staged.
+    ///
+    /// With an idempotency stamp, a committed key answers its stored
+    /// outcomes (same request) or [`DurableAnswer::KeyReused`] (another
+    /// request) and applies nothing. Otherwise the batch is applied; if it
+    /// changed the graph its record, carrying the stamp, is staged. A batch
+    /// that changes nothing writes no record and stores no key. A staging
+    /// error fails the log, so the group's commit fails too.
+    fn apply_durable(
+        &mut self,
+        operations: Vec<Operation>,
+        encoded: Vec<u8>,
+        stamp: Option<knotrel_storage::wal::IdempotencyStamp>,
+        telemetry: Option<&ServiceTelemetry>,
+        instance_id: &str,
+    ) -> DurableAnswer {
+        use knotrel_storage::wal::{CommitPosition, IdempotencyLookup, LogRecord};
+        let log = self.durable.as_ref().expect("a durable graph has a log");
+        if let Some(stamp) = &stamp {
+            match log.lookup(&stamp.key, &stamp.request_digest) {
+                IdempotencyLookup::Replay(entry) => {
+                    // The record's outcomes were checked when it was read
+                    // or encoded by this build; an undecodable one is a
+                    // conflict rather than a fabricated answer.
+                    return match crate::durable::decode_outcomes(&entry.outcomes) {
+                        Ok(outcomes) => DurableAnswer::Replayed(ExecutionResult {
+                            outcomes,
+                            metadata: self.response_metadata(ServerMode::Standalone, instance_id),
+                        }),
+                        Err(_) => DurableAnswer::KeyReused,
+                    };
+                }
+                IdempotencyLookup::Conflict(_) => return DurableAnswer::KeyReused,
+                IdempotencyLookup::Absent => {}
+            }
+        }
+        let before = log.position();
+        let outcomes: Vec<Outcome> = operations
+            .into_iter()
+            .map(|operation| match telemetry {
+                None => self.apply(operation),
+                Some(telemetry) => {
+                    let op = GraphOp::of(&operation);
+                    let outcome = self.apply(operation);
+                    telemetry.count_operation(op, &outcome);
+                    outcome
+                }
+            })
+            .collect();
+        let changes = crate::durable::changes(&outcomes);
+        let log = self.durable.as_mut().expect("a durable graph has a log");
+        if changes > 0 {
+            let record = LogRecord {
+                before,
+                after: CommitPosition::new(before.get() + changes),
+                operations: encoded,
+                idempotency: stamp,
+                outcomes: crate::durable::encode_outcomes(&outcomes),
+            };
+            // An error fails the log; the group's commit reports it.
+            let _ = log.stage(record);
+        }
+        let checkpoint_due = log.checkpoint_due();
+        DurableAnswer::Applied {
+            result: ExecutionResult {
+                outcomes,
+                metadata: self.response_metadata(ServerMode::Standalone, instance_id),
+            },
+            checkpoint_due,
         }
     }
 
@@ -1822,6 +1959,13 @@ pub(crate) enum ServiceError {
     /// the job (HTTP 404 `graph_not_found`). Never produced by the default
     /// graph, which cannot be deleted.
     GraphGone,
+    /// A durable graph's log write or sync failed (HTTP 503
+    /// `durability_failed`): the graph is failed and the request's outcome
+    /// is unknown (ADR 0019 decision 5).
+    DurabilityFailed,
+    /// The request's `Idempotency-Key` was committed on this durable graph
+    /// with a different request (HTTP 422 `idempotency_key_reused`).
+    IdempotencyKeyReused,
 }
 
 /// The graph a job runs on: the default graph of the single-graph routes, or
@@ -1844,13 +1988,21 @@ pub(crate) enum Target {
 pub(crate) struct ScopedGraph {
     handle: GraphHandle<GraphState>,
     mode: ServerMode,
+    /// Whether the record's mode token is `durable` (a `knotrel/wal` graph).
+    durable: bool,
 }
 
 impl ScopedGraph {
     /// Wraps a handle found in the caller's tenant scope. `mode` is the mode
-    /// recorded at creation.
+    /// recorded at creation; a graph recorded as `durable` takes direct
+    /// mutations, like a standalone graph, through the durable write path.
     pub(crate) fn new(handle: GraphHandle<GraphState>, mode: ServerMode) -> Self {
-        Self { handle, mode }
+        let durable = handle.record().mode() == Some(crate::durable::MODE);
+        Self {
+            handle,
+            mode,
+            durable,
+        }
     }
 }
 
@@ -1881,6 +2033,24 @@ impl Target {
     /// gauges and readiness word the service publishes.
     pub(crate) fn is_default(&self) -> bool {
         matches!(self, Self::Default)
+    }
+
+    /// Whether the targeted graph is durable (`knotrel/wal`, ADR 0019): its
+    /// mutations take the durable write path and it accepts no feeder.
+    pub(crate) fn is_durable(&self, service: &ServiceInner) -> bool {
+        match self {
+            Self::Default => service.durable,
+            Self::Graph(scoped) => scoped.durable,
+        }
+    }
+
+    /// The owning tenant recorded in a created graph's checkpoints; `None`
+    /// for the default graph.
+    fn tenant(&self) -> Option<String> {
+        match self {
+            Self::Default => None,
+            Self::Graph(scoped) => scoped.handle.tenant().name().map(str::to_owned),
+        }
     }
 
     /// The graph identifier of the response metadata
@@ -2059,7 +2229,20 @@ impl Service {
         lifecycle: Lifecycle,
         config: &crate::ServerConfig,
     ) -> Self {
-        let graph = graph.into();
+        let state = GraphState::new(graph.into(), config.dedup_window_size());
+        Self::with_default_state(state, capacity, lifecycle, config)
+    }
+
+    /// Creates the service around the default graph's state: a fresh graph,
+    /// or a durable graph recovered from its log ([`GraphState::durable`]).
+    pub(crate) fn with_default_state(
+        state: GraphState,
+        capacity: usize,
+        lifecycle: Lifecycle,
+        config: &crate::ServerConfig,
+    ) -> Self {
+        let durable = state.is_durable();
+        let graph = &state.graph;
         let engine = graph.engine();
         let topology_lifecycle = graph.is_lifecycle();
         let mode = config.mode();
@@ -2075,7 +2258,7 @@ impl Service {
             )
         });
         if let Some(telemetry) = &telemetry {
-            telemetry.publish_graph_counts(&graph);
+            telemetry.publish_graph_counts(graph);
         }
 
         // Validated by `ServerConfig` (every limit at most the semaphore
@@ -2100,7 +2283,7 @@ impl Service {
         };
 
         let default_graph = runtime
-            .create_default(limits, GraphState::new(graph, config.dedup_window_size()))
+            .create_default(limits, state)
             .expect("a new runtime has no default graph yet");
         if let Some(persistence) = config.persistence() {
             persistence.reopen(&runtime, crate::graphs::admission_limits(config), config);
@@ -2142,6 +2325,7 @@ impl Service {
             max_import_body_bytes,
             telemetry,
             snapshots: config.snapshots().cloned(),
+            durable,
         }));
         if mode == ServerMode::SourceManaged
             && let Some(dir) = service.snapshots.clone()
@@ -2473,6 +2657,9 @@ impl Service {
         target: &Target,
         req: SessionRequest,
     ) -> Result<SessionResponse, FeederError> {
+        if target.is_durable(self) {
+            return Err(FeederError::AuthorityMismatch);
+        }
         if target.mode(self) != ServerMode::SourceManaged {
             return Err(FeederError::ModeMismatch);
         }
@@ -2518,6 +2705,9 @@ impl Service {
         target: &Target,
         req: HeartbeatRequest,
     ) -> Result<HeartbeatResponse, FeederError> {
+        if target.is_durable(self) {
+            return Err(FeederError::AuthorityMismatch);
+        }
         if target.mode(self) != ServerMode::SourceManaged {
             return Err(FeederError::ModeMismatch);
         }
@@ -2842,21 +3032,56 @@ impl Service {
     /// request can observe its intermediate states. Per-operation errors do not roll
     /// back earlier updates. A panic permanently marks the graph unavailable,
     /// including to queued jobs, until this service instance is replaced.
+    ///
+    /// On a durable graph a request containing a mutation takes the durable
+    /// write path ([`Service::execute_durable`]), with its optional
+    /// `Idempotency-Key`; elsewhere the key is ignored.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the unkeyed form; handlers pass the key")
+    )]
     pub(crate) async fn execute(
         &self,
         target: &Target,
         operations: Vec<Operation>,
     ) -> Result<ExecutionResult, ServiceError> {
-        self.execute_with(target, JobKind::Batch, operations).await
+        self.execute_keyed(target, operations, None).await
+    }
+
+    /// [`Service::execute`] with the request's `Idempotency-Key`, used only
+    /// by a durable graph.
+    pub(crate) async fn execute_keyed(
+        &self,
+        target: &Target,
+        operations: Vec<Operation>,
+        key: Option<String>,
+    ) -> Result<ExecutionResult, ServiceError> {
+        self.execute_with(target, JobKind::Batch, operations, key)
+            .await
     }
 
     /// Executes one `/v1/operations` request; see [`Service::execute`].
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the unkeyed form; handlers pass the key")
+    )]
     pub(crate) async fn execute_operation(
         &self,
         target: &Target,
         operation: Operation,
     ) -> Result<ExecutionResult, ServiceError> {
-        self.execute_with(target, JobKind::Operation, vec![operation])
+        self.execute_operation_keyed(target, operation, None).await
+    }
+
+    /// [`Service::execute_operation`] with the request's `Idempotency-Key`,
+    /// used only by a durable graph.
+    pub(crate) async fn execute_operation_keyed(
+        &self,
+        target: &Target,
+        operation: Operation,
+        key: Option<String>,
+    ) -> Result<ExecutionResult, ServiceError> {
+        self.execute_with(target, JobKind::Operation, vec![operation], key)
             .await
     }
 
@@ -2865,6 +3090,7 @@ impl Service {
         target: &Target,
         kind: JobKind,
         operations: Vec<Operation>,
+        key: Option<String>,
     ) -> Result<ExecutionResult, ServiceError> {
         let mode = target.mode(self);
         let graph_id = target.graph_id();
@@ -2899,6 +3125,9 @@ impl Service {
                 })
                 .await;
         }
+        if target.is_durable(self) {
+            return self.execute_durable(target, kind, operations, key).await;
+        }
         let lane = Lane::Shared;
         self.run_on(
             target,
@@ -2931,6 +3160,195 @@ impl Service {
             },
         )
         .await
+    }
+
+    /// The durable write path of a request containing a mutation (ADR 0019).
+    ///
+    /// The batch runs under the exclusive lock inside a group commit
+    /// ([`knotrel_runtime::Job::write_group`]): applied, its record staged,
+    /// then synced once with every write queued on the graph, all before the
+    /// lock is released, so the change is visible only once it is durable
+    /// and the response follows the sync. A retry with a committed
+    /// `Idempotency-Key` answers the stored outcomes; the same key with
+    /// another request answers [`ServiceError::IdempotencyKeyReused`]. A
+    /// failed write or sync fails the graph under the lock and answers
+    /// [`ServiceError::DurabilityFailed`]. When the log has grown past
+    /// `KNOTREL_WAL_CHECKPOINT_BYTES`, an automatic checkpoint is started
+    /// after the response is ready.
+    async fn execute_durable(
+        &self,
+        target: &Target,
+        kind: JobKind,
+        operations: Vec<Operation>,
+        key: Option<String>,
+    ) -> Result<ExecutionResult, ServiceError> {
+        use crate::durable::{RequestKind, encode_operations, request_digest};
+        let request = match kind {
+            JobKind::Operation => RequestKind::Operation,
+            _ => RequestKind::Batch,
+        };
+        let encoded = encode_operations(request, &operations);
+        let stamp = key.map(|key| knotrel_storage::wal::IdempotencyStamp {
+            request_digest: request_digest(&encoded),
+            key,
+        });
+        let (admitted, job_guard) = self.admit_on(target, Lane::Shared)?;
+        let job = admitted.start().await;
+        let worker_target = target.clone();
+        let service = self.clone();
+        let graph_id = target.graph_id();
+        let instance_id = Arc::clone(&self.instance_id);
+        let panic_telemetry = self.telemetry_for(JobEffect::MayChangeState);
+        let clock = JobClock::submit(self.telemetry.as_ref(), kind);
+        let span = tracing::Span::current();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _span = span.enter();
+            JobClock::start(clock.as_ref());
+            let _job_guard = job_guard;
+            let job = job;
+            let mut panic_guard = WorkerPanicGuard {
+                graph: worker_target.handle(&service),
+                panic_telemetry,
+                success: false,
+            };
+            let lifecycle = &service.lifecycle;
+            lifecycle.check_worker_hook();
+            let timer = LockTimer::new(clock.as_ref(), lifecycle);
+            let worker = service.clone();
+            let gauges = worker_target.is_default();
+            let answer = job.write_group(
+                &timer,
+                |_| knotrel_runtime::Growth::NONE,
+                move |state| {
+                    let telemetry = worker.telemetry.as_deref().filter(|_| gauges);
+                    let answer =
+                        state.apply_durable(operations, encoded, stamp, telemetry, &instance_id);
+                    publish_graph_counts(telemetry, state);
+                    answer
+                },
+            );
+            lifecycle.check_worker_post_lock_hook();
+            panic_guard.success = true;
+            match answer {
+                Ok(answer) => Ok(answer),
+                Err(knotrel_runtime::GroupWriteError::Commit(error)) => {
+                    tracing::error!(%error, "durable graph failed: commit failed; serving nothing until recovered from disk");
+                    Err(ServiceError::DurabilityFailed)
+                }
+                Err(_) => Err(service.refuse_failed()),
+            }
+        });
+        let answer = self
+            .join_worker_on(target, JobEffect::MayChangeState, handle)
+            .await?;
+        match answer {
+            DurableAnswer::Applied {
+                result,
+                checkpoint_due,
+            } => {
+                if checkpoint_due {
+                    self.spawn_checkpoint(target.clone());
+                }
+                Ok(result.with_graph_id(graph_id))
+            }
+            DurableAnswer::Replayed(result) => Ok(result.with_graph_id(graph_id)),
+            DurableAnswer::KeyReused => Err(ServiceError::IdempotencyKeyReused),
+        }
+    }
+
+    /// Starts an automatic checkpoint of a durable graph in the background.
+    /// A refusal (another checkpoint in progress, a busy lane) or a failure
+    /// is logged; the log keeps growing until the next one succeeds.
+    fn spawn_checkpoint(&self, target: Target) {
+        let service = self.clone();
+        tokio::spawn(async move {
+            match service.checkpoint(&target).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(crate::snapshot::SnapshotRefusal::InProgress)) => {}
+                Ok(Err(refusal)) => {
+                    tracing::warn!(?refusal, "automatic checkpoint not taken");
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "automatic checkpoint not admitted");
+                }
+            }
+        });
+    }
+
+    /// Takes a checkpoint of a durable graph (ADR 0019 decision 7): the
+    /// position, the idempotency window and a copy of the engine are taken
+    /// under the read lock (writers wait only for the copy); the image is
+    /// then published off-lock, and the log segments covered by the two
+    /// newest checkpoints are removed, respecting truncation holds.
+    ///
+    /// # Errors
+    ///
+    /// The outer error if the job was not admitted or the graph failed; the
+    /// inner one if the graph is not durable
+    /// ([`crate::snapshot::SnapshotRefusal::Disabled`]), a checkpoint of it
+    /// is already in progress, or the publication failed (earlier
+    /// checkpoints are kept).
+    pub(crate) async fn checkpoint(
+        &self,
+        target: &Target,
+    ) -> Result<
+        Result<crate::snapshot::SnapshotCreated, crate::snapshot::SnapshotRefusal>,
+        ServiceError,
+    > {
+        use crate::snapshot::{SnapshotCreated, SnapshotRefusal};
+        let tenant = target.tenant();
+        let captured = self
+            .run_read_on(target, JobKind::Snapshot, false, move |state| {
+                let Some(log) = state.durable.as_ref() else {
+                    return Err(SnapshotRefusal::Disabled);
+                };
+                let Some(ticket) = log.begin_checkpoint() else {
+                    return Err(SnapshotRefusal::InProgress);
+                };
+                let copy = crate::durable::CheckpointCopy::capture(
+                    &state.graph,
+                    log.graph_id(),
+                    tenant.as_deref(),
+                    log.position(),
+                );
+                Ok((ticket, copy))
+            })
+            .await?;
+        let (ticket, copy) = match captured {
+            Ok(captured) => captured,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let span = tracing::Span::current();
+        let published = tokio::task::spawn_blocking(move || {
+            let _span = span.enter();
+            let image = copy.into_image().map_err(|error| error.to_string())?;
+            ticket.publish(&image).map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|join| format!("checkpoint publication stopped unexpectedly: {join}"))
+        .and_then(|published| published);
+        Ok(match published {
+            Ok(report) => {
+                if let Some(error) = &report.retention_error {
+                    tracing::warn!(%error, "log segment removal failed; segments kept until the next checkpoint");
+                }
+                tracing::info!(
+                    position = %report.position,
+                    snapshot_id = %report.published.snapshot.id,
+                    size_bytes = report.published.snapshot.size_bytes,
+                    removed_segments = report.removed_segments,
+                    "checkpoint published"
+                );
+                Ok(SnapshotCreated::from(&report.published))
+            }
+            Err(reason) => {
+                tracing::error!(
+                    reason,
+                    "checkpoint failed; earlier checkpoints are unchanged"
+                );
+                Err(SnapshotRefusal::Failed(reason))
+            }
+        })
     }
 
     /// The published sync status that overrides a graph without a generation:
@@ -2995,7 +3413,10 @@ impl Service {
     > {
         use crate::metrics::{SnapshotOperation, SnapshotOutcome};
         use crate::snapshot::{GraphCopy, SnapshotCreated, SnapshotRefusal};
-        // Durable graphs will dispatch to their checkpoint here (#158).
+        if target.is_durable(self) {
+            // A durable graph's snapshot is a checkpoint (ADR 0019).
+            return self.checkpoint(target).await;
+        }
         let Some(dir) = dir else {
             return Ok(Err(SnapshotRefusal::Disabled));
         };
@@ -9251,6 +9672,10 @@ mod import_index_tests {
 
 /// Jobs on created graphs (#155 G2): the tenant pending-job quota, per-graph
 /// fail-stop and deletion between lookup and admission.
+#[cfg(test)]
+#[path = "durable_tests.rs"]
+mod durable_tests;
+
 #[cfg(test)]
 mod per_graph_tests {
     use super::*;

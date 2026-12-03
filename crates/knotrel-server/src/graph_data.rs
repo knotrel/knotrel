@@ -146,6 +146,7 @@ pub(crate) async fn single(
     grant: Option<Extension<Grant>>,
     Path(id): Path<String>,
     query: QueryPairs,
+    headers: HeaderMap,
     request: Result<SimdJson<Operation>, Response>,
 ) -> Response {
     let selection = match selection_only(query) {
@@ -164,7 +165,7 @@ pub(crate) async fn single(
     if let Some(response) = mutation_refusal(grant, selection.as_deref(), !operation.is_query()) {
         return response;
     }
-    api::single_on(&service, &target, operation).await
+    api::single_on(&service, &target, &headers, operation).await
 }
 
 /// `POST /v1/graphs/{graph_id}/batch`.
@@ -173,6 +174,7 @@ pub(crate) async fn batch(
     grant: Option<Extension<Grant>>,
     Path(id): Path<String>,
     query: QueryPairs,
+    headers: HeaderMap,
     request: Result<SimdJson<Batch>, Response>,
 ) -> Response {
     let selection = match selection_only(query) {
@@ -193,7 +195,7 @@ pub(crate) async fn batch(
     if let Some(response) = mutation_refusal(grant, selection.as_deref(), batch.mutates()) {
         return response;
     }
-    api::batch_on(&service, &target, batch).await
+    api::batch_on(&service, &target, &headers, batch).await
 }
 
 /// `GET /v1/graphs/{graph_id}/stats`.

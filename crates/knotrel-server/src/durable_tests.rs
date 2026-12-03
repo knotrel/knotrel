@@ -1,0 +1,499 @@
+//! The durable write path of the server (ADR 0019, #158) on every engine:
+//! acknowledgment after the sync, replay at restart, mutation idempotency
+//! and recovery check R1, checkpoints and recovery check R2, a sync failure,
+//! group commit under concurrency and the feeder refusal.
+
+use super::*;
+use crate::api::WireNode;
+use crate::durable::{OpenedGraph, open_dirs, open_stores, prepare_dirs};
+use crate::snapshot::GraphSettings;
+use knotrel_core::GraphLimits;
+use knotrel_runtime::{DurableOptions, DurableStores};
+use knotrel_storage::wal::{CommitPosition, LocalLogOptions, LocalLogStore, LogStore};
+use std::path::{Path, PathBuf};
+
+const ENGINES: [EngineConfig; 4] = [
+    EngineConfig::CompactBfs,
+    EngineConfig::EulerTour,
+    EngineConfig::Hdt,
+    EngineConfig::ClusterForest,
+];
+
+/// Whether `engine` supports the topology lifecycle.
+fn lifecycle_engine(engine: EngineConfig) -> bool {
+    matches!(
+        engine,
+        EngineConfig::CompactBfs | EngineConfig::ClusterForest
+    )
+}
+
+/// A unique data directory of one graph, removed on drop.
+struct GraphDir(PathBuf);
+
+impl GraphDir {
+    fn new(name: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-server-durable-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let graph = Self(dir);
+        prepare_dirs(DEFAULT_GRAPH_ID, &graph.wal(), &graph.snapshots()).unwrap();
+        graph
+    }
+
+    fn wal(&self) -> PathBuf {
+        self.0.join("wal")
+    }
+
+    fn snapshots(&self) -> PathBuf {
+        self.0.join("snapshots")
+    }
+}
+
+impl Drop for GraphDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn settings(engine: EngineConfig) -> GraphSettings {
+    GraphSettings {
+        engine,
+        limits: GraphLimits::default(),
+        lifecycle: lifecycle_engine(engine),
+        inspection: false,
+    }
+}
+
+fn options(checkpoint_bytes: u64) -> DurableOptions {
+    DurableOptions {
+        checkpoint_bytes,
+        ..DurableOptions::default()
+    }
+}
+
+fn config(engine: EngineConfig) -> crate::ServerConfig {
+    crate::ServerConfig::default()
+        .with_topology_lifecycle(lifecycle_engine(engine))
+        .expect("a lifecycle engine")
+}
+
+fn service_of(opened: OpenedGraph, engine: EngineConfig) -> Service {
+    let state = GraphState::durable(opened, DEFAULT_GRAPH_ID);
+    Service::with_default_state(state, 64, Lifecycle::ready(), &config(engine))
+}
+
+/// Opens (recovers) the durable default graph in `dir`.
+fn open(dir: &GraphDir, engine: EngineConfig, checkpoint_bytes: u64) -> Service {
+    let opened = open_dirs(
+        DEFAULT_GRAPH_ID,
+        &dir.wal(),
+        &dir.snapshots(),
+        settings(engine),
+        options(checkpoint_bytes),
+        16,
+    )
+    .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
+    service_of(opened, engine)
+}
+
+fn n(id: u64) -> WireNode {
+    WireNode(id)
+}
+
+fn link(source: u64, target: u64) -> Operation {
+    Operation::Link {
+        source: n(source),
+        target: n(target),
+    }
+}
+
+fn connected(source: u64, target: u64) -> Operation {
+    Operation::Connected {
+        source: n(source),
+        target: n(target),
+    }
+}
+
+/// Outcomes as JSON text, for comparisons.
+fn json(outcomes: &[Outcome]) -> String {
+    serde_json::to_string(outcomes).unwrap()
+}
+
+async fn version(service: &Service) -> String {
+    service
+        .stats(&Target::Default)
+        .await
+        .unwrap()
+        .state_version
+        .clone()
+}
+
+async fn is_connected(service: &Service, source: u64, target: u64) -> bool {
+    let result = service
+        .execute_operation(&Target::Default, connected(source, target))
+        .await
+        .unwrap();
+    matches!(result.outcomes[0], Outcome::Connected { connected: true })
+}
+
+/// Waits until `service` and every job it started are gone, so the stores'
+/// locks are released before the graph is reopened.
+async fn close(service: Service) {
+    drop(service);
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn acknowledged_writes_are_replayed_after_a_restart_on_every_engine() {
+    for engine in ENGINES {
+        let dir = GraphDir::new("replay");
+        let service = open(&dir, engine, 0);
+        let mut ops = vec![link(1, 2), link(2, 3), link(3, 4), connected(1, 4)];
+        ops.push(Operation::Cut {
+            source: n(2),
+            target: n(3),
+        });
+        ops.push(connected(1, 4));
+        // An operation that fails keeps its error outcome in the record.
+        ops.push(link(5, 5));
+        let result = service.execute(&Target::Default, ops).await.unwrap();
+        assert!(matches!(
+            result.outcomes[3],
+            Outcome::Connected { connected: true }
+        ));
+        assert!(matches!(
+            result.outcomes[5],
+            Outcome::Connected { connected: false }
+        ));
+        assert!(
+            matches!(result.outcomes[6], Outcome::Error { .. }),
+            "{engine:?}"
+        );
+        if lifecycle_engine(engine) {
+            let lifecycle = vec![
+                Operation::SetEdgeEnabled {
+                    source: n(1),
+                    target: n(2),
+                    enabled: false,
+                },
+                Operation::SetNodeActive {
+                    node: n(4),
+                    active: false,
+                },
+                Operation::RemoveNode { node: n(3) },
+            ];
+            service.execute(&Target::Default, lifecycle).await.unwrap();
+        }
+        // A batch that changes nothing writes no record.
+        service
+            .execute(&Target::Default, vec![link(1, 2)])
+            .await
+            .unwrap();
+        let before = version(&service).await;
+        let stats_before = service.stats(&Target::Default).await.unwrap();
+        let counts = (stats_before.node_count, stats_before.edge_count);
+        close(service).await;
+
+        let service = open(&dir, engine, 0);
+        assert_eq!(version(&service).await, before, "{engine:?}");
+        let stats = service.stats(&Target::Default).await.unwrap();
+        assert_eq!((stats.node_count, stats.edge_count), counts, "{engine:?}");
+        assert!(!is_connected(&service, 1, 4).await, "{engine:?}");
+        assert_eq!(
+            is_connected(&service, 1, 2).await,
+            !lifecycle_engine(engine),
+            "{engine:?}"
+        );
+        close(service).await;
+    }
+}
+
+#[tokio::test]
+async fn r1_crash_after_the_commit_before_the_response_then_retry_on_every_engine() {
+    for engine in ENGINES {
+        let dir = GraphDir::new("r1");
+        let service = open(&dir, engine, 0);
+        service
+            .execute(&Target::Default, vec![link(1, 2)])
+            .await
+            .unwrap();
+        let batch = || vec![link(2, 3), connected(1, 3), link(9, 9)];
+        // The mutation is synced; its response is lost with the process.
+        let original = service
+            .execute_keyed(&Target::Default, batch(), Some("retry-1".into()))
+            .await
+            .unwrap();
+        close(service).await;
+
+        let service = open(&dir, engine, 0);
+        let version_before = version(&service).await;
+        let retried = service
+            .execute_keyed(&Target::Default, batch(), Some("retry-1".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            json(&retried.outcomes),
+            json(&original.outcomes),
+            "{engine:?}"
+        );
+        assert_eq!(version(&service).await, version_before, "applied nothing");
+        // The same key with a different request is refused.
+        let reused = service
+            .execute_keyed(&Target::Default, vec![link(7, 8)], Some("retry-1".into()))
+            .await;
+        assert_eq!(reused.unwrap_err(), ServiceError::IdempotencyKeyReused);
+        // The same operation through the other route is another request.
+        let other_route = service
+            .execute_operation_keyed(&Target::Default, link(2, 3), Some("retry-1".into()))
+            .await;
+        assert_eq!(other_route.unwrap_err(), ServiceError::IdempotencyKeyReused);
+        assert!(!is_connected(&service, 7, 8).await);
+        assert_eq!(version(&service).await, version_before);
+        close(service).await;
+
+        // Present exactly once after another restart.
+        let service = open(&dir, engine, 0);
+        assert_eq!(version(&service).await, version_before, "{engine:?}");
+        assert!(is_connected(&service, 1, 3).await);
+        close(service).await;
+    }
+}
+
+/// The checkpoint files of a graph directory, oldest first.
+fn checkpoint_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "knrs"))
+        .collect();
+    files.sort();
+    files
+}
+
+#[tokio::test]
+async fn r2_crash_during_a_checkpoint_on_every_engine() {
+    for engine in ENGINES {
+        let dir = GraphDir::new("r2");
+        let service = open(&dir, engine, 0);
+        for node in 0..30u64 {
+            let key = format!("k{node}");
+            service
+                .execute_operation_keyed(&Target::Default, link(node, node + 1), Some(key))
+                .await
+                .unwrap();
+        }
+        let first = service.create_snapshot().await.unwrap().unwrap();
+        assert_eq!(first.state_version, "30", "{engine:?}");
+        for node in 30..50u64 {
+            service
+                .execute_operation(&Target::Default, link(node, node + 1))
+                .await
+                .unwrap();
+        }
+        service.checkpoint(&Target::Default).await.unwrap().unwrap();
+        for node in 50..60u64 {
+            service
+                .execute_operation(&Target::Default, link(node, node + 1))
+                .await
+                .unwrap();
+        }
+        close(service).await;
+        assert_eq!(checkpoint_files(&dir.snapshots()).len(), 2);
+
+        // During the write and before the rename: a temporary file.
+        let newest = checkpoint_files(&dir.snapshots()).pop().unwrap();
+        let bytes = std::fs::read(&newest).unwrap();
+        let temp = dir
+            .snapshots()
+            .join("snapshot-00000000000000000099.knrs.tmp");
+        std::fs::write(&temp, &bytes[..bytes.len() / 2]).unwrap();
+        let service = open(&dir, engine, 0);
+        assert_eq!(version(&service).await, "60", "{engine:?}");
+        assert!(!temp.exists());
+        close(service).await;
+
+        // After the rename and before the directory sync, torn by a power
+        // loss: the newest checkpoint is invalid, the older one is used.
+        std::fs::write(&newest, &bytes[..bytes.len() - 5]).unwrap();
+        let service = open(&dir, engine, 0);
+        assert_eq!(version(&service).await, "60", "{engine:?}");
+        assert!(is_connected(&service, 0, 60).await, "{engine:?}");
+        // The window came through the older checkpoint and the log.
+        let retried = service
+            .execute_operation_keyed(&Target::Default, link(3, 4), Some("k3".into()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            retried.outcomes[0],
+            Outcome::Changed { changed: true }
+        ));
+        assert_eq!(version(&service).await, "60");
+        close(service).await;
+    }
+}
+
+#[tokio::test]
+async fn checkpoints_remove_covered_segments_and_start_automatically() {
+    let dir = GraphDir::new("auto");
+    // Small segments, so retention has something to remove.
+    let small = LocalLogOptions {
+        segment_bytes: 512,
+        ..LocalLogOptions::default()
+    };
+    let (log, _) = LocalLogStore::open(dir.wal(), DEFAULT_GRAPH_ID, small).unwrap();
+    let engine = EngineConfig::CompactBfs;
+    let opened = open_stores(
+        DurableStores {
+            graph_id: DEFAULT_GRAPH_ID.into(),
+            log: Arc::new(log),
+            checkpoints: Arc::new(crate::durable::checkpoint_store(&dir.snapshots()).unwrap()),
+            options: options(2048),
+        },
+        settings(engine),
+        16,
+    )
+    .unwrap();
+    let service = service_of(opened, engine);
+    for node in 0..200u64 {
+        service
+            .execute_operation(&Target::Default, link(node, node + 1))
+            .await
+            .unwrap();
+    }
+    // Automatic checkpoints run in the background; wait for two.
+    for _ in 0..200 {
+        if checkpoint_files(&dir.snapshots()).len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(checkpoint_files(&dir.snapshots()).len(), 2);
+    // A manual checkpoint while none runs.
+    let mut taken = None;
+    for _ in 0..200 {
+        match service.checkpoint(&Target::Default).await.unwrap() {
+            Ok(created) => {
+                taken = Some(created);
+                break;
+            }
+            Err(crate::snapshot::SnapshotRefusal::InProgress) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(taken.unwrap().state_version, "200");
+    close(service).await;
+    let (log, _) =
+        LocalLogStore::open(dir.wal(), DEFAULT_GRAPH_ID, LocalLogOptions::default()).unwrap();
+    assert!(
+        log.first_position() > CommitPosition::ZERO,
+        "segments were removed"
+    );
+    drop(log);
+    let service = open(&dir, engine, 0);
+    assert_eq!(version(&service).await, "200");
+    close(service).await;
+}
+
+#[tokio::test]
+async fn a_sync_failure_answers_durability_failed_and_fails_the_graph() {
+    let dir = GraphDir::new("sync-failure");
+    let log = Arc::new(knotrel_storage::wal::MemoryLogStore::new(
+        DEFAULT_GRAPH_ID,
+        CommitPosition::ZERO,
+        16,
+    ));
+    let checkpoints = knotrel_storage::LocalStore::open(
+        dir.snapshots(),
+        knotrel_storage::LocalStoreOptions::default(),
+    )
+    .unwrap();
+    let engine = EngineConfig::CompactBfs;
+    let opened = open_stores(
+        DurableStores {
+            graph_id: DEFAULT_GRAPH_ID.into(),
+            log: Arc::clone(&log) as Arc<dyn LogStore>,
+            checkpoints: Arc::new(checkpoints),
+            options: options(0),
+        },
+        settings(engine),
+        16,
+    )
+    .unwrap();
+    let service = service_of(opened, engine);
+    service
+        .execute(&Target::Default, vec![link(1, 2)])
+        .await
+        .unwrap();
+    log.fail_next_sync(std::io::ErrorKind::Other);
+    let failed = service.execute(&Target::Default, vec![link(2, 3)]).await;
+    assert_eq!(failed.unwrap_err(), ServiceError::DurabilityFailed);
+    // Nothing is served from memory any more, reads included.
+    assert!(service.is_unavailable());
+    assert_eq!(
+        service
+            .execute_operation(&Target::Default, connected(1, 2))
+            .await
+            .unwrap_err(),
+        ServiceError::Unavailable
+    );
+    assert_eq!(
+        service.stats(&Target::Default).await.unwrap_err(),
+        ServiceError::Unavailable
+    );
+}
+
+#[tokio::test]
+async fn concurrent_writers_are_group_committed_in_order() {
+    let dir = GraphDir::new("group");
+    let engine = EngineConfig::CompactBfs;
+    let service = open(&dir, engine, 0);
+    let writers: Vec<_> = (0..32u64)
+        .map(|node| {
+            let service = service.clone();
+            tokio::spawn(async move {
+                service
+                    .execute_operation(&Target::Default, link(node, 1000))
+                    .await
+                    .unwrap()
+            })
+        })
+        .collect();
+    for writer in writers {
+        let result = writer.await.unwrap();
+        assert!(matches!(
+            result.outcomes[0],
+            Outcome::Changed { changed: true }
+        ));
+    }
+    assert_eq!(version(&service).await, "32");
+    close(service).await;
+    let service = open(&dir, engine, 0);
+    assert_eq!(version(&service).await, "32");
+    for node in 0..32 {
+        assert!(is_connected(&service, node, 1000).await);
+    }
+    close(service).await;
+}
+
+#[tokio::test]
+async fn feeder_requests_on_a_durable_graph_answer_authority_mismatch() {
+    let dir = GraphDir::new("feeder");
+    let service = open(&dir, EngineConfig::CompactBfs, 0);
+    let request = SessionRequest {
+        instance_id: service.instance_id().into(),
+        feeder_session_id: "s".into(),
+        feeder_epoch: 1,
+        lease_duration_ms: 10_000,
+    };
+    assert!(matches!(
+        service.register_session(&Target::Default, request).await,
+        Err(FeederError::AuthorityMismatch)
+    ));
+    close(service).await;
+}

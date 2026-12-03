@@ -543,6 +543,7 @@ impl FeederRejection {
             | FeederError::Unavailable
             | FeederError::GraphGone
             | FeederError::ModeMismatch
+            | FeederError::AuthorityMismatch
             | FeederError::StaleInstanceId(_)
             | FeederError::InvalidInstanceId(_)
             | FeederError::InvalidGraphId(_)
