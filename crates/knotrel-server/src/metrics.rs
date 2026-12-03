@@ -558,6 +558,7 @@ impl FeederRejection {
             | FeederError::MalformedJson
             | FeederError::UnprocessableJson(_)
             | FeederError::PayloadTooLarge
+            | FeederError::GraphLoadFailed
             // Counted by `knotrel_memory_refusals_total`.
             | FeederError::Memory(_) => return None,
         })
@@ -1806,6 +1807,28 @@ fn encode_memory(
         ConstCounter::new(service.memory_refusals(refusal))
             .encode(refusals.encode_family(&[("code", refusal.code().as_str())])?)?;
     }
+    // Loads and unloads exist only with a data directory, where `bounded`
+    // graphs can be unloaded.
+    let Some(loader) = service.loader.as_deref() else {
+        return Ok(());
+    };
+    let (loaded, failed) = loader.loads();
+    let mut loads = encoder.encode_descriptor(
+        "knotrel_graph_loads",
+        "Loads of unloaded bounded graphs from their files, by outcome (success, failure). Concurrent requests for one graph share one load.",
+        None,
+        MetricType::Counter,
+    )?;
+    for (outcome, count) in [("success", loaded), ("failure", failed)] {
+        ConstCounter::new(count).encode(loads.encode_family(&[("outcome", outcome)])?)?;
+    }
+    let unloads = encoder.encode_descriptor(
+        "knotrel_graph_unloads",
+        "Bounded graphs prepared for unloading (checkpoint or snapshot saved when needed) by eviction.",
+        None,
+        MetricType::Counter,
+    )?;
+    ConstCounter::new(loader.unloads()).encode(unloads)?;
     Ok(())
 }
 

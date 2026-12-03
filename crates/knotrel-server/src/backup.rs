@@ -1193,7 +1193,13 @@ fn restore_blocking(
         "graph restored from a backup"
     );
     let body = RestoredResource {
-        graph: GraphResource::new(&plan.id, &request.tenant, handle.status(), record.clone()),
+        graph: GraphResource::new(
+            &plan.id,
+            &request.tenant,
+            handle.status(),
+            record.clone(),
+            crate::graphs::Residence::of(&handle),
+        ),
         restore: RestoreSummary::new(&report, started),
     };
     let mut response = (StatusCode::CREATED, Json(body)).into_response();
@@ -1230,6 +1236,7 @@ fn decision_response(service: &Service, tenant: &TenantId, decision: CreationDec
                         tenant,
                         handle.status(),
                         record.clone(),
+                        crate::graphs::Residence::of(&handle),
                     )),
                 )
                     .into_response();

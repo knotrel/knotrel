@@ -1313,7 +1313,7 @@ export interface components {
     GraphMetadata: {
       [key: string]: string;
     };
-    /** @description A graph resource (experimental, new in 1.3). Every member is always present. */
+    /** @description A graph resource (experimental, new in 1.3). Every member is always present, except `accounted_bytes`, present only with `KNOTREL_MEMORY_BUDGET`. */
     GraphResource: {
       id: components['schemas']['GraphId'];
       /** @constant */
@@ -1349,6 +1349,18 @@ export interface components {
       /** @description Descriptive label only; it grants and isolates nothing. */
       environment: string | null;
       metadata: components['schemas']['GraphMetadata'];
+      /**
+       * @description Experimental, new in 1.4 (ADR 0020). `bounded` graphs may be unloaded while inactive when `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR` are set; `resident` graphs never are.
+       * @enum {string}
+       */
+      residency: 'resident' | 'bounded';
+      /**
+       * @description Experimental, new in 1.4. Where the graph's state is now. A request to an `unloaded` graph loads it and waits for the load, within the request timeout; concurrent requests share one load.
+       * @enum {string}
+       */
+      residency_state: 'resident' | 'unloading' | 'unloaded' | 'loading';
+      /** @description Experimental, new in 1.4. The graph's accounted bytes (decimal string): its engine's report, inspection index estimate, the fixed 64 KiB and reservations in progress; `0` settled while unloaded. Not RSS. Only with `KNOTREL_MEMORY_BUDGET`. */
+      accounted_bytes?: string;
     };
     /** @description A JSON object (an array, `null` or a scalar is 422 `invalid_request`); every member is optional, so `{}` takes every default. Server-generated fields cannot be set. */
     GraphCreateRequest: {
@@ -1373,6 +1385,11 @@ export interface components {
        * @enum {string}
        */
       persistence?: 'none' | 'snapshot' | 'wal';
+      /**
+       * @description Experimental, new in 1.4 (ADR 0020). Default `resident`. `bounded` only for a `durable` graph or a `source_managed` graph with persistence `snapshot`; anything else is 422 `invalid_request`. Without `KNOTREL_MEMORY_BUDGET` a `bounded` graph is recorded but never unloaded.
+       * @enum {string}
+       */
+      residency?: 'resident' | 'bounded';
     };
     /** @description JSON Merge Patch (RFC 7396) of the descriptive fields. */
     GraphPatchRequest: {
@@ -1580,6 +1597,7 @@ export interface components {
      *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
      *     | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
      *     | `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
+     *     | `graph_load_failed` | 503 | per-graph routes, only with `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR`: loading the unloaded `bounded` graph from its files failed; it stays unloaded, the next request tries again, other graphs are unaffected (experimental, new in 1.4) |
      *     | `graph_not_found` | 404 | graph resources and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
      *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
      *     | `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global memory budget; nothing is changed (experimental, new in 1.4) |
@@ -1659,6 +1677,7 @@ export interface components {
       | 'graph_already_initialized'
       | 'graph_desynchronized'
       | 'graph_id_taken'
+      | 'graph_load_failed'
       | 'graph_not_found'
       | 'graph_quota_exceeded'
       | 'graph_too_large'
@@ -2619,7 +2638,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description No admission permit (`busy`: the graph's lane is full or the tenant has its `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs), the server is draining (`shutting_down`) or the request timed out (`request_timeout`). For operations and batches of a `source_managed` graph, also the executed refusals `uninitialized`, `loading` and `desynchronized`, with the version headers. On a `durable` graph, `durability_failed`: the log could not be written or synced, the request is not acknowledged and the graph fails. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
+    /** @description No admission permit (`busy`: the graph's lane is full or the tenant has its `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs), the server is draining (`shutting_down`) or the request timed out (`request_timeout`). For operations and batches of a `source_managed` graph, also the executed refusals `uninitialized`, `loading` and `desynchronized`, with the version headers. On a `durable` graph, `durability_failed`: the log could not be written or synced, the request is not acknowledged and the graph fails. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`; or `graph_load_failed`, the unloaded `bounded` graph could not be loaded from its files. */
     GraphDataUnavailable: {
       headers: {
         [name: string]: unknown;
@@ -5052,7 +5071,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description Another import holds the single import permit (`import_in_progress`, answered before the body is read), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). Imports use no feeder admission lane and never answer `busy`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
+      /** @description Another import holds the single import permit (`import_in_progress`, answered before the body is read), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). Imports use no feeder admission lane and never answer `busy`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`; or `graph_load_failed`, the unloaded `bounded` graph could not be loaded. */
       503: {
         headers: {
           [name: string]: unknown;
@@ -5173,7 +5192,7 @@ export interface operations {
             components['schemas']['ErrorOutcome'] | components['schemas']['PartialBatchFailure'];
         };
       };
-      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
+      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`; or `graph_load_failed`, the unloaded `bounded` graph could not be loaded. */
       503: {
         headers: {
           [name: string]: unknown;

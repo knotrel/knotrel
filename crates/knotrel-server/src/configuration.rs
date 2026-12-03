@@ -222,6 +222,8 @@ struct MemorySettings {
     cooldown: Duration,
     high_watermark: u8,
     low_watermark: u8,
+    /// Added to every graph load (test instrumentation, `test-support`).
+    load_delay: Duration,
 }
 
 impl Default for MemorySettings {
@@ -235,6 +237,7 @@ impl Default for MemorySettings {
             cooldown: ServerConfig::DEFAULT_RESIDENCY_COOLDOWN,
             high_watermark: ServerConfig::DEFAULT_MEMORY_HIGH_WATERMARK,
             low_watermark: ServerConfig::DEFAULT_MEMORY_LOW_WATERMARK,
+            load_delay: Duration::ZERO,
         }
     }
 }
@@ -943,6 +946,21 @@ impl ServerConfig {
     /// The `(high, low)` eviction watermarks in percent of the global budget.
     pub fn memory_watermarks(&self) -> (u8, u8) {
         (self.memory.high_watermark, self.memory.low_watermark)
+    }
+
+    /// Makes every load of an unloaded `bounded` graph take at least
+    /// `delay` longer, so tests can overlap requests with a load. Test
+    /// instrumentation.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_load_delay_for_test(mut self, delay: Duration) -> Self {
+        self.memory.load_delay = delay;
+        self
+    }
+
+    /// The delay added to every graph load; zero outside tests.
+    pub(crate) fn load_delay(&self) -> Duration {
+        self.memory.load_delay
     }
 
     /// The runtime's residency settings: budgets when residency is on, and

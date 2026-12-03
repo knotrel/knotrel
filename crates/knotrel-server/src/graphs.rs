@@ -30,7 +30,7 @@ use knotrel_core::EngineConfig;
 use knotrel_runtime::{
     AdmissionLimits, Authority, CataloguedGraph, CreateError, CreationKey, DeleteError,
     DrainOutcome, GraphEntry, GraphId, GraphKind, GraphRecord, GraphStatus, Persistence,
-    RecordError, RecordPatch, Residency, TenantId, UpdateError,
+    RecordError, RecordPatch, Residency, ResidencyState, TenantId, UpdateError,
 };
 use knotrel_storage::StoreError;
 use knotrel_storage::catalog::CreationDecision;
@@ -161,6 +161,8 @@ pub(crate) struct CreateBody {
     mode: Option<String>,
     #[serde(default)]
     persistence: Option<String>,
+    #[serde(default)]
+    residency: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for CreateBody {
@@ -215,6 +217,45 @@ pub(crate) struct GraphResource {
     description: Option<String>,
     environment: Option<String>,
     metadata: BTreeMap<String, String>,
+    residency: &'static str,
+    residency_state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    accounted_bytes: Option<String>,
+}
+
+/// Where a graph's state is (ADR 0020): its residency, its residency state
+/// and, with a memory budget, its accounted bytes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Residence {
+    residency: &'static str,
+    state: &'static str,
+    accounted_bytes: Option<u64>,
+}
+
+impl Residence {
+    /// A graph's residence, read lock-free.
+    pub(crate) fn of(handle: &knotrel_runtime::GraphHandle<GraphState>) -> Self {
+        Self {
+            residency: match handle.residency() {
+                Residency::Bounded => "bounded",
+                _ => "resident",
+            },
+            state: match handle.residency_state() {
+                ResidencyState::Unloading => "unloading",
+                ResidencyState::Unloaded => "unloaded",
+                ResidencyState::Loading => "loading",
+                _ => "resident",
+            },
+            accounted_bytes: handle.accounted_bytes(),
+        }
+    }
+
+    /// A graph listed but deleted since: reported as resident.
+    const GONE: Self = Self {
+        residency: "resident",
+        state: "resident",
+        accounted_bytes: None,
+    };
 }
 
 impl GraphResource {
@@ -223,6 +264,7 @@ impl GraphResource {
         tenant: &TenantId,
         status: GraphStatus,
         record: GraphRecord,
+        residence: Residence,
     ) -> Self {
         Self {
             id: id.as_str().to_owned(),
@@ -243,6 +285,9 @@ impl GraphResource {
             description: record.description().map(str::to_owned),
             environment: record.environment().map(str::to_owned),
             metadata: record.metadata().clone(),
+            residency: residence.residency,
+            residency_state: residence.state,
+            accounted_bytes: residence.accounted_bytes.map(|bytes| bytes.to_string()),
         }
     }
 }
@@ -402,11 +447,18 @@ fn resource_response(
     tenant: &TenantId,
     graph_status: GraphStatus,
     record: GraphRecord,
+    residence: Residence,
 ) -> Response {
     let revision = record.revision();
     let mut response = (
         status,
-        Json(GraphResource::new(id, tenant, graph_status, record)),
+        Json(GraphResource::new(
+            id,
+            tenant,
+            graph_status,
+            record,
+            residence,
+        )),
     )
         .into_response();
     let headers = response.headers_mut();
@@ -503,6 +555,25 @@ fn resolve_kind(
     Ok((engine, mode, kind))
 }
 
+/// The residency of a new graph of `kind` (ADR 0020 decision 3): `resident`
+/// unless the request asks for `bounded`, which only a graph that a load can
+/// rebuild may have (`knotrel/wal`, or `external/snapshot`).
+fn resolve_residency(body: &CreateBody, kind: GraphKind) -> Result<Residency, &'static str> {
+    match body.residency.as_deref() {
+        None | Some("resident") => Ok(Residency::Resident),
+        Some("bounded")
+            if matches!(kind.persistence(), Persistence::Wal | Persistence::Snapshot) =>
+        {
+            Ok(Residency::Bounded)
+        }
+        Some("bounded") => Err(
+            "residency bounded needs a durable graph or a source_managed graph with persistence \
+             snapshot",
+        ),
+        Some(_) => Err("residency must be resident or bounded"),
+    }
+}
+
 /// The engine and mode of a new graph, from the request or the server
 /// defaults.
 fn resolve_engine_and_mode(
@@ -579,6 +650,12 @@ fn creation_digest(body: &CreateBody) -> [u8; 32] {
         field(&mut out, Some(key));
         field(&mut out, Some(value));
     }
+    // Added in 1.4 after the other members, and only when present, so the
+    // digest of a body without it is unchanged.
+    if let Some(residency) = &body.residency {
+        field(&mut out, Some("residency"));
+        field(&mut out, Some(residency));
+    }
     knotrel_storage::sha256(&out)
 }
 
@@ -631,6 +708,10 @@ pub(crate) async fn create(
         Ok(kind) => kind,
         Err(refusal) => return refusal.response(),
     };
+    let residency = match resolve_residency(&body, kind) {
+        Ok(residency) => residency,
+        Err(message) => return invalid(message),
+    };
     let record = match GraphRecord::new(unix_now())
         .with_engine(engine.as_str())
         .and_then(|record| record.with_mode(mode.as_str()))
@@ -649,6 +730,7 @@ pub(crate) async fn create(
             digest: creation_digest(&body),
             engine,
             kind,
+            residency,
             record,
         };
         let graphs = Arc::clone(&graphs);
@@ -670,7 +752,13 @@ pub(crate) async fn create(
                 return key_reused();
             }
             return match service.runtime().get(&tenant, &remembered.graph) {
-                Ok(handle) => created(&handle.record(), handle.id(), &tenant, handle.status()),
+                Ok(handle) => created(
+                    &handle.record(),
+                    handle.id(),
+                    &tenant,
+                    handle.status(),
+                    Residence::of(&handle),
+                ),
                 Err(_) => not_found(),
             };
         }
@@ -724,7 +812,13 @@ pub(crate) async fn create(
         revision = record.revision(),
         "graph resource changed"
     );
-    created(&record, handle.id(), &tenant, handle.status())
+    created(
+        &record,
+        handle.id(),
+        &tenant,
+        handle.status(),
+        Residence::of(&handle),
+    )
 }
 
 /// A creation of a catalogued graph, resolved and validated.
@@ -734,6 +828,7 @@ struct PersistedCreation {
     digest: [u8; 32],
     engine: EngineConfig,
     kind: GraphKind,
+    residency: Residency,
     record: GraphRecord,
 }
 
@@ -768,6 +863,7 @@ fn create_persisted(
         digest,
         engine,
         kind,
+        residency,
         record,
     } = request;
     let catalog = data_dir.catalog();
@@ -787,7 +883,13 @@ fn create_persisted(
                     .ok()
                     .and_then(|id| service.runtime().get(&tenant, &id).ok());
                 return replayed.map_or_else(not_found, |handle| {
-                    created(&handle.record(), handle.id(), &tenant, handle.status())
+                    created(
+                        &handle.record(),
+                        handle.id(),
+                        &tenant,
+                        handle.status(),
+                        Residence::of(&handle),
+                    )
                 });
             }
             CreationDecision::Deleted { .. } => return not_found(),
@@ -813,7 +915,7 @@ fn create_persisted(
         &tenant,
         graphs.limits,
         record.clone(),
-        Residency::Resident,
+        residency,
     ) {
         Ok(loading) => loading,
         Err(error) => return creation_failure(error),
@@ -823,7 +925,7 @@ fn create_persisted(
         loading.id().clone(),
         tenant.clone(),
         kind,
-        Residency::Resident,
+        residency,
         record,
     )
     .expect("resolve_kind returns catalogued kinds only here");
@@ -862,6 +964,11 @@ fn create_persisted(
     let handle = loading
         .finish(state)
         .expect("a catalogued graph is deleted only under the catalog transaction");
+    if residency == Residency::Bounded
+        && let Some(loader) = &service.loader
+    {
+        loader.track(graph);
+    }
     drop(txn);
     let record = handle.record();
     tracing::info!(
@@ -871,7 +978,13 @@ fn create_persisted(
         persistence = kind.persistence().as_str(),
         "graph resource changed"
     );
-    created(&record, handle.id(), &tenant, handle.status())
+    created(
+        &record,
+        handle.id(),
+        &tenant,
+        handle.status(),
+        Residence::of(&handle),
+    )
 }
 
 pub(crate) fn key_reused() -> Response {
@@ -898,8 +1011,21 @@ pub(crate) fn server_graph_limit() -> Response {
     )
 }
 
-fn created(record: &GraphRecord, id: &GraphId, tenant: &TenantId, status: GraphStatus) -> Response {
-    let mut response = resource_response(StatusCode::CREATED, id, tenant, status, record.clone());
+fn created(
+    record: &GraphRecord,
+    id: &GraphId,
+    tenant: &TenantId,
+    status: GraphStatus,
+    residence: Residence,
+) -> Response {
+    let mut response = resource_response(
+        StatusCode::CREATED,
+        id,
+        tenant,
+        status,
+        record.clone(),
+        residence,
+    );
     response.headers_mut().insert(
         header::LOCATION,
         HeaderValue::from_str(&format!("/v1/graphs/{}", id.as_str()))
@@ -953,7 +1079,13 @@ pub(crate) async fn list(
             .map(
                 |GraphEntry {
                      id, status, record, ..
-                 }| { GraphResource::new(&id, &tenant, status, record) },
+                 }| {
+                    let residence = service
+                        .runtime()
+                        .get(&tenant, &id)
+                        .map_or(Residence::GONE, |handle| Residence::of(&handle));
+                    GraphResource::new(&id, &tenant, status, record, residence)
+                },
             )
             .collect(),
         next_after: page.next_after.map(|id| id.as_str().to_owned()),
@@ -988,6 +1120,7 @@ pub(crate) async fn get(
         &tenant,
         handle.status(),
         handle.record(),
+        Residence::of(&handle),
     )
 }
 
@@ -1034,6 +1167,17 @@ pub(crate) async fn snapshot(
     let Some(data_dir) = data_dir else {
         return crate::api::snapshot_response(Ok(Err(SnapshotRefusal::Disabled)));
     };
+    // An unloaded graph is loaded first: its load reads this directory,
+    // which the snapshot below holds locked.
+    if handle.residency_state() != ResidencyState::Resident {
+        let target = crate::service::Target::Graph(Arc::new(crate::service::ScopedGraph::new(
+            handle.clone(),
+            ServerMode::SourceManaged,
+        )));
+        if let Err(error) = service.stats(&target).await {
+            return crate::api::service_error_on(&target, error);
+        }
+    }
     let id = handle.id().clone();
     let path = data_dir.catalog().layout().graph(&id).snapshots;
     let (graph_id, tenant_id) = (id.as_str().to_owned(), tenant.name().map(str::to_owned));
@@ -1192,7 +1336,14 @@ fn updated(
             "graph resource changed"
         );
     }
-    resource_response(StatusCode::OK, handle.id(), tenant, handle.status(), record)
+    resource_response(
+        StatusCode::OK,
+        handle.id(),
+        tenant,
+        handle.status(),
+        record,
+        Residence::of(handle),
+    )
 }
 
 /// Applies a record update with a data directory. Blocking. A catalogued
@@ -1380,6 +1531,11 @@ fn delete_with_data_dir(
         }
         _ => service.runtime().delete(tenant, &id),
     };
+    if deletion.is_ok()
+        && let Some(loader) = &service.loader
+    {
+        loader.forget(&id);
+    }
     drop(txn);
     Ok((deletion, catalogued))
 }

@@ -43,6 +43,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   graph_desynchronized: 'The graph is desynchronized; only a replacement import can recover it.',
   graph_id_taken:
     "A graph already holds the backup's identifier; restore under a new identifier or delete that graph first.",
+  graph_load_failed:
+    'The graph could not be loaded from disk. It stays unloaded and the next request tries again; check the data directory and the server log.',
   graph_not_found: 'No such graph is visible to this identity.',
   graph_quota_exceeded: "The tenant's graph quota is reached; delete a graph first.",
   graph_too_large:

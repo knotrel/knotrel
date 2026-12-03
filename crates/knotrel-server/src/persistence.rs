@@ -16,7 +16,10 @@
 //!   on a background thread, one graph at a time; it then catches up until
 //!   its feeder's barrier, or starts empty if the snapshot cannot be used
 //!   (ADR 0022 decision 3);
-//! - a `knotrel/wal` graph is opened by [`crate::durable::open`] (WP-I2).
+//! - a `knotrel/wal` graph is opened by [`crate::durable::open`] (WP-I2);
+//! - with a memory budget, a `bounded` graph of either persisted kind is
+//!   registered unloaded instead, and loaded by its first request
+//!   ([`crate::residency::Loader`], ADR 0020 decision 4).
 //!
 //! Creation, record updates and deletion of catalogued graphs go through
 //! the catalog's transaction in [`crate::graphs`].
@@ -196,12 +199,35 @@ impl Persistence {
         runtime: &Runtime<GraphState>,
         limits: knotrel_runtime::AdmissionLimits,
         config: &ServerConfig,
+        loader: Option<&crate::residency::Loader>,
     ) {
         let Some(report) = self.startup.lock().take() else {
             return;
         };
         let mut restores = Vec::new();
         for graph in report.graphs {
+            // With a loader, a `bounded` graph is registered unloaded and
+            // loaded by its first request (ADR 0020 decision 4).
+            if let Some(loader) = loader
+                && graph.residency == knotrel_runtime::Residency::Bounded
+            {
+                // Fails only on an identifier already taken, which the
+                // catalog's unique identifiers rule out.
+                runtime
+                    .register_unloaded(
+                        &graph.tenant,
+                        graph.id.clone(),
+                        limits,
+                        graph.record.clone(),
+                    )
+                    .expect("a catalogued graph registers unloaded");
+                tracing::info!(
+                    graph_id = graph.id.as_str(),
+                    "catalogued bounded graph registered unloaded"
+                );
+                loader.track(graph);
+                continue;
+            }
             match reopen_one(runtime, limits, config, &graph) {
                 Err(reason) => panic!("cannot reopen catalogued graph {}: {reason}", graph.id),
                 Ok(Some(restore)) => restores.push(restore),
@@ -280,7 +306,7 @@ impl Restore {
 }
 
 /// The empty, uninitialized state of catalogued graph `graph`.
-fn empty_state(
+pub(crate) fn empty_state(
     graph: &CataloguedGraph,
     settings: GraphSettings,
     dedup_capacity: usize,
@@ -300,7 +326,7 @@ fn empty_state(
 
 /// Whether `dir` holds a published snapshot file. A missing or unreadable
 /// directory holds none that can be restored without reading it.
-fn has_snapshots(dir: &std::path::Path) -> bool {
+pub(crate) fn has_snapshots(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             entry

@@ -54,6 +54,7 @@ export const ERROR_CODES = [
   'graph_already_initialized',
   'graph_desynchronized',
   'graph_id_taken',
+  'graph_load_failed',
   'graph_not_found',
   'graph_quota_exceeded',
   'graph_too_large',

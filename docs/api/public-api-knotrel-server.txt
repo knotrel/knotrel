@@ -165,6 +165,7 @@ pub fn knotrel_server::ServerConfig::with_graph_loads(self, concurrent: usize, q
 pub fn knotrel_server::ServerConfig::with_graph_memory_budget(self, bytes: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_header_read_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_inspection(self, enabled: bool) -> Self
+#[cfg(feature = "test-support")] pub fn knotrel_server::ServerConfig::with_load_delay_for_test(self, delay: core::time::Duration) -> Self
 pub fn knotrel_server::ServerConfig::with_max_concurrent_queries(self, limit: core::option::Option<usize>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_max_connections(self, limit: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_max_graphs(self, max_graphs: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
