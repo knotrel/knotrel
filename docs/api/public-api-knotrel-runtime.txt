@@ -258,6 +258,57 @@ pub fn knotrel_runtime::CataloguedGraph::new(layout: &knotrel_runtime::DataLayou
 pub knotrel_runtime::CataloguedGraph::record: knotrel_runtime::GraphRecord
 pub knotrel_runtime::CataloguedGraph::residency: knotrel_runtime::Residency
 pub knotrel_runtime::CataloguedGraph::tenant: knotrel_runtime::TenantId
+#[non_exhaustive] pub enum knotrel_runtime::CheckpointError
+impl core::clone::Clone for knotrel_runtime::CheckpointError
+impl core::cmp::Eq for knotrel_runtime::CheckpointError
+impl core::cmp::PartialEq for knotrel_runtime::CheckpointError
+impl core::error::Error for knotrel_runtime::CheckpointError
+impl core::fmt::Debug for knotrel_runtime::CheckpointError
+impl core::fmt::Display for knotrel_runtime::CheckpointError
+impl core::marker::Freeze for knotrel_runtime::CheckpointError
+impl core::marker::Send for knotrel_runtime::CheckpointError
+impl core::marker::StructuralPartialEq for knotrel_runtime::CheckpointError
+impl core::marker::Sync for knotrel_runtime::CheckpointError
+impl core::marker::Unpin for knotrel_runtime::CheckpointError
+impl core::marker::UnsafeUnpin for knotrel_runtime::CheckpointError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CheckpointError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CheckpointError
+pub knotrel_runtime::CheckpointError::Mismatch(alloc::string::String)
+pub knotrel_runtime::CheckpointError::Mismatch::0: alloc::string::String
+pub knotrel_runtime::CheckpointError::Store(knotrel_storage::error::StoreError)
+pub knotrel_runtime::CheckpointError::Store::0: knotrel_storage::error::StoreError
+#[non_exhaustive] pub struct knotrel_runtime::CheckpointReport
+impl core::clone::Clone for knotrel_runtime::CheckpointReport
+impl core::cmp::Eq for knotrel_runtime::CheckpointReport
+impl core::cmp::PartialEq for knotrel_runtime::CheckpointReport
+impl core::fmt::Debug for knotrel_runtime::CheckpointReport
+impl core::marker::Freeze for knotrel_runtime::CheckpointReport
+impl core::marker::Send for knotrel_runtime::CheckpointReport
+impl core::marker::StructuralPartialEq for knotrel_runtime::CheckpointReport
+impl core::marker::Sync for knotrel_runtime::CheckpointReport
+impl core::marker::Unpin for knotrel_runtime::CheckpointReport
+impl core::marker::UnsafeUnpin for knotrel_runtime::CheckpointReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CheckpointReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CheckpointReport
+pub knotrel_runtime::CheckpointReport::position: knotrel_storage::wal::CommitPosition
+pub knotrel_runtime::CheckpointReport::published: knotrel_storage::store::PublishReport
+pub knotrel_runtime::CheckpointReport::removed_segments: usize
+pub knotrel_runtime::CheckpointReport::retention_error: core::option::Option<alloc::string::String>
+pub knotrel_runtime::CheckpointReport::window_keys: usize
+pub struct knotrel_runtime::CheckpointTicket { /* private fields */ }
+impl core::fmt::Debug for knotrel_runtime::CheckpointTicket
+impl core::marker::Freeze for knotrel_runtime::CheckpointTicket
+impl core::marker::Send for knotrel_runtime::CheckpointTicket
+impl core::marker::Sync for knotrel_runtime::CheckpointTicket
+impl core::marker::Unpin for knotrel_runtime::CheckpointTicket
+impl core::marker::UnsafeUnpin for knotrel_runtime::CheckpointTicket
+impl core::ops::drop::Drop for knotrel_runtime::CheckpointTicket
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CheckpointTicket
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CheckpointTicket
+pub fn knotrel_runtime::CheckpointTicket::graph_id(&self) -> &str
+pub fn knotrel_runtime::CheckpointTicket::position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_runtime::CheckpointTicket::publish(self, image: &knotrel_storage::image::LogicalImage) -> core::result::Result<knotrel_runtime::CheckpointReport, knotrel_runtime::CheckpointError>
+pub fn knotrel_runtime::CheckpointTicket::publish_source(self, source: &mut dyn knotrel_storage::image::ImageSource) -> core::result::Result<knotrel_runtime::CheckpointReport, knotrel_runtime::CheckpointError>
 #[non_exhaustive] pub enum knotrel_runtime::CreateError
 impl core::clone::Clone for knotrel_runtime::CreateError
 impl core::clone::TrivialClone for knotrel_runtime::CreateError
@@ -439,6 +490,77 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DrainOutcome
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DrainOutcome
 pub knotrel_runtime::DrainOutcome::Drained
 pub knotrel_runtime::DrainOutcome::StillDraining
+pub struct knotrel_runtime::DurabilityError { /* private fields */ }
+impl core::clone::Clone for knotrel_runtime::DurabilityError
+impl core::cmp::Eq for knotrel_runtime::DurabilityError
+impl core::cmp::PartialEq for knotrel_runtime::DurabilityError
+impl core::error::Error for knotrel_runtime::DurabilityError
+impl core::fmt::Debug for knotrel_runtime::DurabilityError
+impl core::fmt::Display for knotrel_runtime::DurabilityError
+impl core::marker::Freeze for knotrel_runtime::DurabilityError
+impl core::marker::Send for knotrel_runtime::DurabilityError
+impl core::marker::StructuralPartialEq for knotrel_runtime::DurabilityError
+impl core::marker::Sync for knotrel_runtime::DurabilityError
+impl core::marker::Unpin for knotrel_runtime::DurabilityError
+impl core::marker::UnsafeUnpin for knotrel_runtime::DurabilityError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurabilityError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurabilityError
+pub fn knotrel_runtime::DurabilityError::cause(&self) -> &knotrel_storage::wal::WalError
+pub struct knotrel_runtime::DurableLog { /* private fields */ }
+impl core::fmt::Debug for knotrel_runtime::DurableLog
+impl core::marker::Freeze for knotrel_runtime::DurableLog
+impl core::marker::Send for knotrel_runtime::DurableLog
+impl core::marker::Sync for knotrel_runtime::DurableLog
+impl core::marker::Unpin for knotrel_runtime::DurableLog
+impl core::marker::UnsafeUnpin for knotrel_runtime::DurableLog
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableLog
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableLog
+impl knotrel_runtime::GroupCommit for knotrel_runtime::DurableLog
+pub fn knotrel_runtime::DurableLog::begin_checkpoint(&self) -> core::option::Option<knotrel_runtime::CheckpointTicket>
+pub fn knotrel_runtime::DurableLog::bytes_since_checkpoint(&self) -> u64
+pub fn knotrel_runtime::DurableLog::checkpoint_due(&self) -> bool
+pub fn knotrel_runtime::DurableLog::failure(&self) -> core::option::Option<&knotrel_runtime::DurabilityError>
+pub fn knotrel_runtime::DurableLog::graph_id(&self) -> &str
+pub fn knotrel_runtime::DurableLog::is_failed(&self) -> bool
+pub fn knotrel_runtime::DurableLog::log(&self) -> &alloc::sync::Arc<dyn knotrel_storage::wal::LogStore>
+pub fn knotrel_runtime::DurableLog::lookup(&self, key: &str, request_digest: &[u8]) -> knotrel_storage::wal::IdempotencyLookup<'_>
+pub fn knotrel_runtime::DurableLog::options(&self) -> knotrel_runtime::DurableOptions
+pub fn knotrel_runtime::DurableLog::position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_runtime::DurableLog::stage(&mut self, record: knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_runtime::DurabilityError>
+pub fn knotrel_runtime::DurableLog::sync(&mut self) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_runtime::DurabilityError>
+pub fn knotrel_runtime::DurableLog::window(&self) -> &knotrel_storage::wal::IdempotencyWindow
+pub struct knotrel_runtime::DurableOptions
+impl core::clone::Clone for knotrel_runtime::DurableOptions
+impl core::clone::TrivialClone for knotrel_runtime::DurableOptions
+impl core::cmp::Eq for knotrel_runtime::DurableOptions
+impl core::cmp::PartialEq for knotrel_runtime::DurableOptions
+impl core::default::Default for knotrel_runtime::DurableOptions
+impl core::fmt::Debug for knotrel_runtime::DurableOptions
+impl core::marker::Copy for knotrel_runtime::DurableOptions
+impl core::marker::Freeze for knotrel_runtime::DurableOptions
+impl core::marker::Send for knotrel_runtime::DurableOptions
+impl core::marker::StructuralPartialEq for knotrel_runtime::DurableOptions
+impl core::marker::Sync for knotrel_runtime::DurableOptions
+impl core::marker::Unpin for knotrel_runtime::DurableOptions
+impl core::marker::UnsafeUnpin for knotrel_runtime::DurableOptions
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableOptions
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableOptions
+pub knotrel_runtime::DurableOptions::checkpoint_bytes: u64
+pub knotrel_runtime::DurableOptions::window_keys: usize
+pub struct knotrel_runtime::DurableStores
+impl core::clone::Clone for knotrel_runtime::DurableStores
+impl core::fmt::Debug for knotrel_runtime::DurableStores
+impl core::marker::Freeze for knotrel_runtime::DurableStores
+impl core::marker::Send for knotrel_runtime::DurableStores
+impl core::marker::Sync for knotrel_runtime::DurableStores
+impl core::marker::Unpin for knotrel_runtime::DurableStores
+impl core::marker::UnsafeUnpin for knotrel_runtime::DurableStores
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableStores
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableStores
+pub knotrel_runtime::DurableStores::checkpoints: alloc::sync::Arc<dyn knotrel_storage::checkpoint::CheckpointStore + core::marker::Send + core::marker::Sync>
+pub knotrel_runtime::DurableStores::graph_id: alloc::string::String
+pub knotrel_runtime::DurableStores::log: alloc::sync::Arc<dyn knotrel_storage::wal::LogStore>
+pub knotrel_runtime::DurableStores::options: knotrel_runtime::DurableOptions
 pub struct knotrel_runtime::EvictionReport
 impl core::clone::Clone for knotrel_runtime::EvictionReport
 impl core::clone::TrivialClone for knotrel_runtime::EvictionReport
@@ -779,6 +901,29 @@ impl core::marker::Unpin for knotrel_runtime::GraphUnavailable
 impl core::marker::UnsafeUnpin for knotrel_runtime::GraphUnavailable
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphUnavailable
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphUnavailable
+pub trait knotrel_runtime::GroupCommit
+pub type knotrel_runtime::GroupCommit::Error: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static
+pub fn knotrel_runtime::GroupCommit::commit(&mut self) -> core::result::Result<(), <Self as knotrel_runtime::GroupCommit>::Error>
+#[non_exhaustive] pub enum knotrel_runtime::GroupWriteError<E>
+impl<E: core::clone::Clone> core::clone::Clone for knotrel_runtime::GroupWriteError<E>
+impl<E: core::cmp::Eq> core::cmp::Eq for knotrel_runtime::GroupWriteError<E>
+impl<E: core::cmp::PartialEq> core::cmp::PartialEq for knotrel_runtime::GroupWriteError<E>
+impl<E: core::fmt::Debug + core::fmt::Display> core::error::Error for knotrel_runtime::GroupWriteError<E>
+impl<E: core::fmt::Debug> core::fmt::Debug for knotrel_runtime::GroupWriteError<E>
+impl<E: core::fmt::Display> core::fmt::Display for knotrel_runtime::GroupWriteError<E>
+impl<E> core::marker::Freeze for knotrel_runtime::GroupWriteError<E> where E: core::marker::Freeze
+impl<E> core::marker::Send for knotrel_runtime::GroupWriteError<E> where E: core::marker::Send
+impl<E: core::cmp::PartialEq> core::marker::StructuralPartialEq for knotrel_runtime::GroupWriteError<E>
+impl<E> core::marker::Sync for knotrel_runtime::GroupWriteError<E> where E: core::marker::Sync
+impl<E> core::marker::Unpin for knotrel_runtime::GroupWriteError<E> where E: core::marker::Unpin
+impl<E> core::marker::UnsafeUnpin for knotrel_runtime::GroupWriteError<E> where E: core::marker::UnsafeUnpin
+impl<E> core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GroupWriteError<E> where E: core::panic::unwind_safe::RefUnwindSafe
+impl<E> core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GroupWriteError<E> where E: core::panic::unwind_safe::UnwindSafe
+pub knotrel_runtime::GroupWriteError::Commit(E)
+pub knotrel_runtime::GroupWriteError::Commit::0: E
+pub knotrel_runtime::GroupWriteError::Memory(knotrel_runtime::MemoryError)
+pub knotrel_runtime::GroupWriteError::Memory::0: knotrel_runtime::MemoryError
+pub knotrel_runtime::GroupWriteError::Unavailable
 pub struct knotrel_runtime::Growth { /* private fields */ }
 impl core::clone::Clone for knotrel_runtime::Growth
 impl core::clone::TrivialClone for knotrel_runtime::Growth
@@ -861,6 +1006,7 @@ impl<S> !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Job<S>
 pub fn knotrel_runtime::Job::ensure_resident(&self, deadline: std::time::Instant) -> core::result::Result<(), knotrel_runtime::ResidencyError>
 pub fn knotrel_runtime::Job::read<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
 pub fn knotrel_runtime::Job::write<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
+pub fn knotrel_runtime::Job::write_group<R: core::marker::Send + 'static>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth + core::marker::Send + 'static, work: impl core::ops::function::FnOnce(&mut S) -> R + core::marker::Send + 'static) -> core::result::Result<R, knotrel_runtime::GroupWriteError<<S as knotrel_runtime::GroupCommit>::Error>>
 pub fn knotrel_runtime::Job::write_reserving<R>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::WriteError>
 pub struct knotrel_runtime::KindError;
 impl core::clone::Clone for knotrel_runtime::KindError
@@ -1121,6 +1267,63 @@ pub knotrel_runtime::RecordPatch::environment: core::option::Option<core::option
 pub fn knotrel_runtime::RecordPatch::is_empty(&self) -> bool
 pub knotrel_runtime::RecordPatch::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, core::option::Option<alloc::string::String>>
 pub knotrel_runtime::RecordPatch::name: core::option::Option<core::option::Option<alloc::string::String>>
+#[non_exhaustive] pub struct knotrel_runtime::Recovered<S>
+impl<S: core::fmt::Debug> core::fmt::Debug for knotrel_runtime::Recovered<S>
+impl<S> core::marker::Freeze for knotrel_runtime::Recovered<S> where S: core::marker::Freeze
+impl<S> core::marker::Send for knotrel_runtime::Recovered<S> where S: core::marker::Send
+impl<S> core::marker::Sync for knotrel_runtime::Recovered<S> where S: core::marker::Sync
+impl<S> core::marker::Unpin for knotrel_runtime::Recovered<S> where S: core::marker::Unpin
+impl<S> core::marker::UnsafeUnpin for knotrel_runtime::Recovered<S> where S: core::marker::UnsafeUnpin
+impl<S> !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Recovered<S>
+impl<S> !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Recovered<S>
+pub knotrel_runtime::Recovered::log: knotrel_runtime::DurableLog
+pub knotrel_runtime::Recovered::report: knotrel_runtime::RecoveryReport
+pub knotrel_runtime::Recovered::state: S
+#[non_exhaustive] pub enum knotrel_runtime::RecoveryError
+impl core::clone::Clone for knotrel_runtime::RecoveryError
+impl core::cmp::Eq for knotrel_runtime::RecoveryError
+impl core::cmp::PartialEq for knotrel_runtime::RecoveryError
+impl core::error::Error for knotrel_runtime::RecoveryError
+impl core::fmt::Debug for knotrel_runtime::RecoveryError
+impl core::fmt::Display for knotrel_runtime::RecoveryError
+impl core::marker::Freeze for knotrel_runtime::RecoveryError
+impl core::marker::Send for knotrel_runtime::RecoveryError
+impl core::marker::StructuralPartialEq for knotrel_runtime::RecoveryError
+impl core::marker::Sync for knotrel_runtime::RecoveryError
+impl core::marker::Unpin for knotrel_runtime::RecoveryError
+impl core::marker::UnsafeUnpin for knotrel_runtime::RecoveryError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecoveryError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecoveryError
+pub knotrel_runtime::RecoveryError::Checkpoints(knotrel_storage::error::StoreError)
+pub knotrel_runtime::RecoveryError::Checkpoints::0: knotrel_storage::error::StoreError
+pub knotrel_runtime::RecoveryError::Gap { needed, first, durable }
+pub knotrel_runtime::RecoveryError::Gap::durable: knotrel_storage::wal::CommitPosition
+pub knotrel_runtime::RecoveryError::Gap::first: knotrel_storage::wal::CommitPosition
+pub knotrel_runtime::RecoveryError::Gap::needed: knotrel_storage::wal::CommitPosition
+pub knotrel_runtime::RecoveryError::Log(knotrel_storage::wal::WalError)
+pub knotrel_runtime::RecoveryError::Log::0: knotrel_storage::wal::WalError
+pub knotrel_runtime::RecoveryError::Replay { position, reason }
+pub knotrel_runtime::RecoveryError::Replay::position: knotrel_storage::wal::CommitPosition
+pub knotrel_runtime::RecoveryError::Replay::reason: alloc::string::String
+pub knotrel_runtime::RecoveryError::Restore(alloc::string::String)
+pub knotrel_runtime::RecoveryError::Restore::0: alloc::string::String
+#[non_exhaustive] pub struct knotrel_runtime::RecoveryReport
+impl core::clone::Clone for knotrel_runtime::RecoveryReport
+impl core::cmp::Eq for knotrel_runtime::RecoveryReport
+impl core::cmp::PartialEq for knotrel_runtime::RecoveryReport
+impl core::fmt::Debug for knotrel_runtime::RecoveryReport
+impl core::marker::Freeze for knotrel_runtime::RecoveryReport
+impl core::marker::Send for knotrel_runtime::RecoveryReport
+impl core::marker::StructuralPartialEq for knotrel_runtime::RecoveryReport
+impl core::marker::Sync for knotrel_runtime::RecoveryReport
+impl core::marker::Unpin for knotrel_runtime::RecoveryReport
+impl core::marker::UnsafeUnpin for knotrel_runtime::RecoveryReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecoveryReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecoveryReport
+pub knotrel_runtime::RecoveryReport::checkpoint: core::option::Option<knotrel_storage::wal::CommitPosition>
+pub knotrel_runtime::RecoveryReport::position: knotrel_storage::wal::CommitPosition
+pub knotrel_runtime::RecoveryReport::replayed: u64
+pub knotrel_runtime::RecoveryReport::skipped_checkpoints: alloc::vec::Vec<(knotrel_storage::wal::CommitPosition, alloc::string::String)>
 pub struct knotrel_runtime::Reservation { /* private fields */ }
 impl core::fmt::Debug for knotrel_runtime::Reservation
 impl core::marker::Freeze for knotrel_runtime::Reservation
@@ -1490,3 +1693,4 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::WriteError
 pub knotrel_runtime::WriteError::Memory(knotrel_runtime::MemoryError)
 pub knotrel_runtime::WriteError::Memory::0: knotrel_runtime::MemoryError
 pub knotrel_runtime::WriteError::Unavailable
+pub fn knotrel_runtime::recover<S>(stores: knotrel_runtime::DurableStores, build: impl core::ops::function::FnMut(core::option::Option<&knotrel_storage::image::LogicalImage>, knotrel_storage::wal::CommitPosition) -> core::result::Result<S, alloc::string::String>, replay: impl core::ops::function::FnMut(&mut S, &knotrel_storage::wal::LogRecord) -> core::result::Result<knotrel_storage::wal::CommitPosition, alloc::string::String>) -> core::result::Result<knotrel_runtime::Recovered<S>, knotrel_runtime::RecoveryError>
