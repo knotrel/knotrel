@@ -292,6 +292,36 @@ writable by that user.
   and the graph starts `uninitialized` as without snapshots; no file is
   deleted. The engine may be changed between restarts.
 
+## Data directory
+
+Experimental, new in 1.4 ([http-api.md](http-api.md#persisted-graphs-experimental-new-in-14),
+[ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)).
+It persists the graphs created through `POST /v1/graphs` with
+`mode: source_managed`:
+
+```sh
+mkdir -p /srv/knotrel/data && sudo chown 10001:10001 /srv/knotrel/data
+docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
+  -e KNOTREL_DATA_DIR=/data \
+  -v /srv/knotrel/data:/data --stop-timeout 15 knotrel-server:example
+```
+
+- **One owner, and not with `KNOTREL_SNAPSHOT_DIR`.** Same lock rules as the
+  snapshot directory (`store.lock`). Setting both variables fails startup; in
+  source-managed mode the default graph's snapshots go to
+  `graphs/default/snapshots/`. To move a 1.3 snapshot directory, stop the
+  server and move its files there.
+- **Files.** `catalog-<sequence>.knrc` (the catalog, rewritten whole on every
+  creation, record update and deletion) and `graphs/<graph_id>/`.
+- **Startup.** Deletions published before a crash are finished, directories
+  without a catalog entry are removed, and every catalogued graph comes back
+  empty and `uninitialized` with its record, to be rebuilt by its feeder.
+  Startup fails on a locked, unreadable or corrupt directory: restore the
+  directory from a copy rather than deleting the catalog, which would lose
+  every persisted graph.
+- **Permissions.** The catalog holds tenant names and metadata, unencrypted:
+  protect the directory like the data.
+
 ## Gateway with TLS and authentication
 
 Knotrel has no TLS or authentication of its own. The supported way to expose

@@ -94,11 +94,13 @@ fail when it disagrees with the classification file.
 | `ServerConfig::with_authentication`, `ServerConfig::authentication` | Experimental | New in 1.3, with `KNOTREL_AUTH` ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
 | `ServerConfig::with_tenant_quotas`, `ServerConfig::tenant_max_graphs`, `ServerConfig::tenant_max_pending_jobs`, `ServerConfig::tenant_max_executing_jobs` | Experimental | New in 1.3, with `KNOTREL_TENANT_MAX_*` and the graph resource routes ([#155](https://github.com/knotrel/knotrel/issues/155)) |
 | `ServerConfig::with_snapshot_dir`, `ServerConfig::snapshot_dir` | Experimental | New in 1.3, with `KNOTREL_SNAPSHOT_DIR` and `POST /v1/snapshots` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)). `with_snapshot_dir` opens and locks the directory, and is accepted only in source-managed mode |
+| `ServerConfig::with_data_dir`, `ServerConfig::data_dir`, `ServerConfig::with_max_graphs`, `ServerConfig::max_graphs`, `ServerConfig::DEFAULT_MAX_GRAPHS`, `ServerConfig::MAX_GRAPHS_LIMIT` | Experimental | New in 1.4, with `KNOTREL_DATA_DIR` and `KNOTREL_MAX_GRAPHS` ([ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)). `with_data_dir` opens, locks and recovers the data directory; it cannot be combined with `with_snapshot_dir` |
 | `auth` (module), `auth::Action`, `auth::Authentication`, `auth::Authenticator`, `auth::Authorizer`, `auth::Forbidden`, `auth::GatewayIdentity`, `auth::IdentityError`, `auth::PeerRange`, `auth::Principal`, `auth::RequestHead`, `auth::Resource`, `auth::RoleAuthorizer`, `auth::TenantId`, `auth::Unauthenticated`, `auth::IDENTITY_HEADER_PREFIX`, `auth::SUBJECT_HEADER`, `auth::TENANT_HEADER`, `auth::ROLES_HEADER` | Experimental | New in 1.3: optional authentication extension and gateway-verified identity ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md), [http-api.md](http-api.md#authentication-opt-in)). `Action` and `Resource` are `#[non_exhaustive]` |
 | `auth::RateLimit`, `auth::RatePeriod`, `auth::AuditLevel`, `auth::ControlError` | Experimental | New in 1.4: rate limits per authenticated identity and audit output (with the `Authentication` methods `with_rate_limit`, `rate_limit`, `with_audit`, `audit`) (issue #185, [rate limits](http-api.md#rate-limits), [audit output](http-api.md#audit-output)). `RatePeriod` and `AuditLevel` are `#[non_exhaustive]` |
 | `ServerConfig::DEFAULT_FEEDER_RESERVED_JOBS`, `ServerConfig::MAX_FEEDER_RESERVED_JOBS` | Experimental | With `KNOTREL_FEEDER_RESERVED_JOBS` (R6; [reclassified](#reclassified-from-stable-to-experimental)) |
 | `Lifecycle`, `Phase` | Stable | `Phase` is `#[non_exhaustive]` from 1.0 |
 | `router_with_seeded_version`, `router_with_seeded_state`, `GateDecision`, `WorkerPauseHandle`, `advance_clock`, `lock_clock_for_test`, `reset_clock`, `percent_decode_position`, `percent_encode_position` | Internal | Behind the `test-support` feature: test instrumentation, unsupported in production |
+| `ServerConfig::with_data_dir_and_clock_for_test` | Internal | Behind the `test-support` feature: replaces the wall clock of creation keys in tests |
 | `Lifecycle::pause_next_worker`, `Lifecycle::pause_next_worker_after_lock`, `Lifecycle::pause_next_lock_request`, `Lifecycle::pause_next_ready_probe`, `Lifecycle::on_drain_loop`, `Lifecycle::on_gate` | Internal | Behind the `test-support` feature |
 
 ## Public dependencies of `knotrel-server`
@@ -137,6 +139,7 @@ dependencies, so no foreign type appears in its API.
 | `GraphIdentity`, `GraphConfig`, `SourceProgress`, `ImageHeader`, `NodeRecord`, `EdgeRecord` | Experimental | The logical image's content: public fields, built with struct literals |
 | `ImageSource`, `ImageSink`, `ImageError` | Experimental | Streaming publication and restore; a sink receives `finish` only after the checksum verified |
 | `LogicalImage`, `ImageCollector` | Experimental | In-memory image in canonical order (same content, same bytes) |
+| `sha256` | Experimental | New in 1.4: the digest function of request digests in idempotency entries (catalog creation entries, log mutation keys). Detects a changed request, not tampering |
 | `encode`, `decode`, `ImageLimits`, `FORMAT_VERSION`, `MAX_TEXT_BYTES`, `MAX_TOKEN_BYTES`, `MAX_METADATA_ENTRIES`, `MAX_METADATA_KEY_BYTES` | Experimental | Snapshot format version 1 (`encode` writes it; `decode` also reads checkpoints, version 2). The byte format itself is versioned separately: a reader rejects unknown versions, and migration is forward-only ([#160](https://github.com/knotrel/knotrel/issues/160)) |
 | `SnapshotStore`, `SnapshotId`, `SnapshotInfo`, `PublishReport` | Experimental | Store interface |
 | `LocalStore`, `LocalStoreOptions`, `DEFAULT_KEEP` | Experimental | Local filesystem store: OS advisory lock, atomic publication, retention (default keep 2) |
@@ -306,6 +309,7 @@ done only with an entry in `docs/api/approved-breaking-changes.yaml`.
 | `KNOTREL_FEEDER_RESERVED_JOBS` | Experimental (new in 0.9.0) |
 | `KNOTREL_AUTH`, `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3, [ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
 | `KNOTREL_SNAPSHOT_DIR` | Experimental (new in 1.3, [ADR 0016](architecture/0016-authority-snapshots-and-restore.md)) |
+| `KNOTREL_DATA_DIR`, `KNOTREL_MAX_GRAPHS` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)) |
 | `LOG_FORMAT` | Stable: `json` (any case) selects JSON log lines, any other value or none selects text. The content of log lines is internal |
 | `RUST_LOG` | Internal: filter syntax owned by `tracing-subscriber`; the default is `info` |
 | `KNOTREL_CONSOLE_*` prefix, `KNOTREL_UPSTREAM`, `KNOTREL_UPSTREAM_TIMEOUT` | Stable: reserved for the console container. The server defines no setting under these names and ignores them (no startup failure), so one environment file can configure both; every other unknown `KNOTREL_*` name fails startup |

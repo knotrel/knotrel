@@ -1482,6 +1482,13 @@ stable       knotrel_server::ServerConfig::with_mode
 stable       knotrel_server::ServerConfig::with_request_timeout
 stable       knotrel_server::ServerConfig::with_shutdown_timeout
 experimental knotrel_server::ServerConfig::with_snapshot_dir
+experimental knotrel_server::ServerConfig::DEFAULT_MAX_GRAPHS
+experimental knotrel_server::ServerConfig::MAX_GRAPHS_LIMIT
+experimental knotrel_server::ServerConfig::data_dir
+experimental knotrel_server::ServerConfig::max_graphs
+experimental knotrel_server::ServerConfig::with_data_dir
+internal     knotrel_server::ServerConfig::with_data_dir_and_clock_for_test
+experimental knotrel_server::ServerConfig::with_max_graphs
 stable       knotrel_server::ServerConfig::with_topology_lifecycle
 stable       knotrel_server::ServerMode
 stable       impl core::clone::Clone for knotrel_server::ServerMode
@@ -2567,6 +2574,7 @@ experimental knotrel_storage::backup::take_snapshot_backup
 experimental knotrel_storage::backup::verify_backup
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
+experimental knotrel_storage::sha256
 experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Reservation
 experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Reservation
 experimental impl core::clone::Clone for knotrel_runtime::BudgetError

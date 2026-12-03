@@ -140,3 +140,19 @@ pub use image::{
 };
 pub use local::{DEFAULT_KEEP, LocalStore, LocalStoreOptions};
 pub use store::{PublishReport, SnapshotId, SnapshotInfo, SnapshotStore};
+
+/// The SHA-256 digest (FIPS 180-4) of `bytes`.
+///
+/// The digest function of request digests in idempotency entries: the
+/// catalog's creation entries and the log's mutation keys compare these
+/// bytes. It detects a changed request, not tampering; nothing here is
+/// authenticated. `O(n)` time, constant memory.
+///
+/// ```
+/// let digest = knotrel_storage::sha256(b"abc");
+/// assert_eq!(digest[..4], [0xba, 0x78, 0x16, 0xbf]);
+/// ```
+#[must_use]
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    backup::digest(bytes)
+}

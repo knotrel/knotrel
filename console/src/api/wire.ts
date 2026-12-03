@@ -48,6 +48,7 @@ export const ERROR_CODES = [
   'graph_unavailable',
   'graph_uninitialized',
   'idempotency_key_reused',
+  'idempotency_window_full',
   'import_in_progress',
   'inspection_disabled',
   'inspection_unsupported',
@@ -65,6 +66,7 @@ export const ERROR_CODES = [
   'node_limit_exceeded',
   'out_of_order_sequence',
   'payload_too_large',
+  'persistence_unavailable',
   'precondition_failed',
   'rate_limited',
   'request_timeout',
@@ -134,3 +136,21 @@ export type GraphMode = NonNullable<Schemas['GraphResource']['mode']>;
 
 /** Every graph resource mode. */
 export const GRAPH_MODES = ['standalone', 'source_managed'] as const satisfies readonly GraphMode[];
+
+/** Authority recorded on a graph resource (experimental, new in 1.4). */
+export type GraphAuthority = Schemas['GraphResource']['authority'];
+
+/** Every graph resource authority. */
+export const GRAPH_AUTHORITIES = [
+  'direct',
+  'external',
+] as const satisfies readonly GraphAuthority[];
+
+/** Persistence recorded on a graph resource (experimental, new in 1.4). */
+export type GraphPersistence = Schemas['GraphResource']['persistence'];
+
+/** Every graph resource persistence. */
+export const GRAPH_PERSISTENCES = [
+  'none',
+  'snapshot',
+] as const satisfies readonly GraphPersistence[];
