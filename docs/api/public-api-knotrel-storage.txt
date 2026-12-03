@@ -543,7 +543,7 @@ pub knotrel_storage::backup::BackupManifest::end_position: u64
 pub knotrel_storage::backup::BackupManifest::files: alloc::vec::Vec<knotrel_storage::backup::BackupFile>
 pub knotrel_storage::backup::BackupManifest::kind: knotrel_storage::backup::BackupKind
 pub knotrel_storage::backup::BackupManifest::record: knotrel_storage::backup::BackupGraphRecord
-pub fn knotrel_storage::backup::BackupManifest::segment_path(first: u64) -> alloc::string::String
+pub fn knotrel_storage::backup::BackupManifest::segment_path(base: u64) -> alloc::string::String
 pub fn knotrel_storage::backup::BackupManifest::sha256sums(&self) -> alloc::string::String
 pub knotrel_storage::backup::BackupManifest::source: core::option::Option<knotrel_storage::backup::SourceReference>
 pub fn knotrel_storage::backup::BackupManifest::validate(&self) -> core::result::Result<(), knotrel_storage::backup::BackupError>
@@ -580,9 +580,9 @@ impl core::marker::UnsafeUnpin for knotrel_storage::backup::FileRole
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::FileRole
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::FileRole
 pub knotrel_storage::backup::FileRole::Checkpoint
-pub knotrel_storage::backup::FileRole::Segment { first, last }
-pub knotrel_storage::backup::FileRole::Segment::first: u64
-pub knotrel_storage::backup::FileRole::Segment::last: u64
+pub knotrel_storage::backup::FileRole::Segment { base, end }
+pub knotrel_storage::backup::FileRole::Segment::base: u64
+pub knotrel_storage::backup::FileRole::Segment::end: u64
 pub const knotrel_storage::backup::MANIFEST_FILE: &str = "MANIFEST"
 pub const knotrel_storage::backup::MANIFEST_FORMAT_VERSION: u16 = 1u16
 pub const knotrel_storage::backup::MAX_BACKUP_FILES: usize = 65_536usize

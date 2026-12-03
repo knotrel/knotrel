@@ -59,11 +59,11 @@ fn durable(id: &str) -> (BackupManifest, Vec<(String, Vec<u8>)>) {
     let contents = vec![
         (CHECKPOINT_FILE.to_owned(), b"checkpoint at 10".to_vec()),
         (
-            BackupManifest::segment_path(11),
+            BackupManifest::segment_path(10),
             b"records 11..=13".to_vec(),
         ),
         (
-            BackupManifest::segment_path(14),
+            BackupManifest::segment_path(13),
             b"records 14..=15".to_vec(),
         ),
     ];
@@ -79,18 +79,12 @@ fn durable(id: &str) -> (BackupManifest, Vec<(String, Vec<u8>)>) {
         files: vec![
             file(FileRole::Checkpoint, contents[0].0.clone(), &contents[0].1),
             file(
-                FileRole::Segment {
-                    first: 11,
-                    last: 13,
-                },
+                FileRole::Segment { base: 10, end: 13 },
                 contents[1].0.clone(),
                 &contents[1].1,
             ),
             file(
-                FileRole::Segment {
-                    first: 14,
-                    last: 15,
-                },
+                FileRole::Segment { base: 13, end: 15 },
                 contents[2].0.clone(),
                 &contents[2].1,
             ),
@@ -181,31 +175,19 @@ fn every_structural_rule_is_enforced() {
             m.files[1].path = "../../etc/passwd".into()
         }),
         ("gap after checkpoint", |m| {
-            m.files[1].role = FileRole::Segment {
-                first: 12,
-                last: 13,
-            };
-            m.files[1].path = BackupManifest::segment_path(12);
+            m.files[1].role = FileRole::Segment { base: 11, end: 13 };
+            m.files[1].path = BackupManifest::segment_path(11);
         }),
         ("gap between segments", |m| {
-            m.files[2].role = FileRole::Segment {
-                first: 15,
-                last: 15,
-            };
-            m.files[2].path = BackupManifest::segment_path(15);
+            m.files[2].role = FileRole::Segment { base: 14, end: 15 };
+            m.files[2].path = BackupManifest::segment_path(14);
         }),
         ("overlap", |m| {
-            m.files[2].role = FileRole::Segment {
-                first: 13,
-                last: 15,
-            };
-            m.files[2].path = BackupManifest::segment_path(13);
+            m.files[2].role = FileRole::Segment { base: 12, end: 15 };
+            m.files[2].path = BackupManifest::segment_path(12);
         }),
-        ("segment ends before it starts", |m| {
-            m.files[2].role = FileRole::Segment {
-                first: 14,
-                last: 13,
-            };
+        ("segment does not end after its base", |m| {
+            m.files[2].role = FileRole::Segment { base: 13, end: 13 };
         }),
         ("short of the end", |m| m.end_position = 16),
         ("past the end", |m| m.end_position = 14),
@@ -239,11 +221,8 @@ fn every_structural_rule_is_enforced() {
         ("no source", |m| m.source = None),
         ("a segment", |m| {
             m.files.push(file(
-                FileRole::Segment {
-                    first: 43,
-                    last: 43,
-                },
-                BackupManifest::segment_path(43),
+                FileRole::Segment { base: 42, end: 43 },
+                BackupManifest::segment_path(42),
                 b"",
             ));
         }),
@@ -436,13 +415,13 @@ fn a_truncated_segment_is_refused() {
     let (manifest, contents) = durable("b-1");
     let dir = write_set(&root.0, &manifest, &contents);
     publish_manifest(&dir, &manifest).unwrap();
-    let last = dir.join(BackupManifest::segment_path(14));
+    let last = dir.join(BackupManifest::segment_path(13));
     let bytes = fs::read(&last).unwrap();
     fs::write(&last, &bytes[..bytes.len() - 1]).unwrap();
     assert_eq!(
         verify_backup_set(&dir),
         Err(BackupError::LengthMismatch {
-            path: BackupManifest::segment_path(14),
+            path: BackupManifest::segment_path(13),
             expected: bytes.len() as u64,
             found: bytes.len() as u64 - 1,
         })
@@ -470,11 +449,11 @@ fn damaged_and_missing_files_are_refused() {
     fs::write(&checkpoint, &bytes).unwrap();
     assert!(verify_backup_set(&dir).is_ok());
 
-    fs::remove_file(dir.join(BackupManifest::segment_path(11))).unwrap();
+    fs::remove_file(dir.join(BackupManifest::segment_path(10))).unwrap();
     assert_eq!(
         verify_backup_set(&dir),
         Err(BackupError::MissingFile {
-            path: BackupManifest::segment_path(11)
+            path: BackupManifest::segment_path(10)
         })
     );
 
@@ -987,7 +966,7 @@ fn io_failures_are_reported_with_their_operation() {
 
     // Verifying a listed file: open and read failures, interrupted reads
     // retried, and a file that grows while it is read.
-    let segment = "00000000000000000014.wal";
+    let segment = "00000000000000000013.wal";
     let fs = OpenFs {
         name: segment,
         behavior: OpenBehavior::Fail(denied),

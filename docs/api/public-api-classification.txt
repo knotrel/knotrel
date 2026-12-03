@@ -2412,8 +2412,8 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::back
 experimental knotrel_storage::backup::FileRole
 experimental knotrel_storage::backup::FileRole::Checkpoint
 experimental knotrel_storage::backup::FileRole::Segment
-experimental knotrel_storage::backup::FileRole::Segment::first
-experimental knotrel_storage::backup::FileRole::Segment::last
+experimental knotrel_storage::backup::FileRole::Segment::base
+experimental knotrel_storage::backup::FileRole::Segment::end
 experimental impl core::clone::Clone for knotrel_storage::backup::FileRole
 internal     impl core::clone::TrivialClone for knotrel_storage::backup::FileRole
 experimental impl core::cmp::Eq for knotrel_storage::backup::FileRole

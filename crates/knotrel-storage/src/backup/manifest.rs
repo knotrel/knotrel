@@ -11,7 +11,7 @@
 //! | Graph record | graph ID (text), tenant ID (optional text), creation time `u64`, record revision `u64`, engine, authority, persistence, residency (texts holding tokens), name, description, environment (optional texts), metadata count `u16`, then key/value pairs (texts) in strictly ascending key order |
 //! | Positions | checkpoint position `u64`, end position `u64` |
 //! | Source (kind 2 only) | snapshot sequence `u64`, source ID, source epoch, source position (optional texts) |
-//! | Files | count `u32`, then per file: role `u8` (1 checkpoint, 2 segment), path (text), the file's format version `u16`, length `u64`, SHA-256 (32 bytes), and for a segment its first and last position `u64` |
+//! | Files | count `u32`, then per file: role `u8` (1 checkpoint, 2 segment), path (text), the file's format version `u16`, length `u64`, SHA-256 (32 bytes), and for a segment its base and end position `u64` |
 //! | Trailer (12 bytes) | total length `u64`, CRC-32C `u32` of every preceding byte |
 //!
 //! A text is a `u16` byte length followed by that many bytes of UTF-8. An
@@ -65,7 +65,7 @@ const MAGIC: [u8; 8] = *b"KNRLBKUP";
 const HEADER_LEN: usize = 16;
 /// Length of the trailer.
 const TRAILER_LEN: usize = 12;
-/// Digits of the zero-padded first position in a segment's file name.
+/// Digits of the zero-padded base position in a segment's file name.
 const POSITION_DIGITS: usize = 20;
 /// Extension of a segment copy.
 const SEGMENT_SUFFIX: &str = ".wal";
@@ -244,12 +244,15 @@ pub enum FileRole {
     /// (`external/snapshot` graph), at path [`CHECKPOINT_FILE`].
     Checkpoint,
     /// The copy of a log segment, at the path
-    /// [`BackupManifest::segment_path`] gives for `first`.
+    /// [`BackupManifest::segment_path`] gives for `base`. It holds the
+    /// contiguous log records after `base` up to `end`, as
+    /// [`wal::SegmentInfo`](crate::wal::SegmentInfo) does.
     Segment {
-        /// Position of the segment's first record.
-        first: u64,
-        /// Position of the segment's last record, at least `first`.
-        last: u64,
+        /// The position before the segment's first record.
+        base: u64,
+        /// The position after its last record, greater than `base`: a
+        /// segment copy holds at least one record.
+        end: u64,
     },
 }
 
@@ -283,10 +286,10 @@ pub struct BackupFile {
 /// - every text and token is within its bound, and the record's authority and
 ///   persistence match the kind;
 /// - exactly one checkpoint file, first, at [`CHECKPOINT_FILE`];
-/// - every segment at its canonical path, with `first <= last`;
+/// - every segment at its canonical path, with `base < end`;
 /// - [`BackupKind::Durable`]: `checkpoint_position <= end_position`, the
-///   segments start at `checkpoint_position + 1`, each starts right after the
-///   previous one's last position, the last ends exactly at `end_position`,
+///   first segment's base is `checkpoint_position`, each one's base is the
+///   previous one's end, the last ends exactly at `end_position`,
 ///   and there is none when the two positions are equal; no source
 ///   reference;
 /// - [`BackupKind::ExternalSnapshot`]: no segment, equal positions, and a
@@ -326,8 +329,8 @@ pub struct BackupFile {
 ///             sha256: Sha256Digest::of(checkpoint),
 ///         },
 ///         BackupFile {
-///             role: FileRole::Segment { first: 11, last: 12 },
-///             path: BackupManifest::segment_path(11),
+///             role: FileRole::Segment { base: 10, end: 12 },
+///             path: BackupManifest::segment_path(10),
 ///             format_version: 1,
 ///             length: segment.len() as u64,
 ///             sha256: Sha256Digest::of(segment),
@@ -366,12 +369,12 @@ pub struct BackupManifest {
 }
 
 impl BackupManifest {
-    /// The canonical path of the copy of the segment whose first record is
-    /// at position `first`: `segments/` followed by the position in 20
-    /// zero-padded digits and `.wal`.
+    /// The canonical path of the copy of the segment with base position
+    /// `base`: `segments/` followed by the position in 20 zero-padded digits
+    /// and `.wal`.
     #[must_use]
-    pub fn segment_path(first: u64) -> String {
-        format!("{SEGMENTS_DIR}/{first:0POSITION_DIGITS$}{SEGMENT_SUFFIX}")
+    pub fn segment_path(base: u64) -> String {
+        format!("{SEGMENTS_DIR}/{base:0POSITION_DIGITS$}{SEGMENT_SUFFIX}")
     }
 
     /// Checks every rule listed on the type. `O(files + size of the texts)`.
@@ -442,9 +445,9 @@ impl BackupManifest {
             out.u16(file.format_version);
             out.u64(file.length);
             out.bytes(file.sha256.as_bytes());
-            if let FileRole::Segment { first, last } = file.role {
-                out.u64(first);
-                out.u64(last);
+            if let FileRole::Segment { base, end } = file.role {
+                out.u64(base);
+                out.u64(end);
             }
         }
 
@@ -584,8 +587,8 @@ impl BackupManifest {
             let role = match role_code {
                 1 => FileRole::Checkpoint,
                 2 => FileRole::Segment {
-                    first: input.u64()?,
-                    last: input.u64()?,
+                    base: input.u64()?,
+                    end: input.u64()?,
                 },
                 _ => return Err(BackupError::corrupt("unknown file role")),
             };
@@ -696,19 +699,19 @@ impl BackupManifest {
                 }
                 let mut expected = self.checkpoint_position;
                 for file in segments {
-                    let FileRole::Segment { first, last } = file.role else {
+                    let FileRole::Segment { base, end } = file.role else {
                         return Err("more than one checkpoint file".into());
                     };
-                    if file.path != Self::segment_path(first) {
+                    if file.path != Self::segment_path(base) {
                         return Err("segment path is not canonical".into());
                     }
-                    if first > last {
-                        return Err("segment ends before it starts".into());
+                    if base >= end {
+                        return Err("segment does not end after its base".into());
                     }
-                    if expected.checked_add(1) != Some(first) {
+                    if base != expected {
                         return Err("segments are not contiguous".into());
                     }
-                    expected = last;
+                    expected = end;
                 }
                 if expected != self.end_position {
                     return Err("segments do not end at the end position".into());

@@ -11,7 +11,7 @@
 //! | File | Content |
 //! | --- | --- |
 //! | [`CHECKPOINT_FILE`] | a byte-for-byte copy of a published checkpoint at position C (durable graph), or of the published snapshot (`external/snapshot` graph) |
-//! | `segments/<first position>.wal` | byte-for-byte copies of the log segments after C, the last one cut right after record E (durable graphs only) |
+//! | `segments/<base position>.wal` | byte-for-byte copies of the log segments after C, the last one cut right after record E (durable graphs only) |
 //! | [`SHA256SUMS_FILE`] | the digests in `sha256sum` format, informative, so a copy can be checked off-host with standard tools |
 //! | [`MANIFEST_FILE`] | the [`BackupManifest`], published last |
 //!
