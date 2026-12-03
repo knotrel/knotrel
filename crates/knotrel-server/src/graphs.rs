@@ -497,6 +497,9 @@ pub(crate) async fn create(
         Ok(handle) => handle,
         Err(error) => return creation_failure(error),
     };
+    // Before the identifier leaves this handler (idempotent replay or
+    // response), so every response of the graph carries it.
+    let _ = handle.write_now(|state| state.set_graph_id(handle.id().as_str()));
     if let Some(key) = key {
         idempotency.remember(
             tenant.clone(),

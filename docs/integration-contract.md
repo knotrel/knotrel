@@ -126,6 +126,7 @@ To ensure deterministic synchronization and prevent split-brain anomalies or cro
    - Type: UTF-8 string (1–64 characters, `[a-zA-Z0-9_-]+`).
    - Scope: Identifies the logical graph dataset or projection. Default: `"default"`.
    - Invariant: A Knotrel instance validates `graph_id` in every feeder payload. Mismatched IDs are rejected with HTTP 400 (`invalid_graph_id`).
+   - Per-graph feeding (experimental, new in 1.4, #155): a `source_managed` graph created through `POST /v1/graphs` is fed through `POST /v1/graphs/{graph_id}/feeder/{session,heartbeat,import,events,barrier,gap}`, with the protocol of this document. There the body's `graph_id` must equal the graph in the path (its server-generated `g_…` identifier), else 400 `invalid_graph_id`; the single-graph routes `/v1/feeder/...` keep accepting only `"default"`. Each graph has its own session, lease, generation, delivery sequence and synchronization status; `instance_id` and the single import permit are server-wide, and `GET /ready` describes the default graph only. See [http-api.md](http-api.md#per-graph-feeder-routes).
 
 3. **Published Graph Generation (`generation`):**
    - Type: Unsigned 64-bit integer (`u64`), represented as a JSON integer (for example `"generation": 3`). A JSON string such as `"3"` is rejected with 422 `invalid_request`.

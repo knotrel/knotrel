@@ -541,6 +541,7 @@ impl FeederRejection {
             FeederError::ImportInProgress
             | FeederError::LaneBusy(_)
             | FeederError::Unavailable
+            | FeederError::GraphGone
             | FeederError::ModeMismatch
             | FeederError::StaleInstanceId(_)
             | FeederError::InvalidInstanceId(_)

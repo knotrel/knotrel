@@ -1970,7 +1970,9 @@ A graph resource is a graph owned by one tenant, with a descriptive record. The
 routes create, list, read, update and delete graph resources. From 1.4, the
 [per-graph data routes](#per-graph-data-routes-experimental-new-in-14) read
 and change a created graph's content (operations, batches, stats,
-inspection); the per-graph feeder routes are not part of this release yet.
+inspection), and the
+[per-graph feeder routes](#per-graph-feeder-routes) synchronize a
+`source_managed` graph from its source.
 The single-graph routes keep acting on the default graph, and their contract
 is unchanged.
 
@@ -2157,8 +2159,8 @@ error codes of the single-graph route it mirrors. The differences:
   (recorded at creation, defaulting to `KNOTREL_MODE`) decides whether
   mutations are accepted: a `source_managed` graph answers 409
   `direct_mutation_disabled`, and its queries answer like the source-managed
-  default graph's (503 `uninitialized` until a baseline exists; feeding a
-  created graph is not part of this release yet). A `standalone` graph
+  default graph's (503 `uninitialized` until a baseline is imported through
+  the [per-graph feeder routes](#per-graph-feeder-routes)). A `standalone` graph
   accepts mutations on a source-managed server.
 - **Query parameters.** `tenant` is the only parameter read by operations,
   batch and stats (others are ignored, as on the single-graph routes); the
@@ -2201,3 +2203,51 @@ tenant quota is counted as
 graph or tenant label, so the series count stays bounded. The graph size
 gauges (`knotrel_graph_nodes`, `knotrel_graph_edges`) keep describing the
 default graph.
+
+### Per-graph feeder routes
+
+Implemented by [#155](https://github.com/knotrel/knotrel/issues/155) (third
+part, G3). Experimental, like the data routes above.
+
+| Route | Role | Same contract as |
+| --- | --- | --- |
+| `POST /v1/graphs/{graph_id}/feeder/session` | `feeder-control` | `POST /v1/feeder/session` |
+| `POST /v1/graphs/{graph_id}/feeder/heartbeat` | `feeder-control` | `POST /v1/feeder/heartbeat` |
+| `POST /v1/graphs/{graph_id}/feeder/import` | `import` | `POST /v1/feeder/import` |
+| `POST /v1/graphs/{graph_id}/feeder/events` | `feeder-data` | `POST /v1/feeder/events` |
+| `POST /v1/graphs/{graph_id}/feeder/barrier` | `feeder-control` | `POST /v1/feeder/barrier` |
+| `POST /v1/graphs/{graph_id}/feeder/gap` | `feeder-control` | `POST /v1/feeder/gap` |
+
+Each route feeds the `source_managed` graph `graph_id` with the request
+bodies, headers, responses, validation order, error codes and
+synchronization rules of the feeder route it mirrors. Tenant scope, the 404
+for every graph outside it, the per-graph fail-stop (409
+`graph_unavailable`), admission and tenant quotas are those of the data
+routes above. In addition:
+
+- **Graph identifier.** The `graph_id` field of an import, events, barrier
+  and gap body must equal the graph in the path, else 400
+  `invalid_graph_id`; the single-graph feeder routes keep accepting only
+  `default`. Responses carry the graph's identifier in `X-Knotrel-Graph-Id`
+  and in the barrier response's `graph_id`.
+- **Mode.** The graph's recorded mode decides: a `standalone` graph answers
+  409 `mode_conflict` whatever the server's mode, and a `source_managed`
+  graph accepts feeder requests on a standalone server too.
+  `X-Knotrel-Instance-Id` and the body's `instance_id` are the server's
+  instance, as on the single-graph routes.
+- **State per graph.** Each graph has its own feeder session, lease,
+  generation, delivery sequence, deduplication window and synchronization
+  status; a gap or an expired lease on one graph leaves the others as they
+  are.
+- **Imports.** The tenant is authorized and the graph looked up before the
+  import permit is taken and before any body byte is read. There is one
+  import permit per server, shared by all graphs: a second concurrent import
+  answers 503 `import_in_progress` whichever graph it targets. The body
+  limit is `KNOTREL_MAX_IMPORT_BODY_BYTES`. A created graph's first import
+  does not move `/ready` or the server's lifecycle: `/ready` keeps
+  describing the default graph only.
+- **Metrics.** The HTTP metrics carry these route templates. Feeder
+  observations of created graphs go into the same unlabeled series as the
+  default graph's; the synchronization gauges (`knotrel_sync_status`,
+  last-applied age, catch-up duration) and the graph size gauges keep
+  describing the default graph.

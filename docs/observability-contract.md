@@ -1825,9 +1825,9 @@ claim is made for snapshots (tracked by #187).
 
 ## 24. Per-graph data routes (experimental, new in 1.4)
 
-The per-graph data routes of #155 G2 (`docs/http-api.md`, "Per-graph data
-routes") run the jobs of the single-graph routes on graphs created through
-`/v1/graphs`. No metric gains a graph or tenant label: every series stays
+The per-graph data and feeder routes of #155 G2 and G3 (`docs/http-api.md`,
+"Per-graph data routes" and "Per-graph feeder routes") run the jobs of the
+single-graph routes on graphs created through `/v1/graphs`. No metric gains a graph or tenant label: every series stays
 bounded by compile-time sets, whatever the number of graphs or tenants.
 
 - **`route`** gains the seven templates `/v1/graphs/{graph_id}/operations`,
@@ -1835,6 +1835,12 @@ bounded by compile-time sets, whatever the number of graphs or tenants.
   `/edges` (always registered). Graph and node identifiers never appear in
   the label. The bound grows by 7 × 10 × 7 = 490 series for
   `http_requests_total` and 7 × 18 = 126 for
+  `http_request_duration_seconds`.
+- **`route`** also gains the six feeder templates
+  `/v1/graphs/{graph_id}/feeder/session`, `/heartbeat`, `/import`,
+  `/events`, `/gap` and `/barrier` (always registered, in both modes; a
+  `standalone` graph answers them 409). The bound grows by 6 × 10 × 7 = 420
+  series for `http_requests_total` and 6 × 18 = 108 for
   `http_request_duration_seconds`.
 - **`requests_rejected_total`** gains `reason="tenant_quota"`, `lane="none"`,
   in both modes: a job on a created graph refused at admission because its
@@ -1855,16 +1861,27 @@ bounded by compile-time sets, whatever the number of graphs or tenants.
   created graph whose recorded mode differs from the server's, such as a
   mutation of a `standalone` graph on a source-managed server, is recorded
   only where the server's mode has that series. `knotrel_graph_nodes`,
-  `knotrel_graph_edges`, the lane gauges, readiness, the unavailable flag and
-  the feeder metrics keep describing the default graph.
+  `knotrel_graph_edges`, the lane gauges, readiness and the unavailable flag
+  keep describing the default graph.
+- **Feeder families.** Feeder events, feeder rejections,
+  desynchronizations and import results of created graphs go into the
+  existing unlabeled counters, so they count over all
+  graphs. The import permit is server-wide, and its occupancy and
+  `import_capacity` rejection already describe the whole server. The
+  synchronization gauges (status, lease remaining, last-applied age) and the
+  catch-up histogram keep describing the default graph: a created graph
+  neither sets nor stamps them.
 
-The calculated maximum grows by 617 series in both modes (490 + 126 + 1).
-The seven-template growth applies whether or not inspection is enabled,
-because the routes are always registered.
+The calculated maximum grows by 1145 series in both modes (490 + 126 + 1
+for the data routes and the quota reason, 420 + 108 for the feeder routes).
+The template growth applies whether or not inspection is enabled, because
+the routes are always registered.
 
 **Tests.** `tests/graph_data.rs`
 (`metrics_label_per_graph_routes_and_expose_the_tenant_quota_reason`) checks
 the route templates and the zero-valued `tenant_quota` series;
+`tests/graph_feeder.rs` feeds a created graph end to end and checks that
+the default graph and `/ready` are unaffected;
 `service::per_graph_tests` checks that a refused job is counted once, without
 labels, and that a deleted graph is not counted. The label values are pinned
 by `metrics::tests::rejection_series_pair_each_reason_with_its_lane` and

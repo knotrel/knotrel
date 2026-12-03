@@ -101,10 +101,16 @@ pub(crate) enum GraphRoute {
     Node,
     NodeEdges,
     Edges,
+    FeederSession,
+    FeederHeartbeat,
+    FeederImport,
+    FeederEvents,
+    FeederGap,
+    FeederBarrier,
 }
 
 impl GraphRoute {
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Operations,
         Self::Batch,
         Self::Stats,
@@ -112,6 +118,12 @@ impl GraphRoute {
         Self::Node,
         Self::NodeEdges,
         Self::Edges,
+        Self::FeederSession,
+        Self::FeederHeartbeat,
+        Self::FeederImport,
+        Self::FeederEvents,
+        Self::FeederGap,
+        Self::FeederBarrier,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -123,6 +135,12 @@ impl GraphRoute {
             Self::Node => "/v1/graphs/{graph_id}/nodes/{node}",
             Self::NodeEdges => "/v1/graphs/{graph_id}/nodes/{node}/edges",
             Self::Edges => "/v1/graphs/{graph_id}/edges",
+            Self::FeederSession => "/v1/graphs/{graph_id}/feeder/session",
+            Self::FeederHeartbeat => "/v1/graphs/{graph_id}/feeder/heartbeat",
+            Self::FeederImport => "/v1/graphs/{graph_id}/feeder/import",
+            Self::FeederEvents => "/v1/graphs/{graph_id}/feeder/events",
+            Self::FeederGap => "/v1/graphs/{graph_id}/feeder/gap",
+            Self::FeederBarrier => "/v1/graphs/{graph_id}/feeder/barrier",
         }
     }
 }
@@ -1473,8 +1491,12 @@ fn lifecycle_disabled_response() -> Response {
     )
 }
 
-fn check_feeder_headers(service: &Service, headers: &HeaderMap) -> Option<Response> {
-    if service.mode() != crate::ServerMode::SourceManaged {
+fn check_feeder_headers(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+) -> Option<Response> {
+    if target.mode(service) != crate::ServerMode::SourceManaged {
         return Some(error_response(
             StatusCode::CONFLICT,
             ErrorCode::ModeConflict,
@@ -1516,24 +1538,34 @@ fn check_body_instance_id(service: &Service, body_instance_id: &str) -> Option<R
     None
 }
 
-fn check_default_graph_id(graph_id: &str) -> Option<Response> {
-    if graph_id != DEFAULT_GRAPH_ID {
-        return Some(error_response(
-            StatusCode::BAD_REQUEST,
-            ErrorCode::InvalidGraphId,
-            format!("unsupported graph ID; only '{DEFAULT_GRAPH_ID}' is supported"),
-        ));
+/// 400 `invalid_graph_id` unless the body's `graph_id` names `target`: the
+/// default graph on `/v1/feeder/...`, the graph in the path on
+/// `/v1/graphs/{graph_id}/feeder/...`.
+fn check_graph_id(target: &Target, graph_id: &str) -> Option<Response> {
+    if graph_id == target.graph_id() {
+        return None;
     }
-    None
+    let message = if target.is_default() {
+        format!("unsupported graph ID; only '{DEFAULT_GRAPH_ID}' is supported")
+    } else {
+        "graph_id must equal the graph in the path".into()
+    };
+    Some(error_response(
+        StatusCode::BAD_REQUEST,
+        ErrorCode::InvalidGraphId,
+        message,
+    ))
 }
 
-fn check_service_available(service: &Service) -> Option<Response> {
-    if service.is_unavailable() {
+/// The refusal of a feeder request to a failed graph, counted as the
+/// `unavailable` rejection: 503 `unavailable` for the default graph, 409
+/// `graph_unavailable` for a created graph.
+fn check_service_available(service: &Service, target: &Target) -> Option<Response> {
+    if target.is_failed(service) {
         service.count_rejection(crate::metrics::Rejection::Unavailable);
-        return Some(error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            ErrorCode::Unavailable,
-            "graph worker unavailable".into(),
+        return Some(feeder_error_on(
+            target,
+            crate::service::FeederError::Unavailable,
         ));
     }
     None
@@ -1545,19 +1577,30 @@ pub(crate) async fn feeder_session(
     State(service): State<Service>,
     request: Result<SimdJson<SessionRequest>, Response>,
 ) -> Response {
-    if let Some(rejection) = check_feeder_headers(&service, &headers) {
+    feeder_session_on(&service, &Target::Default, &headers, request).await
+}
+
+/// The checks and execution of `feeder_session` after authorization, on `target`
+/// (shared with the per-graph feeder route).
+pub(crate) async fn feeder_session_on(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    request: Result<SimdJson<SessionRequest>, Response>,
+) -> Response {
+    if let Some(rejection) = check_feeder_headers(service, target, headers) {
         return rejection;
     }
     let SimdJson(session_req) = match request {
         Ok(req) => req,
         Err(response) => return response,
     };
-    if let Some(rejection) = check_body_instance_id(&service, &session_req.instance_id) {
+    if let Some(rejection) = check_body_instance_id(service, &session_req.instance_id) {
         return rejection;
     }
-    match service.register_session(session_req).await {
+    match service.register_session(target, session_req).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
-        Err(err) => feeder_error(err),
+        Err(err) => feeder_error_on(target, err),
     }
 }
 
@@ -1567,19 +1610,30 @@ pub(crate) async fn feeder_heartbeat(
     State(service): State<Service>,
     request: Result<SimdJson<HeartbeatRequest>, Response>,
 ) -> Response {
-    if let Some(rejection) = check_feeder_headers(&service, &headers) {
+    feeder_heartbeat_on(&service, &Target::Default, &headers, request).await
+}
+
+/// The checks and execution of `feeder_heartbeat` after authorization, on `target`
+/// (shared with the per-graph feeder route).
+pub(crate) async fn feeder_heartbeat_on(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    request: Result<SimdJson<HeartbeatRequest>, Response>,
+) -> Response {
+    if let Some(rejection) = check_feeder_headers(service, target, headers) {
         return rejection;
     }
     let SimdJson(heartbeat_req) = match request {
         Ok(req) => req,
         Err(response) => return response,
     };
-    if let Some(rejection) = check_body_instance_id(&service, &heartbeat_req.instance_id) {
+    if let Some(rejection) = check_body_instance_id(service, &heartbeat_req.instance_id) {
         return rejection;
     }
-    match service.heartbeat(heartbeat_req).await {
+    match service.heartbeat(target, heartbeat_req).await {
         Ok(res) => (StatusCode::OK, Json(res)).into_response(),
-        Err(err) => feeder_error(err),
+        Err(err) => feeder_error_on(target, err),
     }
 }
 
@@ -1665,13 +1719,25 @@ pub(crate) async fn feeder_import(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    if let Some(rejection) = check_feeder_headers(&service, &headers) {
+    feeder_import_on(&service, &Target::Default, &headers, body).await
+}
+
+/// The checks and execution of `feeder_import` after authorization, on
+/// `target` (shared with the per-graph feeder route). The single import
+/// permit is server-wide: one import at a time across all graphs.
+pub(crate) async fn feeder_import_on(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    if let Some(rejection) = check_feeder_headers(service, target, headers) {
         return rejection;
     }
-    if let Some(rejection) = check_json_content_type(&headers) {
+    if let Some(rejection) = check_json_content_type(headers) {
         return rejection;
     }
-    if let Some(rejection) = check_service_available(&service) {
+    if let Some(rejection) = check_service_available(service, target) {
         return rejection;
     }
     let if_match = headers
@@ -1682,27 +1748,27 @@ pub(crate) async fn feeder_import(
     // 1. Acquire the single owned import permit BEFORE consuming body bytes!
     let mut permit = match service.acquire_import_permit() {
         Ok(permit) => permit,
-        Err(err) => return feeder_error(err),
+        Err(err) => return feeder_error_on(target, err),
     };
 
     // 2. Read body bytes with bounded limit under acquired permit. Either
     // failure is a `payload_rejected` import; only the limit answers 413.
-    let read = read_import_body(&headers, body, service.max_import_body_bytes()).await;
+    let read = read_import_body(headers, body, service.max_import_body_bytes()).await;
     permit.received(read.is_ok());
     let bytes = match read {
         Ok(bytes) => bytes,
         Err(BodyReadError::TooLarge) => {
-            return feeder_error(crate::service::FeederError::PayloadTooLarge);
+            return feeder_error_on(target, crate::service::FeederError::PayloadTooLarge);
         }
         Err(BodyReadError::Unreadable) => return unreadable_body_response(),
     };
 
     // 3. Dispatch to service.import, transferring owned permit and raw bytes
-    match service.import(permit, bytes, if_match).await {
+    match service.import(target, permit, bytes, if_match).await {
         Ok(res) => {
             let metadata = crate::service::ResponseMetadata {
                 instance_id: res.instance_id.clone(),
-                graph_id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
+                graph_id: target.graph_id(),
                 generation: res.generation,
                 state_version: res.state_version.clone(),
                 source_position: Some(res.source_position.clone()),
@@ -1712,7 +1778,7 @@ pub(crate) async fn feeder_import(
             inject_metadata_headers(response.headers_mut(), metadata);
             response
         }
-        Err(err) => feeder_error(err),
+        Err(err) => feeder_error_on(target, err),
     }
 }
 
@@ -1722,23 +1788,34 @@ pub(crate) async fn feeder_events(
     State(service): State<Service>,
     request: Result<SimdJson<FeederEventsRequest>, Response>,
 ) -> Response {
-    if let Some(rejection) = check_feeder_headers(&service, &headers) {
+    feeder_events_on(&service, &Target::Default, &headers, request).await
+}
+
+/// The checks and execution of `feeder_events` after authorization, on `target`
+/// (shared with the per-graph feeder route).
+pub(crate) async fn feeder_events_on(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    request: Result<SimdJson<FeederEventsRequest>, Response>,
+) -> Response {
+    if let Some(rejection) = check_feeder_headers(service, target, headers) {
         return rejection;
     }
     let SimdJson(events_req) = match request {
         Ok(req) => req,
         Err(response) => return response,
     };
-    if let Some(rejection) = check_body_instance_id(&service, &events_req.instance_id) {
+    if let Some(rejection) = check_body_instance_id(service, &events_req.instance_id) {
         return rejection;
     }
-    if let Some(rejection) = check_default_graph_id(&events_req.graph_id) {
+    if let Some(rejection) = check_graph_id(target, &events_req.graph_id) {
         return rejection;
     }
-    if let Some(rejection) = check_service_available(&service) {
+    if let Some(rejection) = check_service_available(service, target) {
         return rejection;
     }
-    match service.apply_events(events_req).await {
+    match service.apply_events(target, events_req).await {
         Ok(crate::service::FeederEventsResult::Applied { response, metadata }) => {
             let mut res = (StatusCode::OK, Json(response)).into_response();
             inject_metadata_headers(res.headers_mut(), metadata);
@@ -1758,7 +1835,7 @@ pub(crate) async fn feeder_events(
             inject_metadata_headers(res.headers_mut(), metadata);
             res
         }
-        Err(err) => feeder_error(err),
+        Err(err) => feeder_error_on(target, err),
     }
 }
 
@@ -1768,29 +1845,40 @@ pub(crate) async fn feeder_gap(
     State(service): State<Service>,
     request: Result<SimdJson<GapRequest>, Response>,
 ) -> Response {
-    if let Some(rejection) = check_feeder_headers(&service, &headers) {
+    feeder_gap_on(&service, &Target::Default, &headers, request).await
+}
+
+/// The checks and execution of `feeder_gap` after authorization, on `target`
+/// (shared with the per-graph feeder route).
+pub(crate) async fn feeder_gap_on(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    request: Result<SimdJson<GapRequest>, Response>,
+) -> Response {
+    if let Some(rejection) = check_feeder_headers(service, target, headers) {
         return rejection;
     }
     let SimdJson(gap_req) = match request {
         Ok(req) => req,
         Err(response) => return response,
     };
-    if let Some(rejection) = check_body_instance_id(&service, &gap_req.instance_id) {
+    if let Some(rejection) = check_body_instance_id(service, &gap_req.instance_id) {
         return rejection;
     }
-    if let Some(rejection) = check_default_graph_id(&gap_req.graph_id) {
+    if let Some(rejection) = check_graph_id(target, &gap_req.graph_id) {
         return rejection;
     }
-    if let Some(rejection) = check_service_available(&service) {
+    if let Some(rejection) = check_service_available(service, target) {
         return rejection;
     }
-    match service.declare_gap(gap_req).await {
+    match service.declare_gap(target, gap_req).await {
         Ok((res, metadata)) => {
             let mut response = (StatusCode::OK, Json(res)).into_response();
             inject_metadata_headers(response.headers_mut(), metadata);
             response
         }
-        Err(err) => feeder_error(err),
+        Err(err) => feeder_error_on(target, err),
     }
 }
 
@@ -1800,29 +1888,57 @@ pub(crate) async fn feeder_barrier(
     State(service): State<Service>,
     request: Result<SimdJson<crate::service::BarrierRequest>, Response>,
 ) -> Response {
-    if let Some(rejection) = check_feeder_headers(&service, &headers) {
+    feeder_barrier_on(&service, &Target::Default, &headers, request).await
+}
+
+/// The checks and execution of `feeder_barrier` after authorization, on `target`
+/// (shared with the per-graph feeder route).
+pub(crate) async fn feeder_barrier_on(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    request: Result<SimdJson<crate::service::BarrierRequest>, Response>,
+) -> Response {
+    if let Some(rejection) = check_feeder_headers(service, target, headers) {
         return rejection;
     }
     let SimdJson(barrier_req) = match request {
         Ok(req) => req,
         Err(response) => return response,
     };
-    if let Some(rejection) = check_body_instance_id(&service, &barrier_req.instance_id) {
+    if let Some(rejection) = check_body_instance_id(service, &barrier_req.instance_id) {
         return rejection;
     }
-    if let Some(rejection) = check_default_graph_id(&barrier_req.graph_id) {
+    if let Some(rejection) = check_graph_id(target, &barrier_req.graph_id) {
         return rejection;
     }
-    if let Some(rejection) = check_service_available(&service) {
+    if let Some(rejection) = check_service_available(service, target) {
         return rejection;
     }
-    match service.declare_barrier(barrier_req).await {
+    match service.declare_barrier(target, barrier_req).await {
         Ok((res, metadata)) => {
             let mut response = (StatusCode::OK, Json(res)).into_response();
             inject_metadata_headers(response.headers_mut(), metadata);
             response
         }
-        Err(err) => feeder_error(err),
+        Err(err) => feeder_error_on(target, err),
+    }
+}
+
+/// The response to a refused or failed feeder request on `target`: as
+/// [`feeder_error`], except that a failed created graph answers 409
+/// `graph_unavailable` and a created graph deleted after its lookup answers
+/// 404 `graph_not_found`.
+fn feeder_error_on(target: &Target, err: crate::service::FeederError) -> Response {
+    use crate::service::FeederError;
+    match err {
+        FeederError::Unavailable if !target.is_default() => {
+            service_error_on(target, ServiceError::Unavailable)
+        }
+        FeederError::GraphGone if !target.is_default() => {
+            service_error_on(target, ServiceError::GraphGone)
+        }
+        err => feeder_error(err),
     }
 }
 
@@ -1850,7 +1966,7 @@ fn feeder_error(err: crate::service::FeederError) -> Response {
             }
             .into(),
         ),
-        FeederError::Unavailable => error_response(
+        FeederError::Unavailable | FeederError::GraphGone => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Unavailable,
             "graph worker unavailable".into(),
@@ -3671,18 +3787,18 @@ mod tests {
             "x-knotrel-instance-id",
             HeaderValue::from_bytes(b"\xff").unwrap(),
         );
-        let resp = check_feeder_headers(&service, &headers).unwrap();
+        let resp = check_feeder_headers(&service, &Target::Default, &headers).unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         // 2. Non-default graph_id
-        let resp = check_default_graph_id("custom_graph").unwrap();
+        let resp = check_graph_id(&Target::Default, "custom_graph").unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-        assert!(check_default_graph_id("default").is_none());
+        assert!(check_graph_id(&Target::Default, "default").is_none());
 
         // 3. check_service_available
-        assert!(check_service_available(&service).is_none());
+        assert!(check_service_available(&service, &Target::Default).is_none());
         service.mark_unavailable_for_test();
-        let resp = check_service_available(&service).unwrap();
+        let resp = check_service_available(&service, &Target::Default).unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // 4. Batch size bounds: empty and oversized

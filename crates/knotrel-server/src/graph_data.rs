@@ -1,45 +1,52 @@
-//! Per-graph data routes (`/v1/graphs/{graph_id}/...`, experimental, new in
-//! 1.4; #155 G2, ADR 0015).
+//! Per-graph data and feeder routes (`/v1/graphs/{graph_id}/...`,
+//! experimental, new in 1.4; #155 G2 and G3, ADR 0015).
 //!
-//! The operations, batch, stats and inspection routes of a graph created
-//! through `/v1/graphs`, with the contracts, headers and errors of the
-//! single-graph routes, which keep acting on the default graph. The
+//! The operations, batch, stats, inspection and feeder routes of a graph
+//! created through `/v1/graphs`, with the contracts, headers and errors of
+//! the single-graph routes, which keep acting on the default graph. The
 //! differences are the tenant scope and the failure of one graph:
 //!
 //! - the owning tenant comes from the authenticated principal
 //!   ([`graph_scope`]), with the `tenant` query parameter for a tenant
 //!   administrator, as on the graph resource routes; the route's role
-//!   (`read`, or `inspect` for inspection) is authorized on that tenant
-//!   before the graph is looked up, so a missing role answers 403 whether or
-//!   not the graph exists;
+//!   (`read`, `inspect`, `feeder_control`, `feeder_data` or `import`) is
+//!   authorized on that tenant before the graph is looked up, so a missing
+//!   role answers 403 whether or not the graph exists;
 //! - the graph is looked up only in that tenant's scope: another tenant's
 //!   graph, a graph being deleted, an unknown and a malformed identifier
 //!   all answer the same 404 `graph_not_found`;
 //! - a request containing a mutation also needs `mutate` on the tenant,
 //!   checked after parsing and before admission, as on `/v1/operations`;
 //! - the graph's own mode (recorded at creation) decides whether direct
-//!   mutations are accepted;
+//!   mutations or feeder requests are accepted;
+//! - the `graph_id` field of a feeder body must equal the graph in the path,
+//!   else 400 `invalid_graph_id`;
 //! - a failed graph answers 409 `graph_unavailable` and the server keeps
 //!   serving its other graphs (per-graph fail-stop);
 //! - a job also takes one of the tenant's pending-job slots; a tenant at its
 //!   quota is answered 503 `busy`, counted as the `tenant_quota` rejection.
+//!   An import takes the server-wide import permit instead, after the
+//!   lookup and before any body byte is read.
 //!
 //! Responses carry the graph's identifier in `X-Knotrel-Graph-Id`. The
-//! single-graph routes never look a graph up in the registry.
+//! single-graph routes never look a graph up in the registry, and `/ready`
+//! describes the default graph only.
 
 use axum::{
     Extension,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Response,
 };
 
 use crate::ServerMode;
 use crate::api::{
-    self, Batch, ErrorCode, InspectPairs, Operation, QueryPairs, SimdJson, error_response,
+    self, Batch, ErrorCode, FeederEventsRequest, GapRequest, HeartbeatRequest, InspectPairs,
+    Operation, QueryPairs, SessionRequest, SimdJson, error_response,
 };
 use crate::auth::{Action, Grant, graph_scope};
 use crate::graphs::{graph_id, not_found, scope_error};
+use crate::service::BarrierRequest;
 use crate::service::{ScopedGraph, Service, Target};
 
 /// The query parameter that selects a tenant (tenant administrators only).
@@ -297,6 +304,136 @@ pub(crate) async fn list_edges(
 ) -> Response {
     match resolve_inspection(&service, grant.as_deref(), &id, query) {
         Ok((target, pairs)) => api::list_edges_on(&service, &target, pairs).await,
+        Err(response) => *response,
+    }
+}
+
+/// Resolves a feeder request: its `tenant` selection (the only query
+/// parameter read), the route's role on that tenant, then the graph.
+fn resolve_feeder(
+    service: &Service,
+    grant: Option<&Grant>,
+    id: &str,
+    query: QueryPairs,
+    action: Action,
+) -> Result<Target, Refused> {
+    let selection = selection_only(query)?;
+    resolve(service, grant, selection.as_deref(), id, action)
+}
+
+/// `POST /v1/graphs/{graph_id}/feeder/session`.
+pub(crate) async fn feeder_session(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: QueryPairs,
+    headers: HeaderMap,
+    request: Result<SimdJson<SessionRequest>, Response>,
+) -> Response {
+    match resolve_feeder(
+        &service,
+        grant.as_deref(),
+        &id,
+        query,
+        Action::FeederControl,
+    ) {
+        Ok(target) => api::feeder_session_on(&service, &target, &headers, request).await,
+        Err(response) => *response,
+    }
+}
+
+/// `POST /v1/graphs/{graph_id}/feeder/heartbeat`.
+pub(crate) async fn feeder_heartbeat(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: QueryPairs,
+    headers: HeaderMap,
+    request: Result<SimdJson<HeartbeatRequest>, Response>,
+) -> Response {
+    match resolve_feeder(
+        &service,
+        grant.as_deref(),
+        &id,
+        query,
+        Action::FeederControl,
+    ) {
+        Ok(target) => api::feeder_heartbeat_on(&service, &target, &headers, request).await,
+        Err(response) => *response,
+    }
+}
+
+/// `POST /v1/graphs/{graph_id}/feeder/events`.
+pub(crate) async fn feeder_events(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: QueryPairs,
+    headers: HeaderMap,
+    request: Result<SimdJson<FeederEventsRequest>, Response>,
+) -> Response {
+    match resolve_feeder(&service, grant.as_deref(), &id, query, Action::FeederData) {
+        Ok(target) => api::feeder_events_on(&service, &target, &headers, request).await,
+        Err(response) => *response,
+    }
+}
+
+/// `POST /v1/graphs/{graph_id}/feeder/gap`.
+pub(crate) async fn feeder_gap(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: QueryPairs,
+    headers: HeaderMap,
+    request: Result<SimdJson<GapRequest>, Response>,
+) -> Response {
+    match resolve_feeder(
+        &service,
+        grant.as_deref(),
+        &id,
+        query,
+        Action::FeederControl,
+    ) {
+        Ok(target) => api::feeder_gap_on(&service, &target, &headers, request).await,
+        Err(response) => *response,
+    }
+}
+
+/// `POST /v1/graphs/{graph_id}/feeder/barrier`.
+pub(crate) async fn feeder_barrier(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: QueryPairs,
+    headers: HeaderMap,
+    request: Result<SimdJson<BarrierRequest>, Response>,
+) -> Response {
+    match resolve_feeder(
+        &service,
+        grant.as_deref(),
+        &id,
+        query,
+        Action::FeederControl,
+    ) {
+        Ok(target) => api::feeder_barrier_on(&service, &target, &headers, request).await,
+        Err(response) => *response,
+    }
+}
+
+/// `POST /v1/graphs/{graph_id}/feeder/import`.
+///
+/// The tenant is authorized and the graph looked up before the server-wide
+/// import permit is taken and before any body byte is read.
+pub(crate) async fn feeder_import(
+    State(service): State<Service>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: QueryPairs,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    match resolve_feeder(&service, grant.as_deref(), &id, query, Action::Import) {
+        Ok(target) => api::feeder_import_on(&service, &target, &headers, body).await,
         Err(response) => *response,
     }
 }

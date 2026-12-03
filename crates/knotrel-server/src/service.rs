@@ -43,7 +43,7 @@ pub(crate) const FEEDER_CONTROL_PERMITS: usize = 2;
 /// of feeder data jobs. Every lane only gates admission: after it, jobs share
 /// the same worker path and graph lock. The import lane is the single import
 /// permit: imports take it in [`Service::acquire_import_permit`], never
-/// through `admit_in`.
+/// through `admit_on`.
 ///
 /// The labels are the `lane` label values of the admission metrics
 /// (`docs/observability-contract.md`, section 21); they are frozen.
@@ -656,6 +656,9 @@ pub(crate) enum FeederError {
     },
     /// A lifecycle event or import entry without lifecycle support.
     TopologyLifecycleDisabled,
+    /// The created graph started deleting after its lookup (HTTP 404
+    /// `graph_not_found`); never produced by the default graph.
+    GraphGone,
 }
 
 /// Feeder barrier declaration request payload.
@@ -677,7 +680,7 @@ pub(crate) struct BarrierRequest {
 pub(crate) struct BarrierResponse {
     pub(crate) result: FeederResult,
     pub(crate) instance_id: String,
-    pub(crate) graph_id: &'static str,
+    pub(crate) graph_id: std::borrow::Cow<'static, str>,
     pub(crate) generation: u64,
     pub(crate) state_version: String,
     pub(crate) applied_source_position: String,
@@ -710,7 +713,8 @@ impl FeederError {
     pub(crate) fn from_service(err: ServiceError, lane: Lane) -> Self {
         match err {
             ServiceError::Busy | ServiceError::TenantQuota => Self::LaneBusy(lane),
-            ServiceError::Unavailable | ServiceError::GraphGone => Self::Unavailable,
+            ServiceError::Unavailable => Self::Unavailable,
+            ServiceError::GraphGone => Self::GraphGone,
         }
     }
 }
@@ -789,6 +793,9 @@ pub(crate) struct GraphState {
     /// The snapshot the current generation was restored from at startup;
     /// `None` after an import.
     restored: Option<crate::snapshot::RestoredSnapshot>,
+    /// The graph identifier of responses: `default`, or a created graph's
+    /// identifier, set once at creation ([`GraphState::set_graph_id`]).
+    id: std::borrow::Cow<'static, str>,
 }
 
 /// Maps a runtime session or lease refusal to its feeder protocol error.
@@ -811,7 +818,26 @@ impl GraphState {
             catchup: None,
             completed_catchup: None,
             restored: None,
+            id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
         }
+    }
+
+    /// Names a created graph in its responses (`X-Knotrel-Graph-Id`, the
+    /// barrier response's `graph_id`). Called once, right after creation.
+    pub(crate) fn set_graph_id(&mut self, id: &str) {
+        self.id = std::borrow::Cow::Owned(id.to_owned());
+    }
+
+    /// Whether this is the default graph, the only one whose state the
+    /// service's gauges (graph size, last-applied age, catch-up) describe.
+    fn is_default(&self) -> bool {
+        matches!(self.id, std::borrow::Cow::Borrowed(_))
+    }
+
+    /// `telemetry` when this graph's observations feed the default graph's
+    /// gauges, `None` for a created graph.
+    fn gauges<'a>(&self, telemetry: Option<&'a ServiceTelemetry>) -> Option<&'a ServiceTelemetry> {
+        telemetry.filter(|_| self.is_default())
     }
 
     /// Synchronization coordinates for transition logging (M6.3).
@@ -940,7 +966,7 @@ impl GraphState {
         };
         ResponseMetadata {
             instance_id: instance_id.to_string(),
-            graph_id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
+            graph_id: self.id.clone(),
             generation,
             state_version,
             source_position,
@@ -1150,7 +1176,7 @@ impl GraphState {
         let res = BarrierResponse {
             result: result_str,
             instance_id: req.instance_id,
-            graph_id: DEFAULT_GRAPH_ID,
+            graph_id: self.id.clone(),
             generation: self.sync.generation(),
             state_version: self.version_string(),
             applied_source_position: self.applied_source_position(),
@@ -1232,7 +1258,7 @@ impl GraphState {
         // Stamps the last-applied instant once, on every exit path, if any
         // event was applied: one clock read per request instead of per event.
         let mut applied_stamp = AppliedStamp {
-            telemetry,
+            telemetry: self.gauges(telemetry),
             pending: false,
         };
         let mut last_duplicate_entry: Option<DedupEntry> = None;
@@ -1800,6 +1826,11 @@ impl Target {
         }
     }
 
+    /// Whether the targeted graph has failed and refuses all work.
+    pub(crate) fn is_failed(&self, service: &ServiceInner) -> bool {
+        self.handle(service).is_failed()
+    }
+
     /// The mode of the targeted graph: the server's for the default graph,
     /// the recorded one for a created graph.
     pub(crate) fn mode(&self, service: &ServiceInner) -> ServerMode {
@@ -1952,6 +1983,16 @@ fn count_feeder_rejection(telemetry: Option<&ServiceTelemetry>, error: &FeederEr
         if let Some(telemetry) = telemetry {
             telemetry.count_feeder_rejection(code);
         }
+    }
+}
+
+/// The refusal of an import's admission: a created graph that started
+/// deleting after its lookup is gone; anything else (never produced by the
+/// default graph, which is never loading or deleting) is `unavailable`.
+fn import_refusal(error: AdmitError, is_default: bool) -> FeederError {
+    match error {
+        AdmitError::Deleting if !is_default => FeederError::GraphGone,
+        _ => FeederError::Unavailable,
     }
 }
 
@@ -2389,9 +2430,10 @@ impl Service {
     /// Registers a feeder session under graph lock.
     pub(crate) async fn register_session(
         &self,
+        target: &Target,
         req: SessionRequest,
     ) -> Result<SessionResponse, FeederError> {
-        if self.mode != ServerMode::SourceManaged {
+        if target.mode(self) != ServerMode::SourceManaged {
             return Err(FeederError::ModeMismatch);
         }
         if *req.instance_id != *self.instance_id {
@@ -2405,10 +2447,13 @@ impl Service {
             count_feeder_rejection(self.telemetry.as_deref(), &error);
             return Err(error);
         }
-        let published_atomic = self.published_readiness.clone();
+        let published_atomic = target
+            .is_default()
+            .then(|| self.published_readiness.clone());
         let instance_id = Arc::clone(&self.instance_id);
         let telemetry = self.telemetry.clone();
-        self.run_in(
+        self.run_on(
+            target,
             Lane::FeederControl,
             JobKind::FeederSession,
             JobEffect::MayChangeState,
@@ -2417,7 +2462,9 @@ impl Service {
                     .register_session(req, instance_id.to_string())
                     .inspect_err(|error| count_feeder_rejection(telemetry.as_deref(), error))?;
                 let word = state.current_readiness_word();
-                published_atomic.store(word, Ordering::Release);
+                if let Some(published) = &published_atomic {
+                    published.store(word, Ordering::Release);
+                }
                 Ok(res)
             },
         )
@@ -2428,9 +2475,10 @@ impl Service {
     /// Renews the active feeder lease under graph lock.
     pub(crate) async fn heartbeat(
         &self,
+        target: &Target,
         req: HeartbeatRequest,
     ) -> Result<HeartbeatResponse, FeederError> {
-        if self.mode != ServerMode::SourceManaged {
+        if target.mode(self) != ServerMode::SourceManaged {
             return Err(FeederError::ModeMismatch);
         }
         if *req.instance_id != *self.instance_id {
@@ -2439,10 +2487,13 @@ impl Service {
                 self.instance_id
             )));
         }
-        let published_atomic = self.published_readiness.clone();
+        let published_atomic = target
+            .is_default()
+            .then(|| self.published_readiness.clone());
         let instance_id = Arc::clone(&self.instance_id);
         let telemetry = self.telemetry.clone();
-        self.run_in(
+        self.run_on(
+            target,
             Lane::FeederControl,
             JobKind::FeederHeartbeat,
             JobEffect::MayChangeState,
@@ -2451,7 +2502,9 @@ impl Service {
                     .heartbeat(req, instance_id.to_string())
                     .inspect_err(|error| count_feeder_rejection(telemetry.as_deref(), error))?;
                 let word = state.current_readiness_word();
-                published_atomic.store(word, Ordering::Release);
+                if let Some(published) = &published_atomic {
+                    published.store(word, Ordering::Release);
+                }
                 Ok(res)
             },
         )
@@ -2467,17 +2520,24 @@ impl Service {
     /// covers the swap.
     pub(crate) async fn import(
         &self,
+        target: &Target,
         permit: ImportPermit,
         raw_bytes: axum::body::Bytes,
         if_match: Option<String>,
     ) -> Result<ImportResponse, FeederError> {
-        // The default graph is never loading or deleting.
-        let admitted = self
-            .graph
+        // The default graph is never loading or deleting; a created graph
+        // that started deleting after its lookup is gone. An import takes
+        // no tenant pending-job slot: the single import permit bounds it.
+        let is_default = target.is_default();
+        let admitted = target
+            .handle(self)
             .admit_import(&permit.permit)
-            .map_err(|_| FeederError::Unavailable)?;
+            .map_err(|error| import_refusal(error, is_default))?;
         let job_guard = self.lifecycle.track_job();
         let service = self.clone();
+        let worker_target = target.clone();
+        let expected_graph_id = target.graph_id();
+        // Only the default graph publishes a readiness word (`/ready`).
         let published_atomic = self.published_readiness.clone();
         let panic_telemetry = self.telemetry_for(JobEffect::MayChangeState);
         let engine = self.info.engine;
@@ -2491,10 +2551,11 @@ impl Service {
 
         // A failed graph refuses the import when it takes the lock, after
         // the body was read, as before; until then it is not initial.
-        let is_initial = self
-            .graph
-            .read_now(|state| state.sync.generation() == 0)
-            .unwrap_or(false);
+        let is_initial = is_default
+            && self
+                .graph
+                .read_now(|state| state.sync.generation() == 0)
+                .unwrap_or(false);
         if is_initial {
             let current = PublishedReadiness::unpack(published_atomic.load(Ordering::Acquire));
             let loading_word = PublishedReadiness::pack(
@@ -2525,8 +2586,10 @@ impl Service {
             job.import.observe(ImportObservation::enter_worker);
             let lifecycle = &service.lifecycle;
             let telemetry = &service.telemetry;
+            // The default graph's gauges (size, last-applied age, catch-up).
+            let gauges = telemetry.as_deref().filter(|_| is_default);
             let mut panic_guard = WorkerPanicGuard {
-                graph: &service.graph,
+                graph: worker_target.handle(&service),
                 panic_telemetry,
                 success: false,
             };
@@ -2586,10 +2649,12 @@ impl Service {
                 )));
             }
 
-            if req.graph_id != DEFAULT_GRAPH_ID {
-                return Err(FeederError::InvalidGraphId(format!(
-                    "unsupported graph_id; only '{DEFAULT_GRAPH_ID}' is supported"
-                )));
+            if req.graph_id != *expected_graph_id {
+                return Err(FeederError::InvalidGraphId(if is_default {
+                    format!("unsupported graph_id; only '{DEFAULT_GRAPH_ID}' is supported")
+                } else {
+                    "graph_id must equal the graph in the path".to_owned()
+                }));
             }
 
             check_source_position("source_position", &req.source_position)?;
@@ -2651,7 +2716,7 @@ impl Service {
                     ImportMode::CreateOnly => CatchupKind::Initial,
                     ImportMode::Replace => CatchupKind::Replacement,
                 };
-                state.catchup = CatchupInterval::start(telemetry.as_deref(), kind);
+                state.catchup = CatchupInterval::start(gauges, kind);
                 state.completed_catchup = None;
                 state.restored = None;
 
@@ -2659,11 +2724,13 @@ impl Service {
                 panic_guard.success = true;
                 job.import.observe(ImportObservation::published);
                 let word = state.current_readiness_word();
-                published_atomic.store(word, Ordering::Release);
+                if is_default {
+                    published_atomic.store(word, Ordering::Release);
+                }
 
                 let node_count = state.graph.node_count();
                 let edge_count = state.graph.edge_count();
-                if let Some(telemetry) = telemetry {
+                if let Some(telemetry) = gauges {
                     telemetry.publish_graph_counts(&state.graph);
                     telemetry.mark_applied();
                 }
@@ -2719,7 +2786,7 @@ impl Service {
         pending.disarm();
         joined.map_err(|error| {
             tracing::error!(panicked = error.is_panic(), "import worker thread failed");
-            self.graph.fail();
+            target.handle(self).fail();
             FeederError::Unavailable
         })?
     }
@@ -2976,6 +3043,7 @@ impl Service {
     /// and therefore republishes the graph counts.
     async fn execute_feeder_worker<T, F>(
         &self,
+        target: &Target,
         worker_name: &'static str,
         kind: JobKind,
         mutate: bool,
@@ -2985,18 +3053,20 @@ impl Service {
         T: Send + 'static,
         F: FnOnce(&mut GraphState, ServerMode, &str) -> Result<T, FeederError> + Send + 'static,
     {
-        let mode = self.mode;
+        let mode = target.mode(self);
 
-        if self.is_unavailable() {
+        if target.handle(self).is_failed() {
             self.count_rejection(Rejection::Unavailable);
             return Err(FeederError::Unavailable);
         }
 
-        // Counted as `busy` by `admit_in`; answered 503 `busy`.
+        // Counted as `busy` (or `tenant_quota`) by `admit_on`; answered 503
+        // `busy`.
         let (admitted, job_guard) = self
-            .admit_in(Lane::FeederData)
+            .admit_on(target, Lane::FeederData)
             .map_err(|error| FeederError::from_service(error, Lane::FeederData))?;
         let job = admitted.start().await;
+        let worker_target = target.clone();
         // One shared handle gives the worker every field it needs with a
         // single reference-count increment.
         let service = self.clone();
@@ -3012,12 +3082,13 @@ impl Service {
             // Holds the lane permit until the worker ends.
             let job = job;
             let mut panic_guard = WorkerPanicGuard {
-                graph: &service.graph,
+                graph: worker_target.handle(&service),
                 panic_telemetry,
                 success: false,
             };
             let lifecycle = &service.lifecycle;
             let telemetry = &service.telemetry;
+            let is_default = worker_target.is_default();
             lifecycle.check_worker_hook();
             // Declared before the lock, so it observes after the lock is
             // released, also when unwinding.
@@ -3036,10 +3107,12 @@ impl Service {
                     count_feeder_rejection(telemetry.as_deref(), error);
                 }
                 let word = state.current_readiness_word();
-                service.published_readiness.store(word, Ordering::Release);
+                if is_default {
+                    service.published_readiness.store(word, Ordering::Release);
+                }
                 if mutate {
                     // Also after a partial failure: its applied prefix is live.
-                    publish_graph_counts(telemetry.as_deref(), state);
+                    publish_graph_counts(telemetry.as_deref().filter(|_| is_default), state);
                 }
                 result
             });
@@ -3061,7 +3134,7 @@ impl Service {
                 panicked = error.is_panic(),
                 "{worker_name} worker thread failed"
             );
-            self.graph.fail();
+            target.handle(self).fail();
             FeederError::Unavailable
         })?
     }
@@ -3069,10 +3142,12 @@ impl Service {
     /// Applies an ordered stream of feeder events under the graph mutex.
     pub(crate) async fn apply_events(
         &self,
+        target: &Target,
         req: FeederEventsRequest,
     ) -> Result<FeederEventsResult, FeederError> {
         let telemetry = self.telemetry.clone();
         self.execute_feeder_worker(
+            target,
             "events",
             JobKind::FeederEvents,
             true,
@@ -3084,21 +3159,28 @@ impl Service {
     /// Acknowledges an unrecoverable source gap, moving server to Desynchronized under mutex.
     pub(crate) async fn declare_gap(
         &self,
+        target: &Target,
         req: GapRequest,
     ) -> Result<(GapResponse, ResponseMetadata), FeederError> {
         let telemetry = self.telemetry.clone();
-        self.execute_feeder_worker("gap", JobKind::FeederGap, true, move |state, mode, inst| {
-            state.declare_gap(req, mode, inst, telemetry.as_deref())
-        })
+        self.execute_feeder_worker(
+            target,
+            "gap",
+            JobKind::FeederGap,
+            true,
+            move |state, mode, inst| state.declare_gap(req, mode, inst, telemetry.as_deref()),
+        )
         .await
     }
 
     /// Verifies a synchronization barrier under the graph mutex.
     pub(crate) async fn declare_barrier(
         &self,
+        target: &Target,
         req: BarrierRequest,
     ) -> Result<(BarrierResponse, ResponseMetadata), FeederError> {
         self.execute_feeder_worker(
+            target,
             "barrier",
             JobKind::FeederBarrier,
             false,
@@ -3153,7 +3235,7 @@ impl Service {
         }
     }
 
-    /// Admits one graph job on `lane`: refuses it when the graph is
+    /// Admits one job on `lane` of `target`: refuses it when the graph is
     /// unavailable or every permit of that lane is taken. Each lane has its
     /// own permits, so a full lane never refuses work of another lane. The
     /// admitted job owns its permit and moves into the worker; the permit
@@ -3163,14 +3245,6 @@ impl Service {
     /// The default graph goes through the runtime's admission like any
     /// other graph; it is never loading or deleting, and those refusals are
     /// answered `unavailable` should they occur.
-    fn admit_in(
-        &self,
-        lane: Lane,
-    ) -> Result<(Admitted<GraphState>, crate::lifecycle::JobGuard), ServiceError> {
-        self.admit_on(&Target::Default, lane)
-    }
-
-    /// [`Self::admit_in`] on `target`.
     ///
     /// A created graph's job also takes one of its tenant's pending-job
     /// slots: a tenant at its quota is refused with
@@ -3276,6 +3350,7 @@ impl Service {
     /// The runtime's job marks the graph failed before running `work` and
     /// clears the mark only when `work` returns, under the lock, so jobs
     /// queued behind a panicking worker never see the state it left.
+    #[cfg(test)]
     async fn run_in<R: Send + 'static>(
         &self,
         lane: Lane,
@@ -3287,7 +3362,8 @@ impl Service {
             .await
     }
 
-    /// [`Service::run_in`] on `target`. Only the default graph publishes its
+    /// The exclusive path of a state-changing job on `target`, with admission
+    /// on `lane` (see [`Service::admit_on`]). Only the default graph publishes its
     /// node and edge counts.
     async fn run_on<R: Send + 'static>(
         &self,
@@ -3349,7 +3425,7 @@ impl Service {
 
     /// Shared path for read-only jobs (all-query requests and stats).
     ///
-    /// Admission, accounting and cancellation are those of [`Service::run_in`].
+    /// Admission, accounting and cancellation are those of [`Service::run_on`].
     /// Readers cannot write the runtime's failure mark under the shared
     /// lock; a reader that unwinds marks the graph failed *before* the
     /// shared guard is released instead, so every job that acquires the lock
@@ -4097,7 +4173,12 @@ mod tests {
         );
         let permit = service.acquire_import_permit().unwrap();
         let result = service
-            .import(permit, axum::body::Bytes::from(body), None)
+            .import(
+                &Target::Default,
+                permit,
+                axum::body::Bytes::from(body),
+                None,
+            )
             .await;
         assert_eq!(result.unwrap_err(), FeederError::Unavailable);
         assert_eq!(telemetry.rejected_count(Rejection::Unavailable), 1);
@@ -4240,7 +4321,9 @@ mod tests {
         let permit = service
             .acquire_import_permit()
             .expect("acquire import permit");
-        let result = service.import(permit, raw_bytes, Some(matching_etag)).await;
+        let result = service
+            .import(&Target::Default, permit, raw_bytes, Some(matching_etag))
+            .await;
 
         // Must reject with GenerationExhausted
         assert!(
@@ -4347,12 +4430,15 @@ mod tests {
         let instance_id = service.instance_id().to_string();
 
         let session_res = service
-            .register_session(crate::api::SessionRequest {
-                instance_id: instance_id.clone(),
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-                lease_duration_ms: 10000,
-            })
+            .register_session(
+                &Target::Default,
+                crate::api::SessionRequest {
+                    instance_id: instance_id.clone(),
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                    lease_duration_ms: 10000,
+                },
+            )
             .await
             .expect("session");
         assert_eq!(session_res.result, FeederResult::SessionAcquired);
@@ -4362,7 +4448,12 @@ mod tests {
         );
         let permit = service.acquire_import_permit().expect("import permit");
         let _ = service
-            .import(permit, axum::body::Bytes::from(import_bytes), None)
+            .import(
+                &Target::Default,
+                permit,
+                axum::body::Bytes::from(import_bytes),
+                None,
+            )
             .await
             .expect("import");
 
@@ -4390,7 +4481,10 @@ mod tests {
                 node: None,
             }],
         };
-        let res = service.apply_events(ev1).await.expect("apply events");
+        let res = service
+            .apply_events(&Target::Default, ev1)
+            .await
+            .expect("apply events");
         match res {
             FeederEventsResult::Applied { response, metadata } => {
                 assert_eq!(response.state_version, "18446744073709551616");
@@ -4425,7 +4519,10 @@ mod tests {
                 node: None,
             }],
         };
-        let res_max = service.apply_events(ev_max).await.expect("apply u64::MAX");
+        let res_max = service
+            .apply_events(&Target::Default, ev_max)
+            .await
+            .expect("apply u64::MAX");
         match res_max {
             FeederEventsResult::Applied { response, .. } => {
                 assert_eq!(response.applied_delivery_sequence, u64::MAX);
@@ -4457,7 +4554,7 @@ mod tests {
             }],
         };
         let res_max_retry = service
-            .apply_events(ev_max_retry)
+            .apply_events(&Target::Default, ev_max_retry)
             .await
             .expect("retry u64::MAX");
         match res_max_retry {
@@ -4505,7 +4602,7 @@ mod tests {
                 node: Some(crate::api::WireNode(5)),
             }],
         };
-        let res_overflow = service.apply_events(ev_overflow).await;
+        let res_overflow = service.apply_events(&Target::Default, ev_overflow).await;
         assert!(matches!(
             res_overflow,
             Err(FeederError::UnverifiableDuplicate(_))
@@ -4532,12 +4629,15 @@ mod tests {
         let instance_id = service.instance_id().to_string();
 
         let session_res = service
-            .register_session(crate::api::SessionRequest {
-                instance_id: instance_id.clone(),
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-                lease_duration_ms: 10000,
-            })
+            .register_session(
+                &Target::Default,
+                crate::api::SessionRequest {
+                    instance_id: instance_id.clone(),
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                    lease_duration_ms: 10000,
+                },
+            )
             .await
             .expect("session");
         assert_eq!(session_res.result, FeederResult::SessionAcquired);
@@ -4547,48 +4647,59 @@ mod tests {
         );
         let permit = service.acquire_import_permit().expect("import permit");
         let _ = service
-            .import(permit, axum::body::Bytes::from(import_bytes), None)
+            .import(
+                &Target::Default,
+                permit,
+                axum::body::Bytes::from(import_bytes),
+                None,
+            )
             .await
             .expect("import");
 
         // Apply event 1
         service
-            .apply_events(crate::api::FeederEventsRequest {
-                instance_id: instance_id.clone(),
-                graph_id: "default".into(),
-                generation: 1,
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-                source_id: "pg-1".into(),
-                source_epoch: "ep-1".into(),
-                events: vec![crate::api::FeederEvent {
-                    event_id: "e-1".into(),
-                    delivery_sequence: 1,
-                    prev_delivery_sequence: 0,
-                    source_position: "pos-1".into(),
-                    prev_source_position: "pos-0".into(),
-                    op: "add_node".into(),
-                    active: None,
-                    enabled: None,
-                    source: None,
-                    target: None,
-                    node: Some(crate::api::WireNode(3)),
-                }],
-            })
+            .apply_events(
+                &Target::Default,
+                crate::api::FeederEventsRequest {
+                    instance_id: instance_id.clone(),
+                    graph_id: "default".into(),
+                    generation: 1,
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                    source_id: "pg-1".into(),
+                    source_epoch: "ep-1".into(),
+                    events: vec![crate::api::FeederEvent {
+                        event_id: "e-1".into(),
+                        delivery_sequence: 1,
+                        prev_delivery_sequence: 0,
+                        source_position: "pos-1".into(),
+                        prev_source_position: "pos-0".into(),
+                        op: "add_node".into(),
+                        active: None,
+                        enabled: None,
+                        source: None,
+                        target: None,
+                        node: Some(crate::api::WireNode(3)),
+                    }],
+                },
+            )
             .await
             .expect("event 1");
 
         // Transition to Desynchronized via declared gap
         service
-            .declare_gap(crate::api::GapRequest {
-                instance_id: instance_id.clone(),
-                graph_id: "default".into(),
-                generation: 1,
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-                failed_delivery_sequence: 5,
-                reason: Some("source gap".into()),
-            })
+            .declare_gap(
+                &Target::Default,
+                crate::api::GapRequest {
+                    instance_id: instance_id.clone(),
+                    graph_id: "default".into(),
+                    generation: 1,
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                    failed_delivery_sequence: 5,
+                    reason: Some("source gap".into()),
+                },
+            )
             .await
             .expect("gap");
 
@@ -4596,55 +4707,61 @@ mod tests {
 
         // Attempt next valid mutation event at D=2 -> rejected with GraphDesynchronized
         let res_mutation = service
-            .apply_events(crate::api::FeederEventsRequest {
-                instance_id: instance_id.clone(),
-                graph_id: "default".into(),
-                generation: 1,
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-                source_id: "pg-1".into(),
-                source_epoch: "ep-1".into(),
-                events: vec![crate::api::FeederEvent {
-                    event_id: "e-2".into(),
-                    delivery_sequence: 2,
-                    prev_delivery_sequence: 1,
-                    source_position: "pos-2".into(),
-                    prev_source_position: "pos-1".into(),
-                    op: "add_node".into(),
-                    active: None,
-                    enabled: None,
-                    source: None,
-                    target: None,
-                    node: Some(crate::api::WireNode(4)),
-                }],
-            })
+            .apply_events(
+                &Target::Default,
+                crate::api::FeederEventsRequest {
+                    instance_id: instance_id.clone(),
+                    graph_id: "default".into(),
+                    generation: 1,
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                    source_id: "pg-1".into(),
+                    source_epoch: "ep-1".into(),
+                    events: vec![crate::api::FeederEvent {
+                        event_id: "e-2".into(),
+                        delivery_sequence: 2,
+                        prev_delivery_sequence: 1,
+                        source_position: "pos-2".into(),
+                        prev_source_position: "pos-1".into(),
+                        op: "add_node".into(),
+                        active: None,
+                        enabled: None,
+                        source: None,
+                        target: None,
+                        node: Some(crate::api::WireNode(4)),
+                    }],
+                },
+            )
             .await;
         assert_eq!(res_mutation.unwrap_err(), FeederError::GraphDesynchronized);
 
         // Attempt next valid progress event at D=2 -> rejected with GraphDesynchronized
         let res_progress = service
-            .apply_events(crate::api::FeederEventsRequest {
-                instance_id: instance_id.clone(),
-                graph_id: "default".into(),
-                generation: 1,
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-                source_id: "pg-1".into(),
-                source_epoch: "ep-1".into(),
-                events: vec![crate::api::FeederEvent {
-                    event_id: "e-prog".into(),
-                    delivery_sequence: 2,
-                    prev_delivery_sequence: 1,
-                    source_position: "pos-2".into(),
-                    prev_source_position: "pos-1".into(),
-                    op: "progress".into(),
-                    active: None,
-                    enabled: None,
-                    source: None,
-                    target: None,
-                    node: None,
-                }],
-            })
+            .apply_events(
+                &Target::Default,
+                crate::api::FeederEventsRequest {
+                    instance_id: instance_id.clone(),
+                    graph_id: "default".into(),
+                    generation: 1,
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                    source_id: "pg-1".into(),
+                    source_epoch: "ep-1".into(),
+                    events: vec![crate::api::FeederEvent {
+                        event_id: "e-prog".into(),
+                        delivery_sequence: 2,
+                        prev_delivery_sequence: 1,
+                        source_position: "pos-2".into(),
+                        prev_source_position: "pos-1".into(),
+                        op: "progress".into(),
+                        active: None,
+                        enabled: None,
+                        source: None,
+                        target: None,
+                        node: None,
+                    }],
+                },
+            )
             .await;
         assert_eq!(res_progress.unwrap_err(), FeederError::GraphDesynchronized);
 
@@ -4907,13 +5024,16 @@ mod tests {
                 ServiceError::Busy
             );
             service
-                .register_session(session(&service, 1, 10_000))
+                .register_session(&Target::Default, session(&service, 1, 10_000))
                 .await
                 .unwrap();
-            service.heartbeat(heartbeat(&service, 1)).await.unwrap();
+            service
+                .heartbeat(&Target::Default, heartbeat(&service, 1))
+                .await
+                .unwrap();
             // Admitted on the data lane (it fails later for its own reason).
             let not_busy = service
-                .declare_barrier(barrier(&service, 0))
+                .declare_barrier(&Target::Default, barrier(&service, 0))
                 .await
                 .unwrap_err();
             assert_ne!(not_busy, FeederError::LaneBusy(Lane::FeederData));
@@ -4921,41 +5041,50 @@ mod tests {
             let data = hold_all(service.feeder_permits()).await;
             assert_eq!(
                 service
-                    .declare_barrier(barrier(&service, 0))
+                    .declare_barrier(&Target::Default, barrier(&service, 0))
                     .await
                     .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederData)
             );
             assert_eq!(
                 service
-                    .declare_gap(crate::api::GapRequest {
-                        instance_id: service.instance_id().to_owned(),
-                        graph_id: "default".into(),
-                        generation: 0,
-                        feeder_session_id: "s".into(),
-                        feeder_epoch: 1,
-                        failed_delivery_sequence: 1,
-                        reason: None,
-                    })
+                    .declare_gap(
+                        &Target::Default,
+                        crate::api::GapRequest {
+                            instance_id: service.instance_id().to_owned(),
+                            graph_id: "default".into(),
+                            generation: 0,
+                            feeder_session_id: "s".into(),
+                            feeder_epoch: 1,
+                            failed_delivery_sequence: 1,
+                            reason: None,
+                        }
+                    )
                     .await
                     .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederData)
             );
-            service.heartbeat(heartbeat(&service, 1)).await.unwrap();
             service
-                .register_session(session(&service, 1, 10_000))
+                .heartbeat(&Target::Default, heartbeat(&service, 1))
+                .await
+                .unwrap();
+            service
+                .register_session(&Target::Default, session(&service, 1, 10_000))
                 .await
                 .unwrap();
             drop(data);
 
             let _control = hold_all(service.feeder_control_permits()).await;
             assert_eq!(
-                service.heartbeat(heartbeat(&service, 1)).await.unwrap_err(),
+                service
+                    .heartbeat(&Target::Default, heartbeat(&service, 1))
+                    .await
+                    .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederControl)
             );
             assert_ne!(
                 service
-                    .declare_barrier(barrier(&service, 0))
+                    .declare_barrier(&Target::Default, barrier(&service, 0))
                     .await
                     .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederData)
@@ -4975,12 +5104,15 @@ mod tests {
                 Err(FeederError::ImportInProgress)
             ));
             service
-                .register_session(session(&service, 1, 10_000))
+                .register_session(&Target::Default, session(&service, 1, 10_000))
                 .await
                 .unwrap();
-            service.heartbeat(heartbeat(&service, 1)).await.unwrap();
+            service
+                .heartbeat(&Target::Default, heartbeat(&service, 1))
+                .await
+                .unwrap();
             let error = service
-                .declare_barrier(barrier(&service, 0))
+                .declare_barrier(&Target::Default, barrier(&service, 0))
                 .await
                 .unwrap_err();
             assert!(!matches!(
@@ -4993,13 +5125,16 @@ mod tests {
             let _control = hold_all(service.feeder_control_permits()).await;
             assert_eq!(
                 service
-                    .declare_barrier(barrier(&service, 0))
+                    .declare_barrier(&Target::Default, barrier(&service, 0))
                     .await
                     .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederData)
             );
             assert_eq!(
-                service.heartbeat(heartbeat(&service, 1)).await.unwrap_err(),
+                service
+                    .heartbeat(&Target::Default, heartbeat(&service, 1))
+                    .await
+                    .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederControl)
             );
             assert!(service.acquire_import_permit().is_ok());
@@ -5015,7 +5150,7 @@ mod tests {
             reset_clock();
             let service = source_managed();
             service
-                .register_session(session(&service, 1, 1_000))
+                .register_session(&Target::Default, session(&service, 1, 1_000))
                 .await
                 .unwrap();
             seed_ready(&service);
@@ -5027,13 +5162,16 @@ mod tests {
                     !service.is_lease_expired(),
                     "lease expired between heartbeats"
                 );
-                let renewed = service.heartbeat(heartbeat(&service, 1)).await.unwrap();
+                let renewed = service
+                    .heartbeat(&Target::Default, heartbeat(&service, 1))
+                    .await
+                    .unwrap();
                 assert_eq!(renewed.status, SyncStatus::Ready);
                 assert_eq!(service.sync_status(), SyncStatus::Ready);
             }
             // 3.6 s, more than three leases: still renewed, never stale.
             let again = service
-                .register_session(session(&service, 1, 1_000))
+                .register_session(&Target::Default, session(&service, 1, 1_000))
                 .await
                 .unwrap();
             assert_eq!(again.status, SyncStatus::Ready);
@@ -5049,7 +5187,7 @@ mod tests {
             reset_clock();
             let service = source_managed();
             service
-                .register_session(session(&service, 1, 1_000))
+                .register_session(&Target::Default, session(&service, 1, 1_000))
                 .await
                 .unwrap();
             seed_ready(&service);
@@ -5064,12 +5202,12 @@ mod tests {
             let service = source_managed();
             let full = service.feeder_permits().available_permits();
             service
-                .register_session(session(&service, 1, 10_000))
+                .register_session(&Target::Default, session(&service, 1, 10_000))
                 .await
                 .unwrap();
             // Protocol error inside the worker: stale generation.
             let error = service
-                .declare_barrier(barrier(&service, 9))
+                .declare_barrier(&Target::Default, barrier(&service, 9))
                 .await
                 .unwrap_err();
             assert_ne!(error, FeederError::LaneBusy(Lane::FeederData));
@@ -5078,14 +5216,17 @@ mod tests {
             service.graph.set_failure_mark_for_test();
             assert_eq!(
                 service
-                    .declare_barrier(barrier(&service, 0))
+                    .declare_barrier(&Target::Default, barrier(&service, 0))
                     .await
                     .unwrap_err(),
                 FeederError::Unavailable
             );
             wait_available(service.feeder_permits(), full).await;
             assert_eq!(
-                service.heartbeat(heartbeat(&service, 1)).await.unwrap_err(),
+                service
+                    .heartbeat(&Target::Default, heartbeat(&service, 1))
+                    .await
+                    .unwrap_err(),
                 FeederError::Unavailable
             );
             wait_available(service.feeder_control_permits(), FEEDER_CONTROL_PERMITS).await;
@@ -5098,7 +5239,7 @@ mod tests {
         async fn permits_return_after_cancellation_and_timeout() {
             let service = source_managed();
             service
-                .register_session(session(&service, 1, 10_000))
+                .register_session(&Target::Default, session(&service, 1, 10_000))
                 .await
                 .unwrap();
             let full_data = service.feeder_permits().available_permits();
@@ -5114,15 +5255,20 @@ mod tests {
 
             // Cancelled data job.
             let s1 = service.clone();
-            let cancelled = tokio::spawn(async move { s1.declare_barrier(barrier(&s1, 1)).await });
+            let cancelled =
+                tokio::spawn(
+                    async move { s1.declare_barrier(&Target::Default, barrier(&s1, 1)).await },
+                );
             wait_available(service.feeder_permits(), full_data - 1).await;
             cancelled.abort();
             let _ = cancelled.await;
             // Timed-out control job.
             let s2 = service.clone();
-            let timed_out =
-                tokio::time::timeout(Duration::from_millis(50), s2.heartbeat(heartbeat(&s2, 1)))
-                    .await;
+            let timed_out = tokio::time::timeout(
+                Duration::from_millis(50),
+                s2.heartbeat(&Target::Default, heartbeat(&s2, 1)),
+            )
+            .await;
             assert!(
                 timed_out.is_err(),
                 "the heartbeat must still be waiting for the lock"
@@ -5154,7 +5300,7 @@ mod tests {
             );
             let reserved = service.feeder_permits().available_permits();
             service
-                .register_session(session(&service, 1, 10_000))
+                .register_session(&Target::Default, session(&service, 1, 10_000))
                 .await
                 .unwrap();
             let graph = service.graph.clone();
@@ -5176,13 +5322,13 @@ mod tests {
             for _ in 0..reserved {
                 let s = service.clone();
                 jobs.push(tokio::spawn(async move {
-                    let _ = s.declare_barrier(barrier(&s, 1)).await;
+                    let _ = s.declare_barrier(&Target::Default, barrier(&s, 1)).await;
                 }));
             }
             for _ in 0..FEEDER_CONTROL_PERMITS {
                 let s = service.clone();
                 jobs.push(tokio::spawn(async move {
-                    let _ = s.heartbeat(heartbeat(&s, 1)).await;
+                    let _ = s.heartbeat(&Target::Default, heartbeat(&s, 1)).await;
                 }));
             }
             let bound = SHARED + reserved + FEEDER_CONTROL_PERMITS;
@@ -5199,13 +5345,16 @@ mod tests {
             );
             assert_eq!(
                 service
-                    .declare_barrier(barrier(&service, 1))
+                    .declare_barrier(&Target::Default, barrier(&service, 1))
                     .await
                     .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederData)
             );
             assert_eq!(
-                service.heartbeat(heartbeat(&service, 1)).await.unwrap_err(),
+                service
+                    .heartbeat(&Target::Default, heartbeat(&service, 1))
+                    .await
+                    .unwrap_err(),
                 FeederError::LaneBusy(Lane::FeederControl)
             );
             assert_eq!(lifecycle.outstanding_jobs(), bound);
@@ -5244,12 +5393,15 @@ mod tests {
 
         let inst_id = service.instance_id().to_string();
         service
-            .register_session(SessionRequest {
-                instance_id: inst_id.clone(),
-                feeder_session_id: "sess-1".into(),
-                feeder_epoch: 1,
-                lease_duration_ms: 10_000,
-            })
+            .register_session(
+                &Target::Default,
+                SessionRequest {
+                    instance_id: inst_id.clone(),
+                    feeder_session_id: "sess-1".into(),
+                    feeder_epoch: 1,
+                    lease_duration_ms: 10_000,
+                },
+            )
             .await
             .unwrap();
 
@@ -5277,11 +5429,14 @@ mod tests {
 
         // Heartbeat renewal: extends deadline but returns and preserves Stale
         let hb_res = service
-            .heartbeat(HeartbeatRequest {
-                instance_id: inst_id.clone(),
-                feeder_session_id: "sess-1".into(),
-                feeder_epoch: 1,
-            })
+            .heartbeat(
+                &Target::Default,
+                HeartbeatRequest {
+                    instance_id: inst_id.clone(),
+                    feeder_session_id: "sess-1".into(),
+                    feeder_epoch: 1,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(hb_res.status, SyncStatus::Stale);
@@ -5290,42 +5445,51 @@ mod tests {
 
         // Barrier with expired epoch 1 is fenced
         let barrier_err = service
-            .declare_barrier(BarrierRequest {
-                instance_id: inst_id.clone(),
-                graph_id: "default".into(),
-                generation: 1,
-                feeder_session_id: "sess-1".into(),
-                feeder_epoch: 1,
-                barrier_delivery_sequence: 10,
-                barrier_source_position: Some("pos-10".into()),
-            })
+            .declare_barrier(
+                &Target::Default,
+                BarrierRequest {
+                    instance_id: inst_id.clone(),
+                    graph_id: "default".into(),
+                    generation: 1,
+                    feeder_session_id: "sess-1".into(),
+                    feeder_epoch: 1,
+                    barrier_delivery_sequence: 10,
+                    barrier_source_position: Some("pos-10".into()),
+                },
+            )
             .await
             .unwrap_err();
         assert_eq!(barrier_err, FeederError::FencedSession);
 
         // Feeder registers new epoch 2 to recover synchronization
         let sess2 = service
-            .register_session(SessionRequest {
-                instance_id: inst_id.clone(),
-                feeder_session_id: "sess-1".into(),
-                feeder_epoch: 2,
-                lease_duration_ms: 10_000,
-            })
+            .register_session(
+                &Target::Default,
+                SessionRequest {
+                    instance_id: inst_id.clone(),
+                    feeder_session_id: "sess-1".into(),
+                    feeder_epoch: 2,
+                    lease_duration_ms: 10_000,
+                },
+            )
             .await
             .unwrap();
         assert_eq!(sess2.feeder_epoch, 2);
 
         // Exact barrier under newly registered epoch 2 restores Ready
         let (barrier_res, _) = service
-            .declare_barrier(BarrierRequest {
-                instance_id: inst_id.clone(),
-                graph_id: "default".into(),
-                generation: 1,
-                feeder_session_id: "sess-1".into(),
-                feeder_epoch: 2,
-                barrier_delivery_sequence: 10,
-                barrier_source_position: Some("pos-10".into()),
-            })
+            .declare_barrier(
+                &Target::Default,
+                BarrierRequest {
+                    instance_id: inst_id.clone(),
+                    graph_id: "default".into(),
+                    generation: 1,
+                    feeder_session_id: "sess-1".into(),
+                    feeder_epoch: 2,
+                    barrier_delivery_sequence: 10,
+                    barrier_source_position: Some("pos-10".into()),
+                },
+            )
             .await
             .unwrap();
         assert_eq!(barrier_res.result, FeederResult::Synchronized);
@@ -5555,7 +5719,9 @@ mod tests {
             lease_duration_ms: 5000,
         };
         assert!(matches!(
-            service_standalone.register_session(sess_req.clone()).await,
+            service_standalone
+                .register_session(&Target::Default, sess_req.clone())
+                .await,
             Err(FeederError::ModeMismatch)
         ));
 
@@ -5565,7 +5731,9 @@ mod tests {
             feeder_epoch: 1,
         };
         assert!(matches!(
-            service_standalone.heartbeat(hb_req.clone()).await,
+            service_standalone
+                .heartbeat(&Target::Default, hb_req.clone())
+                .await,
             Err(FeederError::ModeMismatch)
         ));
 
@@ -5573,14 +5741,16 @@ mod tests {
         let mut stale_sess = sess_req.clone();
         stale_sess.instance_id = "wrong-inst".into();
         assert!(matches!(
-            service_sm.register_session(stale_sess).await,
+            service_sm
+                .register_session(&Target::Default, stale_sess)
+                .await,
             Err(FeederError::StaleInstanceId(_))
         ));
 
         let mut stale_hb = hb_req.clone();
         stale_hb.instance_id = "wrong-inst".into();
         assert!(matches!(
-            service_sm.heartbeat(stale_hb).await,
+            service_sm.heartbeat(&Target::Default, stale_hb).await,
             Err(FeederError::StaleInstanceId(_))
         ));
 
@@ -5589,19 +5759,28 @@ mod tests {
         bad_lease.instance_id = service_sm.instance_id().to_string();
         bad_lease.lease_duration_ms = 500; // < 1000
         assert!(matches!(
-            service_sm.register_session(bad_lease.clone()).await,
+            service_sm
+                .register_session(&Target::Default, bad_lease.clone())
+                .await,
             Err(FeederError::InvalidLeaseDuration)
         ));
         bad_lease.lease_duration_ms = 70_000; // > 60000
         assert!(matches!(
-            service_sm.register_session(bad_lease).await,
+            service_sm
+                .register_session(&Target::Default, bad_lease)
+                .await,
             Err(FeederError::InvalidLeaseDuration)
         ));
 
         // Register valid session on source_managed
         let mut valid_sess = sess_req;
         valid_sess.instance_id = service_sm.instance_id().to_string();
-        assert!(service_sm.register_session(valid_sess).await.is_ok());
+        assert!(
+            service_sm
+                .register_session(&Target::Default, valid_sess)
+                .await
+                .is_ok()
+        );
 
         // declare_gap on uninitialized graph (generation == 0)
         let gap_req = GapRequest {
@@ -5614,7 +5793,9 @@ mod tests {
             reason: Some("gap".into()),
         };
         assert!(matches!(
-            service_sm.declare_gap(gap_req.clone()).await,
+            service_sm
+                .declare_gap(&Target::Default, gap_req.clone())
+                .await,
             Err(FeederError::GraphUninitialized)
         ));
 
@@ -5646,7 +5827,7 @@ mod tests {
 
         assert!(matches!(
             service_sm
-                .apply_events(make_events_req(vec![evt.clone()]))
+                .apply_events(&Target::Default, make_events_req(vec![evt.clone()]))
                 .await,
             Err(FeederError::GraphUninitialized)
         ));
@@ -5657,10 +5838,10 @@ mod tests {
         // Events limits validation: oversized
         assert!(matches!(
             service_sm
-                .apply_events(make_events_req(vec![
-                    evt.clone();
-                    crate::MAX_BATCH_OPERATIONS + 1
-                ]))
+                .apply_events(
+                    &Target::Default,
+                    make_events_req(vec![evt.clone(); crate::MAX_BATCH_OPERATIONS + 1])
+                )
                 .await,
             Err(FeederError::InvalidRequest(_))
         ));
@@ -5670,7 +5851,7 @@ mod tests {
         long_pos_evt.source_position = "x".repeat(257);
         assert!(matches!(
             service_sm
-                .apply_events(make_events_req(vec![long_pos_evt]))
+                .apply_events(&Target::Default, make_events_req(vec![long_pos_evt]))
                 .await,
             Err(FeederError::InvalidRequest(_))
         ));
@@ -5679,7 +5860,7 @@ mod tests {
         long_prev_evt.prev_source_position = "x".repeat(257);
         assert!(matches!(
             service_sm
-                .apply_events(make_events_req(vec![long_prev_evt]))
+                .apply_events(&Target::Default, make_events_req(vec![long_prev_evt]))
                 .await,
             Err(FeederError::InvalidRequest(_))
         ));
@@ -5688,7 +5869,7 @@ mod tests {
         long_id_evt.event_id = "x".repeat(65);
         assert!(matches!(
             service_sm
-                .apply_events(make_events_req(vec![long_id_evt]))
+                .apply_events(&Target::Default, make_events_req(vec![long_id_evt]))
                 .await,
             Err(FeederError::InvalidRequest(_))
         ));
@@ -5696,11 +5877,13 @@ mod tests {
         // Unavailable service check
         service_sm.mark_unavailable_for_test();
         assert!(matches!(
-            service_sm.declare_gap(gap_req).await,
+            service_sm.declare_gap(&Target::Default, gap_req).await,
             Err(FeederError::Unavailable)
         ));
         assert!(matches!(
-            service_sm.apply_events(make_events_req(vec![evt])).await,
+            service_sm
+                .apply_events(&Target::Default, make_events_req(vec![evt]))
+                .await,
             Err(FeederError::Unavailable)
         ));
     }
@@ -5735,7 +5918,10 @@ mod tests {
             feeder_epoch: 1,
             lease_duration_ms: 10000,
         };
-        service.register_session(sess_req).await.unwrap();
+        service
+            .register_session(&Target::Default, sess_req)
+            .await
+            .unwrap();
 
         let base_import = |inst_id: &str, graph: &str, nodes: &str, edges: &str| {
             format!(
@@ -5747,7 +5933,7 @@ mod tests {
         let permit = service.acquire_import_permit().unwrap();
         let body_mismatch = base_import("wrong", "default", "[]", "[]");
         let err = service
-            .import(permit, Bytes::from(body_mismatch), None)
+            .import(&Target::Default, permit, Bytes::from(body_mismatch), None)
             .await
             .unwrap_err();
         assert!(matches!(err, FeederError::StaleInstanceId(_)));
@@ -5756,7 +5942,7 @@ mod tests {
         let permit = service.acquire_import_permit().unwrap();
         let body_graph = base_import(&inst, "other", "[]", "[]");
         let err = service
-            .import(permit, Bytes::from(body_graph), None)
+            .import(&Target::Default, permit, Bytes::from(body_graph), None)
             .await
             .unwrap_err();
         assert!(matches!(err, FeederError::InvalidGraphId(_)));
@@ -5765,7 +5951,7 @@ mod tests {
         let permit = service.acquire_import_permit().unwrap();
         let body_nodes = base_import(&inst, "default", r#"["1","2","3","4","5","6"]"#, "[]");
         let err = service
-            .import(permit, Bytes::from(body_nodes), None)
+            .import(&Target::Default, permit, Bytes::from(body_nodes), None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -5782,7 +5968,7 @@ mod tests {
             r#"[{"source":"1","target":"1"}]"#,
         );
         let err = service
-            .import(permit, Bytes::from(body_self_loop), None)
+            .import(&Target::Default, permit, Bytes::from(body_self_loop), None)
             .await
             .unwrap_err();
         assert!(matches!(err, FeederError::Domain(ErrorCode::SelfLoop, _)));
@@ -5796,7 +5982,7 @@ mod tests {
             r#"[{"source":"1","target":"2"},{"source":"2","target":"3"}]"#,
         );
         let err = service
-            .import(permit, Bytes::from(body_edges), None)
+            .import(&Target::Default, permit, Bytes::from(body_edges), None)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -5844,7 +6030,12 @@ mod tests {
             feeder_epoch: 2,
             lease_duration_ms: 10000,
         };
-        assert!(service.register_session(sess_req).await.is_ok());
+        assert!(
+            service
+                .register_session(&Target::Default, sess_req)
+                .await
+                .is_ok()
+        );
 
         let fenced_req = SessionRequest {
             instance_id: inst.clone(),
@@ -5853,7 +6044,7 @@ mod tests {
             lease_duration_ms: 10000,
         };
         assert!(matches!(
-            service.register_session(fenced_req).await,
+            service.register_session(&Target::Default, fenced_req).await,
             Err(FeederError::FencedSession)
         ));
 
@@ -5864,7 +6055,9 @@ mod tests {
             lease_duration_ms: 10000,
         };
         assert!(matches!(
-            service.register_session(diff_fenced_req).await,
+            service
+                .register_session(&Target::Default, diff_fenced_req)
+                .await,
             Err(FeederError::FencedSession)
         ));
 
@@ -5878,7 +6071,12 @@ mod tests {
             feeder_epoch: 3,
             lease_duration_ms: 10000,
         };
-        assert!(service.register_session(higher_epoch_req).await.is_ok());
+        assert!(
+            service
+                .register_session(&Target::Default, higher_epoch_req)
+                .await
+                .is_ok()
+        );
         assert_eq!(service.sync_status(), SyncStatus::Stale);
 
         // 3. Heartbeat with no session
@@ -5890,7 +6088,7 @@ mod tests {
             feeder_epoch: 1,
         };
         assert!(matches!(
-            fresh_service.heartbeat(hb_req).await,
+            fresh_service.heartbeat(&Target::Default, hb_req).await,
             Err(FeederError::SessionRequired)
         ));
 
@@ -5922,7 +6120,10 @@ mod tests {
             };
         assert!(matches!(
             service
-                .apply_events(make_events_req(2, "s1", vec![dummy_evt.clone()]))
+                .apply_events(
+                    &Target::Default,
+                    make_events_req(2, "s1", vec![dummy_evt.clone()])
+                )
                 .await,
             Err(FeederError::StaleGeneration(_))
         ));
@@ -5979,7 +6180,12 @@ mod tests {
             r#"{{"instance_id":"{inst}","graph_id":"default","source_id":"s1","source_epoch":"1","source_position":"0","feeder_session_id":"s1","feeder_epoch":3,"mode":"create_only","nodes":[],"edges":[]}}"#
         );
         let err = service
-            .import(permit, axum::body::Bytes::from(body), None)
+            .import(
+                &Target::Default,
+                permit,
+                axum::body::Bytes::from(body),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, FeederError::GraphAlreadyInitialized));
@@ -5992,6 +6198,7 @@ mod tests {
         );
         let err = service
             .import(
+                &Target::Default,
                 permit,
                 axum::body::Bytes::from(body_replace.clone()),
                 Some("\"gen:1\"".into()),
@@ -6004,7 +6211,12 @@ mod tests {
         service.seed_generation_for_test(1);
         let permit = service.acquire_import_permit().unwrap();
         let err = service
-            .import(permit, axum::body::Bytes::from(body_replace), None)
+            .import(
+                &Target::Default,
+                permit,
+                axum::body::Bytes::from(body_replace),
+                None,
+            )
             .await
             .unwrap_err();
         assert!(matches!(err, FeederError::PreconditionFailed(_)));
@@ -6032,7 +6244,10 @@ mod tests {
         };
         // Single event returns Err(FeederError::Domain)
         let single_err = service
-            .apply_events(make_events_req(1, "s1", vec![cut_self_loop_evt.clone()]))
+            .apply_events(
+                &Target::Default,
+                make_events_req(1, "s1", vec![cut_self_loop_evt.clone()]),
+            )
             .await;
         assert!(matches!(
             single_err,
@@ -6059,7 +6274,10 @@ mod tests {
         second_evt.prev_source_position = "1".into();
         second_evt.source_position = "2".into();
         let batch_res = service
-            .apply_events(make_events_req(1, "s1", vec![valid_evt, second_evt]))
+            .apply_events(
+                &Target::Default,
+                make_events_req(1, "s1", vec![valid_evt, second_evt]),
+            )
             .await
             .unwrap();
         match batch_res {
@@ -6250,7 +6468,7 @@ mod tests {
                 .checked_sub(Duration::from_millis(1))
                 .unwrap();
             let service = seeded(true, Some(expired));
-            let result = service.declare_gap(gap(&service)).await;
+            let result = service.declare_gap(&Target::Default, gap(&service)).await;
             assert!(matches!(result, Err(FeederError::LeaseExpired)));
             let telemetry = service.telemetry().unwrap();
             for code in FeederRejection::ALL {
@@ -6268,15 +6486,21 @@ mod tests {
             let lease = monotonic_now() + Duration::from_secs(60);
             let service = seeded(false, Some(lease));
             assert!(service.telemetry().is_none());
-            service.declare_gap(gap(&service)).await.unwrap();
+            service
+                .declare_gap(&Target::Default, gap(&service))
+                .await
+                .unwrap();
             assert_eq!(
                 service.graph.raw_write().sync.status(),
                 SyncStatus::Desynchronized
             );
-            let result = service.declare_gap(crate::api::GapRequest {
-                generation: 7,
-                ..gap(&service)
-            });
+            let result = service.declare_gap(
+                &Target::Default,
+                crate::api::GapRequest {
+                    generation: 7,
+                    ..gap(&service)
+                },
+            );
             assert!(matches!(result.await, Err(FeederError::StaleGeneration(_))));
             assert!(service.telemetry().is_none());
         }
@@ -7745,7 +7969,7 @@ mod tests {
             runtime.shutdown_background();
 
             let body = Bytes::from(app.import_body("create_only").to_string());
-            let result = handle.block_on(app.service.import(permit, body, None));
+            let result = handle.block_on(app.service.import(&Target::Default, permit, body, None));
             assert!(
                 matches!(result, Err(FeederError::Unavailable)),
                 "{result:?}"
@@ -8496,12 +8720,15 @@ mod read_lock_tests {
             Service::with_config(ConnectivityGraph::default(), 4, Lifecycle::new(), &config);
         let instance_id = service.instance_id().to_string();
         service
-            .register_session(crate::api::SessionRequest {
-                instance_id: instance_id.clone(),
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-                lease_duration_ms: 10_000,
-            })
+            .register_session(
+                &Target::Default,
+                crate::api::SessionRequest {
+                    instance_id: instance_id.clone(),
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                    lease_duration_ms: 10_000,
+                },
+            )
             .await
             .expect("session");
         (service, instance_id)
@@ -8547,7 +8774,10 @@ mod read_lock_tests {
         let importer = service.clone();
         let permit = service.acquire_import_permit().expect("import permit");
         let body = create_import(&instance_id);
-        let import = tokio::spawn(async move { importer.import(permit, body, None).await });
+        let import =
+            tokio::spawn(
+                async move { importer.import(&Target::Default, permit, body, None).await },
+            );
         until_writer_pending(&service).await;
 
         release_tx.send(()).unwrap();
@@ -8577,7 +8807,7 @@ mod read_lock_tests {
         let (service, instance_id) = source_managed_session().await;
         let permit = service.acquire_import_permit().expect("import permit");
         service
-            .import(permit, create_import(&instance_id), None)
+            .import(&Target::Default, permit, create_import(&instance_id), None)
             .await
             .expect("import");
         advance_clock(Duration::from_millis(10_001));
@@ -8602,11 +8832,14 @@ mod read_lock_tests {
         );
 
         let _ = service
-            .heartbeat(crate::api::HeartbeatRequest {
-                instance_id: instance_id.clone(),
-                feeder_session_id: "f-1".into(),
-                feeder_epoch: 1,
-            })
+            .heartbeat(
+                &Target::Default,
+                crate::api::HeartbeatRequest {
+                    instance_id: instance_id.clone(),
+                    feeder_session_id: "f-1".into(),
+                    feeder_epoch: 1,
+                },
+            )
             .await;
         assert_eq!(service.graph.raw_read().sync.status(), SyncStatus::Stale);
         reset_clock();
@@ -9115,5 +9348,56 @@ mod per_graph_tests {
         let response = crate::api::service_error_on(&target, ServiceError::GraphGone);
         assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
         assert_eq!(rejected(&service, &config, "unavailable").await, "0");
+    }
+
+    /// The headers of a feeder request to `service`.
+    fn feeder_headers(service: &Service) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        let instance = axum::http::HeaderValue::from_str(service.instance_id()).unwrap();
+        headers.insert(crate::api::INSTANCE_ID_HEADER, instance);
+        headers.insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        headers
+    }
+
+    #[test]
+    fn import_admission_refusals() {
+        assert_eq!(
+            import_refusal(AdmitError::Deleting, false),
+            FeederError::GraphGone
+        );
+        assert_eq!(
+            import_refusal(AdmitError::Deleting, true),
+            FeederError::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn feeding_a_failed_or_deleted_graph_is_refused() {
+        let config = config(8);
+        let service = service(&config);
+        let headers = feeder_headers(&service);
+
+        // A failed graph refuses feeder requests with 409 before any work,
+        // and an import that reaches it anyway is refused unapplied.
+        let (failed, handle) = created_in_mode(&service, ServerMode::SourceManaged);
+        handle.fail();
+        let body = axum::body::Body::from("{}");
+        let refused = crate::api::feeder_import_on(&service, &failed, &headers, body).await;
+        assert_eq!(refused.status(), axum::http::StatusCode::CONFLICT);
+        assert_eq!(rejected(&service, &config, "unavailable").await, "1");
+
+        // A graph deleted after its lookup is gone: 404, nothing counted.
+        let (deleted, handle) = created_in_mode(&service, ServerMode::SourceManaged);
+        let _deletion = service
+            .runtime()
+            .delete(handle.tenant(), handle.id())
+            .expect("the graph exists");
+        let body = axum::body::Body::from("{}");
+        let gone = crate::api::feeder_import_on(&service, &deleted, &headers, body).await;
+        assert_eq!(gone.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(rejected(&service, &config, "unavailable").await, "1");
     }
 }
