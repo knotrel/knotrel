@@ -381,6 +381,7 @@ fn build_router_from_service(
             post(graph_data::batch).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
         .route(api::GraphRoute::Stats.as_str(), get(graph_data::stats))
+        .route(api::GraphRoute::Snapshots.as_str(), post(graphs::snapshot))
         .route(api::GraphRoute::Nodes.as_str(), get(graph_data::list_nodes))
         .route(api::GraphRoute::Node.as_str(), get(graph_data::get_node))
         .route(

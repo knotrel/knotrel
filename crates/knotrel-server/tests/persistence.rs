@@ -858,3 +858,286 @@ async fn startup_removes_graph_directories_without_a_catalog_entry() {
     assert!(!orphan.exists());
     assert!(list_ids(&app).await.is_empty());
 }
+
+/// A server on `dir` without authentication, where feeder routes need no
+/// role.
+fn open_server(dir: &TempDir) -> Router {
+    router_with_config(ServerConfig::default().with_data_dir(dir.path()).unwrap())
+}
+
+/// The server instance, from the default graph's response metadata.
+async fn instance_of(app: &Router) -> String {
+    let request = Request::get("/v1/stats").body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    response.headers()["x-knotrel-instance-id"]
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn feed(app: &Router, id: &str, instance: &str, route: &str, mut body: Value) -> Reply {
+    let fields = body.as_object_mut().unwrap();
+    fields.insert("instance_id".into(), json!(instance));
+    fields.insert("feeder_session_id".into(), json!("feeder-1"));
+    fields.insert("feeder_epoch".into(), json!(1));
+    if route != "session" {
+        fields.insert("graph_id".into(), json!(id));
+    }
+    send(
+        app,
+        "POST",
+        &format!("/v1/graphs/{id}/feeder/{route}"),
+        &[("x-knotrel-instance-id", instance)],
+        Some(body),
+    )
+    .await
+}
+
+/// Waits until graph `id` has left `loading`, and returns its stats.
+async fn settled(app: &Router, id: &str) -> Value {
+    for _ in 0..500 {
+        let graph = send(app, "GET", &format!("/v1/graphs/{id}"), &[], None).await;
+        if graph.body["status"] == "active" {
+            return send(app, "GET", &format!("/v1/graphs/{id}/stats"), &[], None)
+                .await
+                .body;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("graph {id} is still loading");
+}
+
+#[tokio::test]
+async fn a_created_graph_is_snapshotted_and_restored_until_its_barrier() {
+    let dir = TempDir::new("graph-snapshot");
+    let app = open_server(&dir);
+    let id = send(&app, "POST", "/v1/graphs", &[], Some(managed("a")))
+        .await
+        .id();
+    let path = format!("/v1/graphs/{id}/snapshots");
+    let empty = send(&app, "POST", &path, &[], None).await;
+    assert_eq!(empty.status, StatusCode::CONFLICT);
+    assert_eq!(empty.code(), "graph_uninitialized");
+
+    let instance = instance_of(&app).await;
+    let session = feed(
+        &app,
+        &id,
+        &instance,
+        "session",
+        json!({"lease_duration_ms": 30_000}),
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    let import = feed(
+        &app,
+        &id,
+        &instance,
+        "import",
+        json!({"mode": "create_only", "source_id": "source-1", "source_epoch": "epoch-1",
+               "source_position": "pos-10", "nodes": ["1", "2", "3"],
+               "edges": [{"source": "1", "target": "2"}]}),
+    )
+    .await;
+    assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
+
+    let taken = send(&app, "POST", &path, &[], None).await;
+    assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.body);
+    assert_eq!(taken.body["node_count"], 3);
+    assert_eq!(taken.body["edge_count"], 1);
+    assert!(
+        dir.graph_dir(&id)
+            .join("snapshots")
+            .read_dir()
+            .unwrap()
+            .count()
+            > 0
+    );
+
+    // Graphs without persistence `snapshot` have no snapshots.
+    let standalone = send(&app, "POST", "/v1/graphs", &[], Some(json!({})))
+        .await
+        .id();
+    let volatile = send(
+        &app,
+        "POST",
+        "/v1/graphs",
+        &[],
+        Some(json!({"mode": "source_managed", "persistence": "none"})),
+    )
+    .await
+    .id();
+    for other in [&standalone, &volatile] {
+        let refused = send(
+            &app,
+            "POST",
+            &format!("/v1/graphs/{other}/snapshots"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(refused.status, StatusCode::CONFLICT);
+        assert_eq!(refused.code(), "snapshots_disabled");
+    }
+    let missing = send(
+        &app,
+        "POST",
+        "/v1/graphs/g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90/snapshots",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    drop(app);
+
+    // After a restart the graph is restored, and ready only at its barrier.
+    let app = open_server(&dir);
+    let stats = settled(&app, &id).await;
+    assert_eq!(stats["node_count"], 3, "{stats}");
+    assert_eq!(stats["edge_count"], 1);
+    assert_ne!(stats["sync_status"], "ready");
+    assert_eq!(
+        stats["restored_snapshot"]["snapshot_id"],
+        taken.body["snapshot_id"]
+    );
+    let instance = instance_of(&app).await;
+    let session = feed(
+        &app,
+        &id,
+        &instance,
+        "session",
+        json!({"lease_duration_ms": 30_000}),
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    let barrier = feed(
+        &app,
+        &id,
+        &instance,
+        "barrier",
+        json!({"generation": 1, "barrier_delivery_sequence": 0,
+               "barrier_source_position": "pos-10"}),
+    )
+    .await;
+    assert_eq!(barrier.status, StatusCode::OK, "{:?}", barrier.body);
+    assert_eq!(barrier.body["status"], "ready");
+    // The volatile and standalone graphs: the first restarts empty, the
+    // second is gone.
+    assert_eq!(
+        settled(&app, &volatile).await["sync_status"],
+        "uninitialized"
+    );
+    let gone = send(&app, "GET", &format!("/v1/graphs/{standalone}"), &[], None).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_unusable_snapshot_restarts_the_graph_empty() {
+    let dir = TempDir::new("bad-graph-snapshot");
+    let id = {
+        let app = open_server(&dir);
+        send(&app, "POST", "/v1/graphs", &[], Some(managed("a")))
+            .await
+            .id()
+    };
+    // A file named like a snapshot that is not one.
+    let snapshots = dir.graph_dir(&id).join("snapshots");
+    std::fs::write(
+        snapshots.join("snapshot-00000000000000000001.knrs"),
+        b"not a snapshot",
+    )
+    .unwrap();
+    let app = open_server(&dir);
+    let stats = settled(&app, &id).await;
+    assert_eq!(stats["sync_status"], "uninitialized", "{stats}");
+    assert_eq!(stats["node_count"], 0);
+}
+
+/// A created graph of `dir` fed with three nodes and one edge at `pos-10`,
+/// with one snapshot taken; the server is then dropped.
+async fn snapshotted_graph(dir: &TempDir) -> String {
+    let app = open_server(dir);
+    let id = send(&app, "POST", "/v1/graphs", &[], Some(managed("a")))
+        .await
+        .id();
+    let instance = instance_of(&app).await;
+    feed(
+        &app,
+        &id,
+        &instance,
+        "session",
+        json!({"lease_duration_ms": 30_000}),
+    )
+    .await;
+    let import = feed(
+        &app,
+        &id,
+        &instance,
+        "import",
+        json!({"mode": "create_only", "source_id": "source-1", "source_epoch": "epoch-1",
+               "source_position": "pos-10", "nodes": ["1", "2", "3"],
+               "edges": [{"source": "1", "target": "2"}]}),
+    )
+    .await;
+    assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
+    let taken = send(
+        &app,
+        "POST",
+        &format!("/v1/graphs/{id}/snapshots"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(taken.status, StatusCode::OK, "{:?}", taken.body);
+    id
+}
+
+#[tokio::test]
+async fn a_snapshot_over_the_new_limits_restarts_the_graph_empty() {
+    let dir = TempDir::new("snapshot-limits");
+    let id = snapshotted_graph(&dir).await;
+    let app = router_with_config(
+        ServerConfig::default()
+            .with_graph_limits(knotrel_core::GraphLimits {
+                max_nodes: Some(2),
+                max_edges: None,
+            })
+            .with_data_dir(dir.path())
+            .unwrap(),
+    );
+    let stats = settled(&app, &id).await;
+    assert_eq!(stats["sync_status"], "uninitialized", "{stats}");
+    assert_eq!(stats["node_count"], 0);
+}
+
+#[tokio::test]
+async fn graph_snapshot_requests_are_checked_and_one_at_a_time() {
+    let dir = TempDir::new("snapshot-checks");
+    let id = snapshotted_graph(&dir).await;
+    let app = open_server(&dir);
+    settled(&app, &id).await;
+    let path = format!("/v1/graphs/{id}/snapshots");
+
+    let query = send(&app, "POST", &format!("{path}?other=1"), &[], None).await;
+    assert_eq!(query.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Without authentication there is no tenant to select.
+    let selected = send(&app, "POST", &format!("{path}?tenant=acme"), &[], None).await;
+    assert!(selected.status.is_client_error(), "{}", selected.status);
+    assert_ne!(selected.status, StatusCode::NOT_FOUND);
+
+    // Another owner of the graph's snapshot directory: a snapshot in
+    // progress.
+    let snapshots = dir.graph_dir(&id).join("snapshots");
+    let held = knotrel_storage::LocalStore::open(&snapshots, Default::default()).unwrap();
+    let busy = send(&app, "POST", &path, &[], None).await;
+    assert_eq!(busy.status, StatusCode::CONFLICT);
+    assert_eq!(busy.code(), "snapshot_in_progress");
+    drop(held);
+
+    // A directory that cannot be opened fails the snapshot.
+    std::fs::remove_dir_all(&snapshots).unwrap();
+    std::fs::write(&snapshots, b"").unwrap();
+    let failed = send(&app, "POST", &path, &[], None).await;
+    assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(failed.code(), "snapshot_failed");
+}

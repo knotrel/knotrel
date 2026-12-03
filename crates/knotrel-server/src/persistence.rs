@@ -8,8 +8,14 @@
 //! [`Persistence::reopen`] then registers every catalogued graph in the
 //! router's runtime under its recorded identifier and record:
 //!
-//! - an `external` graph (persistence `none` or `snapshot`) starts empty
-//!   and uninitialized, and its feeder rebuilds it (ADR 0016);
+//! - an `external/none` graph, or an `external/snapshot` graph without a
+//!   snapshot, starts empty and uninitialized, and its feeder rebuilds it
+//!   (ADR 0016);
+//! - an `external/snapshot` graph with snapshots is registered as loading
+//!   (it refuses work with 503) and restored from its newest valid snapshot
+//!   on a background thread, one graph at a time; it then catches up until
+//!   its feeder's barrier, or starts empty if the snapshot cannot be used
+//!   (ADR 0022 decision 3);
 //! - a `knotrel/wal` graph is opened by [`crate::durable::open`] (WP-I2).
 //!
 //! Creation, record updates and deletion of catalogued graphs go through
@@ -179,45 +185,144 @@ impl Persistence {
         let Some(report) = self.startup.lock().take() else {
             return;
         };
-        for graph in &report.graphs {
-            if let Err(reason) = reopen_one(runtime, limits, config, graph) {
-                panic!("cannot reopen catalogued graph {}: {reason}", graph.id);
+        let mut restores = Vec::new();
+        for graph in report.graphs {
+            match reopen_one(runtime, limits, config, &graph) {
+                Err(reason) => panic!("cannot reopen catalogued graph {}: {reason}", graph.id),
+                Ok(Some(restore)) => restores.push(restore),
+                Ok(None) => {}
             }
-            tracing::info!(
-                graph_id = graph.id.as_str(),
-                persistence = graph.kind.persistence().as_str(),
-                "catalogued graph reopened"
-            );
         }
+        if restores.is_empty() {
+            return;
+        }
+        let dedup_capacity = config.dedup_window_size();
+        // The thread ends after the last restore; a server dropped meanwhile
+        // only wastes the remaining loads.
+        std::thread::Builder::new()
+            .name("knotrel-restore".into())
+            .spawn(move || {
+                for restore in restores {
+                    restore.run(dedup_capacity);
+                }
+            })
+            .expect("the snapshot restore thread starts");
     }
 }
 
-/// Registers catalogued graph `graph` in `runtime` and installs its state.
-/// The error's message is the reason.
+/// A catalogued graph registered as loading, to restore from its snapshots.
+struct Restore {
+    loading: knotrel_runtime::LoadingGraph<GraphState>,
+    graph: CataloguedGraph,
+    settings: GraphSettings,
+}
+
+impl Restore {
+    /// Restores the graph from its newest valid snapshot, or starts it empty
+    /// when the snapshot cannot be used, and installs it. Blocking.
+    fn run(self, dedup_capacity: usize) {
+        let Self {
+            loading,
+            graph,
+            settings,
+        } = self;
+        let id = graph.id.as_str();
+        let restored = crate::snapshot::SnapshotDir::open_graph(
+            graph.dirs.snapshots.clone(),
+            id,
+            graph.tenant.name(),
+        )
+        .map_err(crate::snapshot::because(
+            "cannot open the snapshot directory",
+        ))
+        .and_then(|dir| dir.load(settings))
+        .and_then(|loaded| {
+            loaded
+                .map(|restored| GraphState::restored(restored, dedup_capacity, id))
+                .transpose()
+        });
+        let state = match restored {
+            Ok(Some(state)) => state,
+            Ok(None) => {
+                tracing::info!(
+                    graph_id = id,
+                    "no valid snapshot to restore; waiting for the feeder's import"
+                );
+                empty_state(&graph, settings, dedup_capacity)
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    graph_id = id,
+                    reason,
+                    "snapshot restore failed; falling back to a rebuild by the feeder"
+                );
+                empty_state(&graph, settings, dedup_capacity)
+            }
+        };
+        // A graph deleted while restoring is dropped with its state.
+        let _ = loading.finish(state);
+    }
+}
+
+/// The empty, uninitialized state of catalogued graph `graph`.
+fn empty_state(
+    graph: &CataloguedGraph,
+    settings: GraphSettings,
+    dedup_capacity: usize,
+) -> GraphState {
+    let mut state = GraphState::new(
+        ServiceGraph::empty(
+            settings.engine,
+            settings.limits,
+            settings.lifecycle,
+            settings.inspection,
+        ),
+        dedup_capacity,
+    );
+    state.set_graph_id(graph.id.as_str());
+    state
+}
+
+/// Whether `dir` holds a published snapshot file. A missing or unreadable
+/// directory holds none that can be restored without reading it.
+fn has_snapshots(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("snapshot-") && name.ends_with(".knrs"))
+        })
+    })
+}
+
+/// Registers catalogued graph `graph` in `runtime` and installs its state,
+/// or returns it as loading to restore from its snapshots. The error's
+/// message is the reason.
 fn reopen_one(
     runtime: &Runtime<GraphState>,
     limits: knotrel_runtime::AdmissionLimits,
     config: &ServerConfig,
     graph: &CataloguedGraph,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<Option<Restore>, Box<dyn std::error::Error>> {
     let settings = settings(config, graph)?;
     let loading = runtime.register_catalogued(graph, limits)?;
     let state = match graph.kind.persistence() {
         PersistenceKind::Wal => crate::durable::open(graph, &settings)?,
-        _ => {
-            let mut state = GraphState::new(
-                ServiceGraph::empty(
-                    settings.engine,
-                    settings.limits,
-                    settings.lifecycle,
-                    settings.inspection,
-                ),
-                config.dedup_window_size(),
-            );
-            state.set_graph_id(graph.id.as_str());
-            state
+        PersistenceKind::Snapshot if has_snapshots(&graph.dirs.snapshots) => {
+            return Ok(Some(Restore {
+                loading,
+                graph: graph.clone(),
+                settings,
+            }));
         }
+        _ => empty_state(graph, settings, config.dedup_window_size()),
     };
     loading.finish(state).map_err(|_| "deleted while loading")?;
-    Ok(())
+    tracing::info!(
+        graph_id = graph.id.as_str(),
+        persistence = graph.kind.persistence().as_str(),
+        "catalogued graph reopened"
+    );
+    Ok(None)
 }

@@ -2170,6 +2170,74 @@ paths:
         '503':
           $ref: '#/components/responses/GraphDataUnavailable'
 
+  /v1/graphs/{graph_id}/snapshots:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: create_graph_snapshot
+      x-knotrel-role: graph-admin
+      summary: Take a snapshot of a created graph
+      tags:
+        - Snapshots
+      description: |
+        Experimental, new in 1.4 ([ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md),
+        #157). `POST /v1/snapshots` for a created `source_managed` graph with persistence
+        `snapshot` (only with `KNOTREL_DATA_DIR`), into `graphs/<graph_id>/snapshots/` of the data
+        directory, with the same copy, publication, retention and failure rules. The request body
+        is ignored. One snapshot at a time per graph.
+
+        The role is authorized on the tenant (the principal's, or `tenant` for a `tenant-admin`)
+        before the graph is looked up; another tenant's graph, a graph being deleted, an unknown,
+        a malformed and the `default` identifier all answer 404 `graph_not_found`.
+
+        At startup every such graph with snapshots is restored from its newest valid snapshot:
+        it reads `status: loading` and refuses work with 503 `unavailable` until restored, then
+        is `catching_up` (read as `stale` without a feeder lease) and never ready until its
+        feeder's barrier. Without a usable snapshot it starts empty and `uninitialized`.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+      responses:
+        '200':
+          description: The snapshot is durable.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SnapshotCreated'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphNotFound'
+        '422':
+          $ref: '#/components/responses/GraphInvalid'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '409':
+          description: |
+            `snapshots_disabled` (the graph's persistence is not `snapshot`; before admission),
+            `snapshot_in_progress` (another snapshot of this graph is being taken; before
+            admission), `graph_uninitialized` (no generation yet) or `graph_desynchronized`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '503':
+          description: |
+            `snapshot_failed` (the store failed; earlier snapshots are unchanged), admission
+            exhausted or the tenant's job quota reached (`busy`), the graph still loading or its
+            worker unavailable (`unavailable`), draining (`shutting_down`) or `request_timeout`
+            (a started publication may still complete).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
   /v1/graphs/{graph_id}/stats:
     parameters:
       - $ref: '#/components/parameters/GraphIdPath'
@@ -3342,7 +3410,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '409':
           description: |
-            `snapshots_disabled` (no `KNOTREL_SNAPSHOT_DIR`; before admission),
+            `snapshots_disabled` (neither `KNOTREL_SNAPSHOT_DIR` nor `KNOTREL_DATA_DIR`; before
+            admission),
             `snapshot_in_progress` (another snapshot is being taken; before admission),
             `graph_uninitialized` (no generation yet, including while a baseline loads) or
             `graph_desynchronized`.

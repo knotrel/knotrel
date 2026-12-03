@@ -822,6 +822,43 @@ impl GraphState {
         }
     }
 
+    /// The state of created graph `id` restored from its newest snapshot at
+    /// startup (ADR 0022 decision 3), like the default graph's restore:
+    /// generation 1 of this instance at the snapshot's source position, an
+    /// empty deduplication window and status `catching_up`, never ready
+    /// until the feeder's barrier.
+    ///
+    /// The error is the reason; the caller then starts the graph empty.
+    pub(crate) fn restored(
+        restored: crate::snapshot::RestoredGraph,
+        dedup_capacity: usize,
+        id: &str,
+    ) -> Result<Self, String> {
+        let crate::snapshot::RestoredGraph {
+            graph,
+            progress,
+            snapshot,
+        } = restored;
+        let mut state = Self::new(graph, dedup_capacity);
+        state.set_graph_id(id);
+        state
+            .sync
+            .begin_restored_generation(&progress)
+            .map_err(crate::snapshot::because(
+                "the snapshot cannot start a generation",
+            ))?;
+        tracing::info!(
+            graph_id = id,
+            snapshot_id = %snapshot.snapshot_id,
+            generation = state.sync.generation(),
+            node_count = state.graph.node_count(),
+            edge_count = state.graph.edge_count(),
+            "graph restored from snapshot; catching up until the feeder's barrier"
+        );
+        state.restored = Some(snapshot);
+        Ok(state)
+    }
+
     /// Names a created graph in its responses (`X-Knotrel-Graph-Id`, the
     /// barrier response's `graph_id`). Called once, right after creation.
     pub(crate) fn set_graph_id(&mut self, id: &str) {
@@ -2898,7 +2935,8 @@ impl Service {
 
     /// The published sync status that overrides a graph without a generation:
     /// `loading` while the default graph restores from a snapshot. Created
-    /// graphs are never restored and publish no readiness word.
+    /// graphs publish no readiness word: while one restores it is registered
+    /// as loading and refuses work (503).
     fn loading_override(&self, target: &Target) -> bool {
         target.is_default() && self.sync_status() == SyncStatus::Loading
     }
@@ -2940,16 +2978,32 @@ impl Service {
         Result<crate::snapshot::SnapshotCreated, crate::snapshot::SnapshotRefusal>,
         ServiceError,
     > {
+        self.create_snapshot_on(&Target::Default, self.snapshots.as_ref())
+            .await
+    }
+
+    /// [`Self::create_snapshot`] of `target` into `dir`: the default graph's
+    /// snapshot directory, or a created `external/snapshot` graph's
+    /// (`POST /v1/graphs/{graph_id}/snapshots`, ADR 0022 decision 3).
+    pub(crate) async fn create_snapshot_on(
+        &self,
+        target: &Target,
+        dir: Option<&Arc<crate::snapshot::SnapshotDir>>,
+    ) -> Result<
+        Result<crate::snapshot::SnapshotCreated, crate::snapshot::SnapshotRefusal>,
+        ServiceError,
+    > {
         use crate::metrics::{SnapshotOperation, SnapshotOutcome};
         use crate::snapshot::{GraphCopy, SnapshotCreated, SnapshotRefusal};
-        let Some(dir) = &self.snapshots else {
+        // Durable graphs will dispatch to their checkpoint here (#158).
+        let Some(dir) = dir else {
             return Ok(Err(SnapshotRefusal::Disabled));
         };
         let Some(in_progress) = dir.try_begin() else {
             return Ok(Err(SnapshotRefusal::InProgress));
         };
         let copy = self
-            .run_read(JobKind::Snapshot, |state| {
+            .run_read_on(target, JobKind::Snapshot, false, |state| {
                 if state.sync.generation() == 0 {
                     Err(SnapshotRefusal::Uninitialized)
                 } else if state.effective_sync_status() == SyncStatus::Desynchronized {
@@ -3435,6 +3489,7 @@ impl Service {
     /// afterwards, queued or newly admitted, is refused. Readers already
     /// holding the shared guard finish normally; a reader cannot have changed
     /// the state they observe.
+    #[cfg(test)]
     async fn run_read<R: Send + 'static>(
         &self,
         kind: JobKind,
@@ -3454,6 +3509,7 @@ impl Service {
         self.run_read_in(kind, true, work).await
     }
 
+    #[cfg(test)]
     async fn run_read_in<R: Send + 'static>(
         &self,
         kind: JobKind,
@@ -3464,7 +3520,7 @@ impl Service {
             .await
     }
 
-    /// [`Service::run_read_in`] on `target`.
+    /// Runs `work` on a read worker for `target`'s state.
     ///
     /// With `limited` (all-query requests) and the B2 limiter configured,
     /// the admitted request awaits a limiter slot before its worker starts
