@@ -1,5 +1,10 @@
 //! Exact general-graph connectivity using one Euler-tour spanning forest.
-use crate::{GraphError, NodeId, forest::Forest, index::remove_incidence};
+use crate::{
+    GraphError, NodeId,
+    forest::Forest,
+    index::{insert_incidence, remove_incidence},
+    memory::{self, BTreeTally},
+};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeSet, hash_map::Entry};
 
@@ -94,6 +99,8 @@ pub struct ForestGraph {
     pub(crate) edges: FxHashMap<(usize, usize), Option<(usize, usize)>>,
     forest: Forest,
     stats: ForestStats,
+    /// Estimated bytes of the non-tree incidence sets.
+    tally: BTreeTally,
 }
 impl ForestGraph {
     /// Reports whether `node` is registered; expected O(1) ID-map lookup.
@@ -150,8 +157,8 @@ impl ForestGraph {
             return Ok(false);
         };
         let arcs = if self.forest.connected(a, b) {
-            self.non_tree[a].insert(b);
-            self.non_tree[b].insert(a);
+            insert_incidence(&mut self.non_tree[a], b, &mut self.tally);
+            insert_incidence(&mut self.non_tree[b], a, &mut self.tally);
             self.forest.set_candidate(a, true);
             self.forest.set_candidate(b, true);
             None
@@ -191,8 +198,8 @@ impl ForestGraph {
                 }
             }
             if let Some((v, w)) = replacement {
-                let v_empty = remove_incidence(&mut self.non_tree[v], w);
-                let w_empty = remove_incidence(&mut self.non_tree[w], v);
+                let v_empty = remove_incidence(&mut self.non_tree[v], w, &mut self.tally);
+                let w_empty = remove_incidence(&mut self.non_tree[w], v, &mut self.tally);
                 self.forest.set_candidate(v, !v_empty);
                 self.forest.set_candidate(w, !w_empty);
                 let arcs = self.forest.link(v, w);
@@ -203,8 +210,8 @@ impl ForestGraph {
                 self.stats.replacements = self.stats.replacements.saturating_add(1);
             }
         } else {
-            let a_empty = remove_incidence(&mut self.non_tree[a], b);
-            let b_empty = remove_incidence(&mut self.non_tree[b], a);
+            let a_empty = remove_incidence(&mut self.non_tree[a], b, &mut self.tally);
+            let b_empty = remove_incidence(&mut self.non_tree[b], a, &mut self.tally);
             self.forest.set_candidate(a, !a_empty);
             self.forest.set_candidate(b, !b_empty);
         }
@@ -236,6 +243,32 @@ impl ForestGraph {
     pub fn edge_count(&self) -> usize {
         self.edges.len()
     }
+    /// Estimated heap bytes of the graph's containers (ADR 0023): the ID and
+    /// edge maps, the token arena and the non-tree incidence sets. O(1).
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        memory::map_bytes(&self.ids)
+            .saturating_add(memory::map_bytes(&self.edges))
+            .saturating_add(memory::vec_bytes(&self.non_tree))
+            .saturating_add(self.forest.allocated_bytes())
+            .saturating_add(self.tally.bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_accounting(&self) {
+        assert_eq!(self.tally, BTreeTally::of(&self.non_tree));
+    }
+
+    /// Upper bound of the growth of `new_nodes` registrations, `links` edge
+    /// insertions and `cuts` edge removals. A cut adds at most two free-list
+    /// entries, which this bound covers; nothing else grows.
+    pub(crate) fn growth(&self, new_nodes: usize, links: usize, cuts: usize) -> u64 {
+        memory::map_growth(&self.ids, new_nodes)
+            .saturating_add(memory::vec_push_growth(&self.non_tree, new_nodes))
+            .saturating_add(memory::map_growth(&self.edges, links))
+            .saturating_add(self.forest.growth(new_nodes, links, cuts))
+            .saturating_add(BTreeTally::insert_growth(links.saturating_mul(2)))
+    }
+
     /// Returns the replacement-search counters accumulated since creation or
     /// the last [`Self::reset_stats`], in O(1) time without changing any state.
     ///
