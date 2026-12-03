@@ -1253,7 +1253,9 @@ pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
         Route::FeederEvents => (Action::FeederData, default_graph()),
         Route::FeederImport => (Action::Import, default_graph()),
         Route::Snapshots => (Action::GraphAdmin, default_graph()),
-        Route::Graphs | Route::Graph => return None,
+        Route::Graphs | Route::Graph | Route::Backups | Route::Backup | Route::BackupRestore => {
+            return None;
+        }
     })
 }
 
@@ -1767,7 +1769,14 @@ mod tests {
         for route in Route::ALL {
             let Some((action, resource)) = route_action(route) else {
                 // Graph resource routes authorize in their handlers.
-                assert!(matches!(route, Route::Graphs | Route::Graph));
+                assert!(matches!(
+                    route,
+                    Route::Graphs
+                        | Route::Graph
+                        | Route::Backups
+                        | Route::Backup
+                        | Route::BackupRestore
+                ));
                 continue;
             };
             let expected = match route {

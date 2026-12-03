@@ -2279,6 +2279,86 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+  /v1/graphs/{graph_id}/backups:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: create_graph_backup
+      x-knotrel-role: graph-admin
+      summary: Back up a catalogued graph into the backup directory
+      tags:
+        - Backups
+      description: |
+        Experimental, new in 1.4 ([ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md),
+        #160). Needs `KNOTREL_BACKUP_DIR` (409 `backups_disabled` otherwise). Writes one backup
+        set of one graph into `<KNOTREL_BACKUP_DIR>/<backup_id>/`: plain files and a `MANIFEST`
+        written last, so a set without a manifest is never a backup. The route never takes a
+        path.
+
+        - **Durable graphs** (`knotrel/wal`): the newest published checkpoint at position C and
+          every log record C+1..E, where E is the durable position when the backup starts. The
+          graph keeps taking writes; segments the backup still needs are held from deletion
+          until it ends. Writes after E are not in the backup. A graph without a checkpoint gets
+          one first.
+        - **`external/snapshot` graphs**: the newest published snapshot, which a restore resumes
+          from at its source position.
+
+        Other graphs (standalone, `external/none`, the default graph) answer 409
+        `backup_unsupported`. One backup or replace at a time per graph (409
+        `backup_in_progress`). The request body is optional.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BackupCreateRequest'
+      responses:
+        '201':
+          description: The backup set and its manifest are durable.
+          headers:
+            Location:
+              description: '`/v1/backups/{backup_id}`'
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupCreated'
+        '400':
+          $ref: '#/components/responses/GraphMalformed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphNotFound'
+        '409':
+          description: |
+            `backups_disabled` (no `KNOTREL_BACKUP_DIR`), `backup_unsupported` (the graph cannot
+            be backed up), `backup_in_progress` (another backup or replace of this graph runs),
+            `backup_exists` (a set with this `backup_id` exists, complete or not),
+            `nothing_to_back_up` (no published snapshot), `snapshot_in_progress` (a snapshot of
+            this graph is being published), or a refusal of the checkpoint taken first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '422':
+          $ref: '#/components/responses/GraphInvalid'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: |
+            `unavailable` (the copy failed, nothing was published and the partial set is removed;
+            or the graph is still loading or has failed), draining (`shutting_down`) or
+            `request_timeout`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
   /v1/graphs/{graph_id}/stats:
     parameters:
       - $ref: '#/components/parameters/GraphIdPath'
@@ -3470,6 +3550,228 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
 
+  /v1/backups:
+    get:
+      x-knotrel-stability: experimental
+      operationId: list_backups
+      x-knotrel-role: graph-admin
+      summary: List the tenant's backups
+      tags:
+        - Backups
+      description: |
+        Experimental, new in 1.4 (ADR 0021). The complete backup sets of the caller's tenant in
+        `KNOTREL_BACKUP_DIR`, newest first, read from their manifests. Sets without a manifest
+        or with an unreadable one are skipped. Another tenant's backups are never listed.
+        `O(sets)` manifest reads per request.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+        - name: graph_id
+          in: query
+          required: false
+          description: Only the backups of this graph identifier (current or deleted).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of backups.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        '200':
+          description: The tenant's backups, newest first
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BackupList'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '409':
+          description: '`backups_disabled`: no `KNOTREL_BACKUP_DIR`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '422':
+          $ref: '#/components/responses/GraphInvalid'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/DrainingOrTimeout'
+  /v1/backups/{backup_id}:
+    parameters:
+      - $ref: '#/components/parameters/BackupIdPath'
+    get:
+      x-knotrel-stability: experimental
+      operationId: get_backup
+      x-knotrel-role: graph-admin
+      summary: Read one backup's manifest
+      tags:
+        - Backups
+      description: |
+        Experimental, new in 1.4 (ADR 0021). One backup of the caller's tenant: its graph, kind,
+        positions, completion time and size. Reads the manifest only; the files are verified
+        by a restore.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+      responses:
+        '200':
+          description: The backup
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Backup'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/BackupNotFound'
+        '409':
+          description: >-
+            `backups_disabled`, `backup_incomplete` (no manifest: the backup never completed),
+            `backup_unsupported_version` (a manifest of a newer format).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '422':
+          description: '`backup_corrupt`: the manifest is damaged; `invalid_request`: a malformed `tenant`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/DrainingOrTimeout'
+  /v1/backups/{backup_id}/restore:
+    parameters:
+      - $ref: '#/components/parameters/BackupIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: restore_backup
+      x-knotrel-role: graph-admin
+      summary: Restore a backup into a new catalogued graph
+      tags:
+        - Backups
+      description: |
+        Experimental, new in 1.4 (ADR 0021, decisions 4 and 5). Needs `KNOTREL_DATA_DIR` and
+        `KNOTREL_BACKUP_DIR`. Creates a graph, owned by the backup's tenant, from a backup of
+        that tenant:
+
+        1. Every file of the set is verified (length, SHA-256, content, format versions) before
+           anything is written. A corrupt or incomplete set answers 422 `backup_corrupt` or 409
+           `backup_incomplete` and changes nothing.
+        2. The graph's files are written under its new identity: for a durable backup the
+           checkpoint and records C+1..E, for a snapshot backup the snapshot.
+        3. The graph is published in the catalog, the creation's durability point (ADR 0022),
+           and loaded. A crash before the publication leaves an uncatalogued directory that the
+           next startup removes; nothing is published.
+
+        The restored graph has a new `GraphId` and a new record (name, description, environment,
+        metadata and engine copied from the backup), counts against `KNOTREL_MAX_GRAPHS` and the
+        tenant's quota, and the backup is unchanged. A durable graph is exactly at the backup's
+        end position E, with the idempotency window recorded at E. A snapshot graph resumes at
+        the snapshot's source position and is never ready before its feeder's barrier.
+
+        With `keep_graph_id: true` the graph takes the backup's own `GraphId`, only if no
+        catalogued graph holds it (409 `graph_id_taken` otherwise, for example while the
+        original exists or is being deleted). Overwriting an existing graph is a replace, a
+        separate route.
+
+        **Idempotency.** As for `POST /v1/graphs`: with an `Idempotency-Key`, a retry with the
+        same key, backup and `keep_graph_id` answers 201 with the graph the first restore
+        created, and the same key with a different request answers 422
+        `idempotency_key_reused`. Restores and creations share the tenant's creation keys.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: 1 to 64 bytes of printable ASCII, at most once.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RestoreRequest'
+      responses:
+        '201':
+          description: The graph is restored and catalogued (or, for a retried key, the graph restored before)
+          headers:
+            Location:
+              description: '`/v1/graphs/{graph_id}`'
+              schema:
+                type: string
+            ETag:
+              $ref: '#/components/headers/GraphETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RestoredGraph'
+        '400':
+          $ref: '#/components/responses/GraphMalformed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          description: >-
+            `backup_not_found`: no backup with this ID in the caller's tenant (another tenant's
+            backup alike); `graph_not_found`: a retried key whose graph was deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '409':
+          description: |
+            `backups_disabled`, `backup_incomplete`, `backup_unsupported` (a graph kind or record that cannot be
+            restored, or a limit exceeded), `backup_unsupported_version` (a file of a format
+            version this server does not read), `graph_id_taken`, `graph_quota_exceeded`,
+            `idempotency_window_full`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '422':
+          description: >-
+            `backup_corrupt` (a file is missing, truncated, altered or undecodable; nothing was
+            written), `idempotency_key_reused`, `invalid_request`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: >-
+            `unavailable` (writing or publishing failed; nothing was published), draining
+            (`shutting_down`) or `request_timeout` (a started restore may still complete).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+
 components:
   securitySchemes:
     GatewayIdentity:
@@ -3548,6 +3850,15 @@ components:
         type: string
         enum: [all, enabled, disabled, effective, ineffective]
         default: all
+    BackupIdPath:
+      name: backup_id
+      in: path
+      required: true
+      description: >-
+        The backup identifier: one path component of 1 to 128 bytes of `[A-Za-z0-9._-]`, not
+        `.` or `..`. A malformed identifier answers 404 `backup_not_found`.
+      schema:
+        type: string
     GraphIdPath:
       name: graph_id
       in: path
@@ -3679,6 +3990,14 @@ components:
             $ref: '#/components/schemas/ErrorOutcome'
     InspectionUnavailable:
       description: Admission exhausted (`busy`), worker unavailable, draining or `request_timeout`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+    BackupNotFound:
+      description: >-
+        No backup with this identifier is visible to the caller's tenant (`backup_not_found`):
+        another tenant's backup, an unknown or a malformed identifier, all alike.
       content:
         application/json:
           schema:
@@ -4277,6 +4596,14 @@ components:
         | Code | Status | Where |
         | --- | --- | --- |
         | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
+        | `backup_corrupt` | 422 | backups: a backup file is missing, truncated, altered or undecodable; nothing was written (experimental, new in 1.4) |
+        | `backup_exists` | 409 | `POST /v1/graphs/{graph_id}/backups`: a set with this `backup_id` exists (experimental, new in 1.4) |
+        | `backup_in_progress` | 409 | `POST /v1/graphs/{graph_id}/backups`: another backup of this graph runs (experimental, new in 1.4) |
+        | `backup_incomplete` | 409 | backups: the set has no manifest and is not a backup (experimental, new in 1.4) |
+        | `backup_not_found` | 404 | backups: no backup with this ID visible to the caller's tenant (experimental, new in 1.4) |
+        | `backup_unsupported` | 409 | backups: a graph kind that cannot be backed up or restored, or a set over a server limit (experimental, new in 1.4) |
+        | `backup_unsupported_version` | 409 | backups: a file of a format version this server does not read (experimental, new in 1.4) |
+        | `backups_disabled` | 409 | backup routes: no `KNOTREL_BACKUP_DIR` (experimental, new in 1.4) |
         | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
         | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
         | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the per-graph routes also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
@@ -4291,6 +4618,7 @@ components:
         | `generation_exhausted` | 409 | import: the generation counter cannot advance |
         | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
         | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
+        | `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
         | `graph_not_found` | 404 | graph resources and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
         | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
         | `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global memory budget; nothing is changed (experimental, new in 1.4) |
@@ -4315,6 +4643,7 @@ components:
         | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: only the global memory budget has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
         | `mode_conflict` | 409 | every feeder route in standalone mode |
         | `node_limit_exceeded` | 422 | operations, batch items, events, import |
+        | `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
         | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
         | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
         | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
@@ -4344,6 +4673,14 @@ components:
         | `unverifiable_duplicate` | 409 | events: a retry of a sequence older than the deduplication window |
       enum:
         - authority_mismatch
+        - backup_corrupt
+        - backup_exists
+        - backup_in_progress
+        - backup_incomplete
+        - backup_not_found
+        - backup_unsupported
+        - backup_unsupported_version
+        - backups_disabled
         - barrier_not_reached
         - barrier_position_mismatch
         - busy
@@ -4358,6 +4695,7 @@ components:
         - generation_exhausted
         - graph_already_initialized
         - graph_desynchronized
+        - graph_id_taken
         - graph_not_found
         - graph_quota_exceeded
         - graph_too_large
@@ -4382,6 +4720,7 @@ components:
         - memory_busy
         - mode_conflict
         - node_limit_exceeded
+        - nothing_to_back_up
         - out_of_order_sequence
         - payload_too_large
         - persistence_unavailable
@@ -4731,6 +5070,152 @@ components:
                 delivery_sequence:
                   $ref: '#/components/schemas/FeederU64'
 
+    BackupCreateRequest:
+      type: object
+      additionalProperties: false
+      description: Optional body of `POST /v1/graphs/{graph_id}/backups`.
+      properties:
+        backup_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9._-]+$'
+          description: >-
+            The backup's identifier and directory name; not `.` or `..`. Default
+            `<graph_id>-<unix milliseconds>`.
+    Backup:
+      type: object
+      description: A complete backup set, from its manifest (experimental, new in 1.4).
+      required:
+        - object
+        - backup_id
+        - graph_id
+        - tenant
+        - kind
+        - engine
+        - checkpoint_position
+        - end_position
+        - completed_at
+        - writer_version
+        - files
+        - size_bytes
+      properties:
+        object:
+          type: string
+          const: backup
+        backup_id:
+          type: string
+        graph_id:
+          type: string
+          description: The backed-up graph's identifier.
+        tenant:
+          type: [string, "null"]
+          description: The owning tenant; `null` for the local tenant (no authentication).
+        kind:
+          type: string
+          enum: [durable, external_snapshot]
+        engine:
+          type: string
+        checkpoint_position:
+          type: string
+          pattern: '^[0-9]+$'
+          description: >-
+            Durable: the commit position C of the checkpoint in the set. Snapshot: the
+            snapshot's state version.
+        end_position:
+          type: string
+          pattern: '^[0-9]+$'
+          description: >-
+            Durable: the end position E, the durable position when the backup started; a restore
+            reaches exactly E. Snapshot: equal to `checkpoint_position`.
+        completed_at:
+          type: string
+          format: date-time
+          description: When the manifest was published (wall clock, second precision).
+        writer_version:
+          type: string
+          description: The Knotrel version that wrote the set.
+        files:
+          type: integer
+          minimum: 0
+          description: Number of files in the set, the manifest excluded.
+        size_bytes:
+          type: integer
+          minimum: 0
+          description: Total size of those files.
+    BackupCreated:
+      description: A backup just written, with what the copy did.
+      allOf:
+        - $ref: '#/components/schemas/Backup'
+        - type: object
+          required:
+            - records
+            - duration_ms
+          properties:
+            records:
+              type: integer
+              minimum: 0
+              description: Log records copied (C+1..E); 0 for a snapshot backup.
+            duration_ms:
+              type: integer
+              minimum: 0
+    BackupList:
+      type: object
+      required:
+        - backups
+        - truncated
+      properties:
+        backups:
+          type: array
+          items:
+            $ref: '#/components/schemas/Backup'
+        truncated:
+          type: boolean
+          description: More backups match than `limit`.
+    RestoreRequest:
+      type: object
+      additionalProperties: false
+      description: Optional body of `POST /v1/backups/{backup_id}/restore`.
+      properties:
+        keep_graph_id:
+          type: boolean
+          default: false
+          description: >-
+            Restore under the backup's own `GraphId` instead of a new one; refused with
+            `graph_id_taken` while a catalogued graph holds it.
+    RestoredGraph:
+      description: The restored graph's resource, with the restore's report (ADR 0021, decision 8).
+      allOf:
+        - $ref: '#/components/schemas/GraphResource'
+        - type: object
+          required:
+            - restore
+          properties:
+            restore:
+              type: object
+              required:
+                - backup_id
+                - end_position
+                - records_replayed
+                - bytes_read
+                - duration_ms
+              properties:
+                backup_id:
+                  type: string
+                end_position:
+                  type: string
+                  pattern: '^[0-9]+$'
+                  description: The position the graph was restored at (the backup's E for a durable graph).
+                records_replayed:
+                  type: integer
+                  minimum: 0
+                bytes_read:
+                  type: integer
+                  minimum: 0
+                  description: Bytes read from the set, over verification and copy.
+                duration_ms:
+                  type: integer
+                  minimum: 0
     SnapshotCreated:
       type: object
       description: A durable snapshot of the default graph (experimental, new in 1.3).

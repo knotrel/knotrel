@@ -203,10 +203,6 @@ pub(crate) fn creation_bytes(
 /// underestimate is handled like growth beyond a bound (ADR 0023
 /// decision 4). For restores (#160) and loads of graphs not resident since
 /// startup.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the restore of #160 (WP-B2)")
-)]
 pub(crate) fn restore_estimate(stored_bytes: u64) -> u64 {
     stored_bytes
 }

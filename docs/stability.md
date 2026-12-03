@@ -95,6 +95,7 @@ fail when it disagrees with the classification file.
 | `ServerConfig::with_tenant_quotas`, `ServerConfig::tenant_max_graphs`, `ServerConfig::tenant_max_pending_jobs`, `ServerConfig::tenant_max_executing_jobs` | Experimental | New in 1.3, with `KNOTREL_TENANT_MAX_*` and the graph resource routes ([#155](https://github.com/knotrel/knotrel/issues/155)) |
 | `ServerConfig::with_snapshot_dir`, `ServerConfig::snapshot_dir` | Experimental | New in 1.3, with `KNOTREL_SNAPSHOT_DIR` and `POST /v1/snapshots` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)). `with_snapshot_dir` opens and locks the directory, and is accepted only in source-managed mode |
 | `ServerConfig::with_data_dir`, `ServerConfig::data_dir`, `ServerConfig::with_max_graphs`, `ServerConfig::max_graphs`, `ServerConfig::DEFAULT_MAX_GRAPHS`, `ServerConfig::MAX_GRAPHS_LIMIT` | Experimental | New in 1.4, with `KNOTREL_DATA_DIR` and `KNOTREL_MAX_GRAPHS` ([ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)). `with_data_dir` opens, locks and recovers the data directory; it cannot be combined with `with_snapshot_dir` |
+| `ServerConfig::with_backup_dir`, `ServerConfig::backup_dir` | Experimental | New in 1.4 (unreleased), with `KNOTREL_BACKUP_DIR` and the backup routes ([ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md), #160). `with_backup_dir` needs a data directory, creates the backup directory and refuses one that overlaps the data directory |
 | `ServerConfig::with_wal_checkpoint_bytes`, `ServerConfig::wal_checkpoint_bytes`, `ServerConfig::DEFAULT_WAL_CHECKPOINT_BYTES`, `ServerConfig::MIN_WAL_CHECKPOINT_BYTES`, `ServerConfig::MAX_WAL_CHECKPOINT_BYTES` | Experimental | New in 1.4 (unreleased), with `KNOTREL_WAL_CHECKPOINT_BYTES`: automatic checkpoints of durable graphs ([ADR 0019](architecture/0019-durable-writes.md), #158) |
 | `ServerConfig::with_durable_default_graph`, `ServerConfig::durable_default_graph` | Experimental | New in 1.4 (unreleased), with `KNOTREL_MODE=durable`: a durable default graph ([ADR 0019](architecture/0019-durable-writes.md) decision 2, #158). `ServerMode` is unchanged: the server reports `standalone` |
 | `ServerConfig::DEFAULT_MAX_CONCURRENT_LOADS`, `ServerConfig::DEFAULT_MAX_QUEUED_LOADS`, `ServerConfig::DEFAULT_MEMORY_HIGH_WATERMARK`, `ServerConfig::DEFAULT_MEMORY_LOW_WATERMARK`, `ServerConfig::DEFAULT_RESIDENCY_COOLDOWN`, `ServerConfig::MAX_CONCURRENT_LOADS_LIMIT`, `ServerConfig::MAX_QUEUED_LOADS_LIMIT`, `ServerConfig::graph_memory_budget`, `ServerConfig::max_concurrent_loads`, `ServerConfig::max_queued_loads`, `ServerConfig::memory_budget`, `ServerConfig::memory_watermarks`, `ServerConfig::residency_cooldown`, `ServerConfig::tenant_memory_budget`, `ServerConfig::with_graph_loads`, `ServerConfig::with_graph_memory_budget`, `ServerConfig::with_memory_budget`, `ServerConfig::with_memory_watermarks`, `ServerConfig::with_residency_cooldown`, `ServerConfig::with_tenant_memory_budget` | Experimental | New in 1.4 (unreleased), with `KNOTREL_MEMORY_BUDGET` and the other memory settings ([memory budgets](http-api.md#memory-budgets-and-residency-experimental-new-in-14), [ADR 0020](architecture/0020-memory-budgets-and-whole-graph-residency.md), #159). Defaults are the initial values approved on #159; the getters of the tenant and graph budgets return the effective, inherited budget. The load, cooldown and watermark settings take effect with `bounded` residency |
@@ -280,6 +281,7 @@ Experimental before.
 | `POST /v1/operations`, `POST /v1/batch` | Stable | Including the lifecycle operations |
 | `POST /v1/feeder/session`, `/heartbeat`, `/import`, `/events`, `/barrier`, `/gap` | Stable | The feeder protocol of the [integration contract](integration-contract.md) |
 | `GET /v1/nodes`, `GET /v1/nodes/{node}`, `GET /v1/nodes/{node}/edges`, `GET /v1/edges` | Experimental | Inspection routes, opt-in, added in 0.8.0; marked `x-knotrel-stability: experimental` in `docs/openapi.yaml` |
+| `POST /v1/graphs/{graph_id}/backups`, `GET /v1/backups`, `GET /v1/backups/{backup_id}`, `POST /v1/backups/{backup_id}/restore` | Experimental | New in 1.4, with `KNOTREL_BACKUP_DIR` ([ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md)); marked `x-knotrel-stability: experimental`. Their error codes `backups_disabled`, `backup_not_found`, `backup_exists`, `backup_in_progress`, `backup_incomplete`, `backup_corrupt`, `backup_unsupported`, `backup_unsupported_version`, `nothing_to_back_up` and `graph_id_taken` are Experimental. The backup set layout is described by its manifest; the files are an internal format, read only by Knotrel |
 | `POST /v1/snapshots` | Experimental | New in 1.3, with `KNOTREL_SNAPSHOT_DIR` ([ADR 0016](architecture/0016-authority-snapshots-and-restore.md)); marked `x-knotrel-stability: experimental` |
 | `GET /metrics` | Stable | Families: see below |
 
@@ -313,6 +315,7 @@ done only with an entry in `docs/api/approved-breaking-changes.yaml`.
 | `KNOTREL_AUTH`, `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3, [ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
 | `KNOTREL_SNAPSHOT_DIR` | Experimental (new in 1.3, [ADR 0016](architecture/0016-authority-snapshots-and-restore.md)) |
 | `KNOTREL_DATA_DIR`, `KNOTREL_MAX_GRAPHS` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)) |
+| `KNOTREL_BACKUP_DIR` | Experimental (new in 1.4, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md)) |
 | `KNOTREL_WAL_CHECKPOINT_BYTES` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md)) |
 | `KNOTREL_MODE=durable` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md)); the other `KNOTREL_MODE` values stay Stable |
 | `LOG_FORMAT` | Stable: `json` (any case) selects JSON log lines, any other value or none selects text. The content of log lines is internal |
@@ -333,6 +336,12 @@ describe:
   `knotrel_snapshot_bytes` (new in 1.3, registered only with
   `KNOTREL_SNAPSHOT_DIR`), with `POST /v1/snapshots`; they are not among the
   27 stable families;
+- the families `knotrel_backup_operations_total`, `knotrel_backup_bytes_total`,
+  `knotrel_backup_records_total`, `knotrel_backup_duration_seconds_total` and
+  `knotrel_backup_last_success_timestamp_seconds` (new in 1.4, registered only
+  with `KNOTREL_BACKUP_DIR`,
+  [contract section 26](observability-contract.md#26-backup-metrics-experimental-new-in-14)),
+  with the backup routes; they are not among the 27 stable families;
 - `route="/v1/nodes"`, `route="/v1/nodes/{node}"`, `route="/v1/nodes/{node}/edges"`
   and `route="/v1/edges"`, with every series that carries them, with the
   inspection routes (the series are registered even when inspection is off).

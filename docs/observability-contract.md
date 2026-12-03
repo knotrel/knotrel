@@ -1933,3 +1933,34 @@ one budget, an overshoot that nothing can evict, and the refusal counters.
 
 **Overhead.** One ledger read per scrape; not measured, and no performance
 claim is made (#188).
+
+## 26. Backup metrics (experimental, new in 1.4)
+
+Registered only with `KNOTREL_BACKUP_DIR`
+([ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md),
+[http-api.md](http-api.md#backup-and-restore-experimental-new-in-14)); they
+are not among the stable families. Every series is created at startup, so a
+dashboard sees zeros before the first backup. No series carries a graph,
+tenant or backup identifier: `operation` is `backup`, `restore` or `replace`
+and `outcome` is `success`, `refused` or `failure`, 19 series in all.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `knotrel_backup_operations_total{operation, outcome}` | counter | backup, restore and replace requests that reached the backup directory: `success` once the backup's manifest or the restored graph is published; `refused` when the backup or the request was refused before anything was published (corrupt, incomplete or incompatible backup, `backup_exists`, `graph_id_taken`, quota, idempotency key reused or retried); `failure` on an I/O or internal error, with nothing published. Requests refused before the backup directory is used (403, 404 of a graph, `backups_disabled`, `backup_in_progress`, malformed requests) count nothing |
+| `knotrel_backup_bytes_total{operation}` | counter, bytes | bytes written by successful backups; bytes read from backup sets (verification and copy) by successful restores and replaces |
+| `knotrel_backup_records_total{operation}` | counter | log records copied by successful backups; replayed by successful restores and replaces |
+| `knotrel_backup_duration_seconds_total{operation}` | counter, s | total wall time of successful operations; divided by the success count, the mean |
+| `knotrel_backup_last_success_timestamp_seconds` | gauge, s | wall-clock time (Unix seconds) at which the last backup was published since the server started; `0` before the first |
+
+**Logs.** A published backup logs `event="graph_backup_created"` with
+`graph_id`, `backup_id`, `kind`, `checkpoint_position`, `end_position`,
+`size_bytes` and `records`; a restore logs `event="graph_restored"` with the
+new `graph_id`, `backup_id`, `end_position`, `records` and `bytes_read`. A
+failure logs the error; nothing is published. With `KNOTREL_AUDIT`, every
+backup route is recorded as action `graph-admin` like the other graph
+resource routes.
+
+**Tests.** `tests/backup.rs` checks the success and refusal counts after
+backups, restores and refused restores. No performance claim is made for
+backups (tracked by #188).
+

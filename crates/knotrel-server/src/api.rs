@@ -35,10 +35,13 @@ pub(crate) enum Route {
     Graphs,
     Graph,
     Snapshots,
+    Backups,
+    Backup,
+    BackupRestore,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 20] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::Health,
         Self::Ready,
         Self::Metrics,
@@ -59,6 +62,9 @@ impl Route {
         Self::Graphs,
         Self::Graph,
         Self::Snapshots,
+        Self::Backups,
+        Self::Backup,
+        Self::BackupRestore,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -83,6 +89,9 @@ impl Route {
             Self::Graphs => "/v1/graphs",
             Self::Graph => "/v1/graphs/{graph_id}",
             Self::Snapshots => "/v1/snapshots",
+            Self::Backups => "/v1/backups",
+            Self::Backup => "/v1/backups/{backup_id}",
+            Self::BackupRestore => "/v1/backups/{backup_id}/restore",
         }
     }
 }
@@ -108,10 +117,11 @@ pub(crate) enum GraphRoute {
     FeederGap,
     FeederBarrier,
     Snapshots,
+    Backups,
 }
 
 impl GraphRoute {
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::Operations,
         Self::Batch,
         Self::Stats,
@@ -126,6 +136,7 @@ impl GraphRoute {
         Self::FeederGap,
         Self::FeederBarrier,
         Self::Snapshots,
+        Self::Backups,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -144,6 +155,7 @@ impl GraphRoute {
             Self::FeederGap => "/v1/graphs/{graph_id}/feeder/gap",
             Self::FeederBarrier => "/v1/graphs/{graph_id}/feeder/barrier",
             Self::Snapshots => "/v1/graphs/{graph_id}/snapshots",
+            Self::Backups => "/v1/graphs/{graph_id}/backups",
         }
     }
 }
@@ -169,6 +181,14 @@ pub(crate) const MAX_SOURCE_POSITION_BYTES: usize = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
     AuthorityMismatch,
+    BackupCorrupt,
+    BackupExists,
+    BackupInProgress,
+    BackupIncomplete,
+    BackupNotFound,
+    BackupUnsupported,
+    BackupUnsupportedVersion,
+    BackupsDisabled,
     BarrierNotReached,
     BarrierPositionMismatch,
     Busy,
@@ -183,6 +203,7 @@ pub(crate) enum ErrorCode {
     GenerationExhausted,
     GraphAlreadyInitialized,
     GraphDesynchronized,
+    GraphIdTaken,
     GraphNotFound,
     GraphQuotaExceeded,
     GraphTooLarge,
@@ -207,6 +228,7 @@ pub(crate) enum ErrorCode {
     MemoryBusy,
     ModeConflict,
     NodeLimitExceeded,
+    NothingToBackUp,
     OutOfOrderSequence,
     PayloadTooLarge,
     PersistenceUnavailable,
@@ -238,8 +260,16 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 66] = [
+    pub(crate) const ALL: [Self; 76] = [
         Self::AuthorityMismatch,
+        Self::BackupCorrupt,
+        Self::BackupExists,
+        Self::BackupInProgress,
+        Self::BackupIncomplete,
+        Self::BackupNotFound,
+        Self::BackupUnsupported,
+        Self::BackupUnsupportedVersion,
+        Self::BackupsDisabled,
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
@@ -254,6 +284,7 @@ impl ErrorCode {
         Self::GenerationExhausted,
         Self::GraphAlreadyInitialized,
         Self::GraphDesynchronized,
+        Self::GraphIdTaken,
         Self::GraphNotFound,
         Self::GraphQuotaExceeded,
         Self::GraphTooLarge,
@@ -278,6 +309,7 @@ impl ErrorCode {
         Self::MemoryBusy,
         Self::ModeConflict,
         Self::NodeLimitExceeded,
+        Self::NothingToBackUp,
         Self::OutOfOrderSequence,
         Self::PayloadTooLarge,
         Self::PersistenceUnavailable,
@@ -310,6 +342,14 @@ impl ErrorCode {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::AuthorityMismatch => "authority_mismatch",
+            Self::BackupCorrupt => "backup_corrupt",
+            Self::BackupExists => "backup_exists",
+            Self::BackupInProgress => "backup_in_progress",
+            Self::BackupIncomplete => "backup_incomplete",
+            Self::BackupNotFound => "backup_not_found",
+            Self::BackupUnsupported => "backup_unsupported",
+            Self::BackupUnsupportedVersion => "backup_unsupported_version",
+            Self::BackupsDisabled => "backups_disabled",
             Self::BarrierNotReached => "barrier_not_reached",
             Self::BarrierPositionMismatch => "barrier_position_mismatch",
             Self::Busy => "busy",
@@ -324,6 +364,7 @@ impl ErrorCode {
             Self::GenerationExhausted => "generation_exhausted",
             Self::GraphAlreadyInitialized => "graph_already_initialized",
             Self::GraphDesynchronized => "graph_desynchronized",
+            Self::GraphIdTaken => "graph_id_taken",
             Self::GraphNotFound => "graph_not_found",
             Self::GraphQuotaExceeded => "graph_quota_exceeded",
             Self::GraphTooLarge => "graph_too_large",
@@ -348,6 +389,7 @@ impl ErrorCode {
             Self::MemoryBusy => "memory_busy",
             Self::ModeConflict => "mode_conflict",
             Self::NodeLimitExceeded => "node_limit_exceeded",
+            Self::NothingToBackUp => "nothing_to_back_up",
             Self::OutOfOrderSequence => "out_of_order_sequence",
             Self::PayloadTooLarge => "payload_too_large",
             Self::PersistenceUnavailable => "persistence_unavailable",
@@ -2200,7 +2242,7 @@ pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
     }
 }
 
-fn service_error(error: ServiceError) -> Response {
+pub(crate) fn service_error(error: ServiceError) -> Response {
     service_error_on(&Target::Default, error)
 }
 
@@ -3161,6 +3203,9 @@ mod tests {
                 "/v1/graphs",
                 "/v1/graphs/{graph_id}",
                 "/v1/snapshots",
+                "/v1/backups",
+                "/v1/backups/{backup_id}",
+                "/v1/backups/{backup_id}/restore",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -3218,6 +3263,14 @@ mod tests {
             ErrorCode::ALL.map(ErrorCode::as_str),
             [
                 "authority_mismatch",
+                "backup_corrupt",
+                "backup_exists",
+                "backup_in_progress",
+                "backup_incomplete",
+                "backup_not_found",
+                "backup_unsupported",
+                "backup_unsupported_version",
+                "backups_disabled",
                 "barrier_not_reached",
                 "barrier_position_mismatch",
                 "busy",
@@ -3232,6 +3285,7 @@ mod tests {
                 "generation_exhausted",
                 "graph_already_initialized",
                 "graph_desynchronized",
+                "graph_id_taken",
                 "graph_not_found",
                 "graph_quota_exceeded",
                 "graph_too_large",
@@ -3256,6 +3310,7 @@ mod tests {
                 "memory_busy",
                 "mode_conflict",
                 "node_limit_exceeded",
+                "nothing_to_back_up",
                 "out_of_order_sequence",
                 "payload_too_large",
                 "persistence_unavailable",
