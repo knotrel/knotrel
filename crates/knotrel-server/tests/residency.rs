@@ -782,3 +782,46 @@ fn corrupt(dir: &Path) {
         }
     }
 }
+
+/// #160 with #159: a backup and a replace load an unloaded `bounded` graph
+/// first, and a restored `bounded` graph can be unloaded and loaded again.
+#[tokio::test]
+async fn backups_replaces_and_restores_work_on_unloaded_bounded_graphs() {
+    let dir = TempDir::new("backup");
+    let backups = PathBuf::from(format!("{}-backups", dir.path().display()));
+    let _ = std::fs::remove_dir_all(&backups);
+    let app = server(config(&dir).with_backup_dir(&backups).unwrap());
+    let id = create(&app, json!({"mode": "durable", "residency": "bounded"})).await;
+    let edges = fill_until_unloaded(&app, &id).await;
+    let backup = send(
+        &app,
+        "POST",
+        &format!("/v1/graphs/{id}/backups"),
+        Some(json!({"backup_id": "b"})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+
+    // Written after the backup, then unloaded again.
+    let reply = batch(&app, &id, vec![link(5000, 5001)]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    cross_the_high_watermark(&app).await;
+    wait_for_state(&app, &id, "unloaded").await;
+    let replaced = send(
+        &app,
+        "POST",
+        &format!("/v1/graphs/{id}/replace"),
+        Some(json!({"backup_id": "b"})),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{:?}", replaced.body);
+    assert_eq!(stats(&app, &id).await.body["edge_count"], edges);
+
+    let restored = send(&app, "POST", "/v1/backups/b/restore", None).await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+    let copy = restored.body["id"].as_str().unwrap().to_owned();
+    cross_the_high_watermark(&app).await;
+    wait_for_state(&app, &copy, "unloaded").await;
+    assert_eq!(stats(&app, &copy).await.body["edge_count"], edges);
+    let _ = std::fs::remove_dir_all(&backups);
+}

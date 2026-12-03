@@ -1806,6 +1806,7 @@ identifier inside the backup directory and never accept a filesystem path.
 | `GET /v1/backups?graph_id=&limit=` | The tenant's complete backups, newest first (`limit` 1–1000, default 100; `truncated` when more match) |
 | `GET /v1/backups/{backup_id}` | One backup, from its manifest |
 | `POST /v1/backups/{backup_id}/restore` | 201: a new graph restored from the backup, optional body `{"keep_graph_id": true}` |
+| `POST /v1/graphs/{graph_id}/replace` | 200: the graph's content replaced with a backup of it, body `{"backup_id": "..."}` (durable graphs) |
 
 **What a backup holds.** One graph at one position, in plain files under
 `<KNOTREL_BACKUP_DIR>/<backup_id>/` with a `MANIFEST` written and synced last:
@@ -1865,9 +1866,31 @@ on a rebuilt node, only if no catalogued graph holds it (409
 creation keys, and a retry with the same key, backup and `keep_graph_id`
 answers 201 with the same graph.
 
-**Not in this release yet.** Replacing an existing graph in place
-(ADR 0021, decision 6) and the opt-in format upgrade (decision 7) are tracked
-on [#160](https://github.com/knotrel/knotrel/issues/160).
+**Replace.** `POST /v1/graphs/{graph_id}/replace` with `{"backup_id": "..."}`
+puts a durable graph back to a backup of that same graph, in place
+(ADR 0021, decision 6). It keeps the `GraphId` and the record (name,
+metadata, engine); only the data is replaced.
+
+1. The backup is verified completely and staged while the graph keeps
+   serving. A backup of another graph or of a snapshot graph answers 409
+   `backup_unsupported`; a damaged one 422 `backup_corrupt`. Either way the
+   graph is unchanged.
+2. One exclusive job publishes it. Writes admitted before it complete
+   first; later ones see the restored graph. The restored positions are
+   shifted past the graph's current position P: the graph is at state
+   version E + P + 1, so its state version only grows and no version a
+   client has seen is reused for different content. The idempotency window
+   is the one recorded at E.
+3. The staged files are swapped in atomically. A crash during the swap
+   leaves the previous files, which the next startup puts back. A checkpoint
+   being published answers 409 `snapshot_in_progress` (retry). A graph whose
+   files do not recover after the swap is failed until restart.
+
+The response is the graph resource with the `restore` report. A backup or
+replace of the graph already running answers 409 `backup_in_progress`.
+Replacing an `external/snapshot` graph is not supported yet. Format versions
+are covered in [compatibility.md](compatibility.md#71-storage-format-versions):
+1.4 needs no format upgrade.
 
 **No point-in-time recovery.** A backup restores to its end position only;
 writes acknowledged after it are lost.

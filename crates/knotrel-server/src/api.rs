@@ -118,10 +118,11 @@ pub(crate) enum GraphRoute {
     FeederBarrier,
     Snapshots,
     Backups,
+    Replace,
 }
 
 impl GraphRoute {
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 16] = [
         Self::Operations,
         Self::Batch,
         Self::Stats,
@@ -137,6 +138,7 @@ impl GraphRoute {
         Self::FeederBarrier,
         Self::Snapshots,
         Self::Backups,
+        Self::Replace,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -156,6 +158,7 @@ impl GraphRoute {
             Self::FeederBarrier => "/v1/graphs/{graph_id}/feeder/barrier",
             Self::Snapshots => "/v1/graphs/{graph_id}/snapshots",
             Self::Backups => "/v1/graphs/{graph_id}/backups",
+            Self::Replace => "/v1/graphs/{graph_id}/replace",
         }
     }
 }

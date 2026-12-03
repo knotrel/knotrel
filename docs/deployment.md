@@ -377,6 +377,21 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
 - **Crash during a restore.** Nothing is published before the catalog is:
   the next startup removes the partial graph directory, and the restore can
   be sent again.
+- **Put a durable graph back in place.** `POST /v1/graphs/<graph_id>/replace`
+  with `{"backup_id": "<backup_id>"}` replaces the graph's data with a backup
+  of that same graph and keeps its `GraphId` and record. Clients keep their
+  URLs, and its state version keeps growing. The graph serves until the swap,
+  writes admitted before it complete first, and a crash during it leaves the
+  previous files, which the next startup restores. Retry on 409
+  `snapshot_in_progress` (a checkpoint was being published). Replacing a
+  snapshot graph is not supported yet: restore it into a new graph instead.
+- **Upgrades.** 1.4 rewrites no file of a 1.3 directory
+  ([compatibility.md](compatibility.md#71-storage-format-versions)). A file
+  of a version this release does not read, for example one written by a
+  newer release, stops startup with the file, the version found and the
+  versions supported; it is never skipped or rewritten. Take backups before
+  an upgrade: a backup is restored by its own release and newer ones, and a
+  newer release's backup is refused (409 `backup_unsupported_version`).
 - **Retention.** The server never deletes backups. Remove old sets with the
   usual file tools; a set being written has no `MANIFEST` yet.
 - **Permissions.** A set holds the graph's data and record (tenant, name,

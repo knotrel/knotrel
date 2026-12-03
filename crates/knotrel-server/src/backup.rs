@@ -11,6 +11,8 @@
 //! - `POST /v1/backups/{backup_id}/restore` restores a backup into a new
 //!   catalogued graph, with a new `GraphId` by default or the original one
 //!   on request when the catalog does not hold it.
+//! - `POST /v1/graphs/{graph_id}/replace` replaces a durable graph's content
+//!   with a backup of the same graph, in place ([`replace`](mod@replace)).
 //!
 //! Every route needs the `graph-admin` role. The tenant comes from the
 //! principal, or from `?tenant=` with `tenant-admin` (ADR 0017). A backup
@@ -85,6 +87,9 @@ use crate::graphs::{
     not_found, scope_error, server_graph_limit, unavailable, window_full,
 };
 use crate::service::{GraphState, Service};
+
+mod replace;
+pub(crate) use replace::replace;
 
 /// Default number of backups in a `GET /v1/backups` page.
 const DEFAULT_LIMIT: usize = 100;
@@ -515,6 +520,8 @@ struct PreparedBackup {
     snapshots: PathBuf,
     /// Held until the backup ends.
     _mark: JobMark,
+    /// Pins the graph loaded until the backup ends (ADR 0020).
+    _job: knotrel_runtime::Job<GraphState>,
 }
 
 /// The stores of a durable graph.
@@ -541,7 +548,9 @@ pub(crate) async fn create(
         &id,
         query,
         &body,
-    ) {
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -565,7 +574,7 @@ pub(crate) async fn create(
 }
 
 /// Checks a backup request before the backup directory is used.
-fn prepare_backup(
+async fn prepare_backup(
     service: &Service,
     graphs: &Graphs,
     backups: &Arc<Backups>,
@@ -595,6 +604,14 @@ fn prepare_backup(
         .map(BackupGraphRecord::from)
         .ok_or_else(not_backed_up)?;
     let kind = backup_kind_of(&record).ok_or_else(not_backed_up)?;
+    let job = handle
+        .admit(knotrel_runtime::Lane::Shared)
+        .map_err(graph_unavailable)?
+        .start()
+        .await;
+    service
+        .make_resident(&job)
+        .map_err(crate::api::service_error)?;
     let stores = handle
         .read_now(GraphState::durable_stores)
         .map_err(graph_unavailable)?;
@@ -611,6 +628,7 @@ fn prepare_backup(
         },
         stores,
         _mark: mark,
+        _job: job,
     })
 }
 
@@ -1009,10 +1027,7 @@ impl RestorePlan {
         let kind = backup_kind(record)
             .filter(|kind| kind.is_catalogued())
             .ok_or_else(|| unrestorable("the backup's graph kind cannot be restored".into()))?;
-        let residency = match record.residency.as_str() {
-            "bounded" => Residency::Bounded,
-            _ => Residency::Resident,
-        };
+        let residency = residency_of(record);
         let patch = RecordPatch {
             name: record.name.clone().map(Some),
             description: record.description.clone().map(Some),
@@ -1046,6 +1061,22 @@ impl RestorePlan {
 /// A restore refused for memory before anything was written.
 fn memory_refusal(refusal: crate::residency::MemoryRefusal) -> Refusal {
     refused(refusal.response())
+}
+
+/// The residency recorded for a backup's or catalogued graph's record.
+fn residency_of(record: &BackupGraphRecord) -> Residency {
+    match record.residency.as_str() {
+        "bounded" => Residency::Bounded,
+        _ => Residency::Resident,
+    }
+}
+
+/// The image limits of a graph's settings.
+fn image_limits(settings: crate::snapshot::GraphSettings) -> ImageLimits {
+    ImageLimits {
+        max_nodes: settings.limits.max_nodes.map(|limit| limit as u64),
+        max_edges: settings.limits.max_edges.map(|limit| limit as u64),
+    }
 }
 
 /// No identifier could be generated.
@@ -1181,6 +1212,12 @@ fn restore_blocking(
         .finish(state)
         .expect("a catalogued graph is deleted only under the catalog transaction");
     drop(reservation);
+    // A `bounded` graph can be unloaded later; its loader must know it.
+    if graph.residency == Residency::Bounded
+        && let Some(loader) = &service.loader
+    {
+        loader.track(graph);
+    }
     drop(txn);
     let record = handle.record();
     tracing::info!(
@@ -1262,32 +1299,30 @@ fn build(
     config: &ServerConfig,
     kind: GraphKind,
 ) -> Result<(RestoreReport, GraphState), Refusal> {
-    let limits = ImageLimits {
-        max_nodes: settings.limits.max_nodes.map(|limit| limit as u64),
-        max_edges: settings.limits.max_edges.map(|limit| limit as u64),
-    };
     graph.dirs.create().map_err(failed)?;
-    let report = materialize(dir, manifest, graph, &limits)?;
+    let report = materialize(dir, manifest, graph, &image_limits(settings), 0)?;
     let state = open_restored(graph, settings, config, kind)?;
     Ok((report, state))
 }
 
-/// Materializes `manifest`'s backup set `dir` into `graph`'s directories.
+/// Materializes `manifest`'s backup set `dir` into `graph`'s directories,
+/// a durable backup's positions shifted by `shift` (ADR 0021, decision 6).
 /// Blocking.
 fn materialize(
     dir: &Path,
     manifest: &BackupManifest,
     graph: &CataloguedGraph,
     limits: &ImageLimits,
+    shift: u64,
 ) -> Result<RestoreReport, Refusal> {
     let target = RestoreTarget {
         graph_id: graph.id.as_str(),
         tenant_id: graph.tenant.name(),
-        position_shift: 0,
+        position_shift: shift,
         generation: None,
     };
     if manifest.kind == BackupKind::Durable {
-        let base = checkpoint_base(manifest, 0).expect("a zero shift never overflows");
+        let base = checkpoint_base(manifest, shift).ok_or_else(replace::position_overflow)?;
         let options = LocalLogOptions::default();
         let log = LocalLogStore::create(&graph.dirs.wal, graph.id.as_str(), base, options)
             .map_err(failed)?;

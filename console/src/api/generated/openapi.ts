@@ -1195,6 +1195,47 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/graphs/{graph_id}/replace': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Replace a durable graph's content with a backup of it
+     * @description Experimental, new in 1.4 (ADR 0021, decision 6). Needs `KNOTREL_DATA_DIR` and
+     *     `KNOTREL_BACKUP_DIR`. Replaces the content of catalogued durable (`knotrel/wal`) graph
+     *     `graph_id` with a durable backup of that same graph, keeping its `GraphId` and record:
+     *
+     *     1. The backup is verified completely and staged while the graph keeps serving. A
+     *        corrupt or incompatible backup answers 422 `backup_corrupt` or 409 and changes
+     *        nothing.
+     *     2. One exclusive job publishes it: writes admitted before it complete first, later
+     *        ones see the restored graph. The restored positions follow the graph's current
+     *        one, so the graph's state version only grows and no version a client has seen is
+     *        reused for different content.
+     *     3. Any refusal or failure before the files are swapped leaves the graph unchanged and
+     *        serving. The swap is atomic: a crash during it leaves the previous files, restored
+     *        at the next startup.
+     *
+     *     The restored graph holds exactly the backup's content at its end position E, with the
+     *     idempotency window recorded at E, at state version E plus the graph's position before
+     *     the replace plus one. Replacing an `external/snapshot` graph is not supported yet (409
+     *     `backup_unsupported`). At most one backup or replace of a graph runs at a time.
+     */
+    post: operations['replace_graph'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/v1/backups': {
     parameters: {
       query?: never;
@@ -2009,6 +2050,11 @@ export interface components {
        * @default false
        */
       keep_graph_id: boolean;
+    };
+    /** @description Body of `POST /v1/graphs/{graph_id}/replace`. */
+    ReplaceRequest: {
+      /** @description A backup of this graph, in the caller's tenant. */
+      backup_id: string;
     };
     /** @description The restored graph's resource, with the restore's report (ADR 0021, decision 8). */
     RestoredGraph: components['schemas']['GraphResource'] & {
@@ -5451,6 +5497,88 @@ export interface operations {
        *     admission exhausted (`busy`), worker unavailable (`unavailable`), draining
        *     (`shutting_down`) or `request_timeout` (a started publication may still complete).
        */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  replace_graph: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        'application/json': components['schemas']['ReplaceRequest'];
+      };
+    };
+    responses: {
+      /** @description The graph is replaced */
+      200: {
+        headers: {
+          ETag: components['headers']['GraphETag'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['RestoredGraph'];
+        };
+      };
+      400: components['responses']['GraphMalformed'];
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      /** @description `graph_not_found`: no such graph in the caller's tenant; `backup_not_found`: no backup with this ID in the caller's tenant. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /**
+       * @description `backups_disabled`, `backup_in_progress` (a backup or replace of this graph is
+       *     running), `backup_incomplete`, `backup_unsupported` (the backup is of another graph,
+       *     or the graph or backup is not durable), `backup_unsupported_version`,
+       *     `snapshot_in_progress` (a checkpoint of this graph is being published; retry).
+       */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description `backup_corrupt` (a file is missing, truncated, altered or undecodable, or the records do not replay; the graph is unchanged), `invalid_request` (the body is not `{"backup_id": ...}`). */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      /** @description `unavailable` (the graph is loading or failed, or staging or the swap failed; the graph is unchanged unless it did not recover, then it is failed until restart), draining (`shutting_down`) or `request_timeout` (a started replace may still complete). */
       503: {
         headers: {
           [name: string]: unknown;
