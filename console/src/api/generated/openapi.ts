@@ -1385,12 +1385,14 @@ export interface components {
      *
      *     | Code | Status | Where |
      *     | --- | --- | --- |
+     *     | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4; reachable once durable graphs can be created) |
      *     | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
      *     | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
      *     | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the per-graph routes also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
      *     | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
      *     | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
      *     | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
+     *     | `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4; reachable once durable graphs can be created) |
      *     | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
      *     | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
      *     | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
@@ -1449,12 +1451,14 @@ export interface components {
      * @enum {string}
      */
     ErrorCode:
+      | 'authority_mismatch'
       | 'barrier_not_reached'
       | 'barrier_position_mismatch'
       | 'busy'
       | 'conflicting_duplicate'
       | 'desynchronized'
       | 'direct_mutation_disabled'
+      | 'durability_failed'
       | 'edge_limit_exceeded'
       | 'event_failed'
       | 'fenced_feeder_session'

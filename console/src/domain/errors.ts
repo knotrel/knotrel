@@ -10,6 +10,8 @@ import { isKnownErrorCode } from '../api/decode';
 import type { ErrorCode } from '../api/wire';
 
 const EXPLANATIONS: Record<ErrorCode, string> = {
+  authority_mismatch:
+    'This graph keeps its own durable log (knotrel/wal) and takes no feeder: send writes to the graph directly.',
   barrier_not_reached: 'The feeder barrier was ahead of the applied stream.',
   barrier_position_mismatch: 'The feeder barrier source position did not match.',
   busy: 'The server admission queue was full. The request was not admitted; retry later.',
@@ -17,6 +19,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   desynchronized: 'The graph is desynchronized from its source; a full rebuild is required.',
   direct_mutation_disabled:
     'The server is source-managed: topology changes must go through the authoritative source and its feeder.',
+  durability_failed:
+    'The server could not make the write durable, so it was not acknowledged and the graph has failed; check the data disk and restart the server.',
   edge_limit_exceeded: 'The configured edge ceiling would be exceeded. Nothing was changed.',
   event_failed: 'A feeder event failed.',
   fenced_feeder_session: 'A newer feeder session holds the lease.',

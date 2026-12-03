@@ -30,12 +30,14 @@ export type EngineName = Schemas['ServerInfo']['engine'];
 
 /** All known error codes, kept in sync with the OpenAPI enumeration by a unit test. */
 export const ERROR_CODES = [
+  'authority_mismatch',
   'barrier_not_reached',
   'barrier_position_mismatch',
   'busy',
   'conflicting_duplicate',
   'desynchronized',
   'direct_mutation_disabled',
+  'durability_failed',
   'edge_limit_exceeded',
   'event_failed',
   'fenced_feeder_session',

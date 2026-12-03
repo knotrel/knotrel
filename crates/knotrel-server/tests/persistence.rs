@@ -640,7 +640,7 @@ fn a_catalogued_engine_without_topology_lifecycle_fails_startup() {
 
 #[test]
 #[should_panic(expected = "cannot reopen catalogued graph")]
-fn a_durable_graph_this_build_cannot_open_fails_startup() {
+fn a_durable_graph_without_its_log_fails_startup() {
     let dir = TempDir::new("durable");
     let kind = GraphKind::new(Authority::Knotrel, Persistence::Wal).unwrap();
     catalogue(&dir, kind, "compact-bfs");

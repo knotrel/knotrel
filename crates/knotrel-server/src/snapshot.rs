@@ -258,7 +258,10 @@ fn check_compatible(
 }
 
 /// Builds the service graph of a compatible image, off-lock.
-fn build_graph(image: &LogicalImage, settings: GraphSettings) -> Result<ServiceGraph, String> {
+pub(crate) fn build_graph(
+    image: &LogicalImage,
+    settings: GraphSettings,
+) -> Result<ServiceGraph, String> {
     let order = settings
         .inspection
         .then(|| image.nodes().iter().map(|node| node.id).collect());

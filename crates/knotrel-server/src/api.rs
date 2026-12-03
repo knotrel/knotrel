@@ -168,12 +168,14 @@ pub(crate) const MAX_SOURCE_POSITION_BYTES: usize = 256;
 /// Serialized as [`ErrorCode::as_str`], the single spelling of every code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
+    AuthorityMismatch,
     BarrierNotReached,
     BarrierPositionMismatch,
     Busy,
     ConflictingDuplicate,
     Desynchronized,
     DirectMutationDisabled,
+    DurabilityFailed,
     EdgeLimitExceeded,
     EventFailed,
     FencedFeederSession,
@@ -233,13 +235,15 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 61] = [
+    pub(crate) const ALL: [Self; 63] = [
+        Self::AuthorityMismatch,
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
         Self::ConflictingDuplicate,
         Self::Desynchronized,
         Self::DirectMutationDisabled,
+        Self::DurabilityFailed,
         Self::EdgeLimitExceeded,
         Self::EventFailed,
         Self::FencedFeederSession,
@@ -299,12 +303,14 @@ impl ErrorCode {
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
+            Self::AuthorityMismatch => "authority_mismatch",
             Self::BarrierNotReached => "barrier_not_reached",
             Self::BarrierPositionMismatch => "barrier_position_mismatch",
             Self::Busy => "busy",
             Self::ConflictingDuplicate => "conflicting_duplicate",
             Self::Desynchronized => "desynchronized",
             Self::DirectMutationDisabled => "direct_mutation_disabled",
+            Self::DurabilityFailed => "durability_failed",
             Self::EdgeLimitExceeded => "edge_limit_exceeded",
             Self::EventFailed => "event_failed",
             Self::FencedFeederSession => "fenced_feeder_session",
@@ -1121,7 +1127,7 @@ impl IntoResponse for Outcome {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Batch {
-    operations: Vec<Operation>,
+    pub(crate) operations: Vec<Operation>,
 }
 
 impl Batch {
@@ -1384,6 +1390,7 @@ pub(crate) async fn logging_middleware(
 pub(crate) async fn single(
     State(service): State<Service>,
     grant: Option<axum::Extension<crate::auth::Grant>>,
+    headers: HeaderMap,
     request: Result<SimdJson<Operation>, Response>,
 ) -> Response {
     let SimdJson(operation) = match request {
@@ -1395,7 +1402,7 @@ pub(crate) async fn single(
     if let Some(response) = crate::auth::mutation_refusal(grant.as_deref(), !operation.is_query()) {
         return response;
     }
-    single_on(&service, &Target::Default, operation).await
+    single_on(&service, &Target::Default, &headers, operation).await
 }
 
 /// The checks and execution of `POST /v1/operations` after authorization,
@@ -1403,11 +1410,16 @@ pub(crate) async fn single(
 pub(crate) async fn single_on(
     service: &Service,
     target: &Target,
+    headers: &HeaderMap,
     operation: Operation,
 ) -> Response {
     if operation.requires_lifecycle() && !service.topology_lifecycle() {
         return lifecycle_disabled_response();
     }
+    let key = match mutation_key(service, target, headers, !operation.is_query()) {
+        Ok(key) => key,
+        Err(message) => return invalid_key_response(message),
+    };
     if target.mode(service) == crate::ServerMode::SourceManaged && !operation.is_query() {
         return error_response(
             StatusCode::CONFLICT,
@@ -1417,7 +1429,10 @@ pub(crate) async fn single_on(
         );
     }
     tracing::debug!("executing single operation");
-    match service.execute_operation(target, operation).await {
+    match service
+        .execute_operation_keyed(target, operation, key)
+        .await
+    {
         Ok(mut exec_result) => {
             let mut response = exec_result.outcomes.remove(0).into_response();
             inject_metadata_headers(response.headers_mut(), exec_result.metadata);
@@ -1431,6 +1446,7 @@ pub(crate) async fn single_on(
 pub(crate) async fn batch(
     State(service): State<Service>,
     grant: Option<axum::Extension<crate::auth::Grant>>,
+    headers: HeaderMap,
     request: Result<SimdJson<Batch>, Response>,
 ) -> Response {
     let SimdJson(batch) = match request {
@@ -1442,15 +1458,24 @@ pub(crate) async fn batch(
     if let Some(response) = crate::auth::mutation_refusal(grant.as_deref(), batch.mutates()) {
         return response;
     }
-    batch_on(&service, &Target::Default, batch).await
+    batch_on(&service, &Target::Default, &headers, batch).await
 }
 
 /// The checks and execution of `POST /v1/batch` after authorization, on
 /// `target` (shared with `POST /v1/graphs/{graph_id}/batch`).
-pub(crate) async fn batch_on(service: &Service, target: &Target, batch: Batch) -> Response {
+pub(crate) async fn batch_on(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    batch: Batch,
+) -> Response {
     if !service.topology_lifecycle() && batch.operations.iter().any(Operation::requires_lifecycle) {
         return lifecycle_disabled_response();
     }
+    let key = match mutation_key(service, target, headers, batch.mutates()) {
+        Ok(key) => key,
+        Err(message) => return invalid_key_response(message),
+    };
     if target.mode(service) == crate::ServerMode::SourceManaged {
         let has_mutation = batch.operations.iter().any(|op| !op.is_query());
         if has_mutation {
@@ -1478,7 +1503,7 @@ pub(crate) async fn batch_on(service: &Service, target: &Target, batch: Batch) -
         );
     }
     tracing::debug!(count = batch.operations.len(), "executing batch operations");
-    match service.execute(target, batch.operations).await {
+    match service.execute_keyed(target, batch.operations, key).await {
         Ok(exec_result) => {
             let mut response = Json(BatchResult {
                 results: exec_result.outcomes,
@@ -1491,6 +1516,31 @@ pub(crate) async fn batch_on(service: &Service, target: &Target, batch: Batch) -
     }
 }
 
+/// The `Idempotency-Key` of a mutating request on a durable graph (ADR 0019
+/// decision 6), or 422 `invalid_request` if it is malformed (one header of
+/// 1 to 64 printable ASCII bytes, the rule of `POST /v1/graphs`). Other
+/// graphs, and requests without a mutation, ignore the header as in 1.3.
+fn mutation_key(
+    service: &Service,
+    target: &Target,
+    headers: &HeaderMap,
+    mutates: bool,
+) -> Result<Option<String>, &'static str> {
+    if !mutates || !target.is_durable(service) {
+        return Ok(None);
+    }
+    crate::durable::idempotency_key(headers)
+}
+
+/// The 422 `invalid_request` answer to a malformed `Idempotency-Key`.
+fn invalid_key_response(message: &'static str) -> Response {
+    error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::InvalidRequest,
+        message.into(),
+    )
+}
+
 /// Validation step 5a: a lifecycle operation without lifecycle support.
 fn lifecycle_disabled_response() -> Response {
     error_response(
@@ -1500,11 +1550,24 @@ fn lifecycle_disabled_response() -> Response {
     )
 }
 
+/// The 409 `authority_mismatch` answer of a feeder request on a durable
+/// graph, whose own log is the source of truth (ADR 0019 decision 1).
+fn authority_mismatch() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::AuthorityMismatch,
+        "this graph is durable: its own log is the source of truth and it accepts no feeder".into(),
+    )
+}
+
 fn check_feeder_headers(
     service: &Service,
     target: &Target,
     headers: &HeaderMap,
 ) -> Option<Response> {
+    if target.is_durable(service) {
+        return Some(authority_mismatch());
+    }
     if target.mode(service) != crate::ServerMode::SourceManaged {
         return Some(error_response(
             StatusCode::CONFLICT,
@@ -1951,7 +2014,7 @@ fn feeder_error_on(target: &Target, err: crate::service::FeederError) -> Respons
     }
 }
 
-fn feeder_error(err: crate::service::FeederError) -> Response {
+pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
     use crate::service::{FeederError, Lane};
     match err {
         FeederError::ImportInProgress => error_response(
@@ -1985,6 +2048,7 @@ fn feeder_error(err: crate::service::FeederError) -> Response {
             ErrorCode::ModeConflict,
             "feeder endpoints are only available in source_managed mode".into(),
         ),
+        FeederError::AuthorityMismatch => authority_mismatch(),
         FeederError::StaleInstanceId(msg) => {
             error_response(StatusCode::CONFLICT, ErrorCode::StaleInstanceId, msg)
         }
@@ -2166,6 +2230,21 @@ pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response
                 "the graph has failed and refuses all work; delete and recreate it",
             )
         }
+        ServiceError::DurabilityFailed => {
+            tracing::error!("durable graph failed: its log could not be written or synced");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::DurabilityFailed,
+                "the graph's log could not be written or synced; the graph is failed until it \
+                 is recovered from disk and the outcome of this request is unknown: retry with \
+                 the same Idempotency-Key after recovery",
+            )
+        }
+        ServiceError::IdempotencyKeyReused => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorCode::IdempotencyKeyReused,
+            "this Idempotency-Key was used with a different request",
+        ),
         ServiceError::Unavailable | ServiceError::GraphGone => {
             tracing::error!("graph worker unavailable while handling request");
             (
@@ -3127,12 +3206,14 @@ mod tests {
         assert_eq!(
             ErrorCode::ALL.map(ErrorCode::as_str),
             [
+                "authority_mismatch",
                 "barrier_not_reached",
                 "barrier_position_mismatch",
                 "busy",
                 "conflicting_duplicate",
                 "desynchronized",
                 "direct_mutation_disabled",
+                "durability_failed",
                 "edge_limit_exceeded",
                 "event_failed",
                 "fenced_feeder_session",
@@ -3563,17 +3644,35 @@ mod tests {
             source: WireNode(1),
             target: WireNode(2),
         };
-        let resp = single(State(sm.clone()), None, Ok(SimdJson(op_link1))).await;
+        let resp = single(
+            State(sm.clone()),
+            None,
+            HeaderMap::new(),
+            Ok(SimdJson(op_link1)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::CONFLICT);
 
         let batch_req = Batch {
             operations: vec![op_link2],
         };
-        let resp_b = batch(State(sm.clone()), None, Ok(SimdJson(batch_req))).await;
+        let resp_b = batch(
+            State(sm.clone()),
+            None,
+            HeaderMap::new(),
+            Ok(SimdJson(batch_req)),
+        )
+        .await;
         assert_eq!(resp_b.status(), StatusCode::CONFLICT);
 
         let empty_batch = Batch { operations: vec![] };
-        let resp_empty = batch(State(sm.clone()), None, Ok(SimdJson(empty_batch))).await;
+        let resp_empty = batch(
+            State(sm.clone()),
+            None,
+            HeaderMap::new(),
+            Ok(SimdJson(empty_batch)),
+        )
+        .await;
         assert_eq!(resp_empty.status(), StatusCode::UNPROCESSABLE_ENTITY);
     }
 
@@ -3831,6 +3930,7 @@ mod tests {
         let resp = batch(
             State(standalone_service.clone()),
             None,
+            HeaderMap::new(),
             Ok(SimdJson(empty_batch)),
         )
         .await;
@@ -3847,6 +3947,7 @@ mod tests {
         let resp = batch(
             State(standalone_service),
             None,
+            HeaderMap::new(),
             Ok(SimdJson(oversized_batch)),
         )
         .await;
@@ -3860,6 +3961,7 @@ mod tests {
         let resp = batch(
             State(make_service(ServerMode::Standalone)),
             None,
+            HeaderMap::new(),
             Err(err_resp),
         )
         .await;
@@ -3884,7 +3986,13 @@ mod tests {
                 target: WireNode(2),
             }],
         };
-        let resp = batch(State(unavailable_service), None, Ok(SimdJson(valid_batch))).await;
+        let resp = batch(
+            State(unavailable_service),
+            None,
+            HeaderMap::new(),
+            Ok(SimdJson(valid_batch)),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
         // 7. SimdJson error propagation in feeder handlers

@@ -308,7 +308,7 @@ fn reopen_one(
     let settings = settings(config, graph)?;
     let loading = runtime.register_catalogued(graph, limits)?;
     let state = match graph.kind.persistence() {
-        PersistenceKind::Wal => crate::durable::open(graph, &settings)?,
+        PersistenceKind::Wal => crate::durable::open(graph, &settings, config)?,
         PersistenceKind::Snapshot if has_snapshots(&graph.dirs.snapshots) => {
             return Ok(Some(Restore {
                 loading,
