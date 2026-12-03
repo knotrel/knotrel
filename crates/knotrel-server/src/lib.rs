@@ -250,8 +250,24 @@ fn build_router(
     config: ServerConfig,
     lifecycle: Lifecycle,
 ) -> axum::Router {
-    let service =
-        service::Service::with_config(graph, config.max_pending_jobs(), lifecycle.clone(), &config);
+    let capacity = config.max_pending_jobs();
+    let durable = config
+        .persistence()
+        .and_then(|persistence| persistence.take_default_graph());
+    let service = match durable {
+        Some(opened) => {
+            let state = service::GraphState::durable(opened, api::DEFAULT_GRAPH_ID);
+            service::Service::with_default_state(state, capacity, lifecycle.clone(), &config)
+        }
+        None => {
+            assert!(
+                !config.durable_default_graph(),
+                "the durable default graph needs a data directory (KNOTREL_DATA_DIR), and is \
+                 served by one router only"
+            );
+            service::Service::with_config(graph, capacity, lifecycle.clone(), &config)
+        }
+    };
     build_router_from_service(service, config, lifecycle)
 }
 

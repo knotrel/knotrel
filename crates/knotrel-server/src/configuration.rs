@@ -171,6 +171,7 @@ pub struct ServerConfig {
     snapshots: Option<std::sync::Arc<crate::snapshot::SnapshotDir>>,
     max_graphs: u64,
     wal_checkpoint_bytes: u64,
+    durable_default_graph: bool,
     persistence: Option<crate::persistence::SharedPersistence>,
 }
 
@@ -210,6 +211,7 @@ impl Default for ServerConfig {
             snapshots: None,
             max_graphs: Self::DEFAULT_MAX_GRAPHS,
             wal_checkpoint_bytes: Self::DEFAULT_WAL_CHECKPOINT_BYTES,
+            durable_default_graph: false,
             persistence: None,
         }
     }
@@ -360,6 +362,7 @@ impl ServerConfig {
             snapshots: None,
             max_graphs: Self::DEFAULT_MAX_GRAPHS,
             wal_checkpoint_bytes: Self::DEFAULT_WAL_CHECKPOINT_BYTES,
+            durable_default_graph: false,
             persistence: None,
         })
     }
@@ -686,6 +689,47 @@ impl ServerConfig {
         self.wal_checkpoint_bytes
     }
 
+    /// Makes the default graph durable (`KNOTREL_MODE=durable`,
+    /// experimental, new in 1.4, [ADR 0019] decision 2): authority `knotrel`,
+    /// persistence `wal`, in `graphs/default/` of the data directory.
+    ///
+    /// [`Self::mode`] stays [`ServerMode::Standalone`]: the default graph
+    /// takes direct mutations, each acknowledged only once synced to its
+    /// log, and no feeder. [`Self::with_data_dir`], which must follow,
+    /// creates the log on first start, or recovers the graph from its newest
+    /// checkpoint and its log, and fails if it cannot; a router built from a
+    /// configuration with this setting and no data directory panics, since
+    /// the server never falls back to an in-memory default graph.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_MODE` in source-managed mode, or
+    /// after [`Self::with_data_dir`] or [`Self::with_snapshot_dir`].
+    ///
+    /// [ADR 0019]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md
+    pub fn with_durable_default_graph(mut self) -> Result<Self, ConfigError> {
+        if self.mode == ServerMode::SourceManaged {
+            return Err(ConfigError(format!(
+                "{}: a durable default graph takes no feeder, so it cannot be source-managed",
+                Setting::Mode
+            )));
+        }
+        if self.persistence.is_some() || self.snapshots.is_some() {
+            return Err(ConfigError(format!(
+                "{}: make the default graph durable before opening the data directory",
+                Setting::Mode
+            )));
+        }
+        self.durable_default_graph = true;
+        Ok(self)
+    }
+
+    /// Whether the default graph is durable
+    /// ([`Self::with_durable_default_graph`]).
+    pub fn durable_default_graph(&self) -> bool {
+        self.durable_default_graph
+    }
+
     /// Persists graphs in the data directory `dir` (`KNOTREL_DATA_DIR`,
     /// experimental, new in 1.4, [ADR 0022]).
     ///
@@ -736,6 +780,12 @@ impl ServerConfig {
     ) -> Result<Self, ConfigError> {
         if self.snapshots.is_some() || self.persistence.is_some() {
             return Err(both_directories());
+        }
+        if self.durable_default_graph && self.mode == ServerMode::SourceManaged {
+            return Err(ConfigError(format!(
+                "{}: a durable default graph takes no feeder, so it cannot be source-managed",
+                Setting::Mode
+            )));
         }
         let persistence = crate::persistence::Persistence::open(dir, &self, clock)
             .map_err(|reason| ConfigError(format!("{}: {reason}", Setting::DataDir)))?;
@@ -1020,12 +1070,14 @@ impl ServerConfig {
                 )));
             }
         };
+        let durable_default_graph =
+            settings.get(&Setting::Mode).map(String::as_str) == Some("durable");
         let mode = match settings.get(&Setting::Mode).map(String::as_str) {
-            None | Some("standalone") => ServerMode::Standalone,
+            None | Some("standalone" | "durable") => ServerMode::Standalone,
             Some("source_managed") | Some("source-managed") => ServerMode::SourceManaged,
             Some(_) => {
                 return Err(ConfigError(format!(
-                    "{} must be standalone, source_managed or source-managed",
+                    "{} must be standalone, source_managed, source-managed or durable",
                     Setting::Mode
                 )));
             }
@@ -1183,6 +1235,18 @@ impl ServerConfig {
                 u64::try_from(parse_decimal(Setting::MaxGraphs, value)?).unwrap_or(u64::MAX),
             )?,
             None => config,
+        };
+        let config = if durable_default_graph {
+            if !settings.contains_key(&Setting::DataDir) {
+                return Err(ConfigError(format!(
+                    "{}=durable needs {}: a durable default graph is never kept in memory only",
+                    Setting::Mode,
+                    Setting::DataDir
+                )));
+            }
+            config.with_durable_default_graph()?
+        } else {
+            config
         };
         // Last: opening a directory has effects (creation, lock), so it
         // happens only once every other setting is valid.
@@ -2120,6 +2184,30 @@ mod tests {
             )])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn knotrel_mode_durable_needs_a_data_directory() {
+        let error = ServerConfig::from_variables([("KNOTREL_MODE".into(), "durable".into())])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+        let error = ServerConfig::from_variables([("KNOTREL_MODE".into(), "bogus".into())])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("durable"), "{error}");
+        let dir =
+            std::env::temp_dir().join(format!("knotrel-config-durable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let config = ServerConfig::from_variables([
+            ("KNOTREL_MODE".into(), "durable".into()),
+            ("KNOTREL_DATA_DIR".into(), dir.display().to_string().into()),
+        ])
+        .unwrap();
+        assert!(config.durable_default_graph());
+        assert_eq!(config.mode(), ServerMode::Standalone);
+        drop(config);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

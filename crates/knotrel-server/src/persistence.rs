@@ -55,6 +55,9 @@ pub(crate) struct Persistence {
     catalog: GraphCatalog,
     /// The catalogued graphs found at startup, until a router reopens them.
     startup: Mutex<Option<StartupReport>>,
+    /// The recovered durable default graph (`KNOTREL_MODE=durable`), until
+    /// a router serves it.
+    default_graph: Mutex<Option<crate::durable::OpenedGraph>>,
 }
 
 impl std::fmt::Debug for Persistence {
@@ -143,6 +146,12 @@ impl Persistence {
         for path in &report.removed_orphans {
             tracing::info!(path = %path.display(), "removed a graph directory without a catalog entry");
         }
+        let default_graph = if config.durable_default_graph() {
+            let dirs = catalog.layout().graph(&GraphId::default_graph());
+            Some(crate::durable::open_default(&dirs, config)?)
+        } else {
+            None
+        };
         tracing::info!(
             data_dir = %dir.display(),
             graphs = report.graphs.len(),
@@ -151,7 +160,13 @@ impl Persistence {
         Ok(Self {
             catalog,
             startup: Mutex::new(Some(report)),
+            default_graph: Mutex::new(default_graph),
         })
+    }
+
+    /// Takes the recovered durable default graph, once per data directory.
+    pub(crate) fn take_default_graph(&self) -> Option<crate::durable::OpenedGraph> {
+        self.default_graph.lock().take()
     }
 
     /// The catalog.

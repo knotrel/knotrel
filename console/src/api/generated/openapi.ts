@@ -135,6 +135,11 @@ export interface paths {
      *     With the experimental `KNOTREL_MAX_CONCURRENT_QUERIES` set, an admitted query may first
      *     wait until fewer than that many all-query requests are running; the wait counts toward
      *     the request timeout, and responses, status codes and admission are unchanged.
+     *     With `KNOTREL_MODE=durable` (experimental, new in 1.4, ADR 0019) the default graph is
+     *     durable: a request containing a mutation is acknowledged only once its log record is
+     *     synced, may carry an `Idempotency-Key` (422 `idempotency_key_reused` for a key committed
+     *     with a different request), and a failed log write or sync answers 503
+     *     `durability_failed`, after which the graph is failed until a restart recovers it.
      */
     post: operations['execute_operation'];
     delete?: never;
@@ -169,6 +174,11 @@ export interface paths {
      *     With the experimental `KNOTREL_MAX_CONCURRENT_QUERIES` set, an admitted all-query batch
      *     may first wait until fewer than that many all-query requests are running; the wait counts
      *     toward the request timeout, and responses, status codes and admission are unchanged.
+     *     With `KNOTREL_MODE=durable` (experimental, new in 1.4, ADR 0019) the default graph is
+     *     durable: a request containing a mutation is acknowledged only once its log record is
+     *     synced, may carry an `Idempotency-Key` (422 `idempotency_key_reused` for a key committed
+     *     with a different request), and a failed log write or sync answers 503
+     *     `durability_failed`, after which the graph is failed until a restart recovers it.
      */
     post: operations['execute_batch'];
     delete?: never;
@@ -1217,7 +1227,7 @@ export interface components {
        */
       engine?: 'compact-bfs' | 'ett' | 'hdt' | 'cluster-forest';
       /**
-       * @description Defaults to `KNOTREL_MODE`. Recorded on the resource. `durable` is experimental, new in 1.4 (ADR 0019).
+       * @description Defaults to `KNOTREL_MODE` (`standalone` with `KNOTREL_MODE=durable`). Recorded on the resource. `durable` is experimental, new in 1.4 (ADR 0019).
        * @enum {string}
        */
       mode?: 'standalone' | 'source_managed' | 'durable';
@@ -2390,7 +2400,7 @@ export interface components {
     };
   };
   parameters: {
-    /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph, for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+    /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph (on the default graph with `KNOTREL_MODE=durable`), for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
     MutationIdempotencyKey: string;
     /** @description Node ID (ASCII decimal digits, u64; leading zeroes are normalized). A segment that does not percent-decode to UTF-8 (for example `%FF`) is an invalid node ID (422 `invalid_request`), or 409 `inspection_disabled` when inspection is off. */
     InspectionNode: components['schemas']['NodeId'];
@@ -2653,7 +2663,10 @@ export interface operations {
   execute_operation: {
     parameters: {
       query?: never;
-      header?: never;
+      header?: {
+        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph (on the default graph with `KNOTREL_MODE=durable`), for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+        'Idempotency-Key'?: components['parameters']['MutationIdempotencyKey'];
+      };
       path?: never;
       cookie?: never;
     };
@@ -2819,7 +2832,10 @@ export interface operations {
   execute_batch: {
     parameters: {
       query?: never;
-      header?: never;
+      header?: {
+        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph (on the default graph with `KNOTREL_MODE=durable`), for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+        'Idempotency-Key'?: components['parameters']['MutationIdempotencyKey'];
+      };
       path?: never;
       cookie?: never;
     };
@@ -3998,7 +4014,7 @@ export interface operations {
         tenant?: components['parameters']['TenantSelection'];
       };
       header?: {
-        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph, for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph (on the default graph with `KNOTREL_MODE=durable`), for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
         'Idempotency-Key'?: components['parameters']['MutationIdempotencyKey'];
       };
       path: {
@@ -4057,7 +4073,7 @@ export interface operations {
         tenant?: components['parameters']['TenantSelection'];
       };
       header?: {
-        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph, for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph (on the default graph with `KNOTREL_MODE=durable`), for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
         'Idempotency-Key'?: components['parameters']['MutationIdempotencyKey'];
       };
       path: {

@@ -288,8 +288,15 @@ paths:
         With the experimental `KNOTREL_MAX_CONCURRENT_QUERIES` set, an admitted query may first
         wait until fewer than that many all-query requests are running; the wait counts toward
         the request timeout, and responses, status codes and admission are unchanged.
+        With `KNOTREL_MODE=durable` (experimental, new in 1.4, ADR 0019) the default graph is
+        durable: a request containing a mutation is acknowledged only once its log record is
+        synced, may carry an `Idempotency-Key` (422 `idempotency_key_reused` for a key committed
+        with a different request), and a failed log write or sync answers 503
+        `durability_failed`, after which the graph is failed until a restart recovers it.
       tags:
         - Operations
+      parameters:
+        - $ref: '#/components/parameters/MutationIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -631,8 +638,15 @@ paths:
         With the experimental `KNOTREL_MAX_CONCURRENT_QUERIES` set, an admitted all-query batch
         may first wait until fewer than that many all-query requests are running; the wait counts
         toward the request timeout, and responses, status codes and admission are unchanged.
+        With `KNOTREL_MODE=durable` (experimental, new in 1.4, ADR 0019) the default graph is
+        durable: a request containing a mutation is acknowledged only once its log record is
+        synced, may carry an `Idempotency-Key` (422 `idempotency_key_reused` for a key committed
+        with a different request), and a failed log write or sync answers 503
+        `durability_failed`, after which the graph is failed until a restart recovers it.
       tags:
         - Operations
+      parameters:
+        - $ref: '#/components/parameters/MutationIdempotencyKey'
       requestBody:
         required: true
         content:
@@ -3489,8 +3503,8 @@ components:
       in: header
       required: false
       description: >-
-        Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph, for a request containing a
-        mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422
+        Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph (on the default graph with
+        `KNOTREL_MODE=durable`), for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422
         `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by
         commit, across restarts and checkpoints: the same key with the same request answers the
         recorded outcome and applies nothing; with a different request, 422
@@ -3951,8 +3965,8 @@ components:
           type: string
           enum: [standalone, source_managed, durable]
           description: >-
-            Defaults to `KNOTREL_MODE`. Recorded on the resource. `durable` is experimental, new in
-            1.4 (ADR 0019).
+            Defaults to `KNOTREL_MODE` (`standalone` with `KNOTREL_MODE=durable`). Recorded on the
+            resource. `durable` is experimental, new in 1.4 (ADR 0019).
         persistence:
           type: string
           enum: [none, snapshot, wal]
