@@ -32,6 +32,7 @@ use knotrel_runtime::{
     DrainOutcome, GraphEntry, GraphId, GraphKind, GraphRecord, GraphStatus, Persistence,
     RecordError, RecordPatch, Residency, TenantId, UpdateError,
 };
+use knotrel_storage::StoreError;
 use knotrel_storage::catalog::CreationDecision;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -957,17 +958,24 @@ pub(crate) async fn snapshot(
     let id = handle.id().clone();
     let path = data_dir.catalog().layout().graph(&id).snapshots;
     let (graph_id, tenant_id) = (id.as_str().to_owned(), tenant.name().map(str::to_owned));
-    let opened = joined(
-        tokio::task::spawn_blocking(move || {
-            SnapshotDir::open_graph(path, &graph_id, tenant_id.as_deref())
-        })
-        .await,
-    );
+    let open = async move {
+        joined(
+            tokio::task::spawn_blocking(move || {
+                SnapshotDir::open_graph(path, &graph_id, tenant_id.as_deref())
+            })
+            .await,
+        )
+    };
+    // A graph still loading is being restored from this directory: the
+    // restore must not lose the lock to a snapshot.
+    let loading = handle.status() == GraphStatus::Loading;
+    #[rustfmt::skip]
+    let opened = if loading { Err(StoreError::Locked) } else { open.await };
     let dir = match opened {
         Ok(dir) => Arc::new(dir),
         // The store's lock makes snapshots of a graph one at a time: another
         // snapshot (perhaps one whose caller went away), or the restore.
-        Err(knotrel_storage::StoreError::Locked) => {
+        Err(StoreError::Locked) => {
             return crate::api::snapshot_response(Ok(Err(SnapshotRefusal::InProgress)));
         }
         Err(error) => {
