@@ -83,7 +83,7 @@ fn durable_record() -> BackupGraphRecord {
 fn request(id: &str, record: BackupGraphRecord) -> BackupRequest {
     BackupRequest {
         backup_id: id.into(),
-        writer_version: "1.4.0".into(),
+        writer_version: env!("CARGO_PKG_VERSION").into(),
         record,
     }
 }
@@ -1423,4 +1423,69 @@ fn a_snapshot_backup_materializes_with_its_source_position() {
             ..progress("42")
         }
     );
+}
+
+/// Rewrites `dir`'s manifest after `change`, keeping it well formed.
+fn rewrite_manifest(dir: &Path, change: impl FnOnce(&mut BackupManifest)) {
+    let mut manifest = crate::backup::read_manifest(dir).unwrap();
+    change(&mut manifest);
+    fs::write(dir.join(MANIFEST_FILE), manifest.encode().unwrap()).unwrap();
+}
+
+#[test]
+fn backups_of_newer_writers_or_formats_are_refused_before_any_file_is_read() {
+    let graph = durable_graph(5, 12);
+    let root = temp();
+    let report = take_durable_backup(
+        &root.0,
+        &request("b-1", durable_record()),
+        &graph.checkpoints,
+        &graph.log,
+    )
+    .unwrap();
+    let limits = ImageLimits::default();
+    rewrite_manifest(&report.dir, |manifest| {
+        manifest.writer_version = "99.0.0".into();
+    });
+    let newer = verify_backup(&report.dir, &limits).unwrap_err();
+    assert_eq!(
+        newer,
+        BackupError::NewerWriter {
+            writer: "99.0.0".into()
+        }
+    );
+    assert!(newer.to_string().contains("Knotrel 99.0.0"), "{newer}");
+    let this = env!("CARGO_PKG_VERSION");
+    for (index, format_version, readable) in [(0, 3, "version 2"), (1, 2, "version 1")] {
+        rewrite_manifest(&report.dir, |manifest| {
+            manifest.writer_version = this.into();
+            manifest.files[index].format_version = format_version;
+        });
+        let refused = verify_backup(&report.dir, &limits).unwrap_err();
+        let path = crate::backup::read_manifest(&report.dir).unwrap().files[index]
+            .path
+            .clone();
+        assert_eq!(
+            refused,
+            BackupError::UnsupportedFileVersion {
+                path: path.clone(),
+                found: format_version,
+                readable: readable.into(),
+            }
+        );
+        assert!(refused.to_string().contains(&path), "{refused}");
+        rewrite_manifest(&report.dir, |manifest| {
+            manifest.files[index].format_version = if index == 0 { 2 } else { 1 };
+        });
+    }
+    assert!(verify_backup(&report.dir, &limits).is_ok());
+
+    // The checkpoint file of a snapshot backup is a plain snapshot.
+    let (_dir, store, _) = snapshot_store("42");
+    let snap = take_snapshot_backup(&root.0, &request("s-1", snapshot_record()), &store).unwrap();
+    rewrite_manifest(&snap.dir, |manifest| manifest.files[0].format_version = 2);
+    assert!(matches!(
+        verify_backup(&snap.dir, &limits),
+        Err(BackupError::UnsupportedFileVersion { found: 2, .. })
+    ));
 }

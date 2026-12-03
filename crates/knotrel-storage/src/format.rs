@@ -27,6 +27,7 @@ use std::io::{self, Read, Write};
 use crate::checkpoint::{CHECKPOINT_FORMAT_VERSION, CheckpointState};
 use crate::crc::{Crc32c, crc32c};
 use crate::error::{CorruptKind, IoOp, Limit, StoreError};
+use crate::formats::Format;
 use crate::image::{
     EdgeRecord, GraphConfig, GraphIdentity, ImageHeader, ImageSink, ImageSource,
     MAX_METADATA_ENTRIES, MAX_METADATA_KEY_BYTES, MAX_TEXT_BYTES, MAX_TOKEN_BYTES, NodeRecord,
@@ -492,7 +493,7 @@ fn check_fixed_header(fixed: &[u8; HEADER_LEN as usize]) -> Result<u16, StoreErr
         return Err(StoreError::Corrupt(CorruptKind::HeaderChecksum));
     }
     let version = u16::from_le_bytes([fixed[8], fixed[9]]);
-    if version != FORMAT_VERSION && version != CHECKPOINT_FORMAT_VERSION {
+    if !Format::Snapshot.reads(version) && !Format::Checkpoint.reads(version) {
         return Err(StoreError::UnsupportedVersion { found: version });
     }
     if u16::from_le_bytes([fixed[10], fixed[11]]) != 0 {

@@ -1,5 +1,6 @@
 //! Typed errors of the snapshot format and stores.
 
+use crate::formats::Format;
 use std::fmt;
 use std::io;
 
@@ -232,9 +233,13 @@ impl fmt::Display for StoreError {
         match self {
             Self::NotFound => f.write_str("snapshot not found"),
             Self::Corrupt(kind) => write!(f, "corrupt snapshot: {kind}"),
-            Self::UnsupportedVersion { found } => {
-                write!(f, "unsupported snapshot format version {found}")
-            }
+            Self::UnsupportedVersion { found } => write!(
+                f,
+                "unsupported snapshot format version {found}; this release reads snapshot {} \
+                 and checkpoint {}",
+                Format::Snapshot.describe_readable(),
+                Format::Checkpoint.describe_readable()
+            ),
             Self::LimitExceeded { what, limit, found } => {
                 write!(f, "snapshot has {found} {what}, limit is {limit}")
             }

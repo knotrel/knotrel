@@ -462,9 +462,15 @@ pub knotrel_storage::backup::BackupError::Log(knotrel_storage::wal::WalError)
 pub knotrel_storage::backup::BackupError::Log::0: knotrel_storage::wal::WalError
 pub knotrel_storage::backup::BackupError::MissingFile { path }
 pub knotrel_storage::backup::BackupError::MissingFile::path: alloc::string::String
+pub knotrel_storage::backup::BackupError::NewerWriter { writer }
+pub knotrel_storage::backup::BackupError::NewerWriter::writer: alloc::string::String
 pub knotrel_storage::backup::BackupError::NothingToBackUp
 pub knotrel_storage::backup::BackupError::Store(knotrel_storage::StoreError)
 pub knotrel_storage::backup::BackupError::Store::0: knotrel_storage::StoreError
+pub knotrel_storage::backup::BackupError::UnsupportedFileVersion { path, found, readable }
+pub knotrel_storage::backup::BackupError::UnsupportedFileVersion::found: u16
+pub knotrel_storage::backup::BackupError::UnsupportedFileVersion::path: alloc::string::String
+pub knotrel_storage::backup::BackupError::UnsupportedFileVersion::readable: alloc::string::String
 pub knotrel_storage::backup::BackupError::UnsupportedVersion { found, supported }
 pub knotrel_storage::backup::BackupError::UnsupportedVersion::found: u16
 pub knotrel_storage::backup::BackupError::UnsupportedVersion::supported: u16
@@ -1013,6 +1019,36 @@ pub fn knotrel_storage::checkpoint::decode_checkpoint<R: alloc::io::read::Read>(
 pub fn knotrel_storage::checkpoint::encode_checkpoint<W: core::io::write::Write>(state: &knotrel_storage::checkpoint::CheckpointState, source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
 pub fn knotrel_storage::decode<R: alloc::io::read::Read>(reader: R, file_len: u64, limits: &knotrel_storage::ImageLimits, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<knotrel_storage::ImageHeader, knotrel_storage::StoreError>
 pub fn knotrel_storage::encode<W: core::io::write::Write>(source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
+pub mod knotrel_storage::formats
+pub enum knotrel_storage::formats::Format
+impl core::clone::Clone for knotrel_storage::formats::Format
+impl core::clone::TrivialClone for knotrel_storage::formats::Format
+impl core::cmp::Eq for knotrel_storage::formats::Format
+impl core::cmp::PartialEq for knotrel_storage::formats::Format
+impl core::fmt::Debug for knotrel_storage::formats::Format
+impl core::fmt::Display for knotrel_storage::formats::Format
+impl core::hash::Hash for knotrel_storage::formats::Format
+impl core::marker::Copy for knotrel_storage::formats::Format
+impl core::marker::Freeze for knotrel_storage::formats::Format
+impl core::marker::Send for knotrel_storage::formats::Format
+impl core::marker::StructuralPartialEq for knotrel_storage::formats::Format
+impl core::marker::Sync for knotrel_storage::formats::Format
+impl core::marker::Unpin for knotrel_storage::formats::Format
+impl core::marker::UnsafeUnpin for knotrel_storage::formats::Format
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::formats::Format
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::formats::Format
+pub const knotrel_storage::formats::Format::ALL: [Self; 5]
+pub knotrel_storage::formats::Format::BackupManifest
+pub knotrel_storage::formats::Format::Catalog
+pub knotrel_storage::formats::Format::Checkpoint
+pub knotrel_storage::formats::Format::LogSegment
+pub knotrel_storage::formats::Format::Snapshot
+pub fn knotrel_storage::formats::Format::describe_readable(self) -> alloc::string::String
+pub const fn knotrel_storage::formats::Format::name(self) -> &'static str
+pub const fn knotrel_storage::formats::Format::readable(self) -> &'static [u16]
+pub fn knotrel_storage::formats::Format::reads(self, version: u16) -> bool
+pub const fn knotrel_storage::formats::Format::written(self) -> u16
+pub fn knotrel_storage::formats::restores_backups_of(writer: &str) -> bool
 pub fn knotrel_storage::sha256(bytes: &[u8]) -> [u8; 32]
 pub mod knotrel_storage::wal
 pub struct knotrel_storage::wal::CommitPosition(_);
@@ -1292,8 +1328,9 @@ pub knotrel_storage::wal::WalError::RecordTooLarge { limit, found }
 pub knotrel_storage::wal::WalError::RecordTooLarge::found: u64
 pub knotrel_storage::wal::WalError::RecordTooLarge::limit: u64
 pub knotrel_storage::wal::WalError::UnknownHold
-pub knotrel_storage::wal::WalError::UnsupportedVersion { found }
+pub knotrel_storage::wal::WalError::UnsupportedVersion { segment, found }
 pub knotrel_storage::wal::WalError::UnsupportedVersion::found: u16
+pub knotrel_storage::wal::WalError::UnsupportedVersion::segment: knotrel_storage::wal::CommitPosition
 pub struct knotrel_storage::wal::WindowEntry
 impl core::clone::Clone for knotrel_storage::wal::WindowEntry
 impl core::cmp::Eq for knotrel_storage::wal::WindowEntry

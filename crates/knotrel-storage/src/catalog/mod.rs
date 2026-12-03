@@ -556,9 +556,11 @@ impl fmt::Display for CatalogError {
             Self::Locked => f.write_str("catalog is locked by another owner"),
             Self::Io { op, kind } => write!(f, "catalog {op} failed: {kind}"),
             Self::Corrupt(kind) => write!(f, "corrupt catalog: {kind}"),
-            Self::UnsupportedVersion { found } => {
-                write!(f, "unsupported catalog format version {found}")
-            }
+            Self::UnsupportedVersion { found } => write!(
+                f,
+                "unsupported catalog format version {found}; this release reads {}",
+                crate::formats::Format::Catalog.describe_readable()
+            ),
             Self::LimitExceeded { limit, found } => {
                 write!(f, "catalog has {found} graphs, limit is {limit}")
             }

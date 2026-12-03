@@ -70,7 +70,7 @@ fn durable(id: &str) -> (BackupManifest, Vec<(String, Vec<u8>)>) {
     let manifest = BackupManifest {
         backup_id: id.into(),
         completed_at_ms: 1_764_633_700_000,
-        writer_version: "1.4.0".into(),
+        writer_version: env!("CARGO_PKG_VERSION").into(),
         kind: BackupKind::Durable,
         record: record(BackupKind::Durable),
         checkpoint_position: 10,
@@ -97,7 +97,7 @@ fn external(id: &str) -> BackupManifest {
     BackupManifest {
         backup_id: id.into(),
         completed_at_ms: 7,
-        writer_version: "1.4.0".into(),
+        writer_version: env!("CARGO_PKG_VERSION").into(),
         kind: BackupKind::ExternalSnapshot,
         record: record(BackupKind::ExternalSnapshot),
         checkpoint_position: 42,

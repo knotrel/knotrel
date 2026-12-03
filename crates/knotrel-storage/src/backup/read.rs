@@ -5,11 +5,12 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use crate::backup::error::BackupError;
-use crate::backup::manifest::{BackupFile, BackupKind, BackupManifest, FileDigester};
+use crate::backup::manifest::{BackupFile, BackupKind, BackupManifest, FileDigester, FileRole};
 use crate::backup::set::read_manifest_with;
 use crate::checkpoint::decode_checkpoint;
 use crate::error::{IoOp, StoreError};
 use crate::format::{ImageLimits, VerifySink};
+use crate::formats::Format;
 use crate::fsio::{Fs, RealFs};
 use crate::image::{ImageHeader, ImageSink};
 use crate::wal::segment::{Next, SegmentReader};
@@ -94,6 +95,7 @@ pub(crate) fn read_backup_with(
     visit: &mut dyn FnMut(LogRecord) -> Result<(), BackupError>,
 ) -> Result<RestoredBackup, BackupError> {
     let manifest = read_manifest_with(fs, dir)?;
+    check_versions(&manifest)?;
     let (checkpoint, segments) = manifest
         .files
         .split_first()
@@ -220,6 +222,33 @@ fn read_segment<R: Read>(
 
 /// Checks the checkpoint's header and state against the manifest; returns
 /// the idempotency window of a durable backup.
+/// Refuses a set this build must not restore before any file is read: a
+/// newer writer, or a file whose recorded format version it does not read
+/// (ADR 0021, decision 7). The checkpoint file of a snapshot backup is a
+/// plain snapshot. `O(files)`.
+fn check_versions(manifest: &BackupManifest) -> Result<(), BackupError> {
+    if !crate::formats::restores_backups_of(&manifest.writer_version) {
+        return Err(BackupError::NewerWriter {
+            writer: manifest.writer_version.clone(),
+        });
+    }
+    for file in &manifest.files {
+        let format = match (file.role, manifest.kind) {
+            (FileRole::Checkpoint, BackupKind::Durable) => Format::Checkpoint,
+            (FileRole::Checkpoint, _) => Format::Snapshot,
+            (FileRole::Segment { .. }, _) => Format::LogSegment,
+        };
+        if !format.reads(file.format_version) {
+            return Err(BackupError::UnsupportedFileVersion {
+                path: file.path.clone(),
+                found: file.format_version,
+                readable: format.describe_readable(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn check_checkpoint(
     manifest: &BackupManifest,
     file: &BackupFile,

@@ -163,7 +163,10 @@ pub trait CheckpointStore {
     ///
     /// # Errors
     ///
-    /// [`StoreError::Io`] if the store cannot be read.
+    /// [`StoreError::Io`] if the store cannot be read;
+    /// [`StoreError::UnsupportedVersion`] if a file has a format version this
+    /// build does not read: such a file is never skipped, so recovery stops
+    /// and says why instead of falling back (ADR 0021, decision 7).
     fn checkpoints(&self) -> Result<Vec<CheckpointInfo>, StoreError>;
 
     /// Restores checkpoint `info` into `sink` and returns its idempotency

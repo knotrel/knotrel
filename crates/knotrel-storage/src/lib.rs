@@ -123,6 +123,7 @@ pub mod checkpoint;
 mod crc;
 mod error;
 mod format;
+pub mod formats;
 mod fsio;
 mod image;
 mod local;

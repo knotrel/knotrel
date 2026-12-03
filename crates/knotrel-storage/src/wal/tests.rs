@@ -285,7 +285,10 @@ fn every_error_has_a_distinct_message() {
             offset: 99,
             kind: CorruptKind::Checksum,
         },
-        WalError::UnsupportedVersion { found: 7 },
+        WalError::UnsupportedVersion {
+            segment: p(4),
+            found: 7,
+        },
         WalError::GraphMismatch {
             expected: "a".into(),
             found: "b".into(),
