@@ -967,6 +967,84 @@ fn a_waiter_gives_up_at_its_deadline_while_the_shared_load_continues() {
     assert_eq!(leader.join().unwrap(), Ok(30));
 }
 
+/// #159 acceptance criterion: a request that times out neither cancels nor
+/// restarts the shared load for the requests still waiting. The leader's
+/// own deadline passes while its load is queued; the load still runs once a
+/// slot frees, and every job gets the same outcome.
+#[test]
+fn a_leaders_deadline_does_not_end_the_shared_load_for_later_waiters() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(1000).with_max_concurrent_loads(1).unwrap(), &loader);
+    let owner = tenant("a");
+    let first = unloaded(&runtime, &loader, &owner, 10);
+    let second = unloaded(&runtime, &loader, &owner, 20);
+    let gate = loader.gate_loads();
+    let running = {
+        let (runtime, owner, first) = (runtime.clone(), owner.clone(), first.clone());
+        thread::spawn(move || touch(&runtime, &owner, &first))
+    };
+    gate.wait_entered();
+    let started = Instant::now();
+    let leader = {
+        let (runtime, owner, second) = (runtime.clone(), owner.clone(), second.clone());
+        thread::spawn(move || {
+            touch_until(
+                &runtime,
+                &owner,
+                &second,
+                started + Duration::from_millis(300),
+            )
+        })
+    };
+    while state_of(&runtime, &owner, &second) != ResidencyState::Loading {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let waiter = {
+        let (runtime, owner, second) = (runtime.clone(), owner.clone(), second.clone());
+        thread::spawn(move || touch(&runtime, &owner, &second))
+    };
+    // Past the leader's deadline, its load is still queued and in flight.
+    thread::sleep(Duration::from_millis(500).saturating_sub(started.elapsed()));
+    assert_eq!(state_of(&runtime, &owner, &second), ResidencyState::Loading);
+    gate.open();
+    assert_eq!(running.join().unwrap(), Ok(10));
+    assert_eq!(waiter.join().unwrap(), Ok(20));
+    assert_eq!(leader.join().unwrap(), Ok(20));
+    // One load per graph: nothing was restarted.
+    assert_eq!(loader.loads.load(Ordering::SeqCst), 2);
+}
+
+/// #159 acceptance criterion: jobs that keep waiting on a shared load all
+/// get the same outcome, a failure included, and the load ran once.
+#[test]
+fn every_waiting_job_gets_the_same_failure_of_a_shared_load() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(100), &loader);
+    let owner = tenant("a");
+    let graph = unloaded(&runtime, &loader, &owner, 30);
+    loader.fail_load.store(true, Ordering::SeqCst);
+    let gate = loader.gate_loads();
+    let jobs: Vec<_> = (0..3)
+        .map(|_| {
+            let (runtime, owner, graph) = (runtime.clone(), owner.clone(), graph.clone());
+            thread::spawn(move || touch(&runtime, &owner, &graph))
+        })
+        .collect();
+    gate.wait_entered();
+    thread::sleep(Duration::from_millis(50));
+    gate.open();
+    let outcomes: Vec<_> = jobs.into_iter().map(|job| job.join().unwrap()).collect();
+    let expected = Err(ResidencyError::LoadFailed(LoadError::new(
+        "checkpoint corrupt",
+    )));
+    assert!(
+        outcomes.iter().all(|outcome| *outcome == expected),
+        "{outcomes:?}"
+    );
+    assert_eq!(loader.loads.load(Ordering::SeqCst), 1);
+    assert_eq!(state_of(&runtime, &owner, &graph), ResidencyState::Unloaded);
+}
+
 #[test]
 fn a_queued_load_gives_up_at_its_deadline() {
     let loader = Arc::new(MockLoader::default());
