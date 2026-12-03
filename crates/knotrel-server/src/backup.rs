@@ -1074,6 +1074,12 @@ fn not_replayable(reason: String) -> Refusal {
     ))
 }
 
+/// 422 `backup_corrupt`: the restored snapshot was published but does not
+/// load.
+fn unusable_snapshot() -> Refusal {
+    not_replayable("the restored snapshot is not usable".into())
+}
+
 /// A refused or failed catalog publication of a restored graph.
 fn publication_refusal(
     service: &Service,
@@ -1083,17 +1089,12 @@ fn publication_refusal(
     error: knotrel_runtime::CatalogWriteError,
 ) -> Refusal {
     use knotrel_runtime::CatalogWriteError;
-    match (error, creation) {
+    let decision = creation.map(|creation| txn.decide_creation(tenant, creation));
+    match (error, decision) {
         (CatalogWriteError::Full { .. }, _) => refused(server_graph_limit()),
         // A concurrent request decided the key since the first check.
-        (CatalogWriteError::Catalog(_), Some(creation))
-            if txn.decide_creation(tenant, creation) != CreationDecision::New =>
-        {
-            refused(decision_response(
-                service,
-                tenant,
-                txn.decide_creation(tenant, creation),
-            ))
+        (_, Some(decision)) if decision != CreationDecision::New => {
+            refused(decision_response(service, tenant, decision))
         }
         (error, _) => failed(error),
     }
@@ -1296,7 +1297,7 @@ fn open_restored(
     let restored = dir
         .load(settings)
         .map_err(not_replayable)?
-        .ok_or_else(|| not_replayable("the restored snapshot is not usable".into()))?;
+        .ok_or_else(unusable_snapshot)?;
     GraphState::restored(restored, config.dedup_window_size(), id).map_err(not_replayable)
 }
 
@@ -1500,6 +1501,73 @@ mod tests {
             listing_failed(error).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    #[test]
+    fn publication_refusals_follow_the_key_decided_meanwhile() {
+        use knotrel_runtime::{CatalogOptions, CatalogWriteError, GraphCatalog};
+        let root = std::env::temp_dir().join(format!(
+            "knotrel-server-publication-refusal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let (catalog, _) = GraphCatalog::open(&root, CatalogOptions::default()).unwrap();
+        let service = Service::new(
+            knotrel_core::ConnectivityGraph::default(),
+            1,
+            crate::Lifecycle::new(),
+        );
+        let tenant = TenantId::local_default();
+        let digest = [1; 32];
+        let key = CreationKey {
+            key: "k",
+            request_digest: &digest,
+        };
+        let graph = CataloguedGraph::new(
+            catalog.layout(),
+            GraphId::generate().unwrap(),
+            tenant.clone(),
+            GraphKind::new(Authority::External, Persistence::Snapshot).unwrap(),
+            Residency::Resident,
+            GraphRecord::new(0).with_engine("compact-bfs").unwrap(),
+        )
+        .unwrap();
+        catalog
+            .transaction()
+            .publish_creation(&graph, Some(key), |_| Ok(()))
+            .unwrap();
+        let txn = catalog.transaction();
+        let io = || CatalogWriteError::Io {
+            op: "publish",
+            kind: std::io::ErrorKind::Other,
+        };
+        // Decided meanwhile, for a graph this runtime does not hold: 404.
+        let (response, outcome) = publication_refusal(&service, &txn, &tenant, Some(key), io());
+        assert_eq!(
+            (response.status(), outcome),
+            (StatusCode::NOT_FOUND, Outcome::Refused)
+        );
+        let fresh = CreationKey {
+            key: "other",
+            request_digest: &digest,
+        };
+        let (response, outcome) = publication_refusal(&service, &txn, &tenant, Some(fresh), io());
+        assert_eq!(
+            (response.status(), outcome),
+            (StatusCode::SERVICE_UNAVAILABLE, Outcome::Failure)
+        );
+        let full = CatalogWriteError::Full { limit: 1 };
+        let (response, _) = publication_refusal(&service, &txn, &tenant, None, full);
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let window = decision_response(&service, &tenant, CreationDecision::WindowFull);
+        assert_eq!(window.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            unusable_snapshot().0.status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        drop(txn);
+        drop(catalog);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     fn record(authority: &str, persistence: &str) -> BackupGraphRecord {

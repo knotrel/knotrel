@@ -1119,11 +1119,10 @@ impl ServerConfig {
         let Some(data_dir) = self.data_dir() else {
             return Err(refuse(format!("requires {}", Setting::DataDir)));
         };
-        std::fs::create_dir_all(&dir)
-            .map_err(|error| refuse(format!("cannot create {}: {error}", dir.display())))?;
         let resolve = |path: &std::path::Path| {
-            std::fs::canonicalize(path)
-                .map_err(|error| refuse(format!("cannot resolve {}: {error}", path.display())))
+            std::fs::create_dir_all(path)
+                .and_then(|()| std::fs::canonicalize(path))
+                .map_err(|error| refuse(format!("cannot create {}: {error}", path.display())))
         };
         let (backups, data) = (resolve(&dir)?, resolve(data_dir)?);
         if backups.starts_with(&data) || data.starts_with(&backups) {
@@ -3019,6 +3018,35 @@ mod tests {
         assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
         assert!(ServerConfig::default().data_dir().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_backup_directory_is_read_from_the_environment() {
+        let dir = data_dir_for("backup-env");
+        let backups = dir.with_extension("backups");
+        let config = ServerConfig::from_variables(variables(&[
+            ("KNOTREL_DATA_DIR", dir.as_os_str()),
+            ("KNOTREL_BACKUP_DIR", backups.as_os_str()),
+        ]))
+        .unwrap();
+        let resolved = std::fs::canonicalize(&backups).unwrap();
+        assert_eq!(config.backup_dir(), Some(resolved.as_path()));
+        drop(config);
+        // A path under a regular file cannot be created.
+        let file = backups.join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let error = ServerConfig::from_variables(variables(&[
+            ("KNOTREL_DATA_DIR", dir.as_os_str()),
+            ("KNOTREL_BACKUP_DIR", file.join("sub").as_os_str()),
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("KNOTREL_BACKUP_DIR: cannot create"),
+            "{error}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&backups).unwrap();
     }
 
     #[test]
