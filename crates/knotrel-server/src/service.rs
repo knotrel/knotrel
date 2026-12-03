@@ -666,6 +666,9 @@ pub(crate) enum FeederError {
     /// (ADR 0023): events that could grow the graph, or an import whose
     /// graph does not fit.
     Memory(crate::residency::MemoryRefusal),
+    /// The unloaded graph could not be loaded (HTTP 503
+    /// `graph_load_failed`).
+    GraphLoadFailed,
 }
 
 /// Feeder barrier declaration request payload.
@@ -727,6 +730,7 @@ impl FeederError {
             | ServiceError::DurabilityFailed
             | ServiceError::IdempotencyKeyReused => Self::Unavailable,
             ServiceError::Memory(refusal) => Self::Memory(refusal),
+            ServiceError::GraphLoadFailed => Self::GraphLoadFailed,
         }
     }
 }
@@ -781,6 +785,14 @@ pub(crate) struct ServiceInner {
     durable: bool,
     /// Memory refusals by code (`knotrel_memory_refusals_total`).
     memory_refusals: crate::residency::Refusals,
+    /// The loader of unloaded `bounded` graphs: with a memory budget and a
+    /// data directory only.
+    pub(crate) loader: Option<Arc<crate::residency::Loader>>,
+    /// How long a job waits for its graph's load: the request timeout.
+    load_wait: Duration,
+    /// Wakes the background eviction (ADR 0020 decision 6); set right after
+    /// the service is built, with a loader only.
+    evictor: std::sync::OnceLock<crate::residency::Evictor>,
 }
 
 /// Graph and revision share one read-write lock: snapshots cannot split a batch
@@ -1071,6 +1083,62 @@ impl GraphState {
         );
         state.restored = Some(snapshot);
         Ok(state)
+    }
+
+    /// What must be saved before this state of a `bounded` graph is
+    /// unloaded, so that a later load rebuilds it (ADR 0020 decisions 3 and
+    /// 8). Called under the read lock by the runtime's eviction.
+    ///
+    /// - A durable graph is always recoverable from its log; a checkpoint is
+    ///   taken first only when one is due, to shorten the next load.
+    /// - An `external/snapshot` graph needs a fresh snapshot of its current
+    ///   generation. It is not unloaded while a feeder holds an unexpired
+    ///   lease, while it is desynchronized (a load would hide that a rebuild
+    ///   is needed), or before its first import if older snapshots exist (a
+    ///   load would restore them instead of the empty graph).
+    ///
+    /// # Errors
+    ///
+    /// The reason the graph stays resident.
+    pub(crate) fn unload_plan(
+        &self,
+        tenant: Option<&str>,
+        snapshots: &std::path::Path,
+    ) -> Result<crate::residency::UnloadSave, String> {
+        use crate::residency::UnloadSave;
+        if let Some(log) = self.durable.as_ref() {
+            if !log.checkpoint_due() {
+                return Ok(UnloadSave::Nothing);
+            }
+            let Some(ticket) = log.begin_checkpoint() else {
+                // A checkpoint is being taken; the log covers the rest.
+                return Ok(UnloadSave::Nothing);
+            };
+            let copy = crate::durable::CheckpointCopy::capture(
+                &self.graph,
+                log.graph_id(),
+                tenant,
+                log.position(),
+            );
+            return Ok(UnloadSave::Checkpoint(ticket, copy));
+        }
+        if !self.sync.lease_expired(monotonic_now()) {
+            return Err("a feeder holds the graph's lease".into());
+        }
+        if self.sync.generation() == 0 {
+            return if crate::persistence::has_snapshots(snapshots) {
+                Err("the graph has snapshots but no generation yet".into())
+            } else {
+                Ok(UnloadSave::Nothing)
+            };
+        }
+        if self.sync.status() == SyncStatus::Desynchronized {
+            return Err("the graph is desynchronized".into());
+        }
+        Ok(UnloadSave::Snapshot(crate::snapshot::GraphCopy::capture(
+            &self.graph,
+            &self.sync,
+        )))
     }
 
     /// Names a created graph in its responses (`X-Knotrel-Graph-Id`, the
@@ -2046,6 +2114,10 @@ pub(crate) enum ServiceError {
     /// A memory budget refused the work before it ran (ADR 0023): HTTP 409
     /// `memory_budget_exceeded` or `graph_too_large`, or 503 `memory_busy`.
     Memory(crate::residency::MemoryRefusal),
+    /// Loading the unloaded `bounded` graph from its files failed (HTTP 503
+    /// `graph_load_failed`); it stays unloaded and other graphs are not
+    /// affected (ADR 0020 decision 7).
+    GraphLoadFailed,
 }
 
 /// The graph a job runs on: the default graph of the single-graph routes, or
@@ -2355,8 +2427,13 @@ impl Service {
             knotrel_runtime::RuntimeConfig::default().with_tenant_quotas(config.tenant_quotas());
         // With a memory budget the runtime accounts, reserves and refuses
         // (ADR 0020, ADR 0023); without one it is the 1.3 runtime.
+        let loader = (config.memory_budget().is_some() && config.persistence().is_some())
+            .then(|| Arc::new(crate::residency::Loader::new(config)));
         let runtime = if config.memory_budget().is_some() {
-            Runtime::with_residency(runtime_config, config.residency_config(), None)
+            let dyn_loader = loader
+                .clone()
+                .map(|loader| loader as Arc<dyn knotrel_runtime::GraphLoader<GraphState>>);
+            Runtime::with_residency(runtime_config, config.residency_config(), dyn_loader)
         } else {
             Runtime::new(runtime_config)
         };
@@ -2372,7 +2449,12 @@ impl Service {
             .create_default(limits, state)
             .expect("a new runtime has no default graph yet");
         if let Some(persistence) = config.persistence() {
-            persistence.reopen(&runtime, crate::graphs::admission_limits(config), config);
+            persistence.reopen(
+                &runtime,
+                crate::graphs::admission_limits(config),
+                config,
+                loader.as_deref(),
+            );
         }
 
         let service = Self(Arc::new(ServiceInner {
@@ -2418,11 +2500,26 @@ impl Service {
             snapshots: config.snapshots().cloned(),
             durable,
             memory_refusals: crate::residency::Refusals::default(),
+            evictor: std::sync::OnceLock::new(),
+            loader,
+            load_wait: config.request_timeout(),
         }));
         if mode == ServerMode::SourceManaged
             && let Some(dir) = service.snapshots.clone()
         {
             service.start_restore(dir);
+        }
+        if service.loader.is_some() {
+            // Weak: a dropped service (and its data directory's lock) is
+            // not kept alive by its eviction thread.
+            let weak = Arc::downgrade(&service.0);
+            let evictor = crate::residency::Evictor::start(move || {
+                weak.upgrade().is_some_and(|inner| {
+                    crate::residency::Evictor::evict(&inner.runtime);
+                    true
+                })
+            });
+            let _ = service.evictor.set(evictor);
         }
         service
     }
@@ -2928,6 +3025,11 @@ impl Service {
             // Pins the graph until the worker ends.
             let graph_job = graph_job;
             job.import.observe(ImportObservation::enter_worker);
+            // An unloaded graph is loaded first: the import's checks and a
+            // replacement need its state.
+            service
+                .make_resident(&graph_job)
+                .map_err(|error| FeederError::from_service(error, Lane::FeederData))?;
             let lifecycle = &service.lifecycle;
             let telemetry = &service.telemetry;
             // The default graph's gauges (size, last-applied age, catch-up).
@@ -3140,6 +3242,11 @@ impl Service {
         let pending = PendingOutcome::arm(self.telemetry_for(JobEffect::MayChangeState));
         let joined = handle.await;
         pending.disarm();
+        if let Some(evictor) = self.evictor.get()
+            && self.runtime.eviction_needed()
+        {
+            evictor.wake();
+        }
         joined.map_err(|error| {
             tracing::error!(panicked = error.is_panic(), "import worker thread failed");
             target.handle(self).fail();
@@ -3335,6 +3442,7 @@ impl Service {
             JobClock::start(clock.as_ref());
             let _job_guard = job_guard;
             let job = job;
+            service.make_resident(&job)?;
             let mut panic_guard = WorkerPanicGuard {
                 graph: worker_target.handle(&service),
                 panic_telemetry,
@@ -3688,6 +3796,9 @@ impl Service {
             let _job_guard = job_guard;
             // Holds the lane permit until the worker ends.
             let job = job;
+            service
+                .make_resident(&job)
+                .map_err(|error| FeederError::from_service(error, Lane::FeederData))?;
             let mut panic_guard = WorkerPanicGuard {
                 graph: worker_target.handle(&service),
                 panic_telemetry,
@@ -3943,6 +4054,40 @@ impl Service {
         })?
     }
 
+    /// Makes the graph of `job` resident before its work runs (ADR 0020
+    /// decisions 4 and 7): returns at once for a resident graph; loads an
+    /// unloaded `bounded` graph, sharing one load with every job waiting
+    /// for it, until the request timeout from now. A load outlives a
+    /// caller that timed out: it finishes for the jobs still waiting.
+    /// Without a loader (no memory budget or no data directory) every
+    /// graph is resident and this does nothing.
+    fn make_resident(&self, job: &knotrel_runtime::Job<GraphState>) -> Result<(), ServiceError> {
+        if self.loader.is_none() {
+            return Ok(());
+        }
+        let deadline = Instant::now() + self.load_wait;
+        job.ensure_resident(deadline)
+            .map_err(|error| self.refuse_residency(&error))
+    }
+
+    /// The answer to a job whose graph could not be made resident.
+    fn refuse_residency(&self, error: &knotrel_runtime::ResidencyError) -> ServiceError {
+        use knotrel_runtime::ResidencyError;
+        if let Some(refusal) = crate::residency::residency_refusal(error) {
+            self.count_memory_refusal(refusal);
+            tracing::warn!(
+                code = refusal.code().as_str(),
+                "graph load refused for memory"
+            );
+            return ServiceError::Memory(refusal);
+        }
+        match error {
+            ResidencyError::LoadFailed(_) => ServiceError::GraphLoadFailed,
+            ResidencyError::Deleted => ServiceError::GraphGone,
+            _ => self.refuse_failed(),
+        }
+    }
+
     /// Answers a job that found the graph failed when it took the lock.
     fn refuse_failed(&self) -> ServiceError {
         tracing::warn!("graph worker state marked as failed; rejecting work");
@@ -4030,6 +4175,7 @@ impl Service {
             let _job_guard = job_guard;
             // Holds the lane permit until the worker ends.
             let job = job;
+            service.make_resident(&job)?;
             let mut panic_guard = WorkerPanicGuard {
                 graph: worker_target.handle(&service),
                 panic_telemetry,
@@ -4137,6 +4283,7 @@ impl Service {
             let _job_guard = job_guard;
             // Holds the lane permit and the limiter slot until the worker ends.
             let job = job;
+            service.make_resident(&job)?;
             let mut panic_guard = WorkerPanicGuard {
                 graph: worker_target.handle(&service),
                 panic_telemetry: None,

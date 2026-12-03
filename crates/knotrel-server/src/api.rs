@@ -183,6 +183,9 @@ pub(crate) enum ErrorCode {
     GenerationExhausted,
     GraphAlreadyInitialized,
     GraphDesynchronized,
+    /// Loading an unloaded `bounded` graph from its files failed
+    /// (experimental, new in 1.4).
+    GraphLoadFailed,
     GraphNotFound,
     GraphQuotaExceeded,
     GraphTooLarge,
@@ -238,7 +241,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 66] = [
+    pub(crate) const ALL: [Self; 67] = [
         Self::AuthorityMismatch,
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
@@ -254,6 +257,7 @@ impl ErrorCode {
         Self::GenerationExhausted,
         Self::GraphAlreadyInitialized,
         Self::GraphDesynchronized,
+        Self::GraphLoadFailed,
         Self::GraphNotFound,
         Self::GraphQuotaExceeded,
         Self::GraphTooLarge,
@@ -325,6 +329,7 @@ impl ErrorCode {
             Self::GraphAlreadyInitialized => "graph_already_initialized",
             Self::GraphDesynchronized => "graph_desynchronized",
             Self::GraphNotFound => "graph_not_found",
+            Self::GraphLoadFailed => "graph_load_failed",
             Self::GraphQuotaExceeded => "graph_quota_exceeded",
             Self::GraphTooLarge => "graph_too_large",
             Self::GraphUnavailable => "graph_unavailable",
@@ -2027,6 +2032,7 @@ pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
     use crate::service::{FeederError, Lane};
     match err {
         FeederError::Memory(refusal) => refusal.response(),
+        FeederError::GraphLoadFailed => graph_load_failed(),
         FeederError::ImportInProgress => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::ImportInProgress,
@@ -2223,6 +2229,7 @@ fn graph_id_value(id: std::borrow::Cow<'static, str>) -> Option<axum::http::Head
 pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response {
     let (status, code, message) = match error {
         ServiceError::Memory(refusal) => return refusal.response(),
+        ServiceError::GraphLoadFailed => return graph_load_failed(),
         ServiceError::Busy | ServiceError::TenantQuota => (
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Busy,
@@ -2266,6 +2273,19 @@ pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response
         }
     };
     error_response(status, code, message.into())
+}
+
+/// 503 `graph_load_failed`: the unloaded graph could not be loaded from its
+/// files; it stays unloaded, the next request tries again, and other graphs
+/// are not affected (ADR 0020 decision 7).
+fn graph_load_failed() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::GraphLoadFailed,
+        "the graph could not be loaded from disk; it stays unloaded and the next request \
+         tries again"
+            .into(),
+    )
 }
 
 pub(crate) fn error_response(status: StatusCode, code: ErrorCode, message: String) -> Response {
@@ -3232,6 +3252,7 @@ mod tests {
                 "generation_exhausted",
                 "graph_already_initialized",
                 "graph_desynchronized",
+                "graph_load_failed",
                 "graph_not_found",
                 "graph_quota_exceeded",
                 "graph_too_large",

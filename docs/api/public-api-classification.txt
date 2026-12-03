@@ -1488,6 +1488,7 @@ experimental knotrel_server::ServerConfig::data_dir
 experimental knotrel_server::ServerConfig::max_graphs
 experimental knotrel_server::ServerConfig::with_data_dir
 internal     knotrel_server::ServerConfig::with_data_dir_and_clock_for_test
+internal     knotrel_server::ServerConfig::with_load_delay_for_test
 experimental knotrel_server::ServerConfig::with_max_graphs
 experimental knotrel_server::ServerConfig::DEFAULT_WAL_CHECKPOINT_BYTES
 experimental knotrel_server::ServerConfig::MAX_WAL_CHECKPOINT_BYTES
