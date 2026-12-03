@@ -586,3 +586,22 @@ async fn feeder_imports_and_events_reserve_before_changing_anything() {
         Some(1)
     );
 }
+
+/// A persisted creation reserves its bytes before the catalog changes, like
+/// an in-memory one.
+#[tokio::test]
+async fn a_persisted_creation_that_cannot_fit_is_refused_before_the_catalog_changes() {
+    let dir = TempDir::new("persisted-creation");
+    let app = server(|config| {
+        config
+            .with_memory_budget(1)
+            .unwrap()
+            .with_data_dir(&dir.0)
+            .unwrap()
+    });
+    let refused = send(&app, "POST", "/v1/graphs", Some(json!({"mode": "durable"}))).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+    assert_eq!(refused.code(), "graph_too_large");
+    let listed = send(&app, "GET", "/v1/graphs", None).await;
+    assert_eq!(listed.body["graphs"], json!([]));
+}

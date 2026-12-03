@@ -1680,11 +1680,10 @@ fn with_memory_settings(
             None => Ok(config),
         };
     };
-    // Saturated: a value beyond u64 is refused as out of range by
-    // `parse_decimal` already; usize is at most 64 bits here.
+    // A value beyond usize is refused as out of range by `parse_decimal`;
+    // usize is at most 64 bits, so the conversion never saturates.
     let bytes = |key: Setting, value: &str| -> Result<u64, ConfigError> {
-        u64::try_from(parse_decimal(key, value)?)
-            .map_err(|_| ConfigError(format!("{key} is out of range")))
+        Ok(u64::try_from(parse_decimal(key, value)?).unwrap_or(u64::MAX))
     };
     let mut config = config.with_memory_budget(bytes(Setting::MemoryBudget, global)?)?;
     if let Some(value) = settings.get(&Setting::TenantMemoryBudget) {

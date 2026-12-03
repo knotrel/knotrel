@@ -3726,10 +3726,10 @@ impl Service {
             let result = match outcome {
                 Ok(result) => result,
                 Err(knotrel_runtime::WriteError::Memory(error)) => {
-                    let ServiceError::Memory(refusal) = service.refuse_growth(error) else {
-                        unreachable!("refuse_growth answers a memory refusal")
-                    };
-                    return Err(FeederError::Memory(refusal));
+                    return Err(FeederError::from_service(
+                        service.refuse_growth(error),
+                        Lane::FeederData,
+                    ));
                 }
                 Err(_) => {
                     if let Some(telemetry) = telemetry {
@@ -4337,6 +4337,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(service.graph.raw_write().graph.connected(7, 7), Ok(true));
+    }
+
+    #[test]
+    fn a_memory_refusal_reaches_the_feeder_unchanged() {
+        use crate::residency::MemoryRefusal;
+        for refusal in MemoryRefusal::ALL {
+            assert!(matches!(
+                FeederError::from_service(ServiceError::Memory(refusal), Lane::FeederData),
+                FeederError::Memory(mapped) if mapped == refusal
+            ));
+        }
     }
 
     #[test]

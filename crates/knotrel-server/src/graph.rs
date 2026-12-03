@@ -717,6 +717,60 @@ mod tests {
         )
     }
 
+    /// The engine's own growth bound of `ops` on `graph`.
+    fn engine_bound(graph: &ServiceGraph, ops: &[BatchOp]) -> u64 {
+        match &graph.topology {
+            Topology::Plain(engine) => engine.growth_bound(ops).bytes(),
+            Topology::Lifecycle(engine) => engine.growth_bound(ops).bytes(),
+        }
+    }
+
+    /// The engine's own allocated bytes of `graph`.
+    fn engine_bytes(graph: &ServiceGraph) -> u64 {
+        match &graph.topology {
+            Topology::Plain(engine) => engine.allocated_bytes(),
+            Topology::Lifecycle(engine) => engine.allocated_bytes(),
+        }
+    }
+
+    #[test]
+    fn accounted_bytes_and_growth_bounds_include_the_inspection_index() {
+        for lifecycle in [false, true] {
+            let plain = graph(lifecycle, false);
+            let mut indexed = graph(lifecycle, true);
+            let ops = [BatchOp::AddNode(1), BatchOp::Link(1, 2), BatchOp::Cut(1, 2)];
+            // Without inspection, the engine's bound alone.
+            assert_eq!(plain.growth_bound(&ops).bytes(), engine_bound(&plain, &ops));
+            // Three new index entries (one node, two link endpoints) and a
+            // set that may outgrow its leaf.
+            assert_eq!(
+                indexed.growth_bound(&ops).bytes(),
+                engine_bound(&indexed, &ops) + INDEX_SET_BYTES + 3 * INDEX_ENTRY_BYTES
+            );
+            // A batch that adds no node reserves no index growth.
+            let cut = [BatchOp::Cut(1, 2)];
+            assert_eq!(
+                indexed.growth_bound(&cut).bytes(),
+                engine_bound(&indexed, &cut)
+            );
+            // An empty index costs nothing, up to 11 nodes one leaf, then
+            // 304 bytes plus 29 per node.
+            assert_eq!(indexed.allocated_bytes(), engine_bytes(&indexed));
+            indexed.add_node(1).unwrap();
+            assert_eq!(
+                indexed.allocated_bytes(),
+                engine_bytes(&indexed) + INDEX_LEAF_BYTES
+            );
+            for node in 2..=20 {
+                indexed.add_node(node).unwrap();
+            }
+            assert_eq!(
+                indexed.allocated_bytes(),
+                engine_bytes(&indexed) + INDEX_SET_BYTES + 20 * INDEX_ENTRY_BYTES
+            );
+        }
+    }
+
     /// Asserts the node index equals the registered node set.
     fn assert_index_consistent(graph: &ServiceGraph) {
         let order = graph.order.as_ref().unwrap();
