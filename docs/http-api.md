@@ -909,8 +909,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented** ([memory budgets and residency](#memory-budgets-and-residency-planned-for-140)). Global budget of accounted bytes for all graphs and reservations; not an RSS limit. Unset turns residency off | unset (off) |
 | `KNOTREL_TENANT_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented.** Budget of accounted bytes per tenant; the default graph is exempt. Requires `KNOTREL_MEMORY_BUDGET` | the global budget |
 | `KNOTREL_GRAPH_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented.** Budget of accounted bytes per graph. Requires `KNOTREL_MEMORY_BUDGET` | the tenant budget |
-| `KNOTREL_MAX_CONCURRENT_LOADS` | **Planned for 1.4.0, not implemented.** Process-wide number of graph loads running at once; range and default set by #159 | to be set by #159 |
-| `KNOTREL_RESIDENCY_COOLDOWN_MS` | **Planned for 1.4.0, not implemented.** Time after a load during which a graph is not evicted, except as a last resort; range and default set by #159 | to be set by #159 |
+| `KNOTREL_MAX_CONCURRENT_LOADS` | **Planned for 1.4.0, not implemented.** Process-wide number of graph loads running at once; at most 64 more loads wait in the queue | `2` |
+| `KNOTREL_RESIDENCY_COOLDOWN_MS` | **Planned for 1.4.0, not implemented.** Time after a load during which a graph is not evicted, except as a last resort | `30000` |
 | `KNOTREL_BACKUP_DIR` | **Planned for 1.4.0, not implemented** ([backup and restore](#backup-and-restore-planned-for-140)). Directory where backups are written and from which restores read; outside the data directory. Name, validation and default set by #160 | to be set by #160 |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3, in effect from 1.4 with the per-graph routes). Admitted jobs of one tenant over all its graph resources; a job beyond it answers 503 `busy`. The default graph is exempt. Nonnegative integer | `64` |
@@ -1460,6 +1460,46 @@ They are not an RSS limit: the cgroup or container memory limit protects the
 whole process; set it above the global budget, with room for allocator
 overhead and request memory.
 
+**Defaults.** These are initial values, approved on #159; their effects are
+reported in the qualification
+([#188](https://github.com/knotrel/knotrel/issues/188)):
+- two concurrent loads, and at most 64 queued loads;
+- a cooldown of 30 s after a load;
+- background eviction from 90 % of the global budget down to 80 %;
+- a fixed accounted amount of 64 KiB per resident graph;
+- the tenant budget defaults to the global budget, and the graph budget to
+  the tenant budget.
+
+The 64 KiB is an accounting amount, not a measurement. It stands for the
+runtime's structures of a graph (registry entry, record, admission lanes and
+synchronization state), which no engine counts. The engines count only the
+containers they own. The server adds the bounded per-graph windows that it
+keeps (deduplication and idempotency) to this amount.
+
+**Growth and reconciliation.** Decision:
+[ADR 0023](architecture/0023-growth-reservation-and-reconciliation.md).
+Before a batch, the server reserves the growth that the engine can bound
+beforehand, such as new nodes and edges. After every batch, including a
+partial or failed one, the graph's accounted bytes are set to the engine's
+report, before any other work is admitted. On `hdt` and `cluster-forest`, a
+cut can make a graph grow beyond any upfront bound (`hdt` promotes edges to
+higher levels, `cluster-forest` repairs its clusters), and so can the
+lifecycle operations that cut. A graph can therefore exceed a budget.
+
+**Above budget.** While a graph, its tenant or the process is over budget:
+- reads are served, and so are batches that cannot grow the graph;
+- a batch that could grow it is refused (`memory_budget_exceeded` or
+  `memory_busy`, see below). On `hdt` and `cluster-forest` this includes
+  cuts, node deactivation, edge disablement and node removal;
+- batches already running on other graphs finish, and their growth is added
+  when they end;
+- inactive `bounded` graphs are evicted where possible.
+
+When nothing can be evicted, accounted bytes stay above the budget in the
+memory metrics and growing writes keep being refused. The total goes back
+under the budget only when graphs are deleted or replaced, or when the
+budget is raised. No maximum overshoot and no recovery time are promised.
+
 **Residency.** A graph's `residency` is fixed at creation: `resident` (never
 unloaded) or `bounded` (may be unloaded while inactive). `bounded` is
 accepted only for `durable` graphs and `source_managed` graphs with
@@ -1476,9 +1516,9 @@ and after the load it is catching up until a new barrier.
 
 | Code | Status | When |
 | --- | --- | --- |
-| `memory_busy` | 503, with `Retry-After` | temporary saturation of the global budget: a load waited for room until the request's deadline, or no eviction could make room now; a creation, import or restore could not reserve its peak (refused before any change); a write would exceed only the global budget |
+| `memory_busy` | 503, with `Retry-After` | temporary saturation of the global budget: a load waited for room until the request's deadline, or no eviction could make room now; a creation, import or restore could not reserve its peak (refused before any change); a write would exceed only the global budget, or could grow a graph while only the global budget is exceeded |
 | `graph_too_large` | 409 | the graph's estimate alone exceeds its graph, tenant or global budget; returned at once, without waiting |
-| `memory_budget_exceeded` | 409 | a write's growth bound does not fit in its graph or tenant budget; nothing is applied, the revision is unchanged and reads are still served |
+| `memory_budget_exceeded` | 409 | a write's growth bound does not fit in its graph or tenant budget, or the write could grow a graph whose graph or tenant budget is already exceeded; nothing is applied, the revision is unchanged and reads are still served |
 | `graph_load_failed` | 503 | loading the graph from disk failed; other graphs are unaffected |
 
 ## Backup and restore (planned for 1.4.0)

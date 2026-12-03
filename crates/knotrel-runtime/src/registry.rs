@@ -555,24 +555,37 @@ impl<S> Runtime<S> {
     /// Whether accounted bytes are above the high watermark, so that
     /// [`Self::evict_to_low_watermark`] has work to do.
     pub fn eviction_needed(&self) -> bool {
-        self.inner
-            .residency
-            .as_ref()
-            .is_some_and(|core| core.ledger.excess() > 0)
+        self.inner.residency.as_ref().is_some_and(|core| {
+            core.ledger.excess() > 0 || !core.ledger.tenants_over_budget().is_empty()
+        })
     }
 
     /// Evicts inactive `bounded` graphs, least recently used first and
-    /// outside their cooldown, until accounted bytes are at the low
-    /// watermark; does nothing below the high watermark (ADR 0020 decision
-    /// 6). Blocking: it publishes checkpoints or snapshots through the
-    /// loader, so run it on a worker thread, for example when
-    /// [`Self::eviction_needed`] turns true.
+    /// outside their cooldown: any tenant's until global accounted bytes
+    /// are at the low watermark, when they exceed the high one (ADR 0020
+    /// decision 6); and, for each tenant over its own budget, that tenant's
+    /// graphs until it is at the low watermark of its budget (ADR 0023
+    /// decision 4). A graph over its own budget cannot be helped by
+    /// eviction. Blocking: it publishes checkpoints or snapshots through
+    /// the loader, so run it on a worker thread, for example when
+    /// [`Self::eviction_needed`] turns true, which it does after a batch
+    /// whose growth leaves a budget exceeded.
+    ///
+    /// When nothing can be evicted, accounted bytes stay above the budget
+    /// and [`Self::eviction_needed`] stays true: growing writes keep being
+    /// refused until graphs are deleted or the budget is raised.
     pub fn evict_to_low_watermark(&self) -> EvictionReport {
         let Some(core) = &self.inner.residency else {
             return EvictionReport::default();
         };
+        let cells = self.inner.cells();
+        let mut report = EvictionReport::default();
+        for (tenant, need) in core.ledger.tenants_over_budget() {
+            report += residency::evict(core, &cells, Some(&tenant), None, need, false);
+        }
         let excess = core.ledger.excess();
-        residency::evict(core, &self.inner.cells(), None, None, excess, false)
+        report += residency::evict(core, &cells, None, None, excess, false);
+        report
     }
 
     /// The runtime's settings.

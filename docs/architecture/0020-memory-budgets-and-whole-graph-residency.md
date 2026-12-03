@@ -3,7 +3,9 @@
 Status: Accepted on 2026-12-02 (knotrel/knotrel#259). Scope decisions
 Q1–Q6 approved by the maintainer on 2026-12-02, with the refinements recorded
 in decisions 1, 3, 5, 7, 8 and 9. Issue:
-[#159](https://github.com/knotrel/knotrel/issues/159).
+[#159](https://github.com/knotrel/knotrel/issues/159). Decision 5 is
+superseded by [ADR 0023](0023-growth-reservation-and-reconciliation.md)
+(growth reservation and reconciliation); the other decisions stand.
 
 Related: [ADR 0015](0015-graph-runtime-and-registry.md) (runtime and
 registry), [ADR 0016](0016-authority-snapshots-and-restore.md) (authority,
