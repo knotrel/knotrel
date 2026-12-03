@@ -12,6 +12,18 @@ import type { ErrorCode } from '../api/wire';
 const EXPLANATIONS: Record<ErrorCode, string> = {
   authority_mismatch:
     'This graph keeps its own durable log (knotrel/wal) and takes no feeder: send writes to the graph directly.',
+  backup_corrupt:
+    'The backup is damaged (a file is missing, truncated or altered). Nothing was restored; use another backup.',
+  backup_exists: 'A backup with this ID already exists; choose another ID.',
+  backup_in_progress: 'Another backup of this graph is running; retry after it completes.',
+  backup_incomplete:
+    'The backup never completed (it has no manifest). Nothing was restored; use another backup.',
+  backup_not_found: 'No such backup is visible to this identity.',
+  backup_unsupported: 'This graph or backup cannot be backed up or restored by this server.',
+  backup_unsupported_version:
+    'The backup holds a file format this server version cannot read; restore it with a newer server.',
+  backups_disabled:
+    'The server has no backup directory (KNOTREL_BACKUP_DIR); backups are disabled.',
   barrier_not_reached: 'The feeder barrier was ahead of the applied stream.',
   barrier_position_mismatch: 'The feeder barrier source position did not match.',
   busy: 'The server admission queue was full. The request was not admitted; retry later.',
@@ -29,6 +41,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   generation_exhausted: 'The generation counter is exhausted; restart the server.',
   graph_already_initialized: 'The graph already has a published baseline.',
   graph_desynchronized: 'The graph is desynchronized; only a replacement import can recover it.',
+  graph_id_taken:
+    "A graph already holds the backup's identifier; restore under a new identifier or delete that graph first.",
   graph_load_failed:
     'The graph could not be loaded from disk. It stays unloaded and the next request tries again; check the data directory and the server log.',
   graph_not_found: 'No such graph is visible to this identity.',
@@ -60,6 +74,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   memory_busy: 'The server memory budget has no room right now. Nothing was applied; retry later.',
   mode_conflict: 'The endpoint is not available in the current server mode.',
   node_limit_exceeded: 'The configured node ceiling would be exceeded. Nothing was changed.',
+  nothing_to_back_up: 'The graph has no published snapshot yet; take a snapshot first.',
   out_of_order_sequence: 'A feeder delivery sequence arrived out of order.',
   payload_too_large: 'The request body exceeded the server limit.',
   persistence_unavailable: 'The server has no data directory, or cannot persist this graph kind.',

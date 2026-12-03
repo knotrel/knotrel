@@ -110,6 +110,7 @@
 mod abuse;
 mod api;
 pub mod auth;
+mod backup;
 mod configuration;
 mod durable;
 mod graph;
@@ -321,11 +322,12 @@ fn build_router_from_service(
         routing::{get, post},
     };
     let graph_resources = std::sync::Arc::new(graphs::Graphs::new(&config));
+    let backups = std::sync::Arc::new(backup::Backups::new(&config));
     let ready_lifecycle = lifecycle.clone();
     let request_timeout = config.request_timeout();
     let metrics = config
         .metrics_enabled()
-        .then(|| metrics::Metrics::new(service.clone(), lifecycle.clone()));
+        .then(|| metrics::Metrics::new(service.clone(), lifecycle.clone(), &backups));
     let mut router = axum::Router::new()
         .route(
             api::Route::Health.as_str(),
@@ -430,7 +432,18 @@ fn build_router_from_service(
             api::GraphRoute::FeederBarrier.as_str(),
             post(graph_data::feeder_barrier).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
-        .layer(axum::Extension(graph_resources));
+        .route(
+            api::GraphRoute::Backups.as_str(),
+            post(backup::create).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(api::Route::Backups.as_str(), get(backup::list))
+        .route(api::Route::Backup.as_str(), get(backup::get))
+        .route(
+            api::Route::BackupRestore.as_str(),
+            post(backup::restore).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .layer(axum::Extension(graph_resources))
+        .layer(axum::Extension(backups));
     if let Some(metrics) = &metrics {
         let scrape = std::sync::Arc::clone(metrics);
         router = router.route(

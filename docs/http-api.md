@@ -811,6 +811,14 @@ code, its status and where it comes from (the same table is in the
 | Code | Status | Where |
 | --- | --- | --- |
 | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
+| `backup_corrupt` | 422 | backups: a backup file is missing, truncated, altered or undecodable; nothing was written (experimental, new in 1.4) |
+| `backup_exists` | 409 | `POST /v1/graphs/{graph_id}/backups`: a set with this `backup_id` exists (experimental, new in 1.4) |
+| `backup_in_progress` | 409 | `POST /v1/graphs/{graph_id}/backups`: another backup of this graph runs (experimental, new in 1.4) |
+| `backup_incomplete` | 409 | backups: the set has no manifest and is not a backup (experimental, new in 1.4) |
+| `backup_not_found` | 404 | backups: no backup with this ID visible to the caller's tenant (experimental, new in 1.4) |
+| `backup_unsupported` | 409 | backups: a graph kind that cannot be backed up or restored, or a set over a server limit (experimental, new in 1.4) |
+| `backup_unsupported_version` | 409 | backups: a file of a format version this server does not read (experimental, new in 1.4) |
+| `backups_disabled` | 409 | backup routes: no `KNOTREL_BACKUP_DIR` (experimental, new in 1.4) |
 | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
 | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
 | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the [per-graph routes](#per-graph-data-routes-experimental-new-in-14) also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
@@ -825,6 +833,7 @@ code, its status and where it comes from (the same table is in the
 | `generation_exhausted` | 409 | import: the generation counter cannot advance |
 | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
 | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
+| `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
 | `graph_load_failed` | 503 | per-graph routes, only with `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR`: loading the unloaded `bounded` graph from its files failed; it stays unloaded, the next request tries again, other graphs are unaffected (experimental, new in 1.4) |
 | `graph_not_found` | 404 | [graph resources](#graph-resources-experimental-new-in-13) and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
 | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
@@ -850,6 +859,7 @@ code, its status and where it comes from (the same table is in the
 | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: only the global [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
 | `mode_conflict` | 409 | every feeder route in standalone mode |
 | `node_limit_exceeded` | 422 | operations, batch items, events, import |
+| `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
 | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
 | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
@@ -922,7 +932,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_RESIDENCY_COOLDOWN_MS` | Experimental (new in 1.4). Time after a load during which a graph is not evicted, except by a load with no other way to make room; 0 to 3 600 000. Used only with `KNOTREL_DATA_DIR` | `30000` |
 | `KNOTREL_MEMORY_HIGH_WATERMARK` | Experimental (new in 1.4). Percent of the global budget from which inactive `bounded` graphs are evicted in the background, and from which `knotrel_memory_pressure` is 1; `1 <= low < high <= 100` | `90` |
 | `KNOTREL_MEMORY_LOW_WATERMARK` | Experimental (new in 1.4). Percent of the global budget down to which background eviction frees memory | `80` |
-| `KNOTREL_BACKUP_DIR` | **Planned for 1.4.0, not implemented** ([backup and restore](#backup-and-restore-planned-for-140)). Directory where backups are written and from which restores read; outside the data directory. Name, validation and default set by #160 | to be set by #160 |
+| `KNOTREL_BACKUP_DIR` | Experimental (new in 1.4, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md); [backup and restore](#backup-and-restore-experimental-new-in-14)). Directory where backups are written and from which restores read. Needs `KNOTREL_DATA_DIR`; created if missing; startup fails if it cannot be created or resolved, or if it is inside the data directory or contains it. Without it the backup routes answer 409 `backups_disabled` | unset (backups disabled) |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3, in effect from 1.4 with the per-graph routes). Admitted jobs of one tenant over all its graph resources; a job beyond it answers 503 `busy`. The default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3, in effect from 1.4 with the per-graph routes). Running jobs of one tenant over all its graph resources; further admitted jobs wait for a slot. The default graph is exempt. Positive integer | available parallelism |
@@ -1774,30 +1784,90 @@ A refusal never changes data or revision.
 | `memory_budget_exceeded` | 409 | a write's growth bound does not fit in its graph or tenant budget, or the write could grow a graph whose graph or tenant budget is already exceeded; nothing is applied, the revision is unchanged and reads are still served |
 | `graph_load_failed` | 503 | loading the graph from disk failed; it stays unloaded and the next request tries again; other graphs are unaffected |
 
-## Backup and restore (planned for 1.4.0)
+<a id="backup-and-restore-planned-for-140"></a>
 
-**Planned, not implemented.**
-Decision: [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md).
-Routes, request and response members, roles and error codes are settled on
-[#160](https://github.com/knotrel/knotrel/issues/160) and added here and to
-`docs/openapi.yaml` with their implementation.
+## Backup and restore (experimental, new in 1.4)
 
-- **Backup.** On demand, by a principal authorized on the graph, for durable
-  and `external/snapshot` graphs. The backup is written into the server's
-  backup directory and contains everything needed to verify and restore it.
-  Writes continue during the backup; the backup ends at the durable position
-  read when it started.
-- **Restore.** By default into a new graph with a new `GraphId`, owned by the
-  backup's tenant. Recovering the original `GraphId` on a rebuilt node is an
-  explicit request, accepted only if the catalog does not hold that ID.
-  Replacing an existing graph is a separate, explicit request: it keeps the
-  graph's ID, publishes the restored content at a later position (revisions
-  never go back), and leaves the graph unchanged if it fails before then.
-  Routes name backups inside the backup directory and never accept a
-  filesystem path. A corrupt or incompatible backup is refused before anything
-  is written.
-- **No point-in-time recovery.** A backup restores to its end position only;
-  writes acknowledged after it are lost.
+Decision: [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md);
+tracking issue [#160](https://github.com/knotrel/knotrel/issues/160). The
+operator procedure is in [deployment.md](deployment.md#backup-and-restore).
+
+Backups need `KNOTREL_BACKUP_DIR`, a directory outside `KNOTREL_DATA_DIR`;
+without it every backup route answers 409 `backups_disabled`. Restores also
+need `KNOTREL_DATA_DIR`. Every route needs `graph-admin` on the tenant (the
+principal's, or `tenant` for a `tenant-admin`), and a tenant sees and restores
+only its own backups: another tenant's backup answers 404
+`backup_not_found`, like an unknown one. Routes name a backup by its
+identifier inside the backup directory and never accept a filesystem path.
+
+| Route | Result |
+| --- | --- |
+| `POST /v1/graphs/{graph_id}/backups` | 201: writes one backup of the graph, optional body `{"backup_id": "..."}` |
+| `GET /v1/backups?graph_id=&limit=` | The tenant's complete backups, newest first (`limit` 1–1000, default 100; `truncated` when more match) |
+| `GET /v1/backups/{backup_id}` | One backup, from its manifest |
+| `POST /v1/backups/{backup_id}/restore` | 201: a new graph restored from the backup, optional body `{"keep_graph_id": true}` |
+
+**What a backup holds.** One graph at one position, in plain files under
+`<KNOTREL_BACKUP_DIR>/<backup_id>/` with a `MANIFEST` written and synced last:
+a set without a manifest is incomplete, never a backup. The manifest records
+the graph's record, the format version of every file, each file's length and
+SHA-256, the positions and the completion time.
+
+- A **durable** graph (`knotrel/wal`) is backed up as its newest published
+  checkpoint at position C and its log records C+1..E, where E is the
+  durable position read when the backup starts. Writes continue during the
+  backup and are not in it; the log segments it needs are held from deletion
+  until it ends. A graph without a checkpoint gets one first.
+- An **`external/snapshot`** graph is backed up as its newest published
+  snapshot (409 `nothing_to_back_up` without one).
+- Any other graph, the default graph included, answers 409
+  `backup_unsupported`.
+
+One backup at a time per graph (409 `backup_in_progress`); a `backup_id` is
+used once (409 `backup_exists`, default `<graph_id>-<unix milliseconds>`). A
+failed backup removes its partial set and publishes nothing. The response is
+the backup resource with `records` copied and `duration_ms`.
+
+**Backup resource.** `object: "backup"`, `backup_id`, `graph_id`, `tenant`
+(`null` for the local tenant), `kind` (`durable` or `external_snapshot`),
+`engine`, `checkpoint_position` and `end_position` (decimal strings),
+`completed_at` (RFC 3339), `writer_version`, `files` and `size_bytes`.
+
+**Restore.** Into a new graph owned by the backup's tenant:
+
+1. Every file is verified (presence, length, SHA-256, decoding, format
+   versions) before anything is written. A damaged set answers 422
+   `backup_corrupt`, a set without a manifest 409 `backup_incomplete`, a file
+   of a newer format 409 `backup_unsupported_version`; nothing is created.
+2. The graph's files are written under its new identity.
+3. The graph is published in the catalog, the creation's durability point
+   ([ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)),
+   then loaded, and the route answers 201 with the graph resource and a
+   `restore` member: `backup_id`, `end_position`, `records_replayed`,
+   `bytes_read` and `duration_ms`. A crash before the publication leaves an
+   uncatalogued directory, which the next startup removes.
+
+A restored durable graph is exactly at E, with its idempotency window as
+recorded at E, and takes writes from there. A restored snapshot graph resumes
+at the snapshot's source position, reads as `stale` until a feeder lease
+covers it, and is never ready before its feeder's barrier. The restored graph
+has a new `GraphId` and a new record with the backup's engine, name,
+description, environment and metadata; it counts against `KNOTREL_MAX_GRAPHS`
+and the tenant's quota. The backup is never changed.
+
+`keep_graph_id: true` restores under the backup's own `GraphId`, for example
+on a rebuilt node, only if no catalogued graph holds it (409
+`graph_id_taken`, also while the original is being deleted). An
+`Idempotency-Key` works as on `POST /v1/graphs`: restores share the tenant's
+creation keys, and a retry with the same key, backup and `keep_graph_id`
+answers 201 with the same graph.
+
+**Not in this release yet.** Replacing an existing graph in place
+(ADR 0021, decision 6) and the opt-in format upgrade (decision 7) are tracked
+on [#160](https://github.com/knotrel/knotrel/issues/160).
+
+**No point-in-time recovery.** A backup restores to its end position only;
+writes acknowledged after it are lost.
 
 ## Inspection (opt-in)
 

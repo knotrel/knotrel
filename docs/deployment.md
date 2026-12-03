@@ -331,6 +331,59 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
 - **Permissions.** The catalog holds tenant names and metadata, unencrypted:
   protect the directory like the data.
 
+## Backup and restore
+
+Experimental, new in 1.4 ([http-api.md](http-api.md#backup-and-restore-experimental-new-in-14),
+[ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md)). Backs up
+and restores catalogued `durable` and `external/snapshot` graphs of the data
+directory, one graph per backup, while the server keeps serving.
+
+```sh
+mkdir -p /srv/knotrel/backups && sudo chown 10001:10001 /srv/knotrel/backups
+docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
+  -e KNOTREL_DATA_DIR=/data -e KNOTREL_BACKUP_DIR=/backups \
+  -v /srv/knotrel/data:/data -v /srv/knotrel/backups:/backups \
+  --stop-timeout 15 knotrel-server:example
+```
+
+- **Placement.** `KNOTREL_BACKUP_DIR` must not be inside the data directory
+  or contain it (startup fails). Put it on another volume, ideally another
+  disk, and copy finished sets off the host: a backup on the same disk does
+  not survive the disk.
+- **Take a backup.** `POST /v1/graphs/<graph_id>/backups` with the
+  `graph-admin` role, optionally `{"backup_id": "orders-2026-12-03"}`. The
+  201 reports `checkpoint_position`, `end_position` (E) and `completed_at`:
+  the backup holds every write acknowledged up to E. Writes continue meanwhile.
+  One backup per graph at a time.
+- **Copy it off the host.** A set is the directory `<backup_id>/`; its
+  `MANIFEST` is written last, so copy only sets that have one, and copy the
+  whole directory. `GET /v1/backups` lists only complete sets. Copy a set back
+  into `KNOTREL_BACKUP_DIR` under the same name to restore it.
+- **Check what you have.** `GET /v1/backups?graph_id=<graph_id>` lists a
+  graph's backups, newest first, with their positions and times;
+  `knotrel_backup_last_success_timestamp_seconds` alerts on a missed backup.
+- **Restore.** `POST /v1/backups/<backup_id>/restore` creates a new graph from
+  the backup, at E, with a new `GraphId`; the original graph, if still
+  present, is untouched. Clients must be pointed at the new ID. On a rebuilt
+  node, `{"keep_graph_id": true}` restores under the original ID, which is
+  refused while any catalogued graph holds it. Every file is verified before
+  anything is written: a damaged or incomplete set is refused and creates
+  nothing. Send an `Idempotency-Key` so that a retry after a lost response
+  does not restore twice.
+- **After a restore.** A durable graph takes writes at once from E; writes
+  acknowledged after E are lost (no point-in-time recovery). A snapshot graph
+  waits for its feeder: start a feeder session and let it catch up from the
+  snapshot's source position to a barrier before it is ready.
+- **Crash during a restore.** Nothing is published before the catalog is:
+  the next startup removes the partial graph directory, and the restore can
+  be sent again.
+- **Retention.** The server never deletes backups. Remove old sets with the
+  usual file tools; a set being written has no `MANIFEST` yet.
+- **Permissions.** A set holds the graph's data and record (tenant, name,
+  metadata), unencrypted: protect it like the data directory. Each tenant
+  sees and restores only its own backups; a backup copied in from another
+  server keeps the tenant recorded in it.
+
 ## Gateway with TLS and authentication
 
 Knotrel has no TLS or authentication of its own. The supported way to expose

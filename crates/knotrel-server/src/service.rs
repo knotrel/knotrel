@@ -971,6 +971,23 @@ impl GraphState {
         self.durable.is_some()
     }
 
+    /// The log and checkpoint stores of a durable graph, for a backup taken
+    /// off-lock (ADR 0021): the backup reads them without the graph lock.
+    /// `None` for any other graph.
+    pub(crate) fn durable_stores(
+        &self,
+    ) -> Option<(
+        std::sync::Arc<dyn knotrel_storage::wal::LogStore>,
+        std::sync::Arc<dyn knotrel_storage::checkpoint::CheckpointStore + Send + Sync>,
+    )> {
+        self.durable.as_ref().map(|log| {
+            (
+                std::sync::Arc::clone(log.log()),
+                std::sync::Arc::clone(log.checkpoints()),
+            )
+        })
+    }
+
     /// One mutating request on a durable graph, under the exclusive lock and
     /// inside a group commit ([`knotrel_runtime::Job::write_group`]): the
     /// sync and the response follow once the whole group is staged.

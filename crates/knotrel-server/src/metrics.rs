@@ -99,7 +99,11 @@ pub(crate) struct Metrics {
 }
 
 impl Metrics {
-    pub(crate) fn new(service: Service, lifecycle: Lifecycle) -> Arc<Self> {
+    pub(crate) fn new(
+        service: Service,
+        lifecycle: Lifecycle,
+        backups: &crate::backup::Backups,
+    ) -> Arc<Self> {
         let mut registry = Registry::default();
         let requests = Family::<RequestLabels, Counter>::default();
         let durations: DurationFamily =
@@ -117,6 +121,7 @@ impl Metrics {
         if let Some(telemetry) = service.telemetry() {
             telemetry.register(&mut registry);
         }
+        backups.register(&mut registry);
         registry.register_collector(Box::new(HealthCollector { service, lifecycle }));
         Arc::new(Self {
             registry,
