@@ -1061,3 +1061,33 @@ async fn writes_admitted_during_a_replace_complete_before_it() {
     assert_eq!(state_version(&after), end + written_after);
     assert!(end > 1000);
 }
+
+#[tokio::test]
+async fn a_graph_comes_back_after_the_loss_of_its_whole_data_directory() {
+    let dir = TempDir::new("node-loss");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "b").await;
+    drop(app);
+    // The node is gone: only the backup directory survives.
+    std::fs::remove_dir_all(dir.data()).unwrap();
+    let app = server(&dir);
+    assert!(graph_ids(&app).await.is_empty());
+    let restored = post(
+        &app,
+        "/v1/backups/b/restore",
+        Some(json!({"keep_graph_id": true})),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+    assert_eq!(restored.id(), id);
+    let at_e = stats(&app, &id).await;
+    assert_eq!(
+        (at_e["node_count"].clone(), at_e["edge_count"].clone()),
+        (json!(3), json!(1))
+    );
+    assert_eq!(state_version(&at_e), 4);
+    batch(&app, &id, json!([{"op": "add_node", "node": "7"}])).await;
+    drop(app);
+    let app = server(&dir);
+    assert_eq!(stats(&app, &id).await["node_count"], 4);
+}
