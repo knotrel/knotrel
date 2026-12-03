@@ -220,6 +220,10 @@ async fn persistence_is_validated_against_the_mode_and_the_data_directory() {
         assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(reply.code(), "invalid_request");
     }
+    let explicit = json!({"mode": "source_managed", "persistence": "snapshot"});
+    let reply = send(&app, "POST", "/v1/graphs", &[], Some(explicit)).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    assert_eq!(reply.body["persistence"], "snapshot");
     drop(app);
 
     let memory = router_with_config(base());
