@@ -258,7 +258,7 @@ pub(crate) struct GraphCell<S> {
     pub(crate) lifecycle: AtomicU8,
     /// Lock-free mirror of a failure, readable without the lock (readiness).
     /// Once set it is never cleared.
-    failed: AtomicBool,
+    pub(crate) failed: AtomicBool,
     /// See the module documentation.
     pins: AtomicUsize,
     /// Set by the one call that removes the graph.
@@ -290,6 +290,9 @@ pub(crate) struct GraphCell<S> {
     pub(crate) load_failure: parking_lot::Mutex<Option<LoadError>>,
     /// `None` when the runtime has no residency.
     pub(crate) residency_core: Option<Arc<ResidencyCore<S>>>,
+    /// Writes waiting for a group commit ([`Job::write_group`]), in
+    /// admission order; drained by whichever of them takes the lock first.
+    pub(crate) group: parking_lot::Mutex<std::collections::VecDeque<crate::commit::Queued<S>>>,
 }
 
 /// How a cell starts.
@@ -353,7 +356,45 @@ impl<S> GraphCell<S> {
             flight: parking_lot::Mutex::new(None),
             load_failure: parking_lot::Mutex::new(None),
             residency_core,
+            group: parking_lot::Mutex::new(std::collections::VecDeque::new()),
         }
+    }
+
+    /// Reserves a batch's `growth` (ADR 0023 decisions 1, 2 and 4); runs
+    /// under the write lock. `None` when nothing needs reserving.
+    pub(crate) fn reserve_growth(
+        &self,
+        growth: impl FnOnce() -> Growth,
+    ) -> Result<Option<Reservation>, MemoryError> {
+        let Some(core) = self.residency_core.as_ref() else {
+            return Ok(None);
+        };
+        if core.ledger.budgets().is_none() {
+            return Ok(None);
+        }
+        let growth = growth();
+        if !growth.may_grow() {
+            return Ok(None);
+        }
+        let account = self.ledger_account();
+        match core.ledger.exceeded(&account) {
+            Some(BudgetScope::Global) => return Err(MemoryError::Busy),
+            Some(scope) => return Err(MemoryError::BudgetExceeded(scope)),
+            None => {}
+        }
+        if growth.bytes() == 0 {
+            return Ok(None);
+        }
+        core.ledger
+            .try_reserve(&account, growth.bytes())
+            .map(Some)
+            .map_err(residency::memory_error)
+    }
+
+    /// Marks the graph failed; call it under the write lock so no later job
+    /// observes the state (a failed durable commit, ADR 0019 decision 5).
+    pub(crate) fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
     }
 
     /// The lock-free failure flag.
@@ -550,7 +591,7 @@ impl<S> GraphCell<S> {
 }
 
 /// Calls [`LockObserver::lock_released`] when dropped.
-struct ReleaseNotice<'a, O: LockObserver>(&'a O);
+pub(crate) struct ReleaseNotice<'a, O: LockObserver>(pub(crate) &'a O);
 
 impl<O: LockObserver> Drop for ReleaseNotice<'_, O> {
     fn drop(&mut self) {
@@ -559,7 +600,7 @@ impl<O: LockObserver> Drop for ReleaseNotice<'_, O> {
 }
 
 /// Marks the graph failed if dropped while unwinding.
-struct PanicMarker<'a>(&'a AtomicBool);
+pub(crate) struct PanicMarker<'a>(pub(crate) &'a AtomicBool);
 
 impl Drop for PanicMarker<'_> {
     fn drop(&mut self) {
@@ -962,6 +1003,11 @@ impl<S> std::fmt::Debug for Job<S> {
 }
 
 impl<S> Job<S> {
+    /// The graph this job runs on.
+    pub(crate) fn cell(&self) -> &Arc<GraphCell<S>> {
+        self.admitted.pin.cell()
+    }
+
     /// Runs `work` under the exclusive graph lock. Blocking: run it on a
     /// worker thread, not on an async executor thread.
     ///
@@ -1060,31 +1106,7 @@ impl<S> Job<S> {
         work: impl FnOnce(&mut S) -> R,
     ) -> Result<R, WriteError> {
         let cell = self.admitted.pin.cell();
-        let reserve = |state: &S| -> Result<Option<Reservation>, MemoryError> {
-            let Some(core) = cell.residency_core.as_ref() else {
-                return Ok(None);
-            };
-            if core.ledger.budgets().is_none() {
-                return Ok(None);
-            }
-            let growth = growth(state);
-            if !growth.may_grow() {
-                return Ok(None);
-            }
-            let account = cell.ledger_account();
-            match core.ledger.exceeded(&account) {
-                Some(BudgetScope::Global) => return Err(MemoryError::Busy),
-                Some(scope) => return Err(MemoryError::BudgetExceeded(scope)),
-                None => {}
-            }
-            if growth.bytes() == 0 {
-                return Ok(None);
-            }
-            core.ledger
-                .try_reserve(&account, growth.bytes())
-                .map(Some)
-                .map_err(residency::memory_error)
-        };
+        let reserve = |state: &S| cell.reserve_growth(|| growth(state));
         match cell.run_write_reserving(observer, reserve, work) {
             Ok(Ok(result)) => Ok(result),
             Ok(Err(error)) => Err(WriteError::Memory(error)),

@@ -852,6 +852,7 @@ internal     knotrel_runtime::GraphSync::fields_mut_for_test
 experimental knotrel_runtime::GraphSync::generation
 experimental knotrel_runtime::GraphSync::heartbeat
 experimental knotrel_runtime::GraphSync::increment_version
+experimental knotrel_runtime::GraphSync::restore_version
 experimental knotrel_runtime::GraphSync::is_fenced_epoch
 experimental knotrel_runtime::GraphSync::last_expired_epoch
 experimental knotrel_runtime::GraphSync::lease_deadline
@@ -1215,6 +1216,7 @@ experimental knotrel_runtime::StateVersion::zero
 experimental impl core::clone::Clone for knotrel_runtime::StateVersion
 experimental impl core::cmp::Eq for knotrel_runtime::StateVersion
 experimental impl core::cmp::PartialEq for knotrel_runtime::StateVersion
+experimental impl core::convert::From<u64> for knotrel_runtime::StateVersion
 experimental impl core::default::Default for knotrel_runtime::StateVersion
 experimental impl core::fmt::Debug for knotrel_runtime::StateVersion
 experimental impl core::fmt::Display for knotrel_runtime::StateVersion
@@ -3738,6 +3740,210 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Grap
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::KindError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Persistence
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::StartupReport
+experimental knotrel_runtime::CheckpointError
+experimental knotrel_runtime::CheckpointError::Mismatch
+experimental knotrel_runtime::CheckpointError::Mismatch::0
+experimental knotrel_runtime::CheckpointError::Store
+experimental knotrel_runtime::CheckpointError::Store::0
+experimental impl core::clone::Clone for knotrel_runtime::CheckpointError
+experimental impl core::cmp::Eq for knotrel_runtime::CheckpointError
+experimental impl core::cmp::PartialEq for knotrel_runtime::CheckpointError
+experimental impl core::error::Error for knotrel_runtime::CheckpointError
+experimental impl core::fmt::Debug for knotrel_runtime::CheckpointError
+experimental impl core::fmt::Display for knotrel_runtime::CheckpointError
+internal     impl core::marker::Freeze for knotrel_runtime::CheckpointError
+experimental impl core::marker::Send for knotrel_runtime::CheckpointError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::CheckpointError
+experimental impl core::marker::Sync for knotrel_runtime::CheckpointError
+experimental impl core::marker::Unpin for knotrel_runtime::CheckpointError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CheckpointError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CheckpointError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CheckpointError
+experimental knotrel_runtime::CheckpointReport
+experimental knotrel_runtime::CheckpointReport::position
+experimental knotrel_runtime::CheckpointReport::published
+experimental knotrel_runtime::CheckpointReport::removed_segments
+experimental knotrel_runtime::CheckpointReport::retention_error
+experimental knotrel_runtime::CheckpointReport::window_keys
+experimental impl core::clone::Clone for knotrel_runtime::CheckpointReport
+experimental impl core::cmp::Eq for knotrel_runtime::CheckpointReport
+experimental impl core::cmp::PartialEq for knotrel_runtime::CheckpointReport
+experimental impl core::fmt::Debug for knotrel_runtime::CheckpointReport
+internal     impl core::marker::Freeze for knotrel_runtime::CheckpointReport
+experimental impl core::marker::Send for knotrel_runtime::CheckpointReport
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::CheckpointReport
+experimental impl core::marker::Sync for knotrel_runtime::CheckpointReport
+experimental impl core::marker::Unpin for knotrel_runtime::CheckpointReport
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CheckpointReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CheckpointReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CheckpointReport
+experimental knotrel_runtime::CheckpointTicket
+experimental knotrel_runtime::CheckpointTicket::graph_id
+experimental knotrel_runtime::CheckpointTicket::position
+experimental knotrel_runtime::CheckpointTicket::publish
+experimental knotrel_runtime::CheckpointTicket::publish_source
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CheckpointTicket
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CheckpointTicket
+experimental impl core::fmt::Debug for knotrel_runtime::CheckpointTicket
+internal     impl core::marker::Freeze for knotrel_runtime::CheckpointTicket
+experimental impl core::marker::Send for knotrel_runtime::CheckpointTicket
+experimental impl core::marker::Sync for knotrel_runtime::CheckpointTicket
+experimental impl core::marker::Unpin for knotrel_runtime::CheckpointTicket
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CheckpointTicket
+experimental impl core::ops::drop::Drop for knotrel_runtime::CheckpointTicket
+experimental knotrel_runtime::DurabilityError
+experimental knotrel_runtime::DurabilityError::cause
+experimental impl core::clone::Clone for knotrel_runtime::DurabilityError
+experimental impl core::cmp::Eq for knotrel_runtime::DurabilityError
+experimental impl core::cmp::PartialEq for knotrel_runtime::DurabilityError
+experimental impl core::error::Error for knotrel_runtime::DurabilityError
+experimental impl core::fmt::Debug for knotrel_runtime::DurabilityError
+experimental impl core::fmt::Display for knotrel_runtime::DurabilityError
+internal     impl core::marker::Freeze for knotrel_runtime::DurabilityError
+experimental impl core::marker::Send for knotrel_runtime::DurabilityError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::DurabilityError
+experimental impl core::marker::Sync for knotrel_runtime::DurabilityError
+experimental impl core::marker::Unpin for knotrel_runtime::DurabilityError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::DurabilityError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurabilityError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurabilityError
+experimental knotrel_runtime::DurableLog
+experimental knotrel_runtime::DurableLog::begin_checkpoint
+experimental knotrel_runtime::DurableLog::bytes_since_checkpoint
+experimental knotrel_runtime::DurableLog::checkpoint_due
+experimental knotrel_runtime::DurableLog::failure
+experimental knotrel_runtime::DurableLog::graph_id
+experimental knotrel_runtime::DurableLog::is_failed
+experimental knotrel_runtime::DurableLog::log
+experimental knotrel_runtime::DurableLog::lookup
+experimental knotrel_runtime::DurableLog::options
+experimental knotrel_runtime::DurableLog::position
+experimental knotrel_runtime::DurableLog::stage
+experimental knotrel_runtime::DurableLog::sync
+experimental knotrel_runtime::DurableLog::window
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableLog
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableLog
+experimental impl core::fmt::Debug for knotrel_runtime::DurableLog
+internal     impl core::marker::Freeze for knotrel_runtime::DurableLog
+experimental impl core::marker::Send for knotrel_runtime::DurableLog
+experimental impl core::marker::Sync for knotrel_runtime::DurableLog
+experimental impl core::marker::Unpin for knotrel_runtime::DurableLog
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::DurableLog
+experimental impl knotrel_runtime::GroupCommit for knotrel_runtime::DurableLog
+experimental knotrel_runtime::DurableOptions
+experimental knotrel_runtime::DurableOptions::checkpoint_bytes
+experimental knotrel_runtime::DurableOptions::window_keys
+experimental impl core::clone::Clone for knotrel_runtime::DurableOptions
+internal     impl core::clone::TrivialClone for knotrel_runtime::DurableOptions
+experimental impl core::cmp::Eq for knotrel_runtime::DurableOptions
+experimental impl core::cmp::PartialEq for knotrel_runtime::DurableOptions
+experimental impl core::default::Default for knotrel_runtime::DurableOptions
+experimental impl core::fmt::Debug for knotrel_runtime::DurableOptions
+experimental impl core::marker::Copy for knotrel_runtime::DurableOptions
+internal     impl core::marker::Freeze for knotrel_runtime::DurableOptions
+experimental impl core::marker::Send for knotrel_runtime::DurableOptions
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::DurableOptions
+experimental impl core::marker::Sync for knotrel_runtime::DurableOptions
+experimental impl core::marker::Unpin for knotrel_runtime::DurableOptions
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::DurableOptions
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableOptions
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableOptions
+experimental knotrel_runtime::DurableStores
+experimental knotrel_runtime::DurableStores::checkpoints
+experimental knotrel_runtime::DurableStores::graph_id
+experimental knotrel_runtime::DurableStores::log
+experimental knotrel_runtime::DurableStores::options
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableStores
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableStores
+experimental impl core::clone::Clone for knotrel_runtime::DurableStores
+experimental impl core::fmt::Debug for knotrel_runtime::DurableStores
+internal     impl core::marker::Freeze for knotrel_runtime::DurableStores
+experimental impl core::marker::Send for knotrel_runtime::DurableStores
+experimental impl core::marker::Sync for knotrel_runtime::DurableStores
+experimental impl core::marker::Unpin for knotrel_runtime::DurableStores
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::DurableStores
+experimental knotrel_runtime::GroupCommit
+experimental knotrel_runtime::GroupCommit::Error
+experimental knotrel_runtime::GroupCommit::commit
+experimental knotrel_runtime::GroupWriteError
+experimental knotrel_runtime::GroupWriteError::Commit
+experimental knotrel_runtime::GroupWriteError::Commit::0
+experimental knotrel_runtime::GroupWriteError::Memory
+experimental knotrel_runtime::GroupWriteError::Memory::0
+experimental knotrel_runtime::GroupWriteError::Unavailable
+experimental impl core::clone::Clone for knotrel_runtime::GroupWriteError<E>
+experimental impl core::cmp::Eq for knotrel_runtime::GroupWriteError<E>
+experimental impl core::cmp::PartialEq for knotrel_runtime::GroupWriteError<E>
+experimental impl core::error::Error for knotrel_runtime::GroupWriteError<E>
+experimental impl core::fmt::Debug for knotrel_runtime::GroupWriteError<E>
+experimental impl core::fmt::Display for knotrel_runtime::GroupWriteError<E>
+internal     impl core::marker::Freeze for knotrel_runtime::GroupWriteError<E>
+experimental impl core::marker::Send for knotrel_runtime::GroupWriteError<E>
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::GroupWriteError<E>
+experimental impl core::marker::Sync for knotrel_runtime::GroupWriteError<E>
+experimental impl core::marker::Unpin for knotrel_runtime::GroupWriteError<E>
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GroupWriteError<E>
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GroupWriteError<E>
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GroupWriteError<E>
+experimental knotrel_runtime::Job::write_group
+experimental knotrel_runtime::Recovered
+experimental knotrel_runtime::Recovered::log
+experimental knotrel_runtime::Recovered::report
+experimental knotrel_runtime::Recovered::state
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Recovered<S>
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Recovered<S>
+experimental impl core::fmt::Debug for knotrel_runtime::Recovered<S>
+internal     impl core::marker::Freeze for knotrel_runtime::Recovered<S>
+experimental impl core::marker::Send for knotrel_runtime::Recovered<S>
+experimental impl core::marker::Sync for knotrel_runtime::Recovered<S>
+experimental impl core::marker::Unpin for knotrel_runtime::Recovered<S>
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Recovered<S>
+experimental knotrel_runtime::RecoveryError
+experimental knotrel_runtime::RecoveryError::Checkpoints
+experimental knotrel_runtime::RecoveryError::Checkpoints::0
+experimental knotrel_runtime::RecoveryError::Gap
+experimental knotrel_runtime::RecoveryError::Gap::durable
+experimental knotrel_runtime::RecoveryError::Gap::first
+experimental knotrel_runtime::RecoveryError::Gap::needed
+experimental knotrel_runtime::RecoveryError::Log
+experimental knotrel_runtime::RecoveryError::Log::0
+experimental knotrel_runtime::RecoveryError::Replay
+experimental knotrel_runtime::RecoveryError::Replay::position
+experimental knotrel_runtime::RecoveryError::Replay::reason
+experimental knotrel_runtime::RecoveryError::Restore
+experimental knotrel_runtime::RecoveryError::Restore::0
+experimental impl core::clone::Clone for knotrel_runtime::RecoveryError
+experimental impl core::cmp::Eq for knotrel_runtime::RecoveryError
+experimental impl core::cmp::PartialEq for knotrel_runtime::RecoveryError
+experimental impl core::error::Error for knotrel_runtime::RecoveryError
+experimental impl core::fmt::Debug for knotrel_runtime::RecoveryError
+experimental impl core::fmt::Display for knotrel_runtime::RecoveryError
+internal     impl core::marker::Freeze for knotrel_runtime::RecoveryError
+experimental impl core::marker::Send for knotrel_runtime::RecoveryError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::RecoveryError
+experimental impl core::marker::Sync for knotrel_runtime::RecoveryError
+experimental impl core::marker::Unpin for knotrel_runtime::RecoveryError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RecoveryError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecoveryError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecoveryError
+experimental knotrel_runtime::RecoveryReport
+experimental knotrel_runtime::RecoveryReport::checkpoint
+experimental knotrel_runtime::RecoveryReport::position
+experimental knotrel_runtime::RecoveryReport::replayed
+experimental knotrel_runtime::RecoveryReport::skipped_checkpoints
+experimental impl core::clone::Clone for knotrel_runtime::RecoveryReport
+experimental impl core::cmp::Eq for knotrel_runtime::RecoveryReport
+experimental impl core::cmp::PartialEq for knotrel_runtime::RecoveryReport
+experimental impl core::fmt::Debug for knotrel_runtime::RecoveryReport
+internal     impl core::marker::Freeze for knotrel_runtime::RecoveryReport
+experimental impl core::marker::Send for knotrel_runtime::RecoveryReport
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::RecoveryReport
+experimental impl core::marker::Sync for knotrel_runtime::RecoveryReport
+experimental impl core::marker::Unpin for knotrel_runtime::RecoveryReport
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RecoveryReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecoveryReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecoveryReport
+experimental knotrel_runtime::recover
 # knotrel-core memory accounting (Experimental, new in 1.4, ADR 0023, #159)
 experimental knotrel_core::BatchOp
 experimental knotrel_core::BatchOp::AddNode
