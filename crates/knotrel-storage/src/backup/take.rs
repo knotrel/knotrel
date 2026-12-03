@@ -499,7 +499,7 @@ impl OutFile {
         BackupError::io(op, &kept.unwrap_or_else(|| io::ErrorKind::Other.into()))
     }
 
-    /// Keeps `error` for [`take_error`](Self::take_error) and returns a copy
+    /// Keeps `error` for [`store_error`](Self::store_error) and returns a copy
     /// of it.
     fn keep(&mut self, error: io::Error) -> io::Error {
         let copy = io::Error::new(error.kind(), error.to_string());
