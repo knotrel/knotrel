@@ -3520,7 +3520,7 @@ impl Service {
             .await
     }
 
-    /// [`Service::run_read_in`] on `target`.
+    /// Runs `work` on a read worker for `target`'s state.
     ///
     /// With `limited` (all-query requests) and the B2 limiter configured,
     /// the admitted request awaits a limiter slot before its worker starts
