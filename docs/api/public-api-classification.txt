@@ -852,6 +852,7 @@ internal     knotrel_runtime::GraphSync::fields_mut_for_test
 experimental knotrel_runtime::GraphSync::generation
 experimental knotrel_runtime::GraphSync::heartbeat
 experimental knotrel_runtime::GraphSync::increment_version
+experimental knotrel_runtime::GraphSync::restore_version
 experimental knotrel_runtime::GraphSync::is_fenced_epoch
 experimental knotrel_runtime::GraphSync::last_expired_epoch
 experimental knotrel_runtime::GraphSync::lease_deadline
@@ -1215,6 +1216,7 @@ experimental knotrel_runtime::StateVersion::zero
 experimental impl core::clone::Clone for knotrel_runtime::StateVersion
 experimental impl core::cmp::Eq for knotrel_runtime::StateVersion
 experimental impl core::cmp::PartialEq for knotrel_runtime::StateVersion
+experimental impl core::convert::From<u64> for knotrel_runtime::StateVersion
 experimental impl core::default::Default for knotrel_runtime::StateVersion
 experimental impl core::fmt::Debug for knotrel_runtime::StateVersion
 experimental impl core::fmt::Display for knotrel_runtime::StateVersion

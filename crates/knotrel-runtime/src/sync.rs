@@ -217,6 +217,26 @@ impl StateVersion {
     }
 }
 
+impl From<u64> for StateVersion {
+    /// The version `value`, for example a durable graph's commit position.
+    ///
+    /// ```
+    /// use knotrel_runtime::StateVersion;
+    /// assert_eq!(StateVersion::from(1207).to_string(), "1207");
+    /// assert!(StateVersion::from(0).is_zero());
+    /// ```
+    fn from(mut value: u64) -> Self {
+        let mut digits = Vec::new();
+        loop {
+            digits.push((value % 10) as u8);
+            value /= 10;
+            if value == 0 {
+                return Self { digits };
+            }
+        }
+    }
+}
+
 impl Default for StateVersion {
     fn default() -> Self {
         Self::zero()
@@ -808,6 +828,22 @@ impl GraphSync {
     /// Adds one effective mutation to the state version.
     pub fn increment_version(&mut self) {
         self.fields.version.increment();
+    }
+
+    /// Sets the state version of a durable graph recovered at a commit
+    /// position: the commit position of a `knotrel/wal` graph is its state
+    /// version (integration specification, section 2.2). Call it only while
+    /// building the recovered state, before the graph serves.
+    ///
+    /// ```
+    /// use knotrel_runtime::{GraphSync, StateVersion};
+    /// let mut sync = GraphSync::new(4);
+    /// sync.restore_version(StateVersion::from(41));
+    /// sync.increment_version();
+    /// assert_eq!(sync.version().to_string(), "42");
+    /// ```
+    pub fn restore_version(&mut self, version: StateVersion) {
+        self.fields.version = version;
     }
 
     /// Commits the next event: it becomes the applied delivery sequence and

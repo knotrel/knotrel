@@ -853,6 +853,7 @@ pub fn knotrel_runtime::GraphSync::mark_synchronized(&mut self) -> bool
 pub fn knotrel_runtime::GraphSync::new(dedup_capacity: usize) -> Self
 pub fn knotrel_runtime::GraphSync::next_readiness_word(&mut self, origin: std::time::Instant) -> u64
 pub fn knotrel_runtime::GraphSync::register_session(&mut self, session_id: &str, epoch: u64, lease_duration: core::time::Duration, now: std::time::Instant) -> core::result::Result<(), knotrel_runtime::SessionError>
+pub fn knotrel_runtime::GraphSync::restore_version(&mut self, version: knotrel_runtime::StateVersion)
 pub fn knotrel_runtime::GraphSync::set_status(&mut self, status: knotrel_runtime::SyncStatus)
 pub fn knotrel_runtime::GraphSync::source_epoch(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::GraphSync::source_id(&self) -> core::option::Option<&str>
@@ -1549,6 +1550,7 @@ pub struct knotrel_runtime::StateVersion { /* private fields */ }
 impl core::clone::Clone for knotrel_runtime::StateVersion
 impl core::cmp::Eq for knotrel_runtime::StateVersion
 impl core::cmp::PartialEq for knotrel_runtime::StateVersion
+impl core::convert::From<u64> for knotrel_runtime::StateVersion
 impl core::default::Default for knotrel_runtime::StateVersion
 impl core::fmt::Debug for knotrel_runtime::StateVersion
 impl core::fmt::Display for knotrel_runtime::StateVersion
