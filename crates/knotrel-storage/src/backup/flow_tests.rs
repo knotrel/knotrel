@@ -1191,3 +1191,236 @@ fn every_read_fault_is_an_io_error() {
     }
     assert!(fired > 4, "only {fired} faults");
 }
+
+/// Reads a durable graph's files back: the newest checkpoint (with the
+/// graph ID it must carry) and every record of the log after it.
+fn read_graph(
+    checkpoints: &LocalStore,
+    log: &dyn LogStore,
+    graph_id: &str,
+) -> (
+    CheckpointInfo,
+    LogicalImage,
+    IdempotencyWindow,
+    Vec<LogRecord>,
+) {
+    let info = checkpoints.checkpoints().unwrap().remove(0);
+    let mut collector = ImageCollector::new();
+    let window = checkpoints
+        .restore_checkpoint(&info, graph_id, &mut collector)
+        .unwrap();
+    let mut records = Vec::new();
+    log.read_from(info.position, &mut |record| {
+        records.push(record);
+        Ok(())
+    })
+    .unwrap();
+    (info, collector.into_image().unwrap(), window, records)
+}
+
+fn target(graph_id: &str, shift: u64) -> RestoreTarget<'_> {
+    RestoreTarget {
+        graph_id,
+        tenant_id: Some("acme"),
+        position_shift: shift,
+        generation: None,
+    }
+}
+
+#[test]
+fn a_durable_backup_materializes_under_a_new_identity() {
+    let graph = durable_graph(5, 12);
+    let root = temp();
+    let report = take_durable_backup(
+        &root.0,
+        &request("b-1", durable_record()),
+        &graph.checkpoints,
+        &graph.log,
+    )
+    .unwrap();
+    let out = temp();
+    let checkpoints =
+        LocalStore::open(out.0.join("snapshots"), LocalStoreOptions::default()).unwrap();
+    let log = MemoryLogStore::new("g_new", checkpoint_base(&report.manifest, 0).unwrap(), 3);
+    let restored = materialize_durable_backup(
+        &report.dir,
+        &ImageLimits::default(),
+        &target("g_new", 0),
+        &checkpoints,
+        &log,
+    )
+    .unwrap();
+    assert_eq!(
+        (restored.checkpoint_position, restored.end_position),
+        (5, 12)
+    );
+    assert_eq!(restored.records, 7);
+    assert_eq!(restored.bytes_read, 2 * report.bytes_written);
+    assert_eq!(log.durable_position(), p(12));
+
+    let (info, image, window, records) = read_graph(&checkpoints, &log, "g_new");
+    assert_eq!(info.position, p(5));
+    assert_eq!(image.nodes(), graph.image.nodes());
+    assert_eq!(image.edges(), graph.image.edges());
+    assert_eq!(image.header().identity.graph_id, "g_new");
+    assert_eq!(image.header().identity.store_key, b"g_new");
+    assert_eq!(image.header().progress.revision, "5");
+    assert_eq!(window, window_at(5));
+    assert_eq!(records, graph.records[5..12]);
+    // The old identity is refused by the new checkpoint.
+    let mut sink = ImageCollector::new();
+    assert!(matches!(
+        checkpoints.restore_checkpoint(&info, GRAPH, &mut sink),
+        Err(StoreError::GraphMismatch { .. })
+    ));
+}
+
+#[test]
+fn a_shifted_materialization_moves_every_position_and_nothing_else() {
+    let graph = durable_graph(5, 12);
+    let root = temp();
+    let report = take_durable_backup(
+        &root.0,
+        &request("b-1", durable_record()),
+        &graph.checkpoints,
+        &graph.log,
+    )
+    .unwrap();
+    let out = temp();
+    let checkpoints = LocalStore::open(&out.0, LocalStoreOptions::default()).unwrap();
+    // A replace of a graph at position 40: every position after 40.
+    let shift = 40 + 1 - 5;
+    let log = MemoryLogStore::new(GRAPH, checkpoint_base(&report.manifest, shift).unwrap(), 3);
+    let restored = materialize_durable_backup(
+        &report.dir,
+        &ImageLimits::default(),
+        &target(GRAPH, shift),
+        &checkpoints,
+        &log,
+    )
+    .unwrap();
+    assert_eq!(
+        (restored.checkpoint_position, restored.end_position),
+        (41, 48)
+    );
+    let (info, image, window, records) = read_graph(&checkpoints, &log, GRAPH);
+    assert_eq!(info.position, p(41));
+    assert_eq!(image.header().progress.revision, "41");
+    assert_eq!(
+        window.iter().map(|e| e.position).collect::<Vec<_>>(),
+        [p(41)]
+    );
+    let expected: Vec<LogRecord> = graph.records[5..12]
+        .iter()
+        .map(|r| LogRecord {
+            before: p(r.before.get() + shift),
+            after: p(r.after.get() + shift),
+            ..r.clone()
+        })
+        .collect();
+    assert_eq!(records, expected);
+}
+
+#[test]
+fn materialization_refuses_before_writing_anything() {
+    let graph = durable_graph(5, 12);
+    let root = temp();
+    let report = take_durable_backup(
+        &root.0,
+        &request("b-1", durable_record()),
+        &graph.checkpoints,
+        &graph.log,
+    )
+    .unwrap();
+    let out = temp();
+    let checkpoints = LocalStore::open(&out.0, LocalStoreOptions::default()).unwrap();
+    let limits = ImageLimits::default();
+
+    // A log that does not start at the checkpoint, and an overflowing shift.
+    let wrong = MemoryLogStore::new("g_new", p(0), 3);
+    assert!(matches!(
+        materialize_durable_backup(
+            &report.dir,
+            &limits,
+            &target("g_new", 0),
+            &checkpoints,
+            &wrong
+        ),
+        Err(BackupError::InvalidManifest(_))
+    ));
+    assert!(matches!(
+        materialize_durable_backup(
+            &report.dir,
+            &limits,
+            &target("g_new", u64::MAX),
+            &checkpoints,
+            &wrong
+        ),
+        Err(BackupError::InvalidManifest(_))
+    ));
+
+    // A truncated segment: refused by verification, before any write.
+    let segment = report.dir.join(&report.manifest.files[2].path);
+    let bytes = fs::read(&segment).unwrap();
+    fs::write(&segment, &bytes[..bytes.len() - 3]).unwrap();
+    let log = MemoryLogStore::new("g_new", p(5), 3);
+    assert!(matches!(
+        materialize_durable_backup(
+            &report.dir,
+            &limits,
+            &target("g_new", 0),
+            &checkpoints,
+            &log
+        ),
+        Err(BackupError::LengthMismatch { .. })
+    ));
+    assert_eq!(log.appended_position(), p(5));
+    assert!(checkpoints.checkpoints().unwrap().is_empty());
+
+    // The wrong kind of backup.
+    let (_dir, store, _) = snapshot_store("42");
+    let snap = take_snapshot_backup(&root.0, &request("s-1", snapshot_record()), &store).unwrap();
+    assert!(matches!(
+        materialize_durable_backup(&snap.dir, &limits, &target("g_new", 0), &checkpoints, &log),
+        Err(BackupError::InvalidManifest(_))
+    ));
+    fs::write(&segment, &bytes).unwrap();
+    let snapshots = LocalStore::open(out.0.join("s"), LocalStoreOptions::default()).unwrap();
+    assert!(matches!(
+        materialize_snapshot_backup(&report.dir, &limits, &target("g_new", 0), &snapshots),
+        Err(BackupError::InvalidManifest(_))
+    ));
+    assert!(snapshots.latest().unwrap().is_none());
+}
+
+#[test]
+fn a_snapshot_backup_materializes_with_its_source_position() {
+    let (_dir, store, image) = snapshot_store("42");
+    let root = temp();
+    let report = take_snapshot_backup(&root.0, &request("s-1", snapshot_record()), &store).unwrap();
+    let out = temp();
+    let snapshots = LocalStore::open(&out.0, LocalStoreOptions::default()).unwrap();
+    let mut with_generation = target("g_new", 0);
+    with_generation.generation = Some(9);
+    let restored = materialize_snapshot_backup(
+        &report.dir,
+        &ImageLimits::default(),
+        &with_generation,
+        &snapshots,
+    )
+    .unwrap();
+    assert_eq!((restored.end_position, restored.records), (42, 0));
+    let latest = snapshots.latest().unwrap().unwrap();
+    let mut collector = ImageCollector::new();
+    snapshots.restore(latest.id, &mut collector).unwrap();
+    let restored_image = collector.into_image().unwrap();
+    assert_eq!(restored_image.nodes(), image.nodes());
+    assert_eq!(restored_image.header().identity.graph_id, "g_new");
+    assert_eq!(
+        restored_image.header().progress,
+        SourceProgress {
+            generation: 9,
+            ..progress("42")
+        }
+    );
+}

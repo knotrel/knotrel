@@ -799,3 +799,123 @@ fn the_default_graph_is_never_registered_from_the_catalog() {
         Err(CreateError::IdTaken)
     ));
 }
+
+/// Writes `marker` into `<dir>/wal/marker`.
+fn mark(dir: &Path, marker: &str) {
+    std::fs::create_dir_all(dir.join("wal")).unwrap();
+    std::fs::write(dir.join("wal").join("marker"), marker).unwrap();
+}
+
+fn marker(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("wal").join("marker")).unwrap()
+}
+
+#[test]
+fn a_replace_swap_publishes_the_staged_files() {
+    let dir = TempDir::new("replace-swap");
+    let (catalog, _) = open(dir.path());
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    let id = create(&runtime, &catalog, &acme(), "g", None).unwrap().id;
+    let layout = catalog.layout().clone();
+    mark(&layout.graph(&id).dir, "old");
+
+    // Nothing staged: refused, the graph's files untouched.
+    assert_eq!(
+        layout.swap_replacement(&id).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(marker(&layout.graph(&id).dir), "old");
+
+    let staged = layout.replace_staging(&id);
+    assert_eq!(
+        staged.dir,
+        layout.graphs_dir().join(format!("{}.replace", id.as_str()))
+    );
+    assert_eq!(staged.wal, staged.dir.join("wal"));
+    mark(&staged.dir, "new");
+    layout.swap_replacement(&id).unwrap();
+    assert_eq!(marker(&layout.graph(&id).dir), "new");
+    assert!(!staged.dir.exists());
+    assert!(
+        !layout
+            .graphs_dir()
+            .join(format!("{}.replaced", id.as_str()))
+            .exists()
+    );
+
+    // A restart keeps the published replace.
+    drop(catalog);
+    let (_catalog, report) = open(dir.path());
+    assert_eq!(marker(&layout.graph(&id).dir), "new");
+    assert!(report.rolled_back_replacements.is_empty());
+    assert!(report.removed_replace_leftovers.is_empty());
+}
+
+#[test]
+fn an_interrupted_replace_is_rolled_back_or_cleaned_at_startup() {
+    let dir = TempDir::new("replace-crash");
+    let (catalog, _) = open(dir.path());
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    let crashed_between = create(&runtime, &catalog, &acme(), "g", None).unwrap().id;
+    let crashed_staging = create(&runtime, &catalog, &acme(), "g", None).unwrap().id;
+    let crashed_after = create(&runtime, &catalog, &acme(), "g", None).unwrap().id;
+    let layout = catalog.layout().clone();
+    let graphs = layout.graphs_dir();
+    drop(catalog);
+
+    // Crash between the two renames: the graph's directory is missing.
+    mark(
+        &graphs.join(format!("{}.replaced", crashed_between.as_str())),
+        "old",
+    );
+    std::fs::remove_dir_all(layout.graph(&crashed_between).dir).unwrap();
+    mark(&layout.replace_staging(&crashed_between).dir, "new");
+    // Crash while staging: only a staging directory.
+    mark(&layout.graph(&crashed_staging).dir, "old");
+    mark(&layout.replace_staging(&crashed_staging).dir, "partial");
+    // Crash after the publication point: the previous files remain.
+    mark(&layout.graph(&crashed_after).dir, "new");
+    mark(
+        &graphs.join(format!("{}.replaced", crashed_after.as_str())),
+        "old",
+    );
+    // Not a graph identifier: left alone.
+    mark(&graphs.join("notes.replace"), "keep");
+
+    let (_catalog, report) = open(dir.path());
+    assert_eq!(
+        report.rolled_back_replacements,
+        [crashed_between.as_str().to_owned()]
+    );
+    assert_eq!(marker(&layout.graph(&crashed_between).dir), "old");
+    assert_eq!(marker(&layout.graph(&crashed_staging).dir), "old");
+    assert_eq!(marker(&layout.graph(&crashed_after).dir), "new");
+    assert_eq!(report.removed_replace_leftovers.len(), 3);
+    for id in [&crashed_between, &crashed_staging, &crashed_after] {
+        assert!(!layout.replace_staging(id).dir.exists());
+        assert!(!graphs.join(format!("{}.replaced", id.as_str())).exists());
+    }
+    assert_eq!(marker(&graphs.join("notes.replace")), "keep");
+    assert_eq!(report.graphs.len(), 3);
+}
+
+#[test]
+fn a_rolled_back_replace_of_a_deleted_graph_is_removed_as_an_orphan() {
+    let dir = TempDir::new("replace-deleted");
+    let (catalog, _) = open(dir.path());
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    let id = create(&runtime, &catalog, &acme(), "g", None).unwrap().id;
+    catalog.transaction().publish_deleting(&id).unwrap();
+    let layout = catalog.layout().clone();
+    drop(catalog);
+    let replaced = layout
+        .graphs_dir()
+        .join(format!("{}.replaced", id.as_str()));
+    std::fs::rename(layout.graph(&id).dir, &replaced).unwrap();
+
+    let (_catalog, report) = open(dir.path());
+    assert_eq!(report.finished_deletions, [id.as_str().to_owned()]);
+    assert!(!replaced.exists());
+    assert!(!layout.graph(&id).dir.exists());
+    assert!(report.graphs.is_empty());
+}

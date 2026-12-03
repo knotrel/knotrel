@@ -51,6 +51,11 @@ use parking_lot::{Mutex, MutexGuard};
 use crate::{GraphId, GraphRecord, RecordPatch, Residency, TenantId};
 
 /// Name of the directory that holds one directory per graph.
+/// Suffix of the staging directory of a replace, `graphs/<graph_id>.replace`.
+const REPLACE_SUFFIX: &str = ".replace";
+/// Suffix of a replaced graph's previous files during a swap,
+/// `graphs/<graph_id>.replaced`.
+const REPLACED_SUFFIX: &str = ".replaced";
 const GRAPHS_DIR: &str = "graphs";
 /// Name of a graph's snapshot (and checkpoint) directory.
 const SNAPSHOTS_DIR: &str = "snapshots";
@@ -277,6 +282,130 @@ impl DataLayout {
             wal: dir.join(WAL_DIR),
             dir,
         }
+    }
+}
+
+impl DataLayout {
+    /// The staging directories of a replace of graph `id` from a backup
+    /// (ADR 0021, decision 6): `graphs/<graph_id>.replace/`, with the same
+    /// `snapshots/` and `wal/` subdirectories as the graph's own. A replace
+    /// writes the complete restored files there, then publishes them with
+    /// [`Self::swap_replacement`].
+    pub fn replace_staging(&self, id: &GraphId) -> GraphDirs {
+        let dir = self
+            .graphs_dir()
+            .join(format!("{}{REPLACE_SUFFIX}", id.as_str()));
+        GraphDirs {
+            snapshots: dir.join(SNAPSHOTS_DIR),
+            wal: dir.join(WAL_DIR),
+            dir,
+        }
+    }
+
+    /// `graphs/<graph_id>.replaced/`: where a replace moves the graph's
+    /// previous files during [`Self::swap_replacement`].
+    fn replaced_dir(&self, id: &str) -> PathBuf {
+        self.graphs_dir().join(format!("{id}{REPLACED_SUFFIX}"))
+    }
+
+    /// Publishes the staged replace of graph `id`
+    /// ([`Self::replace_staging`], complete and synced) in place of its
+    /// files. Blocking. Close every file of the graph first: no store of
+    /// the graph may stay open across the swap.
+    ///
+    /// 1. `graphs/<id>/` is renamed to `graphs/<id>.replaced/`, and
+    ///    `graphs/` is synced;
+    /// 2. `graphs/<id>.replace/` is renamed to `graphs/<id>/`, and `graphs/`
+    ///    is synced. **This rename is the publication point**: from here on
+    ///    the graph's files are the restored ones, even after a crash;
+    /// 3. `graphs/<id>.replaced/` is removed (best effort).
+    ///
+    /// A crash between steps 1 and 2 leaves `graphs/<id>/` missing; the
+    /// next [`GraphCatalog::open`] renames `graphs/<id>.replaced/` back,
+    /// so the replace is not published. Any other leftover staging or
+    /// replaced directory is removed at startup.
+    ///
+    /// # Errors
+    ///
+    /// The I/O error of the step that failed. A failure in step 1 leaves the
+    /// graph's files in place; a failure in step 2 renames them back (if
+    /// that also fails, startup does it). The staging directory is left for
+    /// the caller to remove.
+    pub fn swap_replacement(&self, id: &GraphId) -> io::Result<()> {
+        let graphs = self.graphs_dir();
+        let current = self.graph(id).dir;
+        let staged = self.replace_staging(id).dir;
+        let replaced = self.replaced_dir(id.as_str());
+        if !staged.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no staged replace to publish",
+            ));
+        }
+        remove_tree(&replaced)?;
+        std::fs::rename(&current, &replaced)?;
+        sync_dir(&graphs)?;
+        if let Err(error) = std::fs::rename(&staged, &current).and_then(|()| sync_dir(&graphs)) {
+            if !current.exists() {
+                let _ = std::fs::rename(&replaced, &current).and_then(|()| sync_dir(&graphs));
+            }
+            return Err(error);
+        }
+        let _ = remove_tree(&replaced);
+        Ok(())
+    }
+
+    /// Finishes or rolls back interrupted replaces at startup (see
+    /// [`Self::swap_replacement`]): for every `graphs/<id>.replaced/`
+    /// whose `graphs/<id>/` is missing, renames it back; then removes every
+    /// remaining `.replace` and `.replaced` directory. Returns the graphs
+    /// rolled back and the directories removed.
+    fn recover_replacements(&self) -> Result<(Vec<String>, Vec<PathBuf>), CatalogOpenError> {
+        let graphs = self.graphs_dir();
+        let io_error = |op: &'static str, path: &Path| {
+            let path = path.to_path_buf();
+            move |e: io::Error| CatalogOpenError::Io {
+                op,
+                path,
+                kind: e.kind(),
+            }
+        };
+        let entries = list_dir(&graphs).map_err(io_error("list", &graphs))?;
+        let mut rolled_back = Vec::new();
+        let mut removed = Vec::new();
+        let mut names: Vec<String> = entries
+            .iter()
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        for name in &names {
+            let Some(id) = name.strip_suffix(REPLACED_SUFFIX) else {
+                continue;
+            };
+            if GraphId::parse(id).is_err() {
+                continue;
+            }
+            let current = graphs.join(id);
+            if !current.exists() {
+                let replaced = graphs.join(name);
+                std::fs::rename(&replaced, &current)
+                    .and_then(|()| sync_dir(&graphs))
+                    .map_err(io_error("roll back an interrupted replace", &replaced))?;
+                rolled_back.push(id.to_owned());
+            }
+        }
+        for name in &names {
+            let leftover = [REPLACE_SUFFIX, REPLACED_SUFFIX]
+                .iter()
+                .filter_map(|suffix| name.strip_suffix(suffix))
+                .any(|id| GraphId::parse(id).is_ok());
+            let path = graphs.join(name);
+            if leftover && path.exists() {
+                remove_tree(&path).map_err(io_error("remove a replace leftover", &path))?;
+                removed.push(path);
+            }
+        }
+        Ok((rolled_back, removed))
     }
 }
 
@@ -510,6 +639,12 @@ pub struct StartupReport {
     pub finished_deletions: Vec<String>,
     /// Graph directories without a catalog entry, removed.
     pub removed_orphans: Vec<PathBuf>,
+    /// Graphs whose replace from a backup was interrupted before its
+    /// publication point: their previous files were put back (ADR 0021,
+    /// decision 6, [`DataLayout::swap_replacement`]).
+    pub rolled_back_replacements: Vec<String>,
+    /// Staging and replaced directories of replaces, removed.
+    pub removed_replace_leftovers: Vec<PathBuf>,
 }
 
 /// The catalog could not be opened: the server must refuse to start.
@@ -633,7 +768,10 @@ impl GraphCatalog {
     ///
     /// 1. every graph marked `deleting` has its directory removed, then its
     ///    entry; the catalog is published once if any was removed;
-    /// 2. every directory under `graphs/` named like a generated `GraphId`
+    /// 2. a replace from a backup interrupted before its publication point
+    ///    is rolled back, and the staging and replaced directories of
+    ///    replaces are removed ([`DataLayout::swap_replacement`]);
+    /// 3. every directory under `graphs/` named like a generated `GraphId`
     ///    that has no catalog entry is removed (a creation that crashed
     ///    before its publication, or a deletion that crashed after removing
     ///    the entry). `graphs/default/` and names that are not graph
@@ -700,7 +838,13 @@ impl GraphCatalog {
             report.finished_deletions = deleting;
         }
 
-        // 2. Validate the active graphs.
+        // 2. Roll back interrupted replaces and remove their leftovers,
+        //    before a graph's directory is looked at.
+        let (rolled_back, leftovers) = layout.recover_replacements()?;
+        report.rolled_back_replacements = rolled_back;
+        report.removed_replace_leftovers = leftovers;
+
+        // 3. Validate the active graphs.
         for entry in catalog.graphs() {
             let graph = CataloguedGraph::from_entry(&layout, entry).map_err(|reason| {
                 CatalogOpenError::InvalidGraph {
@@ -711,7 +855,7 @@ impl GraphCatalog {
             report.graphs.push(graph);
         }
 
-        // 3. Remove orphan graph directories.
+        // 4. Remove orphan graph directories.
         let graphs_dir = layout.graphs_dir();
         let entries = list_dir(&graphs_dir).map_err(|e| CatalogOpenError::Io {
             op: "list",
