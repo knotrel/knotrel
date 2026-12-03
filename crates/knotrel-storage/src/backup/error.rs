@@ -4,7 +4,8 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
-use crate::error::IoOp;
+use crate::error::{IoOp, StoreError};
+use crate::wal::WalError;
 
 /// Why a manifest or a backup set was refused.
 ///
@@ -56,6 +57,25 @@ pub enum BackupError {
     /// A backup set with this ID already exists, complete or not. Backup
     /// sets are never overwritten.
     AlreadyExists,
+    /// The contents of a listed file are invalid even though its length and
+    /// digest match the manifest: a checkpoint that does not decode or does
+    /// not match the manifest, or a segment copy with an invalid, missing or
+    /// extra record. In a backup set a short or torn segment is corruption,
+    /// never a torn tail (ADR 0021, decision 4).
+    CorruptContent {
+        /// The file's path, relative to the backup set.
+        path: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// There is nothing to back up yet: the graph has no published
+    /// checkpoint (durable graph) or snapshot (`external/snapshot` graph).
+    NothingToBackUp,
+    /// The graph's log failed while the backup read it.
+    Log(WalError),
+    /// The graph's checkpoint or snapshot store failed while the backup read
+    /// it.
+    Store(StoreError),
     /// A file-system operation failed.
     Io {
         /// The operation that failed.
@@ -107,9 +127,37 @@ impl fmt::Display for BackupError {
                 write!(f, "backup file {path} does not match its SHA-256 digest")
             }
             Self::AlreadyExists => f.write_str("a backup set with this ID already exists"),
+            Self::CorruptContent { path, reason } => {
+                write!(f, "backup file {path} is corrupt: {reason}")
+            }
+            Self::NothingToBackUp => {
+                f.write_str("the graph has no published checkpoint or snapshot to back up")
+            }
+            Self::Log(error) => write!(f, "backup could not read the log: {error}"),
+            Self::Store(error) => write!(f, "backup could not read the checkpoint store: {error}"),
             Self::Io { op, message, .. } => write!(f, "backup I/O error during {op}: {message}"),
         }
     }
 }
 
-impl Error for BackupError {}
+impl Error for BackupError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Log(error) => Some(error),
+            Self::Store(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<WalError> for BackupError {
+    fn from(error: WalError) -> Self {
+        Self::Log(error)
+    }
+}
+
+impl From<StoreError> for BackupError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}

@@ -2492,11 +2492,77 @@ experimental impl core::marker::Unpin for knotrel_storage::backup::VerifiedBacku
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::VerifiedBackup
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::VerifiedBackup
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::VerifiedBackup
+experimental impl core::clone::Clone for knotrel_storage::backup::BackupReport
+experimental impl core::clone::Clone for knotrel_storage::backup::BackupRequest
+experimental impl core::clone::Clone for knotrel_storage::backup::RestoredBackup
+experimental impl core::cmp::Eq for knotrel_storage::backup::BackupReport
+experimental impl core::cmp::Eq for knotrel_storage::backup::BackupRequest
+experimental impl core::cmp::Eq for knotrel_storage::backup::RestoredBackup
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupReport
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupRequest
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::RestoredBackup
+experimental impl core::convert::From<&knotrel_storage::catalog::CatalogGraph> for knotrel_storage::backup::BackupGraphRecord
+experimental impl core::convert::From<knotrel_storage::StoreError> for knotrel_storage::backup::BackupError
+experimental impl core::convert::From<knotrel_storage::wal::WalError> for knotrel_storage::backup::BackupError
+experimental impl core::fmt::Debug for knotrel_storage::backup::BackupReport
+experimental impl core::fmt::Debug for knotrel_storage::backup::BackupRequest
+experimental impl core::fmt::Debug for knotrel_storage::backup::RestoredBackup
+internal     impl core::marker::Freeze for knotrel_storage::backup::BackupReport
+internal     impl core::marker::Freeze for knotrel_storage::backup::BackupRequest
+internal     impl core::marker::Freeze for knotrel_storage::backup::RestoredBackup
+experimental impl core::marker::Send for knotrel_storage::backup::BackupReport
+experimental impl core::marker::Send for knotrel_storage::backup::BackupRequest
+experimental impl core::marker::Send for knotrel_storage::backup::RestoredBackup
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupReport
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::BackupRequest
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::RestoredBackup
+experimental impl core::marker::Sync for knotrel_storage::backup::BackupReport
+experimental impl core::marker::Sync for knotrel_storage::backup::BackupRequest
+experimental impl core::marker::Sync for knotrel_storage::backup::RestoredBackup
+experimental impl core::marker::Unpin for knotrel_storage::backup::BackupReport
+experimental impl core::marker::Unpin for knotrel_storage::backup::BackupRequest
+experimental impl core::marker::Unpin for knotrel_storage::backup::RestoredBackup
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupReport
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupRequest
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::RestoredBackup
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupRequest
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::RestoredBackup
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupRequest
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::RestoredBackup
 experimental knotrel_storage::backup::check_backup_id
 experimental knotrel_storage::backup::create_backup_dir
 experimental knotrel_storage::backup::publish_manifest
 experimental knotrel_storage::backup::read_manifest
 experimental knotrel_storage::backup::verify_backup_set
+experimental knotrel_storage::backup::BackupError::CorruptContent
+experimental knotrel_storage::backup::BackupError::CorruptContent::path
+experimental knotrel_storage::backup::BackupError::CorruptContent::reason
+experimental knotrel_storage::backup::BackupError::Log
+experimental knotrel_storage::backup::BackupError::Log::0
+experimental knotrel_storage::backup::BackupError::NothingToBackUp
+experimental knotrel_storage::backup::BackupError::Store
+experimental knotrel_storage::backup::BackupError::Store::0
+experimental knotrel_storage::backup::BackupReport
+experimental knotrel_storage::backup::BackupReport::bytes_written
+experimental knotrel_storage::backup::BackupReport::dir
+experimental knotrel_storage::backup::BackupReport::manifest
+experimental knotrel_storage::backup::BackupReport::records
+experimental knotrel_storage::backup::BackupRequest
+experimental knotrel_storage::backup::BackupRequest::backup_id
+experimental knotrel_storage::backup::BackupRequest::record
+experimental knotrel_storage::backup::BackupRequest::writer_version
+experimental knotrel_storage::backup::RestoredBackup
+experimental knotrel_storage::backup::RestoredBackup::bytes_read
+experimental knotrel_storage::backup::RestoredBackup::header
+experimental knotrel_storage::backup::RestoredBackup::manifest
+experimental knotrel_storage::backup::RestoredBackup::records
+experimental knotrel_storage::backup::RestoredBackup::window
+experimental knotrel_storage::backup::read_backup
+experimental knotrel_storage::backup::take_durable_backup
+experimental knotrel_storage::backup::take_snapshot_backup
+experimental knotrel_storage::backup::verify_backup
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
 experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Reservation
