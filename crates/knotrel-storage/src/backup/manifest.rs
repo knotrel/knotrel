@@ -25,6 +25,7 @@ use std::fmt;
 
 use crate::backup::error::BackupError;
 use crate::backup::sha256::{DIGEST_LEN, Sha256, sha256, to_hex};
+use crate::catalog::CatalogGraph;
 use crate::crc::crc32c;
 use crate::image::{
     MAX_METADATA_ENTRIES, MAX_TEXT_BYTES, Violation, check_metadata_key, check_text, check_token,
@@ -97,7 +98,7 @@ impl BackupKind {
     }
 
     /// The authority and persistence tokens a graph of this kind has.
-    fn tokens(self) -> (&'static str, &'static str) {
+    pub(crate) fn tokens(self) -> (&'static str, &'static str) {
         match self {
             Self::Durable => DURABLE_TOKENS,
             Self::ExternalSnapshot => EXTERNAL_SNAPSHOT_TOKENS,
@@ -142,6 +143,27 @@ pub struct BackupGraphRecord {
     /// [`crate::MAX_METADATA_KEY_BYTES`] bytes, values of at most
     /// [`MAX_TEXT_BYTES`] bytes. Encoded in key order.
     pub metadata: BTreeMap<String, String>,
+}
+
+impl From<&CatalogGraph> for BackupGraphRecord {
+    /// The record of a catalogued graph, for a backup of it. The lifecycle
+    /// state is not kept: only an `active` graph is backed up.
+    fn from(graph: &CatalogGraph) -> Self {
+        Self {
+            graph_id: graph.graph_id.clone(),
+            tenant_id: graph.tenant_id.clone(),
+            created_at_ms: graph.created_at_ms,
+            revision: graph.revision,
+            engine: graph.engine.clone(),
+            authority: graph.authority.clone(),
+            persistence: graph.persistence.clone(),
+            residency: graph.residency.clone(),
+            name: graph.name.clone(),
+            description: graph.description.clone(),
+            environment: graph.environment.clone(),
+            metadata: graph.metadata.clone(),
+        }
+    }
 }
 
 /// What identifies the snapshot of an `external/snapshot` backup and the
@@ -254,6 +276,17 @@ pub enum FileRole {
         /// segment copy holds at least one record.
         end: u64,
     },
+}
+
+impl FileRole {
+    /// The `(base, end)` positions of a segment copy, `None` for the
+    /// checkpoint.
+    pub(crate) fn segment(self) -> Option<(u64, u64)> {
+        match self {
+            Self::Segment { base, end } => Some((base, end)),
+            Self::Checkpoint => None,
+        }
+    }
 }
 
 /// One file of a backup set, as the manifest records it.

@@ -44,7 +44,7 @@ use crate::error::{CorruptKind, IoOp};
 
 mod local;
 mod memory;
-mod segment;
+pub(crate) mod segment;
 
 pub use local::{
     DEFAULT_MAX_RECORD_BYTES, DEFAULT_SEGMENT_BYTES, LocalLogOptions, LocalLogStore, RecoveryReport,
