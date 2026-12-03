@@ -9701,6 +9701,22 @@ mod per_graph_tests {
         created_with_handle(service).0
     }
 
+    #[test]
+    fn durable_errors_never_reach_a_feeder_and_created_targets_name_their_tenant() {
+        for error in [
+            ServiceError::DurabilityFailed,
+            ServiceError::IdempotencyKeyReused,
+        ] {
+            assert!(matches!(
+                FeederError::from_service(error, Lane::FeederControl),
+                FeederError::Unavailable
+            ));
+        }
+        let service = service(&crate::ServerConfig::default());
+        assert_eq!(created(&service).tenant().as_deref(), Some("acme"));
+        assert_eq!(Target::Default.tenant(), None);
+    }
+
     fn created_with_handle(service: &Service) -> (Target, GraphHandle<GraphState>) {
         created_in_mode(service, ServerMode::Standalone)
     }
