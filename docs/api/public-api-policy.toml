@@ -39,6 +39,14 @@ items = [
     # Proposed in WP-P PR 3 (#157), for maintainer review in its pull request:
     # restore errors grow with new snapshot checks.
     "knotrel_runtime::RestoreError",
+    # Proposed in WP-M (#159, ADR 0020), for maintainer review in its pull
+    # request: budget settings, residency states and memory refusals may grow
+    # with the server wiring and later residency work.
+    "knotrel_runtime::BudgetError",
+    "knotrel_runtime::MemoryError",
+    "knotrel_runtime::ResidencyError",
+    "knotrel_runtime::ResidencyState",
+    "knotrel_runtime::WriteError",
     # Approved for v1.3.0 (#185 design note, maintainer approval of 2026-11-29):
     # experimental authentication extension; actions and resources grow with the
     # graph registry.
