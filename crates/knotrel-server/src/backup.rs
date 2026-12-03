@@ -1041,6 +1041,11 @@ impl RestorePlan {
     }
 }
 
+/// A restore refused for memory before anything was written.
+fn memory_refusal(refusal: crate::residency::MemoryRefusal) -> Refusal {
+    refused(refusal.response())
+}
+
 /// No identifier could be generated.
 fn id_failure(error: knotrel_runtime::IdError) -> Refusal {
     (creation_failure(CreateError::Id(error)), Outcome::Failure)
@@ -1145,7 +1150,17 @@ fn restore_blocking(
     .expect("a catalogued kind");
     let settings =
         crate::persistence::settings(&graphs.config, &graph).map_err(not_restorable_here)?;
-    // Registered first: the tenant's quota, a catalogued graph with this
+    // Memory first (ADR 0020): the backup's stored bytes, held until the
+    // graph is installed, where its real size is accounted.
+    let stored = manifest.files.iter().map(|file| file.length).sum();
+    let reservation = crate::residency::reserve(
+        service,
+        &request.tenant,
+        None,
+        crate::residency::restore_estimate(stored),
+    )
+    .map_err(memory_refusal)?;
+    // Registered next: the tenant's quota, a catalogued graph with this
     // identifier and a concurrent restore of it are refused before anything
     // is written.
     let loading = service
@@ -1163,6 +1178,7 @@ fn restore_blocking(
     let handle = loading
         .finish(state)
         .expect("a catalogued graph is deleted only under the catalog transaction");
+    drop(reservation);
     drop(txn);
     let record = handle.record();
     tracing::info!(

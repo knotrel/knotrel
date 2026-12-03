@@ -856,3 +856,27 @@ async fn a_backup_this_server_cannot_open_is_refused() {
     assert_eq!(refused.code(), "backup_unsupported");
     assert_eq!(graph_dirs(&dir), 0);
 }
+
+#[tokio::test]
+async fn a_restore_over_the_memory_budget_is_refused_before_anything_is_written() {
+    let dir = TempDir::new("restore-memory");
+    let app = server(&dir);
+    backed_up(&app, "b").await;
+    drop(app);
+    quiet();
+    let app = router_with_config(
+        ServerConfig::default()
+            .with_memory_budget(512)
+            .unwrap()
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap(),
+    );
+    let before = graph_dirs(&dir);
+    let refused = post(&app, "/v1/backups/b/restore", None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+    // The catalogued graph already fills the budget.
+    assert_eq!(refused.code(), "memory_budget_exceeded");
+    assert_eq!(graph_dirs(&dir), before);
+}
