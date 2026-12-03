@@ -1278,3 +1278,19 @@ fn a_growing_tenant_over_its_budget_evicts_only_its_own_graphs_in_the_background
     job.write_reserving(&(), |_| CUT, |state| state.revision += 1)
         .unwrap();
 }
+
+#[test]
+fn growth_reports_its_bytes_and_whether_it_may_exceed_them() {
+    assert_eq!(Growth::default(), Growth::NONE);
+    assert!(!Growth::NONE.may_grow());
+    let bounded = Growth::at_most(7);
+    assert_eq!(
+        (bounded.bytes(), bounded.may_exceed(), bounded.may_grow()),
+        (7, false, true)
+    );
+    assert_eq!(
+        (CUT.bytes(), CUT.may_exceed(), CUT.may_grow()),
+        (0, true, true)
+    );
+    assert!(!Growth::at_most(0).may_grow());
+}
