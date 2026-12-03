@@ -1274,6 +1274,10 @@ async fn the_durable_default_graph_keeps_every_acknowledged_write_across_a_crash
     let dir = TempDir::new("durable-default");
     let app = durable_default(&dir);
     assert!(dir.graph_dir("default").join("wal").is_dir());
+    let info = send(&app, "GET", "/v1/info", &[], None).await.body;
+    assert_eq!(info["authority"], "knotrel", "{info}");
+    assert_eq!(info["persistence"], "wal", "{info}");
+    assert!(info.get("mode").is_none(), "{info}");
     let nodes = json!({"operations": [
         {"op": "add_node", "node": "1"}, {"op": "add_node", "node": "2"},
         {"op": "add_node", "node": "3"}, {"op": "link", "source": "1", "target": "2"}]});
@@ -1347,4 +1351,81 @@ fn a_durable_default_graph_without_a_data_directory_is_never_served() {
         .with_durable_default_graph()
         .unwrap();
     let _ = router_with_config(config);
+}
+
+/// Startup fails explicitly when the durable default graph's storage is
+/// unusable; the server never serves it from memory instead.
+#[test]
+fn a_durable_default_graph_on_unusable_storage_fails_startup() {
+    let open = |dir: &TempDir| {
+        ServerConfig::default()
+            .with_durable_default_graph()
+            .unwrap()
+            .with_data_dir(dir.path())
+            .map(drop)
+            .unwrap_err()
+            .to_string()
+    };
+    // The log directory is a file.
+    let dir = TempDir::new("durable-default-file");
+    std::fs::create_dir_all(dir.graph_dir("default")).unwrap();
+    std::fs::write(dir.graph_dir("default").join("wal"), b"not a directory").unwrap();
+    let error = open(&dir);
+    assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+    // A corrupt log: every segment overwritten after a first start.
+    let dir = TempDir::new("durable-default-corrupt");
+    drop(
+        ServerConfig::default()
+            .with_durable_default_graph()
+            .unwrap()
+            .with_data_dir(dir.path())
+            .unwrap(),
+    );
+    let wal = dir.graph_dir("default").join("wal");
+    for entry in std::fs::read_dir(&wal).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && !path.ends_with("LOCK") {
+            std::fs::write(&path, vec![0xA5; 4096]).unwrap();
+        }
+    }
+    let error = open(&dir);
+    assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+    // The data directory itself is a file.
+    let file = TempDir::new("durable-default-root");
+    std::fs::write(file.path(), b"x").unwrap();
+    let error = open(&file);
+    assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+    let _ = std::fs::remove_file(file.path());
+}
+
+/// Without `KNOTREL_MODE=durable` a data directory changes nothing for the
+/// default graph: it stays in memory, its writes are lost on restart, it
+/// ignores `Idempotency-Key` and `GET /v1/info` is unchanged.
+#[tokio::test]
+async fn without_the_option_the_default_graph_stays_standalone() {
+    let dir = TempDir::new("standalone-default");
+    let app = open_server(&dir);
+    let info = send(&app, "GET", "/v1/info", &[], None).await.body;
+    for absent in ["mode", "authority", "persistence", "instance_id"] {
+        assert!(info.get(absent).is_none(), "{absent}: {info}");
+    }
+    let add = json!({"op": "add_node", "node": "1"});
+    let long = "k".repeat(65);
+    let key = [("idempotency-key", long.as_str())];
+    let first = send(&app, "POST", "/v1/operations", &key, Some(add.clone())).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
+    let again = send(
+        &app,
+        "POST",
+        "/v1/operations",
+        &[("idempotency-key", "k")],
+        Some(add.clone()),
+    )
+    .await;
+    assert_eq!(again.body["changed"], false, "{:?}", again.body);
+    assert!(!dir.graph_dir("default").join("wal").exists());
+    drop(app);
+    let app = open_server(&dir);
+    let stats = send(&app, "GET", "/v1/stats", &[], None).await;
+    assert_eq!(stats.body["node_count"], 0, "{:?}", stats.body);
 }

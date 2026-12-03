@@ -8,6 +8,11 @@ use std::{
 };
 
 /// Operating mode of the Knotrel server.
+///
+/// `KNOTREL_MODE=durable` (experimental, new in 1.4) is not a variant: it
+/// maps to [`ServerMode::Standalone`] with
+/// [`ServerConfig::durable_default_graph`] set, since this enum is frozen
+/// exhaustive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ServerMode {
     /// Standalone in-memory mode without external feeder synchronization.

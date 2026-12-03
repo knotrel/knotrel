@@ -1478,8 +1478,12 @@ first start and recovered at every later one, and startup fails rather than
 serve it from memory. `POST /v1/operations` and `POST /v1/batch` then follow
 the rules below (with an optional `Idempotency-Key`), `POST /v1/snapshots`
 takes a checkpoint, and every feeder route answers 409 `authority_mismatch`.
-The server otherwise runs as in standalone mode. **Planned:** `authority` in
-`GET /v1/info`.
+The server otherwise runs as in standalone mode: `GET /v1/info` reports no
+`mode`, but adds `"authority": "knotrel"` and `"persistence": "wal"` (both
+absent in standalone mode, so its body is unchanged without the option), and
+created graphs still default to `standalone`. In the Rust API the value maps
+to `ServerMode::Standalone` plus `ServerConfig::durable_default_graph()`
+returning `true`: `ServerMode` is frozen exhaustive and gains no variant.
 
 **Acknowledgment.** A success response to a mutation of a durable graph means
 the change is synced to disk; it was not visible to any reader before that.

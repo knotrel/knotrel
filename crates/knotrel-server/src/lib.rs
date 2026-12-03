@@ -514,10 +514,15 @@ pub(crate) struct ServerInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     feeder_reserved_jobs: Option<usize>,
     /// Persistence of the default graph (ADR 0016): `snapshot` with
-    /// `KNOTREL_SNAPSHOT_DIR`, else `none`; serialized only in source-managed
-    /// mode. The directory path is never exposed.
+    /// `KNOTREL_SNAPSHOT_DIR`, else `none`, in source-managed mode; `wal` for
+    /// a durable default graph; not serialized otherwise. The directory path
+    /// is never exposed.
     #[serde(skip_serializing_if = "Option::is_none")]
     persistence: Option<&'static str>,
+    /// Authority of the default graph, serialized only when it is durable
+    /// (`knotrel`, `KNOTREL_MODE=durable`): elsewhere `mode` implies it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    authority: Option<&'static str>,
 }
 
 #[cfg(test)]

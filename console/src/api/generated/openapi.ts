@@ -1649,7 +1649,9 @@ export interface components {
       topology_lifecycle?: true;
       /**
        * @description Present only in source-managed mode (`KNOTREL_MODE=source_managed`). Absent in
-       *     standalone mode. The response carries no server software version.
+       *     standalone mode, and with `KNOTREL_MODE=durable`, which runs the server as in
+       *     standalone mode with a durable default graph (see `authority`). The response carries
+       *     no server software version.
        * @constant
        */
       mode?: 'source_managed';
@@ -1689,10 +1691,20 @@ export interface components {
       /**
        * @description Present only in source-managed mode (experimental, new in 1.3, ADR 0016): `snapshot`
        *     with `KNOTREL_SNAPSHOT_DIR` (`POST /v1/snapshots` and restore at startup), `none`
-       *     otherwise. The directory path is never exposed.
+       *     otherwise; and `wal` for a durable default graph (`KNOTREL_MODE=durable`,
+       *     experimental, new in 1.4). Absent in standalone mode. The directory path is never
+       *     exposed.
        * @enum {string}
        */
-      persistence?: 'none' | 'snapshot';
+      persistence?: 'none' | 'snapshot' | 'wal';
+      /**
+       * @description Experimental, new in 1.4 (ADR 0019). Present only when the default graph is durable
+       *     (`KNOTREL_MODE=durable`): it is its own authority, takes direct mutations through its
+       *     log and accepts no feeder. Absent otherwise, where `mode` implies the authority
+       *     (`direct` without `mode`, `external` for `source_managed`).
+       * @constant
+       */
+      authority?: 'knotrel';
     };
     GraphSnapshot: {
       /** @description Current count of registered vertices, active or inactive. */
