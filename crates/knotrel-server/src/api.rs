@@ -1127,7 +1127,7 @@ impl IntoResponse for Outcome {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Batch {
-    operations: Vec<Operation>,
+    pub(crate) operations: Vec<Operation>,
 }
 
 impl Batch {
@@ -2014,7 +2014,7 @@ fn feeder_error_on(target: &Target, err: crate::service::FeederError) -> Respons
     }
 }
 
-fn feeder_error(err: crate::service::FeederError) -> Response {
+pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
     use crate::service::{FeederError, Lane};
     match err {
         FeederError::ImportInProgress => error_response(

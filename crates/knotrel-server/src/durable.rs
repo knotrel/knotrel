@@ -881,4 +881,76 @@ mod tests {
             assert!(decode_outcomes(&encoded[..len]).is_err(), "{len}");
         }
     }
+
+    #[test]
+    fn malformed_records_are_refused() {
+        // Unknown request kind, operation tag and trailing bytes.
+        assert!(
+            decode_operations(&[ENCODING_VERSION, 9, 0, 0, 0, 0])
+                .unwrap_err()
+                .contains("kind")
+        );
+        let mut tag = vec![ENCODING_VERSION, 1, 1, 0, 0, 0, 99];
+        tag.extend([0; 17]);
+        assert!(decode_operations(&tag).is_err());
+        let mut trailing =
+            encode_operations(RequestKind::Operation, &[Operation::AddNode { node: n(1) }]);
+        trailing.push(0);
+        assert!(
+            decode_operations(&trailing)
+                .unwrap_err()
+                .contains("trailing")
+        );
+        // An invalid flag byte.
+        let mut flag = encode_operations(
+            RequestKind::Operation,
+            &[Operation::SetNodeActive {
+                node: n(1),
+                active: true,
+            }],
+        );
+        *flag.last_mut().unwrap() = 7;
+        assert!(decode_operations(&flag).unwrap_err().contains("flag"));
+
+        // Outcomes: unknown tag, unknown error code, invalid flag.
+        let mut tag = vec![ENCODING_VERSION, 1, 0, 0, 0, 99];
+        tag.extend([0; 8]);
+        assert!(decode_outcomes(&tag).is_err());
+        let error = Outcome::Error {
+            code: ErrorCode::UnknownNode,
+            message: "m".into(),
+            expected_sequence: None,
+        };
+        let encoded = encode_outcomes(std::slice::from_ref(&error));
+        let spelling = b"unknown_node";
+        let at = encoded
+            .windows(spelling.len())
+            .position(|window| window == spelling)
+            .unwrap();
+        let mut code = encoded.clone();
+        code[at + spelling.len() - 1] = b'x';
+        assert!(decode_outcomes(&code).unwrap_err().contains("code"));
+        let mut flag = encoded;
+        *flag.last_mut().unwrap() = 5;
+        assert!(decode_outcomes(&flag).unwrap_err().contains("flag"));
+    }
+
+    #[test]
+    fn idempotency_keys_are_one_short_printable_header() {
+        use axum::http::{HeaderMap, HeaderValue};
+        let with = |values: &[&[u8]]| {
+            let mut headers = HeaderMap::new();
+            for value in values {
+                headers.append("idempotency-key", HeaderValue::from_bytes(value).unwrap());
+            }
+            idempotency_key(&headers)
+        };
+        assert_eq!(with(&[]), Ok(None));
+        assert_eq!(with(&[b"k-1"]), Ok(Some("k-1".into())));
+        assert_eq!(with(&[&[b'a'; 64]]), Ok(Some("a".repeat(64))));
+        assert!(with(&[b""]).is_err());
+        assert!(with(&[&[b'a'; 65]]).is_err());
+        assert!(with(&[b"tab\there"]).is_err());
+        assert!(with(&[b"a", b"b"]).is_err());
+    }
 }

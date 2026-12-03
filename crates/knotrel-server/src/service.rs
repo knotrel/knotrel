@@ -817,10 +817,9 @@ impl knotrel_runtime::GroupCommit for GraphState {
     type Error = knotrel_runtime::DurabilityError;
 
     fn commit(&mut self) -> Result<(), Self::Error> {
-        match &mut self.durable {
-            Some(log) => log.sync().map(|_| ()),
-            None => Ok(()),
-        }
+        self.durable
+            .as_mut()
+            .map_or(Ok(()), |log| log.sync().map(drop))
     }
 }
 
@@ -911,13 +910,16 @@ impl GraphState {
                     // The record's outcomes were checked when it was read
                     // or encoded by this build; an undecodable one is a
                     // conflict rather than a fabricated answer.
-                    return match crate::durable::decode_outcomes(&entry.outcomes) {
-                        Ok(outcomes) => DurableAnswer::Replayed(ExecutionResult {
-                            outcomes,
-                            metadata: self.response_metadata(ServerMode::Standalone, instance_id),
-                        }),
-                        Err(_) => DurableAnswer::KeyReused,
-                    };
+                    return crate::durable::decode_outcomes(&entry.outcomes).map_or(
+                        DurableAnswer::KeyReused,
+                        |outcomes| {
+                            DurableAnswer::Replayed(ExecutionResult {
+                                outcomes,
+                                metadata: self
+                                    .response_metadata(ServerMode::Standalone, instance_id),
+                            })
+                        },
+                    );
                 }
                 IdempotencyLookup::Conflict(_) => return DurableAnswer::KeyReused,
                 IdempotencyLookup::Absent => {}
@@ -3262,16 +3264,12 @@ impl Service {
     fn spawn_checkpoint(&self, target: Target) {
         let service = self.clone();
         tokio::spawn(async move {
-            match service.checkpoint(&target).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(crate::snapshot::SnapshotRefusal::InProgress)) => {}
-                Ok(Err(refusal)) => {
-                    tracing::warn!(?refusal, "automatic checkpoint not taken");
-                }
-                Err(error) => {
-                    tracing::warn!(?error, "automatic checkpoint not admitted");
-                }
-            }
+            let refusal = match service.checkpoint(&target).await {
+                Ok(Ok(_) | Err(crate::snapshot::SnapshotRefusal::InProgress)) => return,
+                Ok(Err(refusal)) => format!("{refusal:?}"),
+                Err(error) => format!("{error:?}"),
+            };
+            tracing::warn!(refusal, "automatic checkpoint not taken");
         });
     }
 

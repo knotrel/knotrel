@@ -96,7 +96,7 @@ fn open(dir: &GraphDir, engine: EngineConfig, checkpoint_bytes: u64) -> Service 
         options(checkpoint_bytes),
         16,
     )
-    .unwrap_or_else(|error| panic!("{engine:?}: {error}"));
+    .unwrap();
     service_of(opened, engine)
 }
 
@@ -364,29 +364,20 @@ async fn checkpoints_remove_covered_segments_and_start_automatically() {
             .await
             .unwrap();
     }
-    // Automatic checkpoints run in the background; wait for two.
-    for _ in 0..200 {
-        if checkpoint_files(&dir.snapshots()).len() == 2 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert_eq!(checkpoint_files(&dir.snapshots()).len(), 2);
-    // A manual checkpoint while none runs.
-    let mut taken = None;
-    for _ in 0..200 {
+    logs();
+    // Automatic checkpoints run in the background. A manual checkpoint once
+    // none runs; segments can only have been removed (below) if an
+    // automatic one ran before it, since removal needs two checkpoints.
+    let taken = loop {
         match service.checkpoint(&Target::Default).await.unwrap() {
-            Ok(created) => {
-                taken = Some(created);
-                break;
-            }
             Err(crate::snapshot::SnapshotRefusal::InProgress) => {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            Err(other) => panic!("{other:?}"),
+            other => break other.unwrap(),
         }
-    }
-    assert_eq!(taken.unwrap().state_version, "200");
+    };
+    assert_eq!(taken.state_version, "200");
+    assert_eq!(checkpoint_files(&dir.snapshots()).len(), 2);
     close(service).await;
     let (log, _) =
         LocalLogStore::open(dir.wal(), DEFAULT_GRAPH_ID, LocalLogOptions::default()).unwrap();
@@ -433,8 +424,15 @@ async fn a_sync_failure_answers_durability_failed_and_fails_the_graph() {
     log.fail_next_sync(std::io::ErrorKind::Other);
     let failed = service.execute(&Target::Default, vec![link(2, 3)]).await;
     assert_eq!(failed.unwrap_err(), ServiceError::DurabilityFailed);
-    // Nothing is served from memory any more, reads included.
+    // Nothing is served from memory any more, reads and writes included.
     assert!(service.is_unavailable());
+    assert_eq!(
+        service
+            .execute(&Target::Default, vec![link(3, 4)])
+            .await
+            .unwrap_err(),
+        ServiceError::Unavailable
+    );
     assert_eq!(
         service
             .execute_operation(&Target::Default, connected(1, 2))
@@ -496,4 +494,404 @@ async fn feeder_requests_on_a_durable_graph_answer_authority_mismatch() {
         Err(FeederError::AuthorityMismatch)
     ));
     close(service).await;
+}
+
+/// A durable default graph on an in-memory log, which a test can make fail.
+fn memory_service(dir: &GraphDir) -> (Service, Arc<knotrel_storage::wal::MemoryLogStore>) {
+    let log = Arc::new(knotrel_storage::wal::MemoryLogStore::new(
+        DEFAULT_GRAPH_ID,
+        CommitPosition::ZERO,
+        16,
+    ));
+    let engine = EngineConfig::CompactBfs;
+    let opened = open_stores(
+        DurableStores {
+            graph_id: DEFAULT_GRAPH_ID.into(),
+            log: Arc::clone(&log) as Arc<dyn LogStore>,
+            checkpoints: Arc::new(crate::durable::checkpoint_store(&dir.snapshots()).unwrap()),
+            options: options(0),
+        },
+        settings(engine),
+        16,
+    )
+    .unwrap();
+    (service_of(opened, engine), log)
+}
+
+async fn answer(response: axum::response::Response) -> (axum::http::StatusCode, serde_json::Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn keyed(key: &str) -> axum::http::HeaderMap {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("idempotency-key", key.parse().unwrap());
+    headers
+}
+
+#[tokio::test]
+async fn http_answers_on_a_durable_graph() {
+    use crate::api::{Batch, SimdJson, batch, single};
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    let dir = GraphDir::new("http");
+    let (service, log) = memory_service(&dir);
+    let state = || State(service.clone());
+
+    // A malformed key is refused before anything runs.
+    let (status, body) =
+        answer(single(state(), None, keyed(""), Ok(SimdJson(link(1, 2)))).await).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "invalid_request");
+    let (status, _) = answer(
+        batch(
+            state(),
+            None,
+            keyed(&"k".repeat(65)),
+            Ok(SimdJson(Batch {
+                operations: vec![link(1, 2)],
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Queries ignore the header (here: 404, the nodes are unknown).
+    let (status, body) =
+        answer(single(state(), None, keyed(""), Ok(SimdJson(connected(1, 2)))).await).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "unknown_node");
+
+    // A retry replays; the same key with another request is refused.
+    let (status, first) =
+        answer(single(state(), None, keyed("a"), Ok(SimdJson(link(1, 2)))).await).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, retry) =
+        answer(single(state(), None, keyed("a"), Ok(SimdJson(link(1, 2)))).await).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["outcome"], retry["outcome"]);
+    let (status, body) =
+        answer(single(state(), None, keyed("a"), Ok(SimdJson(link(2, 3)))).await).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "idempotency_key_reused");
+
+    // Feeder routes refuse a durable graph.
+    let session = SessionRequest {
+        instance_id: service.instance_id().into(),
+        feeder_session_id: "s".into(),
+        feeder_epoch: 1,
+        lease_duration_ms: 10_000,
+    };
+    let (status, body) =
+        answer(crate::api::feeder_session(HeaderMap::new(), state(), Ok(SimdJson(session))).await)
+            .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "authority_mismatch");
+    let heartbeat = || HeartbeatRequest {
+        instance_id: service.instance_id().into(),
+        feeder_session_id: "s".into(),
+        feeder_epoch: 1,
+    };
+    let (status, body) = answer(
+        crate::api::feeder_heartbeat(HeaderMap::new(), state(), Ok(SimdJson(heartbeat()))).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "authority_mismatch");
+    assert!(matches!(
+        service.heartbeat(&Target::Default, heartbeat()).await,
+        Err(FeederError::AuthorityMismatch)
+    ));
+    assert_eq!(
+        answer(crate::api::feeder_error(FeederError::AuthorityMismatch))
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+
+    // The snapshot route takes a checkpoint.
+    let (status, body) = answer(crate::api::create_snapshot(state()).await).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // A failed sync answers 503 durability_failed.
+    log.fail_next_sync(std::io::ErrorKind::Other);
+    let (status, body) = answer(
+        batch(
+            state(),
+            None,
+            HeaderMap::new(),
+            Ok(SimdJson(Batch {
+                operations: vec![link(5, 6)],
+            })),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "durability_failed");
+}
+
+#[tokio::test]
+async fn checkpoints_are_refused_off_durable_graphs_and_report_failures() {
+    // Not durable.
+    let config = crate::ServerConfig::default();
+    let plain = Service::with_config(
+        knotrel_core::ConnectivityGraph::default(),
+        2,
+        Lifecycle::ready(),
+        &config,
+    );
+    assert!(matches!(
+        plain.checkpoint(&Target::Default).await.unwrap(),
+        Err(crate::snapshot::SnapshotRefusal::Disabled)
+    ));
+
+    // The checkpoint directory is gone: publication fails, the graph serves.
+    let dir = GraphDir::new("checkpoint-fails");
+    let service = open(&dir, EngineConfig::CompactBfs, 0);
+    service
+        .execute_operation(&Target::Default, link(1, 2))
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(dir.snapshots()).unwrap();
+    assert!(matches!(
+        service.checkpoint(&Target::Default).await.unwrap(),
+        Err(crate::snapshot::SnapshotRefusal::Failed(_))
+    ));
+    assert!(is_connected(&service, 1, 2).await);
+    close(service).await;
+}
+
+#[tokio::test]
+async fn opening_refuses_missing_logs_and_incompatible_checkpoints() {
+    let missing = std::env::temp_dir().join(format!("knotrel-missing-{}", std::process::id()));
+    let error = open_dirs(
+        DEFAULT_GRAPH_ID,
+        &missing.join("wal"),
+        &missing.join("snapshots"),
+        settings(EngineConfig::CompactBfs),
+        options(0),
+        16,
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("missing"), "{error}");
+    // The log cannot be created under a file.
+    let file = GraphDir::new("prepare-file");
+    let blocker = file.0.join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    assert!(prepare_dirs("g", &blocker.join("wal"), &blocker.join("snapshots")).is_err());
+
+    // A checkpoint with an inactive node and three nodes.
+    let dir = GraphDir::new("incompatible");
+    let engine = EngineConfig::CompactBfs;
+    let service = open(&dir, engine, 0);
+    service
+        .execute(
+            &Target::Default,
+            vec![
+                link(1, 2),
+                link(2, 3),
+                Operation::SetNodeActive {
+                    node: n(3),
+                    active: false,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    service.checkpoint(&Target::Default).await.unwrap().unwrap();
+    close(service).await;
+    let reopen = |settings: GraphSettings| {
+        open_dirs(
+            DEFAULT_GRAPH_ID,
+            &dir.wal(),
+            &dir.snapshots(),
+            settings,
+            options(0),
+            16,
+        )
+        .err()
+        .unwrap()
+    };
+    let error = reopen(GraphSettings {
+        lifecycle: false,
+        ..settings(engine)
+    });
+    assert!(error.contains("LIFECYCLE"), "{error}");
+    let error = reopen(GraphSettings {
+        limits: GraphLimits {
+            max_nodes: Some(2),
+            ..GraphLimits::default()
+        },
+        ..settings(engine)
+    });
+    // The checkpoint is skipped as over the limits; the log, which starts at
+    // zero, is then replayed and exceeds them too.
+    assert!(error.contains("node limit exceeded"), "{error}");
+}
+
+#[test]
+fn replay_refuses_records_that_disagree_with_the_engine() {
+    use crate::durable::{RequestKind, encode_operations, encode_outcomes, replay};
+    let engine = EngineConfig::CompactBfs;
+    let mut graph = ServiceGraph::empty(engine, GraphLimits::default(), true, false);
+    let mut sync = GraphSync::new(4);
+    let record = |outcomes: &[Outcome]| knotrel_storage::wal::LogRecord {
+        before: CommitPosition::ZERO,
+        after: CommitPosition::new(1),
+        operations: encode_operations(RequestKind::Operation, &[link(1, 2)]),
+        idempotency: None,
+        outcomes: encode_outcomes(outcomes),
+    };
+    let error = replay(&mut graph, &mut sync, CommitPosition::ZERO, &record(&[])).unwrap_err();
+    assert!(error.contains("outcomes"), "{error}");
+    let error = replay(
+        &mut graph,
+        &mut sync,
+        CommitPosition::ZERO,
+        &record(&[Outcome::Changed { changed: false }]),
+    )
+    .unwrap_err();
+    assert!(error.contains("operation 0"), "{error}");
+}
+
+/// Installs a test subscriber at every level, so that the fields of log
+/// events are evaluated (and covered) like in production.
+fn logs() {
+    let _ = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_max_level(tracing::Level::TRACE)
+        .try_init();
+}
+
+#[tokio::test]
+async fn failed_automatic_checkpoints_are_logged_and_the_graph_serves() {
+    logs();
+    let dir = GraphDir::new("auto-fails");
+    let service = open(&dir, EngineConfig::CompactBfs, 64);
+    std::fs::remove_dir_all(dir.snapshots()).unwrap();
+    for node in 0..8u64 {
+        service
+            .execute_operation(&Target::Default, link(node, node + 1))
+            .await
+            .unwrap();
+    }
+    // Let the background checkpoints fail.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(is_connected(&service, 0, 8).await);
+    close(service).await;
+}
+
+#[tokio::test]
+async fn metrics_count_durable_writes_and_named_graphs_keep_their_id() {
+    let dir = GraphDir::new("metrics");
+    let engine = EngineConfig::CompactBfs;
+    let opened = open_dirs(
+        DEFAULT_GRAPH_ID,
+        &dir.wal(),
+        &dir.snapshots(),
+        settings(engine),
+        options(0),
+        16,
+    )
+    .unwrap();
+    let state = GraphState::durable(opened, DEFAULT_GRAPH_ID);
+    let config = config(engine).with_metrics_enabled(true);
+    let service = Service::with_default_state(state, 64, Lifecycle::ready(), &config);
+    assert!(service.telemetry().is_some());
+    service
+        .execute(&Target::Default, vec![link(1, 2), connected(1, 2)])
+        .await
+        .unwrap();
+    close(service).await;
+
+    let named = GraphDir::new("named");
+    let opened = open_dirs(
+        DEFAULT_GRAPH_ID,
+        &named.wal(),
+        &named.snapshots(),
+        settings(engine),
+        options(0),
+        16,
+    )
+    .unwrap();
+    let state = GraphState::durable(opened, "g-named");
+    assert!(state.is_durable());
+}
+
+#[tokio::test]
+async fn opening_refuses_locked_logs_and_unusable_directories() {
+    let dir = GraphDir::new("locked");
+    let service = open(&dir, EngineConfig::CompactBfs, 0);
+    let error = open_dirs(
+        DEFAULT_GRAPH_ID,
+        &dir.wal(),
+        &dir.snapshots(),
+        settings(EngineConfig::CompactBfs),
+        options(0),
+        16,
+    )
+    .err()
+    .unwrap();
+    assert!(error.contains("cannot open the log"), "{error}");
+    close(service).await;
+    // The checkpoint directory cannot be created under a file.
+    let blocker = dir.0.join("blocker");
+    std::fs::write(&blocker, b"x").unwrap();
+    let error = prepare_dirs("g", &dir.0.join("wal2"), &blocker.join("snapshots")).unwrap_err();
+    assert!(error.contains("cannot open"), "{error}");
+}
+
+#[tokio::test]
+async fn a_checkpoint_of_another_authority_is_skipped() {
+    let dir = GraphDir::new("authority");
+    let engine = EngineConfig::CompactBfs;
+    let opened = open_dirs(
+        DEFAULT_GRAPH_ID,
+        &dir.wal(),
+        &dir.snapshots(),
+        settings(engine),
+        options(0),
+        16,
+    )
+    .unwrap();
+    let image = knotrel_storage::LogicalImage::new(
+        knotrel_storage::GraphIdentity {
+            graph_id: DEFAULT_GRAPH_ID.into(),
+            store_key: DEFAULT_GRAPH_ID.as_bytes().to_vec(),
+            ..knotrel_storage::GraphIdentity::default()
+        },
+        knotrel_storage::GraphConfig {
+            engine: "compact-bfs".into(),
+            authority: "external".into(),
+            persistence: "snapshot".into(),
+            ..knotrel_storage::GraphConfig::default()
+        },
+        knotrel_storage::SourceProgress::default(),
+        [],
+        [],
+    )
+    .unwrap();
+    opened
+        .log
+        .begin_checkpoint()
+        .unwrap()
+        .publish(&image)
+        .unwrap();
+    drop(opened);
+    let reopened = open_dirs(
+        DEFAULT_GRAPH_ID,
+        &dir.wal(),
+        &dir.snapshots(),
+        settings(engine),
+        options(0),
+        16,
+    )
+    .unwrap();
+    let reason = &reopened.report.skipped_checkpoints[0].1;
+    assert!(reason.contains("authority"), "{reason}");
 }
