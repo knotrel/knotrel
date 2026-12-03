@@ -1,4 +1,4 @@
-//! Backup sets: manifest format, publication and file verification.
+//! Backup sets: taking, verifying and reading a graph's backup.
 //!
 //! **Experimental, planned for Knotrel 1.4.0.** Decision:
 //! [ADR 0021](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0021-backup-restore-and-format-upgrade.md)
@@ -10,8 +10,8 @@
 //!
 //! | File | Content |
 //! | --- | --- |
-//! | [`CHECKPOINT_FILE`] | a byte-for-byte copy of a published checkpoint at position C (durable graph), or of the published snapshot (`external/snapshot` graph) |
-//! | `segments/<base position>.wal` | byte-for-byte copies of the log segments after C, the last one cut right after record E (durable graphs only) |
+//! | [`CHECKPOINT_FILE`] | the published checkpoint at position C (durable graph), or the published snapshot (`external/snapshot` graph), in its own file format |
+//! | `segments/<base position>.wal` | the log records after C up to E, in the log's segment format, split where the log's own segments end (durable graphs only) |
 //! | [`SHA256SUMS_FILE`] | the digests in `sha256sum` format, informative, so a copy can be checked off-host with standard tools |
 //! | [`MANIFEST_FILE`] | the [`BackupManifest`], published last |
 //!
@@ -27,10 +27,21 @@
 //!   ([`BackupManifest::encode`], [`BackupManifest::decode`]), publishes it
 //!   last ([`publish_manifest`]) and checks every file's length and SHA-256
 //!   digest ([`verify_backup_set`]).
-//! - It does **not** read the contents of checkpoints or segments yet:
-//!   copying them under a truncation hold, cutting the last segment after E
-//!   and the record-level checks of a restore build on the log store
-//!   interfaces of [#158](https://github.com/knotrel/knotrel/issues/158).
+//! - It takes backups: [`take_durable_backup`] reads E, holds the log's
+//!   truncation from the checkpoint on and copies the checkpoint and the
+//!   records up to E; [`take_snapshot_backup`] copies the latest snapshot
+//!   with its source position. Both re-encode what they read with the
+//!   stores' deterministic encoders: the checkpoint store has no raw byte
+//!   access, so the checkpoint image is held in memory once while it is
+//!   copied.
+//! - It reads backups: [`read_backup`] streams the checkpoint and the records
+//!   to a sink and a callback, checking every digest and every record
+//!   against the manifest (graph, positions, contiguity), and
+//!   [`verify_backup`] runs the same checks without keeping anything, so a
+//!   restore can refuse a damaged set (a truncated segment, for instance)
+//!   before it replaces anything.
+//! - It does **not** restore into the catalog, replace a graph or upgrade
+//!   formats: these operations of ADR 0021 build on this module.
 //!
 //! # Integrity, not authentication
 //!
@@ -42,9 +53,13 @@
 
 mod error;
 mod manifest;
+mod read;
 mod set;
 mod sha256;
+mod take;
 
+#[cfg(test)]
+mod flow_tests;
 #[cfg(test)]
 mod tests;
 
@@ -54,7 +69,9 @@ pub use manifest::{
     FileRole, MANIFEST_FILE, MANIFEST_FORMAT_VERSION, MAX_BACKUP_FILES, MAX_BACKUP_ID_BYTES,
     MAX_MANIFEST_BYTES, SEGMENTS_DIR, SHA256SUMS_FILE, Sha256Digest, SourceReference,
 };
+pub use read::{RestoredBackup, read_backup, verify_backup};
 pub use set::{
     VerifiedBackup, check_backup_id, create_backup_dir, publish_manifest, read_manifest,
     verify_backup_set,
 };
+pub use take::{BackupReport, BackupRequest, take_durable_backup, take_snapshot_backup};
