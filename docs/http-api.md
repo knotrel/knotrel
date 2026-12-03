@@ -1175,7 +1175,7 @@ requires `KNOTREL_AUTH=gateway-identity`.
 | Level | Recorded |
 | --- | --- |
 | `off` (default) | nothing |
-| `changes` | every request whose action is `mutate`, `feeder-control`, `feeder-data`, `import`, `graph-admin` or `tenant-admin`, **allowed or refused**; every other refusal (401, 403, 429), probes included |
+| `changes` | every request whose action is `mutate`, `feeder-control`, `feeder-data`, `import`, `graph-admin` or `tenant-admin`, **allowed or refused**; every other refusal (401, 403, 429), probes included; every failed request (4xx, 5xx or dropped) whose method is not `GET`, `HEAD` or `OPTIONS`, such as another tenant's mutation on a per-graph route, answered 404 before the mutation is parsed |
 | `all` | as `changes`, plus allowed `read` and `inspect` requests |
 
 Successful probes and metrics scrapes are never recorded.
@@ -1187,7 +1187,7 @@ Successful probes and metrics scrapes are never recorded.
 | `status` | HTTP status of the response; absent if the request was dropped first. For `allowed` it tells whether the request then succeeded |
 | `method`, `route` | HTTP method and route template (`unmatched` for an unregistered path) |
 | `action` | the deciding action: the one refused, or the most significant one allowed (a batch with a mutation records `mutate`) |
-| `graph`, `graph_tenant` | the graph the action applied to and its owning tenant, when there is one |
+| `graph`, `graph_tenant` | the graph the action applied to and its owning tenant, when there is one. On a per-graph route: the graph ID in the path and the tenant the request resolved to, which is the caller's own tenant when the graph belongs to another (404) |
 | `actor`, `actor_tenant` | the verified subject and its tenant; **only with `identity=verified`**. A 401 is never attributed to the subject the client claimed |
 | `reason` | the reason category of a refusal (`missing_subject`, `unknown_role`, `missing_role`, `tenant_mismatch`, `rate_limited`, `rate_table_full`…) |
 | `request_id` | the `request_id` of the request's log lines |

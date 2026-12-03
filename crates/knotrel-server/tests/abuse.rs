@@ -1,10 +1,10 @@
 //! Abuse controls and abuse tests with authentication on (issue #185, M8.4
 //! and M8.5): rate limits per identity, resource bounds that authentication
 //! must not bypass, unauthorized replacement and progress claims, feeder
-//! failover between identities, stale feeder ownership and malformed inputs.
+//! failover between identities, stale feeder ownership, malformed inputs, and
+//! cross-graph and cross-tenant access on every per-graph route (#155).
 //!
-//! Cross-graph and cross-tenant access on the per-graph routes is tested with
-//! those routes (#155). The rate limiter's refill and recovery are tested on
+//! The rate limiter's refill and recovery are tested on
 //! an explicit clock in `abuse.rs`; here the rates are slow enough (per
 //! minute) that no token is refilled while a test runs.
 
@@ -1028,4 +1028,395 @@ async fn malformed_inputs_are_refused_without_effect_on_every_route() {
     assert!(cases > 2_000, "{cases}");
     // Nothing was applied and the server is as ready as before.
     assert_eq!(state(&app).await, before);
+}
+
+// ---------------------------------------------------------------------------
+// M8.5: cross-graph and cross-tenant access on the per-graph routes (#155)
+// ---------------------------------------------------------------------------
+
+/// Every role except `tenant-admin`.
+const ALL_ROLES: &str =
+    "probe,metrics,read,inspect,mutate,feeder-control,feeder-data,import,graph-admin";
+/// A graph ID that never exists.
+const NEVER: &str = "g_00000000-0000-4000-8000-000000000000";
+
+async fn instance_of(app: &Router) -> String {
+    let reader = who("reader", Some("acme"), "read");
+    let mut request = Request::builder().method("GET").uri("/v1/stats");
+    for (name, value) in &reader {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    response.headers()[INSTANCE].to_str().unwrap().to_owned()
+}
+
+async fn create_graph(app: &Router, mode: &str) -> String {
+    let admin = who("admin", Some("acme"), "graph-admin");
+    let created = send(
+        app,
+        "POST",
+        "/v1/graphs",
+        &admin,
+        Some(json!({"mode": mode})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    created.json()["id"].as_str().unwrap().to_owned()
+}
+
+/// A valid request to a per-graph feeder route of `graph`, by session
+/// `session` at `epoch`: `(route, body)`.
+fn feeder_request(
+    route: &'static str,
+    instance: &str,
+    graph: &str,
+    session: &str,
+    epoch: u64,
+) -> (&'static str, Value) {
+    let progress = json!({
+        "instance_id": instance, "graph_id": graph, "generation": 1,
+        "feeder_session_id": session, "feeder_epoch": epoch,
+    });
+    let mut body = match route {
+        "session" => json!({"instance_id": instance, "feeder_session_id": session,
+                            "feeder_epoch": epoch, "lease_duration_ms": 30_000}),
+        "heartbeat" => json!({"instance_id": instance, "feeder_session_id": session,
+                              "feeder_epoch": epoch}),
+        "import" => json!({"instance_id": instance, "graph_id": graph, "mode": "create_only",
+                           "feeder_session_id": session, "feeder_epoch": epoch,
+                           "source_id": "pg-1", "source_epoch": "ep-1", "source_position": "pos-0",
+                           "nodes": ["1", "2", "3"], "edges": [{"source": "1", "target": "2"}]}),
+        _ => progress,
+    };
+    let extra = match route {
+        "events" => json!({"source_id": "pg-1", "source_epoch": "ep-1",
+                           "events": [link_event(1, "2", "3")]}),
+        "barrier" => json!({"barrier_delivery_sequence": 1, "barrier_source_position": "pos-1"}),
+        "gap" => json!({"failed_delivery_sequence": 2, "reason": "lost"}),
+        _ => json!({}),
+    };
+    for (name, value) in extra.as_object().unwrap() {
+        body[name] = value.clone();
+    }
+    (route, body)
+}
+
+const FEEDER_ROUTES: [&str; 6] = ["session", "heartbeat", "import", "events", "barrier", "gap"];
+
+/// Every per-graph route of `graph` with a valid request: `(method, path,
+/// body)`. Feeder requests carry `session` at `epoch`.
+fn per_graph_requests(
+    instance: &str,
+    graph: &str,
+    session: &str,
+    epoch: u64,
+) -> Vec<(&'static str, String, Option<Value>)> {
+    let base = format!("/v1/graphs/{graph}");
+    let mut requests = vec![
+        (
+            "POST",
+            format!("{base}/operations"),
+            Some(json!({"op": "link", "source": "5", "target": "6"})),
+        ),
+        (
+            "POST",
+            format!("{base}/batch"),
+            Some(json!({"operations": [{"op": "link", "source": "7", "target": "8"}]})),
+        ),
+        ("GET", format!("{base}/stats"), None),
+        ("GET", format!("{base}/nodes"), None),
+        ("GET", format!("{base}/nodes/1"), None),
+        ("GET", format!("{base}/nodes/1/edges"), None),
+        ("GET", format!("{base}/edges"), None),
+    ];
+    for route in FEEDER_ROUTES {
+        let (route, body) = feeder_request(route, instance, graph, session, epoch);
+        requests.push(("POST", format!("{base}/feeder/{route}"), Some(body)));
+    }
+    requests
+}
+
+/// What a refused request must leave unchanged on `graph`: its stats body
+/// and version headers, read by its owning tenant.
+async fn graph_state(app: &Router, graph: &str) -> (String, Option<String>) {
+    let reader = who("auditor", Some("acme"), "read");
+    let path = format!("/v1/graphs/{graph}/stats");
+    let mut request = Request::builder().method("GET").uri(&path);
+    for (name, value) in &reader {
+        request = request.header(*name, *value);
+    }
+    let response = app
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "{path}");
+    let tag = response
+        .headers()
+        .get("etag")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let body = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (String::from_utf8_lossy(&body).into_owned(), tag)
+}
+
+async fn feed(
+    app: &Router,
+    headers: &[(&str, &str)],
+    instance: &str,
+    graph: &str,
+    route: &'static str,
+    session: &str,
+    epoch: u64,
+) -> Reply {
+    let (route, body) = feeder_request(route, instance, graph, session, epoch);
+    send(
+        app,
+        "POST",
+        &format!("/v1/graphs/{graph}/feeder/{route}"),
+        &with_instance(headers, instance),
+        Some(body),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn another_tenant_on_every_per_graph_route_sees_an_unknown_graph() {
+    let app = router_with_config(
+        ServerConfig::default()
+            .with_inspection(true)
+            .with_authentication(gateway()),
+    );
+    let instance = instance_of(&app).await;
+    let direct = create_graph(&app, "standalone").await;
+    let fed = create_graph(&app, "source_managed").await;
+    // The owner writes one graph and feeds the other.
+    let owner = who("owner", Some("acme"), ALL_ROLES);
+    let applied = send(
+        &app,
+        "POST",
+        &format!("/v1/graphs/{direct}/operations"),
+        &owner,
+        Some(json!({"op": "link", "source": "1", "target": "2"})),
+    )
+    .await;
+    assert_eq!(applied.status, StatusCode::OK, "{}", applied.body);
+    for route in ["session", "import"] {
+        let reply = feed(&app, &owner, &instance, &fed, route, "sess-a", 1).await;
+        assert!(reply.status.is_success(), "{route}: {}", reply.body);
+    }
+    let before = (
+        graph_state(&app, &direct).await,
+        graph_state(&app, &fed).await,
+    );
+
+    // A principal of another tenant with every role except `tenant-admin`,
+    // replaying the owner's session or claiming a newer epoch.
+    let intruder = with_instance(&who("intruder", Some("globex"), ALL_ROLES), &instance);
+    let mut checked = 0;
+    for graph in [direct.as_str(), fed.as_str()] {
+        for epoch in [1, 2] {
+            let known = per_graph_requests(&instance, graph, "sess-a", epoch);
+            let unknown = per_graph_requests(&instance, NEVER, "sess-a", epoch);
+            for ((method, path, body), (_, never_path, never_body)) in
+                known.into_iter().zip(unknown)
+            {
+                let reply = send(&app, method, &path, &intruder, body.clone()).await;
+                let never = send(&app, method, &never_path, &intruder, never_body).await;
+                assert_eq!(
+                    reply.status,
+                    StatusCode::NOT_FOUND,
+                    "{method} {path}: {}",
+                    reply.body
+                );
+                assert_eq!(reply.code(), "graph_not_found", "{method} {path}");
+                // The same answer as a graph that never existed.
+                assert_eq!(reply.body, never.body, "{method} {path}");
+                // Naming the owner's tenant needs `tenant-admin`.
+                let selected = format!("{path}?tenant=acme");
+                let reply = send(&app, method, &selected, &intruder, body).await;
+                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{method} {selected}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 2 * 2 * 13);
+    assert_eq!(
+        (
+            graph_state(&app, &direct).await,
+            graph_state(&app, &fed).await
+        ),
+        before
+    );
+    // The owner's session was neither fenced nor taken over.
+    let heartbeat = feed(&app, &owner, &instance, &fed, "heartbeat", "sess-a", 1).await;
+    assert_eq!(heartbeat.status, StatusCode::OK, "{}", heartbeat.body);
+    let events = feed(&app, &owner, &instance, &fed, "events", "sess-a", 1).await;
+    assert_eq!(events.status, StatusCode::OK, "{}", events.body);
+}
+
+#[tokio::test]
+async fn a_feeder_session_is_bound_to_its_graph() {
+    let app = router_with_config(ServerConfig::default().with_authentication(gateway()));
+    let instance = instance_of(&app).await;
+    let first = create_graph(&app, "source_managed").await;
+    let second = create_graph(&app, "source_managed").await;
+    let feeder = who("feeder-a", Some("acme"), FEEDER);
+    for route in ["session", "import"] {
+        let reply = feed(&app, &feeder, &instance, &first, route, "sess-a", 1).await;
+        assert!(reply.status.is_success(), "{route}: {}", reply.body);
+    }
+    let before = graph_state(&app, &second).await;
+
+    // The first graph's session is unknown on the second graph.
+    for route in ["heartbeat", "import", "events", "barrier", "gap"] {
+        let reply = feed(&app, &feeder, &instance, &second, route, "sess-a", 1).await;
+        assert!(
+            reply.status.is_client_error(),
+            "{route}: {} {}",
+            reply.status,
+            reply.body
+        );
+    }
+    assert_eq!(graph_state(&app, &second).await, before);
+
+    // Sessions are per graph: opening, then taking over, the same session ID
+    // on the second graph does not fence the first graph's session.
+    for epoch in [1, 5] {
+        let reply = feed(
+            &app, &feeder, &instance, &second, "session", "sess-a", epoch,
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK, "{epoch}: {}", reply.body);
+    }
+    let heartbeat = feed(&app, &feeder, &instance, &first, "heartbeat", "sess-a", 1).await;
+    assert_eq!(heartbeat.status, StatusCode::OK, "{}", heartbeat.body);
+    let events = feed(&app, &feeder, &instance, &first, "events", "sess-a", 1).await;
+    assert_eq!(events.status, StatusCode::OK, "{}", events.body);
+    // ...and the second graph's older epoch stays fenced there.
+    let stale = feed(&app, &feeder, &instance, &second, "heartbeat", "sess-a", 1).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "{}", stale.body);
+}
+
+#[tokio::test]
+async fn one_budget_covers_every_graph_and_per_graph_feeder_routes_are_exempt() {
+    let app = limited("3/min", 3);
+    let instance = instance_of(&app).await;
+    let first = create_graph(&app, "standalone").await;
+    let second = create_graph(&app, "standalone").await;
+    let fed = create_graph(&app, "source_managed").await;
+    let client = who("client", Some("acme"), "read,mutate");
+    let link = || Some(json!({"op": "link", "source": "1", "target": "2"}));
+    for (method, path, body) in [
+        ("POST", format!("/v1/graphs/{first}/operations"), link()),
+        ("POST", format!("/v1/graphs/{second}/operations"), link()),
+        ("GET", format!("/v1/graphs/{first}/stats"), None),
+    ] {
+        let reply = send(&app, method, &path, &client, body).await;
+        assert!(reply.status.is_success(), "{path}: {}", reply.body);
+    }
+    // Spreading requests over graphs does not multiply the budget.
+    let refused = send(
+        &app,
+        "GET",
+        &format!("/v1/graphs/{second}/stats"),
+        &client,
+        None,
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.retry_after.is_some());
+    // The same identity's feeder traffic is fenced by its session instead.
+    let feeder = who("client", Some("acme"), FEEDER);
+    assert_eq!(
+        feed(&app, &feeder, &instance, &fed, "session", "sess-a", 1)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    for _ in 0..5 {
+        let reply = feed(&app, &feeder, &instance, &fed, "heartbeat", "sess-a", 1).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+}
+
+#[tokio::test]
+async fn malformed_inputs_on_the_per_graph_routes_change_nothing() {
+    let app = router_with_config(ServerConfig::default().with_authentication(gateway()));
+    let instance = instance_of(&app).await;
+    let direct = create_graph(&app, "standalone").await;
+    let fed = create_graph(&app, "source_managed").await;
+    let all = with_instance(&who("fuzzer", Some("acme"), ALL_ROLES), &instance);
+    let opened = feed(&app, &all, &instance, &fed, "session", "sess-a", 1).await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+    let before = (
+        graph_state(&app, &direct).await,
+        graph_state(&app, &fed).await,
+    );
+    let mut random = SplitMix(0x0185_0002_0185_0002);
+    let mut cases = 0;
+    for (graph, routes) in [
+        (direct.as_str(), &["operations", "batch"][..]),
+        (fed.as_str(), &FEEDER_ROUTES[..]),
+    ] {
+        let requests = per_graph_requests(&instance, graph, "sess-a", 1);
+        for (_, path, body) in requests.into_iter().filter(|(method, path, _)| {
+            *method == "POST" && routes.iter().any(|r| path.ends_with(r))
+        }) {
+            let bytes = body.unwrap().to_string().into_bytes();
+            for _ in 0..120 {
+                let mutated = corrupt(&bytes, &mut random);
+                let reply = send_raw(
+                    &app,
+                    "POST",
+                    &path,
+                    &all,
+                    Some("application/json"),
+                    mutated.clone(),
+                )
+                .await;
+                let shown = format!("{path} {:?}", String::from_utf8_lossy(&mutated));
+                assert!(
+                    reply.status.is_client_error()
+                        && reply.status != StatusCode::UNAUTHORIZED
+                        && reply.status != StatusCode::FORBIDDEN,
+                    "{shown}: {} {}",
+                    reply.status,
+                    reply.body
+                );
+                assert_eq!(reply.json()["result"], "error", "{shown}: {}", reply.body);
+                cases += 1;
+            }
+        }
+    }
+    // Malformed graph IDs in the path.
+    for id in [
+        "%FF",
+        "g_not-a-uuid",
+        "..",
+        "G_00000000-0000-4000-8000-000000000000",
+    ] {
+        for (method, path, body) in per_graph_requests(&instance, id, "sess-a", 1) {
+            let reply = send(&app, method, &path, &all, body).await;
+            assert!(
+                reply.status.is_client_error() && reply.status != StatusCode::FORBIDDEN,
+                "{method} {path}: {} {}",
+                reply.status,
+                reply.body
+            );
+            cases += 1;
+        }
+    }
+    assert!(cases > 900, "{cases}");
+    // Nothing was applied to either graph.
+    assert_eq!(
+        (
+            graph_state(&app, &direct).await,
+            graph_state(&app, &fed).await
+        ),
+        before
+    );
 }

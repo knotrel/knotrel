@@ -212,6 +212,42 @@ async fn audit_events_record_verified_actors_and_never_leak_secrets() {
     assert_eq!(events[2]["reason"], "tenant_selection_denied");
     assert_eq!(events[2]["actor"], "app-reader");
 
+    // -- Per-graph routes ----------------------------------------------------
+    let app = audited(AuditLevel::Changes, None);
+    let admin = [(SUBJECT, "admin"), (TENANT, "acme"), (ROLES, "graph-admin")];
+    let (status, created) = send(&app, "POST", "/v1/graphs", &admin, Some("{}".into())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let id = serde_json::from_str::<Value>(&created).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let path = format!("/v1/graphs/{id}/operations");
+    let (status, _) = send(&app, "POST", &path, &writer, Some(link.clone())).await;
+    assert_eq!(status, StatusCode::OK);
+    // Another tenant's attempt is recorded under its own tenant, with the 404
+    // it got, and changes nothing.
+    let intruder = [
+        (SUBJECT, "intruder"),
+        (TENANT, "globex"),
+        (ROLES, "read,mutate"),
+    ];
+    let (status, _) = send(&app, "POST", &path, &intruder, Some(link.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let events = audit_events(&capture.take());
+    assert_eq!(events.len(), 3, "{events:#?}");
+    let applied = &events[1];
+    assert_eq!(applied["route"], "/v1/graphs/{graph_id}/operations");
+    assert_eq!(applied["action"], "mutate");
+    assert_eq!(applied["graph"], id.as_str());
+    assert_eq!(applied["graph_tenant"], "acme");
+    assert_eq!(applied["actor"], "app-writer");
+    let probe = &events[2];
+    assert_eq!(probe["outcome"], "allowed");
+    assert_eq!(probe["status"], 404);
+    assert_eq!(probe["graph_tenant"], "globex");
+    assert_eq!(probe["actor"], "intruder");
+    assert_eq!(probe["actor_tenant"], "globex");
+
     // -- Sanitization: payloads and credentials never reach logs or bodies --
     let markers = [
         "MARKER-BODY-11",
