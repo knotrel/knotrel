@@ -347,8 +347,10 @@ mod hdt;
 mod hdt_forest;
 mod hdt_profile;
 mod index;
+mod memory;
 pub use hdt::{HdtGraph, HdtStats};
 pub use hdt_profile::{HdtLevelStorage, HdtStorageStats};
+pub use memory::{BatchOp, GrowthBound};
 mod reference;
 pub use configuration::{ConnectivityGraph, EngineConfig, GraphLimits};
 pub use dynamic::{ForestGraph, ForestStats};
@@ -456,6 +458,9 @@ pub struct Graph {
     nodes: Option<Vec<NodeId>>,
     adjacency: Vec<Vec<usize>>,
     edges: usize,
+    /// Sum of the adjacency vectors' capacities, kept so that
+    /// [`Graph::allocated_bytes`] reads in O(1).
+    list_capacity: usize,
 }
 
 /// Minimum entries examined per round before [`Graph::connected`] chooses a
@@ -735,8 +740,10 @@ impl Graph {
         let reverse = self.adjacency[b]
             .binary_search(&a)
             .expect_err("symmetric absence");
+        let before = self.adjacency[a].capacity() + self.adjacency[b].capacity();
         self.adjacency[a].insert(position, b);
         self.adjacency[b].insert(reverse, a);
+        self.list_capacity += self.adjacency[a].capacity() + self.adjacency[b].capacity() - before;
         self.edges += 1;
         Ok(true)
     }
@@ -900,11 +907,13 @@ impl Graph {
                 );
             }
         }
+        let list_capacity = adjacency.iter().map(Vec::capacity).sum();
         Self {
             ids: map,
             nodes: None,
             adjacency,
             edges: incidences / 2,
+            list_capacity,
         }
     }
 
@@ -1038,9 +1047,56 @@ impl Graph {
         if let Some(&index) = self.ids.get(&node) {
             let list = &mut self.adjacency[index];
             if list.is_empty() {
+                self.list_capacity -= list.capacity();
                 *list = Vec::new();
             }
         }
+    }
+
+    /// Estimated heap bytes of the graph's containers (ADR 0023): the ID map,
+    /// the optional node index and the adjacency vectors at their capacity.
+    /// O(1).
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        memory::map_bytes(&self.ids)
+            .saturating_add(self.nodes.as_ref().map_or(0, memory::vec_bytes))
+            .saturating_add(memory::vec_bytes(&self.adjacency))
+            .saturating_add(memory::bytes_of(self.list_capacity, size_of::<usize>()))
+    }
+
+    /// Upper bound of the growth of `new_nodes` registrations and of `pushes`
+    /// adjacency insertions per vertex (`None` for a vertex not registered
+    /// yet), each reallocation counted at its peak. O(touched vertices).
+    pub(crate) fn growth(
+        &self,
+        new_nodes: usize,
+        pushes: impl IntoIterator<Item = (NodeId, usize)>,
+    ) -> u64 {
+        let mut bytes = memory::map_growth(&self.ids, new_nodes)
+            .saturating_add(memory::vec_push_growth(&self.adjacency, new_nodes))
+            .saturating_add(
+                self.nodes
+                    .as_ref()
+                    .map_or(0, |nodes| memory::vec_push_growth(nodes, new_nodes)),
+            );
+        for (node, count) in pushes {
+            let (len, capacity) = self.ids.get(&node).map_or((0, 0), |&index| {
+                (
+                    self.adjacency[index].len(),
+                    self.adjacency[index].capacity(),
+                )
+            });
+            bytes =
+                bytes.saturating_add(memory::vec_growth(len, capacity, count, size_of::<usize>()));
+        }
+        bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_accounting(&self) {
+        assert_eq!(
+            self.list_capacity,
+            self.adjacency.iter().map(Vec::capacity).sum::<usize>()
+        );
     }
 
     /// Returns the adjacency capacity (elements) held by `node`, if present.

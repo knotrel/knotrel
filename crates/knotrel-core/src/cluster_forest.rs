@@ -44,7 +44,7 @@
 //! growth is amortized `O(1)` and can cause latency spikes. Space is
 //! `O(V + E)` words.
 
-use crate::{GraphError, NodeId};
+use crate::{GraphError, NodeId, memory};
 use rustc_hash::FxHashMap;
 
 /// Absent handle.
@@ -248,6 +248,9 @@ pub(crate) struct ClusterForestGraph {
     path: Vec<u32>,
     moved: Vec<u32>,
     stats: ClusterForestStats,
+    /// Heap bytes of the vertices' level lists (the `vertex_lists` entries
+    /// and their edge vectors), kept so that `allocated_bytes` reads in O(1).
+    list_bytes: u64,
 }
 
 /// `⌊log₂ value⌋`; panics on zero in every build (a zero size would mean a
@@ -308,6 +311,88 @@ impl ClusterForestGraph {
     /// Live edges, O(1).
     pub(crate) fn edge_count(&self) -> usize {
         self.edge_index.len()
+    }
+
+    /// Estimated heap bytes of the graph's containers (ADR 0023): the ID and
+    /// edge maps, the node and edge arenas with their free lists, the level
+    /// lists and the search scratch the graph keeps between calls. O(1).
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let scratch = self
+            .sides
+            .iter()
+            .map(|side| {
+                memory::vec_bytes(&side.queue).saturating_add(memory::vec_bytes(&side.detached))
+            })
+            .chain(self.chains.iter().map(memory::vec_bytes))
+            .chain([
+                memory::vec_bytes(&self.trees),
+                memory::vec_bytes(&self.path),
+                memory::vec_bytes(&self.moved),
+            ])
+            .fold(0_u64, u64::saturating_add);
+        memory::map_bytes(&self.ids)
+            .saturating_add(memory::map_bytes(&self.edge_index))
+            .saturating_add(memory::vec_bytes(&self.nodes))
+            .saturating_add(memory::vec_bytes(&self.free_nodes))
+            .saturating_add(memory::vec_bytes(&self.vertex_lists))
+            .saturating_add(memory::vec_bytes(&self.edges))
+            .saturating_add(memory::vec_bytes(&self.free_edges))
+            .saturating_add(self.list_bytes)
+            .saturating_add(scratch)
+    }
+
+    /// Upper bound of the growth of `new_nodes` registrations, `links` edge
+    /// insertions and `pushes` level-list insertions per vertex (`None` for a
+    /// vertex not registered yet), ignoring free-slot reuse. A vertex is one
+    /// node and a link allocates at most three (the arena stays below
+    /// 3·(2V + E) nodes). Neither cuts nor the search scratch's growth past
+    /// its largest earlier size are bounded here.
+    pub(crate) fn growth(
+        &self,
+        new_nodes: usize,
+        links: usize,
+        pushes: impl IntoIterator<Item = (NodeId, usize)>,
+    ) -> u64 {
+        let arena = new_nodes.saturating_add(links.saturating_mul(3));
+        let mut bytes = memory::map_growth(&self.ids, new_nodes)
+            .saturating_add(memory::vec_push_growth(&self.vertex_lists, new_nodes))
+            .saturating_add(memory::vec_push_growth(&self.nodes, arena))
+            .saturating_add(memory::vec_push_growth(&self.edges, links))
+            .saturating_add(memory::map_growth(&self.edge_index, links));
+        for (node, count) in pushes {
+            let lists = self
+                .ids
+                .get(&node)
+                .map(|&vertex| &self.vertex_lists[self.nodes[vertex as usize].aux as usize]);
+            // `count` pushes land in at most `count` new level entries, and in
+            // the worst case all in one edge vector, new or existing.
+            let mut list = memory::vec_growth(0, 0, count, size_of::<u32>());
+            let mut entries = memory::vec_growth(0, 0, count, size_of::<LevelList>());
+            if let Some(lists) = lists {
+                entries = memory::vec_push_growth(lists, count);
+                for level in lists {
+                    list = list.max(memory::vec_push_growth(&level.edges, count));
+                }
+            }
+            bytes = bytes.saturating_add(entries).saturating_add(list);
+        }
+        bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_accounting(&self) {
+        let lists: u64 = self
+            .vertex_lists
+            .iter()
+            .map(|lists| {
+                memory::vec_bytes(lists)
+                    + lists
+                        .iter()
+                        .map(|level| memory::vec_bytes(&level.edges))
+                        .sum::<u64>()
+            })
+            .sum();
+        assert_eq!(self.list_bytes, lists);
     }
 
     /// Diagnostic counters since creation.
@@ -530,6 +615,7 @@ impl ClusterForestGraph {
         let bitmap = self.nodes[vertex].bitmap;
         let index = Self::list_index(bitmap, level);
         let lists = &mut self.vertex_lists[self.nodes[vertex].aux as usize];
+        let before = memory::vec_bytes(lists);
         if bitmap & bit == 0 {
             lists.insert(
                 index,
@@ -541,9 +627,13 @@ impl ClusterForestGraph {
             self.nodes[vertex].bitmap |= bit;
         }
         debug_assert_eq!(lists[index].level, level);
+        let after = memory::vec_bytes(lists);
         let list = &mut lists[index].edges;
+        let list_before = memory::vec_bytes(list);
         self.edges[edge as usize].position[end] = list.len() as u32;
         list.push(edge);
+        self.list_bytes =
+            self.list_bytes + (after - before) + (memory::vec_bytes(list) - list_before);
     }
 
     /// Removes `edge` from endpoint `end`'s list; O(1) worst case plus O(64)
@@ -568,6 +658,7 @@ impl ClusterForestGraph {
             record.position[side] = at as u32;
         }
         if list.is_empty() {
+            self.list_bytes -= memory::vec_bytes(list);
             lists.remove(index);
             self.nodes[vertex as usize].bitmap &= !level_bit(level);
         }
