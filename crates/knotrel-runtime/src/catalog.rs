@@ -328,10 +328,21 @@ impl DataLayout {
     /// # Errors
     ///
     /// The I/O error of the step that failed. A failure in step 1 leaves the
-    /// graph's files in place; a failure in step 2 renames them back (if
-    /// that also fails, startup does it). The staging directory is left for
-    /// the caller to remove.
+    /// graph's files in place; a failed rename in step 2 renames them back
+    /// (if that also fails, startup does it), while a failed sync after it
+    /// leaves the replace published but possibly not durable. The staging
+    /// directory is left for the caller to remove.
     pub fn swap_replacement(&self, id: &GraphId) -> io::Result<()> {
+        self.swap_with(id, &|from, to| std::fs::rename(from, to))
+    }
+
+    /// [`Self::swap_replacement`] with its renames done by `rename`, so a
+    /// test can fail one of them.
+    fn swap_with(
+        &self,
+        id: &GraphId,
+        rename: &dyn Fn(&Path, &Path) -> io::Result<()>,
+    ) -> io::Result<()> {
         let graphs = self.graphs_dir();
         let current = self.graph(id).dir;
         let staged = self.replace_staging(id).dir;
@@ -343,14 +354,13 @@ impl DataLayout {
             ));
         }
         remove_tree(&replaced)?;
-        std::fs::rename(&current, &replaced)?;
+        rename(&current, &replaced)?;
         sync_dir(&graphs)?;
-        if let Err(error) = std::fs::rename(&staged, &current).and_then(|()| sync_dir(&graphs)) {
-            if !current.exists() {
-                let _ = std::fs::rename(&replaced, &current).and_then(|()| sync_dir(&graphs));
-            }
+        if let Err(error) = rename(&staged, &current) {
+            let _ = rename(&replaced, &current).and_then(|()| sync_dir(&graphs));
             return Err(error);
         }
+        sync_dir(&graphs)?;
         let _ = remove_tree(&replaced);
         Ok(())
     }
@@ -1146,5 +1156,43 @@ impl CatalogTxn<'_> {
         let mut next = self.published.clone();
         next.remove_graph(id.as_str())?;
         self.publish(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A failed publication rename puts the graph's files back, and leaves
+    /// the staging directory to the caller.
+    #[test]
+    fn a_failed_swap_puts_the_graph_files_back() {
+        let root = std::env::temp_dir().join(format!(
+            "knotrel-runtime-swap-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let layout = DataLayout::new(&root);
+        let id = GraphId::parse("g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90").unwrap();
+        let current = layout.graph(&id).dir;
+        let staged = layout.replace_staging(&id).dir;
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(current.join("old"), b"old").unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let error = layout
+            .swap_with(&id, &|from, to| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    return Err(io::Error::other("injected"));
+                }
+                std::fs::rename(from, to)
+            })
+            .unwrap_err();
+        assert_eq!(error.to_string(), "injected");
+        assert_eq!(calls.get(), 3, "the files were renamed back");
+        assert!(current.join("old").is_file());
+        assert!(staged.is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

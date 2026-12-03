@@ -104,11 +104,7 @@ pub fn materialize_durable_backup(
         ));
     }
     let shift = target.position_shift;
-    let shifted = |position: u64| {
-        position.checked_add(shift).ok_or_else(|| {
-            BackupError::InvalidManifest("a shifted commit position overflows".into())
-        })
-    };
+    let shifted = |position: u64| position.checked_add(shift).ok_or_else(overflow);
     let checkpoint_position = shifted(manifest.checkpoint_position)?;
     let end_position = shifted(manifest.end_position)?;
     if log.appended_position().get() != checkpoint_position {
@@ -182,9 +178,7 @@ pub fn materialize_snapshot_backup(
     let read = read_backup(dir, limits, &mut collector, &mut |_| Ok(()))?;
     let image = collector.into_image().map_err(BackupError::Store)?;
     let mut progress = image.header().progress.clone();
-    if let Some(generation) = target.generation {
-        progress.generation = generation;
-    }
+    progress.generation = target.generation.unwrap_or(progress.generation);
     let image = relabel(image, target, progress)?;
     snapshots
         .publish(&mut image.source())
@@ -226,13 +220,20 @@ fn relabel(
         .map_err(BackupError::Store)
 }
 
+/// The error of a commit position that overflows once shifted.
+fn overflow() -> BackupError {
+    BackupError::InvalidManifest("a shifted commit position overflows".into())
+}
+
 /// `window` with every entry's position shifted by `shift`. `O(entries)`.
 fn shift_window(window: &IdempotencyWindow, shift: u64) -> Result<IdempotencyWindow, BackupError> {
     let mut shifted = IdempotencyWindow::with_capacity(window.capacity());
     for entry in window.iter() {
-        let position = entry.position.get().checked_add(shift).ok_or_else(|| {
-            BackupError::InvalidManifest("a shifted commit position overflows".into())
-        })?;
+        let position = entry
+            .position
+            .get()
+            .checked_add(shift)
+            .ok_or_else(overflow)?;
         shifted
             .insert(WindowEntry {
                 position: CommitPosition::new(position),

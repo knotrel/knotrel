@@ -881,6 +881,7 @@ fn an_interrupted_replace_is_rolled_back_or_cleaned_at_startup() {
     );
     // Not a graph identifier: left alone.
     mark(&graphs.join("notes.replace"), "keep");
+    mark(&graphs.join("notes.replaced"), "keep");
 
     let (_catalog, report) = open(dir.path());
     assert_eq!(
@@ -896,6 +897,7 @@ fn an_interrupted_replace_is_rolled_back_or_cleaned_at_startup() {
         assert!(!graphs.join(format!("{}.replaced", id.as_str())).exists());
     }
     assert_eq!(marker(&graphs.join("notes.replace")), "keep");
+    assert_eq!(marker(&graphs.join("notes.replaced")), "keep");
     assert_eq!(report.graphs.len(), 3);
 }
 
