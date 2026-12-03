@@ -1436,6 +1436,7 @@ export interface components {
      *     | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
      *     | `graph_not_found` | 404 | graph resources and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
      *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
+     *     | `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global memory budget; nothing is changed (experimental, new in 1.4) |
      *     | `graph_unavailable` | 409 | per-graph routes: the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
      *     | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
      *     | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental); operations, batch on a `durable` graph: the key was committed with a different request (experimental, new in 1.4) |
@@ -1453,6 +1454,8 @@ export interface components {
      *     | `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection and graph resource query errors (422) |
      *     | `lease_expired` | 409 | import, events, gap, barrier: the feeder lease expired |
      *     | `loading` | 503 | operations in source-managed mode while a baseline loads; in a batch, every item of a 200 |
+     *     | `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's memory budget has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
+     *     | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: only the global memory budget has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
      *     | `mode_conflict` | 409 | every feeder route in standalone mode |
      *     | `node_limit_exceeded` | 422 | operations, batch items, events, import |
      *     | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
@@ -1502,6 +1505,7 @@ export interface components {
       | 'graph_desynchronized'
       | 'graph_not_found'
       | 'graph_quota_exceeded'
+      | 'graph_too_large'
       | 'graph_unavailable'
       | 'graph_uninitialized'
       | 'idempotency_key_reused'
@@ -1519,6 +1523,8 @@ export interface components {
       | 'invalid_request'
       | 'lease_expired'
       | 'loading'
+      | 'memory_budget_exceeded'
+      | 'memory_busy'
       | 'mode_conflict'
       | 'node_limit_exceeded'
       | 'out_of_order_sequence'
@@ -2365,7 +2371,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description The graph is `source_managed` and the request contains a mutation (`direct_mutation_disabled`); lifecycle support is off and the request contains a lifecycle operation (`topology_lifecycle_disabled`); or the graph has failed (`graph_unavailable`), a `durable` graph included after `durability_failed`. */
+    /** @description The graph is `source_managed` and the request contains a mutation (`direct_mutation_disabled`); lifecycle support is off and the request contains a lifecycle operation (`topology_lifecycle_disabled`); or the graph has failed (`graph_unavailable`), a `durable` graph included after `durability_failed`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_budget_exceeded`, the graph's or tenant's memory budget has no room for the growth; nothing is applied. */
     GraphDataConflict: {
       headers: {
         [name: string]: unknown;
@@ -2383,7 +2389,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description No admission permit (`busy`: the graph's lane is full or the tenant has its `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs), the server is draining (`shutting_down`) or the request timed out (`request_timeout`). For operations and batches of a `source_managed` graph, also the executed refusals `uninitialized`, `loading` and `desynchronized`, with the version headers. On a `durable` graph, `durability_failed`: the log could not be written or synced, the request is not acknowledged and the graph fails. */
+    /** @description No admission permit (`busy`: the graph's lane is full or the tenant has its `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs), the server is draining (`shutting_down`) or the request timed out (`request_timeout`). For operations and batches of a `source_managed` graph, also the executed refusals `uninitialized`, `loading` and `desynchronized`, with the version headers. On a `durable` graph, `durability_failed`: the log could not be written or synced, the request is not acknowledged and the graph fails. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
     GraphDataUnavailable: {
       headers: {
         [name: string]: unknown;
@@ -2754,7 +2760,7 @@ export interface operations {
       };
       /**
        * @description Mutation sent in source-managed mode (`direct_mutation_disabled`), or lifecycle
-       *     operation while lifecycle support is off (`topology_lifecycle_disabled`).
+       *     operation while lifecycle support is off (`topology_lifecycle_disabled`). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_budget_exceeded`, the graph's or tenant's memory budget has no room for the growth; nothing is applied.
        */
       409: {
         headers: {
@@ -2822,7 +2828,7 @@ export interface operations {
        *     (`shutting_down`) or request timed out (`request_timeout`; the effect of a mutation is
        *     then unknown). In source-managed mode a query is also refused while the graph has no
        *     usable generation: `uninitialized` (no baseline), `loading` (baseline import running) or
-       *     `desynchronized` (rebuild required); these three carry the version headers.
+       *     `desynchronized` (rebuild required); these three carry the version headers. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`.
        */
       503: {
         headers: {
@@ -2933,7 +2939,7 @@ export interface operations {
       /**
        * @description Source-managed mode and the batch contains a mutation (`direct_mutation_disabled`),
        *     or lifecycle support is off and the batch contains a lifecycle operation
-       *     (`topology_lifecycle_disabled`).
+       *     (`topology_lifecycle_disabled`). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_budget_exceeded`, the graph's or tenant's memory budget has no room for the growth; nothing is applied.
        */
       409: {
         headers: {
@@ -2988,7 +2994,7 @@ export interface operations {
       /**
        * @description Server busy, unavailable, shutting down, or request timed out. After
        *     `request_timeout`, the effect of the batch is unknown: an admitted worker
-       *     may still apply it later.
+       *     may still apply it later. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`.
        */
       503: {
         headers: {
@@ -3211,7 +3217,7 @@ export interface operations {
       };
       401: components['responses']['Unauthenticated'];
       403: components['responses']['Forbidden'];
-      /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `graph_already_initialized` (`create_only` on an initialized graph), `generation_exhausted`, `topology_lifecycle_disabled` (lifecycle flags without lifecycle support). */
+      /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `graph_already_initialized` (`create_only` on an initialized graph), `generation_exhausted`, `topology_lifecycle_disabled` (lifecycle flags without lifecycle support). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `graph_too_large`, the new graph alone exceeds a memory budget, or `memory_budget_exceeded`, the graph's or tenant's budget has no room; nothing is changed. */
       409: {
         headers: {
           [name: string]: unknown;
@@ -3256,7 +3262,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description Another import holds the single import permit (`import_in_progress`, answered before the body is read), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). Imports use no feeder admission lane and never answer `busy`. */
+      /** @description Another import holds the single import permit (`import_in_progress`, answered before the body is read), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). Imports use no feeder admission lane and never answer `busy`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
       503: {
         headers: {
           [name: string]: unknown;
@@ -3312,7 +3318,7 @@ export interface operations {
       };
       401: components['responses']['Unauthenticated'];
       403: components['responses']['Forbidden'];
-      /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `source_mismatch`, `source_epoch_mismatch`, `out_of_order_sequence`, `source_predecessor_mismatch`, `conflicting_duplicate`, `unverifiable_duplicate`, `sequence_exhausted`, `topology_lifecycle_disabled`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. */
+      /** @description `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `source_mismatch`, `source_epoch_mismatch`, `out_of_order_sequence`, `source_predecessor_mismatch`, `conflicting_duplicate`, `unverifiable_duplicate`, `sequence_exhausted`, `topology_lifecycle_disabled`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_budget_exceeded`, the graph's or tenant's memory budget has no room for the growth; nothing is applied. */
       409: {
         headers: {
           ETag: components['headers']['ETag'];
@@ -3364,7 +3370,7 @@ export interface operations {
             components['schemas']['ErrorOutcome'] | components['schemas']['PartialBatchFailure'];
         };
       };
-      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. */
+      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
       503: {
         headers: {
           [name: string]: unknown;
@@ -3832,7 +3838,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
-      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot`, or a `durable` graph, without `KNOTREL_DATA_DIR` (`persistence_unavailable`). */
+      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot`, or a `durable` graph, without `KNOTREL_DATA_DIR` (`persistence_unavailable`). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `graph_too_large`, the new graph alone exceeds a memory budget, or `memory_budget_exceeded`, the graph's or tenant's budget has no room; nothing is changed. */
       409: {
         headers: {
           [name: string]: unknown;
@@ -3845,7 +3851,7 @@ export interface operations {
       415: components['responses']['GraphMalformed'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
-      /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or no identifier could be generated or the catalog could not be published (`unavailable`; nothing created). */
+      /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or no identifier could be generated or the catalog could not be published (`unavailable`; nothing created). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
       503: {
         headers: {
           [name: string]: unknown;
@@ -4697,7 +4703,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
-      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `graph_already_initialized` (`create_only` on an initialized graph), `generation_exhausted`, `topology_lifecycle_disabled` (lifecycle flags without lifecycle support). */
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `graph_already_initialized` (`create_only` on an initialized graph), `generation_exhausted`, `topology_lifecycle_disabled` (lifecycle flags without lifecycle support). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `graph_too_large`, the new graph alone exceeds a memory budget, or `memory_budget_exceeded`, the graph's or tenant's budget has no room; nothing is changed. */
       409: {
         headers: {
           [name: string]: unknown;
@@ -4742,7 +4748,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description Another import holds the single import permit (`import_in_progress`, answered before the body is read), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). Imports use no feeder admission lane and never answer `busy`. */
+      /** @description Another import holds the single import permit (`import_in_progress`, answered before the body is read), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). Imports use no feeder admission lane and never answer `busy`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
       503: {
         headers: {
           [name: string]: unknown;
@@ -4811,7 +4817,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
-      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `source_mismatch`, `source_epoch_mismatch`, `out_of_order_sequence`, `source_predecessor_mismatch`, `conflicting_duplicate`, `unverifiable_duplicate`, `sequence_exhausted`, `topology_lifecycle_disabled`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. */
+      /** @description `graph_unavailable` (the graph has failed), and as on the single-graph route: `mode_conflict`, `stale_instance_id`, `session_required`, `fenced_feeder_session`, `lease_expired`, `stale_generation`, `graph_uninitialized`, `graph_desynchronized`, `source_mismatch`, `source_epoch_mismatch`, `out_of_order_sequence`, `source_predecessor_mismatch`, `conflicting_duplicate`, `unverifiable_duplicate`, `sequence_exhausted`, `topology_lifecycle_disabled`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_budget_exceeded`, the graph's or tenant's memory budget has no room for the growth; nothing is applied. */
       409: {
         headers: {
           ETag: components['headers']['ETag'];
@@ -4863,7 +4869,7 @@ export interface operations {
             components['schemas']['ErrorOutcome'] | components['schemas']['PartialBatchFailure'];
         };
       };
-      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. */
+      /** @description The feeder data lane (events, barrier and gap, `KNOTREL_FEEDER_RESERVED_JOBS` permits) is exhausted (`busy`), the graph worker is unavailable (`unavailable`), the server is draining (`shutting_down`) or the request timed out (`request_timeout`; a dispatched worker may still complete, so the outcome is uncertain). `busy` means nothing of the request was applied; it may be resubmitted unchanged. This route never answers `import_in_progress`. With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
       503: {
         headers: {
           [name: string]: unknown;

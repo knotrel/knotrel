@@ -64,10 +64,18 @@ enum Setting {
     RateLimit,
     RateLimitBurst,
     Audit,
+    MemoryBudget,
+    TenantMemoryBudget,
+    GraphMemoryBudget,
+    MaxConcurrentLoads,
+    MaxQueuedLoads,
+    ResidencyCooldownMs,
+    MemoryHighWatermark,
+    MemoryLowWatermark,
 }
 
 impl Setting {
-    const ALL: [Self; 30] = [
+    const ALL: [Self; 38] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -98,6 +106,14 @@ impl Setting {
         Self::RateLimit,
         Self::RateLimitBurst,
         Self::Audit,
+        Self::MemoryBudget,
+        Self::TenantMemoryBudget,
+        Self::GraphMemoryBudget,
+        Self::MaxConcurrentLoads,
+        Self::MaxQueuedLoads,
+        Self::ResidencyCooldownMs,
+        Self::MemoryHighWatermark,
+        Self::MemoryLowWatermark,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -132,6 +148,14 @@ impl Setting {
             Self::RateLimit => "KNOTREL_RATE_LIMIT",
             Self::RateLimitBurst => "KNOTREL_RATE_LIMIT_BURST",
             Self::Audit => "KNOTREL_AUDIT",
+            Self::MemoryBudget => "KNOTREL_MEMORY_BUDGET",
+            Self::TenantMemoryBudget => "KNOTREL_TENANT_MEMORY_BUDGET",
+            Self::GraphMemoryBudget => "KNOTREL_GRAPH_MEMORY_BUDGET",
+            Self::MaxConcurrentLoads => "KNOTREL_MAX_CONCURRENT_LOADS",
+            Self::MaxQueuedLoads => "KNOTREL_MAX_QUEUED_LOADS",
+            Self::ResidencyCooldownMs => "KNOTREL_RESIDENCY_COOLDOWN_MS",
+            Self::MemoryHighWatermark => "KNOTREL_MEMORY_HIGH_WATERMARK",
+            Self::MemoryLowWatermark => "KNOTREL_MEMORY_LOW_WATERMARK",
         }
     }
 
@@ -178,6 +202,37 @@ pub struct ServerConfig {
     wal_checkpoint_bytes: u64,
     durable_default_graph: bool,
     persistence: Option<crate::persistence::SharedPersistence>,
+    memory: MemorySettings,
+}
+
+/// The memory budgets and residency settings (experimental, new in 1.4,
+/// ADR 0020 and ADR 0023): budgets, if any, and how loads and eviction
+/// behave. Off while `global` is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemorySettings {
+    global: Option<u64>,
+    tenant: Option<u64>,
+    graph: Option<u64>,
+    max_concurrent_loads: usize,
+    max_queued_loads: usize,
+    cooldown: Duration,
+    high_watermark: u8,
+    low_watermark: u8,
+}
+
+impl Default for MemorySettings {
+    fn default() -> Self {
+        Self {
+            global: None,
+            tenant: None,
+            graph: None,
+            max_concurrent_loads: ServerConfig::DEFAULT_MAX_CONCURRENT_LOADS,
+            max_queued_loads: ServerConfig::DEFAULT_MAX_QUEUED_LOADS,
+            cooldown: ServerConfig::DEFAULT_RESIDENCY_COOLDOWN,
+            high_watermark: ServerConfig::DEFAULT_MEMORY_HIGH_WATERMARK,
+            low_watermark: ServerConfig::DEFAULT_MEMORY_LOW_WATERMARK,
+        }
+    }
 }
 
 /// A malformed or unsupported startup setting.
@@ -218,6 +273,7 @@ impl Default for ServerConfig {
             wal_checkpoint_bytes: Self::DEFAULT_WAL_CHECKPOINT_BYTES,
             durable_default_graph: false,
             persistence: None,
+            memory: MemorySettings::default(),
         }
     }
 }
@@ -257,6 +313,28 @@ impl ServerConfig {
     pub const MIN_WAL_CHECKPOINT_BYTES: u64 = 1024 * 1024;
     /// Largest accepted `KNOTREL_WAL_CHECKPOINT_BYTES`: 1 TiB.
     pub const MAX_WAL_CHECKPOINT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
+    /// Default number of graph loads running at once
+    /// (`KNOTREL_MAX_CONCURRENT_LOADS`, experimental, new in 1.4).
+    pub const DEFAULT_MAX_CONCURRENT_LOADS: usize = 2;
+    /// Largest accepted `KNOTREL_MAX_CONCURRENT_LOADS`.
+    pub const MAX_CONCURRENT_LOADS_LIMIT: usize = 64;
+    /// Default number of graph loads that may wait for room or a load slot
+    /// (`KNOTREL_MAX_QUEUED_LOADS`, experimental, new in 1.4).
+    pub const DEFAULT_MAX_QUEUED_LOADS: usize = 64;
+    /// Largest accepted `KNOTREL_MAX_QUEUED_LOADS`.
+    pub const MAX_QUEUED_LOADS_LIMIT: usize = 4096;
+    /// Default time after a load during which a graph is not evicted, except
+    /// as a last resort (`KNOTREL_RESIDENCY_COOLDOWN_MS`, experimental, new
+    /// in 1.4): 30 s.
+    pub const DEFAULT_RESIDENCY_COOLDOWN: Duration = Duration::from_secs(30);
+    /// Default high watermark of background eviction, in percent of the
+    /// global memory budget (`KNOTREL_MEMORY_HIGH_WATERMARK`, experimental,
+    /// new in 1.4).
+    pub const DEFAULT_MEMORY_HIGH_WATERMARK: u8 = 90;
+    /// Default low watermark of background eviction, in percent of the
+    /// global memory budget (`KNOTREL_MEMORY_LOW_WATERMARK`, experimental,
+    /// new in 1.4).
+    pub const DEFAULT_MEMORY_LOW_WATERMARK: u8 = 80;
     /// Default ceiling on registered vertices for configured servers.
     pub const DEFAULT_MAX_NODES: usize = 100_000;
     /// Default ceiling on live edges for configured servers.
@@ -367,6 +445,7 @@ impl ServerConfig {
             snapshots: None,
             max_graphs: Self::DEFAULT_MAX_GRAPHS,
             wal_checkpoint_bytes: Self::DEFAULT_WAL_CHECKPOINT_BYTES,
+            memory: MemorySettings::default(),
             durable_default_graph: false,
             persistence: None,
         })
@@ -692,6 +771,198 @@ impl ServerConfig {
     /// checkpoint; `0` when automatic checkpoints are off.
     pub fn wal_checkpoint_bytes(&self) -> u64 {
         self.wal_checkpoint_bytes
+    }
+
+    /// Sets the global memory budget in accounted bytes
+    /// (`KNOTREL_MEMORY_BUDGET`, experimental, new in 1.4, [ADR 0020]): it
+    /// turns residency on. The server then accounts every graph (its
+    /// engine's report of its own allocations, the inspection node index and
+    /// a fixed 64 KiB), reserves the peak of creations and imports and the
+    /// growth a batch's engine can bound beforehand, and refuses work that
+    /// does not fit ([ADR 0023]). Accounted bytes are not RSS: set the
+    /// container or cgroup memory limit above this budget. Without it (the
+    /// default) nothing is accounted, reserved or refused for memory.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_MEMORY_BUDGET` for zero.
+    ///
+    /// [ADR 0020]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0020-memory-budgets-and-whole-graph-residency.md
+    /// [ADR 0023]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0023-growth-reservation-and-reconciliation.md
+    pub fn with_memory_budget(mut self, bytes: u64) -> Result<Self, ConfigError> {
+        self.memory.global = Some(nonzero_budget(Setting::MemoryBudget, bytes)?);
+        Ok(self)
+    }
+
+    /// Sets the memory budget of every tenant, over all its graphs
+    /// (`KNOTREL_TENANT_MEMORY_BUDGET`, experimental, new in 1.4); the
+    /// default graph is exempt. Default: the global budget. It has no effect
+    /// without [`Self::with_memory_budget`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_TENANT_MEMORY_BUDGET` for zero.
+    pub fn with_tenant_memory_budget(mut self, bytes: u64) -> Result<Self, ConfigError> {
+        self.memory.tenant = Some(nonzero_budget(Setting::TenantMemoryBudget, bytes)?);
+        Ok(self)
+    }
+
+    /// Sets the memory budget of every graph (`KNOTREL_GRAPH_MEMORY_BUDGET`,
+    /// experimental, new in 1.4). Default: the tenant budget. It has no
+    /// effect without [`Self::with_memory_budget`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_GRAPH_MEMORY_BUDGET` for zero.
+    pub fn with_graph_memory_budget(mut self, bytes: u64) -> Result<Self, ConfigError> {
+        self.memory.graph = Some(nonzero_budget(Setting::GraphMemoryBudget, bytes)?);
+        Ok(self)
+    }
+
+    /// The global memory budget, or `None` when residency is off.
+    pub fn memory_budget(&self) -> Option<u64> {
+        self.memory.global
+    }
+
+    /// The effective budget of each tenant (the global budget unless set),
+    /// or `None` when residency is off.
+    pub fn tenant_memory_budget(&self) -> Option<u64> {
+        self.memory
+            .global
+            .map(|global| self.memory.tenant.unwrap_or(global))
+    }
+
+    /// The effective budget of each graph (the tenant budget unless set), or
+    /// `None` when residency is off.
+    pub fn graph_memory_budget(&self) -> Option<u64> {
+        self.tenant_memory_budget()
+            .map(|tenant| self.memory.graph.unwrap_or(tenant))
+    }
+
+    /// Sets how many graph loads run at once in the process
+    /// (`KNOTREL_MAX_CONCURRENT_LOADS`, experimental, new in 1.4) and how many
+    /// more may wait for room or a load slot (`KNOTREL_MAX_QUEUED_LOADS`); a
+    /// load beyond them is refused as `memory_busy`. Defaults
+    /// [`Self::DEFAULT_MAX_CONCURRENT_LOADS`] and
+    /// [`Self::DEFAULT_MAX_QUEUED_LOADS`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] unless `concurrent` is from 1 to
+    /// [`Self::MAX_CONCURRENT_LOADS_LIMIT`] and `queued` at most
+    /// [`Self::MAX_QUEUED_LOADS_LIMIT`].
+    pub fn with_graph_loads(
+        mut self,
+        concurrent: usize,
+        queued: usize,
+    ) -> Result<Self, ConfigError> {
+        if !(1..=Self::MAX_CONCURRENT_LOADS_LIMIT).contains(&concurrent) {
+            return Err(ConfigError(format!(
+                "{} must be between 1 and {}",
+                Setting::MaxConcurrentLoads,
+                Self::MAX_CONCURRENT_LOADS_LIMIT
+            )));
+        }
+        if queued > Self::MAX_QUEUED_LOADS_LIMIT {
+            return Err(ConfigError(format!(
+                "{} must be at most {}",
+                Setting::MaxQueuedLoads,
+                Self::MAX_QUEUED_LOADS_LIMIT
+            )));
+        }
+        self.memory.max_concurrent_loads = concurrent;
+        self.memory.max_queued_loads = queued;
+        Ok(self)
+    }
+
+    /// The number of graph loads running at once.
+    pub fn max_concurrent_loads(&self) -> usize {
+        self.memory.max_concurrent_loads
+    }
+
+    /// The number of graph loads that may wait.
+    pub fn max_queued_loads(&self) -> usize {
+        self.memory.max_queued_loads
+    }
+
+    /// Sets the time after a load during which a graph is not evicted, except
+    /// as a last resort for a load that has no other way to make room
+    /// (`KNOTREL_RESIDENCY_COOLDOWN_MS`, experimental, new in 1.4). Default
+    /// [`Self::DEFAULT_RESIDENCY_COOLDOWN`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_RESIDENCY_COOLDOWN_MS` if it exceeds
+    /// [`Self::MAX_TIMEOUT`].
+    pub fn with_residency_cooldown(mut self, cooldown: Duration) -> Result<Self, ConfigError> {
+        if cooldown > Self::MAX_TIMEOUT {
+            return Err(ConfigError(format!(
+                "{} must be at most {} ms",
+                Setting::ResidencyCooldownMs,
+                Self::MAX_TIMEOUT.as_millis()
+            )));
+        }
+        self.memory.cooldown = cooldown;
+        Ok(self)
+    }
+
+    /// The cooldown after a load.
+    pub fn residency_cooldown(&self) -> Duration {
+        self.memory.cooldown
+    }
+
+    /// Sets the watermarks of background eviction, in percent of the global
+    /// budget (`KNOTREL_MEMORY_HIGH_WATERMARK`, `KNOTREL_MEMORY_LOW_WATERMARK`,
+    /// experimental, new in 1.4): above `high` accounted bytes, inactive
+    /// `bounded` graphs are evicted down to `low`. Defaults
+    /// [`Self::DEFAULT_MEMORY_HIGH_WATERMARK`] and
+    /// [`Self::DEFAULT_MEMORY_LOW_WATERMARK`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] unless `1 <= low < high <= 100`.
+    pub fn with_memory_watermarks(mut self, high: u8, low: u8) -> Result<Self, ConfigError> {
+        if low == 0 || low >= high || high > 100 {
+            return Err(ConfigError(format!(
+                "{} and {} must be percentages with 1 <= low < high <= 100",
+                Setting::MemoryHighWatermark,
+                Setting::MemoryLowWatermark
+            )));
+        }
+        self.memory.high_watermark = high;
+        self.memory.low_watermark = low;
+        Ok(self)
+    }
+
+    /// The `(high, low)` eviction watermarks in percent of the global budget.
+    pub fn memory_watermarks(&self) -> (u8, u8) {
+        (self.memory.high_watermark, self.memory.low_watermark)
+    }
+
+    /// The runtime's residency settings: budgets when residency is on, and
+    /// the load and eviction settings.
+    pub(crate) fn residency_config(&self) -> knotrel_runtime::ResidencyConfig {
+        let memory = self.memory;
+        let config = knotrel_runtime::ResidencyConfig::default()
+            .with_max_queued_loads(memory.max_queued_loads)
+            .with_cooldown(memory.cooldown)
+            .with_max_concurrent_loads(memory.max_concurrent_loads)
+            .and_then(|config| config.with_watermarks(memory.high_watermark, memory.low_watermark))
+            .expect("the builders validate loads and watermarks");
+        let Some(global) = memory.global else {
+            return config;
+        };
+        let budgets = knotrel_runtime::MemoryBudgets::new(global)
+            .and_then(|budgets| match memory.tenant {
+                Some(tenant) => budgets.with_tenant(tenant),
+                None => Ok(budgets),
+            })
+            .and_then(|budgets| match memory.graph {
+                Some(graph) => budgets.with_graph(graph),
+                None => Ok(budgets),
+            })
+            .expect("the builders refuse zero budgets");
+        config.with_budgets(budgets)
     }
 
     /// Makes the default graph durable (`KNOTREL_MODE=durable`,
@@ -1234,6 +1505,7 @@ impl ServerConfig {
             )?,
             None => config,
         };
+        let config = with_memory_settings(config, &settings)?;
         let config = match settings.get(&Setting::MaxGraphs) {
             // Saturated: anything over the limit is refused the same way.
             Some(value) => config.with_max_graphs(
@@ -1372,6 +1644,79 @@ fn parse_decimal(key: Setting, value: &str) -> Result<usize, ConfigError> {
         .map_err(|_| ConfigError(format!("{key} is out of range")))
 }
 
+/// A nonzero budget for `key`.
+fn nonzero_budget(key: Setting, bytes: u64) -> Result<u64, ConfigError> {
+    if bytes == 0 {
+        return Err(ConfigError(format!(
+            "{key} must be a positive number of bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
+/// Applies the memory budget and residency settings of `settings` to
+/// `config`. The tenant and graph budgets, the loads, the cooldown and the
+/// watermarks need `KNOTREL_MEMORY_BUDGET`: without it residency is off, so
+/// they would silently do nothing.
+fn with_memory_settings(
+    config: ServerConfig,
+    settings: &BTreeMap<Setting, String>,
+) -> Result<ServerConfig, ConfigError> {
+    const DEPENDENT: [Setting; 7] = [
+        Setting::TenantMemoryBudget,
+        Setting::GraphMemoryBudget,
+        Setting::MaxConcurrentLoads,
+        Setting::MaxQueuedLoads,
+        Setting::ResidencyCooldownMs,
+        Setting::MemoryHighWatermark,
+        Setting::MemoryLowWatermark,
+    ];
+    let Some(global) = settings.get(&Setting::MemoryBudget) else {
+        return match DEPENDENT.into_iter().find(|key| settings.contains_key(key)) {
+            Some(key) => Err(ConfigError(format!(
+                "{key} requires {}",
+                Setting::MemoryBudget
+            ))),
+            None => Ok(config),
+        };
+    };
+    // A value beyond usize is refused as out of range by `parse_decimal`;
+    // usize is at most 64 bits, so the conversion never saturates.
+    let bytes = |key: Setting, value: &str| -> Result<u64, ConfigError> {
+        Ok(u64::try_from(parse_decimal(key, value)?).unwrap_or(u64::MAX))
+    };
+    let mut config = config.with_memory_budget(bytes(Setting::MemoryBudget, global)?)?;
+    if let Some(value) = settings.get(&Setting::TenantMemoryBudget) {
+        config = config.with_tenant_memory_budget(bytes(Setting::TenantMemoryBudget, value)?)?;
+    }
+    if let Some(value) = settings.get(&Setting::GraphMemoryBudget) {
+        config = config.with_graph_memory_budget(bytes(Setting::GraphMemoryBudget, value)?)?;
+    }
+    let count = |key: Setting, default: usize| -> Result<usize, ConfigError> {
+        settings
+            .get(&key)
+            .map_or(Ok(default), |value| parse_decimal(key, value))
+    };
+    let concurrent = count(Setting::MaxConcurrentLoads, config.max_concurrent_loads())?;
+    let queued = count(Setting::MaxQueuedLoads, config.max_queued_loads())?;
+    config = config.with_graph_loads(concurrent, queued)?;
+    if let Some(value) = settings.get(&Setting::ResidencyCooldownMs) {
+        let millis = bytes(Setting::ResidencyCooldownMs, value)?;
+        config = config.with_residency_cooldown(Duration::from_millis(millis))?;
+    }
+    let (high, low) = config.memory_watermarks();
+    let percent = |key: Setting, default: u8| -> Result<u8, ConfigError> {
+        settings.get(&key).map_or(Ok(default), |value| {
+            // Anything over 255 is out of range like anything over 100.
+            Ok(u8::try_from(parse_decimal(key, value)?).unwrap_or(u8::MAX))
+        })
+    };
+    config.with_memory_watermarks(
+        percent(Setting::MemoryHighWatermark, high)?,
+        percent(Setting::MemoryLowWatermark, low)?,
+    )
+}
+
 fn check_connections(limit: usize) -> Result<usize, ConfigError> {
     if limit == 0 || limit > ServerConfig::MAX_CONNECTIONS_LIMIT {
         return Err(ConfigError(format!(
@@ -1455,6 +1800,14 @@ mod tests {
                 "KNOTREL_RATE_LIMIT",
                 "KNOTREL_RATE_LIMIT_BURST",
                 "KNOTREL_AUDIT",
+                "KNOTREL_MEMORY_BUDGET",
+                "KNOTREL_TENANT_MEMORY_BUDGET",
+                "KNOTREL_GRAPH_MEMORY_BUDGET",
+                "KNOTREL_MAX_CONCURRENT_LOADS",
+                "KNOTREL_MAX_QUEUED_LOADS",
+                "KNOTREL_RESIDENCY_COOLDOWN_MS",
+                "KNOTREL_MEMORY_HIGH_WATERMARK",
+                "KNOTREL_MEMORY_LOW_WATERMARK",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -2213,6 +2566,168 @@ mod tests {
         assert_eq!(config.mode(), ServerMode::Standalone);
         drop(config);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn memory_budget_settings_parse_inherit_and_validate() {
+        let vars = |pairs: &[(&str, &str)]| {
+            ServerConfig::from_variables(
+                pairs
+                    .iter()
+                    .map(|(name, value)| ((*name).into(), (*value).into()))
+                    .collect::<Vec<(OsString, OsString)>>(),
+            )
+        };
+        let off = vars(&[]).unwrap();
+        assert_eq!(off.memory_budget(), None);
+        assert_eq!(off.tenant_memory_budget(), None);
+        assert_eq!(off.graph_memory_budget(), None);
+        assert_eq!(off.max_concurrent_loads(), 2);
+        assert_eq!(off.max_queued_loads(), 64);
+        assert_eq!(off.residency_cooldown(), Duration::from_secs(30));
+        assert_eq!(off.memory_watermarks(), (90, 80));
+        assert!(off.residency_config().budgets().is_none());
+        assert_eq!(
+            off.residency_config().graph_overhead(),
+            64 * 1024,
+            "the approved fixed amount per graph"
+        );
+
+        // Inheritance: the tenant budget defaults to the global one and the
+        // graph budget to the tenant one.
+        let global = vars(&[("KNOTREL_MEMORY_BUDGET", "1000000")]).unwrap();
+        assert_eq!(global.memory_budget(), Some(1_000_000));
+        assert_eq!(global.tenant_memory_budget(), Some(1_000_000));
+        assert_eq!(global.graph_memory_budget(), Some(1_000_000));
+        let tenant = vars(&[
+            ("KNOTREL_MEMORY_BUDGET", "1000000"),
+            ("KNOTREL_TENANT_MEMORY_BUDGET", "5000"),
+        ])
+        .unwrap();
+        assert_eq!(tenant.graph_memory_budget(), Some(5000));
+        let all = vars(&[
+            ("KNOTREL_MEMORY_BUDGET", "1000000"),
+            ("KNOTREL_TENANT_MEMORY_BUDGET", "5000"),
+            ("KNOTREL_GRAPH_MEMORY_BUDGET", "700"),
+            ("KNOTREL_MAX_CONCURRENT_LOADS", "4"),
+            ("KNOTREL_MAX_QUEUED_LOADS", "0"),
+            ("KNOTREL_RESIDENCY_COOLDOWN_MS", "1500"),
+            ("KNOTREL_MEMORY_HIGH_WATERMARK", "95"),
+            ("KNOTREL_MEMORY_LOW_WATERMARK", "50"),
+        ])
+        .unwrap();
+        assert_eq!(all.graph_memory_budget(), Some(700));
+        assert_eq!((all.max_concurrent_loads(), all.max_queued_loads()), (4, 0));
+        assert_eq!(all.residency_cooldown(), Duration::from_millis(1500));
+        assert_eq!(all.memory_watermarks(), (95, 50));
+        let runtime = all.residency_config();
+        let budgets = runtime.budgets().unwrap();
+        assert_eq!(
+            (budgets.global(), budgets.tenant(), budgets.graph()),
+            (1_000_000, 5000, 700)
+        );
+        assert_eq!(runtime.max_concurrent_loads(), 4);
+        assert_eq!(runtime.max_queued_loads(), 0);
+        assert_eq!(runtime.cooldown(), Duration::from_millis(1500));
+        assert_eq!(runtime.watermarks(), (95, 50));
+
+        // Every other setting needs the global budget.
+        for name in [
+            "KNOTREL_TENANT_MEMORY_BUDGET",
+            "KNOTREL_GRAPH_MEMORY_BUDGET",
+            "KNOTREL_MAX_CONCURRENT_LOADS",
+            "KNOTREL_MAX_QUEUED_LOADS",
+            "KNOTREL_RESIDENCY_COOLDOWN_MS",
+            "KNOTREL_MEMORY_HIGH_WATERMARK",
+            "KNOTREL_MEMORY_LOW_WATERMARK",
+        ] {
+            let error = vars(&[(name, "1")]).unwrap_err().to_string();
+            assert_eq!(error, format!("{name} requires KNOTREL_MEMORY_BUDGET"));
+        }
+        for (pairs, needle) in [
+            (
+                vec![("KNOTREL_MEMORY_BUDGET", "0")],
+                "KNOTREL_MEMORY_BUDGET",
+            ),
+            (
+                vec![("KNOTREL_MEMORY_BUDGET", "1 GiB")],
+                "KNOTREL_MEMORY_BUDGET",
+            ),
+            (
+                vec![("KNOTREL_MEMORY_BUDGET", "-1")],
+                "KNOTREL_MEMORY_BUDGET",
+            ),
+            (
+                vec![("KNOTREL_MEMORY_BUDGET", "99999999999999999999999")],
+                "out of range",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_TENANT_MEMORY_BUDGET", "0"),
+                ],
+                "KNOTREL_TENANT_MEMORY_BUDGET",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_GRAPH_MEMORY_BUDGET", "0"),
+                ],
+                "KNOTREL_GRAPH_MEMORY_BUDGET",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_MAX_CONCURRENT_LOADS", "0"),
+                ],
+                "KNOTREL_MAX_CONCURRENT_LOADS",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_MAX_CONCURRENT_LOADS", "65"),
+                ],
+                "KNOTREL_MAX_CONCURRENT_LOADS",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_MAX_QUEUED_LOADS", "4097"),
+                ],
+                "KNOTREL_MAX_QUEUED_LOADS",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_RESIDENCY_COOLDOWN_MS", "3600001"),
+                ],
+                "KNOTREL_RESIDENCY_COOLDOWN_MS",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_MEMORY_LOW_WATERMARK", "90"),
+                ],
+                "KNOTREL_MEMORY_HIGH_WATERMARK",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_MEMORY_HIGH_WATERMARK", "300"),
+                ],
+                "KNOTREL_MEMORY_HIGH_WATERMARK",
+            ),
+            (
+                vec![
+                    ("KNOTREL_MEMORY_BUDGET", "1"),
+                    ("KNOTREL_MEMORY_LOW_WATERMARK", "0"),
+                ],
+                "KNOTREL_MEMORY_LOW_WATERMARK",
+            ),
+        ] {
+            let error = vars(&pairs).unwrap_err().to_string();
+            assert!(error.contains(needle), "{pairs:?}: {error}");
+        }
     }
 
     #[test]
