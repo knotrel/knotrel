@@ -3544,8 +3544,8 @@ components:
     GraphInvalid:
       description: >-
         `invalid_request`: a body that is not a JSON object (such as `[]` or `null`), a field or
-        metadata bound, a reserved `knotrel.` key, an unknown member, an unsupported engine or mode, a malformed `Idempotency-Key`, `limit` or `tenant`
-        parameter; `invalid_cursor`: a malformed `after`; `idempotency_key_reused`: the key was used
+        metadata bound, a reserved `knotrel.` key, an unknown member, an unsupported engine or
+        mode, a malformed `Idempotency-Key`, `limit` or `tenant` parameter; `invalid_cursor`: a malformed `after`; `idempotency_key_reused`: the key was used
         with a different body. Messages name the rule, never the value.
       content:
         application/json:
