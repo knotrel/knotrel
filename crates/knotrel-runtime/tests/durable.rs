@@ -360,6 +360,12 @@ fn checkpoints_bound_the_log_and_respect_holds() {
     // One checkpoint: fewer than two are published, nothing is removable.
     let first = checkpoint(&graph);
     assert_eq!(first.position, CommitPosition::new(40));
+    // The checkpoint store a backup copies from holds it.
+    let checkpoints = graph.log.as_ref().unwrap().checkpoints();
+    assert_eq!(
+        checkpoints.checkpoints().unwrap()[0].position,
+        CommitPosition::new(40)
+    );
     assert_eq!(first.removed_segments, 0);
     // A hold at 20 keeps every segment holding a record after 20.
     let hold: HoldId = log.place_hold(CommitPosition::new(20)).unwrap();

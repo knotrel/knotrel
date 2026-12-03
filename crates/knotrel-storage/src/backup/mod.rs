@@ -40,8 +40,13 @@
 //!   [`verify_backup`] runs the same checks without keeping anything, so a
 //!   restore can refuse a damaged set (a truncated segment, for instance)
 //!   before it replaces anything.
-//! - It does **not** restore into the catalog, replace a graph or upgrade
-//!   formats: these operations of ADR 0021 build on this module.
+//! - It materializes a verified set as a graph's files under a target
+//!   identity: [`materialize_durable_backup`] writes the checkpoint and a
+//!   new log holding the records up to E (positions optionally shifted, for
+//!   a replace), which recovery then replays and checks;
+//!   [`materialize_snapshot_backup`] publishes the snapshot. Publishing the
+//!   result (the catalog for a restore, a swap for a replace) is the
+//!   embedder's part.
 //!
 //! # Integrity, not authentication
 //!
@@ -54,6 +59,7 @@
 mod error;
 mod manifest;
 mod read;
+mod restore;
 mod set;
 mod sha256;
 
@@ -75,6 +81,10 @@ pub use manifest::{
     MAX_MANIFEST_BYTES, SEGMENTS_DIR, SHA256SUMS_FILE, Sha256Digest, SourceReference,
 };
 pub use read::{RestoredBackup, read_backup, verify_backup};
+pub use restore::{
+    RestoreReport, RestoreTarget, checkpoint_base, materialize_durable_backup,
+    materialize_snapshot_backup,
+};
 pub use set::{
     VerifiedBackup, check_backup_id, create_backup_dir, publish_manifest, read_manifest,
     verify_backup_set,
