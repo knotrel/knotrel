@@ -175,6 +175,21 @@ mod tests {
     }
 
     #[test]
+    fn formats_are_named_in_messages() {
+        let names: Vec<String> = Format::ALL.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            names,
+            [
+                "snapshot",
+                "checkpoint",
+                "log segment",
+                "catalog",
+                "backup manifest"
+            ]
+        );
+    }
+
+    #[test]
     fn version_lists_read_as_words() {
         assert_eq!(Versions(&[1, 2]).to_string(), "versions 1 and 2");
         assert_eq!(Versions(&[1, 2, 3]).to_string(), "versions 1, 2 and 3");
