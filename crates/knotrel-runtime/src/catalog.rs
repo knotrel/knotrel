@@ -304,12 +304,9 @@ impl GraphDirs {
     pub fn create(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.snapshots)?;
         std::fs::create_dir_all(&self.wal)?;
-        sync_dir(&self.dir)?;
-        if let Some(graphs) = self.dir.parent() {
-            sync_dir(graphs)?;
-            if let Some(root) = graphs.parent() {
-                sync_dir(root)?;
-            }
+        // The graph's directory, `graphs/` and the data directory.
+        for dir in self.dir.ancestors().take(3) {
+            sync_dir(dir)?;
         }
         Ok(())
     }
@@ -333,6 +330,14 @@ fn remove_tree(path: &Path) -> io::Result<()> {
     match std::fs::remove_dir_all(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
+    }
+}
+
+/// The entries of a directory; a missing directory has none.
+fn list_dir(path: &Path) -> io::Result<Vec<std::fs::DirEntry>> {
+    match std::fs::read_dir(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        entries => entries?.collect(),
     }
 }
 
@@ -375,10 +380,7 @@ impl CataloguedGraph {
         if !kind.is_catalogued() {
             return Err(KindError);
         }
-        let record = record
-            .with_mode(kind.mode())
-            .and_then(|record| record.with_persistence(kind.persistence().as_str()))
-            .map_err(|_| KindError)?;
+        let record = record.with_kind_tokens(kind.mode(), kind.persistence().as_str());
         Ok(Self {
             dirs: layout.graph(&id),
             id,
@@ -439,9 +441,8 @@ impl CataloguedGraph {
             clear_metadata: false,
         };
         let record = GraphRecord::new(entry.created_at_ms / 1000)
+            .with_kind_tokens(kind.mode(), kind.persistence().as_str())
             .with_engine(entry.engine.clone())
-            .and_then(|record| record.with_mode(kind.mode()))
-            .and_then(|record| record.with_persistence(kind.persistence().as_str()))
             .and_then(|record| record.with_patch(&patch))
             .map_err(|e| format!("record: {e}"))?
             .with_revision(revision);
@@ -598,6 +599,8 @@ impl From<CatalogError> for CatalogWriteError {
         match error {
             CatalogError::UnknownGraph(_) => Self::NotCatalogued,
             CatalogError::LimitExceeded { limit, .. } => Self::Full { limit },
+            CatalogError::Invalid(reason) => Self::Invalid(reason),
+            CatalogError::GraphDeleting(_) => Self::Invalid("the graph is being deleted".into()),
             other => Self::Catalog(other),
         }
     }
@@ -710,36 +713,24 @@ impl GraphCatalog {
 
         // 3. Remove orphan graph directories.
         let graphs_dir = layout.graphs_dir();
-        match std::fs::read_dir(&graphs_dir) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(CatalogOpenError::Io {
-                    op: "list",
-                    path: graphs_dir,
-                    kind: error.kind(),
-                });
-            }
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(|e| CatalogOpenError::Io {
-                        op: "list",
-                        path: graphs_dir.clone(),
-                        kind: e.kind(),
-                    })?;
-                    let name = entry.file_name();
-                    let Some(name) = name.to_str() else { continue };
-                    let is_orphan = GraphId::parse(name)
-                        .is_ok_and(|id| !id.is_default() && catalog.graph(name).is_none());
-                    if is_orphan {
-                        let path = entry.path();
-                        remove_tree(&path).map_err(|e| CatalogOpenError::Io {
-                            op: "remove orphan graph directory",
-                            path: path.clone(),
-                            kind: e.kind(),
-                        })?;
-                        report.removed_orphans.push(path);
-                    }
-                }
+        let entries = list_dir(&graphs_dir).map_err(|e| CatalogOpenError::Io {
+            op: "list",
+            path: graphs_dir.clone(),
+            kind: e.kind(),
+        })?;
+        for entry in entries {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let is_orphan = GraphId::parse(name)
+                .is_ok_and(|id| !id.is_default() && catalog.graph(name).is_none());
+            if is_orphan {
+                let path = entry.path();
+                remove_tree(&path).map_err(|e| CatalogOpenError::Io {
+                    op: "remove orphan graph directory",
+                    path: path.clone(),
+                    kind: e.kind(),
+                })?;
+                report.removed_orphans.push(path);
             }
         }
         report.removed_orphans.sort();
@@ -917,11 +908,7 @@ impl CatalogTxn<'_> {
             created_at_ms: now,
         });
         let mut next = self.published.clone();
-        next.create_graph(entry, creation, now)
-            .map_err(|error| match error {
-                CatalogError::Invalid(reason) => CatalogWriteError::Invalid(reason),
-                other => CatalogWriteError::Catalog(other),
-            })?;
+        next.create_graph(entry, creation, now)?;
         let result = graph
             .dirs
             .create()
@@ -961,12 +948,7 @@ impl CatalogTxn<'_> {
         entry.environment = record.environment().map(str::to_owned);
         entry.metadata = record.metadata().clone();
         let mut next = self.published.clone();
-        next.update_graph(entry).map_err(|error| match error {
-            CatalogError::GraphDeleting(_) => {
-                CatalogWriteError::Invalid("the graph is being deleted".into())
-            }
-            other => other.into(),
-        })?;
+        next.update_graph(entry)?;
         self.publish(next)
     }
 

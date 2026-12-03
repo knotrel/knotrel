@@ -149,6 +149,19 @@ impl GraphRecord {
         Ok(self)
     }
 
+    /// Sets the mode and persistence tokens of a catalogued kind, which
+    /// are constants that satisfy the token grammar.
+    pub(crate) fn with_kind_tokens(
+        mut self,
+        mode: &'static str,
+        persistence: &'static str,
+    ) -> Self {
+        debug_assert!(token(mode.to_owned()).is_ok() && token(persistence.to_owned()).is_ok());
+        self.mode = Some(mode.to_owned());
+        self.persistence = Some(persistence.to_owned());
+        self
+    }
+
     /// Applies `patch` as the record's initial descriptive fields, keeping
     /// the revision. Use [`Self::apply`] for later changes.
     ///

@@ -12,12 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use knotrel_runtime::{
     AdmissionLimits, Authority, CatalogOpenError, CatalogOptions, CatalogWriteError,
-    CataloguedGraph, CreateError, CreationKey, DataLayout, GraphCatalog, GraphKind, GraphRecord,
-    GraphStatus, Persistence, RecordPatch, Residency, Runtime, RuntimeConfig, TenantId,
+    CataloguedGraph, CreateError, CreationKey, DataLayout, GraphCatalog, GraphId, GraphKind,
+    GraphRecord, GraphStatus, KindError, Persistence, RecordPatch, Residency, Runtime,
+    RuntimeConfig, TenantId,
 };
 use knotrel_storage::catalog::{
-    Catalog, CatalogError, CatalogStore, CreationDecision, MAX_CREATION_ENTRIES_PER_TENANT,
-    MemoryCatalogStore,
+    Catalog, CatalogError, CatalogGraph, CatalogStore, CreationDecision, GraphLifecycle,
+    MAX_CREATION_ENTRIES_PER_TENANT, MemoryCatalogStore,
 };
 
 /// A fresh, empty directory removed when dropped.
@@ -497,4 +498,304 @@ fn a_full_creation_window_refuses_new_keys_until_expiry() {
     let entries = catalog.snapshot();
     assert_eq!(entries.creations().len(), MAX_CREATION_ENTRIES_PER_TENANT);
     assert!(entries.creations().iter().all(|entry| entry.key != "k0"));
+}
+
+#[test]
+fn kind_tokens_round_trip_and_unknown_ones_are_refused() {
+    for authority in [Authority::Direct, Authority::External, Authority::Knotrel] {
+        assert_eq!(Authority::parse(authority.as_str()), Some(authority));
+    }
+    for persistence in [Persistence::None, Persistence::Snapshot, Persistence::Wal] {
+        assert_eq!(Persistence::parse(persistence.as_str()), Some(persistence));
+    }
+    assert_eq!(Authority::parse("feeder"), None);
+    assert_eq!(Persistence::parse("disk"), None);
+    let standalone = GraphKind::STANDALONE;
+    assert_eq!(standalone.authority(), Authority::Direct);
+    assert_eq!(standalone.persistence(), Persistence::None);
+    assert_eq!(standalone.mode(), "standalone");
+    let durable = GraphKind::new(Authority::Knotrel, Persistence::Wal).unwrap();
+    assert_eq!(durable.mode(), "durable");
+    assert!(KindError.to_string().contains("knotrel/wal"));
+    let record = GraphRecord::new(0).with_persistence("snapshot").unwrap();
+    assert_eq!(record.persistence(), Some("snapshot"));
+    assert!(GraphRecord::new(0).with_persistence("Snap shot").is_err());
+}
+
+#[test]
+fn errors_convert_and_describe_themselves() {
+    let open_errors = [
+        CatalogOpenError::Catalog(CatalogError::Locked),
+        CatalogOpenError::Io {
+            op: "list",
+            path: PathBuf::from("/data/graphs"),
+            kind: io::ErrorKind::PermissionDenied,
+        },
+        CatalogOpenError::InvalidGraph {
+            graph_id: "g_x".into(),
+            reason: "unknown authority".into(),
+        },
+    ];
+    for error in &open_errors {
+        assert!(!error.to_string().is_empty());
+    }
+    assert!(open_errors[1].to_string().contains("/data/graphs"));
+
+    let write_errors = [
+        CatalogWriteError::Full { limit: 3 },
+        CatalogWriteError::NotCatalogued,
+        CatalogWriteError::Invalid("bad".into()),
+        CatalogWriteError::Prepare("no log".into()),
+        CatalogWriteError::Io {
+            op: "remove",
+            kind: io::ErrorKind::PermissionDenied,
+        },
+        CatalogWriteError::Catalog(CatalogError::Locked),
+    ];
+    for error in &write_errors {
+        assert!(!error.to_string().is_empty());
+    }
+
+    let from = CatalogWriteError::from;
+    assert_eq!(
+        from(CatalogError::UnknownGraph("g".into())),
+        CatalogWriteError::NotCatalogued
+    );
+    assert_eq!(
+        from(CatalogError::LimitExceeded { limit: 2, found: 3 }),
+        CatalogWriteError::Full { limit: 2 }
+    );
+    assert_eq!(
+        from(CatalogError::Invalid("x".into())),
+        CatalogWriteError::Invalid("x".into())
+    );
+    assert!(matches!(
+        from(CatalogError::GraphDeleting("g".into())),
+        CatalogWriteError::Invalid(_)
+    ));
+    assert_eq!(
+        from(CatalogError::Locked),
+        CatalogWriteError::Catalog(CatalogError::Locked)
+    );
+}
+
+#[test]
+fn the_catalog_and_its_transactions_are_inspectable() {
+    let dir = TempDir::new("inspect");
+    let (catalog, _) =
+        GraphCatalog::open(dir.path(), CatalogOptions::default().with_max_graphs(7)).unwrap();
+    assert_eq!(catalog.max_graphs(), 7);
+    assert!(format!("{catalog:?}").contains("max_graphs: 7"));
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    let graph = create(&runtime, &catalog, &acme(), "a", None).unwrap();
+    let txn = catalog.transaction();
+    assert!(format!("{txn:?}").contains("graphs: 1"));
+    assert_eq!(txn.graph(&graph.id).unwrap().graph_id, graph.id.as_str());
+}
+
+/// A valid catalog entry of an `external/snapshot` graph.
+fn entry(graph_id: &str) -> CatalogGraph {
+    CatalogGraph {
+        graph_id: graph_id.into(),
+        tenant_id: None,
+        created_at_ms: 1_764_000_000_000,
+        revision: 3,
+        engine: "compact-bfs".into(),
+        authority: "external".into(),
+        persistence: "snapshot".into(),
+        residency: "bounded".into(),
+        metadata: [("team".to_owned(), "payments".to_owned())].into(),
+        lifecycle: GraphLifecycle::Active,
+        ..CatalogGraph::default()
+    }
+}
+
+const ID_A: &str = "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90";
+const ID_B: &str = "g_1c8e2d41-6b30-4f7c-8b5e-3e2f4a6b7c81";
+
+/// Opens a data directory whose catalog holds `graphs`.
+fn open_with(
+    dir: &Path,
+    graphs: Vec<CatalogGraph>,
+) -> Result<(GraphCatalog, knotrel_runtime::StartupReport), CatalogOpenError> {
+    let store = MemoryCatalogStore::new();
+    let mut catalog = Catalog::new();
+    for graph in graphs {
+        catalog.create_graph(graph, None, 0).unwrap();
+    }
+    store.publish(&catalog).unwrap();
+    GraphCatalog::open_with_store(
+        DataLayout::new(dir),
+        Box::new(store),
+        CatalogOptions::default(),
+    )
+}
+
+#[test]
+fn catalogued_entries_are_rebuilt_and_checked_at_startup() {
+    let dir = TempDir::new("entries");
+    let (_, report) = open_with(dir.path(), vec![entry(ID_A)]).unwrap();
+    let graph = &report.graphs[0];
+    assert_eq!(graph.tenant, TenantId::local_default());
+    assert_eq!(graph.residency, Residency::Bounded);
+    assert_eq!(graph.kind, snapshot_kind());
+    assert_eq!(graph.record.revision(), 3);
+    assert_eq!(graph.record.mode(), Some("source_managed"));
+    assert_eq!(graph.record.persistence(), Some("snapshot"));
+    assert_eq!(
+        graph.record.metadata().get("team").map(String::as_str),
+        Some("payments")
+    );
+
+    let direct = CatalogGraph {
+        authority: "direct".into(),
+        persistence: "none".into(),
+        ..entry(ID_A)
+    };
+    let error = open_with(dir.path(), vec![direct]).unwrap_err();
+    assert!(
+        matches!(&error, CatalogOpenError::InvalidGraph { graph_id, .. } if graph_id == ID_A),
+        "{error}"
+    );
+
+    let warm = CatalogGraph {
+        residency: "warm".into(),
+        ..entry(ID_A)
+    };
+    let error = open_with(dir.path(), vec![warm]).unwrap_err();
+    assert!(
+        matches!(&error, CatalogOpenError::InvalidGraph { reason, .. } if reason == "unknown residency"),
+        "{error}"
+    );
+
+    // The catalog's bound on names (256 bytes) is wider than the record's.
+    let long_name = CatalogGraph {
+        name: Some("n".repeat(200)),
+        ..entry(ID_B)
+    };
+    let error = open_with(dir.path(), vec![entry(ID_A), long_name]).unwrap_err();
+    assert!(
+        matches!(&error, CatalogOpenError::InvalidGraph { graph_id, reason } if graph_id == ID_B && reason.starts_with("record")),
+        "{error}"
+    );
+}
+
+#[test]
+fn directory_failures_fail_startup() {
+    // `graphs` cannot be listed.
+    let dir = TempDir::new("graphs-file");
+    std::fs::create_dir_all(dir.path()).unwrap();
+    std::fs::write(dir.path().join("graphs"), b"").unwrap();
+    let error = GraphCatalog::open(dir.path(), CatalogOptions::default()).unwrap_err();
+    assert!(
+        matches!(error, CatalogOpenError::Io { op: "list", .. }),
+        "{error}"
+    );
+
+    // An orphan named like a graph cannot be removed as a directory.
+    let dir = TempDir::new("orphan-file");
+    std::fs::create_dir_all(dir.path().join("graphs")).unwrap();
+    std::fs::write(dir.path().join("graphs").join(ID_A), b"").unwrap();
+    let error = GraphCatalog::open(dir.path(), CatalogOptions::default()).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CatalogOpenError::Io {
+                op: "remove orphan graph directory",
+                ..
+            }
+        ),
+        "{error}"
+    );
+
+    // Neither can a deleted graph's directory.
+    let dir = TempDir::new("deleting-file");
+    std::fs::create_dir_all(dir.path().join("graphs")).unwrap();
+    std::fs::write(dir.path().join("graphs").join(ID_A), b"").unwrap();
+    let deleting = CatalogGraph {
+        lifecycle: GraphLifecycle::Deleting,
+        ..entry(ID_A)
+    };
+    let error = open_with(dir.path(), vec![deleting]).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            CatalogOpenError::Io {
+                op: "remove the directory of deleted graph",
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn directory_failures_refuse_changes_and_publish_nothing() {
+    let dir = TempDir::new("change-fails");
+    let (catalog, _) = open(dir.path());
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    let graph = create(&runtime, &catalog, &acme(), "a", None).unwrap();
+
+    // The deleted graph's directory cannot be removed: the entry stays.
+    let mut txn = catalog.transaction();
+    txn.publish_deleting(&graph.id).unwrap();
+    std::fs::remove_dir_all(&graph.dirs.dir).unwrap();
+    std::fs::write(&graph.dirs.dir, b"").unwrap();
+    let error = txn.finish_deletion(&graph.id).unwrap_err();
+    assert!(matches!(error, CatalogWriteError::Io { .. }), "{error}");
+    assert!(txn.graph(&graph.id).is_some());
+
+    // A record update of a deleting graph is refused.
+    let updated = graph.record.clone();
+    assert!(matches!(
+        txn.publish_record(&graph.id, &updated),
+        Err(CatalogWriteError::Invalid(_))
+    ));
+    drop(txn);
+
+    // The new graph's directories cannot be created.
+    std::fs::remove_dir_all(dir.path().join("graphs")).unwrap();
+    std::fs::write(dir.path().join("graphs"), b"").unwrap();
+    let error = create(&runtime, &catalog, &acme(), "b", None).unwrap_err();
+    assert!(matches!(error, CatalogWriteError::Io { .. }), "{error}");
+    assert_eq!(catalog.len(), 1);
+}
+
+#[test]
+fn a_record_without_an_engine_is_not_catalogued() {
+    let dir = TempDir::new("no-engine");
+    let (catalog, _) = open(dir.path());
+    let graph = CataloguedGraph::new(
+        catalog.layout(),
+        GraphId::parse(ID_A).unwrap(),
+        acme(),
+        snapshot_kind(),
+        Residency::Resident,
+        GraphRecord::new(0),
+    )
+    .unwrap();
+    let error = catalog
+        .transaction()
+        .publish_creation(&graph, None, |_| Ok(()))
+        .unwrap_err();
+    assert!(matches!(error, CatalogWriteError::Invalid(_)), "{error}");
+    assert!(catalog.is_empty());
+}
+
+#[test]
+fn the_default_graph_is_never_registered_from_the_catalog() {
+    let graph = CataloguedGraph::new(
+        &DataLayout::new("/data"),
+        GraphId::default_graph(),
+        acme(),
+        snapshot_kind(),
+        Residency::Resident,
+        record("a"),
+    )
+    .unwrap();
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    assert!(matches!(
+        runtime.register_catalogued(&graph, limits()),
+        Err(CreateError::IdTaken)
+    ));
 }
