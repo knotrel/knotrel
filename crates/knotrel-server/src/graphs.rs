@@ -851,6 +851,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn create_body_reads_only_a_json_object() {
+        // An object reads every member and `{}` takes every default (#267).
+        let body: CreateBody =
+            serde_json::from_str(r#"{"name":"billing","metadata":{"team":"payments"}}"#).unwrap();
+        assert_eq!(body.name.as_deref(), Some("billing"));
+        assert_eq!(body.metadata["team"], "payments");
+        assert_eq!(
+            serde_json::from_str::<CreateBody>("{}").unwrap(),
+            CreateBody::default()
+        );
+        // Anything else names the expected shape; the object rules still hold.
+        for refused in [
+            "[]",
+            "[null]",
+            r#"["billing"]"#,
+            "null",
+            r#""billing""#,
+            "1",
+        ] {
+            let error = serde_json::from_str::<CreateBody>(refused).unwrap_err();
+            assert!(
+                error.to_string().contains("expected a JSON object"),
+                "{refused}: {error}"
+            );
+        }
+        let unknown = serde_json::from_str::<CreateBody>(r#"{"id":"g_1"}"#).unwrap_err();
+        assert!(unknown.to_string().contains("unknown field"), "{unknown}");
+        let duplicate =
+            serde_json::from_str::<CreateBody>(r#"{"name":"a","name":"b"}"#).unwrap_err();
+        assert!(
+            duplicate.to_string().contains("duplicate field"),
+            "{duplicate}"
+        );
+    }
+
+    #[test]
     fn rfc3339_matches_known_instants() {
         assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
         assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
