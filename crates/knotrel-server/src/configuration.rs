@@ -53,13 +53,15 @@ enum Setting {
     TenantMaxPendingJobs,
     TenantMaxExecutingJobs,
     SnapshotDir,
+    DataDir,
+    MaxGraphs,
     RateLimit,
     RateLimitBurst,
     Audit,
 }
 
 impl Setting {
-    const ALL: [Self; 27] = [
+    const ALL: [Self; 29] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -84,6 +86,8 @@ impl Setting {
         Self::TenantMaxPendingJobs,
         Self::TenantMaxExecutingJobs,
         Self::SnapshotDir,
+        Self::DataDir,
+        Self::MaxGraphs,
         Self::RateLimit,
         Self::RateLimitBurst,
         Self::Audit,
@@ -115,6 +119,8 @@ impl Setting {
             Self::TenantMaxPendingJobs => "KNOTREL_TENANT_MAX_PENDING_JOBS",
             Self::TenantMaxExecutingJobs => "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
             Self::SnapshotDir => "KNOTREL_SNAPSHOT_DIR",
+            Self::DataDir => "KNOTREL_DATA_DIR",
+            Self::MaxGraphs => "KNOTREL_MAX_GRAPHS",
             Self::RateLimit => "KNOTREL_RATE_LIMIT",
             Self::RateLimitBurst => "KNOTREL_RATE_LIMIT_BURST",
             Self::Audit => "KNOTREL_AUDIT",
@@ -160,6 +166,8 @@ pub struct ServerConfig {
     authentication: Authentication,
     tenant_quotas: TenantQuotas,
     snapshots: Option<std::sync::Arc<crate::snapshot::SnapshotDir>>,
+    max_graphs: u64,
+    persistence: Option<crate::persistence::SharedPersistence>,
 }
 
 /// A malformed or unsupported startup setting.
@@ -196,6 +204,8 @@ impl Default for ServerConfig {
             authentication: Authentication::none(),
             tenant_quotas: TenantQuotas::default(),
             snapshots: None,
+            max_graphs: Self::DEFAULT_MAX_GRAPHS,
+            persistence: None,
         }
     }
 }
@@ -220,6 +230,13 @@ impl ServerConfig {
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 8080);
     /// Default maximum number of admitted queued plus running graph jobs.
     pub const DEFAULT_MAX_PENDING_JOBS: usize = 32;
+    /// Default process-wide maximum number of persisted graphs
+    /// (`KNOTREL_MAX_GRAPHS`, experimental, new in 1.4).
+    pub const DEFAULT_MAX_GRAPHS: u64 = 10_000;
+    /// Largest accepted `KNOTREL_MAX_GRAPHS`: the catalog of that many graphs
+    /// with every descriptive field at its bound stays under the catalog
+    /// file's size limit.
+    pub const MAX_GRAPHS_LIMIT: u64 = 10_000;
     /// Default ceiling on registered vertices for configured servers.
     pub const DEFAULT_MAX_NODES: usize = 100_000;
     /// Default ceiling on live edges for configured servers.
@@ -328,6 +345,8 @@ impl ServerConfig {
             authentication: Authentication::none(),
             tenant_quotas: TenantQuotas::default(),
             snapshots: None,
+            max_graphs: Self::DEFAULT_MAX_GRAPHS,
+            persistence: None,
         })
     }
 
@@ -568,6 +587,9 @@ impl ServerConfig {
                 Setting::Mode
             )));
         }
+        if self.persistence.is_some() {
+            return Err(both_directories());
+        }
         let snapshots = crate::snapshot::SnapshotDir::open(dir.into())
             .map_err(|reason| ConfigError(format!("{}: {reason}", Setting::SnapshotDir)))?;
         self.snapshots = Some(std::sync::Arc::new(snapshots));
@@ -584,6 +606,109 @@ impl ServerConfig {
 
     pub(crate) fn snapshots(&self) -> Option<&std::sync::Arc<crate::snapshot::SnapshotDir>> {
         self.snapshots.as_ref()
+    }
+
+    /// Sets the process-wide maximum number of persisted graphs
+    /// (`KNOTREL_MAX_GRAPHS`, experimental, new in 1.4, ADR 0022): it bounds
+    /// the catalog, `deleting` graphs included. A creation beyond it answers
+    /// 409 `graph_quota_exceeded`, and a data directory whose catalog holds
+    /// more graphs refuses to open. Graphs that are not persisted are
+    /// bounded by the tenant quotas only. Default
+    /// [`Self::DEFAULT_MAX_GRAPHS`]. Call it before [`Self::with_data_dir`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_MAX_GRAPHS` unless it is from 1 to
+    /// [`Self::MAX_GRAPHS_LIMIT`].
+    pub fn with_max_graphs(mut self, max_graphs: u64) -> Result<Self, ConfigError> {
+        if !(1..=Self::MAX_GRAPHS_LIMIT).contains(&max_graphs) {
+            return Err(ConfigError(format!(
+                "{} must be between 1 and {}",
+                Setting::MaxGraphs,
+                Self::MAX_GRAPHS_LIMIT
+            )));
+        }
+        self.max_graphs = max_graphs;
+        Ok(self)
+    }
+
+    /// The process-wide maximum number of persisted graphs.
+    pub fn max_graphs(&self) -> u64 {
+        self.max_graphs
+    }
+
+    /// Persists graphs in the data directory `dir` (`KNOTREL_DATA_DIR`,
+    /// experimental, new in 1.4, [ADR 0022]).
+    ///
+    /// Opens the directory now, creating it if missing, takes its exclusive
+    /// lock (held while this configuration or a router built from it is
+    /// alive), loads the catalog, finishes every deletion whose `deleting`
+    /// mark was published and removes graph directories without a catalog
+    /// entry. A router built from this configuration then reopens every
+    /// catalogued graph. Created `source_managed` graphs are catalogued, with
+    /// persistence `snapshot` by default; `standalone` graphs stay in memory.
+    /// In source-managed mode the default graph also takes snapshots, in
+    /// `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. Call it
+    /// last, after [`Self::with_mode`], [`Self::with_topology_lifecycle`], [`Self::with_tenant_quotas`] and
+    /// [`Self::with_max_graphs`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_DATA_DIR` when `KNOTREL_SNAPSHOT_DIR`
+    /// is also set, the path is empty, another owner holds the lock, the
+    /// directory cannot be created, read or locked, the catalog is corrupt,
+    /// of an unknown format version or holds more than
+    /// [`Self::max_graphs`] graphs, or a catalogued graph cannot be reopened
+    /// with these settings (an unknown engine, an engine without topology
+    /// lifecycle support while it is enabled, more graphs for one tenant
+    /// than its quota, or a durable graph this build cannot open).
+    ///
+    /// [ADR 0022]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md
+    pub fn with_data_dir(self, dir: impl Into<std::path::PathBuf>) -> Result<Self, ConfigError> {
+        self.open_data_dir(dir.into(), None)
+    }
+
+    /// [`Self::with_data_dir`] with the wall clock of creation entries
+    /// replaced (milliseconds since the Unix epoch). Test instrumentation.
+    #[cfg(feature = "test-support")]
+    pub fn with_data_dir_and_clock_for_test(
+        self,
+        dir: impl Into<std::path::PathBuf>,
+        clock: knotrel_runtime::CatalogClock,
+    ) -> Result<Self, ConfigError> {
+        self.open_data_dir(dir.into(), Some(clock))
+    }
+
+    fn open_data_dir(
+        mut self,
+        dir: std::path::PathBuf,
+        clock: Option<knotrel_runtime::CatalogClock>,
+    ) -> Result<Self, ConfigError> {
+        if self.snapshots.is_some() || self.persistence.is_some() {
+            return Err(both_directories());
+        }
+        let persistence = crate::persistence::Persistence::open(dir, &self, clock)
+            .map_err(|reason| ConfigError(format!("{}: {reason}", Setting::DataDir)))?;
+        if self.mode == ServerMode::SourceManaged {
+            let snapshots = crate::snapshot::SnapshotDir::open(persistence.default_snapshots_dir())
+                .map_err(|reason| ConfigError(format!("{}: {reason}", Setting::DataDir)))?;
+            self.snapshots = Some(std::sync::Arc::new(snapshots));
+        }
+        self.persistence = Some(crate::persistence::SharedPersistence(std::sync::Arc::new(
+            persistence,
+        )));
+        Ok(self)
+    }
+
+    /// The data directory set by [`Self::with_data_dir`], if any
+    /// (experimental, new in 1.4).
+    pub fn data_dir(&self) -> Option<&std::path::Path> {
+        self.persistence()
+            .map(|persistence| persistence.catalog().layout().root())
+    }
+
+    pub(crate) fn persistence(&self) -> Option<&std::sync::Arc<crate::persistence::Persistence>> {
+        self.persistence.as_ref().map(|shared| &shared.0)
     }
 
     /// Returns the operating mode of the server.
@@ -720,6 +845,12 @@ impl ServerConfig {
     /// accepted only with `KNOTREL_MODE=source_managed`; it is opened and
     /// locked here, after every other setting is validated
     /// ([`Self::with_snapshot_dir`]).
+    ///
+    /// `KNOTREL_DATA_DIR` (experimental, new in 1.4) is a directory path,
+    /// opened, locked and recovered here, last ([`Self::with_data_dir`]);
+    /// setting it together with `KNOTREL_SNAPSHOT_DIR` is an error.
+    /// `KNOTREL_MAX_GRAPHS` (experimental, new in 1.4) is an integer from 1
+    /// to 10 000, default 10 000 ([`Self::with_max_graphs`]).
     ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
@@ -985,11 +1116,23 @@ impl ServerConfig {
                 Setting::ShutdownTimeoutMs,
                 defaults.shutdown_timeout,
             )?)?;
-        // Last: opening the directory has effects (creation, lock), so it
+        let config = match settings.get(&Setting::MaxGraphs) {
+            // Saturated: anything over the limit is refused the same way.
+            Some(value) => config.with_max_graphs(
+                u64::try_from(parse_decimal(Setting::MaxGraphs, value)?).unwrap_or(u64::MAX),
+            )?,
+            None => config,
+        };
+        // Last: opening a directory has effects (creation, lock), so it
         // happens only once every other setting is valid.
-        match settings.get(&Setting::SnapshotDir) {
-            Some(dir) => config.with_snapshot_dir(dir),
-            None => Ok(config),
+        match (
+            settings.get(&Setting::SnapshotDir),
+            settings.get(&Setting::DataDir),
+        ) {
+            (Some(_), Some(_)) => Err(both_directories()),
+            (Some(dir), None) => config.with_snapshot_dir(dir),
+            (None, Some(dir)) => config.with_data_dir(dir),
+            (None, None) => Ok(config),
         }
     }
 }
@@ -1078,6 +1221,16 @@ fn parse_peers(value: &str) -> Result<Vec<PeerRange>, ConfigError> {
 }
 
 // Strict ASCII decimal: no sign, whitespace, separators or empty strings.
+/// The refusal of `KNOTREL_SNAPSHOT_DIR` together with `KNOTREL_DATA_DIR`.
+fn both_directories() -> ConfigError {
+    ConfigError(format!(
+        "{} and {} cannot both be set: with a data directory, the default \
+         graph's snapshots are in graphs/default/snapshots/",
+        Setting::SnapshotDir,
+        Setting::DataDir
+    ))
+}
+
 fn parse_decimal(key: Setting, value: &str) -> Result<usize, ConfigError> {
     if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
         return Err(ConfigError(format!(
@@ -1166,6 +1319,8 @@ mod tests {
                 "KNOTREL_TENANT_MAX_PENDING_JOBS",
                 "KNOTREL_TENANT_MAX_EXECUTING_JOBS",
                 "KNOTREL_SNAPSHOT_DIR",
+                "KNOTREL_DATA_DIR",
+                "KNOTREL_MAX_GRAPHS",
                 "KNOTREL_RATE_LIMIT",
                 "KNOTREL_RATE_LIMIT_BURST",
                 "KNOTREL_AUDIT",
@@ -2036,6 +2191,86 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("nonempty"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A fresh directory path for a test, removed first.
+    fn data_dir_for(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-config-data-dir-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn variables(pairs: &[(&str, &std::ffi::OsStr)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (OsString::from(name), value.to_os_string()))
+            .collect()
+    }
+
+    #[test]
+    fn the_data_directory_and_graph_limit_are_read_from_the_environment() {
+        let dir = data_dir_for("env");
+        let config = ServerConfig::from_variables(variables(&[
+            ("KNOTREL_DATA_DIR", dir.as_os_str()),
+            ("KNOTREL_MAX_GRAPHS", "5".as_ref()),
+        ]))
+        .unwrap();
+        assert_eq!(config.data_dir(), Some(dir.as_path()));
+        assert_eq!(config.max_graphs(), 5);
+        assert!(format!("{config:?}").contains("Persistence"));
+        drop(config);
+
+        let error =
+            ServerConfig::from_variables(variables(&[("KNOTREL_MAX_GRAPHS", "0".as_ref())]))
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("KNOTREL_MAX_GRAPHS"), "{error}");
+        let error = ServerConfig::from_variables(variables(&[(
+            "KNOTREL_MAX_GRAPHS",
+            "18446744073709551616".as_ref(),
+        )]));
+        assert!(error.is_err());
+
+        let error = ServerConfig::from_variables(variables(&[
+            ("KNOTREL_MODE", "source_managed".as_ref()),
+            ("KNOTREL_SNAPSHOT_DIR", dir.join("snapshots").as_os_str()),
+            ("KNOTREL_DATA_DIR", dir.as_os_str()),
+        ]))
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+        assert!(ServerConfig::default().data_dir().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_source_managed_server_keeps_default_snapshots_in_the_data_directory() {
+        let dir = data_dir_for("managed");
+        let config = ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_data_dir(&dir)
+            .unwrap();
+        assert!(dir.join("graphs/default/snapshots").is_dir());
+        let error = config
+            .with_snapshot_dir(dir.join("other"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // The default graph's snapshot directory cannot be opened.
+        std::fs::create_dir_all(dir.join("graphs/default")).unwrap();
+        std::fs::write(dir.join("graphs/default/snapshots"), b"").unwrap();
+        let error = ServerConfig::default()
+            .with_mode(ServerMode::SourceManaged)
+            .with_data_dir(&dir)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

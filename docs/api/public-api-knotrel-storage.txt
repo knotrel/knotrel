@@ -972,6 +972,7 @@ pub fn knotrel_storage::checkpoint::decode_checkpoint<R: alloc::io::read::Read>(
 pub fn knotrel_storage::checkpoint::encode_checkpoint<W: core::io::write::Write>(state: &knotrel_storage::checkpoint::CheckpointState, source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
 pub fn knotrel_storage::decode<R: alloc::io::read::Read>(reader: R, file_len: u64, limits: &knotrel_storage::ImageLimits, sink: &mut dyn knotrel_storage::ImageSink) -> core::result::Result<knotrel_storage::ImageHeader, knotrel_storage::StoreError>
 pub fn knotrel_storage::encode<W: core::io::write::Write>(source: &mut dyn knotrel_storage::ImageSource, writer: W) -> core::result::Result<u64, knotrel_storage::StoreError>
+pub fn knotrel_storage::sha256(bytes: &[u8]) -> [u8; 32]
 pub mod knotrel_storage::wal
 pub struct knotrel_storage::wal::CommitPosition(_);
 impl core::clone::Clone for knotrel_storage::wal::CommitPosition

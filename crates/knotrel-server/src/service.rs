@@ -2065,6 +2065,9 @@ impl Service {
         let default_graph = runtime
             .create_default(limits, GraphState::new(graph, config.dedup_window_size()))
             .expect("a new runtime has no default graph yet");
+        if let Some(persistence) = config.persistence() {
+            persistence.reopen(&runtime, crate::graphs::admission_limits(config), config);
+        }
 
         let service = Self(Arc::new(ServiceInner {
             info: crate::ServerInfo {

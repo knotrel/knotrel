@@ -30,6 +30,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   graph_unavailable: 'The graph has failed and refuses all work; delete and recreate it.',
   graph_uninitialized: 'No baseline has been imported yet.',
   idempotency_key_reused: 'This idempotency key was already used for a different request.',
+  idempotency_window_full:
+    'The tenant already holds the maximum number of remembered idempotency keys; retry later or without a new key.',
   import_in_progress: 'An import is in progress; retry after it completes.',
   inspection_disabled:
     'The data browser needs the inspection routes: server 0.8 or later with KNOTREL_INSPECTION=true.',
@@ -49,6 +51,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   node_limit_exceeded: 'The configured node ceiling would be exceeded. Nothing was changed.',
   out_of_order_sequence: 'A feeder delivery sequence arrived out of order.',
   payload_too_large: 'The request body exceeded the server limit.',
+  persistence_unavailable: 'The server has no data directory, or cannot persist this graph kind.',
   precondition_failed: 'The replacement precondition (If-Match) did not match.',
   rate_limited:
     'The request rate limit of this identity (KNOTREL_RATE_LIMIT) was reached; nothing was done. Retry after the time the server indicated.',

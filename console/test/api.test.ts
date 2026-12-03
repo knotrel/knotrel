@@ -268,6 +268,8 @@ const GRAPH_JSON = {
   revision: '18446744073709551616',
   engine: 'compact-bfs',
   mode: 'standalone',
+  authority: 'direct',
+  persistence: 'none',
   status: 'active',
   name: 'billing',
   description: '<b>not html</b>',
@@ -287,6 +289,8 @@ describe('graph resource decoders', () => {
       revision: '18446744073709551616',
       engine: 'compact-bfs',
       mode: 'standalone',
+      authority: 'direct',
+      persistence: 'none',
       status: 'active',
       name: 'billing',
       description: '<b>not html</b>',
@@ -336,12 +340,28 @@ describe('graph resource decoders', () => {
     ['an unknown status', { status: 'paused' }, /graph\.status: unsupported value/],
     ['an unknown engine', { engine: 'magic' }, /graph\.engine/],
     ['an unknown mode', { mode: 'replica' }, /graph\.mode/],
+    ['an unknown authority', { authority: 'other' }, /graph\.authority/],
+    ['an unknown persistence', { persistence: 'tape' }, /graph\.persistence/],
+    ['a null persistence', { persistence: null }, /graph\.persistence/],
     ['a missing name', { name: undefined }, /graph\.name: missing/],
     ['a numeric tenant', { tenant: 1 }, /graph\.tenant/],
     ['a non-string metadata value', { metadata: { team: 1 } }, /graph\.metadata\.team/],
     ['metadata that is not an object', { metadata: [] }, /graph\.metadata/],
   ])('rejects %s', (_label, patch, message) => {
     expect(() => decodeGraphResource(parseLosslessJson(graphText(patch)))).toThrow(message);
+  });
+
+  it('reads authority and persistence as null from a server before 1.4', () => {
+    const graph = decodeGraphResource(
+      parseLosslessJson(graphText({ authority: undefined, persistence: undefined })),
+    );
+    expect(graph).toMatchObject({ authority: null, persistence: null });
+    const persisted = decodeGraphResource(
+      parseLosslessJson(
+        graphText({ mode: 'source_managed', authority: 'external', persistence: 'snapshot' }),
+      ),
+    );
+    expect(persisted).toMatchObject({ authority: 'external', persistence: 'snapshot' });
   });
 
   it('decodes pages with and without a cursor', () => {

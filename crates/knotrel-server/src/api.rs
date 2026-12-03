@@ -183,6 +183,7 @@ pub(crate) enum ErrorCode {
     GraphUnavailable,
     GraphUninitialized,
     IdempotencyKeyReused,
+    IdempotencyWindowFull,
     ImportInProgress,
     InspectionDisabled,
     InspectionUnsupported,
@@ -200,6 +201,7 @@ pub(crate) enum ErrorCode {
     NodeLimitExceeded,
     OutOfOrderSequence,
     PayloadTooLarge,
+    PersistenceUnavailable,
     PreconditionFailed,
     RateLimited,
     RequestTimeout,
@@ -228,7 +230,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 59] = [
+    pub(crate) const ALL: [Self; 61] = [
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
@@ -247,6 +249,7 @@ impl ErrorCode {
         Self::GraphUnavailable,
         Self::GraphUninitialized,
         Self::IdempotencyKeyReused,
+        Self::IdempotencyWindowFull,
         Self::ImportInProgress,
         Self::InspectionDisabled,
         Self::InspectionUnsupported,
@@ -264,6 +267,7 @@ impl ErrorCode {
         Self::NodeLimitExceeded,
         Self::OutOfOrderSequence,
         Self::PayloadTooLarge,
+        Self::PersistenceUnavailable,
         Self::PreconditionFailed,
         Self::RateLimited,
         Self::RequestTimeout,
@@ -310,6 +314,7 @@ impl ErrorCode {
             Self::GraphUnavailable => "graph_unavailable",
             Self::GraphUninitialized => "graph_uninitialized",
             Self::IdempotencyKeyReused => "idempotency_key_reused",
+            Self::IdempotencyWindowFull => "idempotency_window_full",
             Self::ImportInProgress => "import_in_progress",
             Self::InspectionDisabled => "inspection_disabled",
             Self::InspectionUnsupported => "inspection_unsupported",
@@ -327,6 +332,7 @@ impl ErrorCode {
             Self::NodeLimitExceeded => "node_limit_exceeded",
             Self::OutOfOrderSequence => "out_of_order_sequence",
             Self::PayloadTooLarge => "payload_too_large",
+            Self::PersistenceUnavailable => "persistence_unavailable",
             Self::PreconditionFailed => "precondition_failed",
             Self::RateLimited => "rate_limited",
             Self::RequestTimeout => "request_timeout",
@@ -3123,6 +3129,7 @@ mod tests {
                 "graph_unavailable",
                 "graph_uninitialized",
                 "idempotency_key_reused",
+                "idempotency_window_full",
                 "import_in_progress",
                 "inspection_disabled",
                 "inspection_unsupported",
@@ -3140,6 +3147,7 @@ mod tests {
                 "node_limit_exceeded",
                 "out_of_order_sequence",
                 "payload_too_large",
+                "persistence_unavailable",
                 "precondition_failed",
                 "rate_limited",
                 "request_timeout",

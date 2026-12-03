@@ -90,6 +90,8 @@ export function graph(patch: Partial<GraphResource> = {}): GraphResource {
     revision: '1',
     engine: 'compact-bfs',
     mode: 'standalone',
+    authority: 'direct',
+    persistence: 'none',
     status: 'active',
     name: 'billing',
     description: null,

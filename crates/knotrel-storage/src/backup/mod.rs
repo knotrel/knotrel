@@ -56,6 +56,11 @@ mod manifest;
 mod read;
 mod set;
 mod sha256;
+
+/// The SHA-256 digest of `bytes`, for [`crate::sha256`].
+pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
+    sha256::sha256(bytes)
+}
 mod take;
 
 #[cfg(test)]

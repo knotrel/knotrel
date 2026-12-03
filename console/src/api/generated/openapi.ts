@@ -426,12 +426,28 @@ export interface paths {
      *     counts against `KNOTREL_TENANT_MAX_GRAPHS` (409 `graph_quota_exceeded`; a graph being
      *     deleted counts until it is removed).
      *
+     *     **Persisted graphs (experimental, new in 1.4, ADR 0022).** With `KNOTREL_DATA_DIR`, a
+     *     `source_managed` graph is catalogued: the 201 is sent only once the catalog holding its
+     *     record is published durably, and the graph comes back after a restart with its record,
+     *     uninitialized. At most `KNOTREL_MAX_GRAPHS` graphs are catalogued (409
+     *     `graph_quota_exceeded`). A failed publication answers 503 `unavailable` and creates
+     *     nothing. `standalone` graphs stay in memory.
+     *
      *     **Idempotency.** With an `Idempotency-Key`, a retry with the same key and the same body
      *     by the same tenant within 24 hours answers 201 with the graph the first request created
      *     (its current record), or 404 `graph_not_found` if it was deleted meanwhile; the same key
-     *     with a different body answers 422 `idempotency_key_reused`. At most 256 keys are kept per
-     *     tenant (oldest evicted first), in memory: they are lost on restart. Failed creations are
-     *     not remembered.
+     *     with a different body answers 422 `idempotency_key_reused`. Failed creations are not
+     *     remembered.
+     *     - For a persisted graph the key is stored in the catalog with the record, in the same
+     *       publication, so a retry after a crash that lost the response still answers 201 with the
+     *       same graph. At most 256 keys per tenant are kept, each for 24 hours from its creation by
+     *       the wall clock recorded in the catalog (a clock jump forward can end the window early).
+     *       A new key while the tenant's 256 keys are all within their 24 hours answers 409
+     *       `idempotency_window_full` before anything is written; retries of present keys keep
+     *       working, and no key is evicted early. A deleted graph's key answers 404 until it
+     *       expires.
+     *     - For any other graph, keys are kept in memory: at most 256 per tenant (oldest evicted
+     *       first), lost on restart.
      */
     post: operations['create_graph'];
     delete?: never;
@@ -466,6 +482,12 @@ export interface paths {
      *     the graph answers 404 and its quota slot is freed when the drain completes. There is no
      *     soft delete: the graph's content and record are dropped. `If-Match` is optional and
      *     works as for `PATCH` (412 `precondition_failed`, nothing deleted).
+     *
+     *     For a catalogued graph (experimental, new in 1.4, ADR 0022), the deletion is durable
+     *     before the response: the catalog marking the graph `deleting` is published first, and the
+     *     graph never comes back after a restart. Its files are removed once it is drained (before
+     *     a 204, after a 202, or at the next startup). A failed publication answers 503
+     *     `unavailable` and deletes nothing.
      */
     delete: operations['delete_graph'];
     options?: never;
@@ -1103,6 +1125,16 @@ export interface components {
       engine: 'compact-bfs' | 'ett' | 'hdt' | 'cluster-forest' | null;
       /** @enum {string|null} */
       mode: 'standalone' | 'source_managed' | null;
+      /**
+       * @description Experimental, new in 1.4. Who is authoritative for the content: `direct` for a `standalone` graph, `external` (the feeder's source) for a `source_managed` one.
+       * @enum {string}
+       */
+      authority: 'direct' | 'external';
+      /**
+       * @description Experimental, new in 1.4. `none` or `snapshot` (ADR 0022). With `KNOTREL_DATA_DIR`, a `source_managed` graph (either persistence) is catalogued: its record survives a restart and it comes back uninitialized, to be rebuilt by its feeder.
+       * @enum {string}
+       */
+      persistence: 'none' | 'snapshot';
       /** @enum {string} */
       status: 'loading' | 'active' | 'failed' | 'deleting';
       name: string | null;
@@ -1129,6 +1161,11 @@ export interface components {
        * @enum {string}
        */
       mode?: 'standalone' | 'source_managed';
+      /**
+       * @description Experimental, new in 1.4 (ADR 0022). For `source_managed`: `none` or `snapshot`, default `snapshot` with `KNOTREL_DATA_DIR` and `none` without; `snapshot` without `KNOTREL_DATA_DIR` is 409 `persistence_unavailable`. For `standalone`: only `none`. Anything else is 422 `invalid_request`.
+       * @enum {string}
+       */
+      persistence?: 'none' | 'snapshot';
     };
     /** @description JSON Merge Patch (RFC 7396) of the descriptive fields. */
     GraphPatchRequest: {
@@ -1326,10 +1363,11 @@ export interface components {
      *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
      *     | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
      *     | `graph_not_found` | 404 | graph resources and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
-     *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS` is reached (experimental) |
+     *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
      *     | `graph_unavailable` | 409 | per-graph routes: the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
      *     | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
      *     | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
+     *     | `idempotency_window_full` | 409 | `POST /v1/graphs` of a persisted graph: the tenant already has 256 creation keys within their 24 hours (experimental, new in 1.4) |
      *     | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
      *     | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
      *     | `inspection_unsupported` | 409 | `GET /v1/nodes/{node}/edges`, `GET /v1/edges` on an engine without adjacency (experimental) |
@@ -1347,6 +1385,7 @@ export interface components {
      *     | `node_limit_exceeded` | 422 | operations, batch items, events, import |
      *     | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
      *     | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
+     *     | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot` without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
      *     | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
      *     | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity exceeded its rate, or the identity table is full; with `Retry-After` (experimental) |
      *     | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
@@ -1392,6 +1431,7 @@ export interface components {
       | 'graph_unavailable'
       | 'graph_uninitialized'
       | 'idempotency_key_reused'
+      | 'idempotency_window_full'
       | 'import_in_progress'
       | 'inspection_disabled'
       | 'inspection_unsupported'
@@ -1409,6 +1449,7 @@ export interface components {
       | 'node_limit_exceeded'
       | 'out_of_order_sequence'
       | 'payload_too_large'
+      | 'persistence_unavailable'
       | 'precondition_failed'
       | 'rate_limited'
       | 'request_timeout'
@@ -3697,7 +3738,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
-      /** @description The tenant's graph quota is reached (`graph_quota_exceeded`). */
+      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot` without `KNOTREL_DATA_DIR` (`persistence_unavailable`). */
       409: {
         headers: {
           [name: string]: unknown;
@@ -3710,7 +3751,7 @@ export interface operations {
       415: components['responses']['GraphMalformed'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
-      /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or no identifier could be generated (`unavailable`). */
+      /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or no identifier could be generated or the catalog could not be published (`unavailable`; nothing created). */
       503: {
         headers: {
           [name: string]: unknown;
@@ -3807,7 +3848,15 @@ export interface operations {
       412: components['responses']['GraphPreconditionFailed'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
-      503: components['responses']['DrainingOrTimeout'];
+      /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or the catalog of a catalogued graph could not be published (`unavailable`; nothing deleted). */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
     };
   };
   update_graph: {
@@ -3859,7 +3908,15 @@ export interface operations {
       415: components['responses']['GraphMalformed'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
-      503: components['responses']['DrainingOrTimeout'];
+      /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or the catalog of a catalogued graph could not be published (`unavailable`; nothing changed). */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
     };
   };
   execute_graph_operation: {

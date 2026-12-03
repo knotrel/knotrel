@@ -11,13 +11,17 @@ import { isJsonObject, JsonNumber, type JsonObject, type JsonValue } from './los
 import {
   ENGINES,
   ERROR_CODES,
+  GRAPH_AUTHORITIES,
   GRAPH_MODES,
+  GRAPH_PERSISTENCES,
   GRAPH_STATUSES,
   READINESS_LABELS,
   SYNC_STATUSES,
   type EngineName,
   type ErrorCode,
+  type GraphAuthority,
   type GraphMode,
+  type GraphPersistence,
   type GraphStatus,
   type ReadinessLabel,
   type SyncStatus,
@@ -522,6 +526,10 @@ export interface GraphResource {
   engine: EngineName | null;
   /** Recorded mode, or `null`. */
   mode: GraphMode | null;
+  /** Authority (new in 1.4); `null` from an older server, which does not send it. */
+  authority: GraphAuthority | null;
+  /** Persistence (new in 1.4); `null` from an older server, which does not send it. */
+  persistence: GraphPersistence | null;
   /** Lifecycle status. */
   status: GraphStatus;
   name: string | null;
@@ -552,6 +560,9 @@ export function decodeGraphResource(value: JsonValue, path = 'graph'): GraphReso
     revision,
     engine: nullable(body.engine, `${path}.engine`, (v, p) => oneOf(ENGINES, v, p)),
     mode: nullable(body.mode, `${path}.mode`, (v, p) => oneOf(GRAPH_MODES, v, p)),
+    authority: optional(body, 'authority', path, (v, p) => oneOf(GRAPH_AUTHORITIES, v, p)) ?? null,
+    persistence:
+      optional(body, 'persistence', path, (v, p) => oneOf(GRAPH_PERSISTENCES, v, p)) ?? null,
     status: oneOf(GRAPH_STATUSES, body.status, `${path}.status`),
     name: nullableString(body.name, `${path}.name`),
     description: nullableString(body.description, `${path}.description`),

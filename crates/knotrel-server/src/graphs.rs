@@ -7,8 +7,14 @@
 //! deleted, an unknown and a malformed identifier all answer the same 404.
 //!
 //! The routes manage graph records only; reading and changing graph content
-//! goes through the per-graph data routes ([`crate::graph_data`]). Records
-//! live in memory, like graphs, and are lost on restart.
+//! goes through the per-graph data routes ([`crate::graph_data`]).
+//!
+//! Without a data directory, records live in memory, like graphs, and are
+//! lost on restart. With one (`KNOTREL_DATA_DIR`, ADR 0022), the records of
+//! `source_managed` graphs are catalogued: creation, record updates and
+//! deletion are durable before their response, through the catalog's
+//! transaction, and the creation `Idempotency-Key` is stored with the record
+//! (24 hours, at most 256 per tenant). `standalone` graphs stay in memory.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -22,15 +28,18 @@ use axum::{
 };
 use knotrel_core::EngineConfig;
 use knotrel_runtime::{
-    AdmissionLimits, CreateError, DeleteError, DrainOutcome, GraphEntry, GraphId, GraphRecord,
-    GraphStatus, RecordError, RecordPatch, TenantId, UpdateError,
+    AdmissionLimits, Authority, CataloguedGraph, CreateError, CreationKey, DeleteError,
+    DrainOutcome, GraphEntry, GraphId, GraphKind, GraphRecord, GraphStatus, Persistence,
+    RecordError, RecordPatch, Residency, TenantId, UpdateError,
 };
+use knotrel_storage::catalog::CreationDecision;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ErrorCode, SimdJson, error_response};
 use crate::auth::{Action, Grant, ScopeError, graph_scope};
 use crate::graph::ServiceGraph;
+use crate::persistence::Persistence as DataDir;
 use crate::service::{GraphState, Service};
 use crate::{ServerConfig, ServerMode};
 
@@ -54,21 +63,28 @@ pub(crate) struct Graphs {
     /// How long `DELETE` waits for admitted work before answering 202.
     delete_wait: Duration,
     idempotency: Mutex<Idempotency>,
+    /// The data directory, if configured: catalogued graphs go through it.
+    data_dir: Option<Arc<DataDir>>,
+}
+
+/// The admission lanes of every created graph: as the default graph's.
+pub(crate) fn admission_limits(config: &ServerConfig) -> AdmissionLimits {
+    // `ServerConfig` validates them.
+    AdmissionLimits::new(
+        config.max_pending_jobs(),
+        config.feeder_reserved_jobs(),
+        crate::service::FEEDER_CONTROL_PERMITS,
+    )
+    .and_then(|limits| limits.with_max_concurrent_queries(config.max_concurrent_queries()))
+    .expect("ServerConfig validates the admission limits")
 }
 
 impl Graphs {
     pub(crate) fn new(config: &ServerConfig) -> Self {
-        // As the default graph's lanes; `ServerConfig` validates them.
-        let limits = AdmissionLimits::new(
-            config.max_pending_jobs(),
-            config.feeder_reserved_jobs(),
-            crate::service::FEEDER_CONTROL_PERMITS,
-        )
-        .and_then(|limits| limits.with_max_concurrent_queries(config.max_concurrent_queries()))
-        .expect("ServerConfig validates the admission limits");
         Self {
             config: config.clone(),
-            limits,
+            limits: admission_limits(config),
+            data_dir: config.persistence().cloned(),
             // Leave the request timeout room to answer.
             delete_wait: (config.request_timeout() / 2)
                 .min(knotrel_runtime::RuntimeConfig::DEFAULT_DELETION_DRAIN_DEADLINE),
@@ -142,6 +158,8 @@ pub(crate) struct CreateBody {
     engine: Option<String>,
     #[serde(default)]
     mode: Option<String>,
+    #[serde(default)]
+    persistence: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for CreateBody {
@@ -189,6 +207,8 @@ struct GraphResource {
     revision: String,
     engine: Option<String>,
     mode: Option<String>,
+    authority: &'static str,
+    persistence: String,
     status: &'static str,
     name: Option<String>,
     description: Option<String>,
@@ -205,6 +225,12 @@ impl GraphResource {
             created_at: rfc3339(record.created_at()),
             revision: record.revision().to_string(),
             engine: record.engine().map(str::to_owned),
+            // Durable graphs cannot be created or opened yet (#158).
+            authority: match record.mode() {
+                Some("source_managed") => Authority::External.as_str(),
+                _ => Authority::Direct.as_str(),
+            },
+            persistence: record.persistence().unwrap_or("none").to_owned(),
             mode: record.mode().map(str::to_owned),
             status: status_name(status),
             name: record.name().map(str::to_owned),
@@ -383,9 +409,65 @@ fn resource_response(
     response
 }
 
+/// Why a creation request names no valid kind of graph.
+enum KindRefusal {
+    /// 422 `invalid_request`.
+    Invalid(&'static str),
+    /// 409 `persistence_unavailable`: persistence `snapshot` without a data
+    /// directory.
+    Unavailable,
+}
+
+impl KindRefusal {
+    fn response(self) -> Response {
+        match self {
+            Self::Invalid(message) => invalid(message),
+            Self::Unavailable => error_response(
+                StatusCode::CONFLICT,
+                ErrorCode::PersistenceUnavailable,
+                "persistence snapshot needs a data directory (KNOTREL_DATA_DIR)".into(),
+            ),
+        }
+    }
+}
+
+/// The engine, mode and kind of a new graph, from the request or the server
+/// defaults. A `source_managed` graph defaults to persistence `snapshot`
+/// with a data directory and `none` without (ADR 0022 decision 3).
+fn resolve_kind(
+    config: &ServerConfig,
+    body: &CreateBody,
+) -> Result<(EngineConfig, ServerMode, GraphKind), KindRefusal> {
+    let (engine, mode) = resolve_engine_and_mode(config, body).map_err(KindRefusal::Invalid)?;
+    let data_dir = config.persistence().is_some();
+    let persistence = match (mode, body.persistence.as_deref()) {
+        (ServerMode::Standalone, None | Some("none")) => Persistence::None,
+        (ServerMode::Standalone, Some(_)) => {
+            return Err(KindRefusal::Invalid(
+                "a standalone graph has persistence none",
+            ));
+        }
+        (ServerMode::SourceManaged, None) if data_dir => Persistence::Snapshot,
+        (ServerMode::SourceManaged, None | Some("none")) => Persistence::None,
+        (ServerMode::SourceManaged, Some("snapshot")) if data_dir => Persistence::Snapshot,
+        (ServerMode::SourceManaged, Some("snapshot")) => return Err(KindRefusal::Unavailable),
+        (ServerMode::SourceManaged, Some(_)) => {
+            return Err(KindRefusal::Invalid(
+                "a source_managed graph has persistence none or snapshot",
+            ));
+        }
+    };
+    let authority = match mode {
+        ServerMode::Standalone => Authority::Direct,
+        ServerMode::SourceManaged => Authority::External,
+    };
+    let kind = GraphKind::new(authority, persistence).expect("valid pairs only");
+    Ok((engine, mode, kind))
+}
+
 /// The engine and mode of a new graph, from the request or the server
 /// defaults.
-fn resolve_kind(
+fn resolve_engine_and_mode(
     config: &ServerConfig,
     body: &CreateBody,
 ) -> Result<(EngineConfig, ServerMode), &'static str> {
@@ -425,6 +507,40 @@ fn creation_patch(body: &CreateBody) -> RecordPatch {
             .collect(),
         ..RecordPatch::default()
     }
+}
+
+/// The request digest of a creation, stored with its catalog entry: SHA-256
+/// of a canonical encoding of the body (every member, length-prefixed, in a
+/// fixed order, metadata in key order). Two bodies have the same digest
+/// exactly when they are equal (up to SHA-256 collisions).
+fn creation_digest(body: &CreateBody) -> [u8; 32] {
+    fn field(out: &mut Vec<u8>, value: Option<&str>) {
+        match value {
+            None => out.push(0),
+            Some(text) => {
+                out.push(1);
+                out.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                out.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+    let mut out = b"knotrel.create.v1".to_vec();
+    for value in [
+        &body.name,
+        &body.description,
+        &body.environment,
+        &body.engine,
+        &body.mode,
+        &body.persistence,
+    ] {
+        field(&mut out, value.as_deref());
+    }
+    out.extend_from_slice(&(body.metadata.len() as u64).to_le_bytes());
+    for (key, value) in &body.metadata {
+        field(&mut out, Some(key));
+        field(&mut out, Some(value));
+    }
+    knotrel_storage::sha256(&out)
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
@@ -472,18 +588,38 @@ pub(crate) async fn create(
         Ok(key) => key,
         Err(message) => return invalid(message),
     };
-    let (engine, mode) = match resolve_kind(&graphs.config, &body) {
+    let (engine, mode, kind) = match resolve_kind(&graphs.config, &body) {
         Ok(kind) => kind,
-        Err(message) => return invalid(message),
+        Err(refusal) => return refusal.response(),
     };
     let record = match GraphRecord::new(unix_now())
         .with_engine(engine.as_str())
         .and_then(|record| record.with_mode(mode.as_str()))
+        .and_then(|record| record.with_persistence(kind.persistence().as_str()))
         .and_then(|record| record.with_patch(&creation_patch(&body)))
     {
         Ok(record) => record,
         Err(error) => return record_error(error),
     };
+    if kind.is_catalogued()
+        && let Some(data_dir) = graphs.data_dir.clone()
+    {
+        let request = PersistedCreation {
+            tenant,
+            key,
+            digest: creation_digest(&body),
+            engine,
+            kind,
+            record,
+        };
+        let graphs = Arc::clone(&graphs);
+        return joined(
+            tokio::task::spawn_blocking(move || {
+                create_persisted(&service, &graphs, &data_dir, request)
+            })
+            .await,
+        );
+    }
 
     // Held across creation so two requests with one key create one graph.
     // Creating an empty graph is short and does not wait for any job.
@@ -492,11 +628,7 @@ pub(crate) async fn create(
         idempotency.prune(Instant::now());
         if let Some(remembered) = idempotency.find(&tenant, key) {
             if remembered.request != body {
-                return error_response(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    ErrorCode::IdempotencyKeyReused,
-                    "this Idempotency-Key was used with a different request".into(),
-                );
+                return key_reused();
             }
             return match service.runtime().get(&tenant, &remembered.graph) {
                 Ok(handle) => created(&handle.record(), handle.id(), &tenant, handle.status()),
@@ -543,6 +675,156 @@ pub(crate) async fn create(
         "graph resource changed"
     );
     created(&record, handle.id(), &tenant, handle.status())
+}
+
+/// A creation of a catalogued graph, resolved and validated.
+struct PersistedCreation {
+    tenant: TenantId,
+    key: Option<String>,
+    digest: [u8; 32],
+    engine: EngineConfig,
+    kind: GraphKind,
+    record: GraphRecord,
+}
+
+/// The result of a blocking task; its panic, if any, resumes here.
+fn joined<T>(result: Result<T, tokio::task::JoinError>) -> T {
+    result.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+/// 503 `unavailable`, logged by the caller.
+fn unavailable(message: &str) -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Unavailable,
+        message.into(),
+    )
+}
+
+/// Creates a catalogued graph (ADR 0022). Blocking: the catalog's
+/// transaction is held across the key's decision, the registry insertion
+/// and the publication, so a concurrent retry with the same key sees the
+/// outcome. The creation is durable once the catalog is published, before
+/// the 201.
+fn create_persisted(
+    service: &Service,
+    graphs: &Graphs,
+    data_dir: &DataDir,
+    request: PersistedCreation,
+) -> Response {
+    let PersistedCreation {
+        tenant,
+        key,
+        digest,
+        engine,
+        kind,
+        record,
+    } = request;
+    let catalog = data_dir.catalog();
+    let mut txn = catalog.transaction();
+    let creation = key.as_deref().map(|key| CreationKey {
+        key,
+        request_digest: &digest,
+    });
+    if let Some(creation) = creation {
+        match txn.decide_creation(&tenant, creation) {
+            CreationDecision::New => {}
+            CreationDecision::Replay { graph_id } => {
+                drop(txn);
+                // A deleted graph's key is decided `Deleted`, so the graph
+                // is found unless a deletion is racing this retry.
+                let replayed = GraphId::parse(&graph_id)
+                    .ok()
+                    .and_then(|id| service.runtime().get(&tenant, &id).ok());
+                return replayed.map_or_else(not_found, |handle| {
+                    created(&handle.record(), handle.id(), &tenant, handle.status())
+                });
+            }
+            CreationDecision::Deleted { .. } => return not_found(),
+            CreationDecision::Reused { .. } => return key_reused(),
+            CreationDecision::WindowFull => return window_full(),
+        }
+    }
+    if !txn.has_room() {
+        return server_graph_limit();
+    }
+    let loading = match service.runtime().create_loading_with_record(
+        &tenant,
+        graphs.limits,
+        record.clone(),
+        Residency::Resident,
+    ) {
+        Ok(loading) => loading,
+        Err(error) => return creation_failure(error),
+    };
+    let graph = CataloguedGraph::new(
+        catalog.layout(),
+        loading.id().clone(),
+        tenant.clone(),
+        kind,
+        Residency::Resident,
+        record,
+    )
+    .expect("resolve_kind returns catalogued kinds only here");
+    let published = txn.publish_creation(&graph, creation, |_dirs| {
+        let settings = crate::persistence::settings(&graphs.config, &graph)?;
+        crate::durable::prepare(&graph, &settings)
+    });
+    if let Err(error) = published {
+        // Dropping `loading` abandons the graph in memory.
+        drop(loading);
+        tracing::error!(%error, "graph creation failed: the catalog was not published");
+        return unavailable("graph creation failed");
+    }
+    let mut state = GraphState::new(
+        ServiceGraph::empty(
+            engine,
+            graphs.config.graph_limits(),
+            graphs.config.topology_lifecycle(),
+            graphs.config.inspection(),
+        ),
+        graphs.config.dedup_window_size(),
+    );
+    // Before the identifier leaves this handler (idempotent replay or
+    // response), so every response of the graph carries it.
+    state.set_graph_id(graph.id.as_str());
+    let handle = loading
+        .finish(state)
+        .expect("a catalogued graph is deleted only under the catalog transaction");
+    drop(txn);
+    let record = handle.record();
+    tracing::info!(
+        event = "graph_created",
+        graph_id = handle.id().as_str(),
+        revision = record.revision(),
+        persistence = kind.persistence().as_str(),
+        "graph resource changed"
+    );
+    created(&record, handle.id(), &tenant, handle.status())
+}
+
+fn key_reused() -> Response {
+    error_response(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ErrorCode::IdempotencyKeyReused,
+        "this Idempotency-Key was used with a different request".into(),
+    )
+}
+
+fn window_full() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::IdempotencyWindowFull,
+        "the tenant already has 256 creation idempotency keys within their 24 hours".into(),
+    )
+}
+
+fn server_graph_limit() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::GraphQuotaExceeded,
+        "the server's limit of persisted graphs (KNOTREL_MAX_GRAPHS) is reached".into(),
+    )
 }
 
 fn created(record: &GraphRecord, id: &GraphId, tenant: &TenantId, status: GraphStatus) -> Response {
@@ -683,6 +965,7 @@ fn merge_patch(document: serde_json::Value) -> Result<RecordPatch, String> {
 /// `PATCH /v1/graphs/{graph_id}`: JSON Merge Patch of the descriptive fields.
 pub(crate) async fn update(
     State(service): State<Service>,
+    Extension(graphs): Extension<Arc<Graphs>>,
     grant: Option<Extension<Grant>>,
     Path(id): Path<String>,
     query: Result<Query<ScopeQuery>, axum::extract::rejection::QueryRejection>,
@@ -711,30 +994,96 @@ pub(crate) async fn update(
         Ok(patch) => patch,
         Err(message) => return invalid(message),
     };
+    let precondition = Precondition::parse(&headers);
+    if let Some(data_dir) = graphs.data_dir.clone() {
+        return joined(
+            tokio::task::spawn_blocking(move || {
+                update_catalogued(&service, &data_dir, &tenant, handle, &precondition, &patch)
+            })
+            .await,
+        );
+    }
+    update_in_memory(&service, &tenant, &handle, &precondition, &patch)
+}
+
+/// Applies a record update to a graph that is not catalogued.
+fn update_in_memory(
+    service: &Service,
+    tenant: &TenantId,
+    handle: &knotrel_runtime::GraphHandle<GraphState>,
+    precondition: &Precondition,
+    patch: &RecordPatch,
+) -> Response {
     let current = handle.record().revision();
-    let Ok(expected) = Precondition::parse(&headers).expected(current) else {
+    let Ok(expected) = precondition.expected(current) else {
         return precondition_failed();
     };
     match service
         .runtime()
-        .update_record(&tenant, handle.id(), expected, &patch)
+        .update_record(tenant, handle.id(), expected, patch)
+    {
+        Ok(record) => updated(handle, tenant, current, record),
+        Err(error) => update_failure(error),
+    }
+}
+
+/// The 200 of a record update, logged when the revision changed.
+fn updated(
+    handle: &knotrel_runtime::GraphHandle<GraphState>,
+    tenant: &TenantId,
+    before: u64,
+    record: GraphRecord,
+) -> Response {
+    if record.revision() != before {
+        tracing::info!(
+            event = "graph_updated",
+            graph_id = handle.id().as_str(),
+            revision = record.revision(),
+            "graph resource changed"
+        );
+    }
+    resource_response(StatusCode::OK, handle.id(), tenant, handle.status(), record)
+}
+
+/// Applies a record update with a data directory. Blocking. A catalogued
+/// graph's update is published before it is applied in memory (ADR 0022
+/// decision 2); the transaction keeps the revision stable meanwhile, since
+/// every change of a catalogued record takes it.
+fn update_catalogued(
+    service: &Service,
+    data_dir: &DataDir,
+    tenant: &TenantId,
+    handle: knotrel_runtime::GraphHandle<GraphState>,
+    precondition: &Precondition,
+    patch: &RecordPatch,
+) -> Response {
+    let mut txn = data_dir.catalog().transaction();
+    if txn.graph(handle.id()).is_none() {
+        drop(txn);
+        return update_in_memory(service, tenant, &handle, precondition, patch);
+    }
+    let current = handle.record();
+    let before = current.revision();
+    if precondition.expected(before).is_err() {
+        return precondition_failed();
+    }
+    let mut next = current.clone();
+    match next.apply(patch) {
+        Ok(true) => {}
+        Ok(false) => return updated(&handle, tenant, before, current),
+        Err(error) => return record_error(error),
+    }
+    if let Err(error) = txn.publish_record(handle.id(), &next) {
+        tracing::error!(%error, graph_id = handle.id().as_str(), "graph update failed: the catalog was not published");
+        return unavailable("graph update failed");
+    }
+    match service
+        .runtime()
+        .update_record(tenant, handle.id(), Some(before), patch)
     {
         Ok(record) => {
-            if record.revision() != current {
-                tracing::info!(
-                    event = "graph_updated",
-                    graph_id = handle.id().as_str(),
-                    revision = record.revision(),
-                    "graph resource changed"
-                );
-            }
-            resource_response(
-                StatusCode::OK,
-                handle.id(),
-                &tenant,
-                handle.status(),
-                record,
-            )
+            debug_assert_eq!(record, next);
+            updated(&handle, tenant, before, record)
         }
         Err(error) => update_failure(error),
     }
@@ -815,27 +1164,116 @@ pub(crate) async fn delete(
         return not_found();
     };
     let id = handle.id().clone();
+    let precondition = Precondition::parse(&headers);
+    let (deletion, catalogued) = match graphs.data_dir.clone() {
+        None => {
+            let current = handle.record().revision();
+            // Our own pin must not hold up the drain.
+            drop(handle);
+            let deletion = match precondition.expected(current) {
+                Err(()) => return precondition_failed(),
+                Ok(None) => service.runtime().delete(&tenant, &id),
+                Ok(Some(revision)) => service.runtime().delete_at_revision(&tenant, &id, revision),
+            };
+            (deletion, None)
+        }
+        Some(data_dir) => {
+            let service = service.clone();
+            let catalog = Arc::clone(&data_dir);
+            let started = joined(
+                tokio::task::spawn_blocking(move || {
+                    delete_with_data_dir(&service, &catalog, &tenant, handle, &precondition)
+                })
+                .await,
+            );
+            match started {
+                Ok((deletion, catalogued)) => (deletion, catalogued.then_some(data_dir)),
+                Err(response) => return *response,
+            }
+        }
+    };
+    match deletion {
+        Ok(deletion) => drain(&graphs, &id, deletion, catalogued).await,
+        // Only a concurrent deletion or record change gets here.
+        Err(error) => delete_failure(error),
+    }
+}
+
+/// Starts a deletion with a data directory. Blocking. A catalogued graph's
+/// deletion is durable once the catalog marking it `deleting` is published,
+/// before the graph is deleted in memory (ADR 0022 decision 2). Returns the
+/// runtime's deletion outcome and whether the graph is catalogued.
+fn delete_with_data_dir(
+    service: &Service,
+    data_dir: &DataDir,
+    tenant: &TenantId,
+    handle: knotrel_runtime::GraphHandle<GraphState>,
+    precondition: &Precondition,
+) -> Result<(Result<knotrel_runtime::Deletion, DeleteError>, bool), Box<Response>> {
+    let mut txn = data_dir.catalog().transaction();
+    let id = handle.id().clone();
     let current = handle.record().revision();
     // Our own pin must not hold up the drain.
     drop(handle);
-    let deletion = match Precondition::parse(&headers).expected(current) {
-        Err(()) => return precondition_failed(),
-        Ok(None) => service.runtime().delete(&tenant, &id),
-        Ok(Some(revision)) => service.runtime().delete_at_revision(&tenant, &id, revision),
+    let expected = precondition
+        .expected(current)
+        .map_err(|()| Box::new(precondition_failed()))?;
+    let catalogued = txn.graph(&id).is_some();
+    if catalogued && let Err(error) = txn.publish_deleting(&id) {
+        tracing::error!(%error, graph_id = id.as_str(), "graph deletion failed: the catalog was not published");
+        return Err(Box::new(unavailable("graph deletion failed")));
+    }
+    let deletion = match expected {
+        // Under the transaction a catalogued record cannot change.
+        Some(revision) if !catalogued => {
+            service.runtime().delete_at_revision(tenant, &id, revision)
+        }
+        _ => service.runtime().delete(tenant, &id),
     };
-    let deletion = match deletion {
-        Ok(deletion) => deletion,
-        Err(error) => return delete_failure(error),
-    };
+    drop(txn);
+    Ok((deletion, catalogued))
+}
+
+/// Waits a bounded time for the deleted graph's admitted work (204 when
+/// removed, 202 while draining). For a catalogued graph, the files and the
+/// catalog entry are removed once it is drained: before the 204, or in the
+/// background after a 202. A failure there is logged; startup finishes it.
+async fn drain(
+    graphs: &Graphs,
+    id: &GraphId,
+    deletion: knotrel_runtime::Deletion,
+    catalogued: Option<Arc<DataDir>>,
+) -> Response {
     tracing::info!(
         event = "graph_deleted",
         graph_id = id.as_str(),
         "graph resource changed"
     );
     let wait = graphs.delete_wait;
-    let outcome = tokio::task::spawn_blocking(move || deletion.wait_timeout(wait))
+    let deletion = Arc::new(deletion);
+    let waiting = Arc::clone(&deletion);
+    // A runtime shutting down cancels the wait; startup finishes a
+    // catalogued deletion.
+    let outcome = tokio::task::spawn_blocking(move || waiting.wait_timeout(wait))
         .await
         .unwrap_or(DrainOutcome::StillDraining);
+    if let Some(data_dir) = catalogued {
+        let id = id.clone();
+        let finish = async move {
+            deletion.drained().await;
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(error) = data_dir.catalog().transaction().finish_deletion(&id) {
+                    tracing::warn!(%error, graph_id = id.as_str(), "removing a deleted graph's files failed; startup finishes it");
+                }
+            })
+            .await;
+        };
+        // After a 202 the removal finishes in the background.
+        let finishing = tokio::spawn(finish);
+        if outcome == DrainOutcome::Drained {
+            joined(finishing.await);
+        }
+    }
     drain_response(outcome)
 }
 
