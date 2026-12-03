@@ -4489,8 +4489,8 @@ export interface operations {
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
       /**
-       * @description `unavailable` (the copy failed; nothing was published and the partial set is removed),
-       *     `loading` (the graph is being restored at startup), draining (`shutting_down`) or
+       * @description `unavailable` (the copy failed, nothing was published and the partial set is removed;
+       *     or the graph is still loading or has failed), draining (`shutting_down`) or
        *     `request_timeout`.
        */
       503: {
@@ -5599,8 +5599,7 @@ export interface operations {
         };
       };
       /**
-       * @description `backups_disabled`, `persistence_unavailable` (no `KNOTREL_DATA_DIR`),
-       *     `backup_incomplete`, `backup_unsupported` (a graph kind or record that cannot be
+       * @description `backups_disabled`, `backup_incomplete`, `backup_unsupported` (a graph kind or record that cannot be
        *     restored, or a limit exceeded), `backup_unsupported_version` (a file of a format
        *     version this server does not read), `graph_id_taken`, `graph_quota_exceeded`,
        *     `idempotency_window_full`.

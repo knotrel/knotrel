@@ -31,7 +31,7 @@
   },
   "knotrel": {
     "supportedServer": ">=1.2.0 <1.4.0",
-    "openapiSha256": "a5727a984a30a4c0dcc399a4117e30fdbc201d98c4caaa68bc0d4b2e48443974"
+    "openapiSha256": "909392ab255e8c0cd612319ce2d69d439ec52d12596f223328cbb68703f5cd58"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
