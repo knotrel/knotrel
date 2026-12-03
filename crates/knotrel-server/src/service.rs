@@ -4061,7 +4061,15 @@ impl Service {
     /// caller that timed out: it finishes for the jobs still waiting.
     /// Without a loader (no memory budget or no data directory) every
     /// graph is resident and this does nothing.
-    fn make_resident(&self, job: &knotrel_runtime::Job<GraphState>) -> Result<(), ServiceError> {
+    ///
+    /// Work outside the service job paths (restore, replace) takes a job
+    /// with `block_on(handle.admit(lane)?.start())` and calls this on it:
+    /// the job's pin keeps the graph resident until it is dropped, which a
+    /// bare `GraphHandle` does not.
+    pub(crate) fn make_resident(
+        &self,
+        job: &knotrel_runtime::Job<GraphState>,
+    ) -> Result<(), ServiceError> {
         if self.loader.is_none() {
             return Ok(());
         }
