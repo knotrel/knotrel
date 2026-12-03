@@ -139,8 +139,9 @@ See runnable Cargo examples in [`crates/knotrel-core/examples`](crates/knotrel-c
 ## Integration model
 
 - **Your database or event source owns the authoritative graph.** Knotrel holds
-  derived, reconstructible state in memory; it has no durable graph
-  persistence.
+  derived, reconstructible state in memory. (Experimental on `main`, new in
+  1.4: graphs created with `mode: durable` keep their own write-ahead log; see
+  [durable graphs](docs/http-api.md#durable-graphs-experimental-new-in-14).)
 - **Restart means rebuild.** All graph data is lost when the process exits;
   restarting with another engine does not migrate data. In source-managed mode
   (`KNOTREL_MODE=source_managed`) an external feeder publishes a snapshot and

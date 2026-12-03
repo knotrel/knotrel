@@ -613,7 +613,10 @@ pub(crate) fn open(
         &graph.dirs.wal,
         &graph.dirs.snapshots,
         *settings,
-        DurableOptions::default(),
+        DurableOptions {
+            checkpoint_bytes: config.wal_checkpoint_bytes(),
+            ..DurableOptions::default()
+        },
         config.dedup_window_size(),
     )?;
     tracing::info!(graph_id = id, report = ?opened.report, "durable graph recovered");

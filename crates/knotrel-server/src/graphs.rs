@@ -226,9 +226,9 @@ impl GraphResource {
             created_at: rfc3339(record.created_at()),
             revision: record.revision().to_string(),
             engine: record.engine().map(str::to_owned),
-            // Durable graphs cannot be created or opened yet (#158).
             authority: match record.mode() {
                 Some("source_managed") => Authority::External.as_str(),
+                Some(crate::durable::MODE) => Authority::Knotrel.as_str(),
                 _ => Authority::Direct.as_str(),
             },
             persistence: record.persistence().unwrap_or("none").to_owned(),
@@ -414,53 +414,85 @@ fn resource_response(
 enum KindRefusal {
     /// 422 `invalid_request`.
     Invalid(&'static str),
-    /// 409 `persistence_unavailable`: persistence `snapshot` without a data
-    /// directory.
-    Unavailable,
+    /// 409 `persistence_unavailable`: persistence `snapshot` or `wal`
+    /// (named here) without a data directory.
+    Unavailable(&'static str),
 }
 
 impl KindRefusal {
     fn response(self) -> Response {
         match self {
             Self::Invalid(message) => invalid(message),
-            Self::Unavailable => error_response(
+            Self::Unavailable(persistence) => error_response(
                 StatusCode::CONFLICT,
                 ErrorCode::PersistenceUnavailable,
-                "persistence snapshot needs a data directory (KNOTREL_DATA_DIR)".into(),
+                format!("persistence {persistence} needs a data directory (KNOTREL_DATA_DIR)"),
             ),
+        }
+    }
+}
+
+/// The mode of a new graph, as requested: the server's two modes, or
+/// `durable` (authority `knotrel`, persistence `wal`, ADR 0019 decision 1),
+/// which only a created graph can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CreationMode {
+    Server(ServerMode),
+    Durable,
+}
+
+impl CreationMode {
+    /// The mode token recorded at creation.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Server(mode) => mode.as_str(),
+            Self::Durable => crate::durable::MODE,
         }
     }
 }
 
 /// The engine, mode and kind of a new graph, from the request or the server
 /// defaults. A `source_managed` graph defaults to persistence `snapshot`
-/// with a data directory and `none` without (ADR 0022 decision 3).
+/// with a data directory and `none` without (ADR 0022 decision 3); a
+/// `durable` graph has persistence `wal` and needs a data directory.
 fn resolve_kind(
     config: &ServerConfig,
     body: &CreateBody,
-) -> Result<(EngineConfig, ServerMode, GraphKind), KindRefusal> {
+) -> Result<(EngineConfig, CreationMode, GraphKind), KindRefusal> {
     let (engine, mode) = resolve_engine_and_mode(config, body).map_err(KindRefusal::Invalid)?;
     let data_dir = config.persistence().is_some();
     let persistence = match (mode, body.persistence.as_deref()) {
-        (ServerMode::Standalone, None | Some("none")) => Persistence::None,
-        (ServerMode::Standalone, Some(_)) => {
+        (CreationMode::Durable, None | Some("wal")) if data_dir => Persistence::Wal,
+        (CreationMode::Durable, None | Some("wal")) => return Err(KindRefusal::Unavailable("wal")),
+        (CreationMode::Durable, Some(_)) => {
+            return Err(KindRefusal::Invalid("a durable graph has persistence wal"));
+        }
+        (CreationMode::Server(ServerMode::Standalone), None | Some("none")) => Persistence::None,
+        (CreationMode::Server(ServerMode::Standalone), Some(_)) => {
             return Err(KindRefusal::Invalid(
                 "a standalone graph has persistence none",
             ));
         }
-        (ServerMode::SourceManaged, None) if data_dir => Persistence::Snapshot,
-        (ServerMode::SourceManaged, None | Some("none")) => Persistence::None,
-        (ServerMode::SourceManaged, Some("snapshot")) if data_dir => Persistence::Snapshot,
-        (ServerMode::SourceManaged, Some("snapshot")) => return Err(KindRefusal::Unavailable),
-        (ServerMode::SourceManaged, Some(_)) => {
+        (CreationMode::Server(ServerMode::SourceManaged), None) if data_dir => {
+            Persistence::Snapshot
+        }
+        (CreationMode::Server(ServerMode::SourceManaged), None | Some("none")) => Persistence::None,
+        (CreationMode::Server(ServerMode::SourceManaged), Some("snapshot")) if data_dir => {
+            Persistence::Snapshot
+        }
+        (CreationMode::Server(ServerMode::SourceManaged), Some("snapshot")) => {
+            return Err(KindRefusal::Unavailable("snapshot"));
+        }
+        (CreationMode::Server(ServerMode::SourceManaged), Some(_)) => {
             return Err(KindRefusal::Invalid(
                 "a source_managed graph has persistence none or snapshot",
             ));
         }
     };
     let authority = match mode {
-        ServerMode::Standalone => Authority::Direct,
-        ServerMode::SourceManaged => Authority::External,
+        CreationMode::Server(ServerMode::Standalone) => Authority::Direct,
+        CreationMode::Server(ServerMode::SourceManaged) => Authority::External,
+        CreationMode::Durable => Authority::Knotrel,
     };
     let kind = GraphKind::new(authority, persistence).expect("valid pairs only");
     Ok((engine, mode, kind))
@@ -471,7 +503,7 @@ fn resolve_kind(
 fn resolve_engine_and_mode(
     config: &ServerConfig,
     body: &CreateBody,
-) -> Result<(EngineConfig, ServerMode), &'static str> {
+) -> Result<(EngineConfig, CreationMode), &'static str> {
     let engine = match body.engine.as_deref() {
         None => config.engine(),
         Some("compact-bfs") => EngineConfig::CompactBfs,
@@ -488,10 +520,11 @@ fn resolve_engine_and_mode(
         );
     }
     let mode = match body.mode.as_deref() {
-        None => config.mode(),
-        Some("standalone") => ServerMode::Standalone,
-        Some("source_managed") => ServerMode::SourceManaged,
-        Some(_) => return Err("mode must be standalone or source_managed"),
+        None => CreationMode::Server(config.mode()),
+        Some("standalone") => CreationMode::Server(ServerMode::Standalone),
+        Some("source_managed") => CreationMode::Server(ServerMode::SourceManaged),
+        Some("durable") => CreationMode::Durable,
+        Some(_) => return Err("mode must be standalone, source_managed or durable"),
     };
     Ok((engine, mode))
 }
@@ -767,9 +800,16 @@ fn create_persisted(
         record,
     )
     .expect("resolve_kind returns catalogued kinds only here");
+    // A durable graph's log is created and opened before the record is
+    // published, so a published durable graph always has an open log.
+    let mut durable = None;
     let published = txn.publish_creation(&graph, creation, |_dirs| {
         let settings = crate::persistence::settings(&graphs.config, &graph)?;
-        crate::durable::prepare(&graph, &settings)
+        crate::durable::prepare(&graph, &settings)?;
+        if kind.persistence() == Persistence::Wal {
+            durable = Some(crate::durable::open(&graph, &settings, &graphs.config)?);
+        }
+        Ok(())
     });
     if let Err(error) = published {
         // Dropping `loading` abandons the graph in memory.
@@ -777,18 +817,21 @@ fn create_persisted(
         tracing::error!(%error, "graph creation failed: the catalog was not published");
         return unavailable("graph creation failed");
     }
-    let mut state = GraphState::new(
-        ServiceGraph::empty(
-            engine,
-            graphs.config.graph_limits(),
-            graphs.config.topology_lifecycle(),
-            graphs.config.inspection(),
-        ),
-        graphs.config.dedup_window_size(),
-    );
-    // Before the identifier leaves this handler (idempotent replay or
-    // response), so every response of the graph carries it.
-    state.set_graph_id(graph.id.as_str());
+    let state = durable.unwrap_or_else(|| {
+        let mut state = GraphState::new(
+            ServiceGraph::empty(
+                engine,
+                graphs.config.graph_limits(),
+                graphs.config.topology_lifecycle(),
+                graphs.config.inspection(),
+            ),
+            graphs.config.dedup_window_size(),
+        );
+        // Before the identifier leaves this handler (idempotent replay or
+        // response), so every response of the graph carries it.
+        state.set_graph_id(graph.id.as_str());
+        state
+    });
     let handle = loading
         .finish(state)
         .expect("a catalogued graph is deleted only under the catalog transaction");
@@ -923,8 +966,9 @@ pub(crate) async fn get(
 
 /// `POST /v1/graphs/{graph_id}/snapshots`: takes a snapshot of a created
 /// `external/snapshot` graph into `graphs/<graph_id>/snapshots/` (ADR 0022
-/// decision 3), like `POST /v1/snapshots` for the default graph. One at a
-/// time per graph; 409 `snapshots_disabled` for any other persistence.
+/// decision 3), like `POST /v1/snapshots` for the default graph, or a
+/// checkpoint of a durable graph (ADR 0019 decision 7). One at a time per
+/// graph; 409 `snapshots_disabled` for any other persistence.
 pub(crate) async fn snapshot(
     State(service): State<Service>,
     Extension(graphs): Extension<Arc<Graphs>>,
@@ -947,6 +991,14 @@ pub(crate) async fn snapshot(
     let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
         return not_found();
     };
+    if handle.record().mode() == Some(crate::durable::MODE) {
+        // A durable graph's snapshot is a checkpoint (ADR 0019 decision 7).
+        let target = crate::service::Target::Graph(Arc::new(crate::service::ScopedGraph::new(
+            handle,
+            ServerMode::Standalone,
+        )));
+        return crate::api::snapshot_response(service.checkpoint(&target).await);
+    }
     // Only a data directory gives a created graph persistence `snapshot`.
     let data_dir = graphs
         .data_dir

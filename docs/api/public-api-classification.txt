@@ -1489,6 +1489,11 @@ experimental knotrel_server::ServerConfig::max_graphs
 experimental knotrel_server::ServerConfig::with_data_dir
 internal     knotrel_server::ServerConfig::with_data_dir_and_clock_for_test
 experimental knotrel_server::ServerConfig::with_max_graphs
+experimental knotrel_server::ServerConfig::DEFAULT_WAL_CHECKPOINT_BYTES
+experimental knotrel_server::ServerConfig::MAX_WAL_CHECKPOINT_BYTES
+experimental knotrel_server::ServerConfig::MIN_WAL_CHECKPOINT_BYTES
+experimental knotrel_server::ServerConfig::wal_checkpoint_bytes
+experimental knotrel_server::ServerConfig::with_wal_checkpoint_bytes
 stable       knotrel_server::ServerConfig::with_topology_lifecycle
 stable       knotrel_server::ServerMode
 stable       impl core::clone::Clone for knotrel_server::ServerMode

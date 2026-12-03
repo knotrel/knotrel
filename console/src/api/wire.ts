@@ -137,7 +137,11 @@ export const GRAPH_STATUSES = [
 export type GraphMode = NonNullable<Schemas['GraphResource']['mode']>;
 
 /** Every graph resource mode. */
-export const GRAPH_MODES = ['standalone', 'source_managed'] as const satisfies readonly GraphMode[];
+export const GRAPH_MODES = [
+  'standalone',
+  'source_managed',
+  'durable',
+] as const satisfies readonly GraphMode[];
 
 /** Authority recorded on a graph resource (experimental, new in 1.4). */
 export type GraphAuthority = Schemas['GraphResource']['authority'];
@@ -146,6 +150,7 @@ export type GraphAuthority = Schemas['GraphResource']['authority'];
 export const GRAPH_AUTHORITIES = [
   'direct',
   'external',
+  'knotrel',
 ] as const satisfies readonly GraphAuthority[];
 
 /** Persistence recorded on a graph resource (experimental, new in 1.4). */
@@ -155,4 +160,5 @@ export type GraphPersistence = Schemas['GraphResource']['persistence'];
 export const GRAPH_PERSISTENCES = [
   'none',
   'snapshot',
+  'wal',
 ] as const satisfies readonly GraphPersistence[];
