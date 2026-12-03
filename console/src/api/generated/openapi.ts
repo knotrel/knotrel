@@ -593,6 +593,42 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/graphs/{graph_id}/snapshots': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Take a snapshot of a created graph
+     * @description Experimental, new in 1.4 ([ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md),
+     *     #157). `POST /v1/snapshots` for a created `source_managed` graph with persistence
+     *     `snapshot` (only with `KNOTREL_DATA_DIR`), into `graphs/<graph_id>/snapshots/` of the data
+     *     directory, with the same copy, publication, retention and failure rules. The request body
+     *     is ignored. One snapshot at a time per graph.
+     *
+     *     The role is authorized on the tenant (the principal's, or `tenant` for a `tenant-admin`)
+     *     before the graph is looked up; another tenant's graph, a graph being deleted, an unknown,
+     *     a malformed and the `default` identifier all answer 404 `graph_not_found`.
+     *
+     *     At startup every such graph with snapshots is restored from its newest valid snapshot:
+     *     it reads `status: loading` and refuses work with 503 `unavailable` until restored, then
+     *     is `catching_up` (read as `stale` without a feeder lease) and never ready until its
+     *     feeder's barrier. Without a usable snapshot it starts empty and `uninitialized`.
+     */
+    post: operations['create_graph_snapshot'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/v1/graphs/{graph_id}/stats': {
     parameters: {
       query?: never;
@@ -4027,6 +4063,71 @@ export interface operations {
       503: components['responses']['GraphDataUnavailable'];
     };
   };
+  create_graph_snapshot: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The snapshot is durable. */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['SnapshotCreated'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      /**
+       * @description `snapshots_disabled` (the graph's persistence is not `snapshot`; before admission),
+       *     `snapshot_in_progress` (another snapshot of this graph is being taken; before
+       *     admission), `graph_uninitialized` (no generation yet) or `graph_desynchronized`.
+       */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      422: components['responses']['GraphInvalid'];
+      429: components['responses']['RateLimited'];
+      /**
+       * @description `snapshot_failed` (the store failed; earlier snapshots are unchanged), admission
+       *     exhausted or the tenant's job quota reached (`busy`), the graph still loading or its
+       *     worker unavailable (`unavailable`), draining (`shutting_down`) or `request_timeout`
+       *     (a started publication may still complete).
+       */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
   get_graph_stats: {
     parameters: {
       query?: {
@@ -4936,7 +5037,8 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['Forbidden'];
       /**
-       * @description `snapshots_disabled` (no `KNOTREL_SNAPSHOT_DIR`; before admission),
+       * @description `snapshots_disabled` (neither `KNOTREL_SNAPSHOT_DIR` nor `KNOTREL_DATA_DIR`; before
+       *     admission),
        *     `snapshot_in_progress` (another snapshot is being taken; before admission),
        *     `graph_uninitialized` (no generation yet, including while a baseline loads) or
        *     `graph_desynchronized`.

@@ -107,10 +107,11 @@ pub(crate) enum GraphRoute {
     FeederEvents,
     FeederGap,
     FeederBarrier,
+    Snapshots,
 }
 
 impl GraphRoute {
-    pub(crate) const ALL: [Self; 13] = [
+    pub(crate) const ALL: [Self; 14] = [
         Self::Operations,
         Self::Batch,
         Self::Stats,
@@ -124,6 +125,7 @@ impl GraphRoute {
         Self::FeederEvents,
         Self::FeederGap,
         Self::FeederBarrier,
+        Self::Snapshots,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -141,6 +143,7 @@ impl GraphRoute {
             Self::FeederEvents => "/v1/graphs/{graph_id}/feeder/events",
             Self::FeederGap => "/v1/graphs/{graph_id}/feeder/gap",
             Self::FeederBarrier => "/v1/graphs/{graph_id}/feeder/barrier",
+            Self::Snapshots => "/v1/graphs/{graph_id}/snapshots",
         }
     }
 }
@@ -2259,8 +2262,19 @@ pub(crate) async fn stats_on(service: &Service, target: &Target) -> Response {
 /// `POST /v1/snapshots`: takes a snapshot of the default graph
 /// (experimental, new in 1.3, ADR 0016). The body is ignored.
 pub(crate) async fn create_snapshot(State(service): State<Service>) -> Response {
+    snapshot_response(service.create_snapshot().await)
+}
+
+/// The response of a snapshot request (`POST /v1/snapshots`,
+/// `POST /v1/graphs/{graph_id}/snapshots`).
+pub(crate) fn snapshot_response(
+    result: Result<
+        Result<crate::snapshot::SnapshotCreated, crate::snapshot::SnapshotRefusal>,
+        ServiceError,
+    >,
+) -> Response {
     use crate::snapshot::SnapshotRefusal;
-    let refusal = match service.create_snapshot().await {
+    let refusal = match result {
         Ok(Ok(created)) => {
             let mut response = Json(created).into_response();
             response.headers_mut().insert(
@@ -2276,7 +2290,9 @@ pub(crate) async fn create_snapshot(State(service): State<Service>) -> Response 
         SnapshotRefusal::Disabled => (
             StatusCode::CONFLICT,
             ErrorCode::SnapshotsDisabled,
-            "snapshots are disabled: no KNOTREL_SNAPSHOT_DIR is configured".to_owned(),
+            "snapshots are disabled: the graph's persistence is not snapshot \
+             (KNOTREL_SNAPSHOT_DIR or KNOTREL_DATA_DIR, mode source_managed)"
+                .to_owned(),
         ),
         SnapshotRefusal::InProgress => (
             StatusCode::CONFLICT,

@@ -920,6 +920,69 @@ pub(crate) async fn get(
     )
 }
 
+/// `POST /v1/graphs/{graph_id}/snapshots`: takes a snapshot of a created
+/// `external/snapshot` graph into `graphs/<graph_id>/snapshots/` (ADR 0022
+/// decision 3), like `POST /v1/snapshots` for the default graph. One at a
+/// time per graph; 409 `snapshots_disabled` for any other persistence.
+pub(crate) async fn snapshot(
+    State(service): State<Service>,
+    Extension(graphs): Extension<Arc<Graphs>>,
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: Result<Query<ScopeQuery>, axum::extract::rejection::QueryRejection>,
+) -> Response {
+    use crate::snapshot::{SnapshotDir, SnapshotRefusal};
+    let Ok(Query(query)) = query else {
+        return invalid("the only query parameter is tenant, at most once");
+    };
+    let tenant = match graph_scope(
+        grant.as_deref(),
+        query.tenant.as_deref(),
+        Action::GraphAdmin,
+    ) {
+        Ok(tenant) => tenant,
+        Err(error) => return scope_error(error),
+    };
+    let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
+        return not_found();
+    };
+    // Only a data directory gives a created graph persistence `snapshot`.
+    let data_dir = graphs
+        .data_dir
+        .as_ref()
+        .filter(|_| handle.record().persistence() == Some("snapshot"));
+    let Some(data_dir) = data_dir else {
+        return crate::api::snapshot_response(Ok(Err(SnapshotRefusal::Disabled)));
+    };
+    let id = handle.id().clone();
+    let path = data_dir.catalog().layout().graph(&id).snapshots;
+    let (graph_id, tenant_id) = (id.as_str().to_owned(), tenant.name().map(str::to_owned));
+    let opened = joined(
+        tokio::task::spawn_blocking(move || {
+            SnapshotDir::open_graph(path, &graph_id, tenant_id.as_deref())
+        })
+        .await,
+    );
+    let dir = match opened {
+        Ok(dir) => Arc::new(dir),
+        // The store's lock makes snapshots of a graph one at a time: another
+        // snapshot (perhaps one whose caller went away), or the restore.
+        Err(knotrel_storage::StoreError::Locked) => {
+            return crate::api::snapshot_response(Ok(Err(SnapshotRefusal::InProgress)));
+        }
+        Err(error) => {
+            tracing::error!(%error, graph_id = id.as_str(), "snapshot failed; earlier snapshots are unchanged");
+            let reason = error.to_string();
+            return crate::api::snapshot_response(Ok(Err(SnapshotRefusal::Failed(reason))));
+        }
+    };
+    let target = crate::service::Target::Graph(Arc::new(crate::service::ScopedGraph::new(
+        handle,
+        ServerMode::SourceManaged,
+    )));
+    crate::api::snapshot_response(service.create_snapshot_on(&target, Some(&dir)).await)
+}
+
 /// Converts a JSON Merge Patch (RFC 7396) document into a [`RecordPatch`].
 fn merge_patch(document: serde_json::Value) -> Result<RecordPatch, String> {
     let serde_json::Value::Object(members) = document else {

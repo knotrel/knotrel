@@ -856,7 +856,7 @@ code, its status and where it comes from (the same table is in the
 | `shutting_down` | 503 | every request except `GET`/`HEAD` on `/health`, `/ready` and `/metrics`, while draining (also unknown routes and other methods on those paths) |
 | `snapshot_failed` | 503 | snapshots: encoding or the snapshot store failed (disk full, permissions); earlier snapshots and the graph are unchanged (experimental) |
 | `snapshot_in_progress` | 409 | snapshots: another snapshot is being taken (experimental) |
-| `snapshots_disabled` | 409 | snapshots: no `KNOTREL_SNAPSHOT_DIR` (experimental) |
+| `snapshots_disabled` | 409 | snapshots: no `KNOTREL_SNAPSHOT_DIR` or `KNOTREL_DATA_DIR`, or a created graph whose persistence is not `snapshot` (experimental) |
 | `source_epoch_mismatch` | 409 | events: different `source_epoch`; desynchronizes |
 | `source_mismatch` | 409 | events: different `source_id` |
 | `source_predecessor_mismatch` | 409 | events: `prev_delivery_sequence` or `prev_source_position` does not match; desynchronizes |
@@ -1090,7 +1090,7 @@ the `default` graph belongs to no tenant.
 | `read` | also `GET /v1/graphs` and `GET /v1/graphs/{graph_id}`; on a created graph, `POST /v1/graphs/{graph_id}/operations` and `/batch` (queries) and `GET /v1/graphs/{graph_id}/stats` (new in 1.4) |
 | `mutate` | also for `POST /v1/graphs/{graph_id}/operations` and `/batch` containing an operation that is not a query (new in 1.4) |
 | `inspect` | also `GET /v1/graphs/{graph_id}/nodes`, `/nodes/{node}`, `/nodes/{node}/edges`, `/edges` (new in 1.4) |
-| `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`; `POST /v1/snapshots` (new in 1.3) |
+| `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`; `POST /v1/snapshots` (new in 1.3); `POST /v1/graphs/{graph_id}/snapshots` (new in 1.4) |
 | `tenant-admin` | the `tenant` parameter of the graph resource and per-graph routes (acting on another tenant), together with the operation's own role |
 
 Probes and metrics need an identity too. A mutation needs both `read` and
@@ -1394,10 +1394,22 @@ every graph created with `mode: source_managed`, persistence `none` or
 
 - **Restart.** At startup every catalogued graph is registered again under its
   `GraphId`, with its tenant and record (same revision, so `If-Match` keeps
-  working). It comes back empty and `uninitialized`, and its feeder rebuilds
-  it ([per-graph feeder routes](#per-graph-feeder-routes)). Restoring the
-  content of a `snapshot` graph from its own snapshots is
-  [planned](#durable-graphs-planned-for-140) and not implemented yet.
+  working). A persistence `none` graph comes back empty and `uninitialized`,
+  and its feeder rebuilds it
+  ([per-graph feeder routes](#per-graph-feeder-routes)).
+- **Snapshots of created graphs.** `POST /v1/graphs/{graph_id}/snapshots`
+  (role `graph-admin` on the graph's tenant) takes a snapshot of a persistence
+  `snapshot` graph into `graphs/<graph_id>/snapshots/`, with the copy,
+  publication, retention and failure rules of `POST /v1/snapshots`, one at a
+  time per graph. Another persistence answers 409 `snapshots_disabled`. At
+  startup such a graph with snapshots reads `status: loading` and refuses work
+  (503 `unavailable`) while it is restored from its newest valid snapshot, on
+  a background thread, one graph at a time. It is then `catching_up` (read as
+  `stale` without a feeder lease) and becomes `ready` only at its feeder's
+  barrier, as the default graph after a restore (ADR 0016). A graph whose
+  snapshot cannot be used, or that has none, starts empty and
+  `uninitialized`. Each graph is loaded once: requests during the load are
+  refused and never start a second load.
 - **Durability points.** A creation answers 201 only once the catalog holding
   the new record is published (temporary file, sync, rename, directory sync).
   A `PATCH` is published before it is applied. A `DELETE` is durable once the
@@ -2232,6 +2244,7 @@ release. The wire contract is in [openapi.yaml](openapi.yaml) (tag `Graphs`).
 | `GET /v1/graphs/{graph_id}/nodes/{node}` | `inspect` | `GET /v1/nodes/{node}` |
 | `GET /v1/graphs/{graph_id}/nodes/{node}/edges` | `inspect` | `GET /v1/nodes/{node}/edges` |
 | `GET /v1/graphs/{graph_id}/edges` | `inspect` | `GET /v1/edges` |
+| `POST /v1/graphs/{graph_id}/snapshots` (persistence `snapshot`, [persisted graphs](#persisted-graphs-experimental-new-in-14)) | `graph-admin` | `POST /v1/snapshots` |
 
 Each route acts on the graph `graph_id` created through `POST /v1/graphs`,
 with the request bodies, responses, headers, limits, validation order and

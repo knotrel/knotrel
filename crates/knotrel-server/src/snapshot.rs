@@ -36,6 +36,11 @@ const PERSISTENCE: &str = "snapshot";
 pub(crate) struct SnapshotDir {
     path: PathBuf,
     store: LocalStore,
+    /// The graph whose snapshots these are: `default`, or a created graph.
+    graph_id: String,
+    /// The created graph's tenant; `None` for the default graph and the
+    /// local default tenant.
+    tenant_id: Option<String>,
     /// Set while a snapshot is being taken.
     busy: AtomicBool,
 }
@@ -54,18 +59,37 @@ impl SnapshotDir {
         if path.as_os_str().is_empty() {
             return Err("must be a nonempty directory path".into());
         }
-        let options = LocalStoreOptions::default();
-        let store = LocalStore::open(&path, options).map_err(|error| match error {
-            StoreError::Locked => format!(
-                "{} is locked by another process or server: two servers never share \
-                 one snapshot directory",
-                path.display()
-            ),
-            other => format!("cannot open {}: {other}", path.display()),
-        })?;
+        Self::open_graph(path.clone(), crate::api::DEFAULT_GRAPH_ID, None).map_err(|error| {
+            match error {
+                StoreError::Locked => format!(
+                    "{} is locked by another process or server: two servers never share \
+                     one snapshot directory",
+                    path.display()
+                ),
+                other => format!("cannot open {}: {other}", path.display()),
+            }
+        })
+    }
+
+    /// [`Self::open`] for the snapshots of graph `graph_id` of tenant
+    /// `tenant_id`: its images carry that identity, and only images of that
+    /// identity are restored.
+    ///
+    /// # Errors
+    ///
+    /// The store's: [`StoreError::Locked`] while another owner (a snapshot
+    /// being published, a restore) holds the directory.
+    pub(crate) fn open_graph(
+        path: PathBuf,
+        graph_id: &str,
+        tenant_id: Option<&str>,
+    ) -> Result<Self, StoreError> {
+        let store = LocalStore::open(&path, LocalStoreOptions::default())?;
         Ok(Self {
             path,
             store,
+            graph_id: graph_id.to_owned(),
+            tenant_id: tenant_id.map(str::to_owned),
             busy: AtomicBool::new(false),
         })
     }
@@ -90,8 +114,9 @@ impl SnapshotDir {
     pub(crate) fn publish(&self, copy: GraphCopy) -> Result<PublishReport, StoreError> {
         let image = LogicalImage::new(
             GraphIdentity {
-                graph_id: crate::api::DEFAULT_GRAPH_ID.to_owned(),
-                store_key: crate::api::DEFAULT_GRAPH_ID.as_bytes().to_vec(),
+                graph_id: self.graph_id.clone(),
+                store_key: self.graph_id.as_bytes().to_vec(),
+                tenant_id: self.tenant_id.clone(),
                 ..GraphIdentity::default()
             },
             copy.config,
@@ -175,7 +200,7 @@ impl SnapshotDir {
             .restore(info.id, &mut sink)
             .and_then(|_| sink.into_image())
             .map_err(because(&context))?;
-        check_compatible(&image, settings)
+        check_compatible(&image, settings, &self.graph_id, self.tenant_id.as_deref())
             .map_err(because(&format!("{context} is incompatible")))?;
         let graph = build_graph(&image, settings).map_err(because(&context))?;
         let progress = image.header().progress.clone();
@@ -191,13 +216,19 @@ impl SnapshotDir {
     }
 }
 
-/// Checks that an image can become the default graph under `settings`.
-fn check_compatible(image: &LogicalImage, settings: GraphSettings) -> Result<(), String> {
+/// Checks that an image can become graph `graph_id` of `tenant_id` under
+/// `settings`.
+fn check_compatible(
+    image: &LogicalImage,
+    settings: GraphSettings,
+    graph_id: &str,
+    tenant_id: Option<&str>,
+) -> Result<(), String> {
     let header = image.header();
     let identity = &header.identity;
-    if identity.graph_id != crate::api::DEFAULT_GRAPH_ID || identity.tenant_id.is_some() {
+    if identity.graph_id != graph_id || identity.tenant_id.as_deref() != tenant_id {
         return Err(format!(
-            "it belongs to graph {:?} of tenant {:?}, not the default graph",
+            "it belongs to graph {:?} of tenant {:?}, not graph {graph_id:?} of tenant {tenant_id:?}",
             identity.graph_id, identity.tenant_id
         ));
     }
@@ -583,12 +614,20 @@ mod tests {
         assert_eq!(
             check_compatible(
                 &image(identity.clone(), config.clone(), progress.clone()),
-                SETTINGS
+                SETTINGS,
+                "default",
+                None
             ),
             Ok(())
         );
         let refused = |identity, config, progress| {
-            check_compatible(&image(identity, config, progress), SETTINGS).unwrap_err()
+            check_compatible(
+                &image(identity, config, progress),
+                SETTINGS,
+                "default",
+                None,
+            )
+            .unwrap_err()
         };
         let other_graph = GraphIdentity {
             graph_id: "g_other".into(),
@@ -596,7 +635,21 @@ mod tests {
         };
         assert!(
             refused(other_graph, config.clone(), progress.clone())
-                .contains("not the default graph")
+                .contains("not graph \"default\"")
+        );
+        let created = GraphIdentity {
+            graph_id: "g_other".into(),
+            tenant_id: Some("acme".into()),
+            ..identity.clone()
+        };
+        assert_eq!(
+            check_compatible(
+                &image(created, config.clone(), progress.clone()),
+                SETTINGS,
+                "g_other",
+                Some("acme")
+            ),
+            Ok(())
         );
         let tenant = GraphIdentity {
             tenant_id: Some("acme".into()),
