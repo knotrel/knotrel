@@ -3543,8 +3543,8 @@ components:
             $ref: '#/components/schemas/ErrorOutcome'
     GraphInvalid:
       description: >-
-        `invalid_request`: a field or metadata bound, a reserved `knotrel.` key, an unknown member,
-        an unsupported engine or mode, a malformed `Idempotency-Key`, `limit` or `tenant`
+        `invalid_request`: a body that is not a JSON object (such as `[]` or `null`), a field or
+        metadata bound, a reserved `knotrel.` key, an unknown member, an unsupported engine or mode, a malformed `Idempotency-Key`, `limit` or `tenant`
         parameter; `invalid_cursor`: a malformed `after`; `idempotency_key_reused`: the key was used
         with a different body. Messages name the rule, never the value.
       content:
@@ -3755,7 +3755,9 @@ components:
     GraphCreateRequest:
       type: object
       additionalProperties: false
-      description: Every member is optional; server-generated fields cannot be set.
+      description: >-
+        A JSON object (an array, `null` or a scalar is 422 `invalid_request`); every member is
+        optional, so `{}` takes every default. Server-generated fields cannot be set.
       properties:
         name:
           type: string
