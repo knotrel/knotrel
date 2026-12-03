@@ -114,6 +114,12 @@ fn body_invalid(error: serde_json::Error) -> Response {
     ))
 }
 
+/// 503 `unavailable`: the graph admits no more work now (its lanes are
+/// full, its tenant's quota is reached or it is being deleted).
+fn admission_refused(_: knotrel_runtime::AdmitError) -> Refusal {
+    refused(unavailable("the graph cannot take a replace now; retry"))
+}
+
 /// 409 `backup_unsupported`: only durable graphs are replaced.
 fn not_replaceable() -> Refusal {
     refused(unsupported(
@@ -198,6 +204,17 @@ fn replace_blocking(
         )
     };
     let publish = || {
+        // The job's pin keeps the graph loaded until the swap settles; a
+        // bare handle does not (ADR 0020, decision 7).
+        let admitted = request
+            .handle
+            .admit(knotrel_runtime::Lane::Shared)
+            .map_err(admission_refused)?;
+        let job = tokio::runtime::Handle::current().block_on(admitted.start());
+        service
+            .make_resident(&job)
+            .map_err(crate::api::service_error)
+            .map_err(refused)?;
         let position = request
             .handle
             .read_now(GraphState::durable_position)
@@ -234,6 +251,7 @@ fn replace_blocking(
         });
         let report = published.map_err(graph_unavailable).map_err(refused)?;
         drop(reservation);
+        drop(job);
         report
     };
     let published = publish();
@@ -252,7 +270,13 @@ fn replace_blocking(
         "graph replaced from a backup"
     );
     let body = RestoredResource {
-        graph: GraphResource::new(id, &request.tenant, request.handle.status(), record.clone()),
+        graph: GraphResource::new(
+            id,
+            &request.tenant,
+            request.handle.status(),
+            record.clone(),
+            crate::graphs::Residence::of(&request.handle),
+        ),
         restore: RestoreSummary::new(&report, started),
     };
     let mut response = (StatusCode::OK, Json(body)).into_response();
@@ -309,6 +333,8 @@ mod tests {
         assert_eq!(checkpoint_running().0.status(), StatusCode::CONFLICT);
         assert_eq!(position_overflow().0.status(), StatusCode::CONFLICT);
         assert_eq!(not_replaceable().1, Outcome::Refused);
+        let busy = admission_refused(knotrel_runtime::AdmitError::Deleting);
+        assert_eq!(busy.0.status(), StatusCode::SERVICE_UNAVAILABLE);
         let error = serde_json::from_slice::<ReplaceBody>(b"{}").unwrap_err();
         assert_eq!(
             body_invalid(error).status(),

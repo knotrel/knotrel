@@ -520,6 +520,8 @@ struct PreparedBackup {
     snapshots: PathBuf,
     /// Held until the backup ends.
     _mark: JobMark,
+    /// Pins the graph loaded until the backup ends (ADR 0020).
+    _job: knotrel_runtime::Job<GraphState>,
 }
 
 /// The stores of a durable graph.
@@ -546,7 +548,9 @@ pub(crate) async fn create(
         &id,
         query,
         &body,
-    ) {
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -570,7 +574,7 @@ pub(crate) async fn create(
 }
 
 /// Checks a backup request before the backup directory is used.
-fn prepare_backup(
+async fn prepare_backup(
     service: &Service,
     graphs: &Graphs,
     backups: &Arc<Backups>,
@@ -600,6 +604,14 @@ fn prepare_backup(
         .map(BackupGraphRecord::from)
         .ok_or_else(not_backed_up)?;
     let kind = backup_kind_of(&record).ok_or_else(not_backed_up)?;
+    let job = handle
+        .admit(knotrel_runtime::Lane::Shared)
+        .map_err(graph_unavailable)?
+        .start()
+        .await;
+    service
+        .make_resident(&job)
+        .map_err(crate::api::service_error)?;
     let stores = handle
         .read_now(GraphState::durable_stores)
         .map_err(graph_unavailable)?;
@@ -616,6 +628,7 @@ fn prepare_backup(
         },
         stores,
         _mark: mark,
+        _job: job,
     })
 }
 
@@ -1199,6 +1212,12 @@ fn restore_blocking(
         .finish(state)
         .expect("a catalogued graph is deleted only under the catalog transaction");
     drop(reservation);
+    // A `bounded` graph can be unloaded later; its loader must know it.
+    if graph.residency == Residency::Bounded
+        && let Some(loader) = &service.loader
+    {
+        loader.track(graph);
+    }
     drop(txn);
     let record = handle.record();
     tracing::info!(
