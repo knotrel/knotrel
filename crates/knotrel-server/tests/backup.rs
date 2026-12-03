@@ -333,7 +333,7 @@ async fn the_original_identity_is_restored_only_when_it_is_free() {
     let taken = post(&app, "/v1/backups/b/restore", keep.clone()).await;
     assert_eq!(taken.status, StatusCode::CONFLICT);
     assert_eq!(taken.code(), "graph_id_taken");
-    assert_eq!(graph_ids(&app).await, [id.clone()]);
+    assert_eq!(graph_ids(&app).await, std::slice::from_ref(&id));
 
     let deleted = send(&app, "DELETE", &format!("/v1/graphs/{id}"), &[], None).await;
     assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{:?}", deleted.body);
