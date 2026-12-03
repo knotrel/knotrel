@@ -29,14 +29,14 @@ use std::sync::{Arc, Weak};
 use parking_lot::RwLock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::budget::Reservation;
+use crate::budget::{BudgetScope, Reservation};
 use crate::deletion::DrainSignal;
 use crate::id::{GraphId, TenantId};
 use crate::record::GraphRecord;
 use crate::registry::RegistryInner;
 use crate::residency::{
-    self, Flight, LoadError, MemoryError, Residency, ResidencyCore, ResidencyError, ResidencyState,
-    WriteError,
+    self, Flight, Growth, LoadError, MemoryError, Residency, ResidencyCore, ResidencyError,
+    ResidencyState, WriteError,
 };
 use crate::tenant::TenantAccount;
 use crate::{ImportPermit, LimitError};
@@ -1020,32 +1020,43 @@ impl<S> Job<S> {
         self.admitted.pin.cell().ensure_resident(deadline)
     }
 
-    /// Runs a batch that can make the graph grow under the exclusive lock,
-    /// after reserving `growth_bound(&state)` bytes from the graph, tenant
-    /// and global budgets in one step (ADR 0020 decision 5, Q4).
+    /// Runs a batch under the exclusive lock, after reserving its growth
+    /// from the graph, tenant and global budgets in one step (ADR 0023,
+    /// decisions 1 and 2).
     ///
-    /// `growth_bound` runs under the lock on the unchanged state and returns
-    /// an upper bound of the bytes the batch can add, reallocation peaks
-    /// included (from the engine's estimate for the batch's possible new
-    /// nodes and edges); 0 for a batch that cannot grow the graph. The
-    /// reservation is given back after `work` (which, for a durable graph,
-    /// includes the commit), also if `work` panics, and the graph's settled
-    /// bytes are set from its new state. Without budgets it behaves as
-    /// [`Self::write`]. A write never waits for an eviction.
+    /// `growth` runs under the lock on the unchanged state and returns the
+    /// batch's [`Growth`], from the engine's estimate for the batch. Its
+    /// [`Growth::bytes`] are reserved; [`Growth::NONE`] reserves nothing.
+    ///
+    /// When `work` ends, whether it applied all of its operations, some of
+    /// them or none, the graph's settled bytes are set from its new state,
+    /// growth beyond the reservation included. This happens under the lock,
+    /// before the lock and the reservation are released, so the next
+    /// admission sees the new total (decision 3). The reservation is given
+    /// back after `work` (which, for a durable graph, includes the commit),
+    /// also if `work` panics; a panicking `work` fails the graph, and its
+    /// settled bytes keep their last value.
+    ///
+    /// While the graph's, its tenant's or the global accounted bytes exceed
+    /// their budget, a batch that can grow the graph
+    /// ([`Growth::may_grow`]) is refused, even with no bytes to reserve;
+    /// batches that cannot grow it, and reads, are served (decision 4).
+    /// Batches already running are not affected. Without budgets it behaves
+    /// as [`Self::write`]. A write never waits for an eviction.
     ///
     /// # Errors
     ///
     /// [`WriteError::Unavailable`] if the graph has failed or is not
     /// resident; [`WriteError::Memory`] with
-    /// [`MemoryError::BudgetExceeded`] (graph or tenant budget),
-    /// [`MemoryError::Busy`] (only the global budget) or
+    /// [`MemoryError::BudgetExceeded`] (graph or tenant budget exceeded or
+    /// without room), [`MemoryError::Busy`] (only the global budget) or
     /// [`MemoryError::TooLarge`] (the bound alone exceeds a budget). In
     /// every error case `work` did not run: data and revision are unchanged
     /// and reads are still served.
     pub fn write_reserving<R>(
         &self,
         observer: &impl LockObserver,
-        growth_bound: impl FnOnce(&S) -> u64,
+        growth: impl FnOnce(&S) -> Growth,
         work: impl FnOnce(&mut S) -> R,
     ) -> Result<R, WriteError> {
         let cell = self.admitted.pin.cell();
@@ -1056,12 +1067,21 @@ impl<S> Job<S> {
             if core.ledger.budgets().is_none() {
                 return Ok(None);
             }
-            let bound = growth_bound(state);
-            if bound == 0 {
+            let growth = growth(state);
+            if !growth.may_grow() {
+                return Ok(None);
+            }
+            let account = cell.ledger_account();
+            match core.ledger.exceeded(&account) {
+                Some(BudgetScope::Global) => return Err(MemoryError::Busy),
+                Some(scope) => return Err(MemoryError::BudgetExceeded(scope)),
+                None => {}
+            }
+            if growth.bytes() == 0 {
                 return Ok(None);
             }
             core.ledger
-                .try_reserve(&cell.ledger_account(), bound)
+                .try_reserve(&account, growth.bytes())
                 .map(Some)
                 .map_err(residency::memory_error)
         };

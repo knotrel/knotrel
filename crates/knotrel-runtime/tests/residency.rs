@@ -13,7 +13,7 @@ use parking_lot::{Condvar, Mutex};
 
 use knotrel_runtime::{
     AdmissionLimits, BudgetScope, Footprint, GraphHandle, GraphId, GraphKey, GraphLoader,
-    GraphRecord, Lane, LoadError, MemoryBudgets, MemoryError, Residency, ResidencyConfig,
+    GraphRecord, Growth, Lane, LoadError, MemoryBudgets, MemoryError, Residency, ResidencyConfig,
     ResidencyError, ResidencyState, Runtime, RuntimeConfig, TenantId, WriteError,
 };
 
@@ -294,11 +294,12 @@ fn a_write_reserves_its_growth_and_a_refusal_changes_nothing() {
         state.bytes += 30;
         state.revision += 1;
     };
-    job.write_reserving(&(), |_| 30, grow).unwrap();
+    job.write_reserving(&(), |_| Growth::at_most(30), grow)
+        .unwrap();
     assert_eq!(graph.accounted_bytes(), Some(80));
 
     // The graph budget has no room for the bound: refused, nothing applied.
-    let refused = job.write_reserving(&(), |_| 30, grow);
+    let refused = job.write_reserving(&(), |_| Growth::at_most(30), grow);
     assert_eq!(
         refused,
         Err(WriteError::Memory(MemoryError::BudgetExceeded(
@@ -314,7 +315,7 @@ fn a_write_reserves_its_growth_and_a_refusal_changes_nothing() {
     assert_eq!(graph.accounted_bytes(), Some(80));
 
     // A batch that cannot grow the graph reserves nothing.
-    job.write_reserving(&(), |_| 0, |state| state.bytes -= 20)
+    job.write_reserving(&(), |_| Growth::at_most(0), |state| state.bytes -= 20)
         .unwrap();
     assert_eq!(graph.accounted_bytes(), Some(60));
 
@@ -323,7 +324,7 @@ fn a_write_reserves_its_growth_and_a_refusal_changes_nothing() {
         .create(&tenant("b"), limits(), State::of(930))
         .unwrap();
     assert_eq!(
-        job.write_reserving(&(), |_| 20, grow),
+        job.write_reserving(&(), |_| Growth::at_most(20), grow),
         Err(WriteError::Memory(MemoryError::Busy))
     );
     // Reads are still served.
@@ -342,7 +343,7 @@ fn a_tenant_budget_refuses_a_write_as_budget_exceeded() {
     assert_eq!(runtime.tenant_accounted_bytes(&owner), Some(90));
     let job = block_on(second.admit(Lane::Shared).unwrap().start());
     assert_eq!(
-        job.write_reserving(&(), |_| 20, |state| state.bytes += 20),
+        job.write_reserving(&(), |_| Growth::at_most(20), |state| state.bytes += 20),
         Err(WriteError::Memory(MemoryError::BudgetExceeded(
             BudgetScope::Tenant
         )))
@@ -809,8 +810,12 @@ fn without_budgets_bounded_graphs_stay_resident_and_nothing_is_refused() {
         0
     );
     let job = block_on(graph.admit(Lane::Shared).unwrap().start());
-    job.write_reserving(&(), |_| u64::MAX, |state| state.revision += 1)
-        .unwrap();
+    job.write_reserving(
+        &(),
+        |_| Growth::at_most(u64::MAX),
+        |state| state.revision += 1,
+    )
+    .unwrap();
     // Graphs registered unloaded are still loaded on demand.
     let cold = unloaded(&runtime, &loader, &owner, 10);
     assert_eq!(touch(&runtime, &owner, &cold), Ok(10));
@@ -835,7 +840,7 @@ fn a_runtime_without_residency_keeps_the_previous_behavior() {
     let job = block_on(graph.admit(Lane::Shared).unwrap().start());
     job.ensure_resident(Instant::now()).unwrap();
     assert_eq!(
-        job.write_reserving(&(), |_| 5, |state| state.revision + 1),
+        job.write_reserving(&(), |_| Growth::at_most(5), |state| state.revision + 1),
         Ok(1)
     );
 }
@@ -1006,7 +1011,7 @@ fn a_graph_failed_after_admission_is_not_loaded_or_written() {
         Err(ResidencyError::Unavailable)
     );
     assert_eq!(
-        job.write_reserving(&(), |_| 1, |state| state.revision += 1),
+        job.write_reserving(&(), |_| Growth::at_most(1), |state| state.revision += 1),
         Err(WriteError::Unavailable)
     );
     assert_eq!(loader.loads.load(Ordering::SeqCst), 0);
@@ -1058,4 +1063,234 @@ fn eviction_passes_over_graphs_that_are_already_unloaded() {
             ResidencyState::Unloaded
         );
     }
+}
+
+/// A batch that stands for a cut on `hdt` or `cluster-forest`: no bytes can
+/// be reserved beforehand, but it may grow the graph.
+const CUT: Growth = Growth::new(0, true);
+
+#[test]
+fn a_cut_that_grows_the_graph_is_reconciled_after_the_batch() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(1000), &loader);
+    let graph = runtime
+        .create(&tenant("a"), limits(), State::of(100))
+        .unwrap();
+    let job = block_on(graph.admit(Lane::Shared).unwrap().start());
+    // Nothing is reserved, and the growth is settled when the batch ends.
+    job.write_reserving(
+        &(),
+        |_| CUT,
+        |state| {
+            assert_eq!(state.bytes, 100);
+            state.bytes += 70;
+        },
+    )
+    .unwrap();
+    assert_eq!(graph.accounted_bytes(), Some(170));
+    assert_eq!(accounted(&runtime), 170);
+    assert_eq!(runtime.memory_usage().unwrap().reserved_bytes, 0);
+
+    // A batch that ends after applying part of its work is reconciled too.
+    let partial: Result<(), &str> = job
+        .write_reserving(
+            &(),
+            |_| Growth::at_most(50),
+            |state| {
+                state.bytes += 30;
+                Err("the second operation failed")
+            },
+        )
+        .unwrap();
+    assert_eq!(partial, Err("the second operation failed"));
+    assert_eq!(graph.accounted_bytes(), Some(200));
+    assert_eq!(runtime.memory_usage().unwrap().reserved_bytes, 0);
+}
+
+#[test]
+fn above_its_budget_a_graph_serves_reads_and_non_growing_batches_only() {
+    let loader = Arc::new(MockLoader::default());
+    let budgets = MemoryBudgets::new(1000).unwrap().with_graph(100).unwrap();
+    let runtime = runtime(config(1000).with_budgets(budgets), &loader);
+    let graph = runtime
+        .create(&tenant("a"), limits(), State::of(90))
+        .unwrap();
+    let job = block_on(graph.admit(Lane::Shared).unwrap().start());
+    job.write_reserving(&(), |_| CUT, |state| state.bytes += 40)
+        .unwrap();
+    assert_eq!(graph.accounted_bytes(), Some(130));
+
+    let exceeded = Err(WriteError::Memory(MemoryError::BudgetExceeded(
+        BudgetScope::Graph,
+    )));
+    // Growing batches are refused, a cut that may grow included, and apply
+    // nothing.
+    assert_eq!(
+        job.write_reserving(&(), |_| CUT, |state| state.revision += 1),
+        exceeded
+    );
+    assert_eq!(
+        job.write_reserving(&(), |_| Growth::at_most(1), |state| state.revision += 1),
+        exceeded
+    );
+    assert_eq!(job.read(&(), |state| state.revision).unwrap(), 0);
+    // Batches that cannot grow it, and reads, are served.
+    job.write_reserving(&(), |_| Growth::NONE, |state| state.revision += 1)
+        .unwrap();
+    assert_eq!(job.read(&(), |state| state.revision).unwrap(), 1);
+    // Eviction cannot help a graph over its own budget.
+    assert!(!runtime.eviction_needed());
+    // Once the graph shrinks below its budget, growth is admitted again.
+    job.write_reserving(&(), |_| Growth::NONE, |state| state.bytes = 60)
+        .unwrap();
+    job.write_reserving(&(), |_| CUT, |state| state.bytes += 10)
+        .unwrap();
+    assert_eq!(graph.accounted_bytes(), Some(70));
+}
+
+#[test]
+fn two_graphs_growing_at_once_on_one_budget_finish_and_then_refuse_growth() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(100), &loader);
+    // Two tenants, so that only the global budget is exceeded.
+    let graphs: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|name| {
+            runtime
+                .create(&tenant(name), limits(), State::of(30))
+                .unwrap()
+        })
+        .collect();
+    // Both batches are admitted under the same total, then both grow beyond
+    // their bound before either ends: each is reconciled when it ends.
+    let admitted = Arc::new(Barrier::new(2));
+    let workers: Vec<_> = graphs
+        .iter()
+        .map(|graph| {
+            let graph = graph.clone();
+            let admitted = Arc::clone(&admitted);
+            thread::spawn(move || {
+                let job = block_on(graph.admit(Lane::Shared).unwrap().start());
+                job.write_reserving(
+                    &(),
+                    |_| Growth::new(10, true),
+                    |state| {
+                        admitted.wait();
+                        state.bytes += 25;
+                    },
+                )
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.join().unwrap().unwrap();
+    }
+    // 30 + 30 + 25 + 25: the global budget is exceeded by work admitted
+    // before the overshoot was known; nothing is reserved any more.
+    assert_eq!(accounted(&runtime), 110);
+    assert_eq!(runtime.memory_usage().unwrap().reserved_bytes, 0);
+    for graph in &graphs {
+        let job = block_on(graph.admit(Lane::Shared).unwrap().start());
+        assert_eq!(
+            job.write_reserving(&(), |_| CUT, |state| state.revision += 1),
+            Err(WriteError::Memory(MemoryError::Busy))
+        );
+        job.write_reserving(&(), |_| Growth::NONE, |state| state.revision += 1)
+            .unwrap();
+        assert_eq!(job.read(&(), |state| state.revision).unwrap(), 1);
+    }
+}
+
+#[test]
+fn when_nothing_can_be_evicted_the_overshoot_stays_and_growth_is_refused() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(100), &loader);
+    // Two tenants, so that only the global budget is exceeded.
+    let (owner, other) = (tenant("a"), tenant("b"));
+    let resident = runtime.create(&owner, limits(), State::of(60)).unwrap();
+    let pinned_id = unloaded(&runtime, &loader, &other, 30);
+    let pinned = runtime.get(&other, &pinned_id).unwrap();
+    let pin = block_on(pinned.admit(Lane::Shared).unwrap().start());
+    pin.ensure_resident(Instant::now() + Duration::from_secs(5))
+        .unwrap();
+    let job = block_on(resident.admit(Lane::Shared).unwrap().start());
+    job.write_reserving(&(), |_| CUT, |state| state.bytes += 20)
+        .unwrap();
+    assert_eq!(accounted(&runtime), 110);
+
+    // The only bounded graph is pinned by a running job; the resident one is
+    // never evicted.
+    assert!(runtime.eviction_needed());
+    assert_eq!(
+        runtime.evict_to_low_watermark(),
+        knotrel_runtime::EvictionReport::default()
+    );
+    assert!(runtime.eviction_needed());
+    assert_eq!(accounted(&runtime), 110);
+    assert_eq!(
+        job.write_reserving(&(), |_| Growth::at_most(1), |state| state.revision += 1),
+        Err(WriteError::Memory(MemoryError::Busy))
+    );
+    job.write_reserving(&(), |_| Growth::NONE, |state| state.revision += 1)
+        .unwrap();
+    assert_eq!(pin.read(&(), |state| state.bytes).unwrap(), 30);
+
+    // Once the job and the handle are gone (a handle pins its graph too),
+    // eviction brings the total back under the budget.
+    drop((pin, pinned));
+    let report = runtime.evict_to_low_watermark();
+    assert_eq!(report.unloaded, 1);
+    assert_eq!(accounted(&runtime), 80);
+    assert!(!runtime.eviction_needed());
+    job.write_reserving(&(), |_| Growth::at_most(5), |state| state.bytes += 5)
+        .unwrap();
+}
+
+#[test]
+fn a_growing_tenant_over_its_budget_evicts_only_its_own_graphs_in_the_background() {
+    let loader = Arc::new(MockLoader::default());
+    let budgets = MemoryBudgets::new(1000).unwrap().with_tenant(100).unwrap();
+    let runtime = runtime(config(1000).with_budgets(budgets), &loader);
+    let (a, b) = (tenant("a"), tenant("b"));
+    let ours = unloaded(&runtime, &loader, &a, 40);
+    let theirs = unloaded(&runtime, &loader, &b, 40);
+    assert_eq!(touch(&runtime, &a, &ours), Ok(40));
+    assert_eq!(touch(&runtime, &b, &theirs), Ok(40));
+    let growing = runtime.create(&a, limits(), State::of(50)).unwrap();
+    let job = block_on(growing.admit(Lane::Shared).unwrap().start());
+    job.write_reserving(&(), |_| CUT, |state| state.bytes += 30)
+        .unwrap();
+    assert_eq!(runtime.tenant_accounted_bytes(&a), Some(120));
+    assert_eq!(
+        job.write_reserving(&(), |_| CUT, |state| state.revision += 1),
+        Err(WriteError::Memory(MemoryError::BudgetExceeded(
+            BudgetScope::Tenant
+        )))
+    );
+
+    assert!(runtime.eviction_needed());
+    let report = runtime.evict_to_low_watermark();
+    assert_eq!((report.unloaded, report.freed_bytes), (1, 40));
+    assert_eq!(state_of(&runtime, &a, &ours), ResidencyState::Unloaded);
+    assert_eq!(state_of(&runtime, &b, &theirs), ResidencyState::Resident);
+    assert_eq!(runtime.tenant_accounted_bytes(&a), Some(80));
+    assert!(!runtime.eviction_needed());
+    job.write_reserving(&(), |_| CUT, |state| state.revision += 1)
+        .unwrap();
+}
+
+#[test]
+fn growth_reports_its_bytes_and_whether_it_may_exceed_them() {
+    assert_eq!(Growth::default(), Growth::NONE);
+    assert!(!Growth::NONE.may_grow());
+    let bounded = Growth::at_most(7);
+    assert_eq!(
+        (bounded.bytes(), bounded.may_exceed(), bounded.may_grow()),
+        (7, false, true)
+    );
+    assert_eq!(
+        (CUT.bytes(), CUT.may_exceed(), CUT.may_grow()),
+        (0, true, true)
+    );
+    assert!(!Growth::at_most(0).may_grow());
 }

@@ -107,7 +107,7 @@ pub use registry::{
     LoadingGraph, LookupError, Runtime, RuntimeConfig, UpdateError,
 };
 pub use residency::{
-    EvictionReport, Footprint, GraphKey, GraphLoader, LoadError, MemoryError, Residency,
+    EvictionReport, Footprint, GraphKey, GraphLoader, Growth, LoadError, MemoryError, Residency,
     ResidencyError, ResidencyState, WriteError,
 };
 pub use snapshot::RestoreError;
