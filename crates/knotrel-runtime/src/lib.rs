@@ -48,6 +48,13 @@
 //!   removes orphan graph directories at startup, and returns each
 //!   [`CataloguedGraph`] with its [`GraphDirs`] so the embedder registers it
 //!   ([`Runtime::register_catalogued`]) and rebuilds its state.
+//! - A durable (`knotrel/wal`) graph keeps a [`DurableLog`] in its state
+//!   (ADR 0019): a write is applied under the lock, its record appended and
+//!   synced while the lock is still held, and only then is the lock released
+//!   and the write acknowledged. [`Job::write_group`] commits every write
+//!   queued on the graph with one sync ([`GroupCommit`]); a failed sync fails
+//!   the graph. [`recover`] rebuilds the state from the newest checkpoint and
+//!   the log, and [`DurableLog::begin_checkpoint`] takes checkpoints.
 //! - A source-managed graph keeps its synchronization state in a
 //!   [`GraphSync`]: the [`StateVersion`], generation and source cursor, the
 //!   feeder session and lease, the [`SyncStatus`] with its lock-free
@@ -89,7 +96,9 @@
 
 mod budget;
 mod catalog;
+mod commit;
 mod deletion;
+mod durable;
 mod graph;
 mod id;
 mod record;
@@ -107,7 +116,12 @@ pub use catalog::{
     CataloguedGraph, CreationKey, DataLayout, GraphCatalog, GraphDirs, GraphKind, KindError,
     Persistence, StartupReport,
 };
+pub use commit::{GroupCommit, GroupWriteError};
 pub use deletion::{Deletion, DrainOutcome};
+pub use durable::{
+    CheckpointError, CheckpointReport, CheckpointTicket, DurabilityError, DurableLog,
+    DurableOptions, DurableStores, Recovered, RecoveryError, RecoveryReport, recover,
+};
 pub use graph::{
     AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphStatus, GraphUnavailable, Job, Lane,
     LockObserver,

@@ -61,6 +61,15 @@ items = [
     "knotrel_runtime::GraphDirs",
     "knotrel_runtime::Persistence",
     "knotrel_runtime::StartupReport",
+    # Proposed in WP-I2 (#158, ADR 0019), for maintainer review in its pull
+    # request: commit, checkpoint and recovery refusals and reports may grow
+    # with the server integration and backup (ADR 0021).
+    "knotrel_runtime::CheckpointError",
+    "knotrel_runtime::CheckpointReport",
+    "knotrel_runtime::GroupWriteError",
+    "knotrel_runtime::Recovered",
+    "knotrel_runtime::RecoveryError",
+    "knotrel_runtime::RecoveryReport",
     # Approved for v1.3.0 (#185 design note, maintainer approval of 2026-11-29):
     # experimental authentication extension; actions and resources grow with the
     # graph registry.
