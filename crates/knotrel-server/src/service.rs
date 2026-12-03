@@ -987,9 +987,7 @@ impl GraphState {
             .durable
             .as_ref()
             .is_some_and(|log| log.begin_checkpoint().is_some());
-        if idle {
-            self.durable = None;
-        }
+        self.durable = self.durable.take().filter(|_| !idle);
         idle
     }
 
