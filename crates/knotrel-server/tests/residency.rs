@@ -480,3 +480,305 @@ async fn a_load_larger_than_its_budget_is_refused_and_an_unloaded_graph_can_be_d
         StatusCode::NOT_FOUND
     );
 }
+
+/// The bytes of the files under `dir`, recursively.
+fn tree_bytes(dir: &Path) -> u64 {
+    std::fs::read_dir(dir).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    tree_bytes(&path)
+                } else {
+                    entry.metadata().map_or(0, |meta| meta.len())
+                }
+            })
+            .sum()
+    })
+}
+
+/// A durable graph whose log passed the checkpoint threshold is unloaded
+/// with nothing more to save: its next load starts from the checkpoint the
+/// write path took, then replays the log after it.
+#[tokio::test]
+async fn a_durable_graph_reloads_from_its_checkpoint_and_log() {
+    let dir = TempDir::new("checkpoint");
+    let app = server(
+        config(&dir)
+            .with_wal_checkpoint_bytes(ServerConfig::MIN_WAL_CHECKPOINT_BYTES)
+            .unwrap(),
+    );
+    let id = create(&app, json!({"mode": "durable", "residency": "bounded"})).await;
+    let reply = batch(&app, &id, vec![link(1, 2)]).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    // Cutting and relinking one edge grows the log, not the graph.
+    let graph_dir = dir.path().join("graphs").join(&id);
+    let mut batches = 0;
+    while tree_bytes(&graph_dir) < 2 * ServerConfig::MIN_WAL_CHECKPOINT_BYTES {
+        let operations = (0..512)
+            .flat_map(|_| {
+                [
+                    json!({"op": "cut", "source": "1", "target": "2"}),
+                    link(1, 2),
+                ]
+            })
+            .collect();
+        let reply = batch(&app, &id, operations).await;
+        assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+        batches += 1;
+        assert!(batches < 400, "the log never grew");
+    }
+    cross_the_high_watermark(&app).await;
+    // A batch on another graph wakes the background eviction at once.
+    let other = create(&app, json!({})).await;
+    assert_eq!(
+        batch(&app, &other, vec![link(1, 2)]).await.status,
+        StatusCode::OK
+    );
+    wait_for_state(&app, &id, "unloaded").await;
+    let reply = stats(&app, &id).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(reply.body["edge_count"], 1);
+}
+
+/// An `external/snapshot` graph with no import and no snapshot is unloaded
+/// with nothing to save, shows `loading` while its next request loads it,
+/// and loads empty.
+#[tokio::test]
+async fn an_external_graph_never_imported_unloads_and_loads_empty() {
+    let dir = TempDir::new("never-imported");
+    let app = server(
+        config(&dir)
+            .with_mode(ServerMode::SourceManaged)
+            .with_load_delay_for_test(Duration::from_millis(600)),
+    );
+    let id = create(
+        &app,
+        json!({"mode": "source_managed", "residency": "bounded"}),
+    )
+    .await;
+    cross_the_high_watermark(&app).await;
+    wait_for_state(&app, &id, "unloaded").await;
+    let (reply, during) = tokio::join!(stats(&app, &id), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        resource(&app, &id).await
+    });
+    assert_eq!(during["residency_state"], "loading");
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(reply.body["node_count"], 0);
+}
+
+/// A failed load reaches feeder sessions, imports and events, and snapshot
+/// requests, as `graph_load_failed`.
+#[tokio::test]
+async fn a_failed_load_reaches_feeder_routes_and_snapshots() {
+    let dir = TempDir::new("feeder-load-failed");
+    let app = server(config(&dir).with_mode(ServerMode::SourceManaged));
+    let id = create(
+        &app,
+        json!({"mode": "source_managed", "residency": "bounded"}),
+    )
+    .await;
+    let session = feeder(&app, &id, "session", json!({"lease_duration_ms": 1000})).await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    let import = json!({"graph_id": id, "mode": "create_only", "source_id": "source-1",
+        "source_epoch": "epoch-1", "source_position": "pos-10",
+        "nodes": ["1", "2"], "edges": [{"source": "1", "target": "2"}]});
+    let created = feeder(&app, &id, "import", import.clone()).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    cross_the_high_watermark(&app).await;
+    wait_for_state(&app, &id, "unloaded").await;
+    // A file replaces the snapshot directory: the load cannot open it.
+    let snapshots = dir.path().join("graphs").join(&id).join("snapshots");
+    std::fs::remove_dir_all(&snapshots).unwrap();
+    std::fs::write(&snapshots, b"not a directory").unwrap();
+    let events = json!({"graph_id": id, "generation": 1, "source_id": "source-1",
+        "source_epoch": "epoch-1", "events": [{"event_id": "e-11", "delivery_sequence": 11,
+        "prev_delivery_sequence": 10, "source_position": "pos-11",
+        "prev_source_position": "pos-10", "op": "link", "source": "2", "target": "3"}]});
+    let session = json!({"lease_duration_ms": 60000});
+    for (route, body) in [("session", session), ("import", import), ("events", events)] {
+        let reply = feeder(&app, &id, route, body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{route}: {:?}",
+            reply.body
+        );
+        assert_eq!(reply.body["code"], "graph_load_failed", "{route}");
+    }
+    let snapshot = send(&app, "POST", &format!("/v1/graphs/{id}/snapshots"), None).await;
+    assert_eq!(
+        snapshot.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        snapshot.body
+    );
+    assert_eq!(snapshot.code(), "graph_load_failed");
+}
+
+/// Creates `count` durable `bounded` graphs with one edge each, crosses the
+/// high watermark, and waits until the background eviction unloaded them.
+async fn unloaded_durable_graphs(app: &Router, count: usize) -> Vec<String> {
+    let mut ids = Vec::new();
+    for _ in 0..count {
+        let id = create(app, json!({"mode": "durable", "residency": "bounded"})).await;
+        assert_eq!(
+            batch(app, &id, vec![link(1, 2)]).await.status,
+            StatusCode::OK
+        );
+        ids.push(id);
+    }
+    cross_the_high_watermark(app).await;
+    for id in &ids {
+        wait_for_state(app, id, "unloaded").await;
+    }
+    ids
+}
+
+/// A load that finds no room, with every load slot taken and no queue, is
+/// refused with `memory_busy`.
+#[tokio::test]
+async fn a_load_that_finds_no_slot_and_no_queue_is_refused_as_busy() {
+    let dir = TempDir::new("no-slot");
+    let app = server(
+        config(&dir)
+            .with_graph_loads(1, 0)
+            .unwrap()
+            .with_load_delay_for_test(Duration::from_millis(600)),
+    );
+    let ids = unloaded_durable_graphs(&app, 2).await;
+    let (first, second) = tokio::join!(stats(&app, &ids[0]), async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        stats(&app, &ids[1]).await
+    });
+    // The first load may itself find no room under the global budget.
+    assert!(
+        first.status == StatusCode::OK || first.code() == "memory_busy",
+        "{:?}",
+        first.body
+    );
+    assert_eq!(
+        second.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{:?}",
+        second.body
+    );
+    assert_eq!(second.code(), "memory_busy");
+}
+
+/// An external graph loaded empty because its snapshots cannot be read is
+/// kept resident: an unload would let the next load find those snapshots
+/// again instead of the graph's current (empty) state.
+#[tokio::test]
+async fn an_external_graph_with_snapshots_but_no_generation_stays_resident() {
+    let dir = TempDir::new("no-generation");
+    let app = server(config(&dir).with_mode(ServerMode::SourceManaged));
+    let id = create(
+        &app,
+        json!({"mode": "source_managed", "residency": "bounded"}),
+    )
+    .await;
+    let session = feeder(&app, &id, "session", json!({"lease_duration_ms": 1000})).await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    cross_the_high_watermark(&app).await;
+    // Above the high watermark, the import wakes the background eviction,
+    // which keeps the graph while its lease runs.
+    let import = feeder(
+        &app,
+        &id,
+        "import",
+        json!({"graph_id": id, "mode": "create_only", "source_id": "source-1",
+               "source_epoch": "epoch-1", "source_position": "pos-10",
+               "nodes": ["1", "2"], "edges": [{"source": "1", "target": "2"}]}),
+    )
+    .await;
+    assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
+    wait_for_state(&app, &id, "unloaded").await;
+    corrupt(&dir.path().join("graphs").join(&id).join("snapshots"));
+    let reply = stats(&app, &id).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    assert_eq!(reply.body["node_count"], 0);
+    // Background rounds (every second) keep refusing to unload it.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(resource(&app, &id).await["residency_state"], "resident");
+}
+
+/// A desynchronized external graph stays resident after its lease: a load
+/// would restore its last snapshot and hide that it needs a rebuild.
+#[tokio::test]
+async fn a_desynchronized_external_graph_stays_resident() {
+    let dir = TempDir::new("desynchronized");
+    let app = server(config(&dir).with_mode(ServerMode::SourceManaged));
+    let id = create(
+        &app,
+        json!({"mode": "source_managed", "residency": "bounded"}),
+    )
+    .await;
+    let session = feeder(&app, &id, "session", json!({"lease_duration_ms": 1000})).await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    let import = feeder(
+        &app,
+        &id,
+        "import",
+        json!({"graph_id": id, "mode": "create_only", "source_id": "source-1",
+               "source_epoch": "epoch-1", "source_position": "pos-10",
+               "nodes": ["1", "2"], "edges": [{"source": "1", "target": "2"}]}),
+    )
+    .await;
+    assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
+    let gap = feeder(
+        &app,
+        &id,
+        "gap",
+        json!({"graph_id": id, "generation": 1, "failed_delivery_sequence": 2,
+               "reason": "unrecoverable gap"}),
+    )
+    .await;
+    assert_eq!(gap.status, StatusCode::OK, "{:?}", gap.body);
+    assert_eq!(stats(&app, &id).await.body["sync_status"], "desynchronized");
+    cross_the_high_watermark(&app).await;
+    // The lease expires; background rounds keep refusing to unload it.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert_eq!(resource(&app, &id).await["residency_state"], "resident");
+}
+
+/// A graph deleted while its request waits for its load (queued behind
+/// another load) answers that request as not found, not as a failed load.
+#[tokio::test]
+async fn a_graph_deleted_while_its_request_waits_for_a_load_is_not_found() {
+    let dir = TempDir::new("deleted-queued");
+    let app = server(
+        config(&dir)
+            .with_graph_loads(1, 4)
+            .unwrap()
+            .with_load_delay_for_test(Duration::from_millis(800)),
+    );
+    let ids = unloaded_durable_graphs(&app, 2).await;
+    let (_, queued, deleted) = tokio::join!(
+        stats(&app, &ids[0]),
+        async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            stats(&app, &ids[1]).await
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            send(&app, "DELETE", &format!("/v1/graphs/{}", ids[1]), None).await
+        }
+    );
+    assert!(deleted.status.is_success(), "{:?}", deleted.body);
+    assert_eq!(queued.status, StatusCode::NOT_FOUND, "{:?}", queued.body);
+}
+
+/// Overwrites every file under `dir`.
+fn corrupt(dir: &Path) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            corrupt(&path);
+        } else {
+            std::fs::write(&path, b"not a snapshot").unwrap();
+        }
+    }
+}

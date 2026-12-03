@@ -1908,7 +1908,7 @@ and three counters, so every series exists from startup.
 | `knotrel_memory_pressure` | gauge | `1` while the accounted bytes are above the high watermark of the global budget or a tenant is above its budget, else `0` |
 | `knotrel_memory_refusals_total{code}` | counter | requests refused for memory before they changed anything, by error code: `memory_busy`, `memory_budget_exceeded` or `graph_too_large` (a load refused for memory included) |
 | `knotrel_graph_loads_total{outcome}` | counter | loads of unloaded `bounded` graphs, `outcome="success"` or `"failure"` (answered `graph_load_failed`); concurrent requests for one graph count one load. Only with `KNOTREL_DATA_DIR` too |
-| `knotrel_graph_unloads_total` | counter | `bounded` graphs prepared for unloading by eviction (checkpoint or snapshot saved when needed). Only with `KNOTREL_DATA_DIR` too |
+| `knotrel_graph_unloads_total` | counter | `bounded` graphs prepared for unloading by eviction (an `external/snapshot` graph saves a fresh snapshot first). Only with `KNOTREL_DATA_DIR` too |
 
 **Labels.** `scope` has three values, `code` three and `outcome` two, fixed
 at compile time; no series carries a graph or tenant label. The bound grows

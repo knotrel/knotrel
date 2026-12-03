@@ -211,14 +211,16 @@ impl Persistence {
             if let Some(loader) = loader
                 && graph.residency == knotrel_runtime::Residency::Bounded
             {
-                if let Err(error) = runtime.register_unloaded(
-                    &graph.tenant,
-                    graph.id.clone(),
-                    limits,
-                    graph.record.clone(),
-                ) {
-                    panic!("cannot register catalogued graph {}: {error}", graph.id);
-                }
+                // Fails only on an identifier already taken, which the
+                // catalog's unique identifiers rule out.
+                runtime
+                    .register_unloaded(
+                        &graph.tenant,
+                        graph.id.clone(),
+                        limits,
+                        graph.record.clone(),
+                    )
+                    .expect("a catalogued graph registers unloaded");
                 tracing::info!(
                     graph_id = graph.id.as_str(),
                     "catalogued bounded graph registered unloaded"

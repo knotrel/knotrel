@@ -1085,12 +1085,12 @@ impl GraphState {
         Ok(state)
     }
 
-    /// What must be saved before this state of a `bounded` graph is
-    /// unloaded, so that a later load rebuilds it (ADR 0020 decisions 3 and
+    /// The snapshot to save, if any, before this state of a `bounded` graph
+    /// is unloaded, so that a later load rebuilds it (ADR 0020 decisions 3 and
     /// 8). Called under the read lock by the runtime's eviction.
     ///
-    /// - A durable graph is always recoverable from its log; a checkpoint is
-    ///   taken first only when one is due, to shorten the next load.
+    /// - A durable graph needs nothing: its newest checkpoint and the log
+    ///   after it rebuild it.
     /// - An `external/snapshot` graph needs a fresh snapshot of its current
     ///   generation. It is not unloaded while a feeder holds an unexpired
     ///   lease, while it is desynchronized (a load would hide that a rebuild
@@ -1102,25 +1102,12 @@ impl GraphState {
     /// The reason the graph stays resident.
     pub(crate) fn unload_plan(
         &self,
-        tenant: Option<&str>,
         snapshots: &std::path::Path,
-    ) -> Result<crate::residency::UnloadSave, String> {
-        use crate::residency::UnloadSave;
-        if let Some(log) = self.durable.as_ref() {
-            if !log.checkpoint_due() {
-                return Ok(UnloadSave::Nothing);
-            }
-            let Some(ticket) = log.begin_checkpoint() else {
-                // A checkpoint is being taken; the log covers the rest.
-                return Ok(UnloadSave::Nothing);
-            };
-            let copy = crate::durable::CheckpointCopy::capture(
-                &self.graph,
-                log.graph_id(),
-                tenant,
-                log.position(),
-            );
-            return Ok(UnloadSave::Checkpoint(ticket, copy));
+    ) -> Result<Option<crate::snapshot::GraphCopy>, String> {
+        if self.durable.is_some() {
+            // The write path checkpoints whenever one is due: the newest
+            // checkpoint and the log after it rebuild the graph.
+            return Ok(None);
         }
         if !self.sync.lease_expired(monotonic_now()) {
             return Err("a feeder holds the graph's lease".into());
@@ -1129,13 +1116,13 @@ impl GraphState {
             return if crate::persistence::has_snapshots(snapshots) {
                 Err("the graph has snapshots but no generation yet".into())
             } else {
-                Ok(UnloadSave::Nothing)
+                Ok(None)
             };
         }
         if self.sync.status() == SyncStatus::Desynchronized {
             return Err("the graph is desynchronized".into());
         }
-        Ok(UnloadSave::Snapshot(crate::snapshot::GraphCopy::capture(
+        Ok(Some(crate::snapshot::GraphCopy::capture(
             &self.graph,
             &self.sync,
         )))
@@ -4359,6 +4346,34 @@ mod tests {
     use crate::api::WireNode;
     use std::time::Duration;
     use tokio::sync::Semaphore;
+
+    #[test]
+    fn residency_errors_map_to_service_errors() {
+        use knotrel_runtime::{LoadError, ResidencyError};
+        let service = Service::new(ConnectivityGraph::default(), 1, Lifecycle::new());
+        for (error, expected) in [
+            (
+                ResidencyError::Busy,
+                ServiceError::Memory(crate::residency::MemoryRefusal::Busy),
+            ),
+            (
+                ResidencyError::LoadFailed(LoadError::new("disk")),
+                ServiceError::GraphLoadFailed,
+            ),
+            (ResidencyError::Deleted, ServiceError::GraphGone),
+            (ResidencyError::Unavailable, ServiceError::Unavailable),
+        ] {
+            let mapped = service.refuse_residency(&error);
+            assert_eq!(format!("{mapped:?}"), format!("{expected:?}"), "{error:?}");
+        }
+        assert_eq!(
+            format!(
+                "{:?}",
+                FeederError::from_service(ServiceError::GraphLoadFailed, Lane::FeederData)
+            ),
+            format!("{:?}", FeederError::GraphLoadFailed)
+        );
+    }
 
     #[tokio::test]
     async fn a_second_snapshot_is_refused_while_one_is_in_progress() {

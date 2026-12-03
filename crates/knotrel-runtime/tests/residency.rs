@@ -673,6 +673,27 @@ fn deleting_a_graph_during_its_load_drops_the_state_and_the_reservation() {
 }
 
 #[test]
+fn a_load_that_fails_after_its_graph_was_deleted_reports_the_deletion() {
+    let loader = Arc::new(MockLoader::default());
+    let runtime = runtime(config(100), &loader);
+    let owner = tenant("a");
+    let graph = unloaded(&runtime, &loader, &owner, 30);
+    let gate = loader.gate_loads();
+    let job = {
+        let (runtime, owner, graph) = (runtime.clone(), owner.clone(), graph.clone());
+        thread::spawn(move || touch(&runtime, &owner, &graph))
+    };
+    gate.wait_entered();
+    let deletion = runtime.delete(&owner, &graph).unwrap();
+    // The deletion removed the files the load reads.
+    loader.fail_load.store(true, Ordering::SeqCst);
+    gate.open();
+    assert_eq!(job.join().unwrap(), Err(ResidencyError::Deleted));
+    assert!(deletion.is_drained());
+    assert_eq!(accounted(&runtime), 0);
+}
+
+#[test]
 fn deleting_resident_and_unloaded_graphs_gives_their_bytes_back() {
     let loader = Arc::new(MockLoader::default());
     let runtime = runtime(config(100), &loader);

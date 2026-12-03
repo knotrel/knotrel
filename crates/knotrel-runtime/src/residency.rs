@@ -537,7 +537,16 @@ impl<S> GraphCell<S> {
             .map_err(ResidencyError::LoadFailed)?
             .saturating_add(core.ledger.config.graph_overhead());
         let (reservation, slot) = self.admit_load(core, estimate, flight)?;
-        let state = loader.load(&key).map_err(ResidencyError::LoadFailed)?;
+        // A load that failed because its graph was deleted meanwhile (its
+        // files removed) reports the deletion, not a load to retry.
+        let state = loader.load(&key).map_err(|error| {
+            let deleted = self.lifecycle.load(Ordering::SeqCst) != ACTIVE;
+            if deleted {
+                ResidencyError::Deleted
+            } else {
+                ResidencyError::LoadFailed(error)
+            }
+        })?;
         let settled = core.settled_bytes(&state);
         let mut guard = self.slot.write();
         if self.lifecycle.load(Ordering::SeqCst) != ACTIVE {

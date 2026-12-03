@@ -553,9 +553,9 @@ impl FeederRejection {
             | FeederError::MalformedJson
             | FeederError::UnprocessableJson(_)
             | FeederError::PayloadTooLarge
+            | FeederError::GraphLoadFailed
             // Counted by `knotrel_memory_refusals_total`.
-            | FeederError::Memory(_)
-            | FeederError::GraphLoadFailed => return None,
+            | FeederError::Memory(_) => return None,
         })
     }
 

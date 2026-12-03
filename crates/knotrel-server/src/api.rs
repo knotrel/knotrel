@@ -2206,7 +2206,7 @@ pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
     }
 }
 
-fn service_error(error: ServiceError) -> Response {
+pub(crate) fn service_error(error: ServiceError) -> Response {
     service_error_on(&Target::Default, error)
 }
 

@@ -222,24 +222,6 @@ pub(crate) fn restore_estimate(stored_bytes: u64) -> u64 {
     stored_bytes
 }
 
-/// What [`Loader::prepare_unload`] saves before a graph is unloaded.
-pub(crate) enum UnloadSave {
-    /// Nothing: the files on disk already rebuild the state.
-    Nothing,
-    /// A due checkpoint of a durable graph, captured under the read lock.
-    Checkpoint(
-        knotrel_runtime::CheckpointTicket,
-        crate::durable::CheckpointCopy,
-    ),
-    /// A fresh snapshot of an `external/snapshot` graph.
-    Snapshot(crate::snapshot::GraphCopy),
-}
-
-/// How often a load retries a snapshot directory that a snapshot request
-/// holds, and how long it waits between tries.
-const LOCKED_RETRIES: u32 = 20;
-const LOCKED_PAUSE: Duration = Duration::from_millis(50);
-
 /// The server's [`GraphLoader`] (ADR 0020 decisions 3, 4 and 8): rebuilds
 /// an unloaded `bounded` graph from its files, and saves what a load will
 /// need before the runtime unloads one.
@@ -249,6 +231,7 @@ const LOCKED_PAUSE: Duration = Duration::from_millis(50);
 /// checkpoint and log like at startup; an `external/snapshot` graph is
 /// restored from its newest snapshot as a new catching-up generation, and
 /// its feeder session has ended (ADR 0016 decision 5).
+#[derive(Debug)]
 pub(crate) struct Loader {
     config: crate::ServerConfig,
     graphs: Mutex<HashMap<GraphId, CataloguedGraph>>,
@@ -260,12 +243,6 @@ pub(crate) struct Loader {
     /// Graphs whose unload was prepared (the runtime then unloads them
     /// unless a job pinned them meanwhile).
     unloads: AtomicU64,
-}
-
-impl std::fmt::Debug for Loader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Loader").finish_non_exhaustive()
-    }
 }
 
 impl Loader {
@@ -305,12 +282,9 @@ impl Loader {
     }
 
     fn graph(&self, key: &GraphKey) -> Result<CataloguedGraph, LoadError> {
-        self.graphs
-            .lock()
-            .get(&key.id)
-            .filter(|graph| graph.tenant == key.tenant)
-            .cloned()
-            .ok_or_else(|| LoadError::new("the graph is not a catalogued bounded graph"))
+        let graph = self.graphs.lock().get(&key.id).cloned();
+        let graph = graph.filter(|graph| graph.tenant == key.tenant);
+        graph.ok_or_else(|| LoadError::new("not a tracked bounded graph"))
     }
 
     fn build(&self, graph: &CataloguedGraph) -> Result<GraphState, String> {
@@ -319,36 +293,29 @@ impl Loader {
         let id = graph.id.as_str();
         match graph.kind.persistence() {
             Persistence::Wal => crate::durable::open(graph, &settings, &self.config),
-            Persistence::Snapshot => {
+            // Only `knotrel/wal` and `external/snapshot` graphs are
+            // `bounded` (checked at creation) and tracked here.
+            _ => {
                 let dir = open_snapshots(graph)?;
                 match dir.load(settings)? {
                     Some(restored) => GraphState::restored(restored, dedup, id),
                     None => Ok(crate::persistence::empty_state(graph, settings, dedup)),
                 }
             }
-            _ => Err("the graph has no persistence to load from".into()),
         }
     }
 }
 
-/// Opens graph `graph`'s snapshot directory, waiting briefly while a
-/// snapshot request holds its lock.
+/// Opens graph `graph`'s snapshot directory. A snapshot request that holds
+/// it makes this fail: the request loads an unloaded graph before taking
+/// the lock, and an unload that meets the lock keeps the graph resident.
 fn open_snapshots(graph: &CataloguedGraph) -> Result<crate::snapshot::SnapshotDir, String> {
-    let mut tries = 0;
-    loop {
-        match crate::snapshot::SnapshotDir::open_graph(
-            graph.dirs.snapshots.clone(),
-            graph.id.as_str(),
-            graph.tenant.name(),
-        ) {
-            Ok(dir) => return Ok(dir),
-            Err(knotrel_storage::StoreError::Locked) if tries < LOCKED_RETRIES => {
-                tries += 1;
-                std::thread::sleep(LOCKED_PAUSE);
-            }
-            Err(error) => return Err(format!("cannot open the snapshot directory: {error}")),
-        }
-    }
+    crate::snapshot::SnapshotDir::open_graph(
+        graph.dirs.snapshots.clone(),
+        graph.id.as_str(),
+        graph.tenant.name(),
+    )
+    .map_err(|error| format!("cannot open the snapshot directory: {error}"))
 }
 
 /// The bytes of the files in `dir`, and of its largest file.
@@ -418,34 +385,18 @@ impl GraphLoader<GraphState> for Loader {
             tracing::info!(graph_id = id, reason, "graph not unloaded");
             LoadError::new(reason)
         };
-        let plan = state
-            .unload_plan(key.tenant.name(), &graph.dirs.snapshots)
-            .map_err(refuse)?;
-        match plan {
-            UnloadSave::Nothing => {}
-            UnloadSave::Checkpoint(ticket, copy) => {
-                // The log alone recovers the graph: a failed checkpoint
-                // only makes the next load longer.
-                let published = copy
-                    .into_image()
-                    .map_err(|error| error.to_string())
-                    .and_then(|image| ticket.publish(&image).map_err(|error| error.to_string()));
-                if let Err(reason) = published {
-                    tracing::warn!(graph_id = id, reason, "checkpoint before unloading failed");
-                }
-            }
-            UnloadSave::Snapshot(copy) => {
-                let dir = open_snapshots(&graph).map_err(refuse)?;
-                let report = dir.publish(copy).map_err(|error| {
-                    refuse(format!("the snapshot before unloading failed: {error}"))
-                })?;
-                tracing::info!(
-                    graph_id = id,
-                    snapshot_id = %report.snapshot.id,
-                    size_bytes = report.snapshot.size_bytes,
-                    "snapshot published before unloading"
-                );
-            }
+        // A fresh snapshot, when the files on disk do not already rebuild
+        // the state.
+        if let Some(copy) = state.unload_plan(&graph.dirs.snapshots).map_err(refuse)? {
+            let dir = open_snapshots(&graph).map_err(refuse)?;
+            let published = dir.publish(copy);
+            let report = published.map_err(|e| refuse(format!("snapshot failed: {e}")))?;
+            tracing::info!(
+                graph_id = id,
+                snapshot_id = %report.snapshot.id,
+                size_bytes = report.snapshot.size_bytes,
+                "snapshot published before unloading"
+            );
         }
         self.sizes.lock().insert(
             key.id.clone(),
@@ -487,15 +438,13 @@ impl Evictor {
             .name("knotrel-evict".into())
             .spawn(move || {
                 use std::sync::mpsc::RecvTimeoutError;
-                loop {
-                    match woken.recv_timeout(EVICTION_TICK) {
-                        Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return,
-                    }
-                    if !round() {
-                        return;
-                    }
-                }
+                // A wake or a tick starts a round; a dropped `Evictor` or a
+                // gone service ends the thread.
+                while !matches!(
+                    woken.recv_timeout(EVICTION_TICK),
+                    Err(RecvTimeoutError::Disconnected)
+                ) && round()
+                {}
             })
             .expect("the eviction thread starts");
         Self(wake)
@@ -504,11 +453,8 @@ impl Evictor {
     /// One eviction round on `runtime`: unloads graphs if the budgets
     /// call for it.
     pub(crate) fn evict(runtime: &knotrel_runtime::Runtime<GraphState>) {
-        if !runtime.eviction_needed() {
-            return;
-        }
-        let report = runtime.evict_to_low_watermark();
-        if report.unloaded > 0 || report.prepare_failures > 0 {
+        if runtime.eviction_needed() {
+            let report = runtime.evict_to_low_watermark();
             tracing::info!(
                 unloaded = report.unloaded,
                 freed_bytes = report.freed_bytes,
@@ -527,6 +473,31 @@ impl Evictor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loader_refuses_graphs_it_does_not_track() {
+        let loader = Loader::new(&crate::ServerConfig::default());
+        assert!(format!("{loader:?}").starts_with("Loader"));
+        let key = GraphKey {
+            tenant: TenantId::local_default(),
+            id: GraphId::generate().unwrap(),
+        };
+        assert!(loader.load(&key).is_err());
+        assert_eq!((loader.loads(), loader.unloads()), ((0, 1), 0));
+    }
+
+    #[test]
+    fn the_evictor_runs_a_round_when_woken_and_stops_when_told() {
+        let (rounds, ran) = std::sync::mpsc::channel();
+        let evictor = Evictor::start(move || rounds.send(()).is_err());
+        evictor.wake();
+        ran.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The round returned `false`: the thread ended, a wake is harmless.
+        evictor.wake();
+        let runtime =
+            knotrel_runtime::Runtime::<GraphState>::new(knotrel_runtime::RuntimeConfig::default());
+        Evictor::evict(&runtime);
+    }
 
     #[test]
     fn writes_and_peaks_map_to_their_codes() {
