@@ -450,6 +450,25 @@ impl LogicalImage {
         &self.edges
     }
 
+    /// The same nodes and edges under another identity and progress: for a
+    /// restore of a backup into another graph identity, or at another commit
+    /// position (ADR 0021). The node and edge records are moved, not copied.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::InvalidImage`] if `identity` or `progress` breaks a
+    /// header bound or syntax; the image is then dropped.
+    pub fn relabel(
+        mut self,
+        identity: GraphIdentity,
+        progress: SourceProgress,
+    ) -> Result<Self, StoreError> {
+        self.header.identity = identity;
+        self.header.progress = progress;
+        validate_header(&self.header).map_err(Violation::into_invalid_image)?;
+        Ok(self)
+    }
+
     /// An [`ImageSource`] over this image, for publication.
     #[must_use]
     pub fn source(&self) -> impl ImageSource + '_ {

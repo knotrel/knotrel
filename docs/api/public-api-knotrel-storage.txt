@@ -275,6 +275,7 @@ pub fn knotrel_storage::LogicalImage::edges(&self) -> &[knotrel_storage::EdgeRec
 pub fn knotrel_storage::LogicalImage::header(&self) -> &knotrel_storage::ImageHeader
 pub fn knotrel_storage::LogicalImage::new(identity: knotrel_storage::GraphIdentity, config: knotrel_storage::GraphConfig, progress: knotrel_storage::SourceProgress, nodes: impl core::iter::traits::collect::IntoIterator<Item = knotrel_storage::NodeRecord>, edges: impl core::iter::traits::collect::IntoIterator<Item = knotrel_storage::EdgeRecord>) -> core::result::Result<Self, knotrel_storage::StoreError>
 pub fn knotrel_storage::LogicalImage::nodes(&self) -> &[knotrel_storage::NodeRecord]
+pub fn knotrel_storage::LogicalImage::relabel(self, identity: knotrel_storage::GraphIdentity, progress: knotrel_storage::SourceProgress) -> core::result::Result<Self, knotrel_storage::StoreError>
 pub fn knotrel_storage::LogicalImage::source(&self) -> impl knotrel_storage::ImageSource + '_
 pub const knotrel_storage::MAX_METADATA_ENTRIES: usize = 32usize
 pub const knotrel_storage::MAX_METADATA_KEY_BYTES: usize = 64usize
@@ -633,6 +634,43 @@ pub const knotrel_storage::backup::MANIFEST_FORMAT_VERSION: u16 = 1u16
 pub const knotrel_storage::backup::MAX_BACKUP_FILES: usize = 65_536usize
 pub const knotrel_storage::backup::MAX_BACKUP_ID_BYTES: usize = 128usize
 pub const knotrel_storage::backup::MAX_MANIFEST_BYTES: u64 = 16_777_216u64
+pub struct knotrel_storage::backup::RestoreReport
+impl core::clone::Clone for knotrel_storage::backup::RestoreReport
+impl core::cmp::Eq for knotrel_storage::backup::RestoreReport
+impl core::cmp::PartialEq for knotrel_storage::backup::RestoreReport
+impl core::fmt::Debug for knotrel_storage::backup::RestoreReport
+impl core::marker::Freeze for knotrel_storage::backup::RestoreReport
+impl core::marker::Send for knotrel_storage::backup::RestoreReport
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::RestoreReport
+impl core::marker::Sync for knotrel_storage::backup::RestoreReport
+impl core::marker::Unpin for knotrel_storage::backup::RestoreReport
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::RestoreReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::RestoreReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::RestoreReport
+pub knotrel_storage::backup::RestoreReport::bytes_read: u64
+pub knotrel_storage::backup::RestoreReport::checkpoint_position: u64
+pub knotrel_storage::backup::RestoreReport::end_position: u64
+pub knotrel_storage::backup::RestoreReport::manifest: knotrel_storage::backup::BackupManifest
+pub knotrel_storage::backup::RestoreReport::records: u64
+pub struct knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::clone::Clone for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::clone::TrivialClone for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::cmp::Eq for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::cmp::PartialEq for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::fmt::Debug for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::marker::Copy for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::marker::Freeze for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::marker::Send for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::marker::StructuralPartialEq for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::marker::Sync for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::marker::Unpin for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::marker::UnsafeUnpin for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::RestoreTarget<'a>
+impl<'a> core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::RestoreTarget<'a>
+pub knotrel_storage::backup::RestoreTarget::generation: core::option::Option<u64>
+pub knotrel_storage::backup::RestoreTarget::graph_id: &'a str
+pub knotrel_storage::backup::RestoreTarget::position_shift: u64
+pub knotrel_storage::backup::RestoreTarget::tenant_id: core::option::Option<&'a str>
 pub struct knotrel_storage::backup::RestoredBackup
 impl core::clone::Clone for knotrel_storage::backup::RestoredBackup
 impl core::cmp::Eq for knotrel_storage::backup::RestoredBackup
@@ -710,7 +748,10 @@ pub knotrel_storage::backup::VerifiedBackup::bytes_checked: u64
 pub knotrel_storage::backup::VerifiedBackup::dir: std::path::PathBuf
 pub knotrel_storage::backup::VerifiedBackup::manifest: knotrel_storage::backup::BackupManifest
 pub fn knotrel_storage::backup::check_backup_id(id: &str) -> core::result::Result<(), knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::checkpoint_base(manifest: &knotrel_storage::backup::BackupManifest, shift: u64) -> core::option::Option<knotrel_storage::wal::CommitPosition>
 pub fn knotrel_storage::backup::create_backup_dir(root: &std::path::Path, backup_id: &str) -> core::result::Result<std::path::PathBuf, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::materialize_durable_backup(dir: &std::path::Path, limits: &knotrel_storage::ImageLimits, target: &knotrel_storage::backup::RestoreTarget<'_>, checkpoints: &dyn knotrel_storage::checkpoint::CheckpointStore, log: &dyn knotrel_storage::wal::LogStore) -> core::result::Result<knotrel_storage::backup::RestoreReport, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::materialize_snapshot_backup(dir: &std::path::Path, limits: &knotrel_storage::ImageLimits, target: &knotrel_storage::backup::RestoreTarget<'_>, snapshots: &dyn knotrel_storage::SnapshotStore) -> core::result::Result<knotrel_storage::backup::RestoreReport, knotrel_storage::backup::BackupError>
 pub fn knotrel_storage::backup::publish_manifest(dir: &std::path::Path, manifest: &knotrel_storage::backup::BackupManifest) -> core::result::Result<(), knotrel_storage::backup::BackupError>
 pub fn knotrel_storage::backup::read_backup(dir: &std::path::Path, limits: &knotrel_storage::ImageLimits, sink: &mut dyn knotrel_storage::ImageSink, visit: &mut dyn core::ops::function::FnMut(knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_storage::backup::BackupError>) -> core::result::Result<knotrel_storage::backup::RestoredBackup, knotrel_storage::backup::BackupError>
 pub fn knotrel_storage::backup::read_manifest(dir: &std::path::Path) -> core::result::Result<knotrel_storage::backup::BackupManifest, knotrel_storage::backup::BackupError>

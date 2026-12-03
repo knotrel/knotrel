@@ -365,7 +365,9 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DataLayout
 pub fn knotrel_runtime::DataLayout::graph(&self, id: &knotrel_runtime::GraphId) -> knotrel_runtime::GraphDirs
 pub fn knotrel_runtime::DataLayout::graphs_dir(&self) -> std::path::PathBuf
 pub fn knotrel_runtime::DataLayout::new(root: impl core::convert::Into<std::path::PathBuf>) -> Self
+pub fn knotrel_runtime::DataLayout::replace_staging(&self, id: &knotrel_runtime::GraphId) -> knotrel_runtime::GraphDirs
 pub fn knotrel_runtime::DataLayout::root(&self) -> &std::path::Path
+pub fn knotrel_runtime::DataLayout::swap_replacement(&self, id: &knotrel_runtime::GraphId) -> core::io::error::Result<()>
 pub struct knotrel_runtime::DedupEntry
 impl core::clone::Clone for knotrel_runtime::DedupEntry
 impl core::cmp::Eq for knotrel_runtime::DedupEntry
@@ -519,6 +521,7 @@ impl knotrel_runtime::GroupCommit for knotrel_runtime::DurableLog
 pub fn knotrel_runtime::DurableLog::begin_checkpoint(&self) -> core::option::Option<knotrel_runtime::CheckpointTicket>
 pub fn knotrel_runtime::DurableLog::bytes_since_checkpoint(&self) -> u64
 pub fn knotrel_runtime::DurableLog::checkpoint_due(&self) -> bool
+pub fn knotrel_runtime::DurableLog::checkpoints(&self) -> &alloc::sync::Arc<dyn knotrel_storage::checkpoint::CheckpointStore + core::marker::Send + core::marker::Sync>
 pub fn knotrel_runtime::DurableLog::failure(&self) -> core::option::Option<&knotrel_runtime::DurabilityError>
 pub fn knotrel_runtime::DurableLog::graph_id(&self) -> &str
 pub fn knotrel_runtime::DurableLog::is_failed(&self) -> bool
@@ -1546,6 +1549,8 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::StartupReport
 pub knotrel_runtime::StartupReport::finished_deletions: alloc::vec::Vec<alloc::string::String>
 pub knotrel_runtime::StartupReport::graphs: alloc::vec::Vec<knotrel_runtime::CataloguedGraph>
 pub knotrel_runtime::StartupReport::removed_orphans: alloc::vec::Vec<std::path::PathBuf>
+pub knotrel_runtime::StartupReport::removed_replace_leftovers: alloc::vec::Vec<std::path::PathBuf>
+pub knotrel_runtime::StartupReport::rolled_back_replacements: alloc::vec::Vec<alloc::string::String>
 pub struct knotrel_runtime::StateVersion { /* private fields */ }
 impl core::clone::Clone for knotrel_runtime::StateVersion
 impl core::cmp::Eq for knotrel_runtime::StateVersion

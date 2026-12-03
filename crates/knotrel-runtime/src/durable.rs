@@ -195,6 +195,13 @@ impl DurableLog {
         &self.shared.log
     }
 
+    /// The graph's checkpoint store, for backups: a backup copies its newest
+    /// published checkpoint (ADR 0021).
+    #[must_use]
+    pub fn checkpoints(&self) -> &Arc<dyn CheckpointStore + Send + Sync> {
+        &self.shared.checkpoints
+    }
+
     /// The options the log was recovered with.
     #[must_use]
     pub fn options(&self) -> DurableOptions {

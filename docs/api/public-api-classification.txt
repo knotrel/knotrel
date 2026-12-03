@@ -2162,6 +2162,7 @@ experimental impl core::marker::Unpin for knotrel_storage::LogicalImage
 internal     impl core::marker::UnsafeUnpin for knotrel_storage::LogicalImage
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::LogicalImage
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::LogicalImage
+experimental knotrel_storage::LogicalImage::relabel
 experimental knotrel_storage::MAX_METADATA_ENTRIES
 experimental knotrel_storage::MAX_METADATA_KEY_BYTES
 experimental knotrel_storage::MAX_TEXT_BYTES
@@ -2596,9 +2597,49 @@ experimental knotrel_storage::backup::RestoredBackup::manifest
 experimental knotrel_storage::backup::RestoredBackup::records
 experimental knotrel_storage::backup::RestoredBackup::window
 experimental knotrel_storage::backup::read_backup
+experimental impl core::clone::Clone for knotrel_storage::backup::RestoreTarget<'a>
+internal     impl core::clone::TrivialClone for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::cmp::Eq for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::fmt::Debug for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::marker::Copy for knotrel_storage::backup::RestoreTarget<'a>
+internal     impl core::marker::Freeze for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::marker::Send for knotrel_storage::backup::RestoreTarget<'a>
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::marker::Sync for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::marker::Unpin for knotrel_storage::backup::RestoreTarget<'a>
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::RestoreTarget<'a>
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::RestoreTarget<'a>
 experimental knotrel_storage::backup::take_durable_backup
 experimental knotrel_storage::backup::take_snapshot_backup
 experimental knotrel_storage::backup::verify_backup
+experimental knotrel_storage::backup::RestoreReport
+experimental knotrel_storage::backup::RestoreReport::bytes_read
+experimental knotrel_storage::backup::RestoreReport::checkpoint_position
+experimental knotrel_storage::backup::RestoreReport::end_position
+experimental knotrel_storage::backup::RestoreReport::manifest
+experimental knotrel_storage::backup::RestoreReport::records
+experimental impl core::clone::Clone for knotrel_storage::backup::RestoreReport
+experimental impl core::cmp::Eq for knotrel_storage::backup::RestoreReport
+experimental impl core::cmp::PartialEq for knotrel_storage::backup::RestoreReport
+experimental impl core::fmt::Debug for knotrel_storage::backup::RestoreReport
+internal     impl core::marker::Freeze for knotrel_storage::backup::RestoreReport
+experimental impl core::marker::Send for knotrel_storage::backup::RestoreReport
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::backup::RestoreReport
+experimental impl core::marker::Sync for knotrel_storage::backup::RestoreReport
+experimental impl core::marker::Unpin for knotrel_storage::backup::RestoreReport
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::backup::RestoreReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::RestoreReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::RestoreReport
+experimental knotrel_storage::backup::RestoreTarget
+experimental knotrel_storage::backup::RestoreTarget::generation
+experimental knotrel_storage::backup::RestoreTarget::graph_id
+experimental knotrel_storage::backup::RestoreTarget::position_shift
+experimental knotrel_storage::backup::RestoreTarget::tenant_id
+experimental knotrel_storage::backup::checkpoint_base
+experimental knotrel_storage::backup::materialize_durable_backup
+experimental knotrel_storage::backup::materialize_snapshot_backup
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
 experimental knotrel_storage::sha256
@@ -3762,11 +3803,15 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Cata
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CataloguedGraph
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CreationKey<'a>
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DataLayout
+experimental knotrel_runtime::DataLayout::replace_staging
+experimental knotrel_runtime::DataLayout::swap_replacement
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphDirs
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphKind
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::KindError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Persistence
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::StartupReport
+experimental knotrel_runtime::StartupReport::removed_replace_leftovers
+experimental knotrel_runtime::StartupReport::rolled_back_replacements
 experimental knotrel_runtime::CheckpointError
 experimental knotrel_runtime::CheckpointError::Mismatch
 experimental knotrel_runtime::CheckpointError::Mismatch::0
@@ -3857,6 +3902,7 @@ experimental impl core::marker::Sync for knotrel_runtime::DurableLog
 experimental impl core::marker::Unpin for knotrel_runtime::DurableLog
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::DurableLog
 experimental impl knotrel_runtime::GroupCommit for knotrel_runtime::DurableLog
+experimental knotrel_runtime::DurableLog::checkpoints
 experimental knotrel_runtime::DurableOptions
 experimental knotrel_runtime::DurableOptions::checkpoint_bytes
 experimental knotrel_runtime::DurableOptions::window_keys
