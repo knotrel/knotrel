@@ -613,14 +613,66 @@ pub(crate) fn open(
         &graph.dirs.wal,
         &graph.dirs.snapshots,
         *settings,
-        DurableOptions {
-            checkpoint_bytes: config.wal_checkpoint_bytes(),
-            ..DurableOptions::default()
-        },
+        options(config),
         config.dedup_window_size(),
     )?;
     tracing::info!(graph_id = id, report = ?opened.report, "durable graph recovered");
     Ok(GraphState::durable(opened, id))
+}
+
+/// The commit path options of `config`.
+fn options(config: &ServerConfig) -> DurableOptions {
+    DurableOptions {
+        checkpoint_bytes: config.wal_checkpoint_bytes(),
+        ..DurableOptions::default()
+    }
+}
+
+/// Opens the durable default graph (`KNOTREL_MODE=durable`) in `dirs`,
+/// `graphs/default/` of the data directory: creates its empty log on first
+/// start (neither a log nor a checkpoint yet), then recovers it like any
+/// durable graph. Blocking.
+///
+/// # Errors
+///
+/// The reason, for the configuration error: the server must not start with
+/// an in-memory default graph instead (ADR 0019 decision 2). A directory
+/// that holds checkpoints or snapshots but no log is refused, never
+/// replaced by an empty log.
+pub(crate) fn open_default(
+    dirs: &knotrel_runtime::GraphDirs,
+    config: &ServerConfig,
+) -> Result<OpenedGraph, String> {
+    let id = crate::api::DEFAULT_GRAPH_ID;
+    let has_files =
+        |dir: &Path| std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
+    if !has_files(&dirs.wal) {
+        if has_files(&dirs.snapshots) {
+            return Err(format!(
+                "the default graph has files in {} but no log in {}; it is not started empty",
+                dirs.snapshots.display(),
+                dirs.wal.display()
+            ));
+        }
+        prepare_dirs(id, &dirs.wal, &dirs.snapshots)?;
+        tracing::info!(wal = %dirs.wal.display(), "durable default graph created");
+    }
+    let settings = GraphSettings {
+        engine: config.engine(),
+        limits: config.graph_limits(),
+        lifecycle: config.topology_lifecycle(),
+        inspection: config.inspection(),
+    };
+    let opened = open_dirs(
+        id,
+        &dirs.wal,
+        &dirs.snapshots,
+        settings,
+        options(config),
+        config.dedup_window_size(),
+    )?;
+    tracing::info!(graph_id = id, report = ?opened.report, "durable graph recovered");
+    Ok(opened)
 }
 
 /// Prepares the files of new catalogued graph `graph` (its directories

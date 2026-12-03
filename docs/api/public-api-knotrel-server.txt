@@ -113,6 +113,7 @@ pub fn knotrel_server::ServerConfig::address(&self) -> core::net::socket_addr::S
 pub fn knotrel_server::ServerConfig::authentication(&self) -> &knotrel_server::auth::Authentication
 pub fn knotrel_server::ServerConfig::data_dir(&self) -> core::option::Option<&std::path::Path>
 pub fn knotrel_server::ServerConfig::dedup_window_size(&self) -> usize
+pub fn knotrel_server::ServerConfig::durable_default_graph(&self) -> bool
 pub fn knotrel_server::ServerConfig::engine(&self) -> knotrel_core::EngineConfig
 pub fn knotrel_server::ServerConfig::feeder_reserved_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::from_env() -> core::result::Result<Self, knotrel_server::ConfigError>
@@ -141,6 +142,7 @@ pub fn knotrel_server::ServerConfig::with_authentication(self, authentication: k
 pub fn knotrel_server::ServerConfig::with_data_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 #[cfg(feature = "test-support")] pub fn knotrel_server::ServerConfig::with_data_dir_and_clock_for_test(self, dir: impl core::convert::Into<std::path::PathBuf>, clock: knotrel_runtime::CatalogClock) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_dedup_window_size(self, size: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ServerConfig::with_durable_default_graph(self) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_feeder_reserved_jobs(self, jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_graph_limits(self, limits: knotrel_core::GraphLimits) -> Self
 pub fn knotrel_server::ServerConfig::with_header_read_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>

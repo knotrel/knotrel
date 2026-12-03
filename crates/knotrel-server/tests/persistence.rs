@@ -1256,3 +1256,176 @@ async fn durable_graphs_need_a_data_directory_and_persistence_wal() {
     assert_eq!(reply.status, StatusCode::CONFLICT);
     assert_eq!(reply.code(), "persistence_unavailable");
 }
+
+fn durable_default(dir: &TempDir) -> Router {
+    let config = ServerConfig::default()
+        .with_durable_default_graph()
+        .unwrap()
+        .with_data_dir(dir.path())
+        .unwrap();
+    assert!(config.durable_default_graph());
+    router_with_config(config)
+}
+
+/// R1 and R2 on the durable default graph (`KNOTREL_MODE=durable`, ADR 0019
+/// decision 2).
+#[tokio::test]
+async fn the_durable_default_graph_keeps_every_acknowledged_write_across_a_crash() {
+    let dir = TempDir::new("durable-default");
+    let app = durable_default(&dir);
+    assert!(dir.graph_dir("default").join("wal").is_dir());
+    let info = send(&app, "GET", "/v1/info", &[], None).await.body;
+    assert_eq!(info["authority"], "knotrel", "{info}");
+    assert_eq!(info["persistence"], "wal", "{info}");
+    assert!(info.get("mode").is_none(), "{info}");
+    let nodes = json!({"operations": [
+        {"op": "add_node", "node": "1"}, {"op": "add_node", "node": "2"},
+        {"op": "add_node", "node": "3"}, {"op": "link", "source": "1", "target": "2"}]});
+    let key = [("idempotency-key", "default-1")];
+    let first = send(&app, "POST", "/v1/batch", &key, Some(nodes.clone())).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
+    let checkpoint = send(&app, "POST", "/v1/snapshots", &[], None).await;
+    assert_eq!(checkpoint.status, StatusCode::OK, "{:?}", checkpoint.body);
+    let link = json!({"op": "link", "source": "2", "target": "3"});
+    let second = send(&app, "POST", "/v1/operations", &[], Some(link)).await;
+    assert_eq!(second.status, StatusCode::OK, "{:?}", second.body);
+    let instance = instance_of(&app).await;
+    let body = json!({"instance_id": instance, "feeder_session_id": "feeder-1",
+                      "feeder_epoch": 1, "lease_duration_ms": 30_000});
+    let session = send(
+        &app,
+        "POST",
+        "/v1/feeder/session",
+        &[("x-knotrel-instance-id", &instance)],
+        Some(body),
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::CONFLICT, "{:?}", session.body);
+    assert_eq!(session.code(), "authority_mismatch");
+    drop(app);
+
+    let app = durable_default(&dir);
+    let query = json!({"op": "connected", "source": "1", "target": "3"});
+    let connected = send(&app, "POST", "/v1/operations", &[], Some(query)).await;
+    assert_eq!(connected.body["connected"], true, "{:?}", connected.body);
+    let replayed = send(&app, "POST", "/v1/batch", &key, Some(nodes)).await;
+    assert_eq!(replayed.body, first.body);
+    let stats = send(&app, "GET", "/v1/stats", &[], None).await;
+    assert_eq!(stats.body["node_count"], 3, "{:?}", stats.body);
+}
+
+#[test]
+fn a_durable_default_graph_needs_a_data_directory_with_its_log() {
+    let source_managed = ServerConfig::default()
+        .with_mode(knotrel_server::ServerMode::SourceManaged)
+        .with_durable_default_graph();
+    assert!(source_managed.is_err());
+    let dir = TempDir::new("durable-default-refusals");
+    let opened = ServerConfig::default().with_data_dir(dir.path()).unwrap();
+    assert!(opened.with_durable_default_graph().is_err());
+    let late = ServerConfig::default()
+        .with_durable_default_graph()
+        .unwrap()
+        .with_mode(knotrel_server::ServerMode::SourceManaged)
+        .with_data_dir(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(late.contains("KNOTREL_MODE"), "{late}");
+    // Checkpoints without their log are never replaced by an empty graph.
+    let snapshots = dir.graph_dir("default").join("snapshots");
+    std::fs::create_dir_all(&snapshots).unwrap();
+    std::fs::write(snapshots.join("checkpoint"), b"x").unwrap();
+    let error = ServerConfig::default()
+        .with_durable_default_graph()
+        .unwrap()
+        .with_data_dir(dir.path())
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("no log"), "{error}");
+}
+
+#[test]
+#[should_panic(expected = "durable default graph needs a data directory")]
+fn a_durable_default_graph_without_a_data_directory_is_never_served() {
+    let config = ServerConfig::default()
+        .with_durable_default_graph()
+        .unwrap();
+    let _ = router_with_config(config);
+}
+
+/// Startup fails explicitly when the durable default graph's storage is
+/// unusable; the server never serves it from memory instead.
+#[test]
+fn a_durable_default_graph_on_unusable_storage_fails_startup() {
+    let open = |dir: &TempDir| {
+        ServerConfig::default()
+            .with_durable_default_graph()
+            .unwrap()
+            .with_data_dir(dir.path())
+            .map(drop)
+            .unwrap_err()
+            .to_string()
+    };
+    // The log directory is a file.
+    let dir = TempDir::new("durable-default-file");
+    std::fs::create_dir_all(dir.graph_dir("default")).unwrap();
+    std::fs::write(dir.graph_dir("default").join("wal"), b"not a directory").unwrap();
+    let error = open(&dir);
+    assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+    // A corrupt log: every segment overwritten after a first start.
+    let dir = TempDir::new("durable-default-corrupt");
+    drop(
+        ServerConfig::default()
+            .with_durable_default_graph()
+            .unwrap()
+            .with_data_dir(dir.path())
+            .unwrap(),
+    );
+    let wal = dir.graph_dir("default").join("wal");
+    for entry in std::fs::read_dir(&wal).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() && !path.ends_with("LOCK") {
+            std::fs::write(&path, vec![0xA5; 4096]).unwrap();
+        }
+    }
+    let error = open(&dir);
+    assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+    // The data directory itself is a file.
+    let file = TempDir::new("durable-default-root");
+    std::fs::write(file.path(), b"x").unwrap();
+    let error = open(&file);
+    assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
+    let _ = std::fs::remove_file(file.path());
+}
+
+/// Without `KNOTREL_MODE=durable` a data directory changes nothing for the
+/// default graph: it stays in memory, its writes are lost on restart, it
+/// ignores `Idempotency-Key` and `GET /v1/info` is unchanged.
+#[tokio::test]
+async fn without_the_option_the_default_graph_stays_standalone() {
+    let dir = TempDir::new("standalone-default");
+    let app = open_server(&dir);
+    let info = send(&app, "GET", "/v1/info", &[], None).await.body;
+    for absent in ["mode", "authority", "persistence", "instance_id"] {
+        assert!(info.get(absent).is_none(), "{absent}: {info}");
+    }
+    let add = json!({"op": "add_node", "node": "1"});
+    let long = "k".repeat(65);
+    let key = [("idempotency-key", long.as_str())];
+    let first = send(&app, "POST", "/v1/operations", &key, Some(add.clone())).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
+    let again = send(
+        &app,
+        "POST",
+        "/v1/operations",
+        &[("idempotency-key", "k")],
+        Some(add.clone()),
+    )
+    .await;
+    assert_eq!(again.body["changed"], false, "{:?}", again.body);
+    assert!(!dir.graph_dir("default").join("wal").exists());
+    drop(app);
+    let app = open_server(&dir);
+    let stats = send(&app, "GET", "/v1/stats", &[], None).await;
+    assert_eq!(stats.body["node_count"], 0, "{:?}", stats.body);
+}

@@ -2306,13 +2306,18 @@ impl Service {
                 inspection: info_inspection,
                 feeder_reserved_jobs: (mode == ServerMode::SourceManaged)
                     .then(|| config.feeder_reserved_jobs()),
-                persistence: (mode == ServerMode::SourceManaged).then(|| {
-                    if config.snapshots().is_some() {
-                        "snapshot"
-                    } else {
-                        "none"
-                    }
-                }),
+                persistence: if durable {
+                    Some(crate::durable::PERSISTENCE)
+                } else {
+                    (mode == ServerMode::SourceManaged).then(|| {
+                        if config.snapshots().is_some() {
+                            "snapshot"
+                        } else {
+                            "none"
+                        }
+                    })
+                },
+                authority: durable.then_some(crate::durable::AUTHORITY),
             },
             runtime,
             graph: default_graph,
