@@ -7,6 +7,17 @@ and untrusted exposure), [#223](https://github.com/knotrel/knotrel/issues/223)
 (native TLS and mTLS, backlog), [#155](https://github.com/knotrel/knotrel/issues/155)
 (tenant-scoped authorization).
 
+Status note (1.4, #185): the rate limits per identity, the audit output and
+the abuse tests are implemented (M8.4, M8.5), including cross-graph and
+cross-tenant access on the per-graph routes of #155. Untrusted clients are
+supported only behind a gateway that meets the conditions of the
+[supported deployment for untrusted clients](../deployment.md#supported-deployment-for-untrusted-clients);
+direct exposure (E4) stays unsupported. The abuse tests that decision 5
+waits for now exist, but a listener that clients reach directly accepts
+whatever identity they forward (threat model T7.2), and Knotrel verifies no
+credential of its own. Native TLS/mTLS stays in #223. The M8 acceptance is recorded in the
+[threat model](../threat-model.md), section 1.
+
 Related: [threat model](../threat-model.md), [ADR 0015](0015-graph-runtime-and-registry.md)
 (runtime and registry).
 

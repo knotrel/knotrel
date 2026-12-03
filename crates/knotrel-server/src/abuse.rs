@@ -384,11 +384,19 @@ fn emit(pending: &Pending) {
             None => ("allowed", None, None),
         },
     };
+    // A request that can write and failed counts as a change attempt even
+    // when only a read was decided: a per-graph route looks the graph up
+    // before it parses (and authorizes) the mutation.
+    let failed_write = pending.status.is_none_or(|status| status >= 400)
+        && !matches!(
+            pending.method,
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        );
     let selected = match (outcome, action.map(rank)) {
         (_, _) if pending.level == AuditLevel::Off => false,
         ("allowed", Some(0)) => false,
         ("allowed", Some(2)) => true,
-        ("allowed", _) => pending.level == AuditLevel::All,
+        ("allowed", _) => pending.level == AuditLevel::All || failed_write,
         _ => true,
     };
     if !selected {
