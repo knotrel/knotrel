@@ -3425,3 +3425,26 @@ experimental knotrel_storage::wal::WindowEntry::position
 experimental knotrel_storage::wal::WindowEntry::request_digest
 experimental knotrel_storage::wal::retained_floor
 experimental knotrel_storage::wal::segment_deletable
+# knotrel-runtime growth of a batch (Experimental, new in 1.4, ADR 0023, #159)
+experimental knotrel_runtime::Growth
+experimental knotrel_runtime::Growth::NONE
+experimental knotrel_runtime::Growth::at_most
+experimental knotrel_runtime::Growth::bytes
+experimental knotrel_runtime::Growth::may_exceed
+experimental knotrel_runtime::Growth::may_grow
+experimental knotrel_runtime::Growth::new
+experimental impl core::clone::Clone for knotrel_runtime::Growth
+internal     impl core::clone::TrivialClone for knotrel_runtime::Growth
+experimental impl core::cmp::Eq for knotrel_runtime::Growth
+experimental impl core::cmp::PartialEq for knotrel_runtime::Growth
+experimental impl core::default::Default for knotrel_runtime::Growth
+experimental impl core::fmt::Debug for knotrel_runtime::Growth
+experimental impl core::marker::Copy for knotrel_runtime::Growth
+internal     impl core::marker::Freeze for knotrel_runtime::Growth
+experimental impl core::marker::Send for knotrel_runtime::Growth
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::Growth
+experimental impl core::marker::Sync for knotrel_runtime::Growth
+experimental impl core::marker::Unpin for knotrel_runtime::Growth
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Growth
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Growth
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Growth

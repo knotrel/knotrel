@@ -260,6 +260,53 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+/// A batch's growth, as its engine bounds it before the batch (ADR 0023,
+/// decision 2): the bytes it can add, reallocation peaks included, and
+/// whether it can grow beyond them, as a cut on `hdt` or `cluster-forest`
+/// can. The server builds it from the engine's estimate for the batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Growth {
+    bytes: u64,
+    may_exceed: bool,
+}
+
+impl Growth {
+    /// A batch that cannot grow the graph.
+    pub const NONE: Self = Self {
+        bytes: 0,
+        may_exceed: false,
+    };
+
+    /// A batch that grows the graph by at most `bytes`.
+    pub const fn at_most(bytes: u64) -> Self {
+        Self {
+            bytes,
+            may_exceed: false,
+        }
+    }
+
+    /// A batch that grows the graph by `bytes`, and possibly more when
+    /// `may_exceed`.
+    pub const fn new(bytes: u64, may_exceed: bool) -> Self {
+        Self { bytes, may_exceed }
+    }
+
+    /// The bytes reserved before the batch.
+    pub const fn bytes(self) -> u64 {
+        self.bytes
+    }
+
+    /// Whether the batch can grow beyond [`Self::bytes`].
+    pub const fn may_exceed(self) -> bool {
+        self.may_exceed
+    }
+
+    /// Whether the batch can grow the graph at all.
+    pub const fn may_grow(self) -> bool {
+        self.bytes > 0 || self.may_exceed
+    }
+}
+
 /// What an eviction pass did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EvictionReport {

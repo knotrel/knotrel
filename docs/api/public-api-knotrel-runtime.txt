@@ -554,6 +554,28 @@ impl core::marker::Unpin for knotrel_runtime::GraphUnavailable
 impl core::marker::UnsafeUnpin for knotrel_runtime::GraphUnavailable
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphUnavailable
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphUnavailable
+pub struct knotrel_runtime::Growth { /* private fields */ }
+impl core::clone::Clone for knotrel_runtime::Growth
+impl core::clone::TrivialClone for knotrel_runtime::Growth
+impl core::cmp::Eq for knotrel_runtime::Growth
+impl core::cmp::PartialEq for knotrel_runtime::Growth
+impl core::default::Default for knotrel_runtime::Growth
+impl core::fmt::Debug for knotrel_runtime::Growth
+impl core::marker::Copy for knotrel_runtime::Growth
+impl core::marker::Freeze for knotrel_runtime::Growth
+impl core::marker::Send for knotrel_runtime::Growth
+impl core::marker::StructuralPartialEq for knotrel_runtime::Growth
+impl core::marker::Sync for knotrel_runtime::Growth
+impl core::marker::Unpin for knotrel_runtime::Growth
+impl core::marker::UnsafeUnpin for knotrel_runtime::Growth
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Growth
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Growth
+pub const knotrel_runtime::Growth::NONE: Self
+pub const fn knotrel_runtime::Growth::at_most(bytes: u64) -> Self
+pub const fn knotrel_runtime::Growth::bytes(self) -> u64
+pub const fn knotrel_runtime::Growth::may_exceed(self) -> bool
+pub const fn knotrel_runtime::Growth::may_grow(self) -> bool
+pub const fn knotrel_runtime::Growth::new(bytes: u64, may_exceed: bool) -> Self
 #[non_exhaustive] pub enum knotrel_runtime::IdError
 impl core::clone::Clone for knotrel_runtime::IdError
 impl core::clone::TrivialClone for knotrel_runtime::IdError
@@ -614,7 +636,7 @@ impl<S> !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Job<S>
 pub fn knotrel_runtime::Job::ensure_resident(&self, deadline: std::time::Instant) -> core::result::Result<(), knotrel_runtime::ResidencyError>
 pub fn knotrel_runtime::Job::read<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
 pub fn knotrel_runtime::Job::write<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
-pub fn knotrel_runtime::Job::write_reserving<R>(&self, observer: &impl knotrel_runtime::LockObserver, growth_bound: impl core::ops::function::FnOnce(&S) -> u64, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::WriteError>
+pub fn knotrel_runtime::Job::write_reserving<R>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::WriteError>
 pub enum knotrel_runtime::Lane
 impl core::clone::Clone for knotrel_runtime::Lane
 impl core::clone::TrivialClone for knotrel_runtime::Lane

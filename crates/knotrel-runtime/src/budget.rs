@@ -584,6 +584,44 @@ impl Ledger {
         })
     }
 
+    /// The first of the account's budgets whose accounted bytes exceed it
+    /// (graph, tenant, global), if any: growth beyond a reservation, settled
+    /// after a batch, can leave a budget exceeded (ADR 0023, decision 4).
+    pub(crate) fn exceeded(&self, account: &Account) -> Option<BudgetScope> {
+        let budgets = self.budgets()?;
+        let state = self.state.lock();
+        let graph = account
+            .graph
+            .as_ref()
+            .and_then(|graph| state.graphs.get(graph))
+            .map_or(0, Use::total);
+        if graph > budgets.graph() {
+            return Some(BudgetScope::Graph);
+        }
+        if let Some(tenant) = account.tenant.as_ref()
+            && state.tenant_total(tenant) > budgets.tenant()
+        {
+            return Some(BudgetScope::Tenant);
+        }
+        (state.global.total() > budgets.global()).then_some(BudgetScope::Global)
+    }
+
+    /// Tenants whose accounted bytes exceed their budget, each with its
+    /// bytes above the low watermark of that budget.
+    pub(crate) fn tenants_over_budget(&self) -> Vec<(TenantId, u64)> {
+        let Some(budgets) = self.budgets() else {
+            return Vec::new();
+        };
+        let low = budgets.tenant() / 100 * u64::from(self.config.watermarks().1);
+        let state = self.state.lock();
+        state
+            .tenants
+            .iter()
+            .filter(|(_, used)| used.total() > budgets.tenant())
+            .map(|(tenant, used)| (tenant.clone(), used.total() - low))
+            .collect()
+    }
+
     /// Accounted bytes above the high watermark, measured down to the low
     /// watermark; zero below the high watermark.
     pub(crate) fn excess(&self) -> u64 {
