@@ -880,3 +880,184 @@ async fn a_restore_over_the_memory_budget_is_refused_before_anything_is_written(
     assert_eq!(refused.code(), "memory_budget_exceeded");
     assert_eq!(graph_dirs(&dir), before);
 }
+
+fn state_version(stats: &Value) -> u64 {
+    stats["state_version"].as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_replace_restores_the_backup_after_every_seen_position() {
+    let dir = TempDir::new("replace");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "orders-1").await;
+    let before = state_version(&stats(&app, &id).await);
+    assert_eq!(before, 6);
+    let path = format!("/v1/graphs/{id}/replace");
+    let replaced = post(&app, &path, Some(json!({"backup_id": "orders-1"}))).await;
+    assert_eq!(replaced.status, StatusCode::OK, "{:?}", replaced.body);
+    assert_eq!(replaced.body["id"], id.as_str());
+    assert_eq!(replaced.body["name"], "orders");
+    assert_eq!(replaced.body["restore"]["backup_id"], "orders-1");
+    // E (4) shifted past the replaced graph's position (6).
+    assert_eq!(replaced.body["restore"]["end_position"], "11");
+    // The backup's content, at a state version after every one seen.
+    let after = stats(&app, &id).await;
+    assert_eq!(
+        (after["node_count"].clone(), after["edge_count"].clone()),
+        (json!(3), json!(1))
+    );
+    assert_eq!(state_version(&after), 11);
+    assert!(!connected(&app, &id, "2", "3").await);
+    assert_eq!(graph_ids(&app).await, std::slice::from_ref(&id));
+    let graphs = dir.data().join("graphs");
+    assert!(!graphs.join(format!("{id}.replace")).exists());
+    assert!(!graphs.join(format!("{id}.replaced")).exists());
+    // Writes continue from there, durably.
+    batch(&app, &id, json!([{"op": "add_node", "node": "9"}])).await;
+    assert_eq!(state_version(&stats(&app, &id).await), 12);
+    drop(app);
+    let app = server(&dir);
+    let restarted = stats(&app, &id).await;
+    assert_eq!(restarted["node_count"], 4);
+    assert_eq!(state_version(&restarted), 12);
+    // A backup of the replaced graph replaces it again.
+    let again = post(&app, &path, Some(json!({"backup_id": "orders-1"}))).await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.body);
+    assert_eq!(again.body["restore"]["end_position"], "17");
+}
+
+#[tokio::test]
+async fn a_replace_refuses_another_graphs_backup_and_leaves_the_graph_unchanged() {
+    let dir = TempDir::new("replace-refused");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "orders-1").await;
+    let other = durable_graph(&app).await;
+    let path = |id: &str| format!("/v1/graphs/{id}/replace");
+    let mismatch = post(&app, &path(&other), Some(json!({"backup_id": "orders-1"}))).await;
+    assert_eq!(mismatch.status, StatusCode::CONFLICT, "{:?}", mismatch.body);
+    assert_eq!(mismatch.code(), "backup_unsupported");
+    assert!(
+        mismatch.body["message"].as_str().unwrap().contains(&id),
+        "{:?}",
+        mismatch.body
+    );
+    let missing = post(&app, &path(&id), Some(json!({"backup_id": "nope"}))).await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    for body in [
+        None,
+        Some(json!({})),
+        Some(json!({"backup_id": "orders-1", "x": 1})),
+    ] {
+        let reply = post(&app, &path(&id), body).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            reply.body
+        );
+    }
+    let unknown = post(
+        &app,
+        &path("g_unknown"),
+        Some(json!({"backup_id": "orders-1"})),
+    )
+    .await;
+    assert_eq!(unknown.status, StatusCode::NOT_FOUND);
+    // A damaged backup is refused before the graph is touched.
+    let segments = dir.backups().join("orders-1").join("checkpoint");
+    let mut bytes = std::fs::read(&segments).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&segments, bytes).unwrap();
+    let corrupt = post(&app, &path(&id), Some(json!({"backup_id": "orders-1"}))).await;
+    assert_eq!(
+        corrupt.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        corrupt.body
+    );
+    assert_eq!(corrupt.code(), "backup_corrupt");
+    let unchanged = stats(&app, &id).await;
+    assert_eq!(unchanged["node_count"], 4);
+    assert_eq!(state_version(&unchanged), 6);
+    assert!(connected(&app, &id, "2", "3").await);
+    assert!(
+        !dir.data()
+            .join("graphs")
+            .join(format!("{id}.replace"))
+            .exists()
+    );
+    batch(&app, &id, json!([{"op": "add_node", "node": "9"}])).await;
+}
+
+#[tokio::test]
+async fn only_durable_graphs_are_replaced() {
+    let dir = TempDir::new("replace-kind");
+    let app = server(&dir);
+    let (_, _) = backed_up(&app, "orders-1").await;
+    let snapshot = post(&app, "/v1/graphs", Some(json!({"mode": "source_managed"})))
+        .await
+        .id();
+    let reply = post(
+        &app,
+        &format!("/v1/graphs/{snapshot}/replace"),
+        Some(json!({"backup_id": "orders-1"})),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+    assert_eq!(reply.code(), "backup_unsupported");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_admitted_during_a_replace_complete_before_it() {
+    let dir = TempDir::new("replace-writes");
+    let app = server(&dir);
+    let id = durable_graph(&app).await;
+    // Enough records that staging takes a while.
+    for chunk in 0..40 {
+        let operations: Vec<Value> = (0..25)
+            .map(|n| json!({"op": "add_node", "node": (100_000 + chunk * 25 + n).to_string()}))
+            .collect();
+        batch(&app, &id, Value::Array(operations)).await;
+    }
+    let backup = post(
+        &app,
+        &format!("/v1/graphs/{id}/backups"),
+        Some(json!({"backup_id": "big"})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+    let writer = {
+        let app = app.clone();
+        let id = id.clone();
+        tokio::spawn(async move {
+            for n in 0..200 {
+                batch(
+                    &app,
+                    &id,
+                    json!([{"op": "add_node", "node": (900_000 + n).to_string()}]),
+                )
+                .await;
+            }
+        })
+    };
+    let replaced = post(
+        &app,
+        &format!("/v1/graphs/{id}/replace"),
+        Some(json!({"backup_id": "big"})),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{:?}", replaced.body);
+    writer.await.unwrap();
+    // Whatever the interleaving: the replace's end position follows every
+    // write admitted before it, and later writes follow it.
+    let end: u64 = replaced.body["restore"]["end_position"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let after = stats(&app, &id).await;
+    let written_after = after["node_count"].as_u64().unwrap() - 1000;
+    assert_eq!(state_version(&after), end + written_after);
+    assert!(end > 1000);
+}

@@ -436,6 +436,10 @@ fn build_router_from_service(
             api::GraphRoute::Backups.as_str(),
             post(backup::create).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
+        .route(
+            api::GraphRoute::Replace.as_str(),
+            post(backup::replace).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
         .route(api::Route::Backups.as_str(), get(backup::list))
         .route(api::Route::Backup.as_str(), get(backup::get))
         .route(

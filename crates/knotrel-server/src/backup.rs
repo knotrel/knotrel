@@ -11,6 +11,8 @@
 //! - `POST /v1/backups/{backup_id}/restore` restores a backup into a new
 //!   catalogued graph, with a new `GraphId` by default or the original one
 //!   on request when the catalog does not hold it.
+//! - `POST /v1/graphs/{graph_id}/replace` replaces a durable graph's content
+//!   with a backup of the same graph, in place ([`replace`](mod@replace)).
 //!
 //! Every route needs the `graph-admin` role. The tenant comes from the
 //! principal, or from `?tenant=` with `tenant-admin` (ADR 0017). A backup
@@ -85,6 +87,9 @@ use crate::graphs::{
     not_found, scope_error, server_graph_limit, unavailable, window_full,
 };
 use crate::service::{GraphState, Service};
+
+mod replace;
+pub(crate) use replace::replace;
 
 /// Default number of backups in a `GET /v1/backups` page.
 const DEFAULT_LIMIT: usize = 100;
@@ -1009,10 +1014,7 @@ impl RestorePlan {
         let kind = backup_kind(record)
             .filter(|kind| kind.is_catalogued())
             .ok_or_else(|| unrestorable("the backup's graph kind cannot be restored".into()))?;
-        let residency = match record.residency.as_str() {
-            "bounded" => Residency::Bounded,
-            _ => Residency::Resident,
-        };
+        let residency = residency_of(record);
         let patch = RecordPatch {
             name: record.name.clone().map(Some),
             description: record.description.clone().map(Some),
@@ -1046,6 +1048,22 @@ impl RestorePlan {
 /// A restore refused for memory before anything was written.
 fn memory_refusal(refusal: crate::residency::MemoryRefusal) -> Refusal {
     refused(refusal.response())
+}
+
+/// The residency recorded for a backup's or catalogued graph's record.
+fn residency_of(record: &BackupGraphRecord) -> Residency {
+    match record.residency.as_str() {
+        "bounded" => Residency::Bounded,
+        _ => Residency::Resident,
+    }
+}
+
+/// The image limits of a graph's settings.
+fn image_limits(settings: crate::snapshot::GraphSettings) -> ImageLimits {
+    ImageLimits {
+        max_nodes: settings.limits.max_nodes.map(|limit| limit as u64),
+        max_edges: settings.limits.max_edges.map(|limit| limit as u64),
+    }
 }
 
 /// No identifier could be generated.
@@ -1262,32 +1280,30 @@ fn build(
     config: &ServerConfig,
     kind: GraphKind,
 ) -> Result<(RestoreReport, GraphState), Refusal> {
-    let limits = ImageLimits {
-        max_nodes: settings.limits.max_nodes.map(|limit| limit as u64),
-        max_edges: settings.limits.max_edges.map(|limit| limit as u64),
-    };
     graph.dirs.create().map_err(failed)?;
-    let report = materialize(dir, manifest, graph, &limits)?;
+    let report = materialize(dir, manifest, graph, &image_limits(settings), 0)?;
     let state = open_restored(graph, settings, config, kind)?;
     Ok((report, state))
 }
 
-/// Materializes `manifest`'s backup set `dir` into `graph`'s directories.
+/// Materializes `manifest`'s backup set `dir` into `graph`'s directories,
+/// a durable backup's positions shifted by `shift` (ADR 0021, decision 6).
 /// Blocking.
 fn materialize(
     dir: &Path,
     manifest: &BackupManifest,
     graph: &CataloguedGraph,
     limits: &ImageLimits,
+    shift: u64,
 ) -> Result<RestoreReport, Refusal> {
     let target = RestoreTarget {
         graph_id: graph.id.as_str(),
         tenant_id: graph.tenant.name(),
-        position_shift: 0,
+        position_shift: shift,
         generation: None,
     };
     if manifest.kind == BackupKind::Durable {
-        let base = checkpoint_base(manifest, 0).expect("a zero shift never overflows");
+        let base = checkpoint_base(manifest, shift).ok_or_else(replace::position_overflow)?;
         let options = LocalLogOptions::default();
         let log = LocalLogStore::create(&graph.dirs.wal, graph.id.as_str(), base, options)
             .map_err(failed)?;

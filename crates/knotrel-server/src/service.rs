@@ -971,6 +971,28 @@ impl GraphState {
         self.durable.is_some()
     }
 
+    /// The durable position of a durable graph: its state version. `None`
+    /// for any other graph.
+    pub(crate) fn durable_position(&self) -> Option<u64> {
+        self.durable.as_ref().map(|log| log.position().get())
+    }
+
+    /// Closes a durable graph's log and checkpoint stores before a replace
+    /// swaps its files (ADR 0021, decision 6). Call it under the exclusive
+    /// lock, and install another state before the lock is released.
+    /// Returns `false`, closing nothing, when a checkpoint is being
+    /// published (its ticket holds the stores open) or the log has failed.
+    pub(crate) fn close_durable(&mut self) -> bool {
+        let idle = self
+            .durable
+            .as_ref()
+            .is_some_and(|log| log.begin_checkpoint().is_some());
+        if idle {
+            self.durable = None;
+        }
+        idle
+    }
+
     /// The log and checkpoint stores of a durable graph, for a backup taken
     /// off-lock (ADR 0021): the backup reads them without the graph lock.
     /// `None` for any other graph.
