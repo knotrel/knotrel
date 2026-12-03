@@ -718,3 +718,141 @@ async fn a_snapshot_graph_restores_at_its_source_position_and_is_not_ready() {
     assert_eq!(restored_stats["sync_status"], "stale", "{restored_stats:?}");
     assert_eq!(restored_stats["source_position"], "pos-10");
 }
+
+#[tokio::test]
+async fn malformed_requests_are_refused_before_the_backup_directory() {
+    let dir = TempDir::new("malformed");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "m").await;
+    let create = format!("/v1/graphs/{id}/backups");
+    for (method, path) in [
+        ("POST", format!("{create}?other=1")),
+        ("POST", format!("{create}?tenant=acme")),
+        ("GET", "/v1/backups?other=1".to_owned()),
+        ("GET", "/v1/backups?tenant=acme".to_owned()),
+        ("GET", "/v1/backups?limit=x".to_owned()),
+        ("GET", "/v1/backups/m?other=1".to_owned()),
+        ("GET", "/v1/backups/m?tenant=acme".to_owned()),
+        ("POST", "/v1/backups/m/restore?other=1".to_owned()),
+        ("POST", "/v1/backups/m/restore?tenant=acme".to_owned()),
+    ] {
+        let reply = send(&app, method, &path, &[], None).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{method} {path}"
+        );
+    }
+    let body = post(
+        &app,
+        "/v1/backups/m/restore",
+        Some(json!({"keep_graph_id": 1})),
+    )
+    .await;
+    assert_eq!(body.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let long_key = "k".repeat(65);
+    let key = send(
+        &app,
+        "POST",
+        "/v1/backups/m/restore",
+        &[("idempotency-key", long_key.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(key.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(graph_ids(&app).await, [id]);
+}
+
+#[tokio::test]
+async fn listing_skips_what_is_not_a_backup_and_reports_a_lost_directory() {
+    let dir = TempDir::new("listing");
+    let app = server(&dir);
+    backed_up(&app, "l").await;
+    std::fs::write(dir.backups().join("notes.txt"), b"not a backup").unwrap();
+    std::fs::create_dir_all(dir.backups().join("partial")).unwrap();
+    let listed = get(&app, "/v1/backups").await;
+    assert_eq!(listed.body["backups"].as_array().unwrap().len(), 1);
+    std::fs::remove_dir_all(dir.backups()).unwrap();
+    let lost = get(&app, "/v1/backups").await;
+    assert_eq!(lost.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(lost.code(), "unavailable");
+}
+
+#[tokio::test]
+async fn a_deleted_restore_answers_its_retry_with_404() {
+    let dir = TempDir::new("restore-deleted");
+    let app = server(&dir);
+    backed_up(&app, "d").await;
+    let key = [("idempotency-key", "restore-d")];
+    let first = send(&app, "POST", "/v1/backups/d/restore", &key, None).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.body);
+    let path = format!("/v1/graphs/{}", first.id());
+    assert_eq!(
+        send(&app, "DELETE", &path, &[], None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let retry = send(&app, "POST", "/v1/backups/d/restore", &key, None).await;
+    assert_eq!(retry.status, StatusCode::NOT_FOUND);
+    assert_eq!(retry.code(), "graph_not_found");
+}
+
+#[tokio::test]
+async fn a_restore_respects_the_server_graph_limit() {
+    let dir = TempDir::new("restore-limit");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "full").await;
+    drop(app);
+    let app = router_with_config(
+        ServerConfig::default()
+            .with_max_graphs(1)
+            .unwrap()
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap(),
+    );
+    let refused = post(&app, "/v1/backups/full/restore", None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+    assert_eq!(refused.code(), "graph_quota_exceeded");
+    assert_eq!(graph_ids(&app).await, [id]);
+    assert_eq!(graph_dirs(&dir), 1, "the restored files are removed");
+}
+
+#[tokio::test]
+async fn a_backup_this_server_cannot_open_is_refused() {
+    let dir = TempDir::new("restore-settings");
+    let app = server(&dir);
+    let created = post(
+        &app,
+        "/v1/graphs",
+        Some(json!({"mode": "durable", "engine": "ett"})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let id = created.id();
+    batch(&app, &id, json!([{"op": "add_node", "node": "1"}])).await;
+    let backup = post(
+        &app,
+        &format!("/v1/graphs/{id}/backups"),
+        Some(json!({"backup_id": "ett"})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+    let deleted = send(&app, "DELETE", &format!("/v1/graphs/{id}"), &[], None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT);
+    drop(app);
+    // Topology lifecycle needs an engine that supports it; ett does not.
+    let app = router_with_config(
+        ServerConfig::default()
+            .with_topology_lifecycle(true)
+            .unwrap()
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap(),
+    );
+    let refused = post(&app, "/v1/backups/ett/restore", None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+    assert_eq!(refused.code(), "backup_unsupported");
+    assert_eq!(graph_dirs(&dir), 0);
+}

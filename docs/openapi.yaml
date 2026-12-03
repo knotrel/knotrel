@@ -2352,8 +2352,8 @@ paths:
           $ref: '#/components/responses/RateLimited'
         '503':
           description: |
-            `unavailable` (the copy failed; nothing was published and the partial set is removed),
-            `loading` (the graph is being restored at startup), draining (`shutting_down`) or
+            `unavailable` (the copy failed, nothing was published and the partial set is removed;
+            or the graph is still loading or has failed), draining (`shutting_down`) or
             `request_timeout`.
           content:
             application/json:
@@ -3745,8 +3745,7 @@ paths:
                 $ref: '#/components/schemas/ErrorOutcome'
         '409':
           description: |
-            `backups_disabled`, `persistence_unavailable` (no `KNOTREL_DATA_DIR`),
-            `backup_incomplete`, `backup_unsupported` (a graph kind or record that cannot be
+            `backups_disabled`, `backup_incomplete`, `backup_unsupported` (a graph kind or record that cannot be
             restored, or a limit exceeded), `backup_unsupported_version` (a file of a format
             version this server does not read), `graph_id_taken`, `graph_quota_exceeded`,
             `idempotency_window_full`.
