@@ -1,7 +1,8 @@
 # ADR 0023: growth reservation and reconciliation of accounted bytes
 
-Status: Proposed. It records the maintainer's decision of 2026-12-03 on Q1
-(cut-driven growth, option b) and on the initial defaults:
+Status: Accepted on 2026-12-03 (knotrel/knotrel#268). It records the
+maintainer's decision of 2026-12-03 on Q1 (cut-driven growth, option b) and
+on the initial defaults:
 [#159 comment](https://github.com/knotrel/knotrel/issues/159#issuecomment-7369660600).
 Issue: [#159](https://github.com/knotrel/knotrel/issues/159).
 Supersedes decision 5 of
