@@ -13,7 +13,7 @@
 //! - replay of one record on a [`ServiceGraph`] ([`replay`]), which compares
 //!   outcomes by kind, flags and error code, not by message text, so a later
 //!   release may reword a message without failing recovery;
-//! - the checkpoint image of a graph ([`checkpoint_image`]);
+//! - the checkpoint image of a graph ([`CheckpointCopy`]);
 //! - opening a graph's stores and recovering its state ([`open_dirs`]), and
 //!   creating the empty log of a new graph ([`prepare_dirs`]);
 //! - the hooks through which the catalog wiring opens catalogued durable
@@ -43,9 +43,9 @@ use knotrel_storage::{
     NodeRecord, SourceProgress,
 };
 
+use crate::ServerConfig;
 use crate::api::{ErrorCode, Operation, Outcome, WireNode};
 use crate::graph::{ServiceGraph, Topology};
-use crate::ServerConfig;
 use crate::service::GraphState;
 use crate::snapshot::GraphSettings;
 

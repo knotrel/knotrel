@@ -895,3 +895,36 @@ async fn a_checkpoint_of_another_authority_is_skipped() {
     let reason = &reopened.report.skipped_checkpoints[0].1;
     assert!(reason.contains("authority"), "{reason}");
 }
+
+#[test]
+fn the_catalog_hooks_create_and_open_durable_graphs_only() {
+    use knotrel_runtime::{
+        Authority, CataloguedGraph, DataLayout, GraphId, GraphKind, GraphRecord, Persistence,
+        Residency, TenantId,
+    };
+    let root = GraphDir::new("hooks");
+    let graph = |authority, persistence| {
+        CataloguedGraph::new(
+            &DataLayout::new(root.0.join("data")),
+            GraphId::parse("g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90").unwrap(),
+            TenantId::local_default(),
+            GraphKind::new(authority, persistence).unwrap(),
+            Residency::Resident,
+            GraphRecord::new(0).with_engine("compact-bfs").unwrap(),
+        )
+        .unwrap()
+    };
+    let config = crate::ServerConfig::default();
+    let durable = graph(Authority::Knotrel, Persistence::Wal);
+    let settings = crate::persistence::settings(&config, &durable).unwrap();
+    // No log yet: opening refuses.
+    assert!(crate::durable::open(&durable, &settings, &config).is_err());
+    crate::durable::prepare(&durable, &settings).unwrap();
+    let state = crate::durable::open(&durable, &settings, &config).unwrap();
+    assert!(state.is_durable());
+    drop(state);
+    // A second creation finds the log and refuses.
+    assert!(crate::durable::prepare(&durable, &settings).is_err());
+    let snapshot = graph(Authority::External, Persistence::Snapshot);
+    assert_eq!(crate::durable::prepare(&snapshot, &settings), Ok(()));
+}
