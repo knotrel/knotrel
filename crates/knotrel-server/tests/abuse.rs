@@ -992,12 +992,6 @@ async fn malformed_inputs_are_refused_without_effect_on_every_route() {
             (Some("application/json"), b"".to_vec()),
         ];
         for (content_type, payload) in structural {
-            // Known gap outside this package: `POST /v1/graphs` reads `[]` as
-            // an empty object (serde accepts a sequence for a struct whose
-            // members are all optional). Tracked separately.
-            if *path == "/v1/graphs" && payload == b"[]" {
-                continue;
-            }
             let shown = format!(
                 "{path} {content_type:?} {:?}",
                 String::from_utf8_lossy(&payload)
@@ -1028,6 +1022,55 @@ async fn malformed_inputs_are_refused_without_effect_on_every_route() {
     assert!(cases > 2_000, "{cases}");
     // Nothing was applied and the server is as ready as before.
     assert_eq!(state(&app).await, before);
+}
+
+/// `POST /v1/graphs` takes only a JSON object (#267): every member is
+/// optional, so an array, `null` or a scalar must not create a graph with the
+/// defaults. Each answers 422 `invalid_request` and the tenant's graph list is
+/// unchanged; `{}` still creates a graph.
+#[tokio::test]
+async fn a_graph_create_body_that_is_not_an_object_creates_nothing() {
+    let app = router_with_config(ServerConfig::default().with_authentication(gateway()));
+    let admin = who("admin", Some("acme"), "graph-admin,read");
+    async fn list(app: &Router, admin: &[(&str, &str)]) -> Value {
+        let reply = send(app, "GET", "/v1/graphs", admin, None).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        reply.json()
+    }
+    let seeded = send(&app, "POST", "/v1/graphs", &admin, Some(json!({}))).await;
+    assert_eq!(seeded.status, StatusCode::CREATED, "{}", seeded.body);
+    let before = list(&app, &admin).await;
+    for payload in [
+        "[]",
+        "[null]",
+        r#"["billing"]"#,
+        r#"[{"name":"billing"}]"#,
+        "null",
+        r#""billing""#,
+        "1",
+        "true",
+    ] {
+        let reply = send_raw(
+            &app,
+            "POST",
+            "/v1/graphs",
+            &admin,
+            Some("application/json"),
+            payload.as_bytes().to_vec(),
+        )
+        .await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{payload}: {}",
+            reply.body
+        );
+        assert_eq!(reply.json()["result"], "error", "{payload}: {}", reply.body);
+        assert_eq!(reply.code(), "invalid_request", "{payload}: {}", reply.body);
+        assert_eq!(list(&app, &admin).await, before, "{payload}");
+    }
+    let created = send(&app, "POST", "/v1/graphs", &admin, Some(json!({}))).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
 }
 
 // ---------------------------------------------------------------------------

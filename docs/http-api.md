@@ -2101,9 +2101,11 @@ is read and before it is validated; they never take an admission slot.
 
 ### Creating
 
-`POST /v1/graphs` with a JSON body whose members are all optional (`name`,
-`description`, `environment`, `metadata`, `engine`, `mode`; any other member is
-422) creates an empty graph. It does not wait for any graph job.
+`POST /v1/graphs` with a JSON object body whose members are all optional
+(`name`, `description`, `environment`, `metadata`, `engine`, `mode`; any other
+member is 422) creates an empty graph; `{}` takes every default. A body that is
+not a JSON object, such as `[]`, `null` or a string, is 422 `invalid_request`
+and creates nothing. It does not wait for any graph job.
 
 **Quotas.** Each tenant may own at most `KNOTREL_TENANT_MAX_GRAPHS` graphs
 (default 16; a graph being deleted counts until it is removed), else 409

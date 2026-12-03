@@ -1111,7 +1111,7 @@ export interface components {
       environment: string | null;
       metadata: components['schemas']['GraphMetadata'];
     };
-    /** @description Every member is optional; server-generated fields cannot be set. */
+    /** @description A JSON object (an array, `null` or a scalar is 422 `invalid_request`); every member is optional, so `{}` takes every default. Server-generated fields cannot be set. */
     GraphCreateRequest: {
       /** @description UTF-8 without control characters, at most 128 bytes. */
       name?: string;
@@ -2186,7 +2186,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description `invalid_request`: a field or metadata bound, a reserved `knotrel.` key, an unknown member, an unsupported engine or mode, a malformed `Idempotency-Key`, `limit` or `tenant` parameter; `invalid_cursor`: a malformed `after`; `idempotency_key_reused`: the key was used with a different body. Messages name the rule, never the value. */
+    /** @description `invalid_request`: a body that is not a JSON object (such as `[]` or `null`), a field or metadata bound, a reserved `knotrel.` key, an unknown member, an unsupported engine or mode, a malformed `Idempotency-Key`, `limit` or `tenant` parameter; `invalid_cursor`: a malformed `after`; `idempotency_key_reused`: the key was used with a different body. Messages name the rule, never the value. */
     GraphInvalid: {
       headers: {
         [name: string]: unknown;

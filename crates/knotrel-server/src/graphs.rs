@@ -123,8 +123,12 @@ impl Idempotency {
 }
 
 /// `POST /v1/graphs` body. Every field is optional; unknown fields are refused.
+///
+/// Only a JSON object is accepted. Every member is optional, so serde's
+/// derived visitor would also read a JSON array (`[]`, `[null]`) as a tuple of
+/// members; the `Deserialize` impl below asks for a map instead (#267).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub(crate) struct CreateBody {
     #[serde(default)]
     name: Option<String>,
@@ -138,6 +142,25 @@ pub(crate) struct CreateBody {
     engine: Option<String>,
     #[serde(default)]
     mode: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for CreateBody {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'de> serde::de::Visitor<'de> for Object {
+            type Value = CreateBody;
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<CreateBody, A::Error> {
+                CreateBody::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
 }
 
 /// Query parameters of the graph resource routes.
@@ -826,6 +849,42 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_body_reads_only_a_json_object() {
+        // An object reads every member and `{}` takes every default (#267).
+        let body: CreateBody =
+            serde_json::from_str(r#"{"name":"billing","metadata":{"team":"payments"}}"#).unwrap();
+        assert_eq!(body.name.as_deref(), Some("billing"));
+        assert_eq!(body.metadata["team"], "payments");
+        assert_eq!(
+            serde_json::from_str::<CreateBody>("{}").unwrap(),
+            CreateBody::default()
+        );
+        // Anything else names the expected shape; the object rules still hold.
+        for refused in [
+            "[]",
+            "[null]",
+            r#"["billing"]"#,
+            "null",
+            r#""billing""#,
+            "1",
+        ] {
+            let error = serde_json::from_str::<CreateBody>(refused).unwrap_err();
+            assert!(
+                error.to_string().contains("expected a JSON object"),
+                "{refused}: {error}"
+            );
+        }
+        let unknown = serde_json::from_str::<CreateBody>(r#"{"id":"g_1"}"#).unwrap_err();
+        assert!(unknown.to_string().contains("unknown field"), "{unknown}");
+        let duplicate =
+            serde_json::from_str::<CreateBody>(r#"{"name":"a","name":"b"}"#).unwrap_err();
+        assert!(
+            duplicate.to_string().contains("duplicate field"),
+            "{duplicate}"
+        );
+    }
 
     #[test]
     fn rfc3339_matches_known_instants() {
