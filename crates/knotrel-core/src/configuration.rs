@@ -1,6 +1,10 @@
 //! Explicit engine selection, independent of any transport or environment.
 
-use crate::{ForestGraph, Graph, GraphError, HdtGraph, NodeId, cluster_forest::ClusterForestGraph};
+use crate::{
+    BatchOp, ForestGraph, Graph, GraphError, GrowthBound, HdtGraph, NodeId,
+    cluster_forest::ClusterForestGraph,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Immutable cardinality ceilings for one graph instance.
 ///
@@ -268,6 +272,130 @@ impl ConnectivityGraph {
             Backend::EulerTour(_) => EngineConfig::EulerTour,
             Backend::Hdt(_) => EngineConfig::Hdt,
             Backend::ClusterForest(_) => EngineConfig::ClusterForest,
+        }
+    }
+
+    /// Estimated heap bytes of the containers this graph's engine owns
+    /// (ADR 0023): ID maps, adjacency or forest arenas, edge records,
+    /// incidence sets, the optional node index and, for `cluster-forest`,
+    /// the boxed engine and the search scratch it keeps between calls.
+    ///
+    /// Vectors count at their capacity, hash tables by their bucket count,
+    /// and B-tree sets by a bound derived from the standard library's node
+    /// layout. Allocator overhead, the inline size of this value,
+    /// per-thread query scratch and a caller's [`BfsWorkspace`](crate::BfsWorkspace)
+    /// are not counted. It is an estimate for memory budgets, not a
+    /// measurement of the process's memory, and values may change between
+    /// releases.
+    ///
+    /// O(1), except `hdt`: O(levels), at most `⌈log₂ V⌉ + 1`. No traversal.
+    ///
+    /// ```
+    /// use knotrel_core::{ConnectivityGraph, EngineConfig};
+    /// let mut graph = ConnectivityGraph::new(EngineConfig::CompactBfs);
+    /// let empty = graph.allocated_bytes();
+    /// graph.link(1, 2)?;
+    /// assert!(graph.allocated_bytes() > empty);
+    /// # Ok::<(), knotrel_core::GraphError>(())
+    /// ```
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        match &self.backend {
+            Backend::Compact(graph) => graph.allocated_bytes(),
+            Backend::EulerTour(graph) => graph.allocated_bytes(),
+            Backend::Hdt(graph) => graph.allocated_bytes(),
+            Backend::ClusterForest(graph) => graph
+                .allocated_bytes()
+                .saturating_add(size_of::<ClusterForestGraph>() as u64),
+        }
+    }
+
+    /// Upper bound of the growth of [`allocated_bytes`](Self::allocated_bytes)
+    /// that applying `ops` in order would cause (ADR 0023, decision 2),
+    /// computed without changing the graph.
+    ///
+    /// [`GrowthBound::bytes`] counts new nodes and edges, and any reallocation
+    /// they trigger at its peak, old and new buffers together.
+    /// [`GrowthBound::may_exceed`] is set when the batch can grow beyond it:
+    /// - `hdt`: any cut that may remove an edge, because a cut promotes edges
+    ///   to higher levels and links its replacement into every lower level;
+    /// - `cluster-forest`: any cut that may remove an edge (its repair
+    ///   re-attaches edges and splits or merges clusters), and any link,
+    ///   whose search scratch may outgrow its largest earlier size;
+    /// - any lifecycle operation ([`BatchOp::SetNodeActive`],
+    ///   [`BatchOp::SetEdgeEnabled`], [`BatchOp::RemoveNode`]), which this
+    ///   type does not support.
+    ///
+    /// A `compact-bfs` cut never grows the graph, and an `ett` cut adds at
+    /// most two free-list entries, which the bound covers. Operations that
+    /// turn out to be no-ops, such as a duplicate link, can only make the
+    /// bound larger than needed. O(ops) expected time.
+    ///
+    /// ```
+    /// use knotrel_core::{BatchOp, ConnectivityGraph, EngineConfig};
+    /// let mut graph = ConnectivityGraph::new(EngineConfig::Hdt);
+    /// graph.link(1, 2)?;
+    /// let link = graph.growth_bound(&[BatchOp::Link(2, 3)]);
+    /// assert!(link.bytes() > 0 && !link.may_exceed());
+    /// let cut = graph.growth_bound(&[BatchOp::Cut(1, 2)]);
+    /// assert!(cut.may_exceed());
+    /// # Ok::<(), knotrel_core::GraphError>(())
+    /// ```
+    #[must_use]
+    pub fn growth_bound<'a>(&self, ops: impl IntoIterator<Item = &'a BatchOp>) -> GrowthBound {
+        let mut batch = BatchShape::default();
+        for op in ops {
+            batch.record(self, op);
+        }
+        let mut bound = GrowthBound::NONE;
+        let new_nodes = batch.new_nodes.len();
+        match &self.backend {
+            Backend::Compact(graph) => {
+                bound.add(graph.growth(new_nodes, batch.pushes.iter().map(|(&n, &k)| (n, k))))
+            }
+            Backend::EulerTour(graph) => {
+                bound.add(graph.growth(new_nodes, batch.links, batch.cuts))
+            }
+            Backend::Hdt(graph) => {
+                bound.add(graph.growth(new_nodes, batch.links));
+                if batch.cuts > 0 {
+                    bound.open();
+                }
+            }
+            Backend::ClusterForest(graph) => {
+                bound.add(graph.growth(
+                    new_nodes,
+                    batch.links,
+                    batch.pushes.iter().map(|(&n, &k)| (n, k)),
+                ));
+                if batch.cuts > 0 || batch.links > 0 {
+                    bound.open();
+                }
+            }
+        }
+        if batch.lifecycle {
+            bound.open();
+        }
+        bound
+    }
+
+    /// Checks that the engine's running byte counters equal a full recount.
+    #[cfg(test)]
+    pub(crate) fn check_accounting(&self) {
+        match &self.backend {
+            Backend::Compact(graph) => graph.check_accounting(),
+            Backend::EulerTour(graph) => graph.check_accounting(),
+            Backend::Hdt(graph) => graph.check_accounting(),
+            Backend::ClusterForest(graph) => graph.check_accounting(),
+        }
+    }
+
+    pub(crate) fn contains_edge(&self, source: NodeId, target: NodeId) -> bool {
+        match &self.backend {
+            Backend::Compact(graph) => graph.contains_edge(source, target),
+            Backend::EulerTour(graph) => graph.contains_edge(source, target),
+            Backend::Hdt(graph) => graph.contains_edge(source, target),
+            Backend::ClusterForest(graph) => graph.contains_edge(source, target),
         }
     }
 
@@ -561,6 +689,77 @@ mod tests {
             other.release_isolated_storage(5);
             assert_eq!(other.adjacency_capacity(5), None);
             assert!(other.contains_node(5));
+        }
+    }
+}
+
+/// What a batch can add to a [`ConnectivityGraph`], as counted by
+/// [`ConnectivityGraph::growth_bound`].
+#[derive(Default)]
+pub(crate) struct BatchShape {
+    /// Nodes the batch can register.
+    pub(crate) new_nodes: FxHashSet<NodeId>,
+    /// Adjacency insertions per endpoint.
+    pub(crate) pushes: FxHashMap<NodeId, usize>,
+    /// Edge insertions.
+    pub(crate) links: usize,
+    /// Edge removals that may remove an edge.
+    pub(crate) cuts: usize,
+    /// Edges the batch may have removed so far, which a later link may insert
+    /// again.
+    removed: FxHashSet<(NodeId, NodeId)>,
+    /// Edges the batch may have inserted so far, which a later cut may
+    /// remove.
+    added: FxHashSet<(NodeId, NodeId)>,
+    /// A lifecycle operation was seen.
+    pub(crate) lifecycle: bool,
+}
+
+impl BatchShape {
+    fn key(a: NodeId, b: NodeId) -> (NodeId, NodeId) {
+        (a.min(b), a.max(b))
+    }
+
+    pub(crate) fn node(&mut self, graph: &ConnectivityGraph, node: NodeId) {
+        if !graph.contains_node(node) {
+            self.new_nodes.insert(node);
+        }
+    }
+
+    /// Counts an edge insertion unless the edge exists and the batch has not
+    /// removed it.
+    pub(crate) fn link(&mut self, graph: &ConnectivityGraph, a: NodeId, b: NodeId) {
+        if a == b || (graph.contains_edge(a, b) && !self.removed.contains(&Self::key(a, b))) {
+            return;
+        }
+        self.node(graph, a);
+        self.node(graph, b);
+        *self.pushes.entry(a).or_default() += 1;
+        *self.pushes.entry(b).or_default() += 1;
+        self.links += 1;
+        self.added.insert(Self::key(a, b));
+    }
+
+    /// Counts an edge removal unless it cannot remove an edge.
+    pub(crate) fn cut(&mut self, graph: &ConnectivityGraph, a: NodeId, b: NodeId) {
+        if a == b {
+            return;
+        }
+        let key = Self::key(a, b);
+        if graph.contains_edge(a, b) || self.added.contains(&key) {
+            self.cuts += 1;
+            self.removed.insert(key);
+        }
+    }
+
+    fn record(&mut self, graph: &ConnectivityGraph, op: &BatchOp) {
+        match *op {
+            BatchOp::AddNode(node) => self.node(graph, node),
+            BatchOp::Link(a, b) => self.link(graph, a, b),
+            BatchOp::Cut(a, b) => self.cut(graph, a, b),
+            BatchOp::SetNodeActive(..) | BatchOp::SetEdgeEnabled(..) | BatchOp::RemoveNode(_) => {
+                self.lifecycle = true;
+            }
         }
     }
 }

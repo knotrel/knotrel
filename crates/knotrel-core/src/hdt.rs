@@ -5,7 +5,12 @@
 //! separately. Each component of F_i has at most U / 2^i vertices, with U the
 //! next power of two of the current vertex count. Growing U only relaxes bounds.
 
-use crate::{GraphError, NodeId, hdt_forest::Forest, index::remove_incidence};
+use crate::{
+    GraphError, NodeId,
+    hdt_forest::Forest,
+    index::{insert_incidence, remove_incidence},
+    memory::{self, BTreeTally},
+};
 use rustc_hash::FxHashMap;
 use std::collections::{BTreeSet, hash_map::Entry};
 
@@ -99,8 +104,22 @@ struct Level {
     local_ids: FxHashMap<usize, usize>,
     global_ids: Vec<usize>,
     free_locals: Vec<usize>,
+    /// Estimated bytes of the tree and non-tree incidence sets.
+    tally: BTreeTally,
 }
 impl Level {
+    /// Estimated heap bytes of this level's containers. O(1).
+    fn allocated_bytes(&self) -> u64 {
+        self.forest
+            .allocated_bytes()
+            .saturating_add(memory::vec_bytes(&self.tree))
+            .saturating_add(memory::vec_bytes(&self.non_tree))
+            .saturating_add(memory::map_bytes(&self.local_ids))
+            .saturating_add(memory::vec_bytes(&self.global_ids))
+            .saturating_add(memory::vec_bytes(&self.free_locals))
+            .saturating_add(self.tally.bytes())
+    }
+
     fn local(&self, v: usize) -> Option<usize> {
         if self.dense {
             (v < self.tree.len()).then_some(v)
@@ -207,12 +226,13 @@ impl Level {
         } else {
             &mut self.non_tree
         };
+        let tally = &mut self.tally;
         if insert {
-            sets[local_a].insert(b);
-            sets[local_b].insert(a);
+            insert_incidence(&mut sets[local_a], b, tally);
+            insert_incidence(&mut sets[local_b], a, tally);
         } else {
-            remove_incidence(&mut sets[local_a], b);
-            remove_incidence(&mut sets[local_b], a);
+            remove_incidence(&mut sets[local_a], b, tally);
+            remove_incidence(&mut sets[local_b], a, tally);
         }
         self.refresh(local_a);
         self.refresh(local_b);
@@ -258,6 +278,17 @@ pub struct HdtGraph {
     pub(crate) edges: FxHashMap<Key, Edge>,
     levels: Vec<Level>,
     stats: HdtStats,
+    /// Capacity, in handle pairs, of the per-level arcs that spilled to the
+    /// heap (more than four levels).
+    arc_heap: usize,
+}
+
+/// Heap capacity, in handle pairs, of an edge's per-level arcs.
+fn arc_heap(arcs: &tinyvec::TinyVec<[Arcs; LEVEL_ARCS_INLINE_CAPACITY]>) -> usize {
+    match arcs {
+        tinyvec::TinyVec::Inline(_) => 0,
+        tinyvec::TinyVec::Heap(heap) => heap.capacity(),
+    }
 }
 
 impl HdtGraph {
@@ -350,6 +381,7 @@ impl HdtGraph {
         self.levels[edge.level].incidence(a, b, tree, false);
         if tree {
             self.stats.tree_cuts = self.stats.tree_cuts.saturating_add(1);
+            self.arc_heap -= arc_heap(&edge.arcs);
             for (i, arcs) in edge.arcs.into_iter().enumerate() {
                 let level = &mut self.levels[i];
                 level.forest.cut(arcs);
@@ -399,6 +431,8 @@ impl HdtGraph {
                     for level in &mut self.levels[..=i] {
                         arcs.push(level.link(v, w));
                     }
+                    // The edge was non-tree: its arcs were empty and inline.
+                    self.arc_heap += arc_heap(&arcs);
                     self.edges
                         .get_mut(&Self::key(v, w))
                         .expect("live replacement")
@@ -434,7 +468,9 @@ impl HdtGraph {
         debug_assert_eq!(edge.level, i);
         edge.level += 1;
         if let Some(arcs) = arcs {
+            let before = arc_heap(&edge.arcs);
             edge.arcs.push(arcs);
+            self.arc_heap += arc_heap(&edge.arcs) - before;
             self.stats.tree_promotions = self.stats.tree_promotions.saturating_add(1);
         } else {
             self.stats.non_tree_promotions = self.stats.non_tree_promotions.saturating_add(1);
@@ -479,6 +515,60 @@ impl HdtGraph {
     /// Sets every diagnostic counter to zero without altering graph state.
     pub fn reset_stats(&mut self) {
         self.stats = HdtStats::default();
+    }
+
+    /// Estimated heap bytes of the graph's containers (ADR 0023): the ID and
+    /// edge maps, the spilled per-level arcs, and every level's forest,
+    /// records and incidence sets. O(levels), at most `⌈log₂ V⌉ + 1`.
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let levels = self
+            .levels
+            .iter()
+            .map(Level::allocated_bytes)
+            .fold(0_u64, u64::saturating_add);
+        memory::map_bytes(&self.ids)
+            .saturating_add(memory::map_bytes(&self.edges))
+            .saturating_add(memory::vec_bytes(&self.levels))
+            .saturating_add(memory::bytes_of(self.arc_heap, size_of::<Arcs>()))
+            .saturating_add(levels)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_accounting(&self) {
+        let arcs: usize = self.edges.values().map(|edge| arc_heap(&edge.arcs)).sum();
+        assert_eq!(self.arc_heap, arcs);
+        for level in &self.levels {
+            assert_eq!(
+                level.tally,
+                BTreeTally::of(level.tree.iter().chain(&level.non_tree))
+            );
+        }
+    }
+
+    /// Upper bound of the growth of `new_nodes` registrations and `links`
+    /// edge insertions, which happen at level zero. Cuts are not bounded here:
+    /// their promotions and replacement links can grow any level.
+    pub(crate) fn growth(&self, new_nodes: usize, links: usize) -> u64 {
+        let base = match self.levels.first() {
+            Some(level) => level
+                .forest
+                .growth(new_nodes, links, 0)
+                .saturating_add(memory::vec_push_growth(&level.tree, new_nodes))
+                .saturating_add(memory::vec_push_growth(&level.non_tree, new_nodes)),
+            None if new_nodes == 0 => 0,
+            None => Level::default()
+                .forest
+                .growth(new_nodes, links, 0)
+                .saturating_add(
+                    memory::vec_growth(0, 0, new_nodes, size_of::<BTreeSet<usize>>())
+                        .saturating_mul(2),
+                )
+                .saturating_add(memory::vec_growth(0, 0, 1, size_of::<Level>())),
+        };
+        memory::map_growth(&self.ids, new_nodes)
+            .saturating_add(memory::map_growth(&self.edges, links))
+            .saturating_add(BTreeTally::insert_growth(links.saturating_mul(2)))
+            .saturating_add(base)
     }
 
     /// Collects structural storage accounting without changing graph state.

@@ -71,8 +71,10 @@
 //! 100,000 nodes this removes the growth, lowers peak and steady-state heap by
 //! about 5 MiB, and leaves construction unchanged.)
 
-use crate::{ConnectivityGraph, EngineConfig, GraphError, GraphLimits, NodeId};
-use rustc_hash::FxHashMap;
+use crate::{
+    BatchOp, ConnectivityGraph, EngineConfig, GraphError, GraphLimits, GrowthBound, NodeId, memory,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{error::Error, fmt};
 
 /// Minimum number of retired engine slots before a compaction is considered.
@@ -337,12 +339,14 @@ impl NodeRecord {
             .binary_search_by_key(&neighbor, |incidence| incidence.neighbor)
     }
 
-    /// Removes the incidence at `index`, shrinking a mostly empty vector.
-    fn remove_at(&mut self, index: usize) -> Incidence {
+    /// Removes the incidence at `index`, shrinking a mostly empty vector,
+    /// and lowers `capacity_sum` by the capacity given back.
+    fn remove_at(&mut self, index: usize, capacity_sum: &mut usize) -> Incidence {
         let removed = self.incident.remove(index);
         let capacity = self.incident.capacity();
         if capacity > MIN_SHRINK_CAPACITY && self.incident.len() * 4 < capacity {
             self.incident.shrink_to(self.incident.len() * 2);
+            *capacity_sum -= capacity - self.incident.capacity();
         }
         removed
     }
@@ -425,6 +429,9 @@ pub struct LifecycleGraph {
     /// The catalog's `capacity()` right after its last growth or rebuild;
     /// tombstones lower `capacity()` below it.
     catalog_full_capacity: usize,
+    /// Sum of the incident vectors' capacities, kept so that
+    /// [`Self::allocated_bytes`] reads in O(1).
+    incident_capacity: usize,
 }
 
 impl LifecycleGraph {
@@ -503,6 +510,7 @@ impl LifecycleGraph {
             enabled_edges: 0,
             effective_edges: 0,
             catalog_full_capacity: 0,
+            incident_capacity: 0,
         })
     }
 
@@ -756,6 +764,10 @@ impl LifecycleGraph {
         }
         let (engine_graph, effective_edges) = Self::build_engine(engine, &mut catalog, &order);
         let catalog_full_capacity = catalog.capacity();
+        let incident_capacity = catalog
+            .values()
+            .map(|record| record.incident.capacity())
+            .sum();
         Self {
             nodes: catalog,
             engine: engine_graph,
@@ -766,6 +778,7 @@ impl LifecycleGraph {
             enabled_edges: enabled_incidences / 2,
             effective_edges,
             catalog_full_capacity,
+            incident_capacity,
         }
     }
 
@@ -1014,9 +1027,11 @@ impl LifecycleGraph {
             let index = record
                 .position(neighbor)
                 .expect_err("edge is absent at both endpoints");
+            let before = record.incident.capacity();
             record
                 .incident
                 .insert(index, Incidence { neighbor, enabled });
+            self.incident_capacity += record.incident.capacity() - before;
         }
         self.registered_edges += 1;
         if enabled {
@@ -1068,12 +1083,12 @@ impl LifecycleGraph {
             .nodes
             .get_mut(&source)
             .expect("source is registered")
-            .remove_at(index);
+            .remove_at(index, &mut self.incident_capacity);
         let target_record = self.nodes.get_mut(&target).expect("target is registered");
         let reverse = target_record
             .position(source)
             .expect("incidence is symmetric");
-        target_record.remove_at(reverse);
+        target_record.remove_at(reverse, &mut self.incident_capacity);
         self.registered_edges -= 1;
         if removed.enabled {
             self.enabled_edges -= 1;
@@ -1204,6 +1219,7 @@ impl LifecycleGraph {
         let Some(record) = self.nodes.remove(&node) else {
             return false;
         };
+        self.incident_capacity -= record.incident.capacity();
         // Descending neighbor order. For `compact-bfs`, the only engine with
         // lifecycle support, whose adjacency vectors are sorted, this removes
         // from the end of the node's vector, so each removal shifts no elements
@@ -1216,7 +1232,7 @@ impl LifecycleGraph {
                 .expect("neighbor is registered");
             let neighbor_active = neighbor.active;
             let reverse = neighbor.position(node).expect("incidence is symmetric");
-            neighbor.remove_at(reverse);
+            neighbor.remove_at(reverse, &mut self.incident_capacity);
             self.registered_edges -= 1;
             if incidence.enabled {
                 self.enabled_edges -= 1;
@@ -1233,6 +1249,155 @@ impl LifecycleGraph {
         self.engine.release_isolated_storage(node);
         self.compact_if_needed();
         true
+    }
+
+    /// Estimated heap bytes of this graph's containers (ADR 0023): the
+    /// catalog map, the incident vectors at their capacity, and the inner
+    /// engine's [`ConnectivityGraph::allocated_bytes`]. The same estimate
+    /// rules and exclusions apply. O(1).
+    ///
+    /// ```
+    /// use knotrel_core::{EngineConfig, LifecycleGraph};
+    /// let mut graph = LifecycleGraph::new(EngineConfig::CompactBfs)?;
+    /// let empty = graph.allocated_bytes();
+    /// graph.link(1, 2)?;
+    /// assert!(graph.allocated_bytes() > empty);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        memory::map_bytes(&self.nodes)
+            .saturating_add(memory::bytes_of(
+                self.incident_capacity,
+                size_of::<Incidence>(),
+            ))
+            .saturating_add(self.engine.allocated_bytes())
+    }
+
+    /// Upper bound of the growth of [`allocated_bytes`](Self::allocated_bytes)
+    /// that applying `ops` in order would cause (ADR 0023, decision 2),
+    /// computed without changing the graph.
+    ///
+    /// Each operation is translated into its catalog changes and the engine
+    /// links and cuts it can cause, and the engine's part is bounded by
+    /// [`ConnectivityGraph::growth_bound`]. So with `cluster-forest`
+    /// [`GrowthBound::may_exceed`] is set by any operation that may cut an
+    /// engine edge (a cut, a node deactivation, an edge disablement, a node
+    /// removal) or link one. With `compact-bfs` the bound also covers the
+    /// temporary vector of a node deactivation and, when the batch's node
+    /// removals can trigger an engine compaction, the rebuilt engine while the
+    /// old one still exists. O(ops + degrees of the nodes they activate,
+    /// deactivate or remove) expected time.
+    ///
+    /// ```
+    /// use knotrel_core::{BatchOp, EngineConfig, LifecycleGraph};
+    /// let mut graph = LifecycleGraph::new(EngineConfig::CompactBfs)?;
+    /// graph.link(1, 2)?;
+    /// assert!(graph.growth_bound(&[BatchOp::Link(2, 3)]).bytes() > 0);
+    /// assert!(!graph.growth_bound(&[BatchOp::Cut(1, 2)]).may_grow());
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn growth_bound<'a>(&self, ops: impl IntoIterator<Item = &'a BatchOp>) -> GrowthBound {
+        let mut new_nodes: FxHashSet<NodeId> = FxHashSet::default();
+        let mut pushes: FxHashMap<NodeId, usize> = FxHashMap::default();
+        let mut engine_ops = Vec::new();
+        let mut removals = 0_usize;
+        let mut scratch = 0_u64;
+        let new_node =
+            |node: NodeId, new_nodes: &mut FxHashSet<NodeId>, engine_ops: &mut Vec<BatchOp>| {
+                if !self.nodes.contains_key(&node) && new_nodes.insert(node) {
+                    engine_ops.push(BatchOp::AddNode(node));
+                }
+            };
+        for op in ops {
+            match *op {
+                BatchOp::AddNode(node) => new_node(node, &mut new_nodes, &mut engine_ops),
+                BatchOp::Link(a, b) => {
+                    if a == b {
+                        continue;
+                    }
+                    new_node(a, &mut new_nodes, &mut engine_ops);
+                    new_node(b, &mut new_nodes, &mut engine_ops);
+                    *pushes.entry(a).or_default() += 1;
+                    *pushes.entry(b).or_default() += 1;
+                    engine_ops.push(BatchOp::Link(a, b));
+                }
+                BatchOp::Cut(a, b) | BatchOp::SetEdgeEnabled(a, b, false) => {
+                    engine_ops.push(BatchOp::Cut(a, b));
+                }
+                BatchOp::SetEdgeEnabled(a, b, true) => engine_ops.push(BatchOp::Link(a, b)),
+                BatchOp::SetNodeActive(node, active) => {
+                    let Some(record) = self.nodes.get(&node) else {
+                        continue;
+                    };
+                    if !active {
+                        scratch = scratch.max(memory::vec_growth(
+                            0,
+                            0,
+                            record.incident.len(),
+                            size_of::<NodeId>(),
+                        ));
+                    }
+                    for incidence in &record.incident {
+                        engine_ops.push(if active {
+                            BatchOp::Link(node, incidence.neighbor)
+                        } else {
+                            BatchOp::Cut(node, incidence.neighbor)
+                        });
+                    }
+                }
+                BatchOp::RemoveNode(node) => {
+                    let Some(record) = self.nodes.get(&node) else {
+                        continue;
+                    };
+                    removals += 1;
+                    for incidence in &record.incident {
+                        engine_ops.push(BatchOp::Cut(node, incidence.neighbor));
+                    }
+                }
+            }
+        }
+        let mut bound = self.engine.growth_bound(&engine_ops);
+        bound.add(memory::map_growth(&self.nodes, new_nodes.len()));
+        for (node, count) in pushes {
+            let (len, capacity) = self.nodes.get(&node).map_or((0, 0), |record| {
+                (record.incident.len(), record.incident.capacity())
+            });
+            bound.add(memory::vec_growth(
+                len,
+                capacity,
+                count,
+                size_of::<Incidence>(),
+            ));
+        }
+        bound.add(scratch);
+        // A compaction rebuilds the engine while the old one still exists.
+        let retired = self.engine.node_count() - self.nodes.len() + removals;
+        if removals > 0
+            && retired
+                > self
+                    .nodes
+                    .len()
+                    .saturating_sub(removals)
+                    .max(MIN_RETIRED_BEFORE_COMPACTION)
+        {
+            bound.add(self.engine.allocated_bytes());
+        }
+        bound
+    }
+
+    /// Checks that the running counters behind [`Self::allocated_bytes`]
+    /// equal a full recount.
+    #[cfg(test)]
+    pub(crate) fn check_accounting(&self) {
+        let capacity: usize = self
+            .nodes
+            .values()
+            .map(|record| record.incident.capacity())
+            .sum();
+        assert_eq!(self.incident_capacity, capacity);
+        self.engine.check_accounting();
     }
 
     /// Rebuilds the engine when retired slots exceed

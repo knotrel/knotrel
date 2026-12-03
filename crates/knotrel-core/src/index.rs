@@ -23,13 +23,32 @@ use std::{collections::BTreeSet, num::NonZeroUsize};
 /// again. O(log k) for a set of k keys, plus one deallocation when emptied.
 /// Returns whether the set is now empty.
 #[inline]
-pub(crate) fn remove_incidence(set: &mut BTreeSet<usize>, key: usize) -> bool {
+pub(crate) fn remove_incidence(
+    set: &mut BTreeSet<usize>,
+    key: usize,
+    tally: &mut crate::memory::BTreeTally,
+) -> bool {
+    let before = set.len();
     set.remove(&key);
     let empty = set.is_empty();
     if empty {
         *set = BTreeSet::new();
     }
+    tally.resize(before, set.len());
     empty
+}
+
+/// Inserts `key` into an incidence set, recording the set's new size in
+/// `tally`.
+#[inline]
+pub(crate) fn insert_incidence(
+    set: &mut BTreeSet<usize>,
+    key: usize,
+    tally: &mut crate::memory::BTreeTally,
+) {
+    let before = set.len();
+    set.insert(key);
+    tally.resize(before, set.len());
 }
 
 /// Optional arena index encoded as `index + 1`, reserving zero to denote absence.
@@ -171,6 +190,25 @@ impl<C: CandidateTracker> Default for GenericForest<C> {
 }
 
 impl<C: CandidateTracker> GenericForest<C> {
+    /// Heap bytes of the arena and its free list and vertex tokens. O(1).
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        crate::memory::vec_bytes(&self.tokens)
+            .saturating_add(crate::memory::vec_bytes(&self.free))
+            .saturating_add(crate::memory::vec_bytes(&self.vertex_tokens))
+    }
+
+    /// Upper bound of the growth of `vertices` new vertices, `links` tree
+    /// links and `cuts` tree cuts, ignoring free-list reuse.
+    pub(crate) fn growth(&self, vertices: usize, links: usize, cuts: usize) -> u64 {
+        use crate::memory::vec_push_growth;
+        vec_push_growth(
+            &self.tokens,
+            vertices.saturating_add(links.saturating_mul(2)),
+        )
+        .saturating_add(vec_push_growth(&self.vertex_tokens, vertices))
+        .saturating_add(vec_push_growth(&self.free, cuts.saturating_mul(2)))
+    }
+
     pub(crate) fn add_vertex(&mut self) {
         let vertex = self.vertex_tokens.len();
         let token = self.allocate(Some(vertex));

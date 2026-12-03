@@ -3425,3 +3425,60 @@ experimental knotrel_storage::wal::WindowEntry::position
 experimental knotrel_storage::wal::WindowEntry::request_digest
 experimental knotrel_storage::wal::retained_floor
 experimental knotrel_storage::wal::segment_deletable
+# knotrel-core memory accounting (Experimental, new in 1.4, ADR 0023, #159)
+experimental knotrel_core::BatchOp
+experimental knotrel_core::BatchOp::AddNode
+experimental knotrel_core::BatchOp::AddNode::0
+experimental knotrel_core::BatchOp::Cut
+experimental knotrel_core::BatchOp::Cut::0
+experimental knotrel_core::BatchOp::Cut::1
+experimental knotrel_core::BatchOp::Link
+experimental knotrel_core::BatchOp::Link::0
+experimental knotrel_core::BatchOp::Link::1
+experimental knotrel_core::BatchOp::RemoveNode
+experimental knotrel_core::BatchOp::RemoveNode::0
+experimental knotrel_core::BatchOp::SetEdgeEnabled
+experimental knotrel_core::BatchOp::SetEdgeEnabled::0
+experimental knotrel_core::BatchOp::SetEdgeEnabled::1
+experimental knotrel_core::BatchOp::SetEdgeEnabled::2
+experimental knotrel_core::BatchOp::SetNodeActive
+experimental knotrel_core::BatchOp::SetNodeActive::0
+experimental knotrel_core::BatchOp::SetNodeActive::1
+experimental knotrel_core::ConnectivityGraph::allocated_bytes
+experimental knotrel_core::ConnectivityGraph::growth_bound
+experimental knotrel_core::GrowthBound
+experimental knotrel_core::GrowthBound::NONE
+experimental knotrel_core::GrowthBound::bytes
+experimental knotrel_core::GrowthBound::may_exceed
+experimental knotrel_core::GrowthBound::may_grow
+experimental knotrel_core::LifecycleGraph::allocated_bytes
+experimental knotrel_core::LifecycleGraph::growth_bound
+experimental impl core::clone::Clone for knotrel_core::BatchOp
+experimental impl core::clone::Clone for knotrel_core::GrowthBound
+internal     impl core::clone::TrivialClone for knotrel_core::BatchOp
+internal     impl core::clone::TrivialClone for knotrel_core::GrowthBound
+experimental impl core::cmp::Eq for knotrel_core::BatchOp
+experimental impl core::cmp::Eq for knotrel_core::GrowthBound
+experimental impl core::cmp::PartialEq for knotrel_core::BatchOp
+experimental impl core::cmp::PartialEq for knotrel_core::GrowthBound
+experimental impl core::default::Default for knotrel_core::GrowthBound
+experimental impl core::fmt::Debug for knotrel_core::BatchOp
+experimental impl core::fmt::Debug for knotrel_core::GrowthBound
+experimental impl core::marker::Copy for knotrel_core::BatchOp
+experimental impl core::marker::Copy for knotrel_core::GrowthBound
+internal     impl core::marker::Freeze for knotrel_core::BatchOp
+internal     impl core::marker::Freeze for knotrel_core::GrowthBound
+experimental impl core::marker::Send for knotrel_core::BatchOp
+experimental impl core::marker::Send for knotrel_core::GrowthBound
+internal     impl core::marker::StructuralPartialEq for knotrel_core::BatchOp
+internal     impl core::marker::StructuralPartialEq for knotrel_core::GrowthBound
+experimental impl core::marker::Sync for knotrel_core::BatchOp
+experimental impl core::marker::Sync for knotrel_core::GrowthBound
+experimental impl core::marker::Unpin for knotrel_core::BatchOp
+experimental impl core::marker::Unpin for knotrel_core::GrowthBound
+internal     impl core::marker::UnsafeUnpin for knotrel_core::BatchOp
+internal     impl core::marker::UnsafeUnpin for knotrel_core::GrowthBound
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::BatchOp
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::GrowthBound
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_core::BatchOp
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_core::GrowthBound
