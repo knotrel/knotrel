@@ -14,6 +14,24 @@ use crate::wal::WalError;
 /// affects a graph or the data directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BackupError {
+    /// A file listed in the manifest has a format version this build does
+    /// not read ([`crate::formats`]); nothing is read from it.
+    UnsupportedFileVersion {
+        /// The file's path in the set.
+        path: String,
+        /// The version the manifest records for it.
+        found: u16,
+        /// The versions this build reads for that file, in words.
+        readable: String,
+    },
+    /// The set was written by a newer Knotrel release than this one, or by
+    /// a writer whose version is not a release version: a release restores
+    /// only the backups of the releases in its supported window (ADR 0021,
+    /// decision 7).
+    NewerWriter {
+        /// The writer version recorded in the manifest.
+        writer: String,
+    },
     /// The directory has no published `MANIFEST`: the backup was interrupted
     /// before its manifest was published, or the directory is not a backup
     /// set. An incomplete set is never a backup (ADR 0021, decision 1).
@@ -111,6 +129,20 @@ impl fmt::Display for BackupError {
             Self::UnsupportedVersion { found, supported } => write!(
                 f,
                 "backup manifest format version {found} is not supported (newest supported: {supported})"
+            ),
+            Self::UnsupportedFileVersion {
+                path,
+                found,
+                readable,
+            } => write!(
+                f,
+                "backup file {path} has format version {found}; this release reads {readable}"
+            ),
+            Self::NewerWriter { writer } => write!(
+                f,
+                "the backup was written by Knotrel {writer}; this release ({}) restores only \
+                 backups of the same or older releases",
+                env!("CARGO_PKG_VERSION")
             ),
             Self::InvalidManifest(reason) => write!(f, "invalid backup manifest: {reason}"),
             Self::InvalidBackupId => f.write_str("invalid backup ID"),

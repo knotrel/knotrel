@@ -435,6 +435,8 @@ pub enum WalError {
     },
     /// A segment was written with a format version this build cannot read.
     UnsupportedVersion {
+        /// The base position of the segment, which names its file.
+        segment: CommitPosition,
         /// The version found.
         found: u16,
     },
@@ -500,9 +502,12 @@ impl fmt::Display for WalError {
                 f,
                 "corrupt log segment {segment} at offset {offset}: {kind}"
             ),
-            Self::UnsupportedVersion { found } => {
-                write!(f, "unsupported log format version {found}")
-            }
+            Self::UnsupportedVersion { segment, found } => write!(
+                f,
+                "log segment {segment} has unsupported format version {found}; this release \
+                 reads {}",
+                crate::formats::Format::LogSegment.describe_readable()
+            ),
             Self::GraphMismatch { expected, found } => {
                 write!(
                     f,

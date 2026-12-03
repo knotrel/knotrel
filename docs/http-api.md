@@ -817,7 +817,7 @@ code, its status and where it comes from (the same table is in the
 | `backup_incomplete` | 409 | backups: the set has no manifest and is not a backup (experimental, new in 1.4) |
 | `backup_not_found` | 404 | backups: no backup with this ID visible to the caller's tenant (experimental, new in 1.4) |
 | `backup_unsupported` | 409 | backups: a graph kind that cannot be backed up or restored, or a set over a server limit (experimental, new in 1.4) |
-| `backup_unsupported_version` | 409 | backups: a file of a format version this server does not read (experimental, new in 1.4) |
+| `backup_unsupported_version` | 409 | backups: a backup written by a newer Knotrel release, or holding a file of a format version this server does not read (experimental, new in 1.4) |
 | `backups_disabled` | 409 | backup routes: no `KNOTREL_BACKUP_DIR` (experimental, new in 1.4) |
 | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
 | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
@@ -1837,8 +1837,11 @@ the backup resource with `records` copied and `duration_ms`.
 
 1. Every file is verified (presence, length, SHA-256, decoding, format
    versions) before anything is written. A damaged set answers 422
-   `backup_corrupt`, a set without a manifest 409 `backup_incomplete`, a file
-   of a newer format 409 `backup_unsupported_version`; nothing is created.
+   `backup_corrupt`, a set without a manifest 409 `backup_incomplete`, a set
+   written by a newer Knotrel release (a newer major or minor version) or
+   holding a file of a format version this server does not read 409
+   `backup_unsupported_version`; nothing is created. A server restores
+   backups of its own and older releases.
 2. The graph's files are written under its new identity.
 3. The graph is published in the catalog, the creation's durability point
    ([ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)),

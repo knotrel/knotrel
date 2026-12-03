@@ -339,6 +339,45 @@ files outside the API compatibility rules above: a reader refuses a version it
 does not know. Which versions a release reads, when it may write a newer one
 and how an operator rolls back are decided in
 [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md); the
-supported version matrix is added here with its implementation. Performance
+supported version matrix is in section 7.1. Performance
 is not part of compatibility; it is reported per release in
 [performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md).
+
+### 7.1 Storage format versions
+
+Each file starts with a magic number and a format version. A release reads
+the versions listed for it below and refuses every other version; it never
+rewrites a file to upgrade it.
+
+| Format | Files | 1.3 writes / reads | 1.4 writes / reads |
+| --- | --- | --- | --- |
+| Snapshot | `snapshot-<sequence>.knrs` of a snapshot store | 1 / 1 | 1 / 1 |
+| Checkpoint | `snapshot-<sequence>.knrs` of a durable graph | — | 2 / 2 |
+| Log segment | `graphs/<graph_id>/wal/segment-<base>.knrw` | — | 1 / 1 |
+| Catalog | `catalog-<sequence>.knrc` | — | 1 / 1 |
+| Backup manifest | `<backup_id>/MANIFEST` | — | 1 / 1 |
+
+The same table, for the running build, is
+[`knotrel_storage::formats`](https://docs.rs/knotrel-storage/latest/knotrel_storage/formats/).
+
+- **Upgrading from 1.3 to 1.4** rewrites nothing: 1.4 writes the snapshot
+  format 1.3 wrote, and the other formats are new. A 1.3 data directory and
+  snapshot directory open as they are.
+- **A file of a version a release does not read stops startup** with an
+  error naming the data directory or the graph and file, the version found
+  and the versions the release reads, for example `cannot reopen catalogued
+  graph g_…: cannot open the log of graph g_…: log segment 0 has unsupported
+  format version 2; this release reads version 1`. A newer checkpoint is never
+  skipped in favour of an older one. A snapshot graph's newer snapshot is
+  logged and the graph is rebuilt by its feeder, as for any unusable
+  snapshot.
+- **Backups.** A release restores backups written by itself and by older
+  releases (same or lower major and minor version) whose files it reads. A
+  backup written by a newer release, or listing a file of a version the
+  release does not read, is refused from its manifest with 409
+  `backup_unsupported_version` before any file is read or written.
+- **Rolling back** after a future release writes a newer format means
+  restoring, with the older release, a backup taken before the upgrade
+  (ADR 0021, decision 7). A snapshot directory written by 1.4 still opens
+  with 1.3; a 1.4 data directory (`KNOTREL_DATA_DIR`) is new in 1.4 and 1.3
+  does not open it.

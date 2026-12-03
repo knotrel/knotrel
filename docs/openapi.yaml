@@ -3746,8 +3746,8 @@ paths:
         '409':
           description: |
             `backups_disabled`, `backup_incomplete`, `backup_unsupported` (a graph kind or record that cannot be
-            restored, or a limit exceeded), `backup_unsupported_version` (a file of a format
-            version this server does not read), `graph_id_taken`, `graph_quota_exceeded`,
+            restored, or a limit exceeded), `backup_unsupported_version` (written by a newer
+            release, or a file of a format version this server does not read), `graph_id_taken`, `graph_quota_exceeded`,
             `idempotency_window_full`.
           content:
             application/json:
@@ -4633,7 +4633,7 @@ components:
         | `backup_incomplete` | 409 | backups: the set has no manifest and is not a backup (experimental, new in 1.4) |
         | `backup_not_found` | 404 | backups: no backup with this ID visible to the caller's tenant (experimental, new in 1.4) |
         | `backup_unsupported` | 409 | backups: a graph kind that cannot be backed up or restored, or a set over a server limit (experimental, new in 1.4) |
-        | `backup_unsupported_version` | 409 | backups: a file of a format version this server does not read (experimental, new in 1.4) |
+        | `backup_unsupported_version` | 409 | backups: a backup written by a newer Knotrel release, or holding a file of a format version this server does not read (experimental, new in 1.4) |
         | `backups_disabled` | 409 | backup routes: no `KNOTREL_BACKUP_DIR` (experimental, new in 1.4) |
         | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
         | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |

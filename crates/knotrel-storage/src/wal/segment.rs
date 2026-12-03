@@ -208,8 +208,11 @@ impl<R: Read> SegmentReader<R> {
             return Err(self.corrupt(0, CorruptKind::HeaderChecksum));
         }
         let version = u16::from_le_bytes([fixed[8], fixed[9]]);
-        if version != SEGMENT_FORMAT_VERSION {
-            return Err(WalError::UnsupportedVersion { found: version });
+        if !crate::formats::Format::LogSegment.reads(version) {
+            return Err(WalError::UnsupportedVersion {
+                segment: self.segment,
+                found: version,
+            });
         }
         if u16::from_le_bytes([fixed[10], fixed[11]]) != 0 {
             return Err(self.corrupt(0, CorruptKind::UnknownFlags));
@@ -480,9 +483,16 @@ mod tests {
         };
         let mut newer = good.clone();
         newer[8] = 2;
-        assert_eq!(
-            check(&reseal(newer), "g"),
-            Err(WalError::UnsupportedVersion { found: 2 })
+        let refused = check(&reseal(newer), "g").unwrap_err();
+        assert!(
+            matches!(refused, WalError::UnsupportedVersion { found: 2, .. }),
+            "{refused:?}"
+        );
+        assert!(
+            refused
+                .to_string()
+                .ends_with("this release reads version 1"),
+            "{refused}"
         );
         let mut flagged = good.clone();
         flagged[10] = 1;

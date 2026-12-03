@@ -453,6 +453,12 @@ impl CheckpointStore for LocalStore {
                 }),
                 Ok((_, None)) => {}
                 Err(StoreError::Io { op, kind }) => return Err(StoreError::Io { op, kind }),
+                // A checkpoint of a newer format is never skipped: recovery
+                // would replay from an older one, or fail on removed
+                // segments, instead of saying why (ADR 0021, decision 7).
+                Err(StoreError::UnsupportedVersion { found }) => {
+                    return Err(StoreError::UnsupportedVersion { found });
+                }
                 // Unpublished or invalid: ignored (section 2.3).
                 Err(_) => {}
             }

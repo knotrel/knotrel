@@ -517,7 +517,7 @@ impl BackupManifest {
             return Err(BackupError::corrupt("header checksum mismatch"));
         }
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != MANIFEST_FORMAT_VERSION {
+        if !crate::formats::Format::BackupManifest.reads(version) {
             return Err(BackupError::UnsupportedVersion {
                 found: version,
                 supported: MANIFEST_FORMAT_VERSION,

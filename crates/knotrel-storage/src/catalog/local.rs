@@ -161,7 +161,7 @@ pub fn decode_catalog(bytes: &[u8], max_graphs: u64) -> Result<Catalog, CatalogE
         return Err(corrupt(CorruptKind::HeaderChecksum));
     }
     let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-    if version != CATALOG_FORMAT_VERSION {
+    if !crate::formats::Format::Catalog.reads(version) {
         return Err(CatalogError::UnsupportedVersion { found: version });
     }
     if u16::from_le_bytes([bytes[10], bytes[11]]) != 0 {

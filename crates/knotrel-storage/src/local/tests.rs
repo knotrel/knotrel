@@ -300,6 +300,29 @@ mod checkpoints {
     }
 
     #[test]
+    fn a_checkpoint_of_a_newer_format_stops_the_listing() {
+        let dir = TestDir::new();
+        let store = LocalStore::open(&dir.0, LocalStoreOptions::default()).unwrap();
+        let published = store
+            .publish_checkpoint(&state(4), &mut checkpoint_image("g", 4).source())
+            .unwrap();
+        let path = store.path(published.snapshot.id.get());
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[8..10].copy_from_slice(&3_u16.to_le_bytes());
+        let crc = crate::crc::crc32c(&bytes[..12]);
+        bytes[12..16].copy_from_slice(&crc.to_le_bytes());
+        fs::write(&path, &bytes).unwrap();
+        let refused = store.checkpoints().unwrap_err();
+        assert_eq!(refused, StoreError::UnsupportedVersion { found: 3 });
+        assert!(
+            refused
+                .to_string()
+                .ends_with("this release reads snapshot version 1 and checkpoint version 2"),
+            "{refused}"
+        );
+    }
+
+    #[test]
     fn checkpoints_round_trip_and_snapshots_stay_readable() {
         let dir = TestDir::new();
         let store = LocalStore::open(&dir.0, LocalStoreOptions::default()).unwrap();

@@ -2328,6 +2328,12 @@ experimental knotrel_storage::backup::BackupError::MissingFile::path
 experimental knotrel_storage::backup::BackupError::UnsupportedVersion
 experimental knotrel_storage::backup::BackupError::UnsupportedVersion::found
 experimental knotrel_storage::backup::BackupError::UnsupportedVersion::supported
+experimental knotrel_storage::backup::BackupError::UnsupportedFileVersion
+experimental knotrel_storage::backup::BackupError::UnsupportedFileVersion::found
+experimental knotrel_storage::backup::BackupError::UnsupportedFileVersion::path
+experimental knotrel_storage::backup::BackupError::UnsupportedFileVersion::readable
+experimental knotrel_storage::backup::BackupError::NewerWriter
+experimental knotrel_storage::backup::BackupError::NewerWriter::writer
 experimental impl core::clone::Clone for knotrel_storage::backup::BackupError
 experimental impl core::cmp::Eq for knotrel_storage::backup::BackupError
 experimental impl core::cmp::PartialEq for knotrel_storage::backup::BackupError
@@ -2645,6 +2651,36 @@ experimental knotrel_storage::backup::materialize_durable_backup
 experimental knotrel_storage::backup::materialize_snapshot_backup
 experimental knotrel_storage::decode
 experimental knotrel_storage::encode
+experimental knotrel_storage::formats
+experimental knotrel_storage::formats::Format
+experimental knotrel_storage::formats::Format::ALL
+experimental knotrel_storage::formats::Format::BackupManifest
+experimental knotrel_storage::formats::Format::Catalog
+experimental knotrel_storage::formats::Format::Checkpoint
+experimental knotrel_storage::formats::Format::LogSegment
+experimental knotrel_storage::formats::Format::Snapshot
+experimental knotrel_storage::formats::Format::describe_readable
+experimental knotrel_storage::formats::Format::name
+experimental knotrel_storage::formats::Format::readable
+experimental knotrel_storage::formats::Format::reads
+experimental knotrel_storage::formats::Format::written
+experimental impl core::clone::Clone for knotrel_storage::formats::Format
+internal     impl core::clone::TrivialClone for knotrel_storage::formats::Format
+experimental impl core::cmp::Eq for knotrel_storage::formats::Format
+experimental impl core::cmp::PartialEq for knotrel_storage::formats::Format
+experimental impl core::fmt::Debug for knotrel_storage::formats::Format
+experimental impl core::fmt::Display for knotrel_storage::formats::Format
+experimental impl core::hash::Hash for knotrel_storage::formats::Format
+experimental impl core::marker::Copy for knotrel_storage::formats::Format
+internal     impl core::marker::Freeze for knotrel_storage::formats::Format
+experimental impl core::marker::Send for knotrel_storage::formats::Format
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::formats::Format
+experimental impl core::marker::Sync for knotrel_storage::formats::Format
+experimental impl core::marker::Unpin for knotrel_storage::formats::Format
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::formats::Format
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::formats::Format
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::formats::Format
+experimental knotrel_storage::formats::restores_backups_of
 experimental knotrel_storage::sha256
 experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Reservation
 experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Reservation
@@ -3499,6 +3535,7 @@ experimental knotrel_storage::wal::WalError::RecordTooLarge::limit
 experimental knotrel_storage::wal::WalError::UnknownHold
 experimental knotrel_storage::wal::WalError::UnsupportedVersion
 experimental knotrel_storage::wal::WalError::UnsupportedVersion::found
+experimental knotrel_storage::wal::WalError::UnsupportedVersion::segment
 experimental knotrel_storage::wal::WindowEntry
 experimental knotrel_storage::wal::WindowEntry::key
 experimental knotrel_storage::wal::WindowEntry::outcomes

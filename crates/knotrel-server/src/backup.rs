@@ -411,6 +411,8 @@ pub(crate) fn backup_error(error: &BackupError) -> Refusal {
             (StatusCode::UNPROCESSABLE_ENTITY, ErrorCode::BackupCorrupt)
         }
         BackupError::UnsupportedVersion { .. }
+        | BackupError::UnsupportedFileVersion { .. }
+        | BackupError::NewerWriter { .. }
         | BackupError::Store(StoreError::UnsupportedVersion { .. }) => {
             (StatusCode::CONFLICT, ErrorCode::BackupUnsupportedVersion)
         }
@@ -1389,6 +1391,22 @@ mod tests {
             ),
             (
                 BackupError::Store(StoreError::UnsupportedVersion { found: 9 }),
+                StatusCode::CONFLICT,
+                Outcome::Refused,
+            ),
+            (
+                BackupError::UnsupportedFileVersion {
+                    path: path(),
+                    found: 9,
+                    readable: "version 1".into(),
+                },
+                StatusCode::CONFLICT,
+                Outcome::Refused,
+            ),
+            (
+                BackupError::NewerWriter {
+                    writer: "99.0.0".into(),
+                },
                 StatusCode::CONFLICT,
                 Outcome::Refused,
             ),
