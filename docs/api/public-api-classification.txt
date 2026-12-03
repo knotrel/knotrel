@@ -3530,6 +3530,8 @@ experimental knotrel_runtime::GraphKind::is_catalogued
 experimental knotrel_runtime::GraphKind::mode
 experimental knotrel_runtime::GraphKind::new
 experimental knotrel_runtime::GraphKind::persistence
+experimental knotrel_runtime::GraphRecord::persistence
+experimental knotrel_runtime::GraphRecord::with_persistence
 experimental knotrel_runtime::GraphRecord::with_revision
 experimental knotrel_runtime::KindError
 experimental knotrel_runtime::Persistence

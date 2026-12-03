@@ -672,10 +672,12 @@ pub fn knotrel_runtime::GraphRecord::metadata(&self) -> &alloc::collections::btr
 pub fn knotrel_runtime::GraphRecord::mode(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::GraphRecord::name(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::GraphRecord::new(created_at: u64) -> Self
+pub fn knotrel_runtime::GraphRecord::persistence(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::GraphRecord::revision(&self) -> u64
 pub fn knotrel_runtime::GraphRecord::with_engine(self, engine: impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, knotrel_runtime::RecordError>
 pub fn knotrel_runtime::GraphRecord::with_mode(self, mode: impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, knotrel_runtime::RecordError>
 pub fn knotrel_runtime::GraphRecord::with_patch(self, patch: &knotrel_runtime::RecordPatch) -> core::result::Result<Self, knotrel_runtime::RecordError>
+pub fn knotrel_runtime::GraphRecord::with_persistence(self, persistence: impl core::convert::Into<alloc::string::String>) -> core::result::Result<Self, knotrel_runtime::RecordError>
 pub fn knotrel_runtime::GraphRecord::with_revision(self, revision: core::num::nonzero::NonZeroU64) -> Self
 #[non_exhaustive] pub enum knotrel_runtime::GraphStatus
 impl core::clone::Clone for knotrel_runtime::GraphStatus

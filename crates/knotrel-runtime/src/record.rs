@@ -60,6 +60,7 @@ pub struct GraphRecord {
     revision: u64,
     engine: Option<String>,
     mode: Option<String>,
+    persistence: Option<String>,
     name: Option<String>,
     description: Option<String>,
     environment: Option<String>,
@@ -94,6 +95,7 @@ impl GraphRecord {
             revision: 1,
             engine: None,
             mode: None,
+            persistence: None,
             name: None,
             description: None,
             environment: None,
@@ -134,6 +136,17 @@ impl GraphRecord {
     pub fn with_revision(mut self, revision: std::num::NonZeroU64) -> Self {
         self.revision = revision.get();
         self
+    }
+
+    /// Sets the persistence token (`[a-z0-9_-]`, 1–32 bytes): `none`,
+    /// `snapshot` or `wal`. Unset means `none`.
+    ///
+    /// # Errors
+    ///
+    /// [`RecordError::Token`] if the token breaks that grammar.
+    pub fn with_persistence(mut self, persistence: impl Into<String>) -> Result<Self, RecordError> {
+        self.persistence = Some(token(persistence.into())?);
+        Ok(self)
     }
 
     /// Applies `patch` as the record's initial descriptive fields, keeping
@@ -185,6 +198,11 @@ impl GraphRecord {
     /// The resolved mode token, if recorded.
     pub fn mode(&self) -> Option<&str> {
         self.mode.as_deref()
+    }
+
+    /// The persistence token, if recorded.
+    pub fn persistence(&self) -> Option<&str> {
+        self.persistence.as_deref()
     }
 
     /// The name, if set.

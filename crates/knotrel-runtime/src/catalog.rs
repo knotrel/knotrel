@@ -350,7 +350,7 @@ pub struct CataloguedGraph {
     /// Whether the graph may be unloaded while inactive (ADR 0020).
     pub residency: Residency,
     /// The descriptive record, at its recorded revision. Its mode token is
-    /// [`GraphKind::mode`].
+    /// [`GraphKind::mode`] and its persistence token is the kind's.
     pub record: GraphRecord,
     /// The graph's directories.
     pub dirs: GraphDirs,
@@ -358,7 +358,8 @@ pub struct CataloguedGraph {
 
 impl CataloguedGraph {
     /// Describes a new persisted graph `id` of `tenant` in the data
-    /// directory `layout`. The record's mode is set to [`GraphKind::mode`].
+    /// directory `layout`. The record's mode and persistence tokens are set
+    /// from `kind`.
     ///
     /// # Errors
     ///
@@ -374,7 +375,10 @@ impl CataloguedGraph {
         if !kind.is_catalogued() {
             return Err(KindError);
         }
-        let record = record.with_mode(kind.mode()).map_err(|_| KindError)?;
+        let record = record
+            .with_mode(kind.mode())
+            .and_then(|record| record.with_persistence(kind.persistence().as_str()))
+            .map_err(|_| KindError)?;
         Ok(Self {
             dirs: layout.graph(&id),
             id,
@@ -437,6 +441,7 @@ impl CataloguedGraph {
         let record = GraphRecord::new(entry.created_at_ms / 1000)
             .with_engine(entry.engine.clone())
             .and_then(|record| record.with_mode(kind.mode()))
+            .and_then(|record| record.with_persistence(kind.persistence().as_str()))
             .and_then(|record| record.with_patch(&patch))
             .map_err(|e| format!("record: {e}"))?
             .with_revision(revision);

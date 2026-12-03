@@ -150,6 +150,7 @@ fn a_created_graph_survives_a_restart_with_its_record() {
     assert_eq!(reopened.record.name(), Some("billing"));
     assert_eq!(reopened.record.description(), Some("ledger"));
     assert_eq!(reopened.record.mode(), Some("source_managed"));
+    assert_eq!(reopened.record.persistence(), Some("snapshot"));
     assert_eq!(reopened.record.created_at(), 1_764_000_000);
     assert!(catalog.contains(&graph.id));
 
