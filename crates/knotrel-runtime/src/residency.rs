@@ -36,6 +36,9 @@
 //! Concurrent jobs for an unloaded graph share one load (a *flight*): the
 //! first one moves `UNLOADED → LOADING` under the graph's flight lock and
 //! loads; the others wait for the flight's result until their deadline.
+//! The leader waits for room until the latest deadline of the jobs in the
+//! flight, so a leader whose request timed out does not end the load for
+//! the others, and the load itself is never cancelled by a timeout.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -372,13 +375,41 @@ impl<S> ResidencyCore<S> {
 }
 
 /// One shared load of one graph.
-#[derive(Default)]
+///
+/// The leader waits for room until the latest deadline of the jobs that
+/// joined the flight, not only its own: a job whose request timed out does
+/// not end the load for jobs that are still waiting (#159, acceptance
+/// criterion for on-demand loading). Each job still stops waiting at its own
+/// deadline.
 pub(crate) struct Flight {
     result: Mutex<Option<Result<(), ResidencyError>>>,
     done: Condvar,
+    /// The latest deadline of the jobs that joined, the leader included.
+    deadline: Mutex<Instant>,
 }
 
 impl Flight {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            result: Mutex::new(None),
+            done: Condvar::new(),
+            deadline: Mutex::new(deadline),
+        }
+    }
+
+    /// Extends the flight's deadline to `deadline` if it is later.
+    fn join(&self, deadline: Instant) {
+        let mut latest = self.deadline.lock();
+        if deadline > *latest {
+            *latest = deadline;
+        }
+    }
+
+    /// The latest deadline of the jobs that joined.
+    fn deadline(&self) -> Instant {
+        *self.deadline.lock()
+    }
+
     fn complete(&self, result: Result<(), ResidencyError>) {
         *self.result.lock() = Some(result);
         self.done.notify_all();
@@ -448,19 +479,22 @@ impl<S> GraphCell<S> {
                         match self.residency_state.load(Ordering::SeqCst) {
                             UNLOADED => {
                                 self.residency_state.store(LOADING, Ordering::SeqCst);
-                                let flight = Arc::new(Flight::default());
+                                let flight = Arc::new(Flight::new(deadline));
                                 *slot = Some(Arc::clone(&flight));
                                 (flight, true)
                             }
                             LOADING => match slot.as_ref() {
-                                Some(flight) => (Arc::clone(flight), false),
+                                Some(flight) => {
+                                    flight.join(deadline);
+                                    (Arc::clone(flight), false)
+                                }
                                 None => continue,
                             },
                             _ => continue,
                         }
                     };
                     if leader {
-                        let result = self.run_load(deadline);
+                        let result = self.run_load(&flight);
                         flight.complete(result.clone());
                         return result;
                     }
@@ -473,8 +507,8 @@ impl<S> GraphCell<S> {
     /// The leader's load: estimate, admission against the budgets, load,
     /// install. Leaves the state `RESIDENT` on success and `UNLOADED`
     /// otherwise, and clears the flight before returning.
-    fn run_load(&self, deadline: Instant) -> Result<(), ResidencyError> {
-        let result = self.load_and_install(deadline);
+    fn run_load(&self, flight: &Flight) -> Result<(), ResidencyError> {
+        let result = self.load_and_install(flight);
         let mut slot = self.flight.lock();
         if result.is_err() {
             self.residency_state.store(UNLOADED, Ordering::SeqCst);
@@ -491,7 +525,7 @@ impl<S> GraphCell<S> {
         result
     }
 
-    fn load_and_install(&self, deadline: Instant) -> Result<(), ResidencyError> {
+    fn load_and_install(&self, flight: &Flight) -> Result<(), ResidencyError> {
         let core = self
             .residency_core
             .as_ref()
@@ -502,7 +536,7 @@ impl<S> GraphCell<S> {
             .load_estimate(&key)
             .map_err(ResidencyError::LoadFailed)?
             .saturating_add(core.ledger.config.graph_overhead());
-        let (reservation, slot) = self.admit_load(core, estimate, deadline)?;
+        let (reservation, slot) = self.admit_load(core, estimate, flight)?;
         let state = loader.load(&key).map_err(ResidencyError::LoadFailed)?;
         let settled = core.settled_bytes(&state);
         let mut guard = self.slot.write();
@@ -524,12 +558,12 @@ impl<S> GraphCell<S> {
 
     /// Waits in the load queue for a load slot and a reservation of
     /// `bytes`, evicting other inactive graphs when they do not fit (ADR
-    /// 0020 decisions 5 and 7).
+    /// 0020 decisions 5 and 7), until the flight's latest deadline.
     fn admit_load(
         &self,
         core: &ResidencyCore<S>,
         bytes: u64,
-        deadline: Instant,
+        flight: &Flight,
     ) -> Result<(Reservation, crate::budget::LoadSlot), ResidencyError> {
         let ledger = &core.ledger;
         let account = self.ledger_account();
@@ -540,7 +574,7 @@ impl<S> GraphCell<S> {
         loop {
             let mut state = ledger.lock();
             if !ticket.may_start(&state) {
-                if !ledger.wait_until(&mut state, deadline) {
+                if !wait_for_flight(ledger, &mut state, flight) {
                     return Err(ResidencyError::Busy);
                 }
                 continue;
@@ -606,7 +640,7 @@ impl<S> GraphCell<S> {
                     let mut state = ledger.lock();
                     // A change since the refusal (the lock was released
                     // meanwhile) is checked again instead of waited for.
-                    if state.changes() == seen && !ledger.wait_until(&mut state, deadline) {
+                    if state.changes() == seen && !wait_for_flight(ledger, &mut state, flight) {
                         return Err(ResidencyError::Busy);
                     }
                 }
@@ -687,6 +721,25 @@ impl<S> GraphCell<S> {
             guard.state.take()
         };
         drop(taken);
+    }
+}
+
+/// Waits for a change of the ledger until the flight's latest deadline,
+/// which jobs joining meanwhile may extend. `false` once that deadline has
+/// passed with no change.
+fn wait_for_flight(
+    ledger: &Ledger,
+    state: &mut parking_lot::MutexGuard<'_, crate::budget::LedgerState>,
+    flight: &Flight,
+) -> bool {
+    loop {
+        let deadline = flight.deadline();
+        if ledger.wait_until(state, deadline) {
+            return true;
+        }
+        if flight.deadline() <= deadline {
+            return false;
+        }
     }
 }
 
