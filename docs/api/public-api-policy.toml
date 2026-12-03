@@ -50,6 +50,17 @@ items = [
     "knotrel_runtime::ResidencyError",
     "knotrel_runtime::ResidencyState",
     "knotrel_runtime::WriteError",
+    # Proposed in WP-I1 (#155, #157, ADR 0022), for maintainer review in its
+    # pull request: catalog errors, options, reports and graph kinds may grow
+    # with the durable write path, backup and restore.
+    "knotrel_runtime::Authority",
+    "knotrel_runtime::CatalogOpenError",
+    "knotrel_runtime::CatalogOptions",
+    "knotrel_runtime::CatalogWriteError",
+    "knotrel_runtime::CataloguedGraph",
+    "knotrel_runtime::GraphDirs",
+    "knotrel_runtime::Persistence",
+    "knotrel_runtime::StartupReport",
     # Approved for v1.3.0 (#185 design note, maintainer approval of 2026-11-29):
     # experimental authentication extension; actions and resources grow with the
     # graph registry.

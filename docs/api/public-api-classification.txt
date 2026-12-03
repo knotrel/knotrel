@@ -3448,6 +3448,288 @@ experimental impl core::marker::Unpin for knotrel_runtime::Growth
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Growth
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Growth
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Growth
+experimental knotrel_runtime::Authority
+experimental knotrel_runtime::Authority::Direct
+experimental knotrel_runtime::Authority::External
+experimental knotrel_runtime::Authority::Knotrel
+experimental knotrel_runtime::Authority::as_str
+experimental knotrel_runtime::Authority::parse
+experimental knotrel_runtime::CatalogClock
+experimental knotrel_runtime::CatalogOpenError
+experimental knotrel_runtime::CatalogOpenError::Catalog
+experimental knotrel_runtime::CatalogOpenError::Catalog::0
+experimental knotrel_runtime::CatalogOpenError::InvalidGraph
+experimental knotrel_runtime::CatalogOpenError::InvalidGraph::graph_id
+experimental knotrel_runtime::CatalogOpenError::InvalidGraph::reason
+experimental knotrel_runtime::CatalogOpenError::Io
+experimental knotrel_runtime::CatalogOpenError::Io::kind
+experimental knotrel_runtime::CatalogOpenError::Io::op
+experimental knotrel_runtime::CatalogOpenError::Io::path
+experimental knotrel_runtime::CatalogOptions
+experimental knotrel_runtime::CatalogOptions::DEFAULT_MAX_GRAPHS
+experimental knotrel_runtime::CatalogOptions::max_graphs
+experimental knotrel_runtime::CatalogOptions::with_max_graphs
+experimental knotrel_runtime::CatalogTxn
+experimental knotrel_runtime::CatalogTxn::decide_creation
+experimental knotrel_runtime::CatalogTxn::finish_deletion
+experimental knotrel_runtime::CatalogTxn::graph
+experimental knotrel_runtime::CatalogTxn::has_room
+experimental knotrel_runtime::CatalogTxn::now_ms
+experimental knotrel_runtime::CatalogTxn::publish_creation
+experimental knotrel_runtime::CatalogTxn::publish_deleting
+experimental knotrel_runtime::CatalogTxn::publish_record
+experimental knotrel_runtime::CatalogWriteError
+experimental knotrel_runtime::CatalogWriteError::Catalog
+experimental knotrel_runtime::CatalogWriteError::Catalog::0
+experimental knotrel_runtime::CatalogWriteError::Full
+experimental knotrel_runtime::CatalogWriteError::Full::limit
+experimental knotrel_runtime::CatalogWriteError::Invalid
+experimental knotrel_runtime::CatalogWriteError::Invalid::0
+experimental knotrel_runtime::CatalogWriteError::Io
+experimental knotrel_runtime::CatalogWriteError::Io::kind
+experimental knotrel_runtime::CatalogWriteError::Io::op
+experimental knotrel_runtime::CatalogWriteError::NotCatalogued
+experimental knotrel_runtime::CatalogWriteError::Prepare
+experimental knotrel_runtime::CatalogWriteError::Prepare::0
+experimental knotrel_runtime::CataloguedGraph
+experimental knotrel_runtime::CataloguedGraph::dirs
+experimental knotrel_runtime::CataloguedGraph::id
+experimental knotrel_runtime::CataloguedGraph::kind
+experimental knotrel_runtime::CataloguedGraph::new
+experimental knotrel_runtime::CataloguedGraph::record
+experimental knotrel_runtime::CataloguedGraph::residency
+experimental knotrel_runtime::CataloguedGraph::tenant
+experimental knotrel_runtime::CreationKey
+experimental knotrel_runtime::CreationKey::key
+experimental knotrel_runtime::CreationKey::request_digest
+experimental knotrel_runtime::DataLayout
+experimental knotrel_runtime::DataLayout::graph
+experimental knotrel_runtime::DataLayout::graphs_dir
+experimental knotrel_runtime::DataLayout::new
+experimental knotrel_runtime::DataLayout::root
+experimental knotrel_runtime::GraphCatalog
+experimental knotrel_runtime::GraphCatalog::contains
+experimental knotrel_runtime::GraphCatalog::is_empty
+experimental knotrel_runtime::GraphCatalog::layout
+experimental knotrel_runtime::GraphCatalog::len
+experimental knotrel_runtime::GraphCatalog::max_graphs
+experimental knotrel_runtime::GraphCatalog::open
+experimental knotrel_runtime::GraphCatalog::open_with_store
+experimental knotrel_runtime::GraphCatalog::snapshot
+experimental knotrel_runtime::GraphCatalog::transaction
+experimental knotrel_runtime::GraphCatalog::with_clock
+experimental knotrel_runtime::GraphDirs
+experimental knotrel_runtime::GraphDirs::create
+experimental knotrel_runtime::GraphDirs::dir
+experimental knotrel_runtime::GraphDirs::snapshots
+experimental knotrel_runtime::GraphDirs::wal
+experimental knotrel_runtime::GraphKind
+experimental knotrel_runtime::GraphKind::STANDALONE
+experimental knotrel_runtime::GraphKind::authority
+experimental knotrel_runtime::GraphKind::is_catalogued
+experimental knotrel_runtime::GraphKind::mode
+experimental knotrel_runtime::GraphKind::new
+experimental knotrel_runtime::GraphKind::persistence
+experimental knotrel_runtime::GraphRecord::persistence
+experimental knotrel_runtime::GraphRecord::with_persistence
+experimental knotrel_runtime::GraphRecord::with_revision
+experimental knotrel_runtime::KindError
+experimental knotrel_runtime::Persistence
+experimental knotrel_runtime::Persistence::None
+experimental knotrel_runtime::Persistence::Snapshot
+experimental knotrel_runtime::Persistence::Wal
+experimental knotrel_runtime::Persistence::as_str
+experimental knotrel_runtime::Persistence::parse
+experimental knotrel_runtime::Runtime::create_loading_with_record
+experimental knotrel_runtime::Runtime::register_catalogued
+experimental knotrel_runtime::StartupReport
+experimental knotrel_runtime::StartupReport::finished_deletions
+experimental knotrel_runtime::StartupReport::graphs
+experimental knotrel_runtime::StartupReport::removed_orphans
+internal     impl !core::marker::Freeze for knotrel_runtime::GraphCatalog
+experimental impl !core::marker::Send for knotrel_runtime::CatalogTxn<'a>
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CatalogTxn<'a>
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphCatalog
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CatalogTxn<'a>
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphCatalog
+experimental impl core::clone::Clone for knotrel_runtime::Authority
+experimental impl core::clone::Clone for knotrel_runtime::CatalogOpenError
+experimental impl core::clone::Clone for knotrel_runtime::CatalogOptions
+experimental impl core::clone::Clone for knotrel_runtime::CatalogWriteError
+experimental impl core::clone::Clone for knotrel_runtime::CataloguedGraph
+experimental impl core::clone::Clone for knotrel_runtime::CreationKey<'a>
+experimental impl core::clone::Clone for knotrel_runtime::DataLayout
+experimental impl core::clone::Clone for knotrel_runtime::GraphDirs
+experimental impl core::clone::Clone for knotrel_runtime::GraphKind
+experimental impl core::clone::Clone for knotrel_runtime::KindError
+experimental impl core::clone::Clone for knotrel_runtime::Persistence
+experimental impl core::clone::Clone for knotrel_runtime::StartupReport
+internal     impl core::clone::TrivialClone for knotrel_runtime::Authority
+internal     impl core::clone::TrivialClone for knotrel_runtime::CatalogOptions
+internal     impl core::clone::TrivialClone for knotrel_runtime::CreationKey<'a>
+internal     impl core::clone::TrivialClone for knotrel_runtime::GraphKind
+internal     impl core::clone::TrivialClone for knotrel_runtime::KindError
+internal     impl core::clone::TrivialClone for knotrel_runtime::Persistence
+experimental impl core::cmp::Eq for knotrel_runtime::Authority
+experimental impl core::cmp::Eq for knotrel_runtime::CatalogOpenError
+experimental impl core::cmp::Eq for knotrel_runtime::CatalogOptions
+experimental impl core::cmp::Eq for knotrel_runtime::CatalogWriteError
+experimental impl core::cmp::Eq for knotrel_runtime::CataloguedGraph
+experimental impl core::cmp::Eq for knotrel_runtime::CreationKey<'a>
+experimental impl core::cmp::Eq for knotrel_runtime::DataLayout
+experimental impl core::cmp::Eq for knotrel_runtime::GraphDirs
+experimental impl core::cmp::Eq for knotrel_runtime::GraphKind
+experimental impl core::cmp::Eq for knotrel_runtime::KindError
+experimental impl core::cmp::Eq for knotrel_runtime::Persistence
+experimental impl core::cmp::Eq for knotrel_runtime::StartupReport
+experimental impl core::cmp::PartialEq for knotrel_runtime::Authority
+experimental impl core::cmp::PartialEq for knotrel_runtime::CatalogOpenError
+experimental impl core::cmp::PartialEq for knotrel_runtime::CatalogOptions
+experimental impl core::cmp::PartialEq for knotrel_runtime::CatalogWriteError
+experimental impl core::cmp::PartialEq for knotrel_runtime::CataloguedGraph
+experimental impl core::cmp::PartialEq for knotrel_runtime::CreationKey<'a>
+experimental impl core::cmp::PartialEq for knotrel_runtime::DataLayout
+experimental impl core::cmp::PartialEq for knotrel_runtime::GraphDirs
+experimental impl core::cmp::PartialEq for knotrel_runtime::GraphKind
+experimental impl core::cmp::PartialEq for knotrel_runtime::KindError
+experimental impl core::cmp::PartialEq for knotrel_runtime::Persistence
+experimental impl core::cmp::PartialEq for knotrel_runtime::StartupReport
+experimental impl core::convert::From<knotrel_storage::catalog::CatalogError> for knotrel_runtime::CatalogWriteError
+experimental impl core::default::Default for knotrel_runtime::CatalogOptions
+experimental impl core::default::Default for knotrel_runtime::StartupReport
+experimental impl core::error::Error for knotrel_runtime::CatalogOpenError
+experimental impl core::error::Error for knotrel_runtime::CatalogWriteError
+experimental impl core::error::Error for knotrel_runtime::KindError
+experimental impl core::fmt::Debug for knotrel_runtime::Authority
+experimental impl core::fmt::Debug for knotrel_runtime::CatalogOpenError
+experimental impl core::fmt::Debug for knotrel_runtime::CatalogOptions
+experimental impl core::fmt::Debug for knotrel_runtime::CatalogTxn<'_>
+experimental impl core::fmt::Debug for knotrel_runtime::CatalogWriteError
+experimental impl core::fmt::Debug for knotrel_runtime::CataloguedGraph
+experimental impl core::fmt::Debug for knotrel_runtime::CreationKey<'a>
+experimental impl core::fmt::Debug for knotrel_runtime::DataLayout
+experimental impl core::fmt::Debug for knotrel_runtime::GraphCatalog
+experimental impl core::fmt::Debug for knotrel_runtime::GraphDirs
+experimental impl core::fmt::Debug for knotrel_runtime::GraphKind
+experimental impl core::fmt::Debug for knotrel_runtime::KindError
+experimental impl core::fmt::Debug for knotrel_runtime::Persistence
+experimental impl core::fmt::Debug for knotrel_runtime::StartupReport
+experimental impl core::fmt::Display for knotrel_runtime::CatalogOpenError
+experimental impl core::fmt::Display for knotrel_runtime::CatalogWriteError
+experimental impl core::fmt::Display for knotrel_runtime::KindError
+experimental impl core::hash::Hash for knotrel_runtime::Authority
+experimental impl core::hash::Hash for knotrel_runtime::GraphKind
+experimental impl core::hash::Hash for knotrel_runtime::Persistence
+experimental impl core::marker::Copy for knotrel_runtime::Authority
+experimental impl core::marker::Copy for knotrel_runtime::CatalogOptions
+experimental impl core::marker::Copy for knotrel_runtime::CreationKey<'a>
+experimental impl core::marker::Copy for knotrel_runtime::GraphKind
+experimental impl core::marker::Copy for knotrel_runtime::KindError
+experimental impl core::marker::Copy for knotrel_runtime::Persistence
+internal     impl core::marker::Freeze for knotrel_runtime::Authority
+internal     impl core::marker::Freeze for knotrel_runtime::CatalogOpenError
+internal     impl core::marker::Freeze for knotrel_runtime::CatalogOptions
+internal     impl core::marker::Freeze for knotrel_runtime::CatalogTxn<'a>
+internal     impl core::marker::Freeze for knotrel_runtime::CatalogWriteError
+internal     impl core::marker::Freeze for knotrel_runtime::CataloguedGraph
+internal     impl core::marker::Freeze for knotrel_runtime::CreationKey<'a>
+internal     impl core::marker::Freeze for knotrel_runtime::DataLayout
+internal     impl core::marker::Freeze for knotrel_runtime::GraphDirs
+internal     impl core::marker::Freeze for knotrel_runtime::GraphKind
+internal     impl core::marker::Freeze for knotrel_runtime::KindError
+internal     impl core::marker::Freeze for knotrel_runtime::Persistence
+internal     impl core::marker::Freeze for knotrel_runtime::StartupReport
+experimental impl core::marker::Send for knotrel_runtime::Authority
+experimental impl core::marker::Send for knotrel_runtime::CatalogOpenError
+experimental impl core::marker::Send for knotrel_runtime::CatalogOptions
+experimental impl core::marker::Send for knotrel_runtime::CatalogWriteError
+experimental impl core::marker::Send for knotrel_runtime::CataloguedGraph
+experimental impl core::marker::Send for knotrel_runtime::CreationKey<'a>
+experimental impl core::marker::Send for knotrel_runtime::DataLayout
+experimental impl core::marker::Send for knotrel_runtime::GraphCatalog
+experimental impl core::marker::Send for knotrel_runtime::GraphDirs
+experimental impl core::marker::Send for knotrel_runtime::GraphKind
+experimental impl core::marker::Send for knotrel_runtime::KindError
+experimental impl core::marker::Send for knotrel_runtime::Persistence
+experimental impl core::marker::Send for knotrel_runtime::StartupReport
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::Authority
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::CatalogOpenError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::CatalogOptions
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::CatalogWriteError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::CataloguedGraph
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::CreationKey<'a>
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::DataLayout
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::GraphDirs
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::GraphKind
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::KindError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::Persistence
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::StartupReport
+experimental impl core::marker::Sync for knotrel_runtime::Authority
+experimental impl core::marker::Sync for knotrel_runtime::CatalogOpenError
+experimental impl core::marker::Sync for knotrel_runtime::CatalogOptions
+experimental impl core::marker::Sync for knotrel_runtime::CatalogTxn<'a>
+experimental impl core::marker::Sync for knotrel_runtime::CatalogWriteError
+experimental impl core::marker::Sync for knotrel_runtime::CataloguedGraph
+experimental impl core::marker::Sync for knotrel_runtime::CreationKey<'a>
+experimental impl core::marker::Sync for knotrel_runtime::DataLayout
+experimental impl core::marker::Sync for knotrel_runtime::GraphCatalog
+experimental impl core::marker::Sync for knotrel_runtime::GraphDirs
+experimental impl core::marker::Sync for knotrel_runtime::GraphKind
+experimental impl core::marker::Sync for knotrel_runtime::KindError
+experimental impl core::marker::Sync for knotrel_runtime::Persistence
+experimental impl core::marker::Sync for knotrel_runtime::StartupReport
+experimental impl core::marker::Unpin for knotrel_runtime::Authority
+experimental impl core::marker::Unpin for knotrel_runtime::CatalogOpenError
+experimental impl core::marker::Unpin for knotrel_runtime::CatalogOptions
+experimental impl core::marker::Unpin for knotrel_runtime::CatalogTxn<'a>
+experimental impl core::marker::Unpin for knotrel_runtime::CatalogWriteError
+experimental impl core::marker::Unpin for knotrel_runtime::CataloguedGraph
+experimental impl core::marker::Unpin for knotrel_runtime::CreationKey<'a>
+experimental impl core::marker::Unpin for knotrel_runtime::DataLayout
+experimental impl core::marker::Unpin for knotrel_runtime::GraphCatalog
+experimental impl core::marker::Unpin for knotrel_runtime::GraphDirs
+experimental impl core::marker::Unpin for knotrel_runtime::GraphKind
+experimental impl core::marker::Unpin for knotrel_runtime::KindError
+experimental impl core::marker::Unpin for knotrel_runtime::Persistence
+experimental impl core::marker::Unpin for knotrel_runtime::StartupReport
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Authority
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CatalogOpenError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CatalogOptions
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CatalogTxn<'a>
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CatalogWriteError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CataloguedGraph
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::CreationKey<'a>
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::DataLayout
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphCatalog
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphDirs
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::GraphKind
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::KindError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Persistence
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::StartupReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Authority
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CatalogOpenError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CatalogOptions
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CatalogWriteError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CataloguedGraph
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CreationKey<'a>
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DataLayout
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphDirs
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::GraphKind
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::KindError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Persistence
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::StartupReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Authority
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CatalogOpenError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CatalogOptions
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CatalogWriteError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CataloguedGraph
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CreationKey<'a>
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DataLayout
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphDirs
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphKind
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::KindError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Persistence
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::StartupReport
 # knotrel-core memory accounting (Experimental, new in 1.4, ADR 0023, #159)
 experimental knotrel_core::BatchOp
 experimental knotrel_core::BatchOp::AddNode

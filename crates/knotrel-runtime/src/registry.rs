@@ -745,6 +745,29 @@ impl<S> Runtime<S> {
         Ok(LoadingGraph { pin: Some(pin) })
     }
 
+    /// Registers a new graph of `tenant` in [`GraphStatus::Loading`](crate::GraphStatus::Loading)
+    /// with a freshly generated identifier, described by `record`, with
+    /// `residency`. The creation path of a persisted graph: register it
+    /// first (the tenant's quota is checked here), publish its catalog
+    /// record under the new identifier
+    /// ([`CatalogTxn::publish_creation`](crate::CatalogTxn::publish_creation)),
+    /// then install its state with [`LoadingGraph::finish`], or drop the
+    /// [`LoadingGraph`] if the publication failed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_loading`].
+    pub fn create_loading_with_record(
+        &self,
+        tenant: &TenantId,
+        limits: AdmissionLimits,
+        record: GraphRecord,
+        residency: Residency,
+    ) -> Result<LoadingGraph<S>, CreateError> {
+        let pin = self.register_fresh(tenant, limits, None, record, residency)?;
+        Ok(LoadingGraph { pin: Some(pin) })
+    }
+
     /// Creates an active graph of `tenant` holding `state`.
     ///
     /// # Errors
@@ -851,6 +874,49 @@ impl<S> Runtime<S> {
         // The first pin is released at once: an unloaded graph is inactive.
         drop(pin);
         Ok(())
+    }
+
+    /// Registers a graph recovered from the persistent catalog at startup,
+    /// under its recorded identifier, tenant, record and residency, in
+    /// [`GraphStatus::Loading`](crate::GraphStatus::Loading): it is listed
+    /// and found but refuses work. Build its state from `graph.dirs` (replay
+    /// the log of a `knotrel/wal` graph, restore the newest snapshot of an
+    /// `external/snapshot` graph, or start an `external` graph empty and
+    /// uninitialized), then install it with [`LoadingGraph::finish`].
+    /// Dropping the [`LoadingGraph`] instead abandons the graph in memory;
+    /// its catalog entry is untouched.
+    ///
+    /// A [`Residency::Bounded`] graph may instead be registered unloaded
+    /// with [`Self::register_unloaded`]. The tenant's graph quota applies:
+    /// a catalog written with a larger quota can refuse a graph here.
+    ///
+    /// # Errors
+    ///
+    /// [`CreateError::IdTaken`] if `graph.id` is registered or is the
+    /// default graph's identifier; [`CreateError::TenantQuota`].
+    pub fn register_catalogued(
+        &self,
+        graph: &crate::CataloguedGraph,
+        limits: AdmissionLimits,
+    ) -> Result<LoadingGraph<S>, CreateError> {
+        if graph.id.is_default() {
+            return Err(CreateError::IdTaken);
+        }
+        let mut registry = self.inner.state.write();
+        let pin = self
+            .insert(
+                &mut registry,
+                graph.id.clone(),
+                &graph.tenant,
+                limits,
+                &mut Pending {
+                    state: None,
+                    record: Some(graph.record.clone()),
+                },
+                Placement::resident(graph.residency),
+            )?
+            .ok_or(CreateError::IdTaken)?;
+        Ok(LoadingGraph { pin: Some(pin) })
     }
 
     /// Creates the default graph: identifier [`GraphId::DEFAULT`], owned by
