@@ -928,3 +928,51 @@ fn the_catalog_hooks_create_and_open_durable_graphs_only() {
     let snapshot = graph(Authority::External, Persistence::Snapshot);
     assert_eq!(crate::durable::prepare(&snapshot, &settings), Ok(()));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_segment_removal_keeps_the_checkpoint_and_the_segments() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = GraphDir::new("retention-fails");
+    let small = LocalLogOptions {
+        segment_bytes: 512,
+        ..LocalLogOptions::default()
+    };
+    let (log, _) = LocalLogStore::open(dir.wal(), DEFAULT_GRAPH_ID, small).unwrap();
+    let engine = EngineConfig::CompactBfs;
+    let opened = open_stores(
+        DurableStores {
+            graph_id: DEFAULT_GRAPH_ID.into(),
+            log: Arc::new(log),
+            checkpoints: Arc::new(crate::durable::checkpoint_store(&dir.snapshots()).unwrap()),
+            options: options(0),
+        },
+        settings(engine),
+        16,
+    )
+    .unwrap();
+    let service = service_of(opened, engine);
+    logs();
+    // Two checkpoints with many segments between them, so the third has
+    // segments to remove.
+    let mut next = 0u64;
+    for _ in 0..2 {
+        for _ in 0..40 {
+            service
+                .execute_operation(&Target::Default, link(next, next + 1))
+                .await
+                .unwrap();
+            next += 1;
+        }
+        service.checkpoint(&Target::Default).await.unwrap().unwrap();
+    }
+    let segments = |path: &Path| std::fs::read_dir(path).unwrap().count();
+    let before = segments(&dir.wal());
+    std::fs::set_permissions(dir.wal(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    let taken = service.checkpoint(&Target::Default).await.unwrap();
+    std::fs::set_permissions(dir.wal(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The checkpoint is published; the segments stay until the next one.
+    assert_eq!(taken.unwrap().state_version, "80");
+    assert_eq!(segments(&dir.wal()), before);
+    close(service).await;
+}

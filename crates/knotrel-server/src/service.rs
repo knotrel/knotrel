@@ -716,12 +716,12 @@ impl FeederError {
     pub(crate) fn from_service(err: ServiceError, lane: Lane) -> Self {
         match err {
             ServiceError::Busy | ServiceError::TenantQuota => Self::LaneBusy(lane),
-            // A durable graph accepts no feeder request, so its errors
-            // never reach one; a failed graph is unavailable.
+            ServiceError::GraphGone => Self::GraphGone,
+            // A failed graph is unavailable. A durable graph accepts no
+            // feeder request, so its errors never reach one.
             ServiceError::Unavailable
             | ServiceError::DurabilityFailed
             | ServiceError::IdempotencyKeyReused => Self::Unavailable,
-            ServiceError::GraphGone => Self::GraphGone,
         }
     }
 }
