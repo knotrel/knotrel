@@ -59,13 +59,13 @@ pub(crate) const NOT_FOUND_MESSAGE: &str = "graph not found";
 
 /// Settings and state shared by the graph resource handlers.
 pub(crate) struct Graphs {
-    config: ServerConfig,
-    limits: AdmissionLimits,
+    pub(crate) config: ServerConfig,
+    pub(crate) limits: AdmissionLimits,
     /// How long `DELETE` waits for admitted work before answering 202.
     delete_wait: Duration,
     idempotency: Mutex<Idempotency>,
     /// The data directory, if configured: catalogued graphs go through it.
-    data_dir: Option<Arc<DataDir>>,
+    pub(crate) data_dir: Option<Arc<DataDir>>,
 }
 
 /// The admission lanes of every created graph: as the default graph's.
@@ -186,7 +186,7 @@ impl<'de> Deserialize<'de> for CreateBody {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ScopeQuery {
-    tenant: Option<String>,
+    pub(crate) tenant: Option<String>,
 }
 
 /// Query parameters of `GET /v1/graphs`.
@@ -200,7 +200,7 @@ pub(crate) struct ListQuery {
 
 /// The wire form of a graph resource.
 #[derive(Serialize)]
-struct GraphResource {
+pub(crate) struct GraphResource {
     id: String,
     object: &'static str,
     tenant: Option<String>,
@@ -218,7 +218,12 @@ struct GraphResource {
 }
 
 impl GraphResource {
-    fn new(id: &GraphId, tenant: &TenantId, status: GraphStatus, record: GraphRecord) -> Self {
+    pub(crate) fn new(
+        id: &GraphId,
+        tenant: &TenantId,
+        status: GraphStatus,
+        record: GraphRecord,
+    ) -> Self {
         Self {
             id: id.as_str().to_owned(),
             object: "graph",
@@ -264,7 +269,7 @@ fn status_name(status: GraphStatus) -> &'static str {
 /// Low-Level Date Algorithms", <https://howardhinnant.github.io/date_algorithms.html>).
 /// O(1). Valid for every `u64` up to year 9999's end; later instants are clamped
 /// to `9999-12-31T23:59:59Z` so the output always has four year digits.
-fn rfc3339(seconds: u64) -> String {
+pub(crate) fn rfc3339(seconds: u64) -> String {
     const MAX: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
     let seconds = seconds.min(MAX);
     let days = seconds / 86_400;
@@ -295,7 +300,7 @@ pub(crate) fn not_found() -> Response {
     )
 }
 
-fn invalid(message: impl Into<String>) -> Response {
+pub(crate) fn invalid(message: impl Into<String>) -> Response {
     error_response(
         StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::InvalidRequest,
@@ -329,7 +334,7 @@ pub(crate) fn graph_id(text: &str) -> Option<GraphId> {
 }
 
 /// The strong entity tag of a record revision.
-fn etag(revision: u64) -> HeaderValue {
+pub(crate) fn etag(revision: u64) -> HeaderValue {
     HeaderValue::from_str(&format!("\"{revision}\"")).expect("digits and quotes are a valid header")
 }
 
@@ -577,7 +582,7 @@ fn creation_digest(body: &CreateBody) -> [u8; 32] {
     knotrel_storage::sha256(&out)
 }
 
-fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
+pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<Option<String>, &'static str> {
     let mut values = headers.get_all(IDEMPOTENCY_KEY).iter();
     let Some(value) = values.next() else {
         return Ok(None);
@@ -733,12 +738,12 @@ struct PersistedCreation {
 }
 
 /// The result of a blocking task; its panic, if any, resumes here.
-fn joined<T>(result: Result<T, tokio::task::JoinError>) -> T {
+pub(crate) fn joined<T>(result: Result<T, tokio::task::JoinError>) -> T {
     result.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
 }
 
 /// 503 `unavailable`, logged by the caller.
-fn unavailable(message: &str) -> Response {
+pub(crate) fn unavailable(message: &str) -> Response {
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Unavailable,
@@ -869,7 +874,7 @@ fn create_persisted(
     created(&record, handle.id(), &tenant, handle.status())
 }
 
-fn key_reused() -> Response {
+pub(crate) fn key_reused() -> Response {
     error_response(
         StatusCode::UNPROCESSABLE_ENTITY,
         ErrorCode::IdempotencyKeyReused,
@@ -877,7 +882,7 @@ fn key_reused() -> Response {
     )
 }
 
-fn window_full() -> Response {
+pub(crate) fn window_full() -> Response {
     error_response(
         StatusCode::CONFLICT,
         ErrorCode::IdempotencyWindowFull,
@@ -885,7 +890,7 @@ fn window_full() -> Response {
     )
 }
 
-fn server_graph_limit() -> Response {
+pub(crate) fn server_graph_limit() -> Response {
     error_response(
         StatusCode::CONFLICT,
         ErrorCode::GraphQuotaExceeded,
@@ -1236,7 +1241,7 @@ fn update_catalogued(
 
 /// The response to a refused creation: the tenant's quota (409), or no
 /// identifier could be generated (503, logged).
-fn creation_failure(error: CreateError) -> Response {
+pub(crate) fn creation_failure(error: CreateError) -> Response {
     if error == CreateError::TenantQuota {
         return error_response(
             StatusCode::CONFLICT,
@@ -1423,7 +1428,7 @@ async fn drain(
 }
 
 /// Seconds since the Unix epoch, or 0 if the clock is before it.
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs())

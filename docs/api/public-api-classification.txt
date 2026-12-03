@@ -1492,6 +1492,8 @@ experimental knotrel_server::ServerConfig::with_max_graphs
 experimental knotrel_server::ServerConfig::DEFAULT_WAL_CHECKPOINT_BYTES
 experimental knotrel_server::ServerConfig::MAX_WAL_CHECKPOINT_BYTES
 experimental knotrel_server::ServerConfig::MIN_WAL_CHECKPOINT_BYTES
+experimental knotrel_server::ServerConfig::backup_dir
+experimental knotrel_server::ServerConfig::with_backup_dir
 experimental knotrel_server::ServerConfig::wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::with_wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::durable_default_graph

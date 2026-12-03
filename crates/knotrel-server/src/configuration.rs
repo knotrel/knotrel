@@ -72,10 +72,11 @@ enum Setting {
     ResidencyCooldownMs,
     MemoryHighWatermark,
     MemoryLowWatermark,
+    BackupDir,
 }
 
 impl Setting {
-    const ALL: [Self; 38] = [
+    const ALL: [Self; 39] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -114,6 +115,7 @@ impl Setting {
         Self::ResidencyCooldownMs,
         Self::MemoryHighWatermark,
         Self::MemoryLowWatermark,
+        Self::BackupDir,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -156,6 +158,7 @@ impl Setting {
             Self::ResidencyCooldownMs => "KNOTREL_RESIDENCY_COOLDOWN_MS",
             Self::MemoryHighWatermark => "KNOTREL_MEMORY_HIGH_WATERMARK",
             Self::MemoryLowWatermark => "KNOTREL_MEMORY_LOW_WATERMARK",
+            Self::BackupDir => "KNOTREL_BACKUP_DIR",
         }
     }
 
@@ -203,6 +206,7 @@ pub struct ServerConfig {
     durable_default_graph: bool,
     persistence: Option<crate::persistence::SharedPersistence>,
     memory: MemorySettings,
+    backup_dir: Option<std::path::PathBuf>,
 }
 
 /// The memory budgets and residency settings (experimental, new in 1.4,
@@ -274,6 +278,7 @@ impl Default for ServerConfig {
             durable_default_graph: false,
             persistence: None,
             memory: MemorySettings::default(),
+            backup_dir: None,
         }
     }
 }
@@ -448,6 +453,7 @@ impl ServerConfig {
             memory: MemorySettings::default(),
             durable_default_graph: false,
             persistence: None,
+            backup_dir: None,
         })
     }
 
@@ -1087,6 +1093,57 @@ impl ServerConfig {
         self.persistence.as_ref().map(|shared| &shared.0)
     }
 
+    /// Writes backups into `dir` and restores them from it
+    /// (`KNOTREL_BACKUP_DIR`, experimental, new in 1.4, [ADR 0021]). Call it
+    /// after [`Self::with_data_dir`]: backups and restores are of catalogued
+    /// graphs. Creates the directory if missing. It is not locked: a backup
+    /// set is read-only once its manifest is published.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_BACKUP_DIR` when the path is empty,
+    /// no data directory is set, the directory cannot be created or
+    /// resolved, or it overlaps the data directory (one contains the
+    /// other): a backup must survive the loss of the data directory.
+    ///
+    /// [ADR 0021]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0021-backup-restore-and-format-upgrade.md
+    pub fn with_backup_dir(
+        mut self,
+        dir: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        let dir = dir.into();
+        let refuse = |reason: String| ConfigError(format!("{}: {reason}", Setting::BackupDir));
+        if dir.as_os_str().is_empty() {
+            return Err(refuse("must be a nonempty directory path".into()));
+        }
+        let Some(data_dir) = self.data_dir() else {
+            return Err(refuse(format!("requires {}", Setting::DataDir)));
+        };
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| refuse(format!("cannot create {}: {error}", dir.display())))?;
+        let resolve = |path: &std::path::Path| {
+            std::fs::canonicalize(path)
+                .map_err(|error| refuse(format!("cannot resolve {}: {error}", path.display())))
+        };
+        let (backups, data) = (resolve(&dir)?, resolve(data_dir)?);
+        if backups.starts_with(&data) || data.starts_with(&backups) {
+            return Err(refuse(format!(
+                "{} overlaps the data directory {}: a backup must survive the loss of the data \
+                 directory",
+                dir.display(),
+                data_dir.display()
+            )));
+        }
+        self.backup_dir = Some(backups);
+        Ok(self)
+    }
+
+    /// The backup directory set by [`Self::with_backup_dir`], resolved, if
+    /// any (experimental, new in 1.4).
+    pub fn backup_dir(&self) -> Option<&std::path::Path> {
+        self.backup_dir.as_deref()
+    }
+
     /// Returns the operating mode of the server.
     pub fn mode(&self) -> ServerMode {
         self.mode
@@ -1527,7 +1584,7 @@ impl ServerConfig {
         };
         // Last: opening a directory has effects (creation, lock), so it
         // happens only once every other setting is valid.
-        match (
+        let config = match (
             settings.get(&Setting::SnapshotDir),
             settings.get(&Setting::DataDir),
         ) {
@@ -1535,6 +1592,10 @@ impl ServerConfig {
             (Some(dir), None) => config.with_snapshot_dir(dir),
             (None, Some(dir)) => config.with_data_dir(dir),
             (None, None) => Ok(config),
+        }?;
+        match settings.get(&Setting::BackupDir) {
+            Some(dir) => config.with_backup_dir(dir),
+            None => Ok(config),
         }
     }
 }
@@ -1808,6 +1869,7 @@ mod tests {
                 "KNOTREL_RESIDENCY_COOLDOWN_MS",
                 "KNOTREL_MEMORY_HIGH_WATERMARK",
                 "KNOTREL_MEMORY_LOW_WATERMARK",
+                "KNOTREL_BACKUP_DIR",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {

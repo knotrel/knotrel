@@ -1,0 +1,720 @@
+//! Backup and restore of catalogued graphs (`KNOTREL_BACKUP_DIR`, ADR 0021,
+//! #160): a backup ends at its end position E whatever is written after it,
+//! a restore rebuilds exactly E under a new or the original identity, a
+//! corrupt or incomplete backup is refused before anything is written, a
+//! crash during a restore publishes nothing, and backups stay within their
+//! tenant. Functional checks only; no performance claim.
+#![cfg(feature = "test-support")]
+
+use std::path::{Path, PathBuf};
+
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use knotrel_server::auth::{Authentication, GatewayIdentity};
+use knotrel_server::{ServerConfig, router_with_config};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+/// A fresh, empty directory removed when dropped.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "knotrel-server-backup-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn data(&self) -> PathBuf {
+        self.0.join("data")
+    }
+
+    fn backups(&self) -> PathBuf {
+        self.0.join("backups")
+    }
+
+    fn graph_dir(&self, id: &str) -> PathBuf {
+        self.data().join("graphs").join(id)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    body: Value,
+    location: Option<String>,
+}
+
+impl Reply {
+    fn code(&self) -> &str {
+        self.body["code"].as_str().unwrap_or("")
+    }
+    fn id(&self) -> String {
+        self.body["id"].as_str().unwrap().to_owned()
+    }
+}
+
+async fn send(
+    app: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> Reply {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let location = response
+        .headers()
+        .get("location")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    Reply {
+        status,
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        location,
+    }
+}
+
+fn quiet() {
+    // Every log statement runs, discarded, so its arguments are exercised.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter("trace")
+        .with_writer(std::io::sink)
+        .try_init();
+}
+
+/// A server without authentication on `dir`'s data and backup directories.
+/// Dropping it is a crash: nothing is flushed on drop.
+fn server(dir: &TempDir) -> Router {
+    quiet();
+    router_with_config(
+        ServerConfig::default()
+            .with_metrics_enabled(true)
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap(),
+    )
+}
+
+/// The same with gateway identity, for tenant checks.
+fn tenant_server(dir: &TempDir) -> Router {
+    quiet();
+    router_with_config(
+        ServerConfig::default()
+            .with_authentication(Authentication::gateway_identity(GatewayIdentity::new()))
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap(),
+    )
+}
+
+async fn post(app: &Router, path: &str, body: Option<Value>) -> Reply {
+    send(app, "POST", path, &[], body).await
+}
+
+async fn get(app: &Router, path: &str) -> Reply {
+    send(app, "GET", path, &[], None).await
+}
+
+async fn durable_graph(app: &Router) -> String {
+    let created = post(
+        app,
+        "/v1/graphs",
+        Some(json!({"mode": "durable", "name": "orders"})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    created.id()
+}
+
+async fn batch(app: &Router, id: &str, operations: Value) {
+    let reply = post(
+        app,
+        &format!("/v1/graphs/{id}/batch"),
+        Some(json!({ "operations": operations })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+}
+
+async fn stats(app: &Router, id: &str) -> Value {
+    get(app, &format!("/v1/graphs/{id}/stats")).await.body
+}
+
+async fn connected(app: &Router, id: &str, a: &str, b: &str) -> bool {
+    let reply = post(
+        app,
+        &format!("/v1/graphs/{id}/operations"),
+        Some(json!({"op": "connected", "source": a, "target": b})),
+    )
+    .await;
+    reply.body["connected"].as_bool().unwrap()
+}
+
+async fn graph_ids(app: &Router) -> Vec<String> {
+    get(app, "/v1/graphs").await.body["graphs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|graph| graph["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// Graph directories in the data directory.
+fn graph_dirs(dir: &TempDir) -> usize {
+    std::fs::read_dir(dir.data().join("graphs"))
+        .map(|entries| entries.count())
+        .unwrap_or(0)
+}
+
+/// A durable graph with nodes 1–3 and edge 1–2 at the backup, backed up as
+/// `backup_id`; edge 2–3 and node 4 are written after the backup.
+async fn backed_up(app: &Router, backup_id: &str) -> (String, Reply) {
+    let id = durable_graph(app).await;
+    batch(
+        app,
+        &id,
+        json!([{"op": "add_node", "node": "1"}, {"op": "add_node", "node": "2"},
+               {"op": "add_node", "node": "3"}, {"op": "link", "source": "1", "target": "2"}]),
+    )
+    .await;
+    let backup = post(
+        app,
+        &format!("/v1/graphs/{id}/backups"),
+        Some(json!({"backup_id": backup_id})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+    batch(
+        app,
+        &id,
+        json!([{"op": "link", "source": "2", "target": "3"}, {"op": "add_node", "node": "4"}]),
+    )
+    .await;
+    (id, backup)
+}
+
+#[tokio::test]
+async fn a_backup_restores_into_a_new_graph_exactly_at_its_end_position() {
+    let dir = TempDir::new("restore-new");
+    let app = server(&dir);
+    let (id, backup) = backed_up(&app, "orders-1").await;
+    assert_eq!(backup.body["object"], "backup");
+    assert_eq!(backup.body["backup_id"], "orders-1");
+    assert_eq!(backup.body["graph_id"], id.as_str());
+    assert_eq!(backup.body["kind"], "durable");
+    assert_eq!(backup.location.as_deref(), Some("/v1/backups/orders-1"));
+    // The graph had no checkpoint: one was taken first, so the backup's
+    // checkpoint is at E and it holds no record.
+    let end = backup.body["end_position"].as_str().unwrap().to_owned();
+    assert_eq!(backup.body["checkpoint_position"], end.as_str());
+    assert_eq!(end, "4");
+    assert!(dir.backups().join("orders-1").join("MANIFEST").is_file());
+
+    // A second backup, with more records after a checkpoint.
+    batch(&app, &id, json!([{"op": "add_node", "node": "5"}])).await;
+    let second = post(&app, &format!("/v1/graphs/{id}/backups"), None).await;
+    assert_eq!(second.status, StatusCode::CREATED, "{:?}", second.body);
+    assert_eq!(second.body["checkpoint_position"], "4");
+    assert_eq!(second.body["end_position"], "7");
+    assert_eq!(second.body["records"], 2);
+    let second_id = second.body["backup_id"].as_str().unwrap().to_owned();
+    assert!(second_id.starts_with(&format!("{id}-")));
+
+    let restored = post(&app, "/v1/backups/orders-1/restore", None).await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+    let new = restored.id();
+    assert_ne!(new, id);
+    assert_eq!(restored.location, Some(format!("/v1/graphs/{new}")));
+    assert_eq!(restored.body["mode"], "durable");
+    assert_eq!(restored.body["name"], "orders");
+    assert_eq!(restored.body["status"], "active");
+    assert_eq!(restored.body["restore"]["backup_id"], "orders-1");
+    assert_eq!(restored.body["restore"]["end_position"], "4");
+    // Exactly E: three nodes and one edge, nothing written after it.
+    let at_e = stats(&app, &new).await;
+    assert_eq!(
+        (at_e["node_count"].clone(), at_e["edge_count"].clone()),
+        (json!(3), json!(1))
+    );
+    assert!(connected(&app, &new, "1", "2").await);
+    assert!(!connected(&app, &new, "2", "3").await);
+    // The original is untouched and keeps serving.
+    assert_eq!(stats(&app, &id).await["node_count"], 5);
+
+    // The second backup replays its two records on top of its checkpoint.
+    let replayed = post(&app, &format!("/v1/backups/{second_id}/restore"), None).await;
+    assert_eq!(replayed.status, StatusCode::CREATED, "{:?}", replayed.body);
+    assert_eq!(replayed.body["restore"]["records_replayed"], 2);
+    let other = replayed.id();
+    assert_eq!(stats(&app, &other).await["node_count"], 5);
+    // The restored graph takes writes at its own positions.
+    batch(
+        &app,
+        &other,
+        json!([{"op": "link", "source": "4", "target": "5"}]),
+    )
+    .await;
+
+    // Listing: newest first, filtered by graph, and one backup by ID.
+    let listed = get(&app, "/v1/backups").await;
+    assert_eq!(listed.status, StatusCode::OK);
+    assert_eq!(listed.body["backups"].as_array().unwrap().len(), 2);
+    assert_eq!(listed.body["truncated"], false);
+    let one = get(&app, &format!("/v1/backups?graph_id={new}")).await;
+    assert!(one.body["backups"].as_array().unwrap().is_empty());
+    let limited = get(&app, "/v1/backups?limit=1").await;
+    assert_eq!(limited.body["truncated"], true);
+    let single = get(&app, "/v1/backups/orders-1").await;
+    assert_eq!(single.body["end_position"], "4");
+    assert_eq!(
+        get(&app, "/v1/backups/missing").await.code(),
+        "backup_not_found"
+    );
+    assert_eq!(get(&app, "/v1/backups/..").await.code(), "backup_not_found");
+
+    let metrics = get_text(&app, "/metrics").await;
+    assert!(
+        metrics.contains(
+            r#"knotrel_backup_operations_total{operation="restore",outcome="success"} 2"#
+        ),
+        "{metrics}"
+    );
+    assert!(
+        metrics
+            .contains(r#"knotrel_backup_operations_total{operation="backup",outcome="success"} 2"#)
+    );
+
+    // Both restored graphs survive a restart, at their positions.
+    drop(app);
+    let app = server(&dir);
+    assert_eq!(stats(&app, &new).await["node_count"], 3);
+    assert!(connected(&app, &other, "4", "5").await);
+}
+
+async fn get_text(app: &Router, path: &str) -> String {
+    let request = Request::get(path).body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn the_original_identity_is_restored_only_when_it_is_free() {
+    let dir = TempDir::new("restore-original");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "b").await;
+    let keep = Some(json!({"keep_graph_id": true}));
+    let taken = post(&app, "/v1/backups/b/restore", keep.clone()).await;
+    assert_eq!(taken.status, StatusCode::CONFLICT);
+    assert_eq!(taken.code(), "graph_id_taken");
+    assert_eq!(graph_ids(&app).await, [id.clone()]);
+
+    let deleted = send(&app, "DELETE", &format!("/v1/graphs/{id}"), &[], None).await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{:?}", deleted.body);
+    let restored = post(&app, "/v1/backups/b/restore", keep).await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+    assert_eq!(restored.id(), id);
+    assert_eq!(stats(&app, &id).await["node_count"], 3);
+    drop(app);
+    let app = server(&dir);
+    assert_eq!(stats(&app, &id).await["node_count"], 3);
+    assert!(!connected(&app, &id, "2", "3").await);
+}
+
+#[tokio::test]
+async fn corrupt_or_incomplete_backups_are_refused_before_anything_is_written() {
+    let dir = TempDir::new("restore-corrupt");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "c").await;
+    batch(&app, &id, json!([{"op": "add_node", "node": "9"}])).await;
+    let backup = post(
+        &app,
+        &format!("/v1/graphs/{id}/backups"),
+        Some(json!({"backup_id": "with-records"})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+    let before = (graph_ids(&app).await, graph_dirs(&dir));
+
+    // A truncated segment: refused on its length.
+    let segments = dir.backups().join("with-records").join("segments");
+    let segment = std::fs::read_dir(&segments)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let bytes = std::fs::read(&segment).unwrap();
+    std::fs::write(&segment, &bytes[..bytes.len() - 5]).unwrap();
+    let truncated = post(&app, "/v1/backups/with-records/restore", None).await;
+    assert_eq!(
+        truncated.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        truncated.body
+    );
+    assert_eq!(truncated.code(), "backup_corrupt");
+    // One flipped byte, same length: refused on its digest.
+    let mut flipped = bytes.clone();
+    let last = flipped.len() - 1;
+    flipped[last] ^= 0xff;
+    std::fs::write(&segment, &flipped).unwrap();
+    let corrupt = post(&app, "/v1/backups/with-records/restore", None).await;
+    assert_eq!(corrupt.code(), "backup_corrupt");
+    // No manifest: incomplete, never a backup.
+    std::fs::remove_file(dir.backups().join("c").join("MANIFEST")).unwrap();
+    let incomplete = post(&app, "/v1/backups/c/restore", None).await;
+    assert_eq!(incomplete.status, StatusCode::CONFLICT);
+    assert_eq!(incomplete.code(), "backup_incomplete");
+    assert!(
+        get(&app, "/v1/backups").await.body["backups"]
+            .as_array()
+            .unwrap()
+            .len()
+            == 1
+    );
+
+    assert_eq!((graph_ids(&app).await, graph_dirs(&dir)), before);
+    let metrics = get_text(&app, "/metrics").await;
+    assert!(
+        metrics.contains(
+            r#"knotrel_backup_operations_total{operation="restore",outcome="refused"} 3"#
+        ),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn a_crash_during_a_restore_publishes_nothing() {
+    let dir = TempDir::new("restore-crash");
+    let app = server(&dir);
+    let (id, _) = backed_up(&app, "k").await;
+    drop(app);
+    // A restore that crashed after materializing its files and before the
+    // catalog publication: a complete graph directory with no catalog entry.
+    let staged = "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90";
+    let source = dir.graph_dir(&id);
+    copy_tree(&source, &dir.graph_dir(staged));
+    let app = server(&dir);
+    assert!(!dir.graph_dir(staged).exists(), "startup removes it");
+    assert_eq!(graph_ids(&app).await, [id]);
+    // The backup still restores.
+    let restored = post(&app, "/v1/backups/k/restore", None).await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else if entry.file_name() != "LOCK"
+            && !entry.file_name().to_string_lossy().ends_with(".lock")
+        {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_restore_retried_with_its_key_returns_the_same_graph() {
+    let dir = TempDir::new("restore-key");
+    let app = server(&dir);
+    backed_up(&app, "r").await;
+    let key = [("idempotency-key", "restore-1")];
+    let first = send(&app, "POST", "/v1/backups/r/restore", &key, None).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.body);
+    let again = send(&app, "POST", "/v1/backups/r/restore", &key, None).await;
+    assert_eq!(again.status, StatusCode::CREATED);
+    assert_eq!(again.id(), first.id());
+    let reused = send(
+        &app,
+        "POST",
+        "/v1/backups/r/restore",
+        &key,
+        Some(json!({"keep_graph_id": true})),
+    )
+    .await;
+    assert_eq!(reused.code(), "idempotency_key_reused");
+    assert_eq!(graph_ids(&app).await.len(), 2);
+}
+
+#[tokio::test]
+async fn backup_requests_are_checked() {
+    let dir = TempDir::new("checks");
+    let app = server(&dir);
+    let id = durable_graph(&app).await;
+    let path = format!("/v1/graphs/{id}/backups");
+    for body in [
+        json!({"backup_id": "../x"}),
+        json!({"backup_id": ""}),
+        json!({"other": 1}),
+    ] {
+        let reply = post(&app, &path, Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{:?}",
+            reply.body
+        );
+    }
+    let first = post(&app, &path, Some(json!({"backup_id": "same"}))).await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.body);
+    let again = post(&app, &path, Some(json!({"backup_id": "same"}))).await;
+    assert_eq!(again.code(), "backup_exists");
+    // Only catalogued durable and snapshot graphs.
+    let standalone = post(&app, "/v1/graphs", Some(json!({}))).await.id();
+    let unsupported = post(&app, &format!("/v1/graphs/{standalone}/backups"), None).await;
+    assert_eq!(unsupported.code(), "backup_unsupported");
+    let managed = post(&app, "/v1/graphs", Some(json!({"mode": "source_managed"})))
+        .await
+        .id();
+    let nothing = post(&app, &format!("/v1/graphs/{managed}/backups"), None).await;
+    assert_eq!(nothing.status, StatusCode::CONFLICT);
+    assert_eq!(nothing.code(), "nothing_to_back_up");
+    let missing = post(
+        &app,
+        "/v1/graphs/g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90/backups",
+        None,
+    )
+    .await;
+    assert_eq!(missing.code(), "graph_not_found");
+    let bad_limit = get(&app, "/v1/backups?limit=0").await;
+    assert_eq!(bad_limit.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Without a backup directory, every route is disabled.
+    drop(app);
+    let app = router_with_config(ServerConfig::default().with_data_dir(dir.data()).unwrap());
+    for (method, path) in [
+        ("POST", path.as_str()),
+        ("GET", "/v1/backups"),
+        ("GET", "/v1/backups/same"),
+        ("POST", "/v1/backups/same/restore"),
+    ] {
+        let reply = send(&app, method, path, &[], None).await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{method} {path}");
+        assert_eq!(reply.code(), "backups_disabled");
+    }
+}
+
+#[test]
+fn the_backup_directory_is_validated() {
+    let dir = TempDir::new("config");
+    quiet();
+    let error = ServerConfig::default()
+        .with_backup_dir(dir.backups())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("requires KNOTREL_DATA_DIR"),
+        "{error}"
+    );
+    let with_data = || ServerConfig::default().with_data_dir(dir.data()).unwrap();
+    for overlapping in [dir.data().join("backups"), dir.0.clone()] {
+        let error = with_data().with_backup_dir(&overlapping).unwrap_err();
+        assert!(error.to_string().contains("overlaps"), "{error}");
+    }
+    let error = with_data().with_backup_dir("").unwrap_err();
+    assert!(error.to_string().contains("KNOTREL_BACKUP_DIR"), "{error}");
+    let config = with_data().with_backup_dir(dir.backups()).unwrap();
+    assert_eq!(
+        config.backup_dir(),
+        Some(std::fs::canonicalize(dir.backups()).unwrap().as_path())
+    );
+}
+
+const ACME: [(&str, &str); 3] = [
+    ("x-knotrel-auth-subject", "svc"),
+    ("x-knotrel-auth-tenant", "acme"),
+    ("x-knotrel-auth-roles", "read,mutate,graph-admin"),
+];
+const GLOBEX: [(&str, &str); 3] = [
+    ("x-knotrel-auth-subject", "other"),
+    ("x-knotrel-auth-tenant", "globex"),
+    ("x-knotrel-auth-roles", "read,mutate,graph-admin"),
+];
+const OPERATOR: [(&str, &str); 2] = [
+    ("x-knotrel-auth-subject", "ops"),
+    ("x-knotrel-auth-roles", "graph-admin,tenant-admin"),
+];
+
+#[tokio::test]
+async fn backups_stay_within_their_tenant() {
+    let dir = TempDir::new("tenants");
+    let app = tenant_server(&dir);
+    let created = send(
+        &app,
+        "POST",
+        "/v1/graphs",
+        &ACME,
+        Some(json!({"mode": "durable"})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let id = created.id();
+    let backup = send(
+        &app,
+        "POST",
+        &format!("/v1/graphs/{id}/backups"),
+        &ACME,
+        Some(json!({"backup_id": "acme-1"})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+    assert_eq!(backup.body["tenant"], "acme");
+
+    // Another tenant sees nothing and restores nothing.
+    let other = send(&app, "GET", "/v1/backups/acme-1", &GLOBEX, None).await;
+    assert_eq!(other.code(), "backup_not_found");
+    let listed = send(&app, "GET", "/v1/backups", &GLOBEX, None).await;
+    assert!(listed.body["backups"].as_array().unwrap().is_empty());
+    let stolen = send(&app, "POST", "/v1/backups/acme-1/restore", &GLOBEX, None).await;
+    assert_eq!(stolen.status, StatusCode::NOT_FOUND);
+    let backup_other = send(
+        &app,
+        "POST",
+        &format!("/v1/graphs/{id}/backups"),
+        &GLOBEX,
+        None,
+    )
+    .await;
+    assert_eq!(backup_other.code(), "graph_not_found");
+    // Without graph-admin: forbidden.
+    let reader = [
+        ("x-knotrel-auth-subject", "r"),
+        ("x-knotrel-auth-tenant", "acme"),
+        ("x-knotrel-auth-roles", "read"),
+    ];
+    let forbidden = send(&app, "POST", "/v1/backups/acme-1/restore", &reader, None).await;
+    assert_eq!(forbidden.status, StatusCode::FORBIDDEN);
+    // A tenant administrator restores into the backup's tenant only.
+    let wrong = send(
+        &app,
+        "POST",
+        "/v1/backups/acme-1/restore?tenant=globex",
+        &OPERATOR,
+        None,
+    )
+    .await;
+    assert_eq!(wrong.code(), "backup_not_found");
+    let restored = send(
+        &app,
+        "POST",
+        "/v1/backups/acme-1/restore?tenant=acme",
+        &OPERATOR,
+        None,
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+    assert_eq!(restored.body["tenant"], "acme");
+    let mine = send(
+        &app,
+        "GET",
+        &format!("/v1/graphs/{}", restored.id()),
+        &ACME,
+        None,
+    )
+    .await;
+    assert_eq!(mine.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_snapshot_graph_restores_at_its_source_position_and_is_not_ready() {
+    let dir = TempDir::new("snapshot");
+    let app = server(&dir);
+    let id = post(&app, "/v1/graphs", Some(json!({"mode": "source_managed"})))
+        .await
+        .id();
+    let instance = {
+        let request = Request::get("/v1/stats").body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        response.headers()["x-knotrel-instance-id"]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let feed = |route: &'static str, mut body: Value| {
+        let app = app.clone();
+        let id = id.clone();
+        let instance = instance.clone();
+        async move {
+            let fields = body.as_object_mut().unwrap();
+            fields.insert("instance_id".into(), json!(instance));
+            fields.insert("feeder_session_id".into(), json!("feeder-1"));
+            fields.insert("feeder_epoch".into(), json!(1));
+            if route != "session" {
+                fields.insert("graph_id".into(), json!(id));
+            }
+            send(
+                &app,
+                "POST",
+                &format!("/v1/graphs/{id}/feeder/{route}"),
+                &[("x-knotrel-instance-id", instance.as_str())],
+                Some(body),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        feed("session", json!({"lease_duration_ms": 30_000}))
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let import = feed(
+        "import",
+        json!({"mode": "create_only", "source_id": "source-1", "source_epoch": "epoch-1",
+               "source_position": "pos-10", "nodes": ["1", "2", "3"],
+               "edges": [{"source": "1", "target": "2"}]}),
+    )
+    .await;
+    assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
+    let snapshot = post(&app, &format!("/v1/graphs/{id}/snapshots"), None).await;
+    assert_eq!(snapshot.status, StatusCode::OK, "{:?}", snapshot.body);
+    let backup = post(
+        &app,
+        &format!("/v1/graphs/{id}/backups"),
+        Some(json!({"backup_id": "snap"})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+    assert_eq!(backup.body["kind"], "external_snapshot");
+
+    let restored = post(&app, "/v1/backups/snap/restore", None).await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+    assert_eq!(restored.body["persistence"], "snapshot");
+    let new = restored.id();
+    let restored_stats = stats(&app, &new).await;
+    assert_eq!(restored_stats["node_count"], 3, "{restored_stats:?}");
+    // Never ready by itself: a restored snapshot reads as `stale` until a
+    // feeder lease covers it, then waits for its feeder's barrier.
+    assert_eq!(restored_stats["sync_status"], "stale", "{restored_stats:?}");
+    assert_eq!(restored_stats["source_position"], "pos-10");
+}
