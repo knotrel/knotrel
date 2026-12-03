@@ -23,16 +23,21 @@
 //! exactly once. Pins cloned from an existing pin need no check: the count is
 //! already positive, so removal cannot happen meanwhile.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use parking_lot::RwLock;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::budget::Reservation;
 use crate::deletion::DrainSignal;
 use crate::id::{GraphId, TenantId};
 use crate::record::GraphRecord;
 use crate::registry::RegistryInner;
+use crate::residency::{
+    self, Flight, LoadError, MemoryError, Residency, ResidencyCore, ResidencyError, ResidencyState,
+    WriteError,
+};
 use crate::tenant::TenantAccount;
 use crate::{ImportPermit, LimitError};
 
@@ -148,8 +153,9 @@ impl AdmissionLimits {
 ///
 /// `Loading` → `Active` when its state is installed; `Active` → `Failed` when
 /// a worker panics; any status → `Deleting` on deletion, after which the graph
-/// is removed once no handle or worker pins it. A graph is never unloaded
-/// while registered (bounded residency is not part of this release).
+/// is removed once no handle or worker pins it. Whether its state is in
+/// memory is a separate property, [`ResidencyState`]: a `bounded` graph may
+/// be unloaded and loaded again while `Active`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GraphStatus {
@@ -239,9 +245,9 @@ pub(crate) struct Slot<S> {
     /// returns, while still holding the lock: a writer that unwinds leaves it
     /// set, and `parking_lot` does not poison, so this bit is what keeps
     /// queued jobs away from a half-mutated state.
-    failed: bool,
-    /// `None` while loading and after removal.
-    state: Option<S>,
+    pub(crate) failed: bool,
+    /// `None` while loading, while unloaded and after removal.
+    pub(crate) state: Option<S>,
 }
 
 /// Everything the registry keeps for one graph.
@@ -257,7 +263,7 @@ pub(crate) struct GraphCell<S> {
     pins: AtomicUsize,
     /// Set by the one call that removes the graph.
     finalized: AtomicBool,
-    slot: RwLock<Slot<S>>,
+    pub(crate) slot: RwLock<Slot<S>>,
     lanes: [Arc<Semaphore>; 3],
     limits: AdmissionLimits,
     query_limiter: Option<Arc<Semaphore>>,
@@ -268,6 +274,31 @@ pub(crate) struct GraphCell<S> {
     /// The descriptive record; changed only through
     /// [`Runtime::update_record`](crate::Runtime::update_record).
     pub(crate) record: parking_lot::Mutex<GraphRecord>,
+    /// Fixed at creation.
+    pub(crate) residency: Residency,
+    /// `residency::{RESIDENT, UNLOADING, UNLOADED, LOADING}`; see the unload
+    /// protocol in `residency.rs`. Always `RESIDENT` for a `Resident` graph.
+    pub(crate) residency_state: AtomicU8,
+    /// Milliseconds since the runtime started, at the last job that made
+    /// the graph resident (least recently used order).
+    pub(crate) last_used: AtomicU64,
+    /// Milliseconds since the runtime started, at the last load (cooldown).
+    pub(crate) loaded_at: AtomicU64,
+    /// The load in flight, shared by concurrent jobs.
+    pub(crate) flight: parking_lot::Mutex<Option<Arc<Flight>>>,
+    /// The error of the last load, cleared by a successful one.
+    pub(crate) load_failure: parking_lot::Mutex<Option<LoadError>>,
+    /// `None` when the runtime has no residency.
+    pub(crate) residency_core: Option<Arc<ResidencyCore<S>>>,
+}
+
+/// How a cell starts.
+pub(crate) struct CellInit<S> {
+    pub(crate) state: Option<S>,
+    pub(crate) residency: Residency,
+    /// Registered `Active` with no state, to be loaded on demand.
+    pub(crate) unloaded: bool,
+    pub(crate) residency_core: Option<Arc<ResidencyCore<S>>>,
 }
 
 impl<S> GraphCell<S> {
@@ -276,14 +307,25 @@ impl<S> GraphCell<S> {
         tenant: TenantId,
         limits: AdmissionLimits,
         registry: Weak<RegistryInner<S>>,
-        state: Option<S>,
+        init: CellInit<S>,
         account: Option<Arc<TenantAccount>>,
         record: GraphRecord,
     ) -> Self {
+        let CellInit {
+            state,
+            residency,
+            unloaded,
+            residency_core,
+        } = init;
+        let now = residency_core.as_ref().map_or(0, |core| core.now_ms());
         Self {
             id,
             tenant,
-            lifecycle: AtomicU8::new(if state.is_some() { ACTIVE } else { LOADING }),
+            lifecycle: AtomicU8::new(if state.is_some() || unloaded {
+                ACTIVE
+            } else {
+                LOADING
+            }),
             failed: AtomicBool::new(false),
             pins: AtomicUsize::new(0),
             finalized: AtomicBool::new(false),
@@ -300,6 +342,45 @@ impl<S> GraphCell<S> {
             drained: Arc::new(DrainSignal::default()),
             account,
             record: parking_lot::Mutex::new(record),
+            residency,
+            residency_state: AtomicU8::new(if unloaded {
+                residency::UNLOADED
+            } else {
+                residency::RESIDENT
+            }),
+            last_used: AtomicU64::new(now),
+            loaded_at: AtomicU64::new(now),
+            flight: parking_lot::Mutex::new(None),
+            load_failure: parking_lot::Mutex::new(None),
+            residency_core,
+        }
+    }
+
+    /// The lock-free failure flag.
+    pub(crate) fn failed_flag(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// The current number of pins.
+    pub(crate) fn pin_count(&self) -> usize {
+        self.pins.load(Ordering::SeqCst)
+    }
+
+    /// Every registered cell of the runtime (empty once the runtime is gone).
+    pub(crate) fn registry_cells(&self) -> Vec<Arc<Self>> {
+        self.registry
+            .upgrade()
+            .map(|registry| registry.cells())
+            .unwrap_or_default()
+    }
+
+    /// Sets the graph's settled bytes from `state`, if budgets are on.
+    pub(crate) fn settle_from(&self, state: &S) {
+        if let Some(core) = &self.residency_core
+            && core.ledger.budgets().is_some()
+        {
+            core.ledger
+                .settle(&self.ledger_account(), core.settled_bytes(state));
         }
     }
 
@@ -329,7 +410,11 @@ impl<S> GraphCell<S> {
 
     /// Installs the constructed state; fails if deletion began meanwhile.
     pub(crate) fn install(&self, state: S) -> bool {
-        self.slot.write().state = Some(state);
+        {
+            let mut guard = self.slot.write();
+            self.settle_from(&state);
+            guard.state = Some(state);
+        }
         if self
             .lifecycle
             .compare_exchange(LOADING, ACTIVE, Ordering::SeqCst, Ordering::SeqCst)
@@ -339,6 +424,7 @@ impl<S> GraphCell<S> {
         } else {
             // Deleting: drop the state now rather than at removal.
             drop(self.slot.write().state.take());
+            self.forget_bytes();
             false
         }
     }
@@ -377,10 +463,18 @@ impl<S> GraphCell<S> {
             return;
         }
         drop(self.slot.write().state.take());
+        self.forget_bytes();
         if let Some(registry) = self.registry.upgrade() {
             registry.remove(self);
         }
         self.drained.signal();
+    }
+
+    /// Gives back the graph's settled bytes (removed or deleted).
+    fn forget_bytes(&self) {
+        if let Some(core) = &self.residency_core {
+            core.ledger.settle(&self.ledger_account(), 0);
+        }
     }
 
     /// Shared body of every write job.
@@ -389,6 +483,21 @@ impl<S> GraphCell<S> {
         observer: &impl LockObserver,
         work: impl FnOnce(&mut S) -> R,
     ) -> Result<R, GraphUnavailable> {
+        self.run_write_reserving(observer, |_| Ok::<_, ()>(None), work)
+            .map(|result| result.unwrap_or_else(|()| unreachable!("no reservation is refused")))
+    }
+
+    /// Shared body of every write job, with a reservation taken under the
+    /// lock before the work ([ADR 0020 decision 5](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0020-memory-budgets-and-whole-graph-residency.md)).
+    /// `reserve` runs on the unchanged state; if it refuses, `work` does not
+    /// run. After `work` the graph's settled bytes are set from the state,
+    /// then the reservation is given back (also if `work` unwinds).
+    fn run_write_reserving<R, E>(
+        &self,
+        observer: &impl LockObserver,
+        reserve: impl FnOnce(&S) -> Result<Option<Reservation>, E>,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Result<Result<R, E>, GraphUnavailable> {
         // Declared first so it runs last: after the guard is released.
         let _released = ReleaseNotice(observer);
         observer.before_lock();
@@ -405,10 +514,15 @@ impl<S> GraphCell<S> {
         let Some(state) = slot.state.as_mut() else {
             return Err(GraphUnavailable);
         };
+        let _reservation = match reserve(state) {
+            Ok(reservation) => reservation,
+            Err(refused) => return Ok(Err(refused)),
+        };
         slot.failed = true;
         let result = work(state);
+        self.settle_from(state);
         slot.failed = false;
-        Ok(result)
+        Ok(Ok(result))
     }
 
     /// Shared body of every read job. Readers cannot write the `failed` bit
@@ -488,10 +602,16 @@ impl<S> Clone for Pin<S> {
 
 impl<S> Drop for Pin<S> {
     fn drop(&mut self) {
-        if self.0.pins.fetch_sub(1, Ordering::SeqCst) == 1
-            && self.0.lifecycle.load(Ordering::SeqCst) == DELETING
-        {
-            self.0.finalize();
+        if self.0.pins.fetch_sub(1, Ordering::SeqCst) == 1 {
+            if self.0.lifecycle.load(Ordering::SeqCst) == DELETING {
+                self.0.finalize();
+            } else if self.0.residency == Residency::Bounded
+                && let Some(core) = &self.0.residency_core
+            {
+                // The graph became inactive: a load waiting for room may
+                // now evict it.
+                core.ledger.notify();
+            }
         }
     }
 }
@@ -556,6 +676,32 @@ impl<S> GraphHandle<S> {
     /// The current lifecycle status. Lock-free.
     pub fn status(&self) -> GraphStatus {
         self.cell().status()
+    }
+
+    /// The graph's residency, fixed at creation.
+    pub fn residency(&self) -> Residency {
+        self.cell().residency
+    }
+
+    /// Where the graph's state is now. Lock-free. A `Resident` graph, and
+    /// every graph of a runtime without residency, is always
+    /// [`ResidencyState::Resident`] once active.
+    pub fn residency_state(&self) -> ResidencyState {
+        residency::state_of(self.cell().residency_state.load(Ordering::SeqCst))
+    }
+
+    /// The graph's accounted bytes (settled plus reserved), or `None` when
+    /// no budgets are set.
+    pub fn accounted_bytes(&self) -> Option<u64> {
+        let core = self.cell().residency_core.as_ref()?;
+        core.ledger.budgets()?;
+        Some(core.ledger.graph_total(&self.cell().id))
+    }
+
+    /// The error of the last load, if it failed; cleared by a successful
+    /// load.
+    pub fn load_failure(&self) -> Option<LoadError> {
+        self.cell().load_failure.lock().clone()
     }
 
     /// Whether a worker panicked on this graph (or [`Self::fail`] was
@@ -849,6 +995,81 @@ impl<S> Job<S> {
         work: impl FnOnce(&S) -> R,
     ) -> Result<R, GraphUnavailable> {
         self.admitted.pin.cell().run_read(observer, work)
+    }
+
+    /// Makes the graph's state resident before [`Self::write`] or
+    /// [`Self::read`] (ADR 0020 decisions 4 and 7). Returns at once for a
+    /// resident graph. For an unloaded `bounded` graph it loads it, sharing
+    /// the load with concurrent jobs, waiting in the load queue until
+    /// `deadline` if evicting inactive graphs or finishing work could make
+    /// room. Blocking: run it on a worker thread.
+    ///
+    /// The job's pin keeps the graph resident until the job is dropped,
+    /// also when its caller gave up (an HTTP timeout). A job that skips this
+    /// call on an unloaded graph gets [`GraphUnavailable`] from `write` and
+    /// `read`.
+    ///
+    /// # Errors
+    ///
+    /// [`ResidencyError::TooLarge`] at once if the load estimate alone
+    /// exceeds a budget; [`ResidencyError::Busy`] if there was no room by
+    /// `deadline`, nothing could make room, or the load queue is full;
+    /// [`ResidencyError::LoadFailed`]; [`ResidencyError::Deleted`];
+    /// [`ResidencyError::Unavailable`] for a failed graph.
+    pub fn ensure_resident(&self, deadline: std::time::Instant) -> Result<(), ResidencyError> {
+        self.admitted.pin.cell().ensure_resident(deadline)
+    }
+
+    /// Runs a batch that can make the graph grow under the exclusive lock,
+    /// after reserving `growth_bound(&state)` bytes from the graph, tenant
+    /// and global budgets in one step (ADR 0020 decision 5, Q4).
+    ///
+    /// `growth_bound` runs under the lock on the unchanged state and returns
+    /// an upper bound of the bytes the batch can add, reallocation peaks
+    /// included (from the engine's estimate for the batch's possible new
+    /// nodes and edges); 0 for a batch that cannot grow the graph. The
+    /// reservation is given back after `work` (which, for a durable graph,
+    /// includes the commit), also if `work` panics, and the graph's settled
+    /// bytes are set from its new state. Without budgets it behaves as
+    /// [`Self::write`]. A write never waits for an eviction.
+    ///
+    /// # Errors
+    ///
+    /// [`WriteError::Unavailable`] if the graph has failed or is not
+    /// resident; [`WriteError::Memory`] with
+    /// [`MemoryError::BudgetExceeded`] (graph or tenant budget),
+    /// [`MemoryError::Busy`] (only the global budget) or
+    /// [`MemoryError::TooLarge`] (the bound alone exceeds a budget). In
+    /// every error case `work` did not run: data and revision are unchanged
+    /// and reads are still served.
+    pub fn write_reserving<R>(
+        &self,
+        observer: &impl LockObserver,
+        growth_bound: impl FnOnce(&S) -> u64,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, WriteError> {
+        let cell = self.admitted.pin.cell();
+        let reserve = |state: &S| -> Result<Option<Reservation>, MemoryError> {
+            let Some(core) = cell.residency_core.as_ref() else {
+                return Ok(None);
+            };
+            if core.ledger.budgets().is_none() {
+                return Ok(None);
+            }
+            let bound = growth_bound(state);
+            if bound == 0 {
+                return Ok(None);
+            }
+            core.ledger
+                .try_reserve(&cell.ledger_account(), bound)
+                .map(Some)
+                .map_err(residency::memory_error)
+        };
+        match cell.run_write_reserving(observer, reserve, work) {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(error)) => Err(WriteError::Memory(error)),
+            Err(GraphUnavailable) => Err(WriteError::Unavailable),
+        }
     }
 }
 
