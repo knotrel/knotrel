@@ -185,6 +185,7 @@ pub(crate) enum ErrorCode {
     GraphDesynchronized,
     GraphNotFound,
     GraphQuotaExceeded,
+    GraphTooLarge,
     GraphUnavailable,
     GraphUninitialized,
     IdempotencyKeyReused,
@@ -202,6 +203,8 @@ pub(crate) enum ErrorCode {
     InvalidRequest,
     LeaseExpired,
     Loading,
+    MemoryBudgetExceeded,
+    MemoryBusy,
     ModeConflict,
     NodeLimitExceeded,
     OutOfOrderSequence,
@@ -235,7 +238,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 63] = [
+    pub(crate) const ALL: [Self; 66] = [
         Self::AuthorityMismatch,
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
@@ -253,6 +256,7 @@ impl ErrorCode {
         Self::GraphDesynchronized,
         Self::GraphNotFound,
         Self::GraphQuotaExceeded,
+        Self::GraphTooLarge,
         Self::GraphUnavailable,
         Self::GraphUninitialized,
         Self::IdempotencyKeyReused,
@@ -270,6 +274,8 @@ impl ErrorCode {
         Self::InvalidRequest,
         Self::LeaseExpired,
         Self::Loading,
+        Self::MemoryBudgetExceeded,
+        Self::MemoryBusy,
         Self::ModeConflict,
         Self::NodeLimitExceeded,
         Self::OutOfOrderSequence,
@@ -320,6 +326,7 @@ impl ErrorCode {
             Self::GraphDesynchronized => "graph_desynchronized",
             Self::GraphNotFound => "graph_not_found",
             Self::GraphQuotaExceeded => "graph_quota_exceeded",
+            Self::GraphTooLarge => "graph_too_large",
             Self::GraphUnavailable => "graph_unavailable",
             Self::GraphUninitialized => "graph_uninitialized",
             Self::IdempotencyKeyReused => "idempotency_key_reused",
@@ -337,6 +344,8 @@ impl ErrorCode {
             Self::InvalidRequest => "invalid_request",
             Self::LeaseExpired => "lease_expired",
             Self::Loading => "loading",
+            Self::MemoryBudgetExceeded => "memory_budget_exceeded",
+            Self::MemoryBusy => "memory_busy",
             Self::ModeConflict => "mode_conflict",
             Self::NodeLimitExceeded => "node_limit_exceeded",
             Self::OutOfOrderSequence => "out_of_order_sequence",
@@ -2017,6 +2026,7 @@ fn feeder_error_on(target: &Target, err: crate::service::FeederError) -> Respons
 pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
     use crate::service::{FeederError, Lane};
     match err {
+        FeederError::Memory(refusal) => refusal.response(),
         FeederError::ImportInProgress => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::ImportInProgress,
@@ -2212,6 +2222,7 @@ fn graph_id_value(id: std::borrow::Cow<'static, str>) -> Option<axum::http::Head
 /// deleted after its lookup answers 404 `graph_not_found`.
 pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response {
     let (status, code, message) = match error {
+        ServiceError::Memory(refusal) => return refusal.response(),
         ServiceError::Busy | ServiceError::TenantQuota => (
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::Busy,
@@ -3223,6 +3234,7 @@ mod tests {
                 "graph_desynchronized",
                 "graph_not_found",
                 "graph_quota_exceeded",
+                "graph_too_large",
                 "graph_unavailable",
                 "graph_uninitialized",
                 "idempotency_key_reused",
@@ -3240,6 +3252,8 @@ mod tests {
                 "invalid_request",
                 "lease_expired",
                 "loading",
+                "memory_budget_exceeded",
+                "memory_busy",
                 "mode_conflict",
                 "node_limit_exceeded",
                 "out_of_order_sequence",

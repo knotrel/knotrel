@@ -31,6 +31,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   graph_desynchronized: 'The graph is desynchronized; only a replacement import can recover it.',
   graph_not_found: 'No such graph is visible to this identity.',
   graph_quota_exceeded: "The tenant's graph quota is reached; delete a graph first.",
+  graph_too_large:
+    'The graph alone would exceed a memory budget (KNOTREL_MEMORY_BUDGET and its tenant and graph budgets). Nothing was changed; raise the budget or use a smaller graph.',
   graph_unavailable: 'The graph has failed and refuses all work; delete and recreate it.',
   graph_uninitialized: 'No baseline has been imported yet.',
   idempotency_key_reused: 'This idempotency key was already used for a different request.',
@@ -51,6 +53,9 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   invalid_request: 'The server rejected the request shape or a node ID.',
   lease_expired: 'The feeder lease expired.',
   loading: 'A baseline is loading.',
+  memory_budget_exceeded:
+    "The graph's or the tenant's memory budget has no room for this growth. Nothing was applied and reads still work; delete data or graphs, or raise the budget.",
+  memory_busy: 'The server memory budget has no room right now. Nothing was applied; retry later.',
   mode_conflict: 'The endpoint is not available in the current server mode.',
   node_limit_exceeded: 'The configured node ceiling would be exceeded. Nothing was changed.',
   out_of_order_sequence: 'A feeder delivery sequence arrived out of order.',

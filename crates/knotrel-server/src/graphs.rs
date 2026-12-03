@@ -670,6 +670,17 @@ pub(crate) async fn create(
             };
         }
     }
+    // Reserved before anything changes; given back once the graph's own
+    // bytes are accounted (ADR 0020 decisions 5 and 7).
+    let _reservation = match crate::residency::reserve(
+        &service,
+        &tenant,
+        None,
+        crate::residency::creation_bytes(&graphs.config, engine),
+    ) {
+        Ok(reservation) => reservation,
+        Err(refusal) => return refusal.response(),
+    };
     let state = GraphState::new(
         ServiceGraph::empty(
             engine,
@@ -782,6 +793,17 @@ fn create_persisted(
     if !txn.has_room() {
         return server_graph_limit();
     }
+    // Reserved before the registry or the catalog changes; given back once
+    // the graph's own bytes are accounted (ADR 0020 decisions 5 and 7).
+    let _reservation = match crate::residency::reserve(
+        service,
+        &tenant,
+        None,
+        crate::residency::creation_bytes(&graphs.config, engine),
+    ) {
+        Ok(reservation) => reservation,
+        Err(refusal) => return refusal.response(),
+    };
     let loading = match service.runtime().create_loading_with_record(
         &tenant,
         graphs.limits,

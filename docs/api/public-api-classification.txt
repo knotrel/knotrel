@@ -1496,6 +1496,26 @@ experimental knotrel_server::ServerConfig::wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::with_wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::durable_default_graph
 experimental knotrel_server::ServerConfig::with_durable_default_graph
+experimental knotrel_server::ServerConfig::DEFAULT_MAX_CONCURRENT_LOADS
+experimental knotrel_server::ServerConfig::DEFAULT_MAX_QUEUED_LOADS
+experimental knotrel_server::ServerConfig::DEFAULT_MEMORY_HIGH_WATERMARK
+experimental knotrel_server::ServerConfig::DEFAULT_MEMORY_LOW_WATERMARK
+experimental knotrel_server::ServerConfig::DEFAULT_RESIDENCY_COOLDOWN
+experimental knotrel_server::ServerConfig::MAX_CONCURRENT_LOADS_LIMIT
+experimental knotrel_server::ServerConfig::MAX_QUEUED_LOADS_LIMIT
+experimental knotrel_server::ServerConfig::graph_memory_budget
+experimental knotrel_server::ServerConfig::max_concurrent_loads
+experimental knotrel_server::ServerConfig::max_queued_loads
+experimental knotrel_server::ServerConfig::memory_budget
+experimental knotrel_server::ServerConfig::memory_watermarks
+experimental knotrel_server::ServerConfig::residency_cooldown
+experimental knotrel_server::ServerConfig::tenant_memory_budget
+experimental knotrel_server::ServerConfig::with_graph_loads
+experimental knotrel_server::ServerConfig::with_graph_memory_budget
+experimental knotrel_server::ServerConfig::with_memory_budget
+experimental knotrel_server::ServerConfig::with_memory_watermarks
+experimental knotrel_server::ServerConfig::with_residency_cooldown
+experimental knotrel_server::ServerConfig::with_tenant_memory_budget
 stable       knotrel_server::ServerConfig::with_topology_lifecycle
 stable       knotrel_server::ServerMode
 stable       impl core::clone::Clone for knotrel_server::ServerMode

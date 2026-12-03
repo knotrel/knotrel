@@ -119,6 +119,7 @@ mod lifecycle;
 mod logging;
 mod metrics;
 mod persistence;
+mod residency;
 mod serve;
 mod service;
 mod snapshot;

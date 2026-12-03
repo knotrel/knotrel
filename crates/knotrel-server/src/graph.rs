@@ -8,6 +8,9 @@
 //! [`ServiceGraph`] method, which is also where the node index is maintained.
 
 use std::collections::BTreeSet;
+
+use knotrel_core::BatchOp;
+use knotrel_runtime::Growth;
 use std::ops::Bound;
 
 use knotrel_core::{
@@ -40,6 +43,16 @@ pub(crate) enum Topology {
     /// Lifecycle support enabled: registered topology with flags.
     Lifecycle(LifecycleGraph),
 }
+
+/// Bytes of one B-tree leaf of the inspection index (parent pointer, index,
+/// length and eleven `u64` keys), as `knotrel-core` counts its sets.
+const INDEX_LEAF_BYTES: u64 = 104;
+/// Most keys of one leaf.
+const INDEX_LEAF_KEYS: usize = 11;
+/// Bytes per entry of an index larger than one leaf.
+const INDEX_ENTRY_BYTES: u64 = 29;
+/// Bytes of an index larger than one leaf beyond its entries.
+const INDEX_SET_BYTES: u64 = INDEX_LEAF_BYTES + 200;
 
 /// Most entries (nodes or incidences) one inspection page may examine.
 ///
@@ -156,6 +169,58 @@ impl ServiceGraph {
             Topology::Plain(graph) => graph.contains_node(node),
             Topology::Lifecycle(graph) => graph.node_active(node).is_some(),
         }
+    }
+
+    /// Accounted bytes of this graph (ADR 0020 decision 1, the engine's
+    /// part): the engine's report of the containers it owns, plus the
+    /// inspection node index the server keeps beside it. O(1), except `hdt`:
+    /// O(levels). No traversal.
+    ///
+    /// The index is a `BTreeSet<u64>`, counted like the engines count their
+    /// B-tree sets: one 104-byte leaf for at most 11 nodes, otherwise 304
+    /// bytes plus 29 per node (non-root nodes are at least five-elevenths
+    /// full; `knotrel-core`'s memory module derives the constants). It never
+    /// counts what the runtime's fixed amount per graph stands for.
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let engine = match &self.topology {
+            Topology::Plain(graph) => graph.allocated_bytes(),
+            Topology::Lifecycle(graph) => graph.allocated_bytes(),
+        };
+        let index = self.order.as_ref().map_or(0, |order| match order.len() {
+            0 => 0,
+            1..=INDEX_LEAF_KEYS => INDEX_LEAF_BYTES,
+            len => INDEX_SET_BYTES.saturating_add((len as u64).saturating_mul(INDEX_ENTRY_BYTES)),
+        });
+        engine.saturating_add(index)
+    }
+
+    /// The upfront bound of a batch's growth (ADR 0023 decision 2): the
+    /// engine's bound for `ops`, plus the inspection index's entries for
+    /// new nodes, computed without changing the graph. O(ops) expected.
+    pub(crate) fn growth_bound(&self, ops: &[BatchOp]) -> Growth {
+        let engine = match &self.topology {
+            Topology::Plain(graph) => graph.growth_bound(ops),
+            Topology::Lifecycle(graph) => graph.growth_bound(ops),
+        };
+        let engine = Growth::new(engine.bytes(), engine.may_exceed());
+        if self.order.is_none() {
+            return engine;
+        }
+        // Each added node and each link endpoint can add one index entry,
+        // and the set can outgrow its single leaf once.
+        let entries = ops
+            .iter()
+            .map(|op| match op {
+                BatchOp::AddNode(_) => 1u64,
+                BatchOp::Link(..) => 2,
+                _ => 0,
+            })
+            .sum::<u64>();
+        if entries == 0 {
+            return engine;
+        }
+        let index = INDEX_SET_BYTES.saturating_add(entries.saturating_mul(INDEX_ENTRY_BYTES));
+        Growth::new(engine.bytes().saturating_add(index), engine.may_exceed())
     }
 
     pub(crate) fn add_node(&mut self, node: u64) -> Result<bool, GraphError> {

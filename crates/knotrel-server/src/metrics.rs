@@ -32,7 +32,7 @@ use prometheus_client::{
     encoding::{DescriptorEncoder, EncodeMetric, prometheus_text},
     metrics::{
         MetricType,
-        counter::Counter,
+        counter::{ConstCounter, Counter},
         family::Family,
         gauge::{ConstGauge, Gauge},
         histogram::Histogram,
@@ -552,7 +552,9 @@ impl FeederRejection {
             | FeederError::PreconditionFailed(_)
             | FeederError::MalformedJson
             | FeederError::UnprocessableJson(_)
-            | FeederError::PayloadTooLarge => return None,
+            | FeederError::PayloadTooLarge
+            // Counted by `knotrel_memory_refusals_total`.
+            | FeederError::Memory(_) => return None,
         })
     }
 
@@ -1742,6 +1744,66 @@ fn gauge_seconds(
     ConstGauge::new(seconds).encode(metric)
 }
 
+/// The memory budget metrics (ADR 0020, ADR 0023), read at scrape time from
+/// the runtime's ledger; absent without `KNOTREL_MEMORY_BUDGET`. Labels are
+/// bounded: three scopes and three refusal codes, never a graph or tenant.
+fn encode_memory(
+    service: &Service,
+    encoder: &mut DescriptorEncoder,
+) -> Result<(), std::fmt::Error> {
+    use crate::residency::MemoryRefusal;
+    let runtime = service.runtime();
+    let Some(usage) = runtime.memory_usage() else {
+        return Ok(());
+    };
+    let as_gauge = |bytes: u64| ConstGauge::new(i64::try_from(bytes).unwrap_or(i64::MAX));
+    let mut budgets = encoder.encode_descriptor(
+        "knotrel_memory_budget_bytes",
+        "Memory budget in accounted bytes, by scope: global (KNOTREL_MEMORY_BUDGET), tenant (each tenant's) and graph (each graph's). Accounted bytes are not RSS.",
+        None,
+        MetricType::Gauge,
+    )?;
+    for (scope, bytes) in [
+        ("global", usage.budgets.global()),
+        ("tenant", usage.budgets.tenant()),
+        ("graph", usage.budgets.graph()),
+    ] {
+        as_gauge(bytes).encode(budgets.encode_family(&[("scope", scope)])?)?;
+    }
+    let accounted = encoder.encode_descriptor(
+        "knotrel_memory_accounted_bytes",
+        "Accounted bytes of the process: every resident graph's engine report and fixed amount, plus reservations of work in progress. May exceed the global budget after growth that could not be bounded beforehand.",
+        None,
+        MetricType::Gauge,
+    )?;
+    as_gauge(usage.accounted_bytes).encode(accounted)?;
+    let reserved = encoder.encode_descriptor(
+        "knotrel_memory_reserved_bytes",
+        "The part of knotrel_memory_accounted_bytes reserved by work in progress (creations, imports, growing batches).",
+        None,
+        MetricType::Gauge,
+    )?;
+    as_gauge(usage.reserved_bytes).encode(reserved)?;
+    let pressure = encoder.encode_descriptor(
+        "knotrel_memory_pressure",
+        "1 while accounted bytes are above the high watermark of the global budget or some tenant is above its budget, else 0. While it stays 1 and nothing can be evicted, growing batches keep being refused.",
+        None,
+        MetricType::Gauge,
+    )?;
+    ConstGauge::new(i64::from(runtime.eviction_needed())).encode(pressure)?;
+    let mut refusals = encoder.encode_descriptor(
+        "knotrel_memory_refusals",
+        "Requests refused for memory before they changed anything, by error code (memory_busy, memory_budget_exceeded, graph_too_large).",
+        None,
+        MetricType::Counter,
+    )?;
+    for refusal in MemoryRefusal::ALL {
+        ConstCounter::new(service.memory_refusals(refusal))
+            .encode(refusals.encode_family(&[("code", refusal.code().as_str())])?)?;
+    }
+    Ok(())
+}
+
 impl Collector for HealthCollector {
     fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
         let info = self.service.info();
@@ -1776,6 +1838,7 @@ impl Collector for HealthCollector {
             ConstGauge::new(i64::try_from(*limit).unwrap_or(i64::MAX))
                 .encode(capacity.encode_family(&labels)?)?;
         }
+        encode_memory(&self.service, &mut encoder)?;
         gauge(
             &mut encoder,
             "knotrel_service_unavailable",

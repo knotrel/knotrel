@@ -1889,3 +1889,47 @@ by `metrics::tests::rejection_series_pair_each_reason_with_its_lane` and
 
 **Overhead.** Not measured here: the request-path cost of scoped routes is
 tracked by #188, and no performance claim is made.
+
+## 25. Memory budget metrics (experimental, new in 1.4)
+
+Registered only with `KNOTREL_MEMORY_BUDGET`
+([ADR 0020](architecture/0020-memory-budgets-and-whole-graph-residency.md),
+[ADR 0023](architecture/0023-growth-reservation-and-reconciliation.md),
+[http-api.md](http-api.md#memory-budgets-and-residency-experimental-new-in-14));
+they are not among the stable families. Without a budget none of these
+series exists. They are computed at scrape time from the runtime's ledger
+and three counters, so every series exists from startup.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `knotrel_memory_budget_bytes{scope}` | gauge, bytes | the configured budget: `scope="global"` is `KNOTREL_MEMORY_BUDGET`, `scope="tenant"` the budget of each tenant and `scope="graph"` the budget of each graph, inherited when unset |
+| `knotrel_memory_accounted_bytes` | gauge, bytes | accounted bytes of the process: every resident graph's engine report, inspection index estimate and fixed 64 KiB, plus reservations in progress. Not RSS. It may exceed the global budget after growth that could not be bounded beforehand |
+| `knotrel_memory_reserved_bytes` | gauge, bytes | the part of the accounted bytes reserved by work in progress (creations, imports, growing batches) |
+| `knotrel_memory_pressure` | gauge | `1` while the accounted bytes are above the high watermark of the global budget or a tenant is above its budget, else `0` |
+| `knotrel_memory_refusals_total{code}` | counter | requests refused for memory before they changed anything, by error code: `memory_busy`, `memory_budget_exceeded` or `graph_too_large` |
+
+**Labels.** `scope` has three values and `code` three, fixed at compile
+time; no series carries a graph or tenant label. The bound grows by 10
+series (3 + 1 + 1 + 1 + 3, plus nothing per graph or tenant), and only
+with a budget.
+
+**What the operator sees when nothing can be evicted.** The accounted bytes
+stay above `knotrel_memory_budget_bytes{scope="global"}`,
+`knotrel_memory_pressure` stays `1`, and `knotrel_memory_refusals_total`
+rises while growing writes are refused; each refusal is logged at `warn`
+with its `code` and the bytes. Reads and batches that cannot grow are
+served. No maximum overshoot and no recovery time are promised. Until
+`bounded` residency is implemented (#159) every graph is resident, so this
+is the only behaviour over budget.
+
+**Not counted.** The per-graph windows of the server (feeder event
+deduplication, the idempotency window of durable graphs) are not in the
+accounted bytes yet (#159). Load and eviction metrics come with `bounded`
+residency.
+
+**Tests.** `tests/memory.rs` checks the series, their values without and
+with a budget, a cut that raises the accounted bytes, two graphs growing on
+one budget, an overshoot that nothing can evict, and the refusal counters.
+
+**Overhead.** One ledger read per scrape; not measured, and no performance
+claim is made (#188).

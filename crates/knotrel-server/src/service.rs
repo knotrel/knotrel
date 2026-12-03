@@ -21,8 +21,8 @@ use crate::{
 use knotrel_core::ConnectivityGraph;
 use knotrel_core::{EngineConfig, GraphError};
 use knotrel_runtime::{
-    AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphSync, GraphUnavailable, Runtime,
-    SessionError,
+    AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphSync, GraphUnavailable, Growth,
+    Runtime, SessionError,
 };
 use std::{
     sync::{
@@ -662,6 +662,10 @@ pub(crate) enum FeederError {
     /// The created graph started deleting after its lookup (HTTP 404
     /// `graph_not_found`); never produced by the default graph.
     GraphGone,
+    /// A memory budget refused the request before it applied anything
+    /// (ADR 0023): events that could grow the graph, or an import whose
+    /// graph does not fit.
+    Memory(crate::residency::MemoryRefusal),
 }
 
 /// Feeder barrier declaration request payload.
@@ -722,6 +726,7 @@ impl FeederError {
             ServiceError::Unavailable
             | ServiceError::DurabilityFailed
             | ServiceError::IdempotencyKeyReused => Self::Unavailable,
+            ServiceError::Memory(refusal) => Self::Memory(refusal),
         }
     }
 }
@@ -774,6 +779,8 @@ pub(crate) struct ServiceInner {
     snapshots: Option<Arc<crate::snapshot::SnapshotDir>>,
     /// Whether the default graph is durable (ADR 0019 decision 2).
     durable: bool,
+    /// Memory refusals by code (`knotrel_memory_refusals_total`).
+    memory_refusals: crate::residency::Refusals,
 }
 
 /// Graph and revision share one read-write lock: snapshots cannot split a batch
@@ -821,6 +828,74 @@ impl knotrel_runtime::GroupCommit for GraphState {
             .as_mut()
             .map_or(Ok(()), |log| log.sync().map(drop))
     }
+}
+
+/// The accounted bytes of a graph's state (ADR 0020 decision 1, the
+/// engine's part): the engine's containers and the inspection node index.
+/// The runtime adds its fixed amount per graph (64 KiB), which stands for
+/// the registry entry, record, admission lanes and synchronization state;
+/// none of those is counted here, so nothing is counted twice. The
+/// deduplication and idempotency windows are not accounted yet (#159).
+impl knotrel_runtime::Footprint for GraphState {
+    fn accounted_bytes(&self) -> u64 {
+        self.graph.allocated_bytes()
+    }
+}
+
+/// The engine operations of a request's mutations, for the batch's growth
+/// bound; queries are left out.
+pub(crate) fn batch_ops(operations: &[Operation]) -> Vec<knotrel_core::BatchOp> {
+    use knotrel_core::BatchOp;
+    operations
+        .iter()
+        .filter_map(|operation| match *operation {
+            Operation::AddNode { node } => Some(BatchOp::AddNode(node.0)),
+            Operation::Link { source, target } => Some(BatchOp::Link(source.0, target.0)),
+            Operation::Cut { source, target } => Some(BatchOp::Cut(source.0, target.0)),
+            Operation::SetNodeActive { node, active } => {
+                Some(BatchOp::SetNodeActive(node.0, active))
+            }
+            Operation::SetEdgeEnabled {
+                source,
+                target,
+                enabled,
+            } => Some(BatchOp::SetEdgeEnabled(source.0, target.0, enabled)),
+            Operation::RemoveNode { node } => Some(BatchOp::RemoveNode(node.0)),
+            Operation::Connected { .. }
+            | Operation::NodeState { .. }
+            | Operation::EdgeState { .. } => None,
+        })
+        .collect()
+}
+
+/// The engine operations of a feeder events request, for its growth bound.
+/// A malformed event contributes nothing: the batch refuses it anyway.
+fn event_ops(events: &[crate::api::FeederEvent]) -> Vec<knotrel_core::BatchOp> {
+    use crate::api::{FeederOperation, WireOp};
+    use knotrel_core::BatchOp;
+    events
+        .iter()
+        .filter_map(|event| {
+            let WireOp::Known(operation) = &event.op else {
+                return None;
+            };
+            let pair = event.source.zip(event.target).map(|(s, t)| (s.0, t.0));
+            let node = event.node.map(|node| node.0);
+            match operation {
+                FeederOperation::AddNode => node.map(BatchOp::AddNode),
+                FeederOperation::Link => pair.map(|(s, t)| BatchOp::Link(s, t)),
+                FeederOperation::Cut => pair.map(|(s, t)| BatchOp::Cut(s, t)),
+                FeederOperation::SetNodeActive => node
+                    .zip(event.active)
+                    .map(|(node, active)| BatchOp::SetNodeActive(node, active)),
+                FeederOperation::SetEdgeEnabled => pair
+                    .zip(event.enabled)
+                    .map(|((s, t), enabled)| BatchOp::SetEdgeEnabled(s, t, enabled)),
+                FeederOperation::RemoveNode => node.map(BatchOp::RemoveNode),
+                FeederOperation::Progress => None,
+            }
+        })
+        .collect()
 }
 
 /// What a durable write answered (see [`GraphState::apply_durable`]).
@@ -1968,6 +2043,9 @@ pub(crate) enum ServiceError {
     /// The request's `Idempotency-Key` was committed on this durable graph
     /// with a different request (HTTP 422 `idempotency_key_reused`).
     IdempotencyKeyReused,
+    /// A memory budget refused the work before it ran (ADR 0023): HTTP 409
+    /// `memory_budget_exceeded` or `graph_too_large`, or 503 `memory_busy`.
+    Memory(crate::residency::MemoryRefusal),
 }
 
 /// The graph a job runs on: the default graph of the single-graph routes, or
@@ -2273,9 +2351,15 @@ impl Service {
         )
         .and_then(|limits| limits.with_max_concurrent_queries(config.max_concurrent_queries()))
         .expect("ServerConfig validates the admission limits");
-        let runtime = Runtime::new(
-            knotrel_runtime::RuntimeConfig::default().with_tenant_quotas(config.tenant_quotas()),
-        );
+        let runtime_config =
+            knotrel_runtime::RuntimeConfig::default().with_tenant_quotas(config.tenant_quotas());
+        // With a memory budget the runtime accounts, reserves and refuses
+        // (ADR 0020, ADR 0023); without one it is the 1.3 runtime.
+        let runtime = if config.memory_budget().is_some() {
+            Runtime::with_residency(runtime_config, config.residency_config(), None)
+        } else {
+            Runtime::new(runtime_config)
+        };
         let info_limits = graph.limits();
         let info_inspection = graph.is_inspectable();
 
@@ -2333,6 +2417,7 @@ impl Service {
             telemetry,
             snapshots: config.snapshots().cloned(),
             durable,
+            memory_refusals: crate::residency::Refusals::default(),
         }));
         if mode == ServerMode::SourceManaged
             && let Some(dir) = service.snapshots.clone()
@@ -2519,6 +2604,28 @@ impl Service {
     }
 
     /// Counts a request refused before its graph job or import ran.
+    /// Counts a memory refusal for `knotrel_memory_refusals_total`.
+    pub(crate) fn count_memory_refusal(&self, refusal: crate::residency::MemoryRefusal) {
+        self.memory_refusals.count(refusal);
+    }
+
+    /// The number of memory refusals with `refusal`'s code.
+    pub(crate) fn memory_refusals(&self, refusal: crate::residency::MemoryRefusal) -> u64 {
+        self.memory_refusals.get(refusal)
+    }
+
+    /// The refusal of a growing batch whose growth could not be reserved,
+    /// counted.
+    fn refuse_growth(&self, error: knotrel_runtime::MemoryError) -> ServiceError {
+        let refusal = crate::residency::MemoryRefusal::of_write(error);
+        tracing::warn!(
+            code = refusal.code().as_str(),
+            "batch refused for memory; nothing applied"
+        );
+        self.count_memory_refusal(refusal);
+        ServiceError::Memory(refusal)
+    }
+
     pub(crate) fn count_rejection(&self, reason: Rejection) {
         if let Some(telemetry) = &self.telemetry {
             telemetry.reject(reason);
@@ -2906,6 +3013,18 @@ impl Service {
                 topology_lifecycle,
                 inspection,
             )?;
+            // The new graph's bytes are reserved before it replaces the
+            // current one, whose bytes stay counted until then (ADR 0020
+            // decision 5). A refusal changes nothing. Held until the
+            // publication has settled the graph's new size.
+            let handle = worker_target.handle(&service);
+            let _reservation = crate::residency::reserve(
+                &service,
+                handle.tenant(),
+                Some(handle.id()),
+                candidate.allocated_bytes(),
+            )
+            .map_err(FeederError::Memory)?;
 
             job.import.observe(ImportObservation::begin_publish);
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
@@ -3136,11 +3255,13 @@ impl Service {
             return self.execute_durable(target, kind, operations, key).await;
         }
         let lane = Lane::Shared;
-        self.run_on(
+        let ops = batch_ops(&operations);
+        self.run_on_growing(
             target,
             lane,
             kind,
             JobEffect::MayChangeState,
+            move |state| state.graph.growth_bound(&ops),
             move |state| {
                 if let Some(refused) =
                     state.refuse_unsynchronized(mode, &instance_id, operations.len())
@@ -3195,6 +3316,7 @@ impl Service {
             _ => RequestKind::Batch,
         };
         let encoded = encode_operations(request, &operations);
+        let ops = batch_ops(&operations);
         let stamp = key.map(|key| knotrel_storage::wal::IdempotencyStamp {
             request_digest: request_digest(&encoded),
             key,
@@ -3225,7 +3347,7 @@ impl Service {
             let gauges = worker_target.is_default();
             let answer = job.write_group(
                 &timer,
-                |_| knotrel_runtime::Growth::NONE,
+                move |state| state.graph.growth_bound(&ops),
                 move |state| {
                     let telemetry = worker.telemetry.as_deref().filter(|_| gauges);
                     let answer =
@@ -3238,6 +3360,9 @@ impl Service {
             panic_guard.success = true;
             match answer {
                 Ok(answer) => Ok(answer),
+                Err(knotrel_runtime::GroupWriteError::Memory(error)) => {
+                    Err(service.refuse_growth(error))
+                }
                 Err(knotrel_runtime::GroupWriteError::Commit(error)) => {
                     tracing::error!(%error, "durable graph failed: commit failed; serving nothing until recovered from disk");
                     Err(ServiceError::DurabilityFailed)
@@ -3528,6 +3653,7 @@ impl Service {
         worker_name: &'static str,
         kind: JobKind,
         mutate: bool,
+        growth: impl FnOnce(&GraphState) -> Growth + Send + 'static,
         op: F,
     ) -> Result<T, FeederError>
     where
@@ -3575,7 +3701,7 @@ impl Service {
             // released, also when unwinding.
             let mut catchup = CatchupRecorder::new(telemetry.clone());
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
-            let outcome = job.write(&timer, |state| {
+            let outcome = job.write_reserving(&timer, growth, |state| {
                 let before = state.sync_point();
                 let result = op(state, mode, &service.instance_id);
                 before.log_transition(
@@ -3597,11 +3723,20 @@ impl Service {
                 }
                 result
             });
-            let Ok(result) = outcome else {
-                if let Some(telemetry) = telemetry {
-                    telemetry.reject(Rejection::Unavailable);
+            let result = match outcome {
+                Ok(result) => result,
+                Err(knotrel_runtime::WriteError::Memory(error)) => {
+                    let ServiceError::Memory(refusal) = service.refuse_growth(error) else {
+                        unreachable!("refuse_growth answers a memory refusal")
+                    };
+                    return Err(FeederError::Memory(refusal));
                 }
-                return Err(FeederError::Unavailable);
+                Err(_) => {
+                    if let Some(telemetry) = telemetry {
+                        telemetry.reject(Rejection::Unavailable);
+                    }
+                    return Err(FeederError::Unavailable);
+                }
             };
             lifecycle.check_worker_post_lock_hook();
             panic_guard.success = true;
@@ -3632,6 +3767,10 @@ impl Service {
             "events",
             JobKind::FeederEvents,
             true,
+            {
+                let ops = event_ops(&req.events);
+                move |state: &GraphState| state.graph.growth_bound(&ops)
+            },
             move |state, mode, inst| state.apply_events(req, mode, inst, telemetry.as_deref()),
         )
         .await
@@ -3649,6 +3788,7 @@ impl Service {
             "gap",
             JobKind::FeederGap,
             true,
+            |_| Growth::NONE,
             move |state, mode, inst| state.declare_gap(req, mode, inst, telemetry.as_deref()),
         )
         .await
@@ -3665,6 +3805,7 @@ impl Service {
             "barrier",
             JobKind::FeederBarrier,
             false,
+            |_| Growth::NONE,
             move |state, mode, inst| state.declare_barrier(req, mode, inst),
         )
         .await
@@ -3854,6 +3995,25 @@ impl Service {
         effect: JobEffect,
         work: impl FnOnce(&mut GraphState) -> R + Send + 'static,
     ) -> Result<R, ServiceError> {
+        self.run_on_growing(target, lane, kind, effect, |_| Growth::NONE, work)
+            .await
+    }
+
+    /// [`Service::run_on`] for a batch that can grow the graph: `growth`
+    /// runs under the lock on the unchanged state and bounds the batch's
+    /// growth, which is reserved over the graph, tenant and global budgets
+    /// before `work` (ADR 0023 decision 2). A refused reservation answers
+    /// [`ServiceError::Memory`] and `work` does not run. Without a memory
+    /// budget it is [`Service::run_on`].
+    async fn run_on_growing<R: Send + 'static>(
+        &self,
+        target: &Target,
+        lane: Lane,
+        kind: JobKind,
+        effect: JobEffect,
+        growth: impl FnOnce(&GraphState) -> Growth + Send + 'static,
+        work: impl FnOnce(&mut GraphState) -> R + Send + 'static,
+    ) -> Result<R, ServiceError> {
         let (admitted, job_guard) = self.admit_on(target, lane)?;
         let job = admitted.start().await;
         let worker_target = target.clone();
@@ -3883,7 +4043,7 @@ impl Service {
             lifecycle.check_worker_hook();
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let result = job
-                .write(&timer, |graph| {
+                .write_reserving(&timer, growth, |graph| {
                     let before = graph.sync_point();
                     let result = work(graph);
                     if effect == JobEffect::MayChangeState {
@@ -3896,7 +4056,10 @@ impl Service {
                     }
                     result
                 })
-                .map_err(|GraphUnavailable| service.refuse_failed())?;
+                .map_err(|error| match error {
+                    knotrel_runtime::WriteError::Memory(error) => service.refuse_growth(error),
+                    _ => service.refuse_failed(),
+                })?;
             lifecycle.check_worker_post_lock_hook();
             panic_guard.success = true;
             Ok(result)

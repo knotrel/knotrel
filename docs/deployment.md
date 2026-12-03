@@ -65,6 +65,15 @@ own. Configuration is read once at startup; changing it requires a restart.
     figures are measurements of one graph shape and an upper-bound sum, not a
     guarantee: check RSS with the container runtime's memory statistics
     under your own graph and load.
+  - **Memory budgets (experimental, new in 1.4).** `KNOTREL_MEMORY_BUDGET`
+    bounds the *accounted bytes* of all graphs (engine containers, the
+    inspection index and 64 KiB per graph), not RSS: buffered bodies, import
+    bodies and allocator retention are outside it. Set it below the
+    container limit, leaving room for the terms above that it does not
+    cover. Over budget, reads go on and growing writes are refused
+    (`memory_budget_exceeded`, `memory_busy`); see
+    [memory budgets](http-api.md#memory-budgets-and-residency-experimental-new-in-14)
+    and the `knotrel_memory_*` metrics. Off by default.
   - There is **no durable graph persistence**. The graph, generation,
     revision, source frontier and deduplication history exist only in process
     memory and are lost on any restart. No volume is needed for graph state.
