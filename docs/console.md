@@ -326,11 +326,14 @@ metadata. Server text is rendered as text. Without authentication the list
 shows the local tenant's graphs. A server older than 1.3 answers 404 and the
 page says graph resources need server 1.3.
 
-**Out of scope.** Browsing a graph's nodes and edges: the server has no
-per-graph data routes yet (G2 of [#155](https://github.com/knotrel/knotrel/issues/155)),
-so the Browser, Workbench and the other pages keep acting on the default
-graph, which is not a graph resource and is never listed. Graph management
-(create, change, delete) is not offered.
+**Out of scope.** Browsing a graph's nodes and edges: server 1.4 adds the
+per-graph data routes (`/v1/graphs/{graph_id}/...`, G2 of
+[#155](https://github.com/knotrel/knotrel/issues/155)), but the console does
+not use them and the container gateway does not forward them, so the Browser,
+Workbench and the other pages keep acting on the default graph, which is not
+a graph resource and is never listed. Forwarding them is a security change
+of the gateway list. Graph management (create, change, delete) is not
+offered.
 
 ## Capabilities and API mapping
 

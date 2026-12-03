@@ -8,8 +8,10 @@
 //! exposure supported. With it, rate limits per identity and audit output
 //! (experimental, new in 1.4) can be enabled ([`auth::RateLimit`],
 //! [`auth::AuditLevel`]). The experimental graph resource routes (`/v1/graphs`,
-//! new in 1.3) create and manage further graphs owned by the caller's tenant;
-//! the other routes keep acting on the default graph. The standalone
+//! new in 1.3) create and manage further graphs owned by the caller's tenant,
+//! and the experimental per-graph data routes (`/v1/graphs/{graph_id}/...`,
+//! new in 1.4) run operations, batches, stats and inspection on them; the
+//! other routes keep acting on the default graph. The standalone
 //! executable binds to loopback unless explicitly configured otherwise.
 //! [`serve()`] adds bounded connections, timeouts and graceful shutdown.
 //!
@@ -110,6 +112,7 @@ mod api;
 pub mod auth;
 mod configuration;
 mod graph;
+mod graph_data;
 mod graphs;
 mod lifecycle;
 mod logging;
@@ -140,7 +143,11 @@ const MAX_BATCH_OPERATIONS: usize = 1024;
 /// [`ServerConfig::with_inspection`] is enabled), and the experimental graph
 /// resource routes `GET`/`POST /v1/graphs` and `GET`/`PATCH`/`DELETE
 /// /v1/graphs/{graph_id}`, which manage graphs owned by the caller's tenant
-/// without touching the default graph these other routes act on. Request
+/// without touching the default graph these other routes act on, and the
+/// experimental per-graph data routes `POST /v1/graphs/{graph_id}/operations`
+/// and `/batch`, and `GET /v1/graphs/{graph_id}/stats`, `/nodes`,
+/// `/nodes/{node}`, `/nodes/{node}/edges` and `/edges`, which act on one of
+/// those graphs. Request
 /// bodies are limited to 1 MiB; batches contain 1–1024 operations. At most 32
 /// graph jobs may be queued or running. Excess graph requests receive HTTP 503.
 /// A graph lock isolates each request, including all operations in a batch:
@@ -363,6 +370,22 @@ fn build_router_from_service(
                 .delete(graphs::delete)
                 .layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
+        .route(
+            api::GraphRoute::Operations.as_str(),
+            post(graph_data::single).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::Batch.as_str(),
+            post(graph_data::batch).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(api::GraphRoute::Stats.as_str(), get(graph_data::stats))
+        .route(api::GraphRoute::Nodes.as_str(), get(graph_data::list_nodes))
+        .route(api::GraphRoute::Node.as_str(), get(graph_data::get_node))
+        .route(
+            api::GraphRoute::NodeEdges.as_str(),
+            get(graph_data::list_node_edges),
+        )
+        .route(api::GraphRoute::Edges.as_str(), get(graph_data::list_edges))
         .layer(axum::Extension(graph_resources));
     if let Some(metrics) = &metrics {
         let scrape = std::sync::Arc::clone(metrics);

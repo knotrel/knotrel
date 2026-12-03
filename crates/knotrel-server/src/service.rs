@@ -709,8 +709,8 @@ impl FeederError {
     /// import.
     pub(crate) fn from_service(err: ServiceError, lane: Lane) -> Self {
         match err {
-            ServiceError::Busy => Self::LaneBusy(lane),
-            ServiceError::Unavailable => Self::Unavailable,
+            ServiceError::Busy | ServiceError::TenantQuota => Self::LaneBusy(lane),
+            ServiceError::Unavailable | ServiceError::GraphGone => Self::Unavailable,
         }
     }
 }
@@ -940,7 +940,7 @@ impl GraphState {
         };
         ResponseMetadata {
             instance_id: instance_id.to_string(),
-            graph_id: DEFAULT_GRAPH_ID,
+            graph_id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
             generation,
             state_version,
             source_position,
@@ -1678,7 +1678,7 @@ pub(crate) struct GraphSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ResponseMetadata {
     pub(crate) instance_id: String,
-    pub(crate) graph_id: &'static str,
+    pub(crate) graph_id: std::borrow::Cow<'static, str>,
     pub(crate) generation: u64,
     pub(crate) state_version: String,
     pub(crate) source_position: Option<String>,
@@ -1715,6 +1715,14 @@ pub(crate) struct ExecutionResult {
     pub(crate) metadata: ResponseMetadata,
 }
 
+impl ExecutionResult {
+    /// Sets the graph identifier of the response metadata.
+    fn with_graph_id(mut self, graph_id: std::borrow::Cow<'static, str>) -> Self {
+        self.metadata.graph_id = graph_id;
+        self
+    }
+}
+
 impl std::ops::Deref for ExecutionResult {
     type Target = [Outcome];
     fn deref(&self) -> &Self::Target {
@@ -1739,8 +1747,82 @@ impl std::ops::Deref for StatsResult {
 /// Admission failure or a worker that cannot safely use the graph.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ServiceError {
+    /// The admission lane is full (HTTP 503 `busy`).
     Busy,
+    /// The owning tenant has its quota of pending jobs over all its graphs
+    /// (HTTP 503 `busy`, like a full lane). Only created graphs have quotas.
+    TenantQuota,
+    /// The graph failed (a worker panicked): HTTP 503 `unavailable` on the
+    /// default graph's routes, 409 `graph_unavailable` on per-graph routes.
     Unavailable,
+    /// The graph started deleting between its lookup and the admission of
+    /// the job (HTTP 404 `graph_not_found`). Never produced by the default
+    /// graph, which cannot be deleted.
+    GraphGone,
+}
+
+/// The graph a job runs on: the default graph of the single-graph routes, or
+/// a graph created through `/v1/graphs`, reached through the per-graph routes
+/// (`/v1/graphs/{graph_id}/...`, #155 G2).
+///
+/// The default graph is the service's permanent pin, so the single-graph
+/// routes do no registry lookup and copy nothing per request. A created
+/// graph carries the handle its lookup returned (which pins it until the
+/// target is dropped), its own mode and its identifier.
+#[derive(Clone)]
+pub(crate) enum Target {
+    /// The default graph.
+    Default,
+    /// A created graph.
+    Graph(Arc<ScopedGraph>),
+}
+
+/// A created graph resolved in its tenant's scope, see [`Target::Graph`].
+pub(crate) struct ScopedGraph {
+    handle: GraphHandle<GraphState>,
+    mode: ServerMode,
+}
+
+impl ScopedGraph {
+    /// Wraps a handle found in the caller's tenant scope. `mode` is the mode
+    /// recorded at creation.
+    pub(crate) fn new(handle: GraphHandle<GraphState>, mode: ServerMode) -> Self {
+        Self { handle, mode }
+    }
+}
+
+impl Target {
+    /// The handle of the targeted graph.
+    fn handle<'a>(&'a self, service: &'a ServiceInner) -> &'a GraphHandle<GraphState> {
+        match self {
+            Self::Default => &service.graph,
+            Self::Graph(scoped) => &scoped.handle,
+        }
+    }
+
+    /// The mode of the targeted graph: the server's for the default graph,
+    /// the recorded one for a created graph.
+    pub(crate) fn mode(&self, service: &ServiceInner) -> ServerMode {
+        match self {
+            Self::Default => service.mode,
+            Self::Graph(scoped) => scoped.mode,
+        }
+    }
+
+    /// Whether this is the default graph, whose node and edge counts, sync
+    /// gauges and readiness word the service publishes.
+    pub(crate) fn is_default(&self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    /// The graph identifier of the response metadata
+    /// (`X-Knotrel-Graph-Id`); borrowed for the default graph.
+    pub(crate) fn graph_id(&self) -> std::borrow::Cow<'static, str> {
+        match self {
+            Self::Default => std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
+            Self::Graph(scoped) => std::borrow::Cow::Owned(scoped.handle.id().as_str().to_owned()),
+        }
+    }
 }
 
 /// Whether a graph job can change state. Only state-changing jobs produce
@@ -2655,25 +2737,30 @@ impl Service {
     /// including to queued jobs, until this service instance is replaced.
     pub(crate) async fn execute(
         &self,
+        target: &Target,
         operations: Vec<Operation>,
     ) -> Result<ExecutionResult, ServiceError> {
-        self.execute_with(JobKind::Batch, operations).await
+        self.execute_with(target, JobKind::Batch, operations).await
     }
 
     /// Executes one `/v1/operations` request; see [`Service::execute`].
     pub(crate) async fn execute_operation(
         &self,
+        target: &Target,
         operation: Operation,
     ) -> Result<ExecutionResult, ServiceError> {
-        self.execute_with(JobKind::Operation, vec![operation]).await
+        self.execute_with(target, JobKind::Operation, vec![operation])
+            .await
     }
 
     async fn execute_with(
         &self,
+        target: &Target,
         kind: JobKind,
         operations: Vec<Operation>,
     ) -> Result<ExecutionResult, ServiceError> {
-        let mode = self.mode;
+        let mode = target.mode(self);
+        let graph_id = target.graph_id();
         let instance_id = Arc::clone(&self.instance_id);
         let telemetry = self.telemetry.clone();
         // A request whose operations are all queries runs under the shared
@@ -2681,11 +2768,11 @@ impl Service {
         let queries: Option<Vec<Query>> = operations.iter().map(Operation::as_query).collect();
         if let Some(queries) = queries {
             return self
-                .run_read_limited(kind, move |state| {
+                .run_read_on(target, kind, true, move |state| {
                     if let Some(refused) =
                         state.refuse_unsynchronized(mode, &instance_id, queries.len())
                     {
-                        return refused;
+                        return refused.with_graph_id(graph_id);
                     }
                     let outcomes = queries
                         .into_iter()
@@ -2699,51 +2786,70 @@ impl Service {
                             }
                         })
                         .collect();
-                    let metadata = state.response_metadata(mode, &instance_id);
+                    let mut metadata = state.response_metadata(mode, &instance_id);
+                    metadata.graph_id = graph_id;
                     ExecutionResult { outcomes, metadata }
                 })
                 .await;
         }
-        self.run(kind, JobEffect::MayChangeState, move |state| {
-            if let Some(refused) = state.refuse_unsynchronized(mode, &instance_id, operations.len())
-            {
-                return refused;
-            }
-            // Each operation is counted once when it returns, so a panic keeps
-            // earlier counts and invents no outcome for the interrupted one.
-            let outcomes = operations
-                .into_iter()
-                .map(|operation| match telemetry.as_deref() {
-                    None => state.apply(operation),
-                    Some(telemetry) => {
-                        let op = GraphOp::of(&operation);
-                        let outcome = state.apply(operation);
-                        telemetry.count_operation(op, &outcome);
-                        outcome
-                    }
-                })
-                .collect();
-            let metadata = state.response_metadata(mode, &instance_id);
-            ExecutionResult { outcomes, metadata }
-        })
+        let lane = Lane::Shared;
+        self.run_on(
+            target,
+            lane,
+            kind,
+            JobEffect::MayChangeState,
+            move |state| {
+                if let Some(refused) =
+                    state.refuse_unsynchronized(mode, &instance_id, operations.len())
+                {
+                    return refused.with_graph_id(graph_id);
+                }
+                // Each operation is counted once when it returns, so a panic keeps
+                // earlier counts and invents no outcome for the interrupted one.
+                let outcomes = operations
+                    .into_iter()
+                    .map(|operation| match telemetry.as_deref() {
+                        None => state.apply(operation),
+                        Some(telemetry) => {
+                            let op = GraphOp::of(&operation);
+                            let outcome = state.apply(operation);
+                            telemetry.count_operation(op, &outcome);
+                            outcome
+                        }
+                    })
+                    .collect();
+                let mut metadata = state.response_metadata(mode, &instance_id);
+                metadata.graph_id = graph_id;
+                ExecutionResult { outcomes, metadata }
+            },
+        )
         .await
+    }
+
+    /// The published sync status that overrides a graph without a generation:
+    /// `loading` while the default graph restores from a snapshot. Created
+    /// graphs are never restored and publish no readiness word.
+    fn loading_override(&self, target: &Target) -> bool {
+        target.is_default() && self.sync_status() == SyncStatus::Loading
     }
 
     /// Takes a coherent snapshot through the same bounded admission as writes,
     /// under the shared graph guard.
-    pub(crate) async fn stats(&self) -> Result<StatsResult, ServiceError> {
-        let mode = self.mode;
+    pub(crate) async fn stats(&self, target: &Target) -> Result<StatsResult, ServiceError> {
+        let mode = target.mode(self);
+        let graph_id = target.graph_id();
         let instance_id = Arc::clone(&self.instance_id);
-        let current_sync_status = self.sync_status();
-        self.run_read(JobKind::Stats, move |state| {
+        let loading = self.loading_override(target);
+        self.run_read_on(target, JobKind::Stats, false, move |state| {
             let mut snapshot = state.snapshot(mode, &instance_id);
-            if current_sync_status == SyncStatus::Loading && state.sync.generation() == 0 {
+            if loading && state.sync.generation() == 0 {
                 snapshot.sync_status = Some(SyncStatus::Loading);
             }
             let mut metadata = state.response_metadata(mode, &instance_id);
-            if current_sync_status == SyncStatus::Loading && state.sync.generation() == 0 {
+            if loading && state.sync.generation() == 0 {
                 metadata.sync_status = Some(SyncStatus::Loading);
             }
+            metadata.graph_id = graph_id;
             StatsResult { snapshot, metadata }
         })
         .await
@@ -2844,17 +2950,20 @@ impl Service {
     /// The version metadata is captured under the same lock acquisition.
     pub(crate) async fn inspect<T: Send + 'static>(
         &self,
+        target: &Target,
         read: impl FnOnce(&ServiceGraph) -> Result<T, crate::graph::InspectError> + Send + 'static,
     ) -> Result<(Result<T, crate::graph::InspectError>, ResponseMetadata), ServiceError> {
-        let mode = self.mode;
+        let mode = target.mode(self);
+        let graph_id = target.graph_id();
         let instance_id = Arc::clone(&self.instance_id);
-        let current_sync_status = self.sync_status();
-        self.run_read(JobKind::Inspect, move |state| {
+        let loading = self.loading_override(target);
+        self.run_read_on(target, JobKind::Inspect, false, move |state| {
             let result = read(&state.graph);
             let mut metadata = state.response_metadata(mode, &instance_id);
-            if current_sync_status == SyncStatus::Loading && state.sync.generation() == 0 {
+            if loading && state.sync.generation() == 0 {
                 metadata.sync_status = Some(SyncStatus::Loading);
             }
+            metadata.graph_id = graph_id;
             (result, metadata)
         })
         .await
@@ -3058,17 +3167,31 @@ impl Service {
         &self,
         lane: Lane,
     ) -> Result<(Admitted<GraphState>, crate::lifecycle::JobGuard), ServiceError> {
+        self.admit_on(&Target::Default, lane)
+    }
+
+    /// [`Self::admit_in`] on `target`.
+    ///
+    /// A created graph's job also takes one of its tenant's pending-job
+    /// slots: a tenant at its quota is refused with
+    /// [`ServiceError::TenantQuota`] and counted as the `tenant_quota`
+    /// rejection, which carries no graph or tenant label. A created graph
+    /// that started deleting after its lookup answers
+    /// [`ServiceError::GraphGone`], which is not a rejection (the graph is
+    /// simply no longer there).
+    fn admit_on(
+        &self,
+        target: &Target,
+        lane: Lane,
+    ) -> Result<(Admitted<GraphState>, crate::lifecycle::JobGuard), ServiceError> {
         let runtime_lane = lane
             .runtime_lane()
             .expect("imports take the import permit, not a lane");
-        let admitted = self
-            .graph
+        let admitted = target
+            .handle(self)
             .admit(runtime_lane)
             .map_err(|error| match error {
-                // The local default tenant has no quotas, so `TenantQuota` is
-                // not reachable on the default graph; like a full lane, it
-                // would mean that no graph operation was admitted.
-                AdmitError::Busy(_) | AdmitError::TenantQuota => {
+                AdmitError::Busy(_) => {
                     tracing::warn!(
                         lane = lane.label(),
                         "request capacity exhausted; rejecting with 503 busy"
@@ -3076,6 +3199,17 @@ impl Service {
                     self.count_rejection(Rejection::busy(lane));
                     ServiceError::Busy
                 }
+                // The local default tenant's default graph has no quota, so
+                // only created graphs reach this.
+                AdmitError::TenantQuota => {
+                    tracing::warn!(lane = lane.label(), "tenant quota reached; 503 busy");
+                    self.count_rejection(Rejection::TenantQuota);
+                    ServiceError::TenantQuota
+                }
+                // The default graph is never loading or deleting; a created
+                // graph is never loading (it is created with its state), so
+                // `Loading` falls through to `unavailable` should it occur.
+                AdmitError::Deleting if !target.is_default() => ServiceError::GraphGone,
                 _ => {
                     self.count_rejection(Rejection::Unavailable);
                     ServiceError::Unavailable
@@ -3094,11 +3228,12 @@ impl Service {
         waiting.finish();
     }
 
-    /// Awaits a graph worker. A worker that panicked or was aborted marks the
-    /// graph unavailable; its error is never logged, because a panic
-    /// message may embed request data.
-    async fn join_worker<R>(
+    /// Awaits a graph worker of a job on `target`. A worker that panicked or
+    /// was aborted marks that graph unavailable; its error is never logged,
+    /// because a panic message may embed request data.
+    async fn join_worker_on<R>(
         &self,
+        target: &Target,
         effect: JobEffect,
         handle: tokio::task::JoinHandle<Result<R, ServiceError>>,
     ) -> Result<R, ServiceError> {
@@ -3107,7 +3242,7 @@ impl Service {
         pending.disarm();
         joined.map_err(|error| {
             tracing::error!(panicked = error.is_panic(), "graph worker thread failed");
-            self.graph.fail();
+            target.handle(self).fail();
             ServiceError::Unavailable
         })?
     }
@@ -3123,7 +3258,9 @@ impl Service {
 
     // One admission/cancellation/poisoning policy for reads and writes. The
     // admitted job stays with the blocking closure even if its caller is gone.
-    // Exclusive path: every state-changing job.
+
+    /// [`Service::run_in`] on the shared lane (tests).
+    #[cfg(test)]
     async fn run<R: Send + 'static>(
         &self,
         kind: JobKind,
@@ -3133,7 +3270,8 @@ impl Service {
         self.run_in(Lane::Shared, kind, effect, work).await
     }
 
-    /// [`Service::run`] with admission on `lane`.
+    /// Exclusive path of every state-changing job on the default graph, with
+    /// admission on `lane`.
     ///
     /// The runtime's job marks the graph failed before running `work` and
     /// clears the mark only when `work` returns, under the lock, so jobs
@@ -3145,8 +3283,23 @@ impl Service {
         effect: JobEffect,
         work: impl FnOnce(&mut GraphState) -> R + Send + 'static,
     ) -> Result<R, ServiceError> {
-        let (admitted, job_guard) = self.admit_in(lane)?;
+        self.run_on(&Target::Default, lane, kind, effect, work)
+            .await
+    }
+
+    /// [`Service::run_in`] on `target`. Only the default graph publishes its
+    /// node and edge counts.
+    async fn run_on<R: Send + 'static>(
+        &self,
+        target: &Target,
+        lane: Lane,
+        kind: JobKind,
+        effect: JobEffect,
+        work: impl FnOnce(&mut GraphState) -> R + Send + 'static,
+    ) -> Result<R, ServiceError> {
+        let (admitted, job_guard) = self.admit_on(target, lane)?;
         let job = admitted.start().await;
+        let worker_target = target.clone();
         // One shared handle gives the worker the graph, lifecycle and
         // telemetry with a single reference-count increment.
         let service = self.clone();
@@ -3161,12 +3314,15 @@ impl Service {
             // Holds the lane permit until the worker ends.
             let job = job;
             let mut panic_guard = WorkerPanicGuard {
-                graph: &service.graph,
+                graph: worker_target.handle(&service),
                 panic_telemetry,
                 success: false,
             };
             let lifecycle = &service.lifecycle;
-            let telemetry = service.telemetry.as_deref();
+            let telemetry = service
+                .telemetry
+                .as_deref()
+                .filter(|_| worker_target.is_default());
             lifecycle.check_worker_hook();
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let result = job
@@ -3188,12 +3344,12 @@ impl Service {
             panic_guard.success = true;
             Ok(result)
         });
-        self.join_worker(effect, handle).await
+        self.join_worker_on(target, effect, handle).await
     }
 
     /// Shared path for read-only jobs (all-query requests and stats).
     ///
-    /// Admission, accounting and cancellation are those of [`Service::run`].
+    /// Admission, accounting and cancellation are those of [`Service::run_in`].
     /// Readers cannot write the runtime's failure mark under the shared
     /// lock; a reader that unwinds marks the graph failed *before* the
     /// shared guard is released instead, so every job that acquires the lock
@@ -3208,12 +3364,9 @@ impl Service {
         self.run_read_in(kind, false, work).await
     }
 
-    /// [`Service::run_read`] for all-query requests: when the B2 limiter is
-    /// configured, the admitted request awaits a limiter slot before its
-    /// worker starts (asynchronously, holding no worker thread and no lock),
-    /// and the worker keeps that slot until it ends, whatever the outcome.
-    /// A caller that times out or disconnects while waiting has run nothing,
-    /// and both permits are released.
+    /// [`Service::run_read`] for all-query requests, through the B2 limiter
+    /// when it is configured (tests).
+    #[cfg(test)]
     async fn run_read_limited<R: Send + 'static>(
         &self,
         kind: JobKind,
@@ -3228,12 +3381,32 @@ impl Service {
         limited: bool,
         work: impl FnOnce(&GraphState) -> R + Send + 'static,
     ) -> Result<R, ServiceError> {
-        let (mut admitted, job_guard) = self.admit_in(Lane::Shared)?;
+        self.run_read_on(&Target::Default, kind, limited, work)
+            .await
+    }
+
+    /// [`Service::run_read_in`] on `target`.
+    ///
+    /// With `limited` (all-query requests) and the B2 limiter configured,
+    /// the admitted request awaits a limiter slot before its worker starts
+    /// (asynchronously, holding no worker thread and no lock), and the worker
+    /// keeps that slot until it ends, whatever the outcome. A caller that
+    /// times out or disconnects while waiting has run nothing, and both
+    /// permits are released.
+    async fn run_read_on<R: Send + 'static>(
+        &self,
+        target: &Target,
+        kind: JobKind,
+        limited: bool,
+        work: impl FnOnce(&GraphState) -> R + Send + 'static,
+    ) -> Result<R, ServiceError> {
+        let (mut admitted, job_guard) = self.admit_on(target, Lane::Shared)?;
         if limited && admitted.has_query_limiter() {
             self.wait_query_limiter(&mut admitted).await;
         }
         let job = admitted.start().await;
         let service = self.clone();
+        let worker_target = target.clone();
         let clock = JobClock::submit(self.telemetry.as_ref(), kind);
         let span = tracing::Span::current();
         let handle = tokio::task::spawn_blocking(move || {
@@ -3243,7 +3416,7 @@ impl Service {
             // Holds the lane permit and the limiter slot until the worker ends.
             let job = job;
             let mut panic_guard = WorkerPanicGuard {
-                graph: &service.graph,
+                graph: worker_target.handle(&service),
                 panic_telemetry: None,
                 success: false,
             };
@@ -3257,7 +3430,8 @@ impl Service {
             panic_guard.success = true;
             Ok(result)
         });
-        self.join_worker(JobEffect::ReadOnly, handle).await
+        self.join_worker_on(target, JobEffect::ReadOnly, handle)
+            .await
     }
 }
 
@@ -3389,12 +3563,15 @@ mod tests {
         let service = Service::new(ConnectivityGraph::default(), 1, Lifecycle::new());
         let permit = service.permits().clone().acquire_owned().await.unwrap();
         assert!(matches!(
-            service.execute(vec![add(9)]).await,
+            service.execute(&Target::Default, vec![add(9)]).await,
             Err(ServiceError::Busy)
         ));
         drop(permit);
         assert!(matches!(
-            service.execute(vec![add(9)]).await.unwrap()[0],
+            service
+                .execute(&Target::Default, vec![add(9)])
+                .await
+                .unwrap()[0],
             Outcome::Changed { changed: true }
         ));
     }
@@ -3414,7 +3591,10 @@ mod tests {
         });
         locked_rx.await.unwrap();
         let caller_service = service.clone();
-        let caller = tokio::spawn(async move { caller_service.execute(vec![add(7)]).await });
+        let caller =
+            tokio::spawn(
+                async move { caller_service.execute(&Target::Default, vec![add(7)]).await },
+            );
         tokio::time::timeout(Duration::from_secs(3), async {
             while service.permits().available_permits() != 0 {
                 tokio::task::yield_now().await;
@@ -3499,7 +3679,10 @@ mod tests {
             .unwrap();
         assert_eq!(info.status(), StatusCode::OK);
         drop(permit);
-        assert_eq!(service.stats().await.unwrap().state_version, "0");
+        assert_eq!(
+            service.stats(&Target::Default).await.unwrap().state_version,
+            "0"
+        );
         assert!(
             service
                 .run(JobKind::Operation, JobEffect::MayChangeState, |_| {
@@ -3536,7 +3719,12 @@ mod tests {
             false,
         );
         let service = Service::new(graph, 2, Lifecycle::new());
-        assert!(service.execute(vec![link(1, 2), link(2, 3)]).await.is_ok());
+        assert!(
+            service
+                .execute(&Target::Default, vec![link(1, 2), link(2, 3)])
+                .await
+                .is_ok()
+        );
         let writer = service.clone();
         let result = writer
             .run(
@@ -3556,14 +3744,17 @@ mod tests {
         assert!(service.is_unavailable());
         assert!(matches!(
             service
-                .execute(vec![Operation::RemoveNode {
-                    node: crate::api::WireNode(1)
-                }])
+                .execute(
+                    &Target::Default,
+                    vec![Operation::RemoveNode {
+                        node: crate::api::WireNode(1)
+                    }]
+                )
                 .await,
             Err(ServiceError::Unavailable)
         ));
         assert!(matches!(
-            service.stats().await,
+            service.stats(&Target::Default).await,
             Err(ServiceError::Unavailable)
         ));
     }
@@ -3590,7 +3781,7 @@ mod tests {
         });
         started_rx.await.unwrap();
         let reader = service.clone();
-        let queued = tokio::spawn(async move { reader.stats().await });
+        let queued = tokio::spawn(async move { reader.stats(&Target::Default).await });
         tokio::time::timeout(Duration::from_secs(3), async {
             while service.permits().available_permits() != 0 {
                 tokio::task::yield_now().await;
@@ -3607,11 +3798,11 @@ mod tests {
             Err(ServiceError::Unavailable)
         ));
         assert!(matches!(
-            service.execute(vec![add(2)]).await,
+            service.execute(&Target::Default, vec![add(2)]).await,
             Err(ServiceError::Unavailable)
         ));
         assert!(matches!(
-            service.stats().await,
+            service.stats(&Target::Default).await,
             Err(ServiceError::Unavailable)
         ));
         assert!(service.is_unavailable());
@@ -3686,7 +3877,7 @@ mod tests {
         let mut pause_handle = lifecycle.pause_next_worker_after_lock();
 
         let writer = service.clone();
-        let job = tokio::spawn(async move { writer.execute(vec![add(1)]).await });
+        let job = tokio::spawn(async move { writer.execute(&Target::Default, vec![add(1)]).await });
 
         // Wait until worker finishes mutation, drops graph lock, and pauses at post-lock hook
         pause_handle.wait_started().await;
@@ -3717,7 +3908,7 @@ mod tests {
 
         // Future requests must immediately fail closed with Unavailable
         assert!(matches!(
-            service.execute(vec![add(2)]).await,
+            service.execute(&Target::Default, vec![add(2)]).await,
             Err(ServiceError::Unavailable)
         ));
     }
@@ -3744,7 +3935,7 @@ mod tests {
         });
         started_rx.await.unwrap();
         let reader = service.clone();
-        let read = tokio::spawn(async move { reader.stats().await });
+        let read = tokio::spawn(async move { reader.stats(&Target::Default).await });
         tokio::time::timeout(Duration::from_secs(3), async {
             while service.permits().available_permits() != 0 {
                 tokio::task::yield_now().await;
@@ -3765,7 +3956,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let snapshot = service.stats().await.unwrap();
+        let snapshot = service.stats(&Target::Default).await.unwrap();
         assert_eq!(snapshot.node_count, 2);
         assert_eq!(snapshot.state_version, "2");
     }
@@ -3849,7 +4040,7 @@ mod tests {
         service.graph.set_failure_mark_for_test();
 
         // Submitting an operation must be rejected with Unavailable.
-        let result = service.execute(vec![add(1)]).await;
+        let result = service.execute(&Target::Default, vec![add(1)]).await;
         assert!(matches!(result, Err(ServiceError::Unavailable)));
 
         // Job guard must have been dropped, returning outstanding jobs to 0.
@@ -3865,12 +4056,12 @@ mod tests {
 
         // Passes the entry check; the worker refuses under the graph lock.
         service.graph.set_failure_mark_for_test();
-        let result = service.execute(vec![add(1)]).await;
+        let result = service.execute(&Target::Default, vec![add(1)]).await;
         assert!(matches!(result, Err(ServiceError::Unavailable)));
         assert_eq!(telemetry.rejected_count(Rejection::Unavailable), 1);
 
         // The worker published the flag, so the entry check refuses next.
-        let result = service.stats().await;
+        let result = service.stats(&Target::Default).await;
         assert!(matches!(result, Err(ServiceError::Unavailable)));
         assert_eq!(telemetry.rejected_count(Rejection::Unavailable), 2);
         for reason in [
@@ -3925,7 +4116,7 @@ mod tests {
         let service = Service::new(ConnectivityGraph::default(), 1, Lifecycle::ready());
         assert!(service.telemetry().is_none());
         service.graph.set_failure_mark_for_test();
-        let result = service.execute(vec![add(1)]).await;
+        let result = service.execute(&Target::Default, vec![add(1)]).await;
         assert!(matches!(result, Err(ServiceError::Unavailable)));
         assert!(service.telemetry().is_none());
 
@@ -3967,7 +4158,7 @@ mod tests {
     fn response_metadata_etag_formatting() {
         let meta_standalone = ResponseMetadata {
             instance_id: "inst-1".into(),
-            graph_id: "default",
+            graph_id: "default".into(),
             generation: 0,
             state_version: "42".into(),
             source_position: None,
@@ -3977,7 +4168,7 @@ mod tests {
 
         let meta_source_managed = ResponseMetadata {
             instance_id: "inst-1".into(),
-            graph_id: "default",
+            graph_id: "default".into(),
             generation: 3,
             state_version: "0".into(),
             source_position: Some("0/16B3740".into()),
@@ -4094,7 +4285,7 @@ mod tests {
 
         // 1. Effective mutation triggers multi-digit carry (599 -> 600)
         let res = service
-            .execute(vec![link(1, 2)])
+            .execute(&Target::Default, vec![link(1, 2)])
             .await
             .expect("execute link");
         assert_eq!(res.outcomes.len(), 1);
@@ -4107,7 +4298,7 @@ mod tests {
 
         // 2. Duplicate link is a no-op; revision must remain unchanged
         let res_noop = service
-            .execute(vec![link(1, 2)])
+            .execute(&Target::Default, vec![link(1, 2)])
             .await
             .expect("execute duplicate link");
         assert_eq!(res_noop.outcomes.len(), 1);
@@ -4120,7 +4311,7 @@ mod tests {
 
         // 3. Rejected mutation (self-loop); error outcome; revision must remain unchanged
         let res_rejected = service
-            .execute(vec![link(1, 1)])
+            .execute(&Target::Default, vec![link(1, 1)])
             .await
             .expect("execute self-loop link");
         assert_eq!(res_rejected.outcomes.len(), 1);
@@ -4141,7 +4332,7 @@ mod tests {
         );
 
         // 4. Verify snapshot reflects the exact arbitrary-precision version
-        let stats = service.stats().await.expect("stats");
+        let stats = service.stats(&Target::Default).await.expect("stats");
         assert_eq!(stats.snapshot.state_version, "1844674407370955161600");
         assert_eq!(stats.metadata.state_version, "1844674407370955161600");
         assert_eq!(stats.metadata.etag(), "\"0.1844674407370955161600.\"");
@@ -4321,7 +4512,11 @@ mod tests {
         ));
 
         // State remains strictly preserved at u64::MAX without mutating topology or sequence:
-        let stats = service.stats().await.expect("stats").snapshot;
+        let stats = service
+            .stats(&Target::Default)
+            .await
+            .expect("stats")
+            .snapshot;
         assert_eq!(service.applied_delivery_sequence(), u64::MAX);
         assert_eq!(stats.source_position.as_deref(), Some("pos-max"));
         assert_eq!(stats.node_count, 3);
@@ -4454,7 +4649,11 @@ mod tests {
         assert_eq!(res_progress.unwrap_err(), FeederError::GraphDesynchronized);
 
         // Verify entire state preserved:
-        let stats = service.stats().await.expect("stats").snapshot;
+        let stats = service
+            .stats(&Target::Default)
+            .await
+            .expect("stats")
+            .snapshot;
         assert_eq!(stats.node_count, 3);
         assert_eq!(service.applied_delivery_sequence(), 1);
         assert_eq!(stats.source_position.as_deref(), Some("pos-1"));
@@ -4703,7 +4902,10 @@ mod tests {
         async fn each_lane_is_refused_only_when_it_is_full() {
             let service = source_managed();
             let _queries = hold_all(service.permits()).await;
-            assert_eq!(service.stats().await.unwrap_err(), ServiceError::Busy);
+            assert_eq!(
+                service.stats(&Target::Default).await.unwrap_err(),
+                ServiceError::Busy
+            );
             service
                 .register_session(session(&service, 1, 10_000))
                 .await
@@ -4968,7 +5170,7 @@ mod tests {
             for _ in 0..SHARED {
                 let s = service.clone();
                 jobs.push(tokio::spawn(async move {
-                    let _ = s.stats().await;
+                    let _ = s.stats(&Target::Default).await;
                 }));
             }
             for _ in 0..reserved {
@@ -4991,7 +5193,10 @@ mod tests {
             })
             .await
             .unwrap();
-            assert_eq!(service.stats().await.unwrap_err(), ServiceError::Busy);
+            assert_eq!(
+                service.stats(&Target::Default).await.unwrap_err(),
+                ServiceError::Busy
+            );
             assert_eq!(
                 service
                     .declare_barrier(barrier(&service, 1))
@@ -5725,10 +5930,13 @@ mod tests {
         // 5. execute() in SourceManaged mode under Loading and Desynchronized
         service.set_sync_status_for_test(SyncStatus::Loading);
         let exec_res = service
-            .execute(vec![Operation::Connected {
-                source: WireNode(1),
-                target: WireNode(2),
-            }])
+            .execute(
+                &Target::Default,
+                vec![Operation::Connected {
+                    source: WireNode(1),
+                    target: WireNode(2),
+                }],
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -5741,10 +5949,13 @@ mod tests {
 
         service.set_sync_status_for_test(SyncStatus::Desynchronized);
         let exec_res = service
-            .execute(vec![Operation::Connected {
-                source: WireNode(1),
-                target: WireNode(2),
-            }])
+            .execute(
+                &Target::Default,
+                vec![Operation::Connected {
+                    source: WireNode(1),
+                    target: WireNode(2),
+                }],
+            )
             .await
             .unwrap();
         assert!(matches!(
@@ -5758,7 +5969,7 @@ mod tests {
         // 6. stats() while Loading
         service.seed_generation_for_test(0);
         service.set_sync_status_for_test(SyncStatus::Loading);
-        let stats_res = service.stats().await.unwrap();
+        let stats_res = service.stats(&Target::Default).await.unwrap();
         assert_eq!(stats_res.snapshot.sync_status, Some(SyncStatus::Loading));
 
         // 7. import create_only when generation != 0 -> GraphAlreadyInitialized
@@ -5915,7 +6126,10 @@ mod tests {
                 Lifecycle::ready(),
                 &crate::ServerConfig::default(),
             );
-            service.execute(vec![link(1, 2)]).await.unwrap();
+            service
+                .execute(&Target::Default, vec![link(1, 2)])
+                .await
+                .unwrap();
             assert!(service.telemetry().is_none());
         }
 
@@ -5930,7 +6144,7 @@ mod tests {
                 &crate::ServerConfig::default(),
             );
             let result = service
-                .execute(vec![link(1, 2), link(3, 3), link(1, 2)])
+                .execute(&Target::Default, vec![link(1, 2), link(3, 3), link(1, 2)])
                 .await
                 .unwrap();
             assert!(matches!(
@@ -6175,11 +6389,11 @@ mod tests {
             let service = timed_service(Lifecycle::ready());
             service.graph.set_failure_mark_for_test();
             assert!(matches!(
-                service.execute(vec![add(1)]).await,
+                service.execute(&Target::Default, vec![add(1)]).await,
                 Err(ServiceError::Unavailable)
             ));
             assert!(matches!(
-                service.execute(vec![add(1)]).await,
+                service.execute(&Target::Default, vec![add(1)]).await,
                 Err(ServiceError::Unavailable)
             ));
             let observed = phases(&service, "batch").await.map(|phase| phase.0);
@@ -6229,7 +6443,7 @@ mod tests {
             let mut pause = lifecycle.pause_next_worker_after_lock();
             let worker = tokio::spawn({
                 let service = service.clone();
-                async move { service.execute_operation(add(1)).await }
+                async move { service.execute_operation(&Target::Default, add(1)).await }
             });
             pause.wait_started().await;
             advance_timing(STEP);
@@ -6249,7 +6463,7 @@ mod tests {
             let mut pause = lifecycle.pause_next_worker();
             let worker = tokio::spawn({
                 let service = service.clone();
-                async move { service.stats().await }
+                async move { service.stats(&Target::Default).await }
             });
             pause.wait_started().await;
             advance_timing(STEP);
@@ -6278,7 +6492,7 @@ mod tests {
             let mut pause = lifecycle.pause_next_lock_request();
             let worker = tokio::spawn({
                 let service = service.clone();
-                async move { service.execute_operation(add(1)).await }
+                async move { service.execute_operation(&Target::Default, add(1)).await }
             });
             pause.wait_started().await;
             advance_timing(STEP);
@@ -6309,12 +6523,12 @@ mod tests {
                 let mut pause = lifecycle.pause_next_worker();
                 let first = tokio::spawn({
                     let service = service.clone();
-                    async move { service.stats().await }
+                    async move { service.stats(&Target::Default).await }
                 });
                 pause.wait_started().await;
                 let second = tokio::spawn({
                     let service = service.clone();
-                    async move { service.execute_operation(add(1)).await }
+                    async move { service.execute_operation(&Target::Default, add(1)).await }
                 });
                 // Single-threaded runtime: once the permit is taken, the
                 // second caller has submitted its job and is awaiting it.
@@ -8162,11 +8376,16 @@ mod read_lock_tests {
         entered.await.unwrap();
 
         let writer = service.clone();
-        let write = tokio::spawn(async move { writer.execute(vec![add(1)]).await });
+        let write =
+            tokio::spawn(async move { writer.execute(&Target::Default, vec![add(1)]).await });
         until_writer_pending(&service).await;
 
         let reader = service.clone();
-        let late = tokio::spawn(async move { reader.execute(vec![connected(1, 1)]).await });
+        let late = tokio::spawn(async move {
+            reader
+                .execute(&Target::Default, vec![connected(1, 1)])
+                .await
+        });
 
         release.send(()).unwrap();
         assert_eq!(
@@ -8201,7 +8420,8 @@ mod read_lock_tests {
         });
         entered_rx.await.unwrap();
         let writer = service.clone();
-        let queued = tokio::spawn(async move { writer.execute(vec![add(1)]).await });
+        let queued =
+            tokio::spawn(async move { writer.execute(&Target::Default, vec![add(1)]).await });
         until_writer_pending(&service).await;
 
         release_tx.send(()).unwrap();
@@ -8215,11 +8435,13 @@ mod read_lock_tests {
         ));
         assert!(service.is_unavailable());
         assert!(matches!(
-            service.execute(vec![connected(1, 1)]).await,
+            service
+                .execute(&Target::Default, vec![connected(1, 1)])
+                .await,
             Err(ServiceError::Unavailable)
         ));
         assert!(matches!(
-            service.stats().await,
+            service.stats(&Target::Default).await,
             Err(ServiceError::Unavailable)
         ));
         assert_eq!(
@@ -8261,7 +8483,9 @@ mod read_lock_tests {
             ("0".to_string(), "0".to_string())
         );
         assert!(matches!(
-            service.execute(vec![connected(1, 1)]).await,
+            service
+                .execute(&Target::Default, vec![connected(1, 1)])
+                .await,
             Err(ServiceError::Unavailable)
         ));
     }
@@ -8332,7 +8556,10 @@ mod read_lock_tests {
         let published = import.await.unwrap().expect("import");
         assert_eq!(published.generation, 1);
 
-        let after = service.execute(vec![connected(1, 2)]).await.expect("query");
+        let after = service
+            .execute(&Target::Default, vec![connected(1, 2)])
+            .await
+            .expect("query");
         assert_eq!(after.metadata.generation, 1);
         assert_eq!(after.metadata.state_version, "0");
         assert_eq!(after.metadata.source_position.as_deref(), Some("pos-0"));
@@ -8355,10 +8582,18 @@ mod read_lock_tests {
             .expect("import");
         advance_clock(Duration::from_millis(10_001));
 
-        let read = service.execute(vec![connected(1, 2)]).await.expect("query");
+        let read = service
+            .execute(&Target::Default, vec![connected(1, 2)])
+            .await
+            .expect("query");
         assert_eq!(read.metadata.sync_status, Some(SyncStatus::Stale));
         assert_eq!(
-            service.stats().await.expect("stats").snapshot.sync_status,
+            service
+                .stats(&Target::Default)
+                .await
+                .expect("stats")
+                .snapshot
+                .sync_status,
             Some(SyncStatus::Stale)
         );
         assert_eq!(
@@ -8483,7 +8718,7 @@ mod query_limiter_tests {
         let reader = service.clone();
         let job = tokio::spawn(async move {
             reader
-                .run_read_limited(JobKind::Batch, move |_| {
+                .run_read_in(JobKind::Batch, true, move |_| {
                     entered_tx.send(()).unwrap();
                     release_rx.recv_timeout(BOUND).unwrap();
                 })
@@ -8593,16 +8828,19 @@ mod query_limiter_tests {
     #[tokio::test]
     async fn writers_and_stats_never_wait_on_the_limiter() {
         let service = limited(Some(1), 8);
-        service.execute(vec![add(1), add(2)]).await.unwrap();
+        service
+            .execute(&Target::Default, vec![add(1), add(2)])
+            .await
+            .unwrap();
         let limiter = Arc::clone(service.query_limiter().as_ref().unwrap());
         let taken = limiter.clone().acquire_owned().await.unwrap();
 
-        let write = tokio::time::timeout(BOUND, service.execute(vec![add(3)]))
+        let write = tokio::time::timeout(BOUND, service.execute(&Target::Default, vec![add(3)]))
             .await
             .expect("a writer does not wait on the limiter")
             .unwrap();
         assert_eq!(write.metadata.state_version, "3");
-        tokio::time::timeout(BOUND, service.stats())
+        tokio::time::timeout(BOUND, service.stats(&Target::Default))
             .await
             .expect("stats do not wait on the limiter")
             .unwrap();
@@ -8611,7 +8849,7 @@ mod query_limiter_tests {
             let service = service.clone();
             tokio::spawn(async move {
                 service
-                    .execute(vec![connected(1, 2), connected(1, 1)])
+                    .execute(&Target::Default, vec![connected(1, 2), connected(1, 1)])
                     .await
             })
         };
@@ -8642,8 +8880,14 @@ mod query_limiter_tests {
         let service =
             Service::with_config(ConnectivityGraph::default(), 4, Lifecycle::new(), &config);
         assert!(service.telemetry().is_none());
-        service.execute(vec![add(1), add(2)]).await.unwrap();
-        let result = service.execute(vec![connected(1, 2)]).await.unwrap();
+        service
+            .execute(&Target::Default, vec![add(1), add(2)])
+            .await
+            .unwrap();
+        let result = service
+            .execute(&Target::Default, vec![connected(1, 2)])
+            .await
+            .unwrap();
         assert!(matches!(
             result.outcomes.as_slice(),
             [Outcome::Connected { connected: false }]
@@ -8664,10 +8908,13 @@ mod query_limiter_tests {
         let service = limited(Some(1), 8);
         let limiter = Arc::clone(service.query_limiter().as_ref().unwrap());
         let _taken = limiter.clone().acquire_owned().await.unwrap();
-        let result = tokio::time::timeout(BOUND, service.execute(vec![add(1), connected(1, 1)]))
-            .await
-            .expect("a mixed request does not wait on the limiter")
-            .unwrap();
+        let result = tokio::time::timeout(
+            BOUND,
+            service.execute(&Target::Default, vec![add(1), connected(1, 1)]),
+        )
+        .await
+        .expect("a mixed request does not wait on the limiter")
+        .unwrap();
         assert!(matches!(
             result.outcomes.as_slice(),
             [_, Outcome::Connected { connected: true }]
@@ -8707,5 +8954,166 @@ mod import_index_tests {
         let ids: Vec<u64> = page.nodes.iter().map(|record| record.node).collect();
         assert_eq!(ids, [7, 42, u64::MAX]);
         assert_eq!(page.next_after, None);
+    }
+}
+
+/// Jobs on created graphs (#155 G2): the tenant pending-job quota, per-graph
+/// fail-stop and deletion between lookup and admission.
+#[cfg(test)]
+mod per_graph_tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    fn config(max_pending_jobs: usize) -> crate::ServerConfig {
+        crate::ServerConfig::default()
+            .with_metrics_enabled(true)
+            .with_inspection(true)
+            .with_tenant_quotas(4, max_pending_jobs, 1)
+            .expect("valid quotas")
+    }
+
+    /// A service whose default graph keeps the inspection order, so the
+    /// inspection routes are enabled.
+    fn service(config: &crate::ServerConfig) -> Service {
+        let topology = crate::graph::Topology::Plain(ConnectivityGraph::default());
+        let graph = ServiceGraph::from_parts(topology, Some(Default::default()));
+        Service::with_config(graph, 8, Lifecycle::ready(), config)
+    }
+
+    fn created(service: &Service) -> Target {
+        created_with_handle(service).0
+    }
+
+    fn created_with_handle(service: &Service) -> (Target, GraphHandle<GraphState>) {
+        created_in_mode(service, ServerMode::Standalone)
+    }
+
+    fn created_in_mode(service: &Service, mode: ServerMode) -> (Target, GraphHandle<GraphState>) {
+        let tenant = knotrel_runtime::TenantId::new("acme").expect("valid tenant");
+        let limits = AdmissionLimits::new(8, 1, FEEDER_CONTROL_PERMITS).expect("valid limits");
+        let state = GraphState::new(ServiceGraph::from(ConnectivityGraph::default()), 16);
+        let handle = service
+            .runtime()
+            .create(&tenant, limits, state)
+            .expect("quota allows a graph");
+        let target = Target::Graph(Arc::new(ScopedGraph::new(handle.clone(), mode)));
+        (target, handle)
+    }
+
+    fn add(node: u64) -> Operation {
+        Operation::AddNode {
+            node: crate::api::WireNode(node),
+        }
+    }
+
+    async fn rejected(service: &Service, config: &crate::ServerConfig, reason: &str) -> String {
+        let app =
+            crate::build_router_from_service(service.clone(), config.clone(), Lifecycle::ready());
+        let response = app
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let series =
+            format!(r#"knotrel_requests_rejected_total{{reason="{reason}",lane="none"}} "#);
+        text.lines()
+            .find_map(|line| line.strip_prefix(&series))
+            .expect("the rejection series is exported")
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_tenant_at_its_pending_quota_is_refused_and_counted_without_labels() {
+        let config = config(1);
+        let service = service(&config);
+        let target = created(&service);
+        let held = service
+            .admit_on(&target, Lane::Shared)
+            .expect("the first job takes the tenant's only slot");
+        assert_eq!(
+            service.execute(&target, vec![add(1)]).await.unwrap_err(),
+            ServiceError::TenantQuota
+        );
+        assert_eq!(rejected(&service, &config, "tenant_quota").await, "1");
+        // The default graph has no quota and is not affected.
+        assert!(
+            service
+                .execute(&Target::Default, vec![add(1)])
+                .await
+                .is_ok()
+        );
+        drop(held);
+        let outcome = service.execute(&target, vec![add(1)]).await.unwrap();
+        assert_eq!(outcome.metadata.graph_id, target.graph_id());
+        assert_eq!(rejected(&service, &config, "tenant_quota").await, "1");
+    }
+
+    #[tokio::test]
+    async fn a_failed_graph_refuses_work_while_others_keep_serving() {
+        let config = config(8);
+        let service = service(&config);
+        let failed = created(&service);
+        let healthy = created(&service);
+        failed.handle(&service).fail();
+        assert_eq!(
+            service.execute(&failed, vec![add(1)]).await.unwrap_err(),
+            ServiceError::Unavailable
+        );
+        assert!(service.execute(&healthy, vec![add(1)]).await.is_ok());
+        assert!(service.stats(&Target::Default).await.is_ok());
+        assert!(
+            !service.is_unavailable(),
+            "readiness follows the default graph"
+        );
+        let response = crate::api::service_error_on(&failed, ServiceError::Unavailable);
+        assert_eq!(response.status(), axum::http::StatusCode::CONFLICT);
+        let inspected = crate::api::list_edges_on(&service, &failed, Ok(Vec::new())).await;
+        assert_eq!(inspected.status(), axum::http::StatusCode::CONFLICT);
+        let body = to_bytes(inspected.into_body(), 1 << 16).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("graph_unavailable"));
+        let default = crate::api::service_error_on(&Target::Default, ServiceError::Unavailable);
+        assert_eq!(
+            default.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    /// A job reaching an uninitialized `source_managed` graph is refused by
+    /// the graph's own synchronization state, with its identifier.
+    #[tokio::test]
+    async fn an_uninitialized_source_managed_graph_refuses_jobs_with_its_identifier() {
+        let config = config(8);
+        let service = service(&config);
+        let (target, _) = created_in_mode(&service, ServerMode::SourceManaged);
+        let refused = service.execute(&target, vec![add(1)]).await.unwrap();
+        assert_eq!(refused.metadata.graph_id, target.graph_id());
+        assert!(matches!(
+            refused.outcomes.as_slice(),
+            [Outcome::Error {
+                code: ErrorCode::Uninitialized,
+                ..
+            }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_graph_deleted_after_its_lookup_is_gone() {
+        let config = config(8);
+        let service = service(&config);
+        let (target, handle) = created_with_handle(&service);
+        let _deletion = service
+            .runtime()
+            .delete(handle.tenant(), handle.id())
+            .expect("the graph exists");
+        assert_eq!(
+            service.stats(&target).await.unwrap_err(),
+            ServiceError::GraphGone
+        );
+        let response = crate::api::service_error_on(&target, ServiceError::GraphGone);
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(rejected(&service, &config, "unavailable").await, "0");
     }
 }

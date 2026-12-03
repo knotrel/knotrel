@@ -1,7 +1,7 @@
 //! Wire types and HTTP handlers for the versioned graph API.
 
 use crate::graph::{LifecycleFailure, ServiceGraph};
-use crate::service::{Service, ServiceError};
+use crate::service::{Service, ServiceError, Target};
 use axum::{
     Json,
     body::Bytes,
@@ -87,6 +87,46 @@ impl Route {
     }
 }
 
+/// Route templates of the per-graph routes (`/v1/graphs/{graph_id}/...`,
+/// #155). They are kept apart from [`Route`]: their handlers resolve the
+/// tenant and authorize through [`crate::auth::graph_scope`], so the
+/// authentication middleware's route table does not list them, while the
+/// HTTP metrics use them as bounded `route` label values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GraphRoute {
+    Operations,
+    Batch,
+    Stats,
+    Nodes,
+    Node,
+    NodeEdges,
+    Edges,
+}
+
+impl GraphRoute {
+    pub(crate) const ALL: [Self; 7] = [
+        Self::Operations,
+        Self::Batch,
+        Self::Stats,
+        Self::Nodes,
+        Self::Node,
+        Self::NodeEdges,
+        Self::Edges,
+    ];
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Operations => "/v1/graphs/{graph_id}/operations",
+            Self::Batch => "/v1/graphs/{graph_id}/batch",
+            Self::Stats => "/v1/graphs/{graph_id}/stats",
+            Self::Nodes => "/v1/graphs/{graph_id}/nodes",
+            Self::Node => "/v1/graphs/{graph_id}/nodes/{node}",
+            Self::NodeEdges => "/v1/graphs/{graph_id}/nodes/{node}/edges",
+            Self::Edges => "/v1/graphs/{graph_id}/edges",
+        }
+    }
+}
+
 pub(crate) const INSTANCE_ID_HEADER: HeaderName = HeaderName::from_static("x-knotrel-instance-id");
 pub(crate) const GRAPH_ID_HEADER: HeaderName = HeaderName::from_static("x-knotrel-graph-id");
 pub(crate) const GENERATION_HEADER: HeaderName = HeaderName::from_static("x-knotrel-generation");
@@ -122,6 +162,7 @@ pub(crate) enum ErrorCode {
     GraphDesynchronized,
     GraphNotFound,
     GraphQuotaExceeded,
+    GraphUnavailable,
     GraphUninitialized,
     IdempotencyKeyReused,
     ImportInProgress,
@@ -169,7 +210,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 58] = [
+    pub(crate) const ALL: [Self; 59] = [
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
@@ -185,6 +226,7 @@ impl ErrorCode {
         Self::GraphDesynchronized,
         Self::GraphNotFound,
         Self::GraphQuotaExceeded,
+        Self::GraphUnavailable,
         Self::GraphUninitialized,
         Self::IdempotencyKeyReused,
         Self::ImportInProgress,
@@ -247,6 +289,7 @@ impl ErrorCode {
             Self::GraphDesynchronized => "graph_desynchronized",
             Self::GraphNotFound => "graph_not_found",
             Self::GraphQuotaExceeded => "graph_quota_exceeded",
+            Self::GraphUnavailable => "graph_unavailable",
             Self::GraphUninitialized => "graph_uninitialized",
             Self::IdempotencyKeyReused => "idempotency_key_reused",
             Self::ImportInProgress => "import_in_progress",
@@ -1054,6 +1097,13 @@ pub(crate) struct Batch {
     operations: Vec<Operation>,
 }
 
+impl Batch {
+    /// Whether at least one operation is not a query.
+    pub(crate) fn mutates(&self) -> bool {
+        self.operations.iter().any(|op| !op.is_query())
+    }
+}
+
 #[derive(Serialize)]
 struct BatchResult {
     results: Vec<Outcome>,
@@ -1318,10 +1368,20 @@ pub(crate) async fn single(
     if let Some(response) = crate::auth::mutation_refusal(grant.as_deref(), !operation.is_query()) {
         return response;
     }
+    single_on(&service, &Target::Default, operation).await
+}
+
+/// The checks and execution of `POST /v1/operations` after authorization,
+/// on `target` (shared with `POST /v1/graphs/{graph_id}/operations`).
+pub(crate) async fn single_on(
+    service: &Service,
+    target: &Target,
+    operation: Operation,
+) -> Response {
     if operation.requires_lifecycle() && !service.topology_lifecycle() {
         return lifecycle_disabled_response();
     }
-    if service.mode() == crate::ServerMode::SourceManaged && !operation.is_query() {
+    if target.mode(service) == crate::ServerMode::SourceManaged && !operation.is_query() {
         return error_response(
             StatusCode::CONFLICT,
             ErrorCode::DirectMutationDisabled,
@@ -1330,13 +1390,13 @@ pub(crate) async fn single(
         );
     }
     tracing::debug!("executing single operation");
-    match service.execute_operation(operation).await {
+    match service.execute_operation(target, operation).await {
         Ok(mut exec_result) => {
             let mut response = exec_result.outcomes.remove(0).into_response();
             inject_metadata_headers(response.headers_mut(), exec_result.metadata);
             response
         }
-        Err(error) => service_error(error),
+        Err(error) => service_error_on(target, error),
     }
 }
 
@@ -1352,14 +1412,19 @@ pub(crate) async fn batch(
     };
     // The whole batch is refused before admission, so no operation of a
     // mixed batch is applied without the mutate role.
-    let mutates = batch.operations.iter().any(|op| !op.is_query());
-    if let Some(response) = crate::auth::mutation_refusal(grant.as_deref(), mutates) {
+    if let Some(response) = crate::auth::mutation_refusal(grant.as_deref(), batch.mutates()) {
         return response;
     }
+    batch_on(&service, &Target::Default, batch).await
+}
+
+/// The checks and execution of `POST /v1/batch` after authorization, on
+/// `target` (shared with `POST /v1/graphs/{graph_id}/batch`).
+pub(crate) async fn batch_on(service: &Service, target: &Target, batch: Batch) -> Response {
     if !service.topology_lifecycle() && batch.operations.iter().any(Operation::requires_lifecycle) {
         return lifecycle_disabled_response();
     }
-    if service.mode() == crate::ServerMode::SourceManaged {
+    if target.mode(service) == crate::ServerMode::SourceManaged {
         let has_mutation = batch.operations.iter().any(|op| !op.is_query());
         if has_mutation {
             return error_response(
@@ -1386,7 +1451,7 @@ pub(crate) async fn batch(
         );
     }
     tracing::debug!(count = batch.operations.len(), "executing batch operations");
-    match service.execute(batch.operations).await {
+    match service.execute(target, batch.operations).await {
         Ok(exec_result) => {
             let mut response = Json(BatchResult {
                 results: exec_result.outcomes,
@@ -1395,7 +1460,7 @@ pub(crate) async fn batch(
             inject_metadata_headers(response.headers_mut(), exec_result.metadata);
             response
         }
-        Err(error) => service_error(error),
+        Err(error) => service_error_on(target, error),
     }
 }
 
@@ -1637,7 +1702,7 @@ pub(crate) async fn feeder_import(
         Ok(res) => {
             let metadata = crate::service::ResponseMetadata {
                 instance_id: res.instance_id.clone(),
-                graph_id: DEFAULT_GRAPH_ID,
+                graph_id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
                 generation: res.generation,
                 state_version: res.state_version.clone(),
                 source_position: Some(res.source_position.clone()),
@@ -1937,14 +2002,55 @@ fn feeder_error(err: crate::service::FeederError) -> Response {
 }
 
 fn service_error(error: ServiceError) -> Response {
-    let (code, message) = match error {
-        ServiceError::Busy => (ErrorCode::Busy, "request capacity exhausted; retry later"),
-        ServiceError::Unavailable => {
+    service_error_on(&Target::Default, error)
+}
+
+/// The `X-Knotrel-Graph-Id` value: the default graph's static identifier
+/// without copying, or a created graph's (always a valid header value).
+fn graph_id_value(id: std::borrow::Cow<'static, str>) -> Option<axum::http::HeaderValue> {
+    match id {
+        std::borrow::Cow::Borrowed(id) => Some(axum::http::HeaderValue::from_static(id)),
+        std::borrow::Cow::Owned(id) => axum::http::HeaderValue::try_from(id).ok(),
+    }
+}
+
+/// The response to a refused or failed job on `target`.
+///
+/// A full lane and a tenant at its pending-job quota both answer 503 `busy`.
+/// A failed graph answers 503 `unavailable` on the default graph's routes
+/// and 409 `graph_unavailable` on the per-graph routes (per-graph
+/// fail-stop: the server and its other graphs keep serving). A created graph
+/// deleted after its lookup answers 404 `graph_not_found`.
+pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response {
+    let (status, code, message) = match error {
+        ServiceError::Busy | ServiceError::TenantQuota => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::Busy,
+            "request capacity exhausted; retry later",
+        ),
+        ServiceError::GraphGone if !target.is_default() => (
+            StatusCode::NOT_FOUND,
+            ErrorCode::GraphNotFound,
+            crate::graphs::NOT_FOUND_MESSAGE,
+        ),
+        ServiceError::Unavailable if !target.is_default() => {
+            tracing::error!("graph failed while handling request");
+            (
+                StatusCode::CONFLICT,
+                ErrorCode::GraphUnavailable,
+                "the graph has failed and refuses all work; delete and recreate it",
+            )
+        }
+        ServiceError::Unavailable | ServiceError::GraphGone => {
             tracing::error!("graph worker unavailable while handling request");
-            (ErrorCode::Unavailable, "graph worker unavailable")
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                ErrorCode::Unavailable,
+                "graph worker unavailable",
+            )
         }
     };
-    error_response(StatusCode::SERVICE_UNAVAILABLE, code, message.into())
+    error_response(status, code, message.into())
 }
 
 pub(crate) fn error_response(status: StatusCode, code: ErrorCode, message: String) -> Response {
@@ -2007,13 +2113,18 @@ pub(crate) async fn info(
 
 /// Reads live graph state through bounded worker admission and the graph mutex.
 pub(crate) async fn stats(State(service): State<Service>) -> Response {
-    let mut response = match service.stats().await {
+    stats_on(&service, &Target::Default).await
+}
+
+/// `GET /v1/stats` on `target` (shared with `GET /v1/graphs/{graph_id}/stats`).
+pub(crate) async fn stats_on(service: &Service, target: &Target) -> Response {
+    let mut response = match service.stats(target).await {
         Ok(stats_result) => {
             let mut res = Json(stats_result.snapshot).into_response();
             inject_metadata_headers(res.headers_mut(), stats_result.metadata);
             res
         }
-        Err(error) => service_error(error),
+        Err(error) => service_error_on(target, error),
     };
     // Monitoring reads must not be served from an intermediary's stored response.
     response.headers_mut().insert(
@@ -2255,6 +2366,7 @@ fn inspect_error(error: crate::graph::InspectError) -> Response {
 /// under the same lock acquisition. Every response carries `no-store`.
 async fn inspect_response<T, W>(
     service: &Service,
+    target: &Target,
     read: impl FnOnce(&crate::graph::ServiceGraph) -> Result<T, crate::graph::InspectError>
     + Send
     + 'static,
@@ -2265,14 +2377,14 @@ where
     W: Serialize,
 {
     let mut response = if service.inspection() {
-        match service.inspect(read).await {
+        match service.inspect(target, read).await {
             Ok((Ok(value), metadata)) => {
                 let mut response = Json(render(value)).into_response();
                 inject_metadata_headers(response.headers_mut(), metadata);
                 response
             }
             Ok((Err(error), _)) => inspect_error(error),
-            Err(error) => service_error(error),
+            Err(error) => service_error_on(target, error),
         }
     } else {
         // Rejected before admission: a disabled feature consumes no permit.
@@ -2285,18 +2397,30 @@ where
     response
 }
 
-type QueryPairs =
+pub(crate) type QueryPairs =
     Result<QueryString<Vec<(String, String)>>, axum::extract::rejection::QueryRejection>;
 
-fn query_pairs(query: QueryPairs) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn query_pairs(query: QueryPairs) -> Result<Vec<(String, String)>, String> {
     query
         .map(|QueryString(pairs)| pairs)
         .map_err(|_| "malformed query string".to_owned())
 }
 
+/// The query parameters of an inspection request, or why they are malformed.
+pub(crate) type InspectPairs = Result<Vec<(String, String)>, String>;
+
 /// `GET /v1/nodes`: nodes in ascending ID order.
 pub(crate) async fn list_nodes(State(service): State<Service>, query: QueryPairs) -> Response {
-    let parsed = query_pairs(query).and_then(|pairs| {
+    list_nodes_on(&service, &Target::Default, query_pairs(query)).await
+}
+
+/// `GET /v1/nodes` on `target` (shared with `GET /v1/graphs/{graph_id}/nodes`).
+pub(crate) async fn list_nodes_on(
+    service: &Service,
+    target: &Target,
+    query: InspectPairs,
+) -> Response {
+    let parsed = query.and_then(|pairs| {
         let query = InspectQuery::new(&pairs, &["after", "limit", "state"])?;
         Ok((query.node("after")?, query.limit()?, query.node_filter()?))
     });
@@ -2305,7 +2429,8 @@ pub(crate) async fn list_nodes(State(service): State<Service>, query: QueryPairs
         Err(message) => return invalid_query(message),
     };
     inspect_response(
-        &service,
+        service,
+        target,
         move |graph| graph.list_nodes(after, limit, filter),
         |page| WireNodePage {
             nodes: page.nodes.into_iter().map(WireNodeRecord::from).collect(),
@@ -2353,15 +2478,27 @@ pub(crate) async fn get_node(
     let Ok(Path(node)) = node else {
         return path_rejection(&service);
     };
-    let parsed = query_pairs(query)
+    get_node_on(&service, &Target::Default, &node, query_pairs(query)).await
+}
+
+/// `GET /v1/nodes/{node}` on `target` (shared with
+/// `GET /v1/graphs/{graph_id}/nodes/{node}`).
+pub(crate) async fn get_node_on(
+    service: &Service,
+    target: &Target,
+    node: &str,
+    query: InspectPairs,
+) -> Response {
+    let parsed = query
         .and_then(|pairs| InspectQuery::new(&pairs, &[]).map(|_| ()))
-        .and_then(|()| path_node(&node));
+        .and_then(|()| path_node(node));
     let node = match parsed {
         Ok(node) => node,
         Err(message) => return invalid_query(message),
     };
     inspect_response(
-        &service,
+        service,
+        target,
         move |graph| graph.inspect_node(node),
         WireNodeRecord::from,
     )
@@ -2377,10 +2514,21 @@ pub(crate) async fn list_node_edges(
     let Ok(Path(node)) = node else {
         return path_rejection(&service);
     };
-    let parsed = query_pairs(query).and_then(|pairs| {
+    list_node_edges_on(&service, &Target::Default, &node, query_pairs(query)).await
+}
+
+/// `GET /v1/nodes/{node}/edges` on `target` (shared with
+/// `GET /v1/graphs/{graph_id}/nodes/{node}/edges`).
+pub(crate) async fn list_node_edges_on(
+    service: &Service,
+    target: &Target,
+    node: &str,
+    query: InspectPairs,
+) -> Response {
+    let parsed = query.and_then(|pairs| {
         let query = InspectQuery::new(&pairs, &["after", "limit", "state"])?;
         Ok((
-            path_node(&node)?,
+            path_node(node)?,
             query.node("after")?,
             query.limit()?,
             query.edge_filter()?,
@@ -2391,7 +2539,8 @@ pub(crate) async fn list_node_edges(
         Err(message) => return invalid_query(message),
     };
     inspect_response(
-        &service,
+        service,
+        target,
         move |graph| graph.list_incident(node, after, limit, filter),
         |page| WireIncidentPage {
             node: page.node.into(),
@@ -2412,7 +2561,16 @@ pub(crate) async fn list_node_edges(
 
 /// `GET /v1/edges`: every edge once, as `source < target`.
 pub(crate) async fn list_edges(State(service): State<Service>, query: QueryPairs) -> Response {
-    let parsed = query_pairs(query).and_then(|pairs| {
+    list_edges_on(&service, &Target::Default, query_pairs(query)).await
+}
+
+/// `GET /v1/edges` on `target` (shared with `GET /v1/graphs/{graph_id}/edges`).
+pub(crate) async fn list_edges_on(
+    service: &Service,
+    target: &Target,
+    query: InspectPairs,
+) -> Response {
+    let parsed = query.and_then(|pairs| {
         let query = InspectQuery::new(&pairs, &["after_source", "after_target", "limit", "state"])?;
         let after = match (query.node("after_source")?, query.node("after_target")?) {
             (None, None) => None,
@@ -2428,7 +2586,8 @@ pub(crate) async fn list_edges(State(service): State<Service>, query: QueryPairs
         Err(message) => return invalid_query(message),
     };
     inspect_response(
-        &service,
+        service,
+        target,
         move |graph| graph.list_edges(after, limit, filter),
         |page| WireEdgePage {
             edges: page
@@ -2479,7 +2638,9 @@ pub(crate) fn inject_metadata_headers(
     if let Ok(val) = HeaderValue::try_from(metadata.instance_id) {
         headers.insert(INSTANCE_ID_HEADER, val);
     }
-    headers.insert(GRAPH_ID_HEADER, HeaderValue::from_static(DEFAULT_GRAPH_ID));
+    if let Some(graph_id) = graph_id_value(metadata.graph_id) {
+        headers.insert(GRAPH_ID_HEADER, graph_id);
+    }
     headers.insert(GENERATION_HEADER, HeaderValue::from(metadata.generation));
     if let Ok(val) = HeaderValue::try_from(metadata.state_version) {
         headers.insert(STATE_VERSION_HEADER, val);
@@ -2843,6 +3004,7 @@ mod tests {
                 "graph_desynchronized",
                 "graph_not_found",
                 "graph_quota_exceeded",
+                "graph_unavailable",
                 "graph_uninitialized",
                 "idempotency_key_reused",
                 "import_in_progress",
@@ -3044,7 +3206,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         let metadata = crate::service::ResponseMetadata {
             instance_id: "srv-test-1".into(),
-            graph_id: "default",
+            graph_id: "default".into(),
             generation: 2,
             state_version: "42".into(),
             source_position: Some("pos/1".into()),

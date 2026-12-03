@@ -43,20 +43,27 @@ const READINESS_STATES: [&str; 9] = [
     "desynchronized",
 ];
 
-const REJECTION_REASONS: [&str; 4] = ["busy", "import_capacity", "shutting_down", "unavailable"];
+const REJECTION_REASONS: [&str; 5] = [
+    "busy",
+    "import_capacity",
+    "shutting_down",
+    "unavailable",
+    "tenant_quota",
+];
 /// `lane` values of the admission gauges, in exposition order.
 const LANES: [&str; 4] = ["shared", "feeder_data", "feeder_control", "import"];
 /// `lane` values of `requests_rejected_total`: the lanes plus `none`.
 const REJECTION_LANES: [&str; 5] = ["shared", "feeder_data", "feeder_control", "import", "none"];
 /// Every `(reason, lane)` series of `requests_rejected_total` in
 /// source-managed mode; standalone mode lacks the two feeder `busy` series.
-const REJECTION_SERIES: [(&str, &str); 6] = [
+const REJECTION_SERIES: [(&str, &str); 7] = [
     ("busy", "shared"),
     ("busy", "feeder_data"),
     ("busy", "feeder_control"),
     ("import_capacity", "import"),
     ("shutting_down", "none"),
     ("unavailable", "none"),
+    ("tenant_quota", "none"),
 ];
 const UNCERTAINTY_CAUSES: [&str; 3] = ["request_timeout", "cancelled", "worker_panic"];
 const JOB_KINDS: [&str; 9] = [
@@ -3588,8 +3595,9 @@ async fn series_count_is_constant_under_sustained_churn() {
 
     // Source-managed maximum without lifecycle support or inspection
     // (observability contract section 21): 2187 after the inspection routes,
-    // plus 8 per-lane admission series.
-    const CALCULATED_MAX: usize = 2195;
+    // plus 8 per-lane admission series, plus 617 for the per-graph data
+    // routes and the `tenant_quota` rejection (section 24).
+    const CALCULATED_MAX: usize = 2812;
     let app = router_with_config(graph_counts::source_managed());
     let instance = graph_counts::instance_id(&app).await;
     let mut epoch = 0_u64;

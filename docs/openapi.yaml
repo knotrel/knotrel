@@ -1966,6 +1966,550 @@ paths:
         '503':
           $ref: '#/components/responses/DrainingOrTimeout'
 
+  /v1/graphs/{graph_id}/operations:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: execute_graph_operation
+      x-knotrel-role: read, plus mutate for a non-query operation
+      summary: Execute a single operation on a created graph
+      tags:
+        - Graphs
+      description: |
+        Experimental, new in 1.4 (#155). `POST /v1/operations` on the graph `graph_id` created through
+        `POST /v1/graphs`, with the contract, headers and errors of `POST /v1/operations` on the default graph,
+        except:
+
+        - the tenant comes from the authenticated principal (the local default tenant without
+          authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+          that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+          graph exists;
+        - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+          deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+          `graph_not_found`;
+        - `X-Knotrel-Graph-Id` is the graph's identifier;
+        - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+          serving);
+        - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+          that quota is answered 503 `busy`, as for a full admission lane.
+        - the graph's own `mode` (recorded at creation) decides whether mutations are accepted: in a
+          `source_managed` graph they answer 409 `direct_mutation_disabled`, and queries of a graph
+          without a baseline answer like the source-managed default graph's.
+        - a request containing a mutation also needs `mutate` on the tenant, checked after parsing and
+          before admission. Query parameters other than `tenant` are ignored, as on `POST /v1/operations`.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Operation'
+      responses:
+        '200':
+          description: Operation completed; version headers as on `POST /v1/operations`
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Knotrel-Instance-Id:
+              $ref: '#/components/headers/X-Knotrel-Instance-Id'
+            X-Knotrel-Graph-Id:
+              $ref: '#/components/headers/X-Knotrel-Scoped-Graph-Id'
+            X-Knotrel-Generation:
+              $ref: '#/components/headers/X-Knotrel-Generation'
+            X-Knotrel-State-Version:
+              $ref: '#/components/headers/X-Knotrel-State-Version'
+            X-Knotrel-Source-Position:
+              $ref: '#/components/headers/X-Knotrel-Source-Position'
+            X-Knotrel-Sync-Status:
+              $ref: '#/components/headers/X-Knotrel-Sync-Status'
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/ChangedOutcome'
+                  - $ref: '#/components/schemas/ConnectedOutcome'
+                  - $ref: '#/components/schemas/NodeStateOutcome'
+                  - $ref: '#/components/schemas/EdgeStateOutcome'
+        '400':
+          $ref: '#/components/responses/GraphMalformed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphOperationNotFound'
+        '409':
+          $ref: '#/components/responses/GraphDataConflict'
+        '413':
+          $ref: '#/components/responses/GraphMalformed'
+        '415':
+          $ref: '#/components/responses/GraphMalformed'
+        '422':
+          $ref: '#/components/responses/GraphDataInvalid'
+        '503':
+          $ref: '#/components/responses/GraphDataUnavailable'
+
+  /v1/graphs/{graph_id}/batch:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: execute_graph_batch
+      x-knotrel-role: read, plus mutate if any operation is not a query
+      summary: Execute an ordered batch on a created graph
+      tags:
+        - Graphs
+      description: |
+        Experimental, new in 1.4 (#155). `POST /v1/batch` on the graph `graph_id` created through
+        `POST /v1/graphs`, with the contract, headers and errors of `POST /v1/batch` on the default graph,
+        except:
+
+        - the tenant comes from the authenticated principal (the local default tenant without
+          authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+          that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+          graph exists;
+        - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+          deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+          `graph_not_found`;
+        - `X-Knotrel-Graph-Id` is the graph's identifier;
+        - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+          serving);
+        - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+          that quota is answered 503 `busy`, as for a full admission lane.
+        - the graph's own `mode` (recorded at creation) decides whether mutations are accepted: in a
+          `source_managed` graph they answer 409 `direct_mutation_disabled`, and queries of a graph
+          without a baseline answer like the source-managed default graph's.
+        - a request containing a mutation also needs `mutate` on the tenant, checked after parsing and
+          before admission. Query parameters other than `tenant` are ignored, as on `POST /v1/batch`.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchRequest'
+      responses:
+        '200':
+          description: Batch executed; per-operation outcomes in order
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Knotrel-Instance-Id:
+              $ref: '#/components/headers/X-Knotrel-Instance-Id'
+            X-Knotrel-Graph-Id:
+              $ref: '#/components/headers/X-Knotrel-Scoped-Graph-Id'
+            X-Knotrel-Generation:
+              $ref: '#/components/headers/X-Knotrel-Generation'
+            X-Knotrel-State-Version:
+              $ref: '#/components/headers/X-Knotrel-State-Version'
+            X-Knotrel-Source-Position:
+              $ref: '#/components/headers/X-Knotrel-Source-Position'
+            X-Knotrel-Sync-Status:
+              $ref: '#/components/headers/X-Knotrel-Sync-Status'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchResponse'
+        '400':
+          $ref: '#/components/responses/GraphMalformed'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphNotFound'
+        '409':
+          $ref: '#/components/responses/GraphDataConflict'
+        '413':
+          $ref: '#/components/responses/GraphMalformed'
+        '415':
+          $ref: '#/components/responses/GraphMalformed'
+        '422':
+          $ref: '#/components/responses/GraphDataInvalid'
+        '503':
+          $ref: '#/components/responses/GraphDataUnavailable'
+
+  /v1/graphs/{graph_id}/stats:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    get:
+      x-knotrel-stability: experimental
+      operationId: get_graph_stats
+      x-knotrel-role: read
+      summary: Live state snapshot of a created graph
+      tags:
+        - Graphs
+      description: |
+        Experimental, new in 1.4 (#155). `GET /v1/stats` on the graph `graph_id` created through
+        `POST /v1/graphs`, with the contract, headers and errors of `GET /v1/stats` on the default graph,
+        except:
+
+        - the tenant comes from the authenticated principal (the local default tenant without
+          authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+          that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+          graph exists;
+        - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+          deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+          `graph_not_found`;
+        - `X-Knotrel-Graph-Id` is the graph's identifier;
+        - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+          serving);
+        - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+          that quota is answered 503 `busy`, as for a full admission lane.
+        - in a `source_managed` graph the body carries its synchronization fields; with the
+          resource's `status`, they are the graph's readiness (`/ready` describes the default graph
+          only). Query parameters other than `tenant` are ignored.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+      responses:
+        '200':
+          description: Coherent graph snapshot
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Knotrel-Instance-Id:
+              $ref: '#/components/headers/X-Knotrel-Instance-Id'
+            X-Knotrel-Graph-Id:
+              $ref: '#/components/headers/X-Knotrel-Scoped-Graph-Id'
+            X-Knotrel-Generation:
+              $ref: '#/components/headers/X-Knotrel-Generation'
+            X-Knotrel-State-Version:
+              $ref: '#/components/headers/X-Knotrel-State-Version'
+            X-Knotrel-Source-Position:
+              $ref: '#/components/headers/X-Knotrel-Source-Position'
+            X-Knotrel-Sync-Status:
+              $ref: '#/components/headers/X-Knotrel-Sync-Status'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphSnapshot'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphNotFound'
+        '409':
+          $ref: '#/components/responses/GraphUnavailable'
+        '422':
+          $ref: '#/components/responses/GraphInvalid'
+        '503':
+          $ref: '#/components/responses/GraphDataUnavailable'
+
+  /v1/graphs/{graph_id}/nodes:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    get:
+      x-knotrel-stability: experimental
+      operationId: list_graph_nodes
+      x-knotrel-role: inspect
+      summary: List a created graph's nodes (inspection)
+      tags:
+        - Graphs
+      description: |
+        Experimental, new in 1.4 (#155). `GET /v1/nodes` on the graph `graph_id` created through
+        `POST /v1/graphs`, with the contract, headers and errors of `GET /v1/nodes` on the default graph,
+        except:
+
+        - the tenant comes from the authenticated principal (the local default tenant without
+          authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+          that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+          graph exists;
+        - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+          deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+          `graph_not_found`;
+        - `X-Knotrel-Graph-Id` is the graph's identifier;
+        - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+          serving);
+        - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+          that quota is answered 503 `busy`, as for a full admission lane.
+        - `tenant` is taken out of the query; every other parameter is validated as on `GET /v1/nodes`.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+        - $ref: '#/components/parameters/InspectionAfter'
+        - $ref: '#/components/parameters/InspectionLimit'
+        - name: state
+          in: query
+          required: false
+          description: Node filter, as on `GET /v1/nodes`.
+          schema:
+            type: string
+            enum: [all, active, inactive]
+            default: all
+      responses:
+        '200':
+          description: One page of nodes
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Knotrel-Instance-Id:
+              $ref: '#/components/headers/X-Knotrel-Instance-Id'
+            X-Knotrel-Graph-Id:
+              $ref: '#/components/headers/X-Knotrel-Scoped-Graph-Id'
+            X-Knotrel-Generation:
+              $ref: '#/components/headers/X-Knotrel-Generation'
+            X-Knotrel-State-Version:
+              $ref: '#/components/headers/X-Knotrel-State-Version'
+            X-Knotrel-Source-Position:
+              $ref: '#/components/headers/X-Knotrel-Source-Position'
+            X-Knotrel-Sync-Status:
+              $ref: '#/components/headers/X-Knotrel-Sync-Status'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodePage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphNotFound'
+        '409':
+          $ref: '#/components/responses/GraphInspectionConflict'
+        '422':
+          $ref: '#/components/responses/InspectionInvalid'
+        '503':
+          $ref: '#/components/responses/GraphDataUnavailable'
+
+  /v1/graphs/{graph_id}/nodes/{node}:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+      - $ref: '#/components/parameters/InspectionNode'
+    get:
+      x-knotrel-stability: experimental
+      operationId: get_graph_node
+      x-knotrel-role: inspect
+      summary: Inspect one node of a created graph
+      tags:
+        - Graphs
+      description: |
+        Experimental, new in 1.4 (#155). `GET /v1/nodes/{node}` on the graph `graph_id` created through
+        `POST /v1/graphs`, with the contract, headers and errors of `GET /v1/nodes/{node}` on the default graph,
+        except:
+
+        - the tenant comes from the authenticated principal (the local default tenant without
+          authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+          that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+          graph exists;
+        - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+          deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+          `graph_not_found`;
+        - `X-Knotrel-Graph-Id` is the graph's identifier;
+        - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+          serving);
+        - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+          that quota is answered 503 `busy`, as for a full admission lane.
+        - `tenant` is taken out of the query; every other parameter is validated as on `GET /v1/nodes/{node}`.
+          A path whose segments do not percent-decode to UTF-8 is authorized on the caller's tenant and
+          answered 422 `invalid_request` without a lookup.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+      responses:
+        '200':
+          description: The registered node
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Knotrel-Instance-Id:
+              $ref: '#/components/headers/X-Knotrel-Instance-Id'
+            X-Knotrel-Graph-Id:
+              $ref: '#/components/headers/X-Knotrel-Scoped-Graph-Id'
+            X-Knotrel-Generation:
+              $ref: '#/components/headers/X-Knotrel-Generation'
+            X-Knotrel-State-Version:
+              $ref: '#/components/headers/X-Knotrel-State-Version'
+            X-Knotrel-Source-Position:
+              $ref: '#/components/headers/X-Knotrel-Source-Position'
+            X-Knotrel-Sync-Status:
+              $ref: '#/components/headers/X-Knotrel-Sync-Status'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InspectedNode'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphInspectionNotFound'
+        '409':
+          $ref: '#/components/responses/GraphInspectionConflict'
+        '422':
+          $ref: '#/components/responses/InspectionInvalid'
+        '503':
+          $ref: '#/components/responses/GraphDataUnavailable'
+
+  /v1/graphs/{graph_id}/nodes/{node}/edges:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+      - $ref: '#/components/parameters/InspectionNode'
+    get:
+      x-knotrel-stability: experimental
+      operationId: list_graph_node_edges
+      x-knotrel-role: inspect
+      summary: List one node's incident edges in a created graph (inspection)
+      tags:
+        - Graphs
+      description: |
+        Experimental, new in 1.4 (#155). `GET /v1/nodes/{node}/edges` on the graph `graph_id` created through
+        `POST /v1/graphs`, with the contract, headers and errors of `GET /v1/nodes/{node}/edges` on the default graph,
+        except:
+
+        - the tenant comes from the authenticated principal (the local default tenant without
+          authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+          that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+          graph exists;
+        - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+          deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+          `graph_not_found`;
+        - `X-Knotrel-Graph-Id` is the graph's identifier;
+        - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+          serving);
+        - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+          that quota is answered 503 `busy`, as for a full admission lane.
+        - `tenant` is taken out of the query; every other parameter is validated as on `GET /v1/nodes/{node}/edges`.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+        - $ref: '#/components/parameters/InspectionAfter'
+        - $ref: '#/components/parameters/InspectionLimit'
+        - $ref: '#/components/parameters/InspectionEdgeState'
+      responses:
+        '200':
+          description: One page of incident edges
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Knotrel-Instance-Id:
+              $ref: '#/components/headers/X-Knotrel-Instance-Id'
+            X-Knotrel-Graph-Id:
+              $ref: '#/components/headers/X-Knotrel-Scoped-Graph-Id'
+            X-Knotrel-Generation:
+              $ref: '#/components/headers/X-Knotrel-Generation'
+            X-Knotrel-State-Version:
+              $ref: '#/components/headers/X-Knotrel-State-Version'
+            X-Knotrel-Source-Position:
+              $ref: '#/components/headers/X-Knotrel-Source-Position'
+            X-Knotrel-Sync-Status:
+              $ref: '#/components/headers/X-Knotrel-Sync-Status'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IncidentEdgePage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphInspectionNotFound'
+        '409':
+          $ref: '#/components/responses/GraphInspectionConflict'
+        '422':
+          $ref: '#/components/responses/InspectionInvalid'
+        '503':
+          $ref: '#/components/responses/GraphDataUnavailable'
+
+  /v1/graphs/{graph_id}/edges:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    get:
+      x-knotrel-stability: experimental
+      operationId: list_graph_edges
+      x-knotrel-role: inspect
+      summary: List a created graph's edges (inspection)
+      tags:
+        - Graphs
+      description: |
+        Experimental, new in 1.4 (#155). `GET /v1/edges` on the graph `graph_id` created through
+        `POST /v1/graphs`, with the contract, headers and errors of `GET /v1/edges` on the default graph,
+        except:
+
+        - the tenant comes from the authenticated principal (the local default tenant without
+          authentication; `tenant` selects one for a `tenant-admin`), and the role is authorized on
+          that tenant before the graph is looked up, so a missing role answers 403 whether or not the
+          graph exists;
+        - the graph is looked up only in that tenant's scope: another tenant's graph, a graph being
+          deleted, an unknown, a malformed and the `default` identifier all answer the same 404
+          `graph_not_found`;
+        - `X-Knotrel-Graph-Id` is the graph's identifier;
+        - a failed graph answers 409 `graph_unavailable` (the server and its other graphs keep
+          serving);
+        - the job also takes one of the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` slots: a tenant at
+          that quota is answered 503 `busy`, as for a full admission lane.
+        - `tenant` is taken out of the query; every other parameter is validated as on `GET /v1/edges`.
+      parameters:
+        - $ref: '#/components/parameters/TenantSelection'
+        - name: after_source
+          in: query
+          required: false
+          description: Resume position, as on `GET /v1/edges`.
+          schema:
+            $ref: '#/components/schemas/NodeId'
+        - name: after_target
+          in: query
+          required: false
+          description: Resume position inside `after_source`; requires `after_source`.
+          schema:
+            $ref: '#/components/schemas/NodeId'
+        - $ref: '#/components/parameters/InspectionLimit'
+        - $ref: '#/components/parameters/InspectionEdgeState'
+      responses:
+        '200':
+          description: One page of edges
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            ETag:
+              $ref: '#/components/headers/ETag'
+            X-Knotrel-Instance-Id:
+              $ref: '#/components/headers/X-Knotrel-Instance-Id'
+            X-Knotrel-Graph-Id:
+              $ref: '#/components/headers/X-Knotrel-Scoped-Graph-Id'
+            X-Knotrel-Generation:
+              $ref: '#/components/headers/X-Knotrel-Generation'
+            X-Knotrel-State-Version:
+              $ref: '#/components/headers/X-Knotrel-State-Version'
+            X-Knotrel-Source-Position:
+              $ref: '#/components/headers/X-Knotrel-Source-Position'
+            X-Knotrel-Sync-Status:
+              $ref: '#/components/headers/X-Knotrel-Sync-Status'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EdgePage'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/GraphForbidden'
+        '404':
+          $ref: '#/components/responses/GraphNotFound'
+        '409':
+          $ref: '#/components/responses/GraphInspectionConflict'
+        '422':
+          $ref: '#/components/responses/InspectionInvalid'
+        '503':
+          $ref: '#/components/responses/GraphDataUnavailable'
+
   /v1/snapshots:
     post:
       x-knotrel-stability: experimental
@@ -2271,6 +2815,73 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorOutcome'
+    GraphOperationNotFound:
+      description: >-
+        `graph_not_found` (see `GraphNotFound`), or an executed operation naming an unregistered
+        node or edge (`unknown_node`, `unknown_edge`, with the version headers), as on
+        `POST /v1/operations`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+    GraphUnavailable:
+      description: >-
+        The graph has failed (a worker panicked) and refuses all work until it is deleted
+        (`graph_unavailable`). The server and its other graphs keep serving.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+          example:
+            result: error
+            code: graph_unavailable
+            message: the graph has failed and refuses all work; delete and recreate it
+    GraphDataConflict:
+      description: >-
+        The graph is `source_managed` and the request contains a mutation
+        (`direct_mutation_disabled`); lifecycle support is off and the request contains a
+        lifecycle operation (`topology_lifecycle_disabled`); or the graph has failed
+        (`graph_unavailable`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+    GraphDataInvalid:
+      description: >-
+        `invalid_request`: an invalid operation shape or node ID, or a repeated or malformed
+        `tenant` parameter; `invalid_batch_size`: a batch outside 1-1024 operations; and the
+        executed outcomes of `POST /v1/operations` (`invalid_node`, `self_loop`, ...).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+    GraphDataUnavailable:
+      description: >-
+        No admission permit (`busy`: the graph's lane is full or the tenant has its
+        `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs), the server is draining
+        (`shutting_down`) or the request timed out (`request_timeout`). For operations and
+        batches of a `source_managed` graph, also the executed refusals `uninitialized`,
+        `loading` and `desynchronized`, with the version headers.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+    GraphInspectionConflict:
+      description: >-
+        `inspection_disabled` or `inspection_unsupported`, as on the single-graph inspection
+        routes, or `graph_unavailable` when the graph has failed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+    GraphInspectionNotFound:
+      description: >-
+        `graph_not_found` (see `GraphNotFound`), or the inspected node is not registered
+        (`unknown_node`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
   headers:
     ETag:
       description: |
@@ -2288,6 +2899,11 @@ components:
       schema:
         type: string
         const: default
+    X-Knotrel-Scoped-Graph-Id:
+      description: The identifier of the created graph the per-graph route acted on (`g_` + UUID v4).
+      schema:
+        type: string
+        pattern: '^g_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
     X-Knotrel-Generation:
       description: Published graph generation; `0` in standalone mode.
       schema:
@@ -2716,10 +3332,10 @@ components:
         | --- | --- | --- |
         | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
         | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
-        | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane) |
+        | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the per-graph routes also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
         | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
         | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
-        | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode |
+        | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
         | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
         | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
         | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
@@ -2727,8 +3343,9 @@ components:
         | `generation_exhausted` | 409 | import: the generation counter cannot advance |
         | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
         | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
-        | `graph_not_found` | 404 | graph resources: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
+        | `graph_not_found` | 404 | graph resources and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
         | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS` is reached (experimental) |
+        | `graph_unavailable` | 409 | per-graph routes: the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
         | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
         | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
         | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
@@ -2767,7 +3384,7 @@ components:
         | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
         | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
         | `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or untrusted peer |
-        | `unavailable` | 503 | every graph route: the graph worker failed (restart required); `POST /v1/graphs`: no identifier could be generated |
+        | `unavailable` | 503 | every default-graph route: the graph worker failed (restart required); `POST /v1/graphs`: no identifier could be generated |
         | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
         | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
         | `unknown_node` | 404, 422 | operations: unknown query vertex or lifecycle node (404); the same as a batch item; inspection `GET /v1/nodes/{node}` and `/edges` (404); lifecycle events (422) |
@@ -2788,6 +3405,7 @@ components:
         - graph_desynchronized
         - graph_not_found
         - graph_quota_exceeded
+        - graph_unavailable
         - graph_uninitialized
         - idempotency_key_reused
         - import_in_progress

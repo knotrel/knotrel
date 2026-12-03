@@ -16,7 +16,7 @@
 
 use crate::{
     Lifecycle, ServerMode,
-    api::{ErrorCode, Operation, Outcome, Route},
+    api::{ErrorCode, GraphRoute, Operation, Outcome, Route},
     lifecycle::{self, ReadinessState},
     service::{self, FeederError, Lane, Service},
 };
@@ -131,8 +131,12 @@ impl Metrics {
 /// `knotrel_requests_rejected_total`.
 ///
 /// `busy` is split by the lane whose permits were exhausted; the import
-/// lane's refusal is `import_capacity`; `shutting_down` and `unavailable`
-/// are refused before or regardless of a lane and carry `lane="none"`.
+/// lane's refusal is `import_capacity`; `shutting_down`, `unavailable` and
+/// `tenant_quota` are refused before or regardless of a lane and carry
+/// `lane="none"`. `tenant_quota` is a created graph's job refused because
+/// its tenant has its quota of pending jobs over all its graphs (answered
+/// 503 `busy`); it carries no graph or tenant label, so the series count
+/// stays bounded (#155).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rejection {
     BusyShared,
@@ -141,19 +145,21 @@ pub(crate) enum Rejection {
     ImportCapacity,
     ShuttingDown,
     Unavailable,
+    TenantQuota,
 }
 
 /// `lane` label value of rejections not tied to an admission lane.
 const NO_LANE: &str = "none";
 
 impl Rejection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::BusyShared,
         Self::BusyFeederData,
         Self::BusyFeederControl,
         Self::ImportCapacity,
         Self::ShuttingDown,
         Self::Unavailable,
+        Self::TenantQuota,
     ];
 
     /// The refusal of a full `lane`: `busy` on that lane, or
@@ -173,6 +179,7 @@ impl Rejection {
             Self::ImportCapacity => "import_capacity",
             Self::ShuttingDown => "shutting_down",
             Self::Unavailable => "unavailable",
+            Self::TenantQuota => "tenant_quota",
         }
     }
 
@@ -183,7 +190,7 @@ impl Rejection {
             Self::BusyFeederData => Some(Lane::FeederData),
             Self::BusyFeederControl => Some(Lane::FeederControl),
             Self::ImportCapacity => Some(Lane::Import),
-            Self::ShuttingDown | Self::Unavailable => None,
+            Self::ShuttingDown | Self::Unavailable | Self::TenantQuota => None,
         }
     }
 
@@ -1836,6 +1843,7 @@ fn route_label(request: &Request) -> &'static str {
             Route::ALL
                 .into_iter()
                 .map(Route::as_str)
+                .chain(GraphRoute::ALL.into_iter().map(GraphRoute::as_str))
                 .find(|route| *route == matched.as_str())
         })
         .unwrap_or("unmatched")
@@ -1990,6 +1998,7 @@ mod tests {
                 ("import_capacity", "import"),
                 ("shutting_down", "none"),
                 ("unavailable", "none"),
+                ("tenant_quota", "none"),
             ]
         );
         for lane in Lane::ALL {

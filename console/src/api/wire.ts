@@ -45,6 +45,7 @@ export const ERROR_CODES = [
   'graph_desynchronized',
   'graph_not_found',
   'graph_quota_exceeded',
+  'graph_unavailable',
   'graph_uninitialized',
   'idempotency_key_reused',
   'import_in_progress',

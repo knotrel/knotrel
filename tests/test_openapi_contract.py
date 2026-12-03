@@ -33,6 +33,13 @@ class OpenApiContract(unittest.TestCase):
         route_impl = API.split('impl Route {', 1)[1].split('\n}', 1)[0]
         routes = set(re.findall(r'=> "(/[^\"]+)"', route_impl))
         self.assertTrue(routes)
+        # Per-graph routes (#155) have their own table, outside the
+        # authentication middleware's route list.
+        graph_impl = API.split('impl GraphRoute {', 1)[1].split('\n}', 1)[0]
+        graph_routes = set(re.findall(r'=> "(/[^\"]+)"', graph_impl))
+        self.assertTrue(graph_routes)
+        self.assertFalse(routes & graph_routes)
+        routes |= graph_routes
         self.assertEqual(routes, set(SPEC['paths']))
 
     def test_feeder_dto_fields_match(self):

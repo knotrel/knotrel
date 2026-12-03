@@ -7,8 +7,8 @@
 //! deleted, an unknown and a malformed identifier all answer the same 404.
 //!
 //! The routes manage graph records only; reading and changing graph content
-//! goes through the single-graph routes (default graph) in this release.
-//! Records live in memory, like graphs, and are lost on restart.
+//! goes through the per-graph data routes ([`crate::graph_data`]). Records
+//! live in memory, like graphs, and are lost on restart.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -45,7 +45,7 @@ const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest accepted `Idempotency-Key`, in bytes.
 const MAX_IDEMPOTENCY_KEY_BYTES: usize = 64;
 const IDEMPOTENCY_KEY: &str = "idempotency-key";
-const NOT_FOUND_MESSAGE: &str = "graph not found";
+pub(crate) const NOT_FOUND_MESSAGE: &str = "graph not found";
 
 /// Settings and state shared by the graph resource handlers.
 pub(crate) struct Graphs {
@@ -237,7 +237,7 @@ fn rfc3339(seconds: u64) -> String {
     )
 }
 
-fn not_found() -> Response {
+pub(crate) fn not_found() -> Response {
     error_response(
         StatusCode::NOT_FOUND,
         ErrorCode::GraphNotFound,
@@ -257,7 +257,7 @@ fn record_error(error: RecordError) -> Response {
     invalid(error.to_string())
 }
 
-fn scope_error(error: ScopeError) -> Response {
+pub(crate) fn scope_error(error: ScopeError) -> Response {
     match error {
         ScopeError::InvalidSelection(message) => invalid(message),
         ScopeError::Forbidden => crate::auth::forbidden_response(),
@@ -274,7 +274,7 @@ fn precondition_failed() -> Response {
 
 /// Parses a graph identifier from the path. Anything malformed is simply not
 /// found: identifiers are opaque.
-fn graph_id(text: &str) -> Option<GraphId> {
+pub(crate) fn graph_id(text: &str) -> Option<GraphId> {
     GraphId::parse(text).ok().filter(|id| !id.is_default())
 }
 
