@@ -220,6 +220,10 @@ async fn persistence_is_validated_against_the_mode_and_the_data_directory() {
         assert_eq!(reply.status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(reply.code(), "invalid_request");
     }
+    let explicit = json!({"mode": "source_managed", "persistence": "snapshot"});
+    let reply = send(&app, "POST", "/v1/graphs", &[], Some(explicit)).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    assert_eq!(reply.body["persistence"], "snapshot");
     drop(app);
 
     let memory = router_with_config(base());
@@ -1140,4 +1144,115 @@ async fn graph_snapshot_requests_are_checked_and_one_at_a_time() {
     let failed = send(&app, "POST", &path, &[], None).await;
     assert_eq!(failed.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(failed.code(), "snapshot_failed");
+}
+
+/// Recovery checks R1 and R2 over HTTP (ADR 0019, #158): a created durable
+/// graph keeps every acknowledged mutation across a crash, replays a retried
+/// `Idempotency-Key`, takes checkpoints on demand and refuses the feeder.
+#[tokio::test]
+async fn a_created_durable_graph_keeps_every_acknowledged_write_across_a_crash() {
+    let dir = TempDir::new("durable-graph");
+    let app = open_server(&dir);
+    let created = send(
+        &app,
+        "POST",
+        "/v1/graphs",
+        &[],
+        Some(json!({"mode": "durable"})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(created.body["mode"], "durable");
+    assert_eq!(created.body["authority"], "knotrel");
+    assert_eq!(created.body["persistence"], "wal");
+    let id = created.id();
+    assert!(dir.graph_dir(&id).join("wal").is_dir());
+    let batch = format!("/v1/graphs/{id}/batch");
+    let nodes = json!({"operations": [
+        {"op": "add_node", "node": "1"}, {"op": "add_node", "node": "2"},
+        {"op": "add_node", "node": "3"}, {"op": "link", "source": "1", "target": "2"}]});
+    let key = [("idempotency-key", "write-1")];
+    let first = send(&app, "POST", &batch, &key, Some(nodes.clone())).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
+    // R2: a checkpoint, then more writes after it.
+    let checkpoint = send(
+        &app,
+        "POST",
+        &format!("/v1/graphs/{id}/snapshots"),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(checkpoint.status, StatusCode::OK, "{:?}", checkpoint.body);
+    assert_eq!(checkpoint.body["node_count"], 3);
+    let operations = format!("/v1/graphs/{id}/operations");
+    let link = json!({"op": "link", "source": "2", "target": "3"});
+    let second = send(
+        &app,
+        "POST",
+        &operations,
+        &[("idempotency-key", "write-2")],
+        Some(link.clone()),
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{:?}", second.body);
+    // The feeder is refused: the graph is its own authority.
+    let instance = instance_of(&app).await;
+    let session = feed(
+        &app,
+        &id,
+        &instance,
+        "session",
+        json!({"lease_duration_ms": 30_000}),
+    )
+    .await;
+    assert_eq!(session.status, StatusCode::CONFLICT);
+    assert_eq!(session.code(), "authority_mismatch");
+    drop(app);
+
+    // R1: after the crash, both writes are there, and retrying either key
+    // replays its outcome without applying anything.
+    let app = open_server(&dir);
+    let query = json!({"op": "connected", "source": "1", "target": "3"});
+    let connected = send(&app, "POST", &operations, &[], Some(query)).await;
+    assert_eq!(connected.body["connected"], true, "{:?}", connected.body);
+    let replayed = send(&app, "POST", &batch, &key, Some(nodes)).await;
+    assert_eq!(replayed.status, StatusCode::OK);
+    assert_eq!(replayed.body, first.body);
+    let reused = send(
+        &app,
+        "POST",
+        &operations,
+        &[("idempotency-key", "write-2")],
+        Some(json!({"op": "add_node", "node": "9"})),
+    )
+    .await;
+    assert_eq!(reused.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(reused.code(), "idempotency_key_reused");
+    let stats = send(&app, "GET", &format!("/v1/graphs/{id}/stats"), &[], None).await;
+    assert_eq!(stats.body["node_count"], 3, "{:?}", stats.body);
+}
+
+#[tokio::test]
+async fn durable_graphs_need_a_data_directory_and_persistence_wal() {
+    let dir = TempDir::new("durable-refusals");
+    let app = open_server(&dir);
+    for persistence in ["none", "snapshot"] {
+        let body = json!({"mode": "durable", "persistence": persistence});
+        let reply = send(&app, "POST", "/v1/graphs", &[], Some(body)).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{persistence}"
+        );
+        assert_eq!(reply.code(), "invalid_request");
+    }
+    let explicit = json!({"mode": "durable", "persistence": "wal"});
+    let reply = send(&app, "POST", "/v1/graphs", &[], Some(explicit.clone())).await;
+    assert_eq!(reply.status, StatusCode::CREATED);
+    drop(app);
+    let memory = router_with_config(ServerConfig::default());
+    let reply = send(&memory, "POST", "/v1/graphs", &[], Some(explicit)).await;
+    assert_eq!(reply.status, StatusCode::CONFLICT);
+    assert_eq!(reply.code(), "persistence_unavailable");
 }

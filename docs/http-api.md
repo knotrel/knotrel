@@ -810,12 +810,14 @@ code, its status and where it comes from (the same table is in the
 
 | Code | Status | Where |
 | --- | --- | --- |
+| `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
 | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
 | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
 | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the [per-graph routes](#per-graph-data-routes-experimental-new-in-14) also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
 | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
 | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
 | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
+| `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4) |
 | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
 | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
 | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
@@ -827,7 +829,7 @@ code, its status and where it comes from (the same table is in the
 | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
 | `graph_unavailable` | 409 | [per-graph routes](#per-graph-data-routes-experimental-new-in-14): the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
 | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
-| `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
+| `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental); operations, batch on a `durable` graph: the key was committed with a different request (experimental, new in 1.4) |
 | `idempotency_window_full` | 409 | `POST /v1/graphs` of a persisted graph: the tenant already has 256 creation keys within their 24 hours (experimental, new in 1.4) |
 | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
 | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
@@ -846,7 +848,7 @@ code, its status and where it comes from (the same table is in the
 | `node_limit_exceeded` | 422 | operations, batch items, events, import |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
 | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
-| `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot` without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
+| `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
 | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
 | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity's budget is spent, or the identity table is full; sent with `Retry-After` ([rate limits](#rate-limits)) |
 | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
@@ -905,8 +907,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_RATE_LIMIT` | Experimental (new in 1.4). `off`, `<n>/s` or `<n>/min` with `n` from 1 to 1 000 000: requests per authenticated identity `(tenant, subject)`, refilled continuously ([rate limits](#rate-limits)). Requires `KNOTREL_AUTH=gateway-identity` (startup fails otherwise) | `off` |
 | `KNOTREL_RATE_LIMIT_BURST` | Experimental (new in 1.4). Bucket size from 1 to 1 000 000: requests an idle identity may send at once. Requires `KNOTREL_RATE_LIMIT` | `n` of `KNOTREL_RATE_LIMIT` |
 | `KNOTREL_AUDIT` | Experimental (new in 1.4). `off`, `changes` or `all`: which requests write an [audit event](#audit-output). A level other than `off` requires `KNOTREL_AUTH=gateway-identity` | `off` |
-| `KNOTREL_DATA_DIR` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md); [persisted graphs](#persisted-graphs-experimental-new-in-14)). Path of the data directory: the catalog of persisted graphs and one directory per graph, `graphs/<graph_id>/`. Created if missing and locked at startup, after every other setting is validated; startup fails if another process holds the lock, the directory cannot be created, read or locked, the catalog is corrupt, of an unknown format version or holds more than `KNOTREL_MAX_GRAPHS` graphs, or a catalogued graph cannot be reopened with the current settings (an engine without topology lifecycle support while `KNOTREL_TOPOLOGY_LIFECYCLE=true`, or more graphs for a tenant than `KNOTREL_TENANT_MAX_GRAPHS`). In source-managed mode the default graph's snapshots are in `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR`. **Planned:** checkpoints and logs of durable graphs, and `KNOTREL_MODE=durable`, which will require it | unset (nothing persisted) |
-| `KNOTREL_WAL_CHECKPOINT_BYTES` | **Planned for 1.4.0, not implemented.** Log size since the last checkpoint that triggers an automatic checkpoint of a durable graph; range and default set by #158 | to be set by #158 |
+| `KNOTREL_DATA_DIR` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md); [persisted graphs](#persisted-graphs-experimental-new-in-14)). Path of the data directory: the catalog of persisted graphs and one directory per graph, `graphs/<graph_id>/`. Created if missing and locked at startup, after every other setting is validated; startup fails if another process holds the lock, the directory cannot be created, read or locked, the catalog is corrupt, of an unknown format version or holds more than `KNOTREL_MAX_GRAPHS` graphs, or a catalogued graph cannot be reopened with the current settings (an engine without topology lifecycle support while `KNOTREL_TOPOLOGY_LIFECYCLE=true`, or more graphs for a tenant than `KNOTREL_TENANT_MAX_GRAPHS`). In source-managed mode the default graph's snapshots are in `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. The logs and checkpoints of [durable graphs](#durable-graphs-experimental-new-in-14) are in `graphs/<graph_id>/wal/` and `graphs/<graph_id>/snapshots/`; startup also fails if a durable graph's log is missing, locked or corrupt, has a gap, or replays differently. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR`. **Planned:** `KNOTREL_MODE=durable`, a durable default graph, which will require it | unset (nothing persisted) |
+| `KNOTREL_WAL_CHECKPOINT_BYTES` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md); [durable graphs](#durable-graphs-experimental-new-in-14)). Log bytes written since the newest checkpoint of a durable graph after which an automatic checkpoint is taken in the background; `0` or 1 048 576 (1 MiB) to 1 099 511 627 776 (1 TiB). `0` takes none: checkpoints are then only taken on demand, and the log grows until one is | `67108864` (64 MiB) |
 | `KNOTREL_MAX_GRAPHS` | Experimental (new in 1.4). Process-wide maximum number of persisted (catalogued) graphs, graphs being deleted included; it bounds the catalog. Integer from 1 to 10 000. A persisted creation beyond it answers 409 `graph_quota_exceeded`; graphs that are not persisted are bounded by the tenant quotas only | `10000` |
 | `KNOTREL_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented** ([memory budgets and residency](#memory-budgets-and-residency-planned-for-140)). Global budget of accounted bytes for all graphs and reservations; not an RSS limit. Unset turns residency off | unset (off) |
 | `KNOTREL_TENANT_MEMORY_BUDGET` | **Planned for 1.4.0, not implemented.** Budget of accounted bytes per tenant; the default graph is exempt. Requires `KNOTREL_MEMORY_BUDGET` | the global budget |
@@ -1390,7 +1392,8 @@ Implemented by [#155](https://github.com/knotrel/knotrel/issues/155) and
 [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md).
 With `KNOTREL_DATA_DIR`, the server keeps a **catalog** of persisted graphs:
 every graph created with `mode: source_managed`, persistence `none` or
-`snapshot`. `standalone` graphs are never catalogued and stay ephemeral.
+`snapshot`, and every [durable graph](#durable-graphs-experimental-new-in-14).
+`standalone` graphs are never catalogued and stay ephemeral.
 
 - **Restart.** At startup every catalogued graph is registered again under its
   `GraphId`, with its tenant and record (same revision, so `If-Match` keeps
@@ -1442,14 +1445,15 @@ every graph created with `mode: source_managed`, persistence `none` or
   authenticated and holds tenant names and metadata: protect the directory like
   the data.
 
-## Durable graphs (planned for 1.4.0)
+<a id="durable-graphs-planned-for-140"></a>
 
-**Planned, not implemented.** Decisions: [ADR 0019](architecture/0019-durable-writes.md)
-(durable writes) and [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)
+## Durable graphs (experimental, new in 1.4)
+
+Implemented by [#158](https://github.com/knotrel/knotrel/issues/158) under
+[ADR 0019](architecture/0019-durable-writes.md) (durable writes) and
+[ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md)
 (persistent catalog and idempotent creation). Contracts and recovery checks:
 [integration specification](design/v1.4-durable-storage-integration.md).
-`docs/openapi.yaml` is updated together with each route's implementation;
-until then this section is the reference and may change.
 
 **Modes.**
 
@@ -1457,44 +1461,71 @@ until then this section is the reference and may change.
 | --- | --- | --- | --- |
 | `standalone` | `direct` | `none` | no |
 | `source_managed` | `external` | `none` or `snapshot` | record yes with a data directory; content from the source or the snapshot, then feeder catch-up |
-| `durable` (planned) | `knotrel` | `wal` | yes: every acknowledged mutation |
+| `durable` | `knotrel` | `wal` | yes: every acknowledged mutation |
 
-The graph resource reports `authority` and `persistence` next to `mode`, and
-`POST /v1/graphs` accepts `persistence` for `standalone` and `source_managed`
-graphs ([persisted graphs](#persisted-graphs-experimental-new-in-14),
-implemented). Planned: `GET /v1/info` will report `authority` too;
-`persistence` will accept `wal` for `durable` (only `wal`); and
-`KNOTREL_MODE=durable` makes the default graph durable.
+`POST /v1/graphs` with `mode: durable` creates a durable graph. It needs
+`KNOTREL_DATA_DIR` (409 `persistence_unavailable` without it); `persistence`
+may be omitted or `wal`, anything else is 422 `invalid_request`. Its empty log
+is created in `graphs/<graph_id>/wal/` before its catalog record is
+published, and creation idempotency follows the rule of
+[persisted graphs](#persisted-graphs-experimental-new-in-14). The graph takes
+direct mutations on the [per-graph data routes](#per-graph-data-routes-experimental-new-in-14)
+and accepts no feeder: every feeder route answers 409 `authority_mismatch`.
+
+**Planned:** `KNOTREL_MODE=durable`, which will make the default graph durable,
+and `authority` in `GET /v1/info`.
 
 **Acknowledgment.** A success response to a mutation of a durable graph means
 the change is synced to disk; it was not visible to any reader before that.
-A crash after the sync and before the response can leave the mutation applied:
-retry it with the same `Idempotency-Key`.
+The worker applies the batch under the graph's write lock, appends its record
+and syncs the log while still holding the lock (sync policy `always`). Writes
+already queued on the graph share one sync (group commit), each as its own
+atomic batch with its own record. A request that changes nothing writes no
+record. A crash after the sync and before the response can leave the mutation
+applied: retry it with the same `Idempotency-Key`.
 
-**Mutation idempotency.** `POST /v1/operations` and `POST /v1/batch` on a
-durable graph will accept an optional `Idempotency-Key`. The last 10 000
+**Mutation idempotency.** `POST /v1/graphs/{graph_id}/operations` and
+`POST /v1/graphs/{graph_id}/batch` on a durable graph accept an optional
+`Idempotency-Key` (1 to 64 bytes of printable ASCII, at most once; otherwise
+422 `invalid_request`) on a request containing a mutation. The last 10 000
 distinct keys of each graph are kept, ordered by commit, with no time limit,
 across restarts and checkpoints. Same key and same request: the original
 outcome, nothing applied. Same key, different request: 422
 `idempotency_key_reused`. A key evicted from the window is no longer
-deduplicated.
+deduplicated. A query-only request ignores the key.
 
-**Creation idempotency.** Implemented for every persisted graph, as described
-under [persisted graphs](#persisted-graphs-experimental-new-in-14); durable
-graphs will follow the same rule.
+**Sync failure.** If a log write or sync fails, the request answers 503
+`durability_failed` and its outcome is unknown. The graph fails: it answers
+409 `graph_unavailable` and serves nothing until a restart recovers it from
+disk; then retry with the same key.
 
-**Checkpoints.** Automatic when the log exceeds `KNOTREL_WAL_CHECKPOINT_BYTES`,
-and on demand with `POST /v1/graphs/{graph_id}/snapshots` (role `graph-admin`
-on that graph; `POST /v1/snapshots` for the default graph).
+**Checkpoints.** A checkpoint is a snapshot of the graph at its commit
+position (its `state_version`), in `graphs/<graph_id>/snapshots/`. One is
+taken automatically, in the background, once `KNOTREL_WAL_CHECKPOINT_BYTES`
+of log have been written since the newest one, and on demand with
+`POST /v1/graphs/{graph_id}/snapshots` (role `graph-admin` on the graph's
+tenant). The two newest checkpoints are kept. Log segments are deleted only
+once a published checkpoint covers them.
 
-**Planned error codes.**
+**Recovery.** At startup a durable graph opens its log (a torn tail record is
+truncated), restores its newest valid checkpoint and replays the later
+records. Startup fails, rather than serving the graph without them, if the
+log is missing, locked or corrupt, has a gap, or a record replays to a
+different outcome. A checkpoint that cannot be used (another graph's, or one
+over the configured limits) is passed over for the older retained one, then
+for the empty graph if the log still starts at the graph's creation; when the
+log no longer reaches back that far, startup fails. Recovery checks R1 (an acknowledged write and its
+key survive a crash) and R2 (checkpoint, more writes, crash) run in CI on
+every engine.
+
+**Error codes.**
 
 | Code | Status | When |
 | --- | --- | --- |
 | `durability_failed` | 503 | a log write or sync failed; the graph is failed until recovered from disk and serves nothing meanwhile. The outcome of the request is unknown: retry with the same key after recovery |
 | `authority_mismatch` | 409 | feeder routes on a `durable` graph |
-| `persistence_unavailable` | 409 | creating a `durable` graph without `KNOTREL_DATA_DIR` (already returned for persistence `snapshot` without it) |
-| `idempotency_key_reused` | 422 | already defined; extended to mutations of durable graphs |
+| `persistence_unavailable` | 409 | creating a `durable` graph without `KNOTREL_DATA_DIR` (also returned for persistence `snapshot` without it) |
+| `idempotency_key_reused` | 422 | the key was committed on this graph with a different request (also returned by `POST /v1/graphs`) |
 
 ## Memory budgets and residency (planned for 1.4.0)
 
@@ -2110,9 +2141,9 @@ the records of `source_managed` graphs survive restarts
 | `tenant` | server | the owning tenant, from the authenticated identity; `null` for the local tenant (no authentication). Never taken from the request |
 | `created_at` | server | RFC 3339 UTC, whole seconds; immutable |
 | `revision` | server | revision of the record as a decimal string: `"1"` at creation, incremented by every change; a patch that changes nothing keeps it. Not the graph's state version |
-| `engine`, `mode` | request (optional) | default to `KNOTREL_ENGINE` and `KNOTREL_MODE`; immutable. `engine` is `compact-bfs`, `ett`, `hdt` or `cluster-forest` (only the first and last with `KNOTREL_TOPOLOGY_LIFECYCLE=true`); `mode` is `standalone` or `source_managed` |
-| `authority` | server | experimental, new in 1.4: `direct` for a `standalone` graph, `external` for a `source_managed` one; immutable |
-| `persistence` | request (optional) | experimental, new in 1.4: `none` or `snapshot`, immutable. For `source_managed`, default `snapshot` with `KNOTREL_DATA_DIR` and `none` without; `snapshot` without `KNOTREL_DATA_DIR` is 409 `persistence_unavailable`. For `standalone`, only `none`. Any other value is 422 `invalid_request` |
+| `engine`, `mode` | request (optional) | default to `KNOTREL_ENGINE` and `KNOTREL_MODE`; immutable. `engine` is `compact-bfs`, `ett`, `hdt` or `cluster-forest` (only the first and last with `KNOTREL_TOPOLOGY_LIFECYCLE=true`); `mode` is `standalone`, `source_managed` or `durable` (experimental, new in 1.4; [durable graphs](#durable-graphs-experimental-new-in-14)) |
+| `authority` | server | experimental, new in 1.4: `direct` for a `standalone` graph, `external` for a `source_managed` one, `knotrel` for a `durable` one; immutable |
+| `persistence` | request (optional) | experimental, new in 1.4: `none`, `snapshot` or `wal`, immutable. For `source_managed`, default `snapshot` with `KNOTREL_DATA_DIR` and `none` without; `snapshot` without `KNOTREL_DATA_DIR` is 409 `persistence_unavailable`. For `standalone`, only `none`. For `durable`, only `wal` (the default), and without `KNOTREL_DATA_DIR` 409 `persistence_unavailable`. Any other value is 422 `invalid_request` |
 | `status` | server | `loading`, `active`, `failed` or `deleting` |
 | `name` | request (optional) | UTF-8 without control characters, at most 128 bytes |
 | `description` | request (optional) | UTF-8 without control characters, at most 256 bytes |

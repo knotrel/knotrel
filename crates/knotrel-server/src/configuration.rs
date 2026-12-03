@@ -55,13 +55,14 @@ enum Setting {
     SnapshotDir,
     DataDir,
     MaxGraphs,
+    WalCheckpointBytes,
     RateLimit,
     RateLimitBurst,
     Audit,
 }
 
 impl Setting {
-    const ALL: [Self; 29] = [
+    const ALL: [Self; 30] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -88,6 +89,7 @@ impl Setting {
         Self::SnapshotDir,
         Self::DataDir,
         Self::MaxGraphs,
+        Self::WalCheckpointBytes,
         Self::RateLimit,
         Self::RateLimitBurst,
         Self::Audit,
@@ -121,6 +123,7 @@ impl Setting {
             Self::SnapshotDir => "KNOTREL_SNAPSHOT_DIR",
             Self::DataDir => "KNOTREL_DATA_DIR",
             Self::MaxGraphs => "KNOTREL_MAX_GRAPHS",
+            Self::WalCheckpointBytes => "KNOTREL_WAL_CHECKPOINT_BYTES",
             Self::RateLimit => "KNOTREL_RATE_LIMIT",
             Self::RateLimitBurst => "KNOTREL_RATE_LIMIT_BURST",
             Self::Audit => "KNOTREL_AUDIT",
@@ -167,6 +170,7 @@ pub struct ServerConfig {
     tenant_quotas: TenantQuotas,
     snapshots: Option<std::sync::Arc<crate::snapshot::SnapshotDir>>,
     max_graphs: u64,
+    wal_checkpoint_bytes: u64,
     persistence: Option<crate::persistence::SharedPersistence>,
 }
 
@@ -205,6 +209,7 @@ impl Default for ServerConfig {
             tenant_quotas: TenantQuotas::default(),
             snapshots: None,
             max_graphs: Self::DEFAULT_MAX_GRAPHS,
+            wal_checkpoint_bytes: Self::DEFAULT_WAL_CHECKPOINT_BYTES,
             persistence: None,
         }
     }
@@ -237,6 +242,14 @@ impl ServerConfig {
     /// with every descriptive field at its bound stays under the catalog
     /// file's size limit.
     pub const MAX_GRAPHS_LIMIT: u64 = 10_000;
+    /// Default log bytes, written since the newest checkpoint of a durable
+    /// graph, after which an automatic checkpoint is taken
+    /// (`KNOTREL_WAL_CHECKPOINT_BYTES`, experimental, new in 1.4): 64 MiB.
+    pub const DEFAULT_WAL_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+    /// Smallest accepted nonzero `KNOTREL_WAL_CHECKPOINT_BYTES`: 1 MiB.
+    pub const MIN_WAL_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+    /// Largest accepted `KNOTREL_WAL_CHECKPOINT_BYTES`: 1 TiB.
+    pub const MAX_WAL_CHECKPOINT_BYTES: u64 = 1024 * 1024 * 1024 * 1024;
     /// Default ceiling on registered vertices for configured servers.
     pub const DEFAULT_MAX_NODES: usize = 100_000;
     /// Default ceiling on live edges for configured servers.
@@ -346,6 +359,7 @@ impl ServerConfig {
             tenant_quotas: TenantQuotas::default(),
             snapshots: None,
             max_graphs: Self::DEFAULT_MAX_GRAPHS,
+            wal_checkpoint_bytes: Self::DEFAULT_WAL_CHECKPOINT_BYTES,
             persistence: None,
         })
     }
@@ -637,6 +651,41 @@ impl ServerConfig {
         self.max_graphs
     }
 
+    /// Sets the log bytes, written since the newest checkpoint of a durable
+    /// graph, after which an automatic checkpoint is taken in the background
+    /// (`KNOTREL_WAL_CHECKPOINT_BYTES`, experimental, new in 1.4,
+    /// [ADR 0019]); `0` takes none (checkpoints are then taken only on
+    /// demand, and the log grows until one is). Default
+    /// [`Self::DEFAULT_WAL_CHECKPOINT_BYTES`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_WAL_CHECKPOINT_BYTES` unless it is `0`
+    /// or from [`Self::MIN_WAL_CHECKPOINT_BYTES`] to
+    /// [`Self::MAX_WAL_CHECKPOINT_BYTES`].
+    ///
+    /// [ADR 0019]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md
+    pub fn with_wal_checkpoint_bytes(mut self, bytes: u64) -> Result<Self, ConfigError> {
+        if bytes != 0
+            && !(Self::MIN_WAL_CHECKPOINT_BYTES..=Self::MAX_WAL_CHECKPOINT_BYTES).contains(&bytes)
+        {
+            return Err(ConfigError(format!(
+                "{} must be 0 or between {} and {}",
+                Setting::WalCheckpointBytes,
+                Self::MIN_WAL_CHECKPOINT_BYTES,
+                Self::MAX_WAL_CHECKPOINT_BYTES
+            )));
+        }
+        self.wal_checkpoint_bytes = bytes;
+        Ok(self)
+    }
+
+    /// The log bytes after which a durable graph takes an automatic
+    /// checkpoint; `0` when automatic checkpoints are off.
+    pub fn wal_checkpoint_bytes(&self) -> u64 {
+        self.wal_checkpoint_bytes
+    }
+
     /// Persists graphs in the data directory `dir` (`KNOTREL_DATA_DIR`,
     /// experimental, new in 1.4, [ADR 0022]).
     ///
@@ -661,7 +710,8 @@ impl ServerConfig {
     /// [`Self::max_graphs`] graphs, or a catalogued graph cannot be reopened
     /// with these settings (an unknown engine, an engine without topology
     /// lifecycle support while it is enabled, more graphs for one tenant
-    /// than its quota, or a durable graph this build cannot open).
+    /// than its quota, or a durable graph whose log or checkpoints cannot be
+    /// opened or recovered).
     ///
     /// [ADR 0022]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md
     pub fn with_data_dir(self, dir: impl Into<std::path::PathBuf>) -> Result<Self, ConfigError> {
@@ -851,6 +901,9 @@ impl ServerConfig {
     /// setting it together with `KNOTREL_SNAPSHOT_DIR` is an error.
     /// `KNOTREL_MAX_GRAPHS` (experimental, new in 1.4) is an integer from 1
     /// to 10 000, default 10 000 ([`Self::with_max_graphs`]).
+    /// `KNOTREL_WAL_CHECKPOINT_BYTES` (experimental, new in 1.4) is `0` or an
+    /// integer from 1 MiB to 1 TiB, default 64 MiB
+    /// ([`Self::with_wal_checkpoint_bytes`]).
     ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
@@ -1116,6 +1169,14 @@ impl ServerConfig {
                 Setting::ShutdownTimeoutMs,
                 defaults.shutdown_timeout,
             )?)?;
+        let config = match settings.get(&Setting::WalCheckpointBytes) {
+            // Saturated: anything over the limit is refused the same way.
+            Some(value) => config.with_wal_checkpoint_bytes(
+                u64::try_from(parse_decimal(Setting::WalCheckpointBytes, value)?)
+                    .unwrap_or(u64::MAX),
+            )?,
+            None => config,
+        };
         let config = match settings.get(&Setting::MaxGraphs) {
             // Saturated: anything over the limit is refused the same way.
             Some(value) => config.with_max_graphs(
@@ -1321,6 +1382,7 @@ mod tests {
                 "KNOTREL_SNAPSHOT_DIR",
                 "KNOTREL_DATA_DIR",
                 "KNOTREL_MAX_GRAPHS",
+                "KNOTREL_WAL_CHECKPOINT_BYTES",
                 "KNOTREL_RATE_LIMIT",
                 "KNOTREL_RATE_LIMIT_BURST",
                 "KNOTREL_AUDIT",
@@ -2057,6 +2119,48 @@ mod tests {
                 OsString::from_vec(vec![0xff])
             )])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn wal_checkpoint_bytes_configuration_and_bounds() {
+        let defaults = ServerConfig::default();
+        assert_eq!(
+            defaults.wal_checkpoint_bytes(),
+            ServerConfig::DEFAULT_WAL_CHECKPOINT_BYTES
+        );
+        let cfg = ServerConfig::from_variables([(
+            "KNOTREL_WAL_CHECKPOINT_BYTES".into(),
+            "1048576".into(),
+        )])
+        .unwrap();
+        assert_eq!(cfg.wal_checkpoint_bytes(), 1_048_576);
+        let off =
+            ServerConfig::from_variables([("KNOTREL_WAL_CHECKPOINT_BYTES".into(), "0".into())])
+                .unwrap();
+        assert_eq!(off.wal_checkpoint_bytes(), 0);
+        for value in [
+            "1048575",
+            "1099511627777",
+            "99999999999999999999999",
+            "-1",
+            "",
+        ] {
+            let error = ServerConfig::from_variables([(
+                "KNOTREL_WAL_CHECKPOINT_BYTES".into(),
+                value.into(),
+            )])
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("KNOTREL_WAL_CHECKPOINT_BYTES"),
+                "{value}: {error}"
+            );
+        }
+        assert!(
+            defaults
+                .with_wal_checkpoint_bytes(ServerConfig::MAX_WAL_CHECKPOINT_BYTES)
+                .is_ok()
         );
     }
 

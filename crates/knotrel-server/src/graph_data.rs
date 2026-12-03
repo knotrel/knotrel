@@ -111,6 +111,8 @@ fn recorded_mode(recorded: Option<&str>, server: ServerMode) -> ServerMode {
     match recorded {
         Some("standalone") => ServerMode::Standalone,
         Some("source_managed") => ServerMode::SourceManaged,
+        // A durable graph takes direct mutations, through its log.
+        Some(crate::durable::MODE) => ServerMode::Standalone,
         _ => server,
     }
 }

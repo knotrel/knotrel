@@ -433,6 +433,13 @@ export interface paths {
      *     `graph_quota_exceeded`). A failed publication answers 503 `unavailable` and creates
      *     nothing. `standalone` graphs stay in memory.
      *
+     *     **Durable graphs (experimental, new in 1.4, ADR 0019).** `mode: durable` creates a graph
+     *     with authority `knotrel` and persistence `wal`, which needs `KNOTREL_DATA_DIR` (409
+     *     `persistence_unavailable` without it). Its empty log is created before the catalog is
+     *     published. It takes direct mutations, each acknowledged only once synced to its log, and
+     *     no feeder (409 `authority_mismatch`); after a restart it comes back with every
+     *     acknowledged mutation, from its newest checkpoint and the later log records.
+     *
      *     **Idempotency.** With an `Idempotency-Key`, a retry with the same key and the same body
      *     by the same tenant within 24 hours answers 201 with the graph the first request created
      *     (its current record), or 404 `graph_not_found` if it was deleted meanwhile; the same key
@@ -540,6 +547,11 @@ export interface paths {
      *     - the graph's own `mode` (recorded at creation) decides whether mutations are accepted: in a
      *       `source_managed` graph they answer 409 `direct_mutation_disabled`, and queries of a graph
      *       without a baseline answer like the source-managed default graph's.
+     *     - on a `durable` graph (experimental, new in 1.4, ADR 0019) a request containing a
+     *       mutation is acknowledged only once its log record is synced to disk, and the change is
+     *       not visible to any reader before that; it may carry an `Idempotency-Key`. A failed log
+     *       write or sync answers 503 `durability_failed`: the outcome is unknown, and the graph
+     *       then answers 409 `graph_unavailable` until it is recovered from disk by a restart.
      *     - a request containing a mutation also needs `mutate` on the tenant, checked after parsing and
      *       before admission. Query parameters other than `tenant` are ignored, as on `POST /v1/operations`.
      */
@@ -583,6 +595,11 @@ export interface paths {
      *     - the graph's own `mode` (recorded at creation) decides whether mutations are accepted: in a
      *       `source_managed` graph they answer 409 `direct_mutation_disabled`, and queries of a graph
      *       without a baseline answer like the source-managed default graph's.
+     *     - on a `durable` graph (experimental, new in 1.4, ADR 0019) a request containing a
+     *       mutation is acknowledged only once its log record is synced to disk, and the change is
+     *       not visible to any reader before that; it may carry an `Idempotency-Key`. A failed log
+     *       write or sync answers 503 `durability_failed`: the outcome is unknown, and the graph
+     *       then answers 409 `graph_unavailable` until it is recovered from disk by a restart.
      *     - a request containing a mutation also needs `mutate` on the tenant, checked after parsing and
      *       before admission. Query parameters other than `tenant` are ignored, as on `POST /v1/batch`.
      */
@@ -612,6 +629,13 @@ export interface paths {
      *     `snapshot` (only with `KNOTREL_DATA_DIR`), into `graphs/<graph_id>/snapshots/` of the data
      *     directory, with the same copy, publication, retention and failure rules. The request body
      *     is ignored. One snapshot at a time per graph.
+     *
+     *     On a `durable` graph (ADR 0019) it takes a checkpoint into the same directory: a copy at
+     *     the commit position under the read lock, published off-lock. The two newest checkpoints
+     *     are kept, and log segments are deleted only once a published checkpoint covers them.
+     *     Checkpoints are also taken automatically once `KNOTREL_WAL_CHECKPOINT_BYTES` of log have
+     *     been written since the newest one. Recovery restores the newest valid checkpoint and
+     *     replays the later log records.
      *
      *     The role is authorized on the tenant (the principal's, or `tenant` for a `tenant-admin`)
      *     before the graph is looked up; another tenant's graph, a graph being deleted, an unknown,
@@ -1160,17 +1184,17 @@ export interface components {
       /** @enum {string|null} */
       engine: 'compact-bfs' | 'ett' | 'hdt' | 'cluster-forest' | null;
       /** @enum {string|null} */
-      mode: 'standalone' | 'source_managed' | null;
+      mode: 'standalone' | 'source_managed' | 'durable' | null;
       /**
-       * @description Experimental, new in 1.4. Who is authoritative for the content: `direct` for a `standalone` graph, `external` (the feeder's source) for a `source_managed` one.
+       * @description Experimental, new in 1.4. Who is authoritative for the content: `direct` for a `standalone` graph, `external` (the feeder's source) for a `source_managed` one, `knotrel` (its own log) for a `durable` one.
        * @enum {string}
        */
-      authority: 'direct' | 'external';
+      authority: 'direct' | 'external' | 'knotrel';
       /**
-       * @description Experimental, new in 1.4. `none` or `snapshot` (ADR 0022). With `KNOTREL_DATA_DIR`, a `source_managed` graph (either persistence) is catalogued: its record survives a restart and it comes back uninitialized, to be rebuilt by its feeder.
+       * @description Experimental, new in 1.4. `none` or `snapshot` (ADR 0022), or `wal` for a `durable` graph (ADR 0019). With `KNOTREL_DATA_DIR`, a `source_managed` graph (either persistence) is catalogued: its record survives a restart and it comes back uninitialized, to be rebuilt by its feeder. A `durable` graph comes back with every acknowledged mutation.
        * @enum {string}
        */
-      persistence: 'none' | 'snapshot';
+      persistence: 'none' | 'snapshot' | 'wal';
       /** @enum {string} */
       status: 'loading' | 'active' | 'failed' | 'deleting';
       name: string | null;
@@ -1193,15 +1217,15 @@ export interface components {
        */
       engine?: 'compact-bfs' | 'ett' | 'hdt' | 'cluster-forest';
       /**
-       * @description Defaults to `KNOTREL_MODE`. Recorded on the resource.
+       * @description Defaults to `KNOTREL_MODE`. Recorded on the resource. `durable` is experimental, new in 1.4 (ADR 0019).
        * @enum {string}
        */
-      mode?: 'standalone' | 'source_managed';
+      mode?: 'standalone' | 'source_managed' | 'durable';
       /**
-       * @description Experimental, new in 1.4 (ADR 0022). For `source_managed`: `none` or `snapshot`, default `snapshot` with `KNOTREL_DATA_DIR` and `none` without; `snapshot` without `KNOTREL_DATA_DIR` is 409 `persistence_unavailable`. For `standalone`: only `none`. Anything else is 422 `invalid_request`.
+       * @description Experimental, new in 1.4 (ADR 0022). For `source_managed`: `none` or `snapshot`, default `snapshot` with `KNOTREL_DATA_DIR` and `none` without; `snapshot` without `KNOTREL_DATA_DIR` is 409 `persistence_unavailable`. For `standalone`: only `none`. For `durable`: only `wal` (the default), and without `KNOTREL_DATA_DIR` 409 `persistence_unavailable`. Anything else is 422 `invalid_request`.
        * @enum {string}
        */
-      persistence?: 'none' | 'snapshot';
+      persistence?: 'none' | 'snapshot' | 'wal';
     };
     /** @description JSON Merge Patch (RFC 7396) of the descriptive fields. */
     GraphPatchRequest: {
@@ -1385,14 +1409,14 @@ export interface components {
      *
      *     | Code | Status | Where |
      *     | --- | --- | --- |
-     *     | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4; reachable once durable graphs can be created) |
+     *     | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
      *     | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
      *     | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
      *     | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the per-graph routes also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
      *     | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
      *     | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
      *     | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
-     *     | `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4; reachable once durable graphs can be created) |
+     *     | `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4) |
      *     | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
      *     | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
      *     | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
@@ -1404,7 +1428,7 @@ export interface components {
      *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
      *     | `graph_unavailable` | 409 | per-graph routes: the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
      *     | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
-     *     | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental) |
+     *     | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental); operations, batch on a `durable` graph: the key was committed with a different request (experimental, new in 1.4) |
      *     | `idempotency_window_full` | 409 | `POST /v1/graphs` of a persisted graph: the tenant already has 256 creation keys within their 24 hours (experimental, new in 1.4) |
      *     | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
      *     | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
@@ -1423,7 +1447,7 @@ export interface components {
      *     | `node_limit_exceeded` | 422 | operations, batch items, events, import |
      *     | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
      *     | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
-     *     | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot` without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
+     *     | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
      *     | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
      *     | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity exceeded its rate, or the identity table is full; with `Retry-After` (experimental) |
      *     | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
@@ -2319,7 +2343,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description The graph is `source_managed` and the request contains a mutation (`direct_mutation_disabled`); lifecycle support is off and the request contains a lifecycle operation (`topology_lifecycle_disabled`); or the graph has failed (`graph_unavailable`). */
+    /** @description The graph is `source_managed` and the request contains a mutation (`direct_mutation_disabled`); lifecycle support is off and the request contains a lifecycle operation (`topology_lifecycle_disabled`); or the graph has failed (`graph_unavailable`), a `durable` graph included after `durability_failed`. */
     GraphDataConflict: {
       headers: {
         [name: string]: unknown;
@@ -2328,7 +2352,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description `invalid_request`: an invalid operation shape or node ID, or a repeated or malformed `tenant` parameter; `invalid_batch_size`: a batch outside 1-1024 operations; and the executed outcomes of `POST /v1/operations` (`invalid_node`, `self_loop`, ...). */
+    /** @description `invalid_request`: an invalid operation shape or node ID, or a repeated or malformed `tenant` parameter, or a malformed `Idempotency-Key`; `invalid_batch_size`: a batch outside 1-1024 operations; `idempotency_key_reused`: on a `durable` graph, the key was committed with a different request; and the executed outcomes of `POST /v1/operations` (`invalid_node`, `self_loop`, ...). */
     GraphDataInvalid: {
       headers: {
         [name: string]: unknown;
@@ -2337,7 +2361,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description No admission permit (`busy`: the graph's lane is full or the tenant has its `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs), the server is draining (`shutting_down`) or the request timed out (`request_timeout`). For operations and batches of a `source_managed` graph, also the executed refusals `uninitialized`, `loading` and `desynchronized`, with the version headers. */
+    /** @description No admission permit (`busy`: the graph's lane is full or the tenant has its `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs), the server is draining (`shutting_down`) or the request timed out (`request_timeout`). For operations and batches of a `source_managed` graph, also the executed refusals `uninitialized`, `loading` and `desynchronized`, with the version headers. On a `durable` graph, `durability_failed`: the log could not be written or synced, the request is not acknowledged and the graph fails. */
     GraphDataUnavailable: {
       headers: {
         [name: string]: unknown;
@@ -2366,6 +2390,8 @@ export interface components {
     };
   };
   parameters: {
+    /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph, for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+    MutationIdempotencyKey: string;
     /** @description Node ID (ASCII decimal digits, u64; leading zeroes are normalized). A segment that does not percent-decode to UTF-8 (for example `%FF`) is an invalid node ID (422 `invalid_request`), or 409 `inspection_disabled` when inspection is off. */
     InspectionNode: components['schemas']['NodeId'];
     /** @description Exclusive cursor, the last node (or neighbor) of the previous page. Never expires. */
@@ -3778,7 +3804,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
-      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot` without `KNOTREL_DATA_DIR` (`persistence_unavailable`). */
+      /** @description The tenant's graph quota or the server's `KNOTREL_MAX_GRAPHS` is reached (`graph_quota_exceeded`); the tenant's creation window is full (`idempotency_window_full`); persistence `snapshot`, or a `durable` graph, without `KNOTREL_DATA_DIR` (`persistence_unavailable`). */
       409: {
         headers: {
           [name: string]: unknown;
@@ -3971,7 +3997,10 @@ export interface operations {
          */
         tenant?: components['parameters']['TenantSelection'];
       };
-      header?: never;
+      header?: {
+        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph, for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+        'Idempotency-Key'?: components['parameters']['MutationIdempotencyKey'];
+      };
       path: {
         /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
         graph_id: components['parameters']['GraphIdPath'];
@@ -4027,7 +4056,10 @@ export interface operations {
          */
         tenant?: components['parameters']['TenantSelection'];
       };
-      header?: never;
+      header?: {
+        /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph, for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
+        'Idempotency-Key'?: components['parameters']['MutationIdempotencyKey'];
+      };
       path: {
         /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
         graph_id: components['parameters']['GraphIdPath'];
@@ -4102,7 +4134,8 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
       /**
-       * @description `snapshots_disabled` (the graph's persistence is not `snapshot`; before admission),
+       * @description `snapshots_disabled` (the graph's persistence is not `snapshot` or `wal`; before
+       *     admission),
        *     `snapshot_in_progress` (another snapshot of this graph is being taken; before
        *     admission), `graph_uninitialized` (no generation yet) or `graph_desynchronized`.
        */

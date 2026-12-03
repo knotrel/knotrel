@@ -100,12 +100,15 @@ pub const knotrel_server::ServerConfig::DEFAULT_MAX_NODES: usize = 100_000
 pub const knotrel_server::ServerConfig::DEFAULT_MAX_PENDING_JOBS: usize = 32
 pub const knotrel_server::ServerConfig::DEFAULT_REQUEST_TIMEOUT: core::time::Duration
 pub const knotrel_server::ServerConfig::DEFAULT_SHUTDOWN_TIMEOUT: core::time::Duration
+pub const knotrel_server::ServerConfig::DEFAULT_WAL_CHECKPOINT_BYTES: u64
 pub const knotrel_server::ServerConfig::MAX_CONNECTIONS_LIMIT: usize = 1_000_000
 pub const knotrel_server::ServerConfig::MAX_DEDUP_WINDOW_SIZE: usize = 1_000_000
 pub const knotrel_server::ServerConfig::MAX_FEEDER_RESERVED_JOBS: usize = 64
 pub const knotrel_server::ServerConfig::MAX_GRAPHS_LIMIT: u64 = 10_000
 pub const knotrel_server::ServerConfig::MAX_IMPORT_BODY_LIMIT: usize
 pub const knotrel_server::ServerConfig::MAX_TIMEOUT: core::time::Duration
+pub const knotrel_server::ServerConfig::MAX_WAL_CHECKPOINT_BYTES: u64
+pub const knotrel_server::ServerConfig::MIN_WAL_CHECKPOINT_BYTES: u64
 pub fn knotrel_server::ServerConfig::address(&self) -> core::net::socket_addr::SocketAddr
 pub fn knotrel_server::ServerConfig::authentication(&self) -> &knotrel_server::auth::Authentication
 pub fn knotrel_server::ServerConfig::data_dir(&self) -> core::option::Option<&std::path::Path>
@@ -133,6 +136,7 @@ pub fn knotrel_server::ServerConfig::tenant_max_executing_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_graphs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_pending_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::topology_lifecycle(&self) -> bool
+pub fn knotrel_server::ServerConfig::wal_checkpoint_bytes(&self) -> u64
 pub fn knotrel_server::ServerConfig::with_authentication(self, authentication: knotrel_server::auth::Authentication) -> Self
 pub fn knotrel_server::ServerConfig::with_data_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 #[cfg(feature = "test-support")] pub fn knotrel_server::ServerConfig::with_data_dir_and_clock_for_test(self, dir: impl core::convert::Into<std::path::PathBuf>, clock: knotrel_runtime::CatalogClock) -> core::result::Result<Self, knotrel_server::ConfigError>
@@ -152,6 +156,7 @@ pub fn knotrel_server::ServerConfig::with_shutdown_timeout(self, timeout: core::
 pub fn knotrel_server::ServerConfig::with_snapshot_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_tenant_quotas(self, max_graphs: usize, max_pending_jobs: usize, max_executing_jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_topology_lifecycle(self, enabled: bool) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ServerConfig::with_wal_checkpoint_bytes(self, bytes: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub enum knotrel_server::ServerMode
 impl core::clone::Clone for knotrel_server::ServerMode
 impl core::clone::TrivialClone for knotrel_server::ServerMode
