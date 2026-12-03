@@ -42,6 +42,12 @@
 //!   used first, and loaded again through a [`GraphLoader`] by
 //!   [`Job::ensure_resident`]. Accounted bytes are not RSS: the container
 //!   limit protects the whole process.
+//! - With a data directory, a [`GraphCatalog`] keeps the record of every
+//!   persisted graph (ADR 0022): it is published whole and atomically on
+//!   every change through a [`CatalogTxn`], finishes published deletions and
+//!   removes orphan graph directories at startup, and returns each
+//!   [`CataloguedGraph`] with its [`GraphDirs`] so the embedder registers it
+//!   ([`Runtime::register_catalogued`]) and rebuilds its state.
 //! - A source-managed graph keeps its synchronization state in a
 //!   [`GraphSync`]: the [`StateVersion`], generation and source cursor, the
 //!   feeder session and lease, the [`SyncStatus`] with its lock-free
@@ -82,6 +88,7 @@
 //! ```
 
 mod budget;
+mod catalog;
 mod deletion;
 mod graph;
 mod id;
@@ -94,6 +101,11 @@ mod tenant;
 
 pub use budget::{
     BudgetError, BudgetScope, MemoryBudgets, MemoryUsage, Reservation, ResidencyConfig,
+};
+pub use catalog::{
+    Authority, CatalogClock, CatalogOpenError, CatalogOptions, CatalogTxn, CatalogWriteError,
+    CataloguedGraph, CreationKey, DataLayout, GraphCatalog, GraphDirs, GraphKind, KindError,
+    Persistence, StartupReport,
 };
 pub use deletion::{Deletion, DrainOutcome};
 pub use graph::{

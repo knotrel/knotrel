@@ -121,6 +121,21 @@ impl GraphRecord {
         Ok(self)
     }
 
+    /// Sets the record revision, for a record restored from the persistent
+    /// catalog at its recorded revision. New records start at revision 1.
+    ///
+    /// ```
+    /// use knotrel_runtime::GraphRecord;
+    /// use std::num::NonZeroU64;
+    ///
+    /// let record = GraphRecord::new(0).with_revision(NonZeroU64::new(7).unwrap());
+    /// assert_eq!(record.revision(), 7);
+    /// ```
+    pub fn with_revision(mut self, revision: std::num::NonZeroU64) -> Self {
+        self.revision = revision.get();
+        self
+    }
+
     /// Applies `patch` as the record's initial descriptive fields, keeping
     /// the revision. Use [`Self::apply`] for later changes.
     ///
