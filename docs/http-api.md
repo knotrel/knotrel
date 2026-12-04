@@ -489,6 +489,7 @@ interval:
 
 | Qualification | Unset, 16 / 64 clients | `K=4`, 16 / 64 clients |
 |---|---|---|
+| v1.4.0 (candidate `be53ba3`, carried to `15eb118`) | 61.4 % / 45.9 %: Q3 PASS | 66.1 % / 44.4 %: Q3 PASS |
 | v1.3.0 (candidate `051afb7`) | 47.9 % / 43.9 %: **Q3 FAIL** at 16 clients, accepted by the maintainer | 53.9 % / 51.8 %: **Q3 PASS** |
 | v1.2.0 (candidate `96c0689`) | 60.2 % / 47.7 %: Q3 PASS | 48.9 % / 52.4 %: **Q3 FAIL** at 16 clients |
 

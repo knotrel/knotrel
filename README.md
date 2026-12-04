@@ -320,10 +320,13 @@ tolerance on `be53ba3`, a code-placement effect (+5.5 %, descriptive, on
 two HTTP results unresolved or inconclusive, accepted with disclosure; HTTP
 batch `b64` is PASS on `be53ba3` and UNRESOLVED (sampled peak RSS) in the
 descriptive repetition on `15eb118`, and both outcomes are published; hub
-10k `events` stays unqualified. On the host tested, disk sync limited durable
+10k `events` stays unqualified. Feeder catch-up under query load (Q3) now
+passes in the default mode too (61.4 % at 16 clients against 50 %). On the host tested, disk sync limited durable
 writes and group commit showed no throughput gain; an empty graph took about
-0.85–0.87 MiB of RSS against a fixed accounting share of 64 KiB; no WAL
-segment removal was observed in a 60-second window
+0.85–0.87 MiB of RSS against a fixed accounting share of 64 KiB; `hdt`
+exceeded its observed graph budget by 1.1 %; no WAL segment removal was
+observed in a 60-second window, so the time to reclaim the space is still to
+be quantified
 ([release notes](docs/releases/v1.4.0-release-notes.md#performance-qualification),
 [decision record](https://github.com/knotrel/knotrel-benchmarks/blob/06dc7704bc819b3c2f4074cb36fdc75a6eacbf85/results/v1.4.0-qualification/DECISION.md)).
 
