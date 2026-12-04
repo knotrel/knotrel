@@ -614,6 +614,9 @@ pub(crate) enum FeederError {
     /// for session and heartbeat. Nothing of the request was applied.
     LaneBusy(Lane),
     Unavailable,
+    /// The graph is still being restored at startup (HTTP 503
+    /// `unavailable` on every route); see [`ServiceError::Loading`].
+    Loading,
     ModeMismatch,
     /// Feeder request on a durable (`knotrel/wal`) graph, whose own log is
     /// the source of truth (HTTP 409 `authority_mismatch`, ADR 0019).
@@ -724,6 +727,7 @@ impl FeederError {
         match err {
             ServiceError::Busy | ServiceError::TenantQuota => Self::LaneBusy(lane),
             ServiceError::GraphGone => Self::GraphGone,
+            ServiceError::Loading => Self::Loading,
             // A failed graph is unavailable. A durable graph accepts no
             // feeder request, so its errors never reach one.
             ServiceError::Unavailable
@@ -2128,6 +2132,11 @@ pub(crate) enum ServiceError {
     /// the job (HTTP 404 `graph_not_found`). Never produced by the default
     /// graph, which cannot be deleted.
     GraphGone,
+    /// The graph is registered but its state is still being constructed: a
+    /// created `external/snapshot` graph restored from its snapshot at
+    /// startup (HTTP 503 `unavailable` on every route, a temporary refusal;
+    /// not the 409 `graph_unavailable` of a failed graph).
+    Loading,
     /// A durable graph's log write or sync failed (HTTP 503
     /// `durability_failed`): the graph is failed and the request's outcome
     /// is unknown (ADR 0019 decision 5).
@@ -2375,6 +2384,7 @@ fn count_feeder_rejection(telemetry: Option<&ServiceTelemetry>, error: &FeederEr
 fn import_refusal(error: AdmitError, is_default: bool) -> FeederError {
     match error {
         AdmitError::Deleting if !is_default => FeederError::GraphGone,
+        AdmitError::Loading => FeederError::Loading,
         _ => FeederError::Unavailable,
     }
 }
@@ -4037,9 +4047,13 @@ impl Service {
                     self.count_rejection(Rejection::TenantQuota);
                     ServiceError::TenantQuota
                 }
-                // The default graph is never loading or deleting; a created
-                // graph is never loading (it is created with its state), so
-                // `Loading` falls through to `unavailable` should it occur.
+                // A created `external/snapshot` graph is loading while it is
+                // restored at startup: refused for now (503 `unavailable`),
+                // not failed. The default graph is never loading or deleting.
+                AdmitError::Loading => {
+                    self.count_rejection(Rejection::Unavailable);
+                    ServiceError::Loading
+                }
                 AdmitError::Deleting if !target.is_default() => ServiceError::GraphGone,
                 _ => {
                     self.count_rejection(Rejection::Unavailable);
@@ -4608,7 +4622,10 @@ mod tests {
             .oneshot(Request::get("/v1/stats").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["code"], "busy");
@@ -4636,7 +4653,10 @@ mod tests {
             .oneshot(Request::get("/v1/stats").body(Body::empty()).unwrap())
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
         assert_eq!(response.headers()["cache-control"], "no-store");
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
@@ -10101,6 +10121,54 @@ mod per_graph_tests {
         let service = service(&crate::ServerConfig::default());
         assert_eq!(created(&service).tenant().as_deref(), Some("acme"));
         assert_eq!(Target::Default.tenant(), None);
+    }
+
+    /// A created graph restored at startup is `loading` until its state is
+    /// installed: its requests answer 503 `unavailable` on the per-graph
+    /// routes (http-api.md, "Snapshots of created graphs"), not the 409
+    /// `graph_unavailable` of a failed graph, and it serves once installed.
+    #[tokio::test]
+    async fn a_loading_created_graph_answers_503_unavailable_until_installed() {
+        let service = service(&crate::ServerConfig::default());
+        let tenant = knotrel_runtime::TenantId::new("acme").expect("valid tenant");
+        let limits = AdmissionLimits::new(8, 1, FEEDER_CONTROL_PERMITS).expect("valid limits");
+        let loading = service
+            .runtime()
+            .create_loading(&tenant, limits)
+            .expect("quota allows a graph");
+        let target = Target::Graph(Arc::new(ScopedGraph::new(
+            loading.handle(),
+            ServerMode::Standalone,
+        )));
+        let error = service.execute(&target, vec![add(1)]).await.unwrap_err();
+        assert_eq!(error, ServiceError::Loading);
+        let response = crate::api::service_error_on(&target, error);
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let body = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["code"], "unavailable", "{body}");
+        assert_eq!(
+            service.stats(&target).await.unwrap_err(),
+            ServiceError::Loading
+        );
+        // A feeder request is refused the same way.
+        let feeder = FeederError::from_service(ServiceError::Loading, Lane::FeederControl);
+        assert!(matches!(feeder, FeederError::Loading));
+        assert_eq!(
+            crate::api::feeder_error(feeder).status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(matches!(
+            import_refusal(AdmitError::Loading, false),
+            FeederError::Loading
+        ));
+
+        let state = GraphState::new(ServiceGraph::from(ConnectivityGraph::default()), 16);
+        loading.finish(state).expect("not deleted");
+        assert!(service.execute(&target, vec![add(1)]).await.is_ok());
     }
 
     fn created_with_handle(service: &Service) -> (Target, GraphHandle<GraphState>) {

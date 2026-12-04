@@ -14,7 +14,7 @@ use parking_lot::{Condvar, Mutex};
 use knotrel_runtime::{
     AdmissionLimits, BudgetScope, Footprint, GraphHandle, GraphId, GraphKey, GraphLoader,
     GraphRecord, Growth, Lane, LoadError, MemoryBudgets, MemoryError, Residency, ResidencyConfig,
-    ResidencyError, ResidencyState, Runtime, RuntimeConfig, TenantId, WriteError,
+    ResidencyError, ResidencyState, Runtime, RuntimeConfig, TenantId, TenantQuotas, WriteError,
 };
 
 /// A graph state whose footprint is set by the test.
@@ -1392,4 +1392,145 @@ fn growth_reports_its_bytes_and_whether_it_may_exceed_them() {
         (0, true, true)
     );
     assert!(!Growth::at_most(0).may_grow());
+}
+
+/// Regression for #188 (M3): eviction ordered its candidates by a
+/// last-used time that jobs on other threads keep updating, and the sort
+/// panicked on the changing order, failing the graph whose load had
+/// started the eviction. Loads that evict run here while other jobs use
+/// the resident graphs; every job must be served, and a graph with a job in
+/// progress must stay resident throughout.
+#[test]
+fn eviction_under_concurrent_use_serves_every_job_and_keeps_graphs_in_use() {
+    const GRAPHS: usize = 192;
+    const BYTES: u64 = 10;
+    const THREADS: usize = 8;
+    let loader = Arc::new(MockLoader::default());
+    let quotas = TenantQuotas::new(GRAPHS + 1, 64, 64).unwrap();
+    // Room for three quarters of the graphs: most loads must evict.
+    let dyn_loader: Arc<dyn GraphLoader<State>> = loader.clone();
+    let runtime = Runtime::with_residency(
+        RuntimeConfig::default().with_tenant_quotas(quotas),
+        config(BYTES * (GRAPHS as u64) * 3 / 4),
+        Some(dyn_loader),
+    );
+    let owner = tenant("a");
+    let graphs: Arc<Vec<GraphId>> = Arc::new(
+        (0..GRAPHS)
+            .map(|_| unloaded(&runtime, &loader, &owner, BYTES))
+            .collect(),
+    );
+
+    // A graph in use: its job holds the state for the whole test.
+    let in_use = unloaded(&runtime, &loader, &owner, BYTES);
+    let (ready, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let holder = {
+        let handle = runtime.get(&owner, &in_use).unwrap();
+        let job = block_on(handle.admit(Lane::Shared).unwrap().start());
+        let (ready, release) = (Arc::clone(&ready), Arc::clone(&release));
+        thread::spawn(move || {
+            job.ensure_resident(Instant::now() + Duration::from_secs(5))
+                .unwrap();
+            ready.wait();
+            release.wait();
+            job.read(&(), |state| state.bytes).unwrap()
+        })
+    };
+    ready.wait();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let served = Arc::new(AtomicUsize::new(0));
+    let workers: Vec<_> = (0..THREADS)
+        .map(|index| {
+            let (runtime, owner, graphs) = (runtime.clone(), owner.clone(), Arc::clone(&graphs));
+            let (stop, served) = (Arc::clone(&stop), Arc::clone(&served));
+            thread::spawn(move || {
+                let mut seed = 0x9E37_79B9_7F4A_7C15_u64 ^ (index as u64 + 1);
+                while !stop.load(Ordering::Relaxed) {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let id = &graphs[usize::try_from(seed % GRAPHS as u64).unwrap()];
+                    let result = touch_until(
+                        &runtime,
+                        &owner,
+                        id,
+                        Instant::now() + Duration::from_secs(10),
+                    );
+                    assert_eq!(result, Ok(BYTES), "graph {id} not served");
+                    served.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        })
+        .collect();
+
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(3) {
+        // Step 1 of an eviction may hold it in `Unloading` for a moment
+        // before its pin check gives it back; it is never unloaded.
+        assert!(matches!(
+            state_of(&runtime, &owner, &in_use),
+            ResidencyState::Resident | ResidencyState::Unloading
+        ));
+        thread::sleep(Duration::from_millis(1));
+    }
+    stop.store(true, Ordering::Relaxed);
+    for worker in workers {
+        worker.join().expect("a job failed while eviction ran");
+    }
+    assert!(served.load(Ordering::Relaxed) > GRAPHS);
+    assert!(
+        loader.prepared.load(Ordering::SeqCst) > 0,
+        "nothing was evicted"
+    );
+    assert_eq!(
+        state_of(&runtime, &owner, &in_use),
+        ResidencyState::Resident
+    );
+    release.wait();
+    assert_eq!(holder.join().unwrap(), BYTES);
+    // Every graph still serves after the run.
+    for id in graphs.iter() {
+        assert_eq!(touch(&runtime, &owner, id), Ok(BYTES));
+    }
+}
+
+/// The eviction order is a snapshot: a graph loaded after it was taken is
+/// within its cooldown again when its turn comes, and is given back, not
+/// unloaded.
+#[test]
+fn eviction_checks_each_graph_again_and_skips_one_loaded_since_the_snapshot() {
+    let loader = Arc::new(MockLoader::default());
+    let cooldown = Duration::from_millis(300);
+    // At 950 of 1 000 bytes, down to 50: more than `old` alone can free.
+    let config = config(1000)
+        .with_watermarks(90, 5)
+        .unwrap()
+        .with_cooldown(cooldown);
+    let runtime = runtime(config, &loader);
+    let owner = tenant("a");
+    let old = unloaded(&runtime, &loader, &owner, 850);
+    touch(&runtime, &owner, &old).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    // Unloaded, used after `old`: second in the order.
+    let later = unloaded(&runtime, &loader, &owner, 40);
+    let pinned = runtime.create(&owner, limits(), State::of(100)).unwrap();
+    thread::sleep(cooldown + Duration::from_millis(50));
+    assert!(runtime.eviction_needed());
+
+    let gate = loader.gate_prepares();
+    let evicting = {
+        let runtime = runtime.clone();
+        thread::spawn(move || runtime.evict_to_low_watermark())
+    };
+    // The pass holds `old` at its preparation; `later` is loaded meanwhile.
+    gate.wait_entered();
+    assert_eq!(touch(&runtime, &owner, &later), Ok(40));
+    gate.open();
+    let report = evicting.join().unwrap();
+    assert_eq!((report.unloaded, report.freed_bytes), (1, 850));
+    assert_eq!(state_of(&runtime, &owner, &old), ResidencyState::Unloaded);
+    assert_eq!(state_of(&runtime, &owner, &later), ResidencyState::Resident);
+    assert_eq!(touch(&runtime, &owner, &later), Ok(40));
+    drop(pinned);
 }

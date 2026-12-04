@@ -2104,6 +2104,7 @@ pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
             ErrorCode::Unavailable,
             "graph worker unavailable".into(),
         ),
+        FeederError::Loading => graph_loading(),
         FeederError::ModeMismatch => error_response(
             StatusCode::CONFLICT,
             ErrorCode::ModeConflict,
@@ -2271,6 +2272,16 @@ fn graph_id_value(id: std::borrow::Cow<'static, str>) -> Option<axum::http::Head
 /// and 409 `graph_unavailable` on the per-graph routes (per-graph
 /// fail-stop: the server and its other graphs keep serving). A created graph
 /// deleted after its lookup answers 404 `graph_not_found`.
+/// A graph whose state is still being restored at startup: 503
+/// `unavailable` on every route, to retry once the restore has ended.
+fn graph_loading() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Unavailable,
+        "the graph is loading (restored at startup); retry later".into(),
+    )
+}
+
 pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response {
     let (status, code, message) = match error {
         ServiceError::Memory(refusal) => return refusal.response(),
@@ -2308,6 +2319,7 @@ pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response
             ErrorCode::IdempotencyKeyReused,
             "this Idempotency-Key was used with a different request",
         ),
+        ServiceError::Loading => return graph_loading(),
         ServiceError::Unavailable | ServiceError::GraphGone => {
             tracing::error!("graph worker unavailable while handling request");
             (
