@@ -463,11 +463,10 @@ Lanes only decide admission. Once admitted, query batches and feeder jobs
 compete for the same CPUs and the same graph lock, so a source-managed feeder
 that drains a backlog while many clients query can fall behind.
 
-**Recommended configuration.** Leave `KNOTREL_MAX_CONCURRENT_QUERIES` unset
-for most loads. If a source-managed feeder must catch up a backlog under a
-query load similar to the measured one (below), try
-`KNOTREL_MAX_CONCURRENT_QUERIES=4`. The bound can reduce query throughput and
-add latency, so evaluate it on your own deployment before adopting it.
+**Recommended configuration.** Leave `KNOTREL_MAX_CONCURRENT_QUERIES` unset.
+In v1.4.0 the feeder keeps up under the measured query load without it
+(below). The bound can reduce query throughput and add latency; if you set
+it, evaluate it on your own deployment first.
 
 `KNOTREL_MAX_CONCURRENT_QUERIES` (unset by default) bounds how many all-query
 requests run at once. These are `/v1/batch` and `/v1/operations` requests whose
@@ -490,8 +489,8 @@ interval:
 | Qualification | Unset, 16 / 64 clients | `K=4`, 16 / 64 clients |
 |---|---|---|
 | v1.4.0 | 61.4 % / 45.9 %: Q3 PASS | 66.1 % / 44.4 %: Q3 PASS |
-| v1.3.0 (candidate `051afb7`) | 47.9 % / 43.9 %: **Q3 FAIL** at 16 clients, accepted by the maintainer | 53.9 % / 51.8 %: **Q3 PASS** |
-| v1.2.0 (candidate `96c0689`) | 60.2 % / 47.7 %: Q3 PASS | 48.9 % / 52.4 %: **Q3 FAIL** at 16 clients |
+| v1.3.0 | 47.9 % / 43.9 %: **Q3 FAIL** at 16 clients, accepted | 53.9 % / 51.8 %: **Q3 PASS** |
+| v1.2.0 | 60.2 % / 47.7 %: Q3 PASS | 48.9 % / 52.4 %: **Q3 FAIL** at 16 clients |
 
 Both configurations sit within a few points of the 50 % line, and the
 v1.3.0 report does not establish whether the change from v1.2.0 comes from the
@@ -916,7 +915,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_INSPECTION` | Exactly `true` or `false`; `true` enables the read-only [inspection routes](#inspection-opt-in) and keeps an ordered node index | `false` |
 | `KNOTREL_MAX_PENDING_JOBS` | ASCII decimal integer from 1 through Tokio's `Semaphore::MAX_PERMITS` | `32` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | ASCII decimal integer from 1 through 64; admission permits for feeder events, barriers and gaps, used in source-managed mode only | `4` |
-| `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Unset is recommended for most loads; for feeder catch-up under a query load like the measured one, try `4` and evaluate it on the deployment (in the v1.3.0 qualification, on 8 CPUs, Q3 failed unset at 16 clients and passed with `4`). Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
+| `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Unset is recommended: in the v1.4.0 qualification, on 8 CPUs, feeder catch-up under query load (Q3) passed unset. Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
 | `KNOTREL_AUTH` | Experimental (new in 1.3). Exactly `none` or `gateway-identity`; `gateway-identity` authenticates every request from gateway-set identity headers ([authentication](#authentication-opt-in)). It does not relax the loopback rule of `KNOTREL_ADDR` | `none` |
 | `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3). Comma-separated IP addresses or CIDR ranges (such as `10.0.0.5,10.0.1.0/24,fd00::/8`); accepted only with `KNOTREL_AUTH=gateway-identity`. Requests from a connection whose peer address is not listed answer 401 | unset (no allowlist) |
 | `KNOTREL_RATE_LIMIT` | Experimental (new in 1.4). `off`, `<n>/s` or `<n>/min` with `n` from 1 to 1 000 000: requests per authenticated identity `(tenant, subject)`, refilled continuously ([rate limits](#rate-limits)). Requires `KNOTREL_AUTH=gateway-identity` (startup fails otherwise) | `off` |

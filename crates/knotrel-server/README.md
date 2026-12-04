@@ -52,7 +52,7 @@ By default, the server binds to `127.0.0.1:8080`.
 | `KNOTREL_ALLOW_NON_LOOPBACK` | `false` | Set to `true` to permit non-loopback bind |
 | `KNOTREL_ENGINE` | `compact-bfs` | Dynamic connectivity engine (`compact-bfs`, `ett`, `hdt`, or `cluster-forest` from 1.1) |
 | `KNOTREL_MAX_PENDING_JOBS` | `32` | Maximum queued and concurrent graph operations |
-| `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (from 1.2): at most that many all-query requests run at once, to leave CPU to a feeder catching up; unset is recommended for most loads; for feeder catch-up under a query load like the measured one, try `4` and evaluate it on your deployment ([bounded query concurrency](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
+| `KNOTREL_MAX_CONCURRENT_QUERIES` | unset | Experimental (from 1.2): at most that many all-query requests run at once, to leave CPU to a feeder catching up; unset is recommended; it can reduce query throughput ([bounded query concurrency](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#bounded-query-concurrency-experimental-new-in-12)) |
 | `KNOTREL_AUTH` | `none` | Experimental (from 1.3): `gateway-identity` authenticates every request from identity headers set by a trusted gateway ([authentication](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#authentication-opt-in)) |
 | `KNOTREL_TENANT_MAX_GRAPHS` | `16` | Experimental (from 1.3): graphs a tenant may own through `/v1/graphs` |
 | `KNOTREL_SNAPSHOT_DIR` | unset | Experimental (from 1.3), source-managed mode: directory for snapshots of the default graph |
