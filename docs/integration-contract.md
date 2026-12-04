@@ -4,7 +4,7 @@
 **Milestone:** v0.2.0 — Integration & Graph Loading (Feature 0.2.1); maintained since  
 **License:** Elastic License 2.0  
 **Target Platform:** Rust 1.100.0, Edition 2024 (core MSRV: Rust 1.98.1)<br>
-**Implementation Notice:** Every route, schema, header and protocol message in sections 2–10 is implemented. Sections 11–14 keep the original design record (test traces, decisions D1–D6, handoff and approval checklist) for traceability; where their wording differs, sections 2–10, [openapi.yaml](openapi.yaml) and the code prevail.
+**Implementation Notice:** Every route, schema, header and protocol message in sections 2–10 is implemented. Sections 11 and 12 keep the original design record (test traces and decisions D1–D6) for traceability; where their wording differs, sections 2–10, [openapi.yaml](openapi.yaml) and the code prevail.
 
 ---
 
@@ -20,7 +20,7 @@ The purpose of this contract is to specify:
 4. The identity, versioning, generation, instance scoping, and feeder lease/fencing model.
 5. The acknowledgment, visibility, retry, exact bounded duplicate-detection, and failure semantics.
 6. The synchronization-aware lifecycle, readiness states, lease tracking, and freshness visibility.
-7. The deterministic acceptance-test specification matrix and Feature 0.2.2 implementation handoff.
+7. The deterministic acceptance-test specification matrix.
 
 ### 1.2 Non-Goals
 The following capabilities are explicitly out of scope for v0.2.0:
@@ -1214,7 +1214,6 @@ This section documents the formal architectural decisions resolving items D1–D
 | **Recommended Design** | Adopt Alternative 3. Single implicit graph (`graph_id: "default"`). Monotonic `generation` ($1, 2, \dots$) increments on each atomic import. Existing arbitrary-precision decimal `state_version` increments on topological changes. Monotonic `feeder_epoch` fences stale feeders. |
 | **Compatibility** | 100% compatible with v0.1.0 standalone mode (where generation is 0 and existing decimal revision rules apply). |
 | **Correctness & Security** | Eliminates stale feeder races and cross-generation update application across restarts. |
-| **Residual Questions for Maintainer** | Confirm default `graph_id` string (`"default"`). |
 
 ---
 
@@ -1227,7 +1226,6 @@ This section documents the formal architectural decisions resolving items D1–D
 | **Recommended Design** | Adopt Alternative 3. Maintain complete separation of concerns. In source-managed mode, direct mutations fail fast. |
 | **Compatibility** | Standalone mode remains the default with unchanged v0.1.0 semantics. |
 | **Correctness & Security** | Guarantees that in source-managed mode, Knotrel is a faithful projection of the verified source prefix. |
-| **Residual Questions for Maintainer** | Confirm HTTP 409 Conflict vs HTTP 403 Forbidden for direct mutation rejection. |
 
 ---
 
@@ -1240,7 +1238,6 @@ This section documents the formal architectural decisions resolving items D1–D
 | **Recommended Design** | Adopt Alternative 3. Feeder owns cursor interpretation and ordering; Knotrel enforces transport sequence continuity, predecessor match, and bounded duplicate rejection under the lock via a dual-index window (sequence ring buffer and event ID hash index). Knotrel strictly differentiates exact retries (200 OK) from conflicting duplicates (409 Conflict -> Desynchronized) across both sequence reuse and event ID reuse within the active N-entry horizon, while conservatively returning 409 unverifiable_duplicate for evicted sequences. |
 | **Compatibility** | Legacy `/v1/batch` error continuation is preserved for standalone mode. Feeder endpoints use their own strict fail-fast ordering contract. |
 | **Correctness & Security** | Completely prevents gaps, reordering anomalies, cross-sequence event ID duplication, and false deduplication claims. |
-| **Residual Questions for Maintainer** | Approve proposed default bounded duplicate window size (10,000 entries) with exact dual-index memory accounting requirements. |
 
 ---
 
@@ -1253,7 +1250,6 @@ This section documents the formal architectural decisions resolving items D1–D
 | **Recommended Design** | Adopt Alternative 3. Enforce deterministic state transitions without inventing unsupported millisecond promises. |
 | **Compatibility** | Standalone mode retains existing cardinality limits (`KNOTREL_MAX_NODES`, `KNOTREL_MAX_EDGES`) and fixed 1 MiB body limit. |
 | **Correctness & Security** | Ensures operators and downstream clients are never misled about data currency. |
-| **Residual Questions for Maintainer** | Confirm proposed default import payload bound (64 MiB) and default `KNOTREL_SERVE_STALE` setting (default `false`). |
 
 ---
 
@@ -1266,7 +1262,6 @@ This section documents the formal architectural decisions resolving items D1–D
 | **Recommended Design** | Adopt Alternative 3. Support both create-only (initial load) and conditional replace via mandatory composite `If-Match`. Readers never observe partial state. Strictly separate error categories: composite precondition mismatches on `If-Match` return `412 Precondition Failed` (`precondition_failed`); ownership, fencing, and state errors (`create_only` when already initialized, stale session epoch, expired lease) return `409 Conflict` (`graph_already_initialized`, `fenced_feeder_session`, `lease_expired`). |
 | **Compatibility** | Preserves existing `try_from_edges` validation rules (duplicate edges are no-ops, self-loops rejected, limits checked). |
 | **Correctness & Security** | Guarantees atomic publication, prevents concurrent update clobbering, and ensures clients unambiguously differentiate HTTP condition evaluation from fencing conflicts. |
-| **Residual Questions for Maintainer** | Confirm composite header syntax `If-Match: "<generation>.<state_version>.<percent_encoded_source_position>"`. |
 
 ---
 
@@ -1279,138 +1274,3 @@ This section documents the formal architectural decisions resolving items D1–D
 | **Recommended Design** | Adopt Alternative 3. Provide immediate lightweight protection against rogue feeder writes while preserving minimal dependency footprint. |
 | **Compatibility** | Standalone local testing remains frictionless when token is unset. |
 | **Correctness & Security** | Prevents accidental cross-talk between development tools and production feeder sessions. |
-| **Residual Questions for Maintainer** | Confirm whether `KNOTREL_FEEDER_TOKEN` should be mandatory when non-loopback binding is enabled in source-managed mode. |
-
----
-
-## 13. Handoff Specification for Feature 0.2.2 (Bounded Atomic HTTP Import)
-
-To enable immediate, unambiguous implementation of Feature 0.2.2 without premature freezing of subsequent features, this section defines the minimal candidate handoff contract pending maintainer approval:
-
-### 13.1 Implementation Prerequisites
-1. **Startup Mode Support:** Implement configuration flag `KNOTREL_MODE` (`standalone` default, `source-managed` opt-in).
-2. **Identity Model:** Implement `instance_id` (opaque string), `generation` (`u64`), `source_id` (`String`), `source_epoch` (`String`), `applied_source_position` (`String`), and `feeder_session_id` (`String`).
-3. **Endpoint:** Implement `POST /v1/feeder/import` (enforcing `X-Knotrel-Instance-Id`).
-4. **Import Mode Preconditions & Error Segregation:**
-   - If `mode: "create_only"`: Server must be `Uninitialized` (`generation == 0`). Otherwise return `409 Conflict` (`graph_already_initialized`).
-   - If `mode: "replace"`: Mandatory composite precondition `If-Match: "<gen>.<state_version>.<percent_encoded_source_position>"`. Server verifies match under mutex. If precondition fields mismatch, return `412 Precondition Failed` (`precondition_failed`). If feeder lease/fencing fails, return `409 Conflict` (`fenced_feeder_session` / `lease_expired`).
-5. **Offline Candidate Build & Concurrency Ceiling:**
-   - Single active import permit (`KNOTREL_MAX_CONCURRENT_IMPORTS = 1`); excess gets 503 `import_in_progress` before reading request body bytes.
-   - Deserialization bounded by `KNOTREL_MAX_IMPORT_BYTES` (proposed default: 64 MiB).
-   - Candidate `ConnectivityGraph` constructed in memory on a worker thread.
-   - Enforce existing `try_from_edges` invariants: deduplicate edges, reject self-loops, enforce cardinality limits (`KNOTREL_MAX_NODES`, `KNOTREL_MAX_EDGES`).
-6. **Atomic Publication:**
-   - Acquire exclusive graph lock.
-   - Recheck feeder lease and preconditions under lock.
-   - Swap graph pointer, set `generation = generation + 1`, reset `state_version = "0"`, record `applied_source_position = S`.
-   - Transition lifecycle state to `CatchingUp`.
-7. **Query Isolation During Rebuild:**
-   - If an existing generation was already serving queries, active queries continue executing against the old graph until the lock acquisition.
-   - The swap is instantaneous. Readers subsequent to the swap observe the new generation and `CatchingUp` status.
-
-### 13.2 Implementation Status: Feature 0.2.3 (Identity, Generation, Revision & Source Position)
-Feature 0.2.3 is implemented in `knotrel-server`:
-1. **Coherent Response Metadata:** Query responses (`POST /v1/operations`), batch responses (`POST /v1/batch`), live snapshots (`GET /v1/stats`), and import publications (`POST /v1/feeder/import`) capture results and identity/version headers (`ETag`, `X-Knotrel-Instance-Id`, `X-Knotrel-Graph-Id`, `X-Knotrel-Generation`, `X-Knotrel-State-Version`, `X-Knotrel-Source-Position`, `X-Knotrel-Sync-Status`) under the **same** graph mutex serialization boundary.
-2. **Replacement Preconditions:** The composite token `ETag: "<generation>.<state_version>.<percent_encoded_source_position>"` is directly reusable as the mandatory `If-Match` header on replacement imports. Preconditions become stale upon replacement ($g \to g + 1$) or restart even when numeric revisions and graph topology coincide.
-3. **Cursor Representation & Safety:** Opaque source cursors are safely RFC 3986 percent-encoded in HTTP headers, preventing header injection and delimiter collisions. Cursors are never interpreted as numbers or compared lexicographically.
-4. **Generation Exhaustion:** If generation counter reaches `u64::MAX`, subsequent replacements are rejected with HTTP 409 `generation_exhausted` without arithmetic overflow or wrapping, preserving live state, topology, revision, and source lineage. Verified via dedicated service-level test on the real import publication path.
-5. **Arbitrary-Precision Decimal Revisions:** Multi-digit carries beyond `u64::MAX` are preserved without numeric overflow. Verified across real mutation execution (599 -> 600), with duplicate no-ops and domain error rejections preserving the revision.
-6. **Response Delivery Coherence:** Verified via deterministic test-support synchronization (`pause_next_worker_after_lock`) that a query capturing outcome and metadata under the graph lock retains its exact original topology result, generation, revision, cursor, and ETag even when response delivery is paused across a completed replacement publication on the live graph.
-7. **Batch Scope:** Batch response headers reflect the final coherent state after all operations in the batch complete under continue-on-error.
-8. **Feature Boundaries:** Non-mutating source progress (`progress` events) and ordered update streaming belong to Feature 0.2.4; synchronization barrier verification and automated readiness gating belong to Feature 0.2.5.
-
-### 13.3 Implementation Status: Feature 0.2.4 (Ordered Incremental Updates, Deduplication & Gap Declaration)
-Feature 0.2.4 is implemented in `knotrel-server`:
-1. **Endpoints:** Implemented `POST /v1/feeder/events` (ordered update streaming & progress events with bounded deduplication and fail-fast batch execution) and `POST /v1/feeder/gap` (declared unrepairable gap transitioning to `Desynchronized`).
-2. **Deterministic Dual-Index Deduplication:** Implemented `DedupWindow` ring buffer indexed modulo $N$ with an `event_ids` hash index.
-   - Retained sequence matching `event_id` and canonical payload returns HTTP 200 `already_applied` (`result: "duplicate"`).
-   - Retained sequence with altered content or differing `event_id` returns HTTP 409 `conflicting_duplicate` and transitions to `Desynchronized`.
-   - Retained `event_id` reused at a new sequence returns HTTP 409 `conflicting_duplicate` and transitions to `Desynchronized`.
-   - Evicted sequence ($D \le D_{applied} - W$) returns HTTP 409 `unverifiable_duplicate` preserving `CatchingUp`.
-   - Evicted `event_id` reused at new sequence is admitted fresh at $D_{applied} + 1$ (TR-34).
-   - Configured via `KNOTREL_DEDUP_WINDOW_SIZE` (default: 10,000, bounds: 1 to 1,000,000).
-3. **Regression Invariant:** Applying `link(A, B)`, followed by `cut(A, B)`, then retrying the old `link(A, B)` event at $D=1$ yields HTTP 200 `already_applied` without modifying graph topology; edge $(A, B)$ strictly remains absent.
-4. **Sequence Continuity and Gaps:** Contiguous delivery sequence verified ($D_i = D_{prev} + 1$) with initial $D_{prev} == D_{applied}$. Gaps or out-of-order delivery return HTTP 409 `gap_detected`.
-5. **Fail-Fast Batch Semantics:** Events are processed sequentially under a single graph mutex acquisition. On first domain error (e.g. self-loop or capacity limit; every feeder domain error is HTTP 422 and there is no 404 feeder outcome, see §9.3), execution stops immediately; already committed prefix remains applied in memory; partial failure reports `failed_batch_index`, `failed_delivery_sequence`, `failed_event_id`, and current applied frontier. Uncommitted events are not recorded in the deduplication window and can be retried at $D_{applied} + 1$ with corrected payload.
-6. **No-Op & Progress Events:** No-op mutations and `progress` events advance `applied_source_position` and delivery sequence without incrementing `state_version`.
-7. **Sequence Boundary Semantics and Checked Arithmetic:** Delivery sequence is bounded to `u64`. When $D_{applied} = \text{u64::MAX}$, checked arithmetic (`checked_add(1)`) prevents integer overflow panics. Because no `u64` wire payload can represent a value beyond `u64::MAX`, any incoming wire sequence satisfies $\text{seq} \le D_{applied}$. Retained duplicate retries at `u64::MAX` return HTTP 200 `already_applied`; wrapped sequence zero or evicted sequences return HTTP 409 `unverifiable_duplicate` without mutating topology, revision, sequence, or position. The internal `SequenceExhausted` error variant serves as a defensive guard for checked arithmetic and is unreachable through the `u64` wire interface.
-8. **Declared Gap & Desynchronized State Event Rejection:** `POST /v1/feeder/gap` transitions sync status to `Desynchronized`. Once desynchronized (via declared gap, conflicting duplicate, predecessor mismatch, or source epoch mismatch), subsequent event submissions are rejected under lock with HTTP 409 `graph_desynchronized` without mutating topology, revision, delivery sequence, source position, or deduplication state. Subsequent queries return HTTP 503 `desynchronized`. Feeder heartbeats renew session lease but probe reports `desynchronized`. Live graph remains intact for diagnostics; recovery requires atomic graph replacement via `POST /v1/feeder/import`.
-9. **Feature Boundaries:** Synchronization barrier verification (`POST /v1/feeder/barrier`), barrier timeout, and automated readiness promotion belong to Feature 0.2.5.
-
-### 13.4 Implementation Status: Feature 0.2.5 (Synchronization-Aware Bootstrap and Readiness)
-Feature 0.2.5 is implemented in `knotrel-server`:
-1. **Verification-Only Barrier Endpoint:** Implemented `POST /v1/feeder/barrier` validating mode, headers (`X-Knotrel-Instance-Id`), JSON body schema, graph identity (`"default"`), generation, feeder lease, and worker health under the graph mutex. It strictly executes Decision Table B1 through B9:
-   - Case B1: Exact match ($D_B == D_{applied} \land P_B == P_{applied}$) in `CatchingUp` or `Stale` transitions to `Ready` (`200 synchronized`).
-   - Case B2: Exact match in `Ready` affirms `Ready` (`200 already_synchronized`).
-   - Case B3/B4: Barrier while `Uninitialized` or initial baseline `Loading` ($g == 0$) is rejected with HTTP 409 `graph_uninitialized` (no barrier can make an unpublished graph `Ready`).
-   - Case B5: Barrier while `Desynchronized` is rejected with HTTP 409 `graph_desynchronized` (barriers cannot bypass unrepairable gaps or desynchronization).
-   - Case B6: Barrier while `Failed` is rejected with HTTP 503 `unavailable`.
-   - Case B7: Position mismatch at equal sequence ($D_B == D_{applied} \land P_B \ne P_{applied}$) is rejected with HTTP 409 `barrier_position_mismatch`.
-   - Case B8: Premature sequence ($D_B > D_{applied}$) is rejected with HTTP 409 `barrier_not_reached`.
-   - Case B9: Older sequence ($D_B < D_{applied}$) is conservatively rejected with HTTP 409 `superseded_barrier`.
-2. **Strict Readiness Precedence:** Implemented 7-level strict evaluation precedence in `readiness()`:
-   `Permanent Worker Failure` (`unavailable`) > `Draining` (`draining`) > `Starting` (`starting`) > `Uninitialized / Loading` (`uninitialized` / `loading`) > `Desynchronized` (`desynchronized`) > `Expired Lease / Stale` (`stale`) > `CatchingUp` (`catching_up`) > `Ready` (`ready`).
-3. **Lock-Free Monotonic Lease Expiry & Coherent Atomic Publication:** `GET /ready` evaluates lease expiry against host monotonic time without acquiring the graph mutex, reading a single atomic 64-bit word (`PublishedReadiness`) encoding status (4 bits), publication sequence (16 bits), and lease deadline (44 bits). On observing lease expiry in `Ready`, `/ready` attempts a lock-free CAS to transition the word to `Stale`. If a concurrent publication (such as a fresh barrier or new epoch) modified the publication sequence or deadline, the CAS safely fails without overwriting newer state.
-4. **Heartbeat Non-Regression:** Heartbeats (`POST /v1/feeder/heartbeat`) extend lease deadline and renew ownership, but if the graph was stale, `GET /ready` remains HTTP 503 `stale` until a barrier verification proves synchronization. Heartbeats never clear `desynchronized`, `uninitialized`, `loading`, `catching_up`, or worker panic.
-5. **Explicit Recovery-Fencing Across Lease Expiry:** To prevent delayed pre-expiry barriers from executing after a heartbeat renewal on the same session/epoch and restoring readiness without fresh proof, Knotrel implements explicit recovery fencing: when lease expiry occurs, `last_expired_epoch` records the expired epoch. Any barrier request submitted under `feeder_epoch <= last_expired_epoch` is rejected with HTTP 409 `fenced_feeder_session`. Restoration of `Ready` from `Stale` strictly requires the feeder to register a newly incremented `feeder_epoch > last_expired_epoch` and supply fresh barrier proof.
-6. **Drain Gate and Shutdown Integration:** The existing shutdown gate in `serve()` admits requests once and answers with 503 `shutting_down` (`/ready` reports `draining`). In-flight barrier and event workers complete cleanly within the drain timeout.
-7. **Verification Evidence:** 21 deterministic integration tests in `crates/knotrel-server/tests/bootstrap.rs` (including `test_20_delayed_barrier_fenced_across_lease_expiry` and `test_21_probe_paused_at_expiry_does_not_overwrite_newer_publication`) and unit tests in `crates/knotrel-server/src/service.rs` verify all contract scenarios TR-01 through TR-31 and concurrency interleavings with zero failures.
-
-### 13.5 Implementation Status: Feature 0.2.6 (External Feeder Example, Restart/Rebuild Tests, and Reproducible Measurements)
-Feature 0.2.6 is implemented, providing executable integration tools, comprehensive recovery tests, and reproducible benchmarks:
-1. **Runnable External Feeder Reference Example:** Implemented in [`crates/knotrel-server/examples/external_feeder.rs`](../crates/knotrel-server/examples/external_feeder.rs) separate from server internals and graph core. Driven by a deterministic source fixture ([`crates/knotrel-server/tests/common/feeder.rs`](../crates/knotrel-server/tests/common/feeder.rs)), it executes the full lifecycle over the wire:
-   - Server discovery (`GET /v1/info`) and operating mode verification (`source_managed`).
-   - Session registration (`POST /v1/feeder/session`) with observable background heartbeat loop (`POST /v1/feeder/heartbeat`), validating responses with bounded timeouts and stopping stale ownership on fencing.
-   - Atomic baseline snapshot import ($S$) with isolated vertices (`[99, 100]`), verifying published generation 1 and HTTP 201 Created.
-   - Ordered catch-up stream ($D=1..7$) exercising vertex creation, links, cuts, no-op duplicate mutations, and non-mutating `progress` checkpoints.
-   - Synchronization barrier $B$ (`POST /v1/feeder/barrier`) at high-water mark, restoring `Ready` (HTTP 200).
-   - Independent Oracle comparison: Queries against `/v1/operations` verified against pure standard library BFS/adjacency oracle ([`ExternalSourceOracle`](../crates/knotrel-server/tests/common/feeder.rs)) with reported agreement percentage.
-   - Controlled fault injection: Deterministic response loss simulated via loopback TCP proxy ([`ControlledFaultProxy`](../crates/knotrel-server/tests/common/feeder.rs)); feeder automatically reconciles via `/v1/stats` and recovers without data loss or false progress.
-   - Volatile state demonstration: Simulates abrupt crash (`SIGKILL`), verifies newly spawned instance begins uninitialized (HTTP 503) with a fresh instance ID, and rebuilds authoritatively to `Ready`.
-   - Clean shutdown: Heartbeat background task termination is cleanly awaited during shutdown.
-   - Build command: `cargo build --bin knotrel-server --example external_feeder` builds both server and example.
-2. **Automated End-to-End Restart, Rebuild, and Recovery Tests:** Implemented in [`crates/knotrel-server/tests/e2e_rebuild.rs`](../crates/knotrel-server/tests/e2e_rebuild.rs) executing 21 automated scenarios against real `knotrel-server` child processes:
-   - `test_01_initial_bootstrap_oracle_verification`: Initial build to `Ready` verified against independent oracle; uninitialized server rejects queries (503 `uninitialized`); stale instance header rejection (409 `stale_instance_id`).
-   - `test_02_noop_and_progress_records_preserve_revision`: No-op links and progress records advance source frontier without incrementing `state_version`.
-   - `test_03_committed_event_with_lost_acknowledgment_and_feeder_recovery`: Committed event with response dropped by `ControlledFaultProxy` is retried using exact immutable identity, letting server deduplication logic idempotently return HTTP 200 `already_applied` without synthesizing success from sequence frontiers.
-   - `test_04_old_link_retry_after_newer_cut_preserves_cut`: Critical regression test: retrying an old `link(A, B)` event after a newer `cut(A, B)` returns `already_applied` and preserves the cut (edge strictly remains absent).
-   - `test_05_graceful_restart_and_abrupt_termination_require_rebuild`: Graceful restart (SIGTERM) and abrupt process crash (SIGKILL) cause newly started server to start uninitialized (HTTP 503), reject old instance identity (HTTP 409 `stale_instance_id`), and require rediscovery and authoritative rebuild.
-   - `test_06_declared_gap_followed_by_authoritative_rebuild`: Feeder gap declaration (`POST /v1/feeder/gap`) rejects subsequent updates with 409 `graph_desynchronized`; authoritative rebuild via replacement import (`mode: "replace"` with composite `If-Match`) and fresh barrier restores `Ready` serving.
-   - `test_07_lease_expiry_cannot_be_repaired_by_heartbeat_alone`: Expired lease causes 503 `stale`; subsequent heartbeat renews deadline but returns `status: "stale"`; barrier with expired epoch returns 409 `fenced_feeder_session`; recovery requires registering a bumped feeder epoch (`feeder_epoch > last_expired_epoch`) and submitting barrier proof.
-   - `test_08_failed_domain_mutation_stops_batch_without_false_progress`: Domain failure (self-loop 422) stops batch execution cleanly; committed prefix advances applied frontier while uncommitted items are not recorded; structured partial failure diagnostics inspected; corrected retry succeeds.
-   - `test_09_import_with_lost_acknowledgment_and_reconciliation`: Snapshot import with lost HTTP response returns explicit `UncertainOutcome` without synthesizing publication from counts/cursor; feeder safely executes documented conditional rebuild (`conditional_rebuild_snapshot` with mandatory composite `If-Match` precondition) before declaring barrier and serving.
-   - `test_10_authoritative_changes_during_snapshot_loading_catch_up_to_barrier_b`: Controlled test where external authoritative mutations occur strictly after snapshot S and before import completion via upload proxy synchronization; server remains in `catching_up` until stream catches up to high-water mark B and reaches `Ready`, verified against independent oracle.
-   - `test_11_unverifiable_duplicate_requiring_safe_recovery`: Events evicted from bounded deduplication window return HTTP 409 `unverifiable_duplicate`; server remains healthy and feeder safely initiates authoritative rebuild (`mode: "replace"`).
-   - `test_12_heartbeat_observability_fencing_and_clean_shutdown`: Competing session fences primary feeder; background heartbeat detects 409 fencing, stops stale ownership, updates observable status to `HeartbeatStatus::Fenced`, and awaits clean shutdown.
-   - `test_13_lost_ack_combined_with_replacement_before_retry`: Lost event ACK followed by replacement before retry returns explicit `RecoveryRequired` / `Fenced` without fabricating success.
-   - `test_14_lost_ack_combined_with_restart`: Lost event ACK followed by server crash and restart returns explicit `StaleInstance` without fabricating deduplication.
-   - `test_15_lost_ack_combined_with_competing_ownership_takeover`: Lost event ACK followed by competing feeder takeover returns explicit `Fenced` without fabricating deduplication.
-   - `test_16_import_reconciliation_existing_graph_same_cursor_different_topology`: Import reconciliation on existing graph with matching cursor but different topology safely rejects false publication success.
-   - `test_17_import_reconciliation_import_never_committed`: Import dropped before server commit returns explicit `UncertainOutcome` ("publication not observed on server") without synthesizing publication.
-   - `test_18_import_reconciliation_replaced_by_another_feeder_before_reconciliation`: Replacement by competing feeder before import reconciliation returns explicit `UncertainOutcome` / `Fenced` without unconditional replacement.
-   - `test_19_import_reconciliation_restart_during_uncertain_outcome`: Restart during uncertain import outcome returns explicit `RecoveryRequired` / `StaleInstance`.
-   - `test_20_heartbeat_failure_halts_feeder_control_flow`: Background heartbeat fencing halts all feeder operations (`import`, `apply_events`, `apply_events_with_recovery`, `declare_barrier`) immediately, ensuring retries and recovery do not continue under lost ownership.
-   - `test_21_import_reconciliation_same_count_same_cursor_different_topology`: Deterministic regression reproducing same-count, same-cursor, different-topology competing publication; verifies that when original import was not forwarded and heartbeat detection cannot mask the reconciliation defect, the feeder returns explicit `UncertainOutcome` rather than synthesizing false publication success.
-3. **Reproducible Measurement Tooling:** Implemented in [`crates/knotrel-server/examples/measure_e2e.rs`](../crates/knotrel-server/examples/measure_e2e.rs) and [`scripts/measure-e2e.sh`](../scripts/measure-e2e.sh):
-   - Supports deterministic synthetic workloads across tiers (`small`, `medium`, `large`).
-   - Pure query latency and throughput timing strictly separated from out-of-band BFS oracle verification.
-   - Non-zero process exit on unexpected HTTP response, malformed payload, or oracle disagreement.
-   - Continuous 25ms sampling reports sampled maximum process RSS (documenting that brief transient allocations between sampling intervals may not be captured) alongside final sampled process RSS.
-   - Supports repeated runs (`--runs <N>`) with statistical aggregation (mean, p50, p95).
-   - Explicitly documents build profile (debug smoke vs release benchmark), connection reuse model (`Connection: close` sequential loopback), warmup phase (50 queries), and timer boundaries.
-   - Retains timestamped Markdown evidence in `target/measurements/` without overwriting prior evidence files.
-
----
-
-## 14. Maintainer Decision Checklist
-
-Before declaring Feature 0.2.1 complete and proceeding to implementation in Feature 0.2.2, the maintainer must review and formally approve:
-
-- [ ] **Approval of Operating Mode Segregation:** Confirm that direct mutations in source-managed mode return HTTP 409 Conflict (`direct_mutation_disabled`).
-- [ ] **Approval of Instance ID Header Enforcement:** Confirm mandatory `X-Knotrel-Instance-Id` header across all feeder endpoints.
-- [ ] **Approval of Progress Events & Verification-Only Barrier:** Confirm that `progress` events are the sole non-mutating progress mechanism, barriers are verification-only, and mutually exclusive evaluation table (§5.3) is adopted.
-- [ ] **Approval of Sequence Classification & Predecessor Validation:** Confirm sequence classification ($D \le D_{applied}$, $D == D_{applied}+1$, $D > D_{applied}+1$) and predecessor check under the graph lock prior to mutation execution.
-- [ ] **Approval of Feeder Lease Protocol:** Confirm `POST /v1/feeder/session` and `POST /v1/feeder/heartbeat` with monotonic lease timeout (proposed default: 10s), where heartbeat renews lease but does not restore `Ready` without synchronization proof.
-- [ ] **Approval of Mandatory Replace Precondition:** Confirm `If-Match: "<gen>.<state_version>.<percent_encoded_source_position>"` for graph replacements.
-- [ ] **Approval of Exact Bounded Duplicate Window:** Confirm proposed default 10,000 entry window with dual-index (sequence ring buffer + event ID hash index), Tier 2 canonical equality check, and memory accounting requirements.
-- [ ] **Approval of Import Bounds:** Confirm proposed default 64 MiB body limit and `KNOTREL_MAX_CONCURRENT_IMPORTS = 1`.
