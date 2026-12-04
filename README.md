@@ -311,22 +311,18 @@ engines
 ([release notes](docs/releases/v1.3.0-release-notes.md#performance-qualification),
 [campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.3.0-qualification.html)).
 v1.4.0 was measured against v1.3.0 and its qualification is **accepted with
-exceptions**, on candidate `15eb118`, whose release code it ships. Results
-outside the re-collection were measured on `be53ba3` and carried over
-unchanged paths. One deciding result is a REGRESSION accepted by name: the
-warmed sparse traversal V1 core cell, +11.1 % [+6.3, +17.6] against a 10 %
-tolerance on `be53ba3`, a code-placement effect (+5.5 %, descriptive, on
-`15eb118`). Two results are inconclusive, eleven metrics timer-limited, and
-two HTTP results unresolved or inconclusive, accepted with disclosure; HTTP
-batch `b64` is PASS on `be53ba3` and UNRESOLVED (sampled peak RSS) in the
-descriptive repetition on `15eb118`, and both outcomes are published; hub
-10k `events` stays unqualified. Feeder catch-up under query load (Q3) now
-passes in the default mode too (61.4 % at 16 clients against 50 %). On the host tested, disk sync limited durable
-writes and group commit showed no throughput gain; an empty graph took about
-0.85–0.87 MiB of RSS against a fixed accounting share of 64 KiB; `hdt`
-exceeded its observed graph budget by 1.1 %; no WAL segment removal was
-observed in a 60-second window, so the time to reclaim the space is still to
-be quantified
+exceptions**. No correctness check failed. A `cluster-forest` update slowdown
+found before release was fixed, and feeder catch-up under query load now
+passes in the default configuration (61.4 % at 16 clients against 50 %). One
+result is slower than allowed and accepted: warmed sparse traversal on
+`compact-workspace`, +11.1 % [+6.3, +17.6] against a 10 % tolerance, with
+unchanged query code (a code-placement effect). A few HTTP and update results
+are not resolved, and hub feeds of 10 000 events stay outside the qualified
+scope. On the host tested, disk sync limited durable writes and group commit
+showed no throughput gain; an empty graph took about 0.85–0.87 MiB of RSS
+against a fixed accounting share of 64 KiB; `hdt` exceeded its graph budget by
+up to 1.1 %; how long it takes to reclaim write-ahead log space is not yet
+measured
 ([release notes](docs/releases/v1.4.0-release-notes.md#performance-qualification),
 [decision record](https://github.com/knotrel/knotrel-benchmarks/blob/06dc7704bc819b3c2f4074cb36fdc75a6eacbf85/results/v1.4.0-qualification/DECISION.md)).
 
