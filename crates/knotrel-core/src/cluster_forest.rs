@@ -615,8 +615,12 @@ impl ClusterForestGraph {
         let bitmap = self.nodes[vertex].bitmap;
         let index = Self::list_index(bitmap, level);
         let lists = &mut self.vertex_lists[self.nodes[vertex].aux as usize];
-        let before = memory::vec_bytes(lists);
+        // `list_bytes` changes only when a capacity changes: a new level entry
+        // that makes `lists` reallocate, or a push into a full edge buffer.
+        // The common case, a push with spare capacity into an existing level,
+        // touches no counter (the K1 hot path; see knotrel/knotrel#188).
         if bitmap & bit == 0 {
+            let before = memory::vec_bytes(lists);
             lists.insert(
                 index,
                 LevelList {
@@ -624,16 +628,19 @@ impl ClusterForestGraph {
                     edges: Vec::new(),
                 },
             );
+            self.list_bytes += memory::vec_bytes(lists) - before;
             self.nodes[vertex].bitmap |= bit;
         }
         debug_assert_eq!(lists[index].level, level);
-        let after = memory::vec_bytes(lists);
         let list = &mut lists[index].edges;
-        let list_before = memory::vec_bytes(list);
         self.edges[edge as usize].position[end] = list.len() as u32;
-        list.push(edge);
-        self.list_bytes =
-            self.list_bytes + (after - before) + (memory::vec_bytes(list) - list_before);
+        if list.len() == list.capacity() {
+            let before = memory::vec_bytes(list);
+            list.push(edge);
+            self.list_bytes += memory::vec_bytes(list) - before;
+        } else {
+            list.push(edge);
+        }
     }
 
     /// Removes `edge` from endpoint `end`'s list; O(1) worst case plus O(64)
