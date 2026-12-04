@@ -1937,7 +1937,7 @@ one budget, an overshoot that nothing can evict, and the refusal counters;
 `tests/residency.rs` checks the load counters with on-demand loading.
 
 **Overhead.** One ledger read per scrape; not measured, and no performance
-claim is made (#188).
+claim is made.
 
 ## 26. Backup metrics (experimental, new in 1.4)
 
@@ -1967,5 +1967,5 @@ resource routes.
 
 **Tests.** `tests/backup.rs` checks the success and refusal counts after
 backups, restores and refused restores. No performance claim is made for
-backups (tracked by #188).
+backups.
 
