@@ -1494,3 +1494,43 @@ fn eviction_under_concurrent_use_serves_every_job_and_keeps_graphs_in_use() {
         assert_eq!(touch(&runtime, &owner, id), Ok(BYTES));
     }
 }
+
+/// The eviction order is a snapshot: a graph loaded after it was taken is
+/// within its cooldown again when its turn comes, and is given back, not
+/// unloaded.
+#[test]
+fn eviction_checks_each_graph_again_and_skips_one_loaded_since_the_snapshot() {
+    let loader = Arc::new(MockLoader::default());
+    let cooldown = Duration::from_millis(300);
+    // At 950 of 1 000 bytes, down to 50: more than `old` alone can free.
+    let config = config(1000)
+        .with_watermarks(90, 5)
+        .unwrap()
+        .with_cooldown(cooldown);
+    let runtime = runtime(config, &loader);
+    let owner = tenant("a");
+    let old = unloaded(&runtime, &loader, &owner, 850);
+    touch(&runtime, &owner, &old).unwrap();
+    thread::sleep(Duration::from_millis(5));
+    // Unloaded, used after `old`: second in the order.
+    let later = unloaded(&runtime, &loader, &owner, 40);
+    let pinned = runtime.create(&owner, limits(), State::of(100)).unwrap();
+    thread::sleep(cooldown + Duration::from_millis(50));
+    assert!(runtime.eviction_needed());
+
+    let gate = loader.gate_prepares();
+    let evicting = {
+        let runtime = runtime.clone();
+        thread::spawn(move || runtime.evict_to_low_watermark())
+    };
+    // The pass holds `old` at its preparation; `later` is loaded meanwhile.
+    gate.wait_entered();
+    assert_eq!(touch(&runtime, &owner, &later), Ok(40));
+    gate.open();
+    let report = evicting.join().unwrap();
+    assert_eq!((report.unloaded, report.freed_bytes), (1, 850));
+    assert_eq!(state_of(&runtime, &owner, &old), ResidencyState::Unloaded);
+    assert_eq!(state_of(&runtime, &owner, &later), ResidencyState::Resident);
+    assert_eq!(touch(&runtime, &owner, &later), Ok(40));
+    drop(pinned);
+}
