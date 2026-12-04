@@ -2,7 +2,7 @@
 layout: home
 title: Knotrel Documentation
 body_class: home
-release: v1.3.0
+release: v1.4.0
 ---
 <p class="eyebrow">Architecture</p>
 
@@ -15,7 +15,7 @@ The authoritative source and feeder are external. In source-managed mode, the fe
 
 ## Good to know
 
-- **Volatile by design.** The graph lives in memory. After a restart, rebuild or resynchronize from the authoritative source.
+- **Volatile by design.** The graph lives in memory. After a restart, rebuild or resynchronize from the authoritative source. Since v1.4.0 (experimental, opt-in): [durable graphs](http-api.md#durable-graphs-experimental-new-in-14) keep their own write-ahead log, with [backup and restore](http-api.md#backup-and-restore-experimental-new-in-14).
 - **No built-in authentication by default.** Place Knotrel behind a trusted boundary or gateway; see the [deployment guide](deployment.md) and the [threat model](threat-model.md). Since v1.3.0 (experimental): optional [gateway-verified identity](http-api.md#authentication-opt-in).
 {: .callouts}
 

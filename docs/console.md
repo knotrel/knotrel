@@ -17,9 +17,9 @@ Insight:
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
 
-> **Status: released (1.2.0, 2026-11-29)**, together with server 1.2.0.
-> Image `ghcr.io/knotrel/knotrel-console:1.2.0`; archive on the
-> [GitHub Release v1.2.0](https://github.com/knotrel/knotrel/releases/tag/v1.2.0).
+> **Status: released (1.4.0, YYYY-MM-DD)**, together with server 1.4.0.
+> Image `ghcr.io/knotrel/knotrel-console:1.4.0`; archive on the
+> [GitHub Release v1.4.0](https://github.com/knotrel/knotrel/releases/tag/v1.4.0).
 
 The console is a static React application, released as its own artifacts
 (never inside the Rust crates or binary) and distributed in two forms:
@@ -501,16 +501,19 @@ verified on 2026-11-29 against the server built from the release branch
 v1.1.0 (release asset for macOS arm64, checksum verified): browser tests,
 Chromium and Firefox, 28 of 28 against each server. Server 1.0 was not tested
 again with console 1.2, so it is outside the 1.2 range; console 1.1 keeps its
-range.
+range. Console 1.4.0 was verified on 2026-12-04 against the server built from
+the release branch (version 1.4.0) and against server 1.3.0 built from tag
+`v1.3.0` (`3db99e5`): browser tests, Chromium and Firefox, 38 of 38 against
+each server. Server 1.2 was not tested again with console 1.4, so it is
+outside the 1.4 range; console 1.3 keeps its range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
 
 The console declares the server versions it supports in
 `console/package.json` (`knotrel.supportedServer`, currently
-`>=1.2.0 <1.4.0`): servers 1.2.x and 1.3.x, the same and the previous
-minor. With server 1.2 the Graphs page and gateway identity are not
-available: they need server 1.3. The range is read with npm (node-semver) rules, under which it admits
+`>=1.3.0 <1.5.0`): servers 1.3.x and 1.4.x, the same and the previous
+minor. The range is read with npm (node-semver) rules, under which it admits
 no prerelease.
 It also records the SHA-256 of the `docs/openapi.yaml` revision it was
 generated from (`knotrel.openapiSha256`), which the archive's

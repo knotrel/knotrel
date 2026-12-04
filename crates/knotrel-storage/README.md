@@ -4,10 +4,12 @@ Engine-neutral graph snapshots for Knotrel.
 
 [![License: ELv2](https://img.shields.io/badge/License-Elastic%202.0-blue.svg)](LICENSE.md)
 
-**Experimental, first published with Knotrel 1.3.0.** The whole public API is
+**Experimental, first published with Knotrel 1.3.** The whole public API is
 classified Experimental and may change in a minor release
 ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
-`knotrel-server` uses it for the opt-in snapshots of its default graph.
+`knotrel-server` uses it for the opt-in snapshots of its default graph and,
+from 1.4.0, for the catalog, logs, checkpoints and backups of its persisted
+and durable graphs.
 
 `knotrel-storage` writes and reads *logical images* of a Knotrel graph
 ([ADR 0016](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0016-authority-snapshots-and-restore.md)):
@@ -33,7 +35,7 @@ deduplication window or readiness: a restored graph is never ready by itself.
   retention of the newest two valid snapshots by default, applied only after
   the new snapshot is durable. A failed or interrupted publication keeps the
   previous snapshots.
-- **Durable storage (unreleased, not used by the server yet):** the
+- **Durable storage (new in 1.4.0):** the
   write-ahead log of a durable graph (`wal`: log store interface, commit
   positions, segments, truncation holds, retention rule, idempotency window,
   and a local store with CRC-32C framed segments, torn-tail truncation and

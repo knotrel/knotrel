@@ -333,8 +333,8 @@ server.
 
 The PostgreSQL reference feeder (`integrations/postgres-feeder`) and other
 examples are examples: their code, configuration and output carry no
-stability promise. On-disk formats (the snapshot format of 1.3 and, planned
-for 1.4.0, the log, checkpoint, catalog and backup formats) are versioned
+stability promise. On-disk formats (the snapshot format of 1.3 and, since
+1.4.0, the log, checkpoint, catalog and backup formats) are versioned
 files outside the API compatibility rules above: a reader refuses a version it
 does not know. Which versions a release reads, when it may write a newer one
 and how an operator rolls back are decided in

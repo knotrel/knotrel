@@ -2984,7 +2984,7 @@ experimental knotrel_runtime::WriteError
 experimental knotrel_runtime::WriteError::Memory
 experimental knotrel_runtime::WriteError::Memory::0
 experimental knotrel_runtime::WriteError::Unavailable
-# knotrel-storage durable storage contracts (Experimental, v1.4.0 planned, #158)
+# knotrel-storage durable storage contracts (Experimental, first published with 1.4.0, #158)
 internal     impl !core::marker::Freeze for knotrel_storage::catalog::LocalCatalogStore
 internal     impl !core::marker::Freeze for knotrel_storage::catalog::MemoryCatalogStore
 internal     impl !core::marker::Freeze for knotrel_storage::wal::LocalLogStore
