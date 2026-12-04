@@ -660,10 +660,17 @@ impl<S> GraphCell<S> {
     /// Steps 1 to 3 of the unload protocol (module documentation), adding
     /// what it did to `report`. A graph whose deletion began meanwhile is
     /// left to its removal.
+    ///
+    /// The graph was chosen from a snapshot, so it is checked again once
+    /// step 1 holds it in `UNLOADING`: still `eligible` (a graph unloaded
+    /// and loaded again since the snapshot is within its cooldown again),
+    /// then, under its read lock, still inactive (no pin) and recoverable
+    /// (active, not failed). Any check that fails gives the graph back.
     fn try_unload(
         &self,
         core: &ResidencyCore<S>,
         loader: &dyn GraphLoader<S>,
+        eligible: &dyn Fn(&Self) -> bool,
         report: &mut EvictionReport,
     ) {
         if self
@@ -682,6 +689,10 @@ impl<S> GraphCell<S> {
                 Ordering::SeqCst,
             );
         };
+        if !eligible(self) {
+            revert();
+            return;
+        }
         {
             let guard = self.slot.read();
             // Pinned, being deleted or failed: never unloaded. A resident
@@ -792,16 +803,23 @@ pub(crate) fn evict<S>(
     if need == 0 || core.ledger.budgets().is_none() {
         return report;
     }
-    let mut candidates: Vec<&Arc<GraphCell<S>>> = cells
+    let eligible = |cell: &GraphCell<S>| candidate(core, cell, tenant, exclude, ignore_cooldown);
+    // Jobs keep updating `last_used` on other threads, so each key is read
+    // once before sorting: a sort whose comparisons read the live value
+    // sees an order that changes under it, which `sort` may answer with a
+    // panic (#188). The order is a snapshot; `try_unload` checks each
+    // graph again before unloading it.
+    let mut candidates: Vec<(u64, &Arc<GraphCell<S>>)> = cells
         .iter()
-        .filter(|cell| candidate(core, cell, tenant, exclude, ignore_cooldown))
+        .filter(|cell| eligible(cell))
+        .map(|cell| (cell.last_used.load(Ordering::Relaxed), cell))
         .collect();
-    candidates.sort_by_key(|cell| cell.last_used.load(Ordering::Relaxed));
-    for cell in candidates {
+    candidates.sort_unstable_by_key(|(last_used, _)| *last_used);
+    for (_, cell) in candidates {
         if report.freed_bytes >= need {
             break;
         }
-        cell.try_unload(core, loader, &mut report);
+        cell.try_unload(core, loader, &eligible, &mut report);
     }
     if report.freed_bytes > 0 {
         core.ledger.notify();

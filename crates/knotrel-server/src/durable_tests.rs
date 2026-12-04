@@ -976,3 +976,69 @@ async fn a_failed_segment_removal_keeps_the_checkpoint_and_the_segments() {
     assert_eq!(segments(&dir.wal()), before);
     close(service).await;
 }
+
+/// A5 of the v1.4.0 qualification (#188): a durable write refused at
+/// admission (`503 busy`, the shared lane full) has no effect at all: no
+/// log record, no change, no idempotency entry. A retry of the same request
+/// with the same `Idempotency-Key` is then applied once, and a further
+/// retry answers the stored outcome without applying it again.
+#[tokio::test]
+async fn a_durable_write_refused_at_admission_has_no_effect_and_its_retry_applies_once() {
+    let dir = GraphDir::new("busy");
+    let (service, log) = memory_service(&dir);
+    service
+        .execute(&Target::Default, vec![link(1, 2)])
+        .await
+        .unwrap();
+    let (appended, durable) = (log.appended_position(), log.durable_position());
+    let version_before = version(&service).await;
+
+    // Every shared permit is held: admission refuses before any job runs.
+    let held = service
+        .permits()
+        .clone()
+        .acquire_many_owned(64)
+        .await
+        .unwrap();
+    let batch = || vec![link(2, 3), connected(1, 3)];
+    let refused = service
+        .execute_keyed(&Target::Default, batch(), Some("busy-1".into()))
+        .await;
+    assert_eq!(refused.unwrap_err(), ServiceError::Busy);
+    drop(held);
+    assert_eq!(log.appended_position(), appended, "nothing was logged");
+    assert_eq!(log.durable_position(), durable);
+    assert_eq!(version(&service).await, version_before, "nothing changed");
+    assert!(!is_connected(&service, 2, 3).await);
+
+    // The retry is a new request for the key: applied once.
+    let retried = service
+        .execute_keyed(&Target::Default, batch(), Some("busy-1".into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        retried.outcomes[..],
+        [
+            Outcome::Changed { changed: true },
+            Outcome::Connected { connected: true }
+        ]
+    ));
+    let after_retry = version(&service).await;
+    assert_ne!(after_retry, version_before);
+    assert_eq!(
+        log.appended_position(),
+        CommitPosition::new(appended.get() + 1)
+    );
+    // Retried again (its response lost): the stored outcome, applied once.
+    let replayed = service
+        .execute_keyed(&Target::Default, batch(), Some("busy-1".into()))
+        .await
+        .unwrap();
+    assert_eq!(json(&replayed.outcomes), json(&retried.outcomes));
+    assert_eq!(version(&service).await, after_retry);
+    assert_eq!(
+        log.appended_position(),
+        CommitPosition::new(appended.get() + 1)
+    );
+    close(service).await;
+}
