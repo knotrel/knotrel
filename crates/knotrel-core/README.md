@@ -124,6 +124,14 @@ engine; `LifecycleGraph::for_each_node` and `for_each_edge` also report each
 node's `active` and each edge's `enabled` flag. They are bulk reads for
 snapshots and exports, `O(V + E)`, and are classified Experimental.
 
+## Memory Accounting (experimental, since 1.4)
+
+`ConnectivityGraph::allocated_bytes` and `LifecycleGraph::allocated_bytes`
+estimate the heap bytes of an engine's containers without a traversal;
+`growth_bound` gives a batch's (`BatchOp`) upfront growth bound and whether it
+can grow beyond it (`GrowthBound`). `knotrel-server` uses them for memory
+budgets. Byte values are estimates and may change in any release.
+
 ## Engine Selection
 
 Knotrel provides four dynamic connectivity engines via `EngineConfig`:

@@ -1,6 +1,6 @@
 //! Engine-neutral graph snapshots, and durable storage contracts, for Knotrel.
 //!
-//! **Experimental, first published with Knotrel 1.3.0.** The whole public
+//! **Experimental, first published with Knotrel 1.3.** The whole public
 //! API of this crate is classified Experimental: it may change in a minor
 //! release ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
 //!
@@ -30,13 +30,13 @@
 //! - [`SnapshotStore`] is the store interface; [`LocalStore`] keeps snapshots
 //!   in a local directory with atomic publication, a lock and retention.
 //!
-//! # Durable storage (unreleased)
+//! # Durable storage (new in 1.4.0)
 //!
 //! The contracts shared by the durable storage packages
 //! ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md),
 //! [ADR 0022](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md)
 //! and the [integration specification](https://github.com/knotrel/knotrel/blob/main/docs/design/v1.4-durable-storage-integration.md)).
-//! No server or runtime uses them yet.
+//! `knotrel-runtime` and `knotrel-server` use them from 1.4.0.
 //!
 //! - [`wal`]: the write-ahead log of a durable graph. [`wal::LogStore`]
 //!   appends and syncs records at contiguous [`wal::CommitPosition`]s, lists

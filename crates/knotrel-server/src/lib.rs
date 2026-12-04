@@ -23,6 +23,15 @@
 //! be snapshotted on demand and restored from its newest snapshot at startup,
 //! then caught up by the feeder before it is ready.
 //!
+//! New in 1.4, all experimental and opt-in: with `KNOTREL_DATA_DIR` created
+//! graphs are kept in a catalog across restarts, and durable graphs
+//! (`mode: durable`, or `KNOTREL_MODE=durable` for the default graph, see
+//! [`ServerConfig::with_durable_default_graph`]) acknowledge a mutation only
+//! once their write-ahead log is synced to disk. With `KNOTREL_BACKUP_DIR`
+//! ([`ServerConfig::with_backup_dir`]) graphs can be backed up and restored.
+//! With `KNOTREL_MEMORY_BUDGET`, memory budgets bound accounted bytes (not
+//! RSS) and inactive `bounded` graphs are unloaded and loaded on demand.
+//!
 //! [`ServerConfig`] controls startup settings, including opt-in Prometheus metrics.
 //! Embedded callers can build a router with [`router_with_config`] or provide an
 //! explicit lifecycle with [`router_with_lifecycle`], whose `/ready` follows
