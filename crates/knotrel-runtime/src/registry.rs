@@ -1,8 +1,8 @@
 //! The registry of graphs and the process-wide import permit.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use parking_lot::RwLock;
@@ -10,6 +10,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::budget::{Account, Ledger, MemoryUsage, Reservation, ResidencyConfig};
 use crate::deletion::Deletion;
+use crate::fence::Fencing;
 use crate::graph::{AdmissionLimits, CellInit, DELETING, GraphCell, GraphHandle, Pin};
 use crate::id::{GraphId, IdError, TenantId};
 use crate::record::{GraphRecord, RecordError, RecordPatch};
@@ -76,6 +77,30 @@ impl Default for RuntimeConfig {
         }
     }
 }
+
+/// Why [`Runtime::enable_fencing`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FencingError {
+    /// Fencing is already enabled.
+    AlreadyEnabled,
+    /// A graph other than the default graph is already registered.
+    GraphsRegistered,
+}
+
+impl std::fmt::Display for FencingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::AlreadyEnabled => "ownership fencing is already enabled",
+            Self::GraphsRegistered => {
+                "ownership fencing must be enabled before any graph other than the default one \
+                 is registered"
+            }
+        })
+    }
+}
+
+impl std::error::Error for FencingError {}
 
 /// Why a graph could not be created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +338,10 @@ pub(crate) struct RegistryInner<S> {
     config: RuntimeConfig,
     /// `None` for a runtime built with [`Runtime::new`].
     residency: Option<Arc<ResidencyCore<S>>>,
+    /// Set once by [`Runtime::enable_fencing`], under the registry's write
+    /// lock, while no graph but the default one is registered; read by
+    /// every insertion under the same lock.
+    fencing: OnceLock<Fencing>,
 }
 
 impl<S> RegistryInner<S> {
@@ -428,6 +457,7 @@ impl<S> Runtime<S> {
                 import: Arc::new(Semaphore::new(Self::IMPORT_PERMITS)),
                 config,
                 residency: None,
+                fencing: OnceLock::new(),
             }),
         }
     }
@@ -494,6 +524,7 @@ impl<S> Runtime<S> {
                 import: Arc::new(Semaphore::new(Self::IMPORT_PERMITS)),
                 config,
                 residency: Some(Arc::new(core)),
+                fencing: OnceLock::new(),
             }),
         }
     }
@@ -593,6 +624,83 @@ impl<S> Runtime<S> {
         self.inner.config
     }
 
+    /// Enables ownership fencing of created graphs (ADR 0026 decision 4;
+    /// see `fence.rs` for where the deadline is checked).
+    ///
+    /// Every graph registered afterwards, except the default graph, is
+    /// served only while `fencing`'s provider reports this node as its
+    /// owner with a lease deadline that has not passed. Call it once,
+    /// before registering any other graph. Without this call nothing is
+    /// fenced and every job behaves as before.
+    ///
+    /// # Errors
+    ///
+    /// [`FencingError::AlreadyEnabled`] on a second call;
+    /// [`FencingError::GraphsRegistered`] if a graph other than the default
+    /// graph is registered (it would stay unfenced). Nothing changes.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use knotrel_runtime::{
+    ///     AdmissionLimits, AdmitError, Fencing, GraphId, Lane, Ownership, OwnershipProvider,
+    ///     Refusal, Runtime, RuntimeConfig, TenantId,
+    /// };
+    ///
+    /// /// A provider for which this node owns nothing.
+    /// struct NoClaims;
+    /// impl OwnershipProvider for NoClaims {
+    ///     fn ownership(&self, _graph: &GraphId) -> Ownership {
+    ///         Ownership::NotOwned
+    ///     }
+    /// }
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime: Runtime<u64> = Runtime::new(RuntimeConfig::default());
+    /// runtime.enable_fencing(Fencing::with_system_clock(Arc::new(NoClaims)))?;
+    /// let graph = runtime.create(&TenantId::new("acme")?, AdmissionLimits::new(8, 0, 0)?, 0)?;
+    /// assert!(graph.is_fenced());
+    /// assert_eq!(
+    ///     graph.admit(Lane::Shared).unwrap_err(),
+    ///     AdmitError::Fenced(Refusal::NotOwned)
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn enable_fencing(&self, fencing: Fencing) -> Result<(), FencingError> {
+        let registry = self.inner.state.write();
+        if registry.graphs.keys().any(|id| !id.is_default()) {
+            return Err(FencingError::GraphsRegistered);
+        }
+        self.inner
+            .fencing
+            .set(fencing)
+            .map_err(|_| FencingError::AlreadyEnabled)?;
+        drop(registry);
+        Ok(())
+    }
+
+    /// Whether [`Self::enable_fencing`] was called.
+    pub fn is_fencing_enabled(&self) -> bool {
+        self.inner.fencing.get().is_some()
+    }
+
+    /// The registered graphs whose copy is quarantined
+    /// ([`GraphHandle::quarantine`]), as `(tenant, graph)` pairs in no
+    /// particular order, for reporting. Scans the registry: `O(n)` in the
+    /// number of registered graphs, under the registry's read lock.
+    pub fn quarantined(&self) -> Vec<(TenantId, GraphId)> {
+        self.inner
+            .state
+            .read()
+            .graphs
+            .values()
+            .filter(|cell| cell.is_quarantined())
+            .map(|cell| (cell.tenant.clone(), cell.id.clone()))
+            .collect()
+    }
+
     /// Registered graphs, including loading graphs and graphs being deleted
     /// that are still pinned.
     pub fn graph_count(&self) -> usize {
@@ -648,8 +756,15 @@ impl<S> Runtime<S> {
         }
         // Only the default graph is exempt from quotas, so the single-graph
         // routes are never refused; every other graph, including those of
-        // the local default tenant, counts.
-        let account = if tenant.is_local_default() && id.is_default() {
+        // the local default tenant, counts. The same graph is the only one
+        // never fenced: it never moves (ADR 0024 decision 2).
+        let default_graph = tenant.is_local_default() && id.is_default();
+        let fencing = if default_graph {
+            None
+        } else {
+            self.inner.fencing.get().cloned()
+        };
+        let account = if default_graph {
             None
         } else {
             let quotas = self.inner.config.tenant_quotas;
@@ -676,6 +791,7 @@ impl<S> Runtime<S> {
                 residency: placement.residency,
                 unloaded: placement.unloaded,
                 residency_core: self.inner.residency.clone(),
+                fencing,
             },
             account,
             pending.record.take().expect("present until inserted"),

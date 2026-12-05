@@ -4057,6 +4057,147 @@ internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RecoveryReport
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecoveryReport
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecoveryReport
 experimental knotrel_runtime::recover
+experimental knotrel_runtime::AdmitError::Fenced
+experimental knotrel_runtime::AdmitError::Fenced::0
+experimental knotrel_runtime::FencedError
+experimental knotrel_runtime::FencedError::Job
+experimental knotrel_runtime::FencedError::Job::0
+experimental knotrel_runtime::FencedError::Refused
+experimental knotrel_runtime::FencedError::Refused::0
+experimental knotrel_runtime::FencedError::Unconfirmed
+experimental knotrel_runtime::FencedError::Unconfirmed::0
+experimental knotrel_runtime::Fencing
+experimental knotrel_runtime::Fencing::new
+experimental knotrel_runtime::Fencing::with_system_clock
+experimental knotrel_runtime::FencingError
+experimental knotrel_runtime::FencingError::AlreadyEnabled
+experimental knotrel_runtime::FencingError::GraphsRegistered
+experimental knotrel_runtime::GraphHandle::is_fenced
+experimental knotrel_runtime::GraphHandle::is_quarantined
+experimental knotrel_runtime::GraphHandle::quarantine
+experimental knotrel_runtime::GraphStatus::Quarantined
+experimental knotrel_runtime::Job::read_fenced
+experimental knotrel_runtime::Job::write_fenced
+experimental knotrel_runtime::Job::write_group_fenced
+experimental knotrel_runtime::Job::write_reserving_fenced
+experimental knotrel_runtime::LeaseClock
+experimental knotrel_runtime::LeaseClock::now
+experimental knotrel_runtime::Ownership
+experimental knotrel_runtime::Ownership::NotOwned
+experimental knotrel_runtime::Ownership::Owned
+experimental knotrel_runtime::Ownership::Owned::0
+experimental knotrel_runtime::Ownership::Unavailable
+experimental knotrel_runtime::OwnershipLease
+experimental knotrel_runtime::OwnershipLease::deadline
+experimental knotrel_runtime::OwnershipLease::epoch
+experimental knotrel_runtime::OwnershipLease::new
+experimental knotrel_runtime::OwnershipProvider
+experimental knotrel_runtime::OwnershipProvider::ownership
+experimental knotrel_runtime::Refusal
+experimental knotrel_runtime::Refusal::DeadlinePassed
+experimental knotrel_runtime::Refusal::NotOwned
+experimental knotrel_runtime::Refusal::Quarantined
+experimental knotrel_runtime::Refusal::Unavailable
+experimental knotrel_runtime::Runtime::enable_fencing
+experimental knotrel_runtime::Runtime::is_fencing_enabled
+experimental knotrel_runtime::Runtime::quarantined
+experimental knotrel_runtime::SystemClock
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Fencing
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Fencing
+experimental impl core::clone::Clone for knotrel_runtime::FencedError<R, E>
+experimental impl core::clone::Clone for knotrel_runtime::Fencing
+experimental impl core::clone::Clone for knotrel_runtime::FencingError
+experimental impl core::clone::Clone for knotrel_runtime::Ownership
+experimental impl core::clone::Clone for knotrel_runtime::OwnershipLease
+experimental impl core::clone::Clone for knotrel_runtime::Refusal
+experimental impl core::clone::Clone for knotrel_runtime::SystemClock
+internal     impl core::clone::TrivialClone for knotrel_runtime::FencingError
+internal     impl core::clone::TrivialClone for knotrel_runtime::Ownership
+internal     impl core::clone::TrivialClone for knotrel_runtime::OwnershipLease
+internal     impl core::clone::TrivialClone for knotrel_runtime::Refusal
+internal     impl core::clone::TrivialClone for knotrel_runtime::SystemClock
+experimental impl core::cmp::Eq for knotrel_runtime::FencedError<R, E>
+experimental impl core::cmp::Eq for knotrel_runtime::FencingError
+experimental impl core::cmp::Eq for knotrel_runtime::Ownership
+experimental impl core::cmp::Eq for knotrel_runtime::OwnershipLease
+experimental impl core::cmp::Eq for knotrel_runtime::Refusal
+experimental impl core::cmp::PartialEq for knotrel_runtime::FencedError<R, E>
+experimental impl core::cmp::PartialEq for knotrel_runtime::FencingError
+experimental impl core::cmp::PartialEq for knotrel_runtime::Ownership
+experimental impl core::cmp::PartialEq for knotrel_runtime::OwnershipLease
+experimental impl core::cmp::PartialEq for knotrel_runtime::Refusal
+experimental impl core::default::Default for knotrel_runtime::SystemClock
+experimental impl core::error::Error for knotrel_runtime::FencedError<R, E>
+experimental impl core::error::Error for knotrel_runtime::FencingError
+experimental impl core::error::Error for knotrel_runtime::Refusal
+experimental impl core::fmt::Debug for knotrel_runtime::FencedError<R, E>
+experimental impl core::fmt::Debug for knotrel_runtime::Fencing
+experimental impl core::fmt::Debug for knotrel_runtime::FencingError
+experimental impl core::fmt::Debug for knotrel_runtime::Ownership
+experimental impl core::fmt::Debug for knotrel_runtime::OwnershipLease
+experimental impl core::fmt::Debug for knotrel_runtime::Refusal
+experimental impl core::fmt::Debug for knotrel_runtime::SystemClock
+experimental impl core::fmt::Display for knotrel_runtime::FencedError<R, E>
+experimental impl core::fmt::Display for knotrel_runtime::FencingError
+experimental impl core::fmt::Display for knotrel_runtime::Refusal
+experimental impl core::marker::Copy for knotrel_runtime::FencingError
+experimental impl core::marker::Copy for knotrel_runtime::Ownership
+experimental impl core::marker::Copy for knotrel_runtime::OwnershipLease
+experimental impl core::marker::Copy for knotrel_runtime::Refusal
+experimental impl core::marker::Copy for knotrel_runtime::SystemClock
+internal     impl core::marker::Freeze for knotrel_runtime::FencedError<R, E>
+internal     impl core::marker::Freeze for knotrel_runtime::Fencing
+internal     impl core::marker::Freeze for knotrel_runtime::FencingError
+internal     impl core::marker::Freeze for knotrel_runtime::Ownership
+internal     impl core::marker::Freeze for knotrel_runtime::OwnershipLease
+internal     impl core::marker::Freeze for knotrel_runtime::Refusal
+internal     impl core::marker::Freeze for knotrel_runtime::SystemClock
+experimental impl core::marker::Send for knotrel_runtime::FencedError<R, E>
+experimental impl core::marker::Send for knotrel_runtime::Fencing
+experimental impl core::marker::Send for knotrel_runtime::FencingError
+experimental impl core::marker::Send for knotrel_runtime::Ownership
+experimental impl core::marker::Send for knotrel_runtime::OwnershipLease
+experimental impl core::marker::Send for knotrel_runtime::Refusal
+experimental impl core::marker::Send for knotrel_runtime::SystemClock
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::FencedError<R, E>
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::FencingError
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::Ownership
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::OwnershipLease
+internal     impl core::marker::StructuralPartialEq for knotrel_runtime::Refusal
+experimental impl core::marker::Sync for knotrel_runtime::FencedError<R, E>
+experimental impl core::marker::Sync for knotrel_runtime::Fencing
+experimental impl core::marker::Sync for knotrel_runtime::FencingError
+experimental impl core::marker::Sync for knotrel_runtime::Ownership
+experimental impl core::marker::Sync for knotrel_runtime::OwnershipLease
+experimental impl core::marker::Sync for knotrel_runtime::Refusal
+experimental impl core::marker::Sync for knotrel_runtime::SystemClock
+experimental impl core::marker::Unpin for knotrel_runtime::FencedError<R, E>
+experimental impl core::marker::Unpin for knotrel_runtime::Fencing
+experimental impl core::marker::Unpin for knotrel_runtime::FencingError
+experimental impl core::marker::Unpin for knotrel_runtime::Ownership
+experimental impl core::marker::Unpin for knotrel_runtime::OwnershipLease
+experimental impl core::marker::Unpin for knotrel_runtime::Refusal
+experimental impl core::marker::Unpin for knotrel_runtime::SystemClock
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::FencedError<R, E>
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Fencing
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::FencingError
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Ownership
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::OwnershipLease
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::Refusal
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::SystemClock
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::FencedError<R, E>
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::FencingError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Ownership
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::OwnershipLease
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Refusal
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::SystemClock
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::FencedError<R, E>
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::FencingError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Ownership
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::OwnershipLease
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Refusal
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::SystemClock
+experimental impl knotrel_runtime::LeaseClock for knotrel_runtime::SystemClock
 # knotrel-core memory accounting (Experimental, new in 1.4, ADR 0023, #159)
 experimental knotrel_core::BatchOp
 experimental knotrel_core::BatchOp::AddNode
