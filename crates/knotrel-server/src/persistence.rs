@@ -486,6 +486,7 @@ mod tests {
             );
             log_upgrade(&UpgradeReport::default(), Path::new("data"));
         });
+        std::io::Write::flush(&mut Capture(lines.clone())).unwrap();
         let text = String::from_utf8(lines.lock().clone()).unwrap();
         assert!(text.contains("finished a storage format upgrade"), "{text}");
         assert!(text.contains("upgraded the storage format"), "{text}");

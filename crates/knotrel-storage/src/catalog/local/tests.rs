@@ -582,3 +582,44 @@ fn removing_older_catalogs_reports_failures() {
     store.remove_older_catalogs().unwrap();
     assert_eq!(store.load().unwrap(), sample());
 }
+
+/// A catalog whose encoding exceeds [`MAX_CATALOG_BYTES`] is refused before
+/// anything is written: about 6 200 graphs with the largest metadata.
+#[test]
+fn a_catalog_over_the_size_bound_is_not_published() {
+    let value = "v".repeat(MAX_TEXT_BYTES);
+    let metadata: BTreeMap<String, String> = (0..MAX_METADATA_ENTRIES)
+        .map(|i| {
+            (
+                format!("{i:0>width$}", width = MAX_METADATA_KEY_BYTES),
+                value.clone(),
+            )
+        })
+        .collect();
+    let per_graph = encode_catalog(&{
+        let mut one = Catalog::new();
+        let mut g = graph("g_000000", None);
+        g.metadata = metadata.clone();
+        one.create_graph(g, None, 0).unwrap();
+        one
+    })
+    .len()
+        - encode_catalog(&Catalog::new()).len();
+    let count = MAX_CATALOG_BYTES as usize / per_graph + 1;
+    let mut catalog = Catalog::new();
+    for i in 0..count {
+        let mut g = graph(&format!("g_{i:06}"), None);
+        g.metadata = metadata.clone();
+        catalog.create_graph(g, None, 0).unwrap();
+    }
+    let dir = TestDir::new();
+    let options = LocalCatalogOptions {
+        max_graphs: u64::MAX,
+    };
+    let store = LocalCatalogStore::open(&dir.0, options).unwrap();
+    assert_eq!(
+        store.publish(&catalog),
+        Err(CatalogError::Invalid(TOO_LARGE.into()))
+    );
+    assert_eq!(store.load().unwrap(), Catalog::new());
+}
