@@ -50,7 +50,9 @@ live in one external authority, an etcd v3 cluster
   preconditions are the same code as the in-memory implementation's. Claims
   and registrations are attached to the node's etcd lease. It talks to
   etcd's JSON gateway over HTTP/1.1, so building it needs no Protocol
-  Buffers compiler.
+  Buffers compiler. When etcd requires client certificates, its server
+  certificate must allow client authentication too, because the gateway
+  uses it to call etcd itself.
 
 The crate depends on no other Knotrel crate: identifiers are validated text,
 and graph records are opaque to it.

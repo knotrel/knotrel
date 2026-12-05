@@ -98,6 +98,12 @@ impl EtcdConfig {
 /// certificate, so etcd's access rules can identify each node. Operations
 /// need a Tokio runtime.
 ///
+/// When etcd requires client certificates (`--client-cert-auth`), its gateway
+/// calls etcd's gRPC service with etcd's own server certificate, so that
+/// certificate must also allow client authentication (extended key usage
+/// `clientAuth` as well as `serverAuth`). Otherwise every request fails with
+/// "tls: bad certificate".
+///
 /// # Transactions
 ///
 /// Each write reads the values its preconditions depend on at one revision,
