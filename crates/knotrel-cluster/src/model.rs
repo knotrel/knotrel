@@ -1,0 +1,449 @@
+//! The values the control plane stores.
+
+use crate::error::ControlPlaneError;
+use crate::ids::{
+    ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, RequestDigest, Revision, TenantId,
+};
+use crate::token::TransferToken;
+
+/// How long a creation entry lasts from its creation time: 24 hours, in
+/// milliseconds. The 1.4 rule of
+/// [ADR 0022](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md)
+/// decision 4, made cluster-wide by
+/// [ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md).
+pub const CREATION_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+/// Maximum number of creation entries of one tenant within their window,
+/// across the whole cluster (the 1.4 per-tenant limit).
+pub const MAX_CREATION_ENTRIES_PER_TENANT: usize = 256;
+/// Maximum length of a creation idempotency key, in bytes (the 1.4 bound).
+pub const MAX_CREATION_KEY_BYTES: usize = 256;
+/// Maximum length of a graph's encoded record, in bytes.
+pub const MAX_RECORD_BYTES: usize = 64 * 1024;
+/// Maximum length of a node's advertised URL, in bytes.
+pub const MAX_URL_BYTES: usize = 2048;
+/// Maximum length of a node's advertised capacity, in bytes.
+pub const MAX_ADVERTISED_BYTES: usize = 4096;
+
+fn invalid(detail: &str) -> ControlPlaneError {
+    ControlPlaneError::Invalid(detail.to_owned())
+}
+
+/// A value read from the store, with the revision that last changed it.
+///
+/// Guarded transactions take that revision back, and fail with
+/// [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch) if the
+/// value changed meanwhile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Versioned<T> {
+    /// The value.
+    pub value: T,
+    /// The revision of the transaction that last changed it.
+    pub revision: Revision,
+}
+
+/// The lifecycle state of a catalogued graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GraphState {
+    /// Created in the catalog, and not yet confirmed by its owner
+    /// ([ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md)
+    /// decision 2).
+    Loading,
+    /// Confirmed by its owner.
+    Active,
+    /// Its deletion is marked; the owner, or any node if the owner is lost,
+    /// completes it.
+    Deleting,
+}
+
+/// The catalog entry of one created graph
+/// ([ADR 0026](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md)
+/// decision 2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogEntry {
+    /// The graph.
+    pub graph: GraphId,
+    /// The tenant that owns it.
+    pub tenant: TenantId,
+    /// The graph's descriptive record, as the server encodes it. Opaque to
+    /// this crate; at most [`MAX_RECORD_BYTES`] bytes.
+    pub record: String,
+    /// The node that owns the graph, or is about to claim it.
+    pub owner: ClusterNodeId,
+    /// The epoch of the newest claim, or [`Epoch::ZERO`] before the first.
+    pub epoch: Epoch,
+    /// The lifecycle state.
+    pub state: GraphState,
+    /// Creation time, in milliseconds since the Unix epoch, by the wall clock
+    /// of the node that created the entry.
+    pub created_at_ms: u64,
+}
+
+/// The registration of a cluster node, bound to the node's lease.
+///
+/// It disappears when the lease expires or is revoked. Other nodes read it
+/// to build hints ([ADR 0027](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md)
+/// decision 3) and to reach the node's internal migration listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeRegistration {
+    /// The node.
+    pub node: ClusterNodeId,
+    /// The node's lease.
+    pub lease: LeaseId,
+    /// The client endpoint the node's operator configured
+    /// (`KNOTREL_CLUSTER_ADVERTISE_URL`), returned in hints. 1 to
+    /// [`MAX_URL_BYTES`] bytes.
+    pub client_url: String,
+    /// The node's internal migration listener, never named in a hint
+    /// ([ADR 0029](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md)).
+    /// 1 to [`MAX_URL_BYTES`] bytes.
+    pub internal_url: String,
+    /// The capacity the node advertises for placement, as the server encodes
+    /// it. Opaque to this crate; at most [`MAX_ADVERTISED_BYTES`] bytes.
+    pub advertised: String,
+}
+
+impl NodeRegistration {
+    /// Checks the bounds of the text fields.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Invalid`] naming the first field out of bounds.
+    pub fn validate(&self) -> Result<(), ControlPlaneError> {
+        for (name, url) in [
+            ("client_url", &self.client_url),
+            ("internal_url", &self.internal_url),
+        ] {
+            if url.is_empty() || url.len() > MAX_URL_BYTES {
+                return Err(ControlPlaneError::Invalid(format!(
+                    "{name} must be 1 to {MAX_URL_BYTES} bytes"
+                )));
+            }
+        }
+        if self.advertised.len() > MAX_ADVERTISED_BYTES {
+            return Err(invalid("advertised capacity is too long"));
+        }
+        Ok(())
+    }
+}
+
+/// An ownership claim of one graph, bound to its owner's node lease
+/// ([ADR 0026](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md)
+/// decision 2).
+///
+/// It disappears in exactly two cases: its owner releases it, or the owner's
+/// node lease expires (or is revoked).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Claim {
+    /// The graph.
+    pub graph: GraphId,
+    /// The node that holds the claim.
+    pub owner: ClusterNodeId,
+    /// The claimed epoch.
+    pub epoch: Epoch,
+    /// The owner's node lease.
+    pub lease: LeaseId,
+}
+
+/// The final position P of a migration
+/// ([ADR 0028](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md)
+/// decision 3).
+///
+/// For a durable graph, the final commit position of its log. For a
+/// `source_managed` graph, the state version of the snapshot the source took
+/// when it stopped admitting writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CutoverPosition(pub u64);
+
+/// The state of a migration record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MigrationState {
+    /// The destination copies the graph while the source serves.
+    Copying,
+    /// The source stopped admitting writes and recorded the final position.
+    Cutover {
+        /// The final position P.
+        position: CutoverPosition,
+    },
+    /// The catalog names the destination as owner. Terminal.
+    Committed {
+        /// The final position P.
+        position: CutoverPosition,
+    },
+    /// The move was abandoned; the source stays the owner. Terminal.
+    Aborted,
+}
+
+impl MigrationState {
+    /// Whether the state is terminal (committed or aborted).
+    #[must_use]
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Committed { .. } | Self::Aborted)
+    }
+
+    /// The state's name: `copying`, `cutover`, `committed` or `aborted`.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Copying => "copying",
+            Self::Cutover { .. } => "cutover",
+            Self::Committed { .. } => "committed",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+/// The migration record of one graph
+/// ([ADR 0028](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md)
+/// decision 1). A graph has at most one record; a new migration replaces a
+/// terminal one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MigrationRecord {
+    /// The graph.
+    pub graph: GraphId,
+    /// The owner the graph moves from.
+    pub source: ClusterNodeId,
+    /// The node the graph moves to; it coordinates the move.
+    pub destination: ClusterNodeId,
+    /// The catalog epoch when the move began. Cutover and commit require it
+    /// to be still current.
+    pub epoch: Epoch,
+    /// The state.
+    pub state: MigrationState,
+}
+
+/// A creation idempotency entry, cluster-wide
+/// ([ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md)
+/// decision 1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreationEntry {
+    /// The tenant that created the graph.
+    pub tenant: TenantId,
+    /// The idempotency key.
+    pub key: CreationKey,
+    /// The digest of the creation request.
+    pub digest: RequestDigest,
+    /// The graph created.
+    pub graph: GraphId,
+    /// Creation time, in milliseconds since the Unix epoch, by the wall clock
+    /// of the node that created the entry.
+    pub created_at_ms: u64,
+}
+
+impl CreationEntry {
+    /// Whether the entry is within its window at `now_ms`. An entry whose
+    /// creation time is in the future (a clock that went back) is within its
+    /// window, as in 1.4.
+    ///
+    /// ```
+    /// use knotrel_cluster::{CREATION_WINDOW_MS, CreationEntry, CreationKey, GraphId, RequestDigest, TenantId};
+    ///
+    /// let entry = CreationEntry {
+    ///     tenant: TenantId::local_default(),
+    ///     key: CreationKey::new("k")?,
+    ///     digest: RequestDigest::new([1; 32])?,
+    ///     graph: GraphId::new("g_1")?,
+    ///     created_at_ms: 1_000,
+    /// };
+    /// assert!(entry.is_live(1_000 + CREATION_WINDOW_MS - 1));
+    /// assert!(!entry.is_live(1_000 + CREATION_WINDOW_MS));
+    /// # Ok::<(), knotrel_cluster::ControlPlaneError>(())
+    /// ```
+    #[must_use]
+    pub fn is_live(&self, now_ms: u64) -> bool {
+        now_ms < self.created_at_ms.saturating_add(CREATION_WINDOW_MS)
+    }
+}
+
+/// A creation request with an idempotency key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreationRequest {
+    /// The idempotency key.
+    pub key: CreationKey,
+    /// The digest of the request.
+    pub digest: RequestDigest,
+}
+
+/// Arguments of [`ControlPlane::create_graph`](crate::ControlPlane::create_graph).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewGraph {
+    /// The new graph's identifier.
+    pub graph: GraphId,
+    /// The tenant that creates it.
+    pub tenant: TenantId,
+    /// The graph's encoded record, at most [`MAX_RECORD_BYTES`] bytes.
+    pub record: String,
+    /// The chosen owner.
+    pub owner: ClusterNodeId,
+    /// The idempotency key and request digest, if the request had a key.
+    pub creation: Option<CreationRequest>,
+    /// The cluster-wide graph quota of the tenant, if any: the creation is
+    /// refused when the tenant already has this many catalogued graphs.
+    pub tenant_max_graphs: Option<u64>,
+    /// The creating node's wall-clock time, in milliseconds since the Unix
+    /// epoch: the entry's creation time and the time the creation window is
+    /// evaluated at.
+    pub now_ms: u64,
+}
+
+/// The outcome of [`ControlPlane::create_graph`](crate::ControlPlane::create_graph)
+/// when it does not fail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateOutcome {
+    /// The graph's entry was created in state [`GraphState::Loading`], with
+    /// its creation entry if the request had a key.
+    Created(Versioned<CatalogEntry>),
+    /// The same key and the same request were seen within the window, and
+    /// the graph is still catalogued and not being deleted: return its
+    /// identifier (once it is [`GraphState::Active`]), and create nothing.
+    Replay(Versioned<CatalogEntry>),
+    /// The same key and the same request were seen within the window, but
+    /// the graph was deleted or is being deleted: create nothing.
+    Deleted {
+        /// The graph the first request created.
+        graph: GraphId,
+    },
+}
+
+/// Arguments of [`ControlPlane::claim`](crate::ControlPlane::claim) and
+/// [`ControlPlane::adopt`](crate::ControlPlane::adopt).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimRequest {
+    /// The graph.
+    pub graph: GraphId,
+    /// The claiming node.
+    pub node: ClusterNodeId,
+    /// The claiming node's lease, under which it is registered.
+    pub lease: LeaseId,
+    /// The catalog epoch the node read; the claim takes the next one.
+    pub expected_epoch: Epoch,
+}
+
+/// Arguments of [`ControlPlane::begin_migration`](crate::ControlPlane::begin_migration).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewMigration {
+    /// The graph.
+    pub graph: GraphId,
+    /// The current owner, which must hold the claim at the catalog epoch.
+    pub source: ClusterNodeId,
+    /// The destination, which coordinates the move.
+    pub destination: ClusterNodeId,
+    /// The move's transfer token
+    /// ([ADR 0029](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md)
+    /// decision 2).
+    pub token: TransferToken,
+}
+
+/// A transfer request to verify with
+/// [`ControlPlane::verify_transfer`](crate::ControlPlane::verify_transfer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferRequest {
+    /// The graph the request names.
+    pub graph: GraphId,
+    /// The epoch the request names.
+    pub epoch: Epoch,
+    /// The node that presents the request.
+    pub destination: ClusterNodeId,
+    /// The token presented, as text.
+    pub token: String,
+}
+
+/// A lease granted by [`ControlPlane::grant_lease`](crate::ControlPlane::grant_lease).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseGrant {
+    /// The lease.
+    pub lease: LeaseId,
+    /// The time-to-live the control plane granted, which may differ from the
+    /// requested one (etcd raises it to its minimum).
+    pub ttl: crate::LeaseTtl,
+}
+
+/// One page of [`ControlPlane::list_graphs`](crate::ControlPlane::list_graphs).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphPage {
+    /// The tenant's entries, in ascending graph identifier order.
+    pub entries: Vec<Versioned<CatalogEntry>>,
+    /// The identifier to pass as `after` for the next page, or `None` when
+    /// the listing is complete.
+    pub next_after: Option<GraphId>,
+}
+
+/// Which changes a watch delivers.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum WatchScope {
+    /// Every change below.
+    All,
+    /// Catalog entries.
+    Catalog,
+    /// Ownership claims.
+    Claims,
+    /// Migration records.
+    Migrations,
+    /// Node registrations.
+    Nodes,
+    /// The catalog entry, claim and migration record of one graph.
+    Graph(GraphId),
+}
+
+impl WatchScope {
+    /// Whether this scope delivers `change`.
+    #[must_use]
+    pub fn matches(&self, change: &Change) -> bool {
+        match self {
+            Self::All => true,
+            Self::Catalog => matches!(change, Change::Graph(_) | Change::GraphRemoved(_)),
+            Self::Claims => matches!(change, Change::Claim(_) | Change::ClaimRemoved(_)),
+            Self::Migrations => {
+                matches!(change, Change::Migration(_) | Change::MigrationRemoved(_))
+            }
+            Self::Nodes => matches!(change, Change::Node(_) | Change::NodeRemoved(_)),
+            Self::Graph(graph) => change.graph() == Some(graph),
+        }
+    }
+}
+
+/// One change delivered by a watch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// A catalog entry was created or changed.
+    Graph(Versioned<CatalogEntry>),
+    /// A catalog entry was removed.
+    GraphRemoved(GraphId),
+    /// A claim was created.
+    Claim(Versioned<Claim>),
+    /// A claim was released, or its lease ended.
+    ClaimRemoved(GraphId),
+    /// A migration record was created or changed.
+    Migration(Versioned<MigrationRecord>),
+    /// A migration record was removed.
+    MigrationRemoved(GraphId),
+    /// A node registered or changed its registration.
+    Node(Versioned<NodeRegistration>),
+    /// A registration was removed, or its lease ended.
+    NodeRemoved(ClusterNodeId),
+}
+
+impl Change {
+    /// The graph the change concerns, if any.
+    #[must_use]
+    pub fn graph(&self) -> Option<&GraphId> {
+        match self {
+            Self::Graph(entry) => Some(&entry.value.graph),
+            Self::Claim(claim) => Some(&claim.value.graph),
+            Self::Migration(record) => Some(&record.value.graph),
+            Self::GraphRemoved(graph)
+            | Self::ClaimRemoved(graph)
+            | Self::MigrationRemoved(graph) => Some(graph),
+            Self::Node(_) | Self::NodeRemoved(_) => None,
+        }
+    }
+}
+
+/// A change and the revision of the transaction that made it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchEvent {
+    /// The revision of the transaction. Several events can share one
+    /// revision, for example every claim removed by one lease expiry.
+    pub revision: Revision,
+    /// The change.
+    pub change: Change,
+}

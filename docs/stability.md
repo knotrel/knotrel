@@ -28,7 +28,8 @@ values*).
 
 The Rust tables below are checked in CI (job `public API`,
 `scripts/public-api.py`) against the committed public API snapshot
-(`docs/api/public-api-knotrel-core.txt`, `docs/api/public-api-knotrel-runtime.txt`,
+(`docs/api/public-api-knotrel-cluster.txt`, `docs/api/public-api-knotrel-core.txt`,
+`docs/api/public-api-knotrel-runtime.txt`,
 `docs/api/public-api-knotrel-server.txt`, `docs/api/public-api-knotrel-storage.txt`,
 generated from rustdoc JSON) and the per-item classification
 `docs/api/public-api-classification.txt`, which is the machine-readable
@@ -238,6 +239,32 @@ decision recorded on this page.
 | `GraphCatalog`, `CatalogTxn`, `CatalogOptions`, `CatalogClock`, `CatalogOpenError`, `CatalogWriteError`, `CataloguedGraph`, `CreationKey`, `DataLayout`, `GraphDirs`, `GraphKind`, `KindError`, `Authority`, `Persistence`, `StartupReport`; `Runtime::register_catalogued`, `Runtime::create_loading_with_record`, `GraphRecord::with_revision`, `GraphRecord::with_persistence`, `GraphRecord::persistence` | Experimental | New in 1.4: the persistent catalog of graphs in the runtime ([ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md), #155, #157): data directory layout, startup rules, durability points of creation, record updates and deletion, creation idempotency. `Authority`, `Persistence`, `CatalogOptions`, `CatalogOpenError`, `CatalogWriteError`, `CataloguedGraph`, `GraphDirs` and `StartupReport` are `#[non_exhaustive]` |
 | `DurableLog`, `DurableOptions`, `DurableStores`, `DurabilityError`, `CheckpointTicket`, `CheckpointReport`, `CheckpointError`, `recover`, `Recovered`, `RecoveryReport`, `RecoveryError`, `GroupCommit`, `GroupWriteError`; `Job::write_group`, `GraphSync::restore_version` | Experimental | New in 1.4: the durable commit path of `knotrel/wal` graphs ([ADR 0019](architecture/0019-durable-writes.md), #158): append and sync under the write lock before visibility, group commit, the mutation idempotency window, checkpoints with segment retention, and recovery from the newest checkpoint and the log. `CheckpointReport`, `CheckpointError`, `Recovered`, `RecoveryReport`, `RecoveryError` and `GroupWriteError` are `#[non_exhaustive]` |
 | `GraphHandle::raw_write`, `GraphHandle::raw_read`, `GraphHandle::try_raw_write`, `GraphHandle::try_raw_read`, `GraphHandle::set_failure_mark_for_test`, `GraphHandle::lane_semaphore_for_test`, `GraphHandle::query_limiter_for_test`, `GraphSync::fields_mut_for_test`, `GraphSyncFields` | Internal | Behind the `test-support` feature: test instrumentation for the server's unit tests, unsupported in production |
+
+## Rust: `knotrel-cluster`
+
+**Unreleased: part of cluster mode, planned for the next minor release**
+([ADR 0025](architecture/0025-etcd-control-plane.md),
+[#161](https://github.com/knotrel/knotrel/issues/161)). The control plane of
+cluster mode: the catalog of created graphs, node registrations and
+ownership claims bound to node leases, migration records, cluster-wide
+creation idempotency entries and transfer tokens. Every cluster surface
+starts Experimental (maintainer decision of 2026-12-05,
+[ADR 0024](architecture/0024-whole-graph-distribution.md)), so the whole
+public API of this crate is **Experimental**: it may change in a minor
+release. The crate depends on no other Knotrel crate, and no foreign type
+appears in its API. The enums are exhaustive; adding a variant is allowed
+because the class is Experimental.
+
+| Item | Class | Notes |
+| --- | --- | --- |
+| `ControlPlane`, `Watcher`, `BoxFuture`, `ControlPlaneResult` | Experimental | The control-plane primitives as atomic transactions with stated preconditions, usable as `dyn ControlPlane` |
+| `ControlPlaneError`, `Conflict` | Experimental | Errors that say whether a transaction may have applied (only `ControlPlaneError::OutcomeUnknown`) |
+| `ClusterNodeId`, `GraphId`, `TenantId`, `Epoch`, `Revision`, `LeaseId`, `LeaseTtl`, `CreationKey`, `RequestDigest` | Experimental | Identifiers and counters: ownership epochs ([ADR 0026](architecture/0026-ownership-epochs-and-fencing.md)), store revisions and leases |
+| `CatalogEntry`, `GraphState`, `NodeRegistration`, `Claim`, `MigrationRecord`, `MigrationState`, `CutoverPosition`, `CreationEntry`, `Versioned` | Experimental | Stored values, with public fields ([ADR 0026](architecture/0026-ownership-epochs-and-fencing.md), [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md), [ADR 0030](architecture/0030-graph-creation-in-cluster-mode.md), [ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)) |
+| `NewGraph`, `CreationRequest`, `CreateOutcome`, `ClaimRequest`, `NewMigration`, `TransferRequest`, `LeaseGrant`, `GraphPage`, `WatchScope`, `WatchEvent`, `Change` | Experimental | Arguments and results of the transactions and watches |
+| `TransferToken` | Experimental | Random token of a migration ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); `Debug` redacts it |
+| `CREATION_WINDOW_MS`, `MAX_CREATION_ENTRIES_PER_TENANT`, `MAX_CREATION_KEY_BYTES`, `MAX_RECORD_BYTES`, `MAX_URL_BYTES`, `MAX_ADVERTISED_BYTES` | Experimental | Bounds; the creation window keeps the 1.4 rule of [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md) |
+| `MemoryControlPlane`, `MemoryClient`, `ManualClock`, `Fault` | Experimental | Deterministic in-memory implementation with a controllable clock and fault injection, for tests |
 
 ## Reclassified from Stable to Experimental
 
