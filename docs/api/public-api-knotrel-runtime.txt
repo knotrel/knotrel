@@ -41,6 +41,8 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::AdmitError
 pub knotrel_runtime::AdmitError::Busy(knotrel_runtime::Lane)
 pub knotrel_runtime::AdmitError::Busy::0: knotrel_runtime::Lane
 pub knotrel_runtime::AdmitError::Deleting
+pub knotrel_runtime::AdmitError::Fenced(knotrel_runtime::Refusal)
+pub knotrel_runtime::AdmitError::Fenced::0: knotrel_runtime::Refusal
 pub knotrel_runtime::AdmitError::Loading
 pub knotrel_runtime::AdmitError::TenantQuota
 pub knotrel_runtime::AdmitError::Unavailable
@@ -584,6 +586,58 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::EvictionReport
 pub knotrel_runtime::EvictionReport::freed_bytes: u64
 pub knotrel_runtime::EvictionReport::prepare_failures: usize
 pub knotrel_runtime::EvictionReport::unloaded: usize
+#[non_exhaustive] pub enum knotrel_runtime::FencedError<R, E>
+impl<R: core::clone::Clone, E: core::clone::Clone> core::clone::Clone for knotrel_runtime::FencedError<R, E>
+impl<R: core::cmp::Eq, E: core::cmp::Eq> core::cmp::Eq for knotrel_runtime::FencedError<R, E>
+impl<R: core::cmp::PartialEq, E: core::cmp::PartialEq> core::cmp::PartialEq for knotrel_runtime::FencedError<R, E>
+impl<R: core::fmt::Debug, E: core::fmt::Debug + core::fmt::Display> core::error::Error for knotrel_runtime::FencedError<R, E>
+impl<R: core::fmt::Debug, E: core::fmt::Debug> core::fmt::Debug for knotrel_runtime::FencedError<R, E>
+impl<R, E: core::fmt::Display> core::fmt::Display for knotrel_runtime::FencedError<R, E>
+impl<R, E> core::marker::Freeze for knotrel_runtime::FencedError<R, E> where R: core::marker::Freeze, E: core::marker::Freeze
+impl<R, E> core::marker::Send for knotrel_runtime::FencedError<R, E> where R: core::marker::Send, E: core::marker::Send
+impl<R: core::cmp::PartialEq, E: core::cmp::PartialEq> core::marker::StructuralPartialEq for knotrel_runtime::FencedError<R, E>
+impl<R, E> core::marker::Sync for knotrel_runtime::FencedError<R, E> where R: core::marker::Sync, E: core::marker::Sync
+impl<R, E> core::marker::Unpin for knotrel_runtime::FencedError<R, E> where R: core::marker::Unpin, E: core::marker::Unpin
+impl<R, E> core::marker::UnsafeUnpin for knotrel_runtime::FencedError<R, E> where R: core::marker::UnsafeUnpin, E: core::marker::UnsafeUnpin
+impl<R, E> core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::FencedError<R, E> where R: core::panic::unwind_safe::RefUnwindSafe, E: core::panic::unwind_safe::RefUnwindSafe
+impl<R, E> core::panic::unwind_safe::UnwindSafe for knotrel_runtime::FencedError<R, E> where R: core::panic::unwind_safe::UnwindSafe, E: core::panic::unwind_safe::UnwindSafe
+pub knotrel_runtime::FencedError::Job(E)
+pub knotrel_runtime::FencedError::Job::0: E
+pub knotrel_runtime::FencedError::Refused(knotrel_runtime::Refusal)
+pub knotrel_runtime::FencedError::Refused::0: knotrel_runtime::Refusal
+pub knotrel_runtime::FencedError::Unconfirmed(R)
+pub knotrel_runtime::FencedError::Unconfirmed::0: R
+pub struct knotrel_runtime::Fencing { /* private fields */ }
+impl core::clone::Clone for knotrel_runtime::Fencing
+impl core::fmt::Debug for knotrel_runtime::Fencing
+impl core::marker::Freeze for knotrel_runtime::Fencing
+impl core::marker::Send for knotrel_runtime::Fencing
+impl core::marker::Sync for knotrel_runtime::Fencing
+impl core::marker::Unpin for knotrel_runtime::Fencing
+impl core::marker::UnsafeUnpin for knotrel_runtime::Fencing
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Fencing
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Fencing
+pub fn knotrel_runtime::Fencing::new(provider: alloc::sync::Arc<dyn knotrel_runtime::OwnershipProvider>, clock: alloc::sync::Arc<dyn knotrel_runtime::LeaseClock>) -> Self
+pub fn knotrel_runtime::Fencing::with_system_clock(provider: alloc::sync::Arc<dyn knotrel_runtime::OwnershipProvider>) -> Self
+#[non_exhaustive] pub enum knotrel_runtime::FencingError
+impl core::clone::Clone for knotrel_runtime::FencingError
+impl core::clone::TrivialClone for knotrel_runtime::FencingError
+impl core::cmp::Eq for knotrel_runtime::FencingError
+impl core::cmp::PartialEq for knotrel_runtime::FencingError
+impl core::error::Error for knotrel_runtime::FencingError
+impl core::fmt::Debug for knotrel_runtime::FencingError
+impl core::fmt::Display for knotrel_runtime::FencingError
+impl core::marker::Copy for knotrel_runtime::FencingError
+impl core::marker::Freeze for knotrel_runtime::FencingError
+impl core::marker::Send for knotrel_runtime::FencingError
+impl core::marker::StructuralPartialEq for knotrel_runtime::FencingError
+impl core::marker::Sync for knotrel_runtime::FencingError
+impl core::marker::Unpin for knotrel_runtime::FencingError
+impl core::marker::UnsafeUnpin for knotrel_runtime::FencingError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::FencingError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::FencingError
+pub knotrel_runtime::FencingError::AlreadyEnabled
+pub knotrel_runtime::FencingError::GraphsRegistered
 pub trait knotrel_runtime::Footprint
 pub fn knotrel_runtime::Footprint::accounted_bytes(&self) -> u64
 pub struct knotrel_runtime::GenerationExhausted;
@@ -671,10 +725,13 @@ pub fn knotrel_runtime::GraphHandle::admit_import(&self, _permit: &knotrel_runti
 pub fn knotrel_runtime::GraphHandle::fail(&self)
 pub fn knotrel_runtime::GraphHandle::id(&self) -> &knotrel_runtime::GraphId
 pub fn knotrel_runtime::GraphHandle::is_failed(&self) -> bool
+pub fn knotrel_runtime::GraphHandle::is_fenced(&self) -> bool
+pub fn knotrel_runtime::GraphHandle::is_quarantined(&self) -> bool
 pub fn knotrel_runtime::GraphHandle::lane_occupancy(&self, lane: knotrel_runtime::Lane) -> (usize, usize)
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::lane_semaphore_for_test(&self, lane: knotrel_runtime::Lane) -> &alloc::sync::Arc<tokio::sync::semaphore::Semaphore>
 pub fn knotrel_runtime::GraphHandle::limits(&self) -> knotrel_runtime::AdmissionLimits
 pub fn knotrel_runtime::GraphHandle::load_failure(&self) -> core::option::Option<knotrel_runtime::LoadError>
+pub fn knotrel_runtime::GraphHandle::quarantine(&self) -> bool
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::query_limiter_for_test(&self) -> core::option::Option<&alloc::sync::Arc<tokio::sync::semaphore::Semaphore>>
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::raw_read(&self) -> impl core::ops::deref::Deref<Target = S> + '_
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::raw_write(&self) -> impl core::ops::deref::DerefMut<Target = S> + '_
@@ -823,6 +880,7 @@ pub knotrel_runtime::GraphStatus::Active
 pub knotrel_runtime::GraphStatus::Deleting
 pub knotrel_runtime::GraphStatus::Failed
 pub knotrel_runtime::GraphStatus::Loading
+pub knotrel_runtime::GraphStatus::Quarantined
 pub struct knotrel_runtime::GraphSync { /* private fields */ }
 impl core::fmt::Debug for knotrel_runtime::GraphSync
 impl core::marker::Freeze for knotrel_runtime::GraphSync
@@ -1009,9 +1067,13 @@ impl<S> !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Job<S>
 impl<S> !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Job<S>
 pub fn knotrel_runtime::Job::ensure_resident(&self, deadline: std::time::Instant) -> core::result::Result<(), knotrel_runtime::ResidencyError>
 pub fn knotrel_runtime::Job::read<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
+pub fn knotrel_runtime::Job::read_fenced<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&S) -> R) -> core::result::Result<R, knotrel_runtime::FencedError<R, knotrel_runtime::GraphUnavailable>>
 pub fn knotrel_runtime::Job::write<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
+pub fn knotrel_runtime::Job::write_fenced<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::FencedError<R, knotrel_runtime::GraphUnavailable>>
 pub fn knotrel_runtime::Job::write_group<R: core::marker::Send + 'static>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth + core::marker::Send + 'static, work: impl core::ops::function::FnOnce(&mut S) -> R + core::marker::Send + 'static) -> core::result::Result<R, knotrel_runtime::GroupWriteError<<S as knotrel_runtime::GroupCommit>::Error>>
+pub fn knotrel_runtime::Job::write_group_fenced<R: core::marker::Send + 'static>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth + core::marker::Send + 'static, work: impl core::ops::function::FnOnce(&mut S) -> R + core::marker::Send + 'static) -> core::result::Result<R, knotrel_runtime::FencedError<R, knotrel_runtime::GroupWriteError<<S as knotrel_runtime::GroupCommit>::Error>>>
 pub fn knotrel_runtime::Job::write_reserving<R>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::WriteError>
+pub fn knotrel_runtime::Job::write_reserving_fenced<R>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::FencedError<R, knotrel_runtime::WriteError>>
 pub struct knotrel_runtime::KindError;
 impl core::clone::Clone for knotrel_runtime::KindError
 impl core::clone::TrivialClone for knotrel_runtime::KindError
@@ -1049,6 +1111,8 @@ pub const knotrel_runtime::Lane::ALL: [Self; 3]
 pub knotrel_runtime::Lane::FeederControl
 pub knotrel_runtime::Lane::FeederData
 pub knotrel_runtime::Lane::Shared
+pub trait knotrel_runtime::LeaseClock: core::marker::Send + core::marker::Sync
+pub fn knotrel_runtime::LeaseClock::now(&self) -> std::time::Instant
 #[non_exhaustive] pub enum knotrel_runtime::LimitError
 impl core::clone::Clone for knotrel_runtime::LimitError
 impl core::clone::TrivialClone for knotrel_runtime::LimitError
@@ -1182,6 +1246,45 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::MemoryUsage
 pub knotrel_runtime::MemoryUsage::accounted_bytes: u64
 pub knotrel_runtime::MemoryUsage::budgets: knotrel_runtime::MemoryBudgets
 pub knotrel_runtime::MemoryUsage::reserved_bytes: u64
+#[non_exhaustive] pub enum knotrel_runtime::Ownership
+impl core::clone::Clone for knotrel_runtime::Ownership
+impl core::clone::TrivialClone for knotrel_runtime::Ownership
+impl core::cmp::Eq for knotrel_runtime::Ownership
+impl core::cmp::PartialEq for knotrel_runtime::Ownership
+impl core::fmt::Debug for knotrel_runtime::Ownership
+impl core::marker::Copy for knotrel_runtime::Ownership
+impl core::marker::Freeze for knotrel_runtime::Ownership
+impl core::marker::Send for knotrel_runtime::Ownership
+impl core::marker::StructuralPartialEq for knotrel_runtime::Ownership
+impl core::marker::Sync for knotrel_runtime::Ownership
+impl core::marker::Unpin for knotrel_runtime::Ownership
+impl core::marker::UnsafeUnpin for knotrel_runtime::Ownership
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Ownership
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Ownership
+pub knotrel_runtime::Ownership::NotOwned
+pub knotrel_runtime::Ownership::Owned(knotrel_runtime::OwnershipLease)
+pub knotrel_runtime::Ownership::Owned::0: knotrel_runtime::OwnershipLease
+pub knotrel_runtime::Ownership::Unavailable
+pub struct knotrel_runtime::OwnershipLease
+impl core::clone::Clone for knotrel_runtime::OwnershipLease
+impl core::clone::TrivialClone for knotrel_runtime::OwnershipLease
+impl core::cmp::Eq for knotrel_runtime::OwnershipLease
+impl core::cmp::PartialEq for knotrel_runtime::OwnershipLease
+impl core::fmt::Debug for knotrel_runtime::OwnershipLease
+impl core::marker::Copy for knotrel_runtime::OwnershipLease
+impl core::marker::Freeze for knotrel_runtime::OwnershipLease
+impl core::marker::Send for knotrel_runtime::OwnershipLease
+impl core::marker::StructuralPartialEq for knotrel_runtime::OwnershipLease
+impl core::marker::Sync for knotrel_runtime::OwnershipLease
+impl core::marker::Unpin for knotrel_runtime::OwnershipLease
+impl core::marker::UnsafeUnpin for knotrel_runtime::OwnershipLease
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::OwnershipLease
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::OwnershipLease
+pub knotrel_runtime::OwnershipLease::deadline: std::time::Instant
+pub knotrel_runtime::OwnershipLease::epoch: u64
+pub fn knotrel_runtime::OwnershipLease::new(epoch: u64, deadline: std::time::Instant) -> Self
+pub trait knotrel_runtime::OwnershipProvider: core::marker::Send + core::marker::Sync
+pub fn knotrel_runtime::OwnershipProvider::ownership(&self, graph: &knotrel_runtime::GraphId) -> knotrel_runtime::Ownership
 #[non_exhaustive] pub enum knotrel_runtime::Persistence
 impl core::clone::Clone for knotrel_runtime::Persistence
 impl core::clone::TrivialClone for knotrel_runtime::Persistence
@@ -1328,6 +1431,27 @@ pub knotrel_runtime::RecoveryReport::checkpoint: core::option::Option<knotrel_st
 pub knotrel_runtime::RecoveryReport::position: knotrel_storage::wal::CommitPosition
 pub knotrel_runtime::RecoveryReport::replayed: u64
 pub knotrel_runtime::RecoveryReport::skipped_checkpoints: alloc::vec::Vec<(knotrel_storage::wal::CommitPosition, alloc::string::String)>
+#[non_exhaustive] pub enum knotrel_runtime::Refusal
+impl core::clone::Clone for knotrel_runtime::Refusal
+impl core::clone::TrivialClone for knotrel_runtime::Refusal
+impl core::cmp::Eq for knotrel_runtime::Refusal
+impl core::cmp::PartialEq for knotrel_runtime::Refusal
+impl core::error::Error for knotrel_runtime::Refusal
+impl core::fmt::Debug for knotrel_runtime::Refusal
+impl core::fmt::Display for knotrel_runtime::Refusal
+impl core::marker::Copy for knotrel_runtime::Refusal
+impl core::marker::Freeze for knotrel_runtime::Refusal
+impl core::marker::Send for knotrel_runtime::Refusal
+impl core::marker::StructuralPartialEq for knotrel_runtime::Refusal
+impl core::marker::Sync for knotrel_runtime::Refusal
+impl core::marker::Unpin for knotrel_runtime::Refusal
+impl core::marker::UnsafeUnpin for knotrel_runtime::Refusal
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::Refusal
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Refusal
+pub knotrel_runtime::Refusal::DeadlinePassed
+pub knotrel_runtime::Refusal::NotOwned
+pub knotrel_runtime::Refusal::Quarantined
+pub knotrel_runtime::Refusal::Unavailable
 pub struct knotrel_runtime::Reservation { /* private fields */ }
 impl core::fmt::Debug for knotrel_runtime::Reservation
 impl core::marker::Freeze for knotrel_runtime::Reservation
@@ -1473,15 +1597,18 @@ pub fn knotrel_runtime::Runtime::create_with_record(&self, tenant: &knotrel_runt
 pub fn knotrel_runtime::Runtime::default_graph(&self) -> core::option::Option<knotrel_runtime::GraphHandle<S>>
 pub fn knotrel_runtime::Runtime::delete(&self, tenant: &knotrel_runtime::TenantId, id: &knotrel_runtime::GraphId) -> core::result::Result<knotrel_runtime::Deletion, knotrel_runtime::DeleteError>
 pub fn knotrel_runtime::Runtime::delete_at_revision(&self, tenant: &knotrel_runtime::TenantId, id: &knotrel_runtime::GraphId, expected_revision: u64) -> core::result::Result<knotrel_runtime::Deletion, knotrel_runtime::DeleteError>
+pub fn knotrel_runtime::Runtime::enable_fencing(&self, fencing: knotrel_runtime::Fencing) -> core::result::Result<(), knotrel_runtime::FencingError>
 pub fn knotrel_runtime::Runtime::evict_to_low_watermark(&self) -> knotrel_runtime::EvictionReport
 pub fn knotrel_runtime::Runtime::eviction_needed(&self) -> bool
 pub fn knotrel_runtime::Runtime::get(&self, tenant: &knotrel_runtime::TenantId, id: &knotrel_runtime::GraphId) -> core::result::Result<knotrel_runtime::GraphHandle<S>, knotrel_runtime::LookupError>
 pub fn knotrel_runtime::Runtime::graph_count(&self) -> usize
 pub fn knotrel_runtime::Runtime::import_occupancy(&self) -> (usize, usize)
+pub fn knotrel_runtime::Runtime::is_fencing_enabled(&self) -> bool
 pub fn knotrel_runtime::Runtime::list(&self, tenant: &knotrel_runtime::TenantId) -> alloc::vec::Vec<knotrel_runtime::GraphId>
 pub fn knotrel_runtime::Runtime::list_page(&self, tenant: &knotrel_runtime::TenantId, after: core::option::Option<&knotrel_runtime::GraphId>, limit: usize) -> knotrel_runtime::GraphPage
 pub fn knotrel_runtime::Runtime::memory_usage(&self) -> core::option::Option<knotrel_runtime::MemoryUsage>
 pub fn knotrel_runtime::Runtime::new(config: knotrel_runtime::RuntimeConfig) -> Self
+pub fn knotrel_runtime::Runtime::quarantined(&self) -> alloc::vec::Vec<(knotrel_runtime::TenantId, knotrel_runtime::GraphId)>
 pub fn knotrel_runtime::Runtime::register_catalogued(&self, graph: &knotrel_runtime::CataloguedGraph, limits: knotrel_runtime::AdmissionLimits) -> core::result::Result<knotrel_runtime::LoadingGraph<S>, knotrel_runtime::CreateError>
 pub fn knotrel_runtime::Runtime::register_unloaded(&self, tenant: &knotrel_runtime::TenantId, id: knotrel_runtime::GraphId, limits: knotrel_runtime::AdmissionLimits, record: knotrel_runtime::GraphRecord) -> core::result::Result<(), knotrel_runtime::CreateError>
 pub fn knotrel_runtime::Runtime::residency_config(&self) -> core::option::Option<knotrel_runtime::ResidencyConfig>
@@ -1599,6 +1726,20 @@ pub knotrel_runtime::SyncStatus::Uninitialized = 0
 pub const fn knotrel_runtime::SyncStatus::as_str(self) -> &'static str
 pub const fn knotrel_runtime::SyncStatus::code(self) -> u8
 pub const fn knotrel_runtime::SyncStatus::from_code(code: u8) -> core::option::Option<Self>
+pub struct knotrel_runtime::SystemClock;
+impl core::clone::Clone for knotrel_runtime::SystemClock
+impl core::clone::TrivialClone for knotrel_runtime::SystemClock
+impl core::default::Default for knotrel_runtime::SystemClock
+impl core::fmt::Debug for knotrel_runtime::SystemClock
+impl core::marker::Copy for knotrel_runtime::SystemClock
+impl core::marker::Freeze for knotrel_runtime::SystemClock
+impl core::marker::Send for knotrel_runtime::SystemClock
+impl core::marker::Sync for knotrel_runtime::SystemClock
+impl core::marker::Unpin for knotrel_runtime::SystemClock
+impl core::marker::UnsafeUnpin for knotrel_runtime::SystemClock
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::SystemClock
+impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::SystemClock
+impl knotrel_runtime::LeaseClock for knotrel_runtime::SystemClock
 pub struct knotrel_runtime::TenantId(_);
 impl core::clone::Clone for knotrel_runtime::TenantId
 impl core::cmp::Eq for knotrel_runtime::TenantId

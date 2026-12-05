@@ -142,9 +142,21 @@ async fn is_connected(service: &Service, source: u64, target: u64) -> bool {
 
 /// Waits until `service` and every job it started are gone, so the stores'
 /// locks are released before the graph is reopened.
+///
+/// Background jobs, such as an automatic checkpoint, hold a clone of the
+/// service until they finish, so this waits for the last clone rather than
+/// yielding once.
 async fn close(service: Service) {
+    let inner = Arc::downgrade(&service.0);
     drop(service);
-    tokio::task::yield_now().await;
+    let start = std::time::Instant::now();
+    while inner.strong_count() > 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "a job of the closed service is still running"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }
 
 #[tokio::test]
