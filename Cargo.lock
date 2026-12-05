@@ -368,6 +368,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "knotrel-cluster"
+version = "1.4.0"
+dependencies = [
+ "getrandom",
+ "knotrel-storage",
+]
+
+[[package]]
 name = "knotrel-core"
 version = "1.4.0"
 dependencies = [
