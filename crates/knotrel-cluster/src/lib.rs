@@ -106,6 +106,9 @@ mod model;
 mod plane;
 mod token;
 
+#[cfg(test)]
+mod tests;
+
 pub use error::{Conflict, ControlPlaneError};
 pub use ids::{
     ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, LeaseTtl, RequestDigest, Revision,

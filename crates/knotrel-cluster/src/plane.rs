@@ -319,10 +319,10 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// [`Conflict::MigrationNotFound`](crate::Conflict::MigrationNotFound);
     /// [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch);
     /// [`Conflict::MigrationState`](crate::Conflict::MigrationState) unless
-    /// the record is `Copying`; [`Conflict::GraphNotFound`](crate::Conflict::GraphNotFound),
-    /// [`Conflict::NotOwner`](crate::Conflict::NotOwner) or
-    /// [`Conflict::EpochMismatch`](crate::Conflict::EpochMismatch) unless the
-    /// catalog still names the source at the record's epoch.
+    /// the record is `Copying`; [`Conflict::GraphNotFound`](crate::Conflict::GraphNotFound)
+    /// or [`Conflict::EpochMismatch`](crate::Conflict::EpochMismatch) unless
+    /// the catalog still names the source at the record's epoch (a new owner
+    /// always has a new epoch).
     fn enter_cutover(
         &self,
         graph: GraphId,
@@ -348,10 +348,10 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// [`Conflict::MigrationAborted`](crate::Conflict::MigrationAborted);
     /// [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch);
     /// [`Conflict::MigrationState`](crate::Conflict::MigrationState) unless
-    /// the record is in cutover with P; [`Conflict::GraphNotFound`](crate::Conflict::GraphNotFound),
-    /// [`Conflict::NotOwner`](crate::Conflict::NotOwner) or
-    /// [`Conflict::EpochMismatch`](crate::Conflict::EpochMismatch) unless the
-    /// catalog still names the source at the record's epoch.
+    /// the record is in cutover with P; [`Conflict::GraphNotFound`](crate::Conflict::GraphNotFound)
+    /// or [`Conflict::EpochMismatch`](crate::Conflict::EpochMismatch) unless
+    /// the catalog still names the source at the record's epoch (a new owner
+    /// always has a new epoch).
     fn commit_migration(
         &self,
         graph: GraphId,

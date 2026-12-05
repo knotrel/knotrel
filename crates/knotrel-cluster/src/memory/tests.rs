@@ -12,14 +12,7 @@ use crate::{CREATION_WINDOW_MS, CreationKey, CreationRequest, RequestDigest};
 
 /// Completes an in-memory operation, which is ready at once.
 fn ready<T>(future: impl Future<Output = T>) -> T {
-    let mut future = pin!(future);
-    match future
-        .as_mut()
-        .poll(&mut Context::from_waker(Waker::noop()))
-    {
-        Poll::Ready(value) => value,
-        Poll::Pending => panic!("in-memory operations complete at once"),
-    }
+    poll_once(future).expect("in-memory operations complete at once")
 }
 
 /// Polls a future once.
@@ -35,10 +28,8 @@ fn poll_once<T>(future: impl Future<Output = T>) -> Option<T> {
 }
 
 fn conflict_of<T: std::fmt::Debug>(result: ControlPlaneResult<T>) -> Conflict {
-    match result {
-        Err(ControlPlaneError::Conflict(conflict)) => conflict,
-        other => panic!("expected a conflict, got {other:?}"),
-    }
+    let error = result.expect_err("expected a conflict");
+    error.conflict().cloned().expect("expected a conflict")
 }
 
 fn node(id: &str) -> ClusterNodeId {
@@ -1503,4 +1494,22 @@ fn the_trait_is_usable_as_a_trait_object() {
     let plane = MemoryControlPlane::new();
     let cp: Box<dyn ControlPlane> = Box::new(plane.connect());
     assert_eq!(ready(cp.current_revision()).unwrap(), Revision::ZERO);
+}
+
+#[test]
+fn default_plane_shares_its_clock_and_compaction_only_moves_forward() {
+    let plane = MemoryControlPlane::default();
+    let clock = plane.clock();
+    plane.advance(Duration::from_millis(5));
+    assert_eq!(clock.now_ms(), plane.clock().now_ms());
+    let node = Node::join(&plane, "n1");
+    let revision = ready(node.cp.current_revision()).unwrap();
+    plane.compact(revision);
+    // Compacting again, or to an older revision, changes nothing.
+    plane.compact(revision);
+    plane.compact(Revision::ZERO);
+    assert!(matches!(
+        ready(node.cp.watch(WatchScope::All, Revision::ZERO)),
+        Err(ControlPlaneError::Compacted { compact_revision }) if compact_revision == revision
+    ));
 }

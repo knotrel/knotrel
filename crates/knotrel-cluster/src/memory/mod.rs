@@ -484,9 +484,11 @@ impl State {
             value: record,
             revision,
         };
-        if let Some(slot) = self.migrations.get_mut(&versioned.value.graph) {
-            slot.record = versioned.clone();
-        }
+        // Every caller changes a record it has just read.
+        self.migrations
+            .get_mut(&versioned.value.graph)
+            .expect("the migration record exists")
+            .record = versioned.clone();
         self.emit(revision, Change::Migration(versioned.clone()));
         versioned
     }
@@ -713,9 +715,8 @@ impl State {
             self.emit(revision, Change::MigrationRemoved(graph.clone()));
         }
         self.graphs.remove(graph);
-        if let Some(state) = self.tenants.get_mut(&tenant) {
-            state.graphs = state.graphs.saturating_sub(1);
-        }
+        let state = self.tenants.entry(tenant).or_default();
+        state.graphs = state.graphs.saturating_sub(1);
         self.emit(revision, Change::GraphRemoved(graph.clone()));
         Ok(())
     }
@@ -843,14 +844,11 @@ impl State {
     }
 
     /// The catalog still names the record's source at the record's epoch.
+    /// Every change of owner takes a new epoch, so a changed owner always
+    /// shows as a changed epoch.
     fn check_source_current(&self, record: &MigrationRecord) -> ControlPlaneResult<()> {
         let entry = self.entry(&record.graph)?;
-        if entry.value.owner != record.source {
-            return conflict(Conflict::NotOwner {
-                owner: entry.value.owner.clone(),
-            });
-        }
-        if entry.value.epoch != record.epoch {
+        if entry.value.epoch != record.epoch || entry.value.owner != record.source {
             return conflict(Conflict::EpochMismatch {
                 current: entry.value.epoch,
             });
