@@ -478,3 +478,33 @@ fn errors_name_their_cause() {
             .contains("unfinished")
     );
 }
+
+#[test]
+fn a_marker_that_cannot_be_read_refuses_the_directory() {
+    let dir = TestDir::new();
+    release_directory(&dir.0);
+    std::fs::write(
+        dir.0.join(MARKER_FILE),
+        encode_marker(&[(Format::Catalog, 2)]),
+    )
+    .unwrap();
+    for (op, expected) in [(Op::Open, IoOp::Open), (Op::Read, IoOp::Read)] {
+        let faults = FaultFs::default();
+        // The catalog store's own open reads nothing; the marker is the
+        // first file opened and read.
+        faults.arm(op, 0, ErrorKind::PermissionDenied, false);
+        assert_eq!(
+            prepare_with(&dir.0, allowed(), NEWER, Box::new(faults)),
+            Err(UpgradeError::Io {
+                op: expected,
+                kind: ErrorKind::PermissionDenied
+            })
+        );
+    }
+    // The same release then finishes the upgrade.
+    assert!(
+        prepare_with(&dir.0, UpgradeOptions::default(), NEWER, Box::new(RealFs))
+            .unwrap()
+            .resumed
+    );
+}

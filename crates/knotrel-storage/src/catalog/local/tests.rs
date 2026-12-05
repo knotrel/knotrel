@@ -526,3 +526,59 @@ fn store_errors_are_reported() {
         Err(CatalogError::Corrupt(CorruptKind::FieldTooLong))
     );
 }
+
+/// A graph that breaks a catalog invariant (here an engine token with a
+/// space) is corrupt, even when every field decodes.
+#[test]
+fn a_broken_invariant_is_corrupt() {
+    let mut catalog = Catalog::new();
+    catalog.create_graph(graph("ga", None), None, 0).unwrap();
+    assert_eq!(
+        decode_catalog(
+            &edited(&catalog, |b| replace(b, b"compact-bfs", b"compact bfs")),
+            10
+        ),
+        Err(CatalogError::Corrupt(CorruptKind::InvalidValue))
+    );
+}
+
+/// The clean-up that ends a format upgrade removes every older catalog file
+/// and reports a failure instead of ignoring it.
+#[test]
+fn removing_older_catalogs_reports_failures() {
+    let dir = TestDir::new();
+    let faults = FaultFs::default();
+    let store = LocalCatalogStore::open_with(
+        &dir.0,
+        LocalCatalogOptions::default(),
+        Box::new(faults.clone()),
+    )
+    .unwrap();
+    // No catalog yet: nothing to remove.
+    store.remove_older_catalogs().unwrap();
+    store.publish(&sample()).unwrap();
+    store.remove_older_catalogs().unwrap();
+    let leave_older =
+        || fs::copy(dir.0.join(catalog_name(1)), dir.0.join(catalog_name(0))).unwrap();
+
+    leave_older();
+    faults.arm(Op::Remove, 0, ErrorKind::PermissionDenied, false);
+    assert_eq!(
+        store.remove_older_catalogs(),
+        Err(CatalogError::Io {
+            op: IoOp::Remove,
+            kind: ErrorKind::PermissionDenied
+        })
+    );
+    faults.arm(Op::SyncDir, 0, ErrorKind::StorageFull, false);
+    assert_eq!(
+        store.remove_older_catalogs(),
+        Err(CatalogError::Io {
+            op: IoOp::SyncDir,
+            kind: ErrorKind::StorageFull
+        })
+    );
+    assert!(!dir.0.join(catalog_name(0)).exists());
+    store.remove_older_catalogs().unwrap();
+    assert_eq!(store.load().unwrap(), sample());
+}
