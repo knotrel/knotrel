@@ -518,13 +518,19 @@ async fn info_bodies_are_the_1_4_bodies() {
 #[test]
 fn the_documented_error_table_keeps_every_1_4_code_and_status() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let markdown = std::fs::read_to_string(root.join("docs/http-api.md")).unwrap();
+    // A Windows checkout may convert line endings.
+    let read = |path: &str| {
+        std::fs::read_to_string(root.join(path))
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+    let markdown = read("docs/http-api.md");
     let section = markdown
         .split("\n## Error codes\n")
         .nth(1)
         .and_then(|rest| rest.split("\n## ").next())
         .expect("the Error codes section");
-    let openapi = std::fs::read_to_string(root.join("docs/openapi.yaml")).unwrap();
+    let openapi = read("docs/openapi.yaml");
     let schema = openapi
         .split("\n    ErrorCode:\n")
         .nth(1)
