@@ -8,7 +8,8 @@ set -euo pipefail
 # outside the workspace, verifies license integrity, patches the server's
 # dependencies to the extracted core, runtime and storage, and validates
 # offline buildability (knotrel-storage has no dependencies and also builds on
-# its own).
+# its own). knotrel-cluster (cluster mode, unreleased) is packaged and
+# checked by `cargo package` too; no other crate depends on it yet.
 # Supports dynamic version detection from Cargo metadata or an explicit version argument.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -67,8 +68,9 @@ CORE_CRATE="target/package/knotrel-core-${VERSION}.crate"
 RUNTIME_CRATE="target/package/knotrel-runtime-${VERSION}.crate"
 SERVER_CRATE="target/package/knotrel-server-${VERSION}.crate"
 STORAGE_CRATE="target/package/knotrel-storage-${VERSION}.crate"
+CLUSTER_CRATE="target/package/knotrel-cluster-${VERSION}.crate"
 
-for crate_file in "$CORE_CRATE" "$RUNTIME_CRATE" "$SERVER_CRATE" "$STORAGE_CRATE"; do
+for crate_file in "$CORE_CRATE" "$RUNTIME_CRATE" "$SERVER_CRATE" "$STORAGE_CRATE" "$CLUSTER_CRATE"; do
     if [[ ! -f "$crate_file" ]]; then
         echo "ERROR: Expected $crate_file does not exist." >&2
         exit 1
@@ -77,8 +79,8 @@ done
 
 # Reject unexpected/stale crate files in target/package
 CRATE_COUNT="$(find target/package -maxdepth 1 -name '*.crate' | wc -l | tr -d ' ')"
-if [[ "$CRATE_COUNT" -ne 4 ]]; then
-    echo "ERROR: Unexpected number of .crate archives in target/package (expected 4, found $CRATE_COUNT)." >&2
+if [[ "$CRATE_COUNT" -ne 5 ]]; then
+    echo "ERROR: Unexpected number of .crate archives in target/package (expected 5, found $CRATE_COUNT)." >&2
     exit 1
 fi
 
