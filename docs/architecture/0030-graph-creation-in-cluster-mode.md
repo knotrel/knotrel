@@ -31,7 +31,9 @@ should own the graph, and nodes do not forward requests
 2. **201 only after the owner confirms.** The chosen owner claims the graph
    at epoch 1 ([ADR 0026](0026-ownership-epochs-and-fencing.md)), publishes
    its local record (a durable graph's empty log included) and marks the
-   entry `active`. The receiving node answers 201 once it sees that mark.
+   entry `active`, in a transaction that requires the entry to be still
+   `loading`. A creation deleted meanwhile is therefore never finished. The
+   receiving node answers 201 once it sees that mark.
 3. **When the owner does not confirm within the request timeout, the
    outcome is unknown.** A retry with the same `Idempotency-Key` returns the
    same graph. An owner finishes its pending creations when it restarts. An

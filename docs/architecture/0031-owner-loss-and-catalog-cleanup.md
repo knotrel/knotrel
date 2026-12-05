@@ -28,24 +28,29 @@ entries must not outlive what they describe.
    Knotrel cannot fence another host (ADR 0021 decision 5), so this check is
    the operator's responsibility. The adopting node claims as in
    [ADR 0026](0026-ownership-epochs-and-fencing.md) decision 3, except that
-   the same transaction makes it the owner. It requires one more condition:
-   the newest epoch recorded in the adopted data must be the catalog epoch,
-   or one more for a claim the catalog never recorded. A
-   quarantined copy is never adopted. Any older copy fails this check,
-   because every claim increments the epoch.
+   the same transaction makes it the owner. Knotrel checks that the adopted
+   data was recorded by the catalog's owner node (not a migration copy, not
+   a quarantined copy), and that its newest recorded epoch is the catalog
+   epoch, or one more for a claim the catalog never recorded. These checks
+   reject any copy made under an earlier claim, because every claim
+   increments the epoch. They cannot tell apart two states taken under the
+   same claim. That the files are the owner's final state, taken after the
+   process stopped and not from an earlier snapshot of the volume, is the
+   operator's responsibility, like the stop itself.
 3. **A backup restores into a new identity.** That is the default restore of
    ADR 0021. Writes after the backup are not in it, so it gets a new
    `GraphId`. In cluster mode, a restore that keeps the identity of a graph
    still in the catalog is refused with the existing 409 `graph_id_taken`.
 4. **Any node can delete what no owner can.** With `graph-admin` on the
    tenant, `DELETE /v1/graphs/{graph_id}` on any node removes from the
-   catalog a graph whose owner is lost, or a creation never confirmed
-   ([ADR 0030](0030-graph-creation-in-cluster-mode.md)). A returning owner
+   catalog a graph whose owner is lost, including a creation that owner
+   never confirmed ([ADR 0030](0030-graph-creation-in-cluster-mode.md)). A returning owner
    that finds its graph deleted removes its files instead of quarantining
    them. A forced drain deletes, in the catalog, the graphs it gives up.
 5. **Graphs whose content does not survive a restart keep their 1.4
    lifetime.** A `standalone` graph's entry is removed when its owner
-   restarts or loses its lease, as its content is lost then in 1.4 too. A
+   restarts, as its content is lost then in 1.4 too. A lease lost and
+   claimed again within the same process keeps the graph and its content. A
    `source_managed` graph without persistence keeps its entry, comes back
    uninitialized on its owner as in 1.4, and can be deleted like any other
    graph whose owner is lost.

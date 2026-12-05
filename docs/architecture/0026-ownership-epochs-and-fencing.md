@@ -39,15 +39,17 @@ pause, disks stall and networks partition.
    etcd's access rules let a node create and delete only its own claims and
    registration. Every message between nodes about a graph carries the
    epoch, and a message with an older epoch is refused.
-3. **Claiming.** A node claims epoch e + 1 in a transaction that requires:
+3. **Claiming.** A node claims epoch e + 1 in a transaction that sets the
+   catalog epoch to e + 1 and requires:
    - the catalog to name it as owner;
    - the catalog epoch to be e;
    - no claim to remain for the graph;
    - no migration of the graph to be in cutover.
 
-   Before the transaction, the node records in its data directory the epoch
-   it is about to claim. It serves only once that record and the catalog
-   agree. The old claim is gone only after a release by its owner, which
+   Before the transaction, the node records the epoch it is about to claim,
+   with its own node ID, in its data directory. A graph without persistence
+   keeps that record in memory, because it never moves and is never adopted.
+   The node serves only once that record and the catalog agree. The old claim is gone only after a release by its owner, which
    stops serving first, or after the expiry of that owner's node lease.
    Expiry is decided by etcd's clock, and the old owner's local deadline
    (decision 4) ended earlier, by the drift margin.
@@ -66,14 +68,15 @@ pause, disks stall and networks partition.
    unknown outcome of [ADR 0027](0027-owner-routing-and-no-effect-answers.md),
    and the change stays in the owner's state. A node past its deadline
    answers the routes of every created graph as described in ADR 0027,
-   until it claims again.
+   until its deadline is valid again: after a renewal while its lease is
+   alive, or after claiming again (decision 5) once the lease expired.
 5. **After a restart, a long pause or a partition**, a node whose lease
    expired holds no claim any more. It creates a new lease, resolves any
    migration record of each graph
    ([ADR 0028](0028-planned-migration-and-bounded-cutover.md)), then claims
    again as in decision 3. If the catalog names another owner, or an epoch
-   that its data directory has not recorded, the node **quarantines** its
-   copy. The files are kept for the operator, never served, never adopted
+   that is neither its newest recorded epoch nor one less (a claim recorded
+   locally whose transaction failed), the node **quarantines** its copy. The files are kept for the operator, never served, never adopted
    ([ADR 0031](0031-owner-loss-and-catalog-cleanup.md)), and reported. A
    node whose lease did not expire keeps its claims and resumes after a
    successful renewal.

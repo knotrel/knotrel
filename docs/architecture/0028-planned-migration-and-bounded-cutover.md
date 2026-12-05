@@ -32,7 +32,9 @@ control plane, must never leave two owners or lose a confirmed write.
    crash.
 2. **Copy while the source serves.** For a durable graph, the destination
    copies the newest published checkpoint, then streams the later log
-   records. The checkpoint carries the idempotency window (ADR 0019
+   records. The copy is marked as a migration copy until the destination
+   claims it, and a migration copy is never adopted
+   ([ADR 0031](0031-owner-loss-and-catalog-cleanup.md)). The checkpoint carries the idempotency window (ADR 0019
    decision 7), and the log carries the later keys. The source holds back
    truncation of the segments still being streamed. That hold is not
    persisted, so a source restart during the copy aborts the move, and a
@@ -74,7 +76,8 @@ control plane, must never leave two owners or lose a confirmed write.
    keep being served while the source holds its claim. Once the bound has
    passed, any node, the source included, may try to abort:
    - **The abort succeeds.** The source, which is the confirmed owner,
-     resumes writes under epoch e. Clients retrying are served by it.
+     resumes writes under epoch e. Clients retrying are served by it. The
+     destination deletes its copy.
    - **The commit already succeeded.** The move completes.
    - **The outcome is uncertain**, for example because the control plane is
      unreachable. Writes stay suspended, and clients keep receiving 503
@@ -84,7 +87,8 @@ control plane, must never leave two owners or lose a confirmed write.
    extends it, and the expiry never assigns the graph to another node by
    itself.
 6. **Crashes.** A source or destination crash before the commit leads to an
-   abort. The source recovers from its own log, which holds everything up to
+   abort, and the destination deletes its copy, or the operator does if the
+   destination does not return. The source recovers from its own log, which holds everything up to
    P, and beyond it after the abort. After the commit, the destination is the owner and recovers
    from its own log. The source's copy is quarantined
    ([ADR 0026](0026-ownership-epochs-and-fencing.md) decision 5), then

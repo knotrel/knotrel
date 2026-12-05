@@ -1930,8 +1930,8 @@ without persistence stay on their node.
 
 | Code | Status | When | Applied? | What the client does |
 | --- | --- | --- | --- | --- |
-| `graph_not_owned` | 421 | The cluster catalog, as this node reads it, names another owner | **No**, guaranteed | Send the same request, writes included, to `owner.url`. Follow at most three hints, and stop on a hint that names the node that gave it, or an epoch not higher than the previous one |
-| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and imports, events and gaps of a `source_managed` graph (feeder sessions and heartbeats are still served). Also `replace` and same-identity restores while a move is open, and the new owner's answer until it takes over | **No**, guaranteed | Retry after `Retry-After`. The next answer may be 421 with the new owner |
+| `graph_not_owned` | 421 | The cluster catalog, as this node reads it, names another owner | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Send the same request, writes included, to `owner.url`. Follow at most three hints, and stop on a hint that names the node that gave it, or the same node as the previous hint with an epoch not higher than that hint's |
+| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and imports, events and gaps of a `source_managed` graph (feeder sessions and heartbeats are still served). Also `replace` while a move is open, and the new owner's answer until it takes over | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Retry after `Retry-After`. The next answer may be 421 with the new owner |
 | `graph_owner_unavailable` | 503 | This node cannot answer for the graph: its owner is lost, or this node has lost its lease or cannot reach the cluster catalog | **No**, not by this node. An earlier attempt sent to another node keeps an unknown outcome | Retry later, on this or another node |
 | `commit_unconfirmed` | 503 | The owner lost its lease after applying the change (after the log sync, for a durable graph) and before the answer | **Unknown**: the write may be committed | As after a timeout. For a durable graph, retry with the same `Idempotency-Key` on the current owner: the original outcome is returned, and the write applies at most once |
 
@@ -1943,8 +1943,9 @@ A 421 body adds an `owner` object to the usual error body:
 ```
 
 `url` is the client endpoint the owner's operator configured, never a value
-taken from a request. The epoch is a decimal string, and it grows each time
-a node takes the graph over.
+taken from a request. The epoch is a decimal string. It grows with every
+claim of the graph, and a hint may repeat it when it names the destination of
+a move that has not yet taken over.
 
 **Timeouts and lost connections** keep the 1.4 rule: the outcome is unknown,
 and only a durable graph with an `Idempotency-Key` makes a retry safe. The
@@ -1964,7 +1965,8 @@ one. A restore that keeps the identity of a graph still in the cluster
 catalog answers 409 `graph_id_taken`. A graph whose owner is lost comes back
 only on a node given that owner's data, or it can be deleted from any node
 ([ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)). A
-`standalone` graph is gone when its owner restarts, as in 1.4.
+`standalone` graph is gone when its owner restarts, as in 1.4, and it keeps
+its content through a brief loss of contact with the cluster catalog.
 
 **Quotas.** `KNOTREL_TENANT_MAX_GRAPHS` and `KNOTREL_MAX_GRAPHS` keep
 counting each node's graphs. A cluster-wide tenant quota is a separate

@@ -64,14 +64,13 @@ for each answer, whether resending the request is safe.
      in [ADR 0031](0031-owner-loss-and-catalog-cleanup.md). A deletion
      during a move aborts the move first.
    - **Only the owner** serves the data, feeder, snapshot and backup routes
-     of a created graph. While a move of the graph is open, `replace` and
-     same-identity restores answer 503 `graph_moving`, and nothing is
-     applied.
+     of a created graph. While a move of the graph is open, `replace`
+     answers 503 `graph_moving`, and nothing is applied.
    - The default graph's routes never give the answers of decisions 4
      and 5.
-7. **Clients follow at most three hints.** They stop when a hint names the
-   node that gave it or an epoch not higher than the previous hint's, and
-   retry later.
+7. **Clients follow at most three hints.** They stop, and retry later,
+   when a hint names the node that gave it, or names the same node as the
+   previous hint with an epoch not higher than that hint's.
 
 Codes, bodies and headers are in the
 [API contract](../http-api.md#cluster-mode-planned-for-15), marked planned.
