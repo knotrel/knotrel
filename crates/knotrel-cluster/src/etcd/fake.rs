@@ -56,10 +56,12 @@ pub(super) async fn serve(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 
     let port = listener.local_addr().unwrap().port();
     let handler = Arc::new(handler);
     tokio::spawn(async move {
-        while let Ok((tcp, _)) = listener.accept().await {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
             let acceptor = acceptor.clone();
             let handler = Arc::clone(&handler);
             tokio::spawn(async move {
+                // A client that gives up during the handshake ends here.
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
                 };
@@ -72,10 +74,7 @@ pub(super) async fn serve(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 
                             b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{}".to_vec(),
                             true,
                         ),
-                        Reply::Hang => {
-                            std::future::pending::<()>().await;
-                            return;
-                        }
+                        Reply::Hang => std::future::pending().await,
                         Reply::Chunks(chunks) => {
                             let mut bytes =
                                 b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
@@ -108,9 +107,20 @@ fn answer(status: u16, body: &str) -> Vec<u8> {
 async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> Option<(String, String)> {
     let mut data = Vec::new();
     let mut buffer = [0_u8; 4096];
-    let head_end = loop {
+    loop {
         if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
-            break end + 4;
+            let head_end = end + 4;
+            let head = String::from_utf8_lossy(&data[..head_end]).to_lowercase();
+            let length: usize = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(0);
+            if data.len() >= head_end + length {
+                let path = head.split_whitespace().nth(1)?.to_owned();
+                let body = String::from_utf8_lossy(&data[head_end..head_end + length]);
+                return Some((path, body.into_owned()));
+            }
         }
         let read = stream
             .read(&mut buffer)
@@ -118,22 +128,5 @@ async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> Option<(Strin
             .ok()
             .filter(|read| *read > 0)?;
         data.extend_from_slice(&buffer[..read]);
-    };
-    let head = String::from_utf8_lossy(&data[..head_end]).to_lowercase();
-    let path = head.split_whitespace().nth(1)?.to_owned();
-    let length: usize = head
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length:"))
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    while data.len() < head_end + length {
-        let read = stream
-            .read(&mut buffer)
-            .await
-            .ok()
-            .filter(|read| *read > 0)?;
-        data.extend_from_slice(&buffer[..read]);
     }
-    let body = String::from_utf8_lossy(&data[head_end..head_end + length]).into_owned();
-    Some((path, body))
 }

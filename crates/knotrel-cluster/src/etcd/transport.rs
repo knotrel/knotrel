@@ -21,7 +21,7 @@ use crate::error::ControlPlaneError;
 const MAX_IDLE: usize = 4;
 
 /// Why a request failed, by whether it may have reached etcd.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
     /// No byte of the request was sent: nothing changed.
     NotSent(String),
@@ -430,12 +430,13 @@ mod tests {
         let failure = status_failure(&plain, 404);
         assert!(failure.is_lease_not_found());
         let streamed = serde_json::json!({"error": {"grpc_code": 14, "message": "no leader"}});
-        match status_failure(&streamed, 200) {
-            Failure::Status { code, message } => {
-                assert_eq!((code, message.as_str()), (14, "no leader"))
+        assert_eq!(
+            status_failure(&streamed, 200),
+            Failure::Status {
+                code: 14,
+                message: "no leader".into()
             }
-            other => panic!("{other:?}"),
-        }
+        );
     }
 
     #[test]
@@ -546,16 +547,16 @@ mod tests {
         // The connection went back to the pool and is reused.
         assert_eq!(client.post("/ok", b"2".to_vec()).await.unwrap()["echo"], 2);
 
-        let status = |failure| match failure {
-            Failure::Status { code, message } => (code, message),
-            other => panic!("{other:?}"),
+        let status = |code, message: &str| Failure::Status {
+            code,
+            message: message.into(),
         };
         let refused = client.post("/refused", b"{}".to_vec()).await.unwrap_err();
-        assert_eq!(status(refused), (9, "no".to_owned()));
+        assert_eq!(refused, status(9, "no"));
         let bare = client.post("/bare", b"{}".to_vec()).await.unwrap_err();
-        assert_eq!(status(bare), (0, "etcd answered HTTP 500".to_owned()));
+        assert_eq!(bare, status(0, "etcd answered HTTP 500"));
         let error = client.post("/error", b"{}".to_vec()).await.unwrap_err();
-        assert_eq!(status(error), (14, "lost".to_owned()));
+        assert_eq!(error, status(14, "lost"));
         for path in ["/garbled", "/truncated", "/closed"] {
             let failure = client.post(path, b"{}".to_vec()).await.unwrap_err();
             assert!(matches!(failure, Failure::Sent(_)), "{path}: {failure:?}");
@@ -607,7 +608,8 @@ mod tests {
             listener.local_addr().unwrap().port()
         );
         tokio::spawn(async move {
-            while let Ok((mut tcp, _)) = listener.accept().await {
+            loop {
+                let (mut tcp, _) = listener.accept().await.unwrap();
                 use tokio::io::AsyncWriteExt as _;
                 let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             }
