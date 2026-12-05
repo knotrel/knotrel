@@ -2987,6 +2987,191 @@ experimental knotrel_runtime::WriteError::Unavailable
 # knotrel-storage durable storage contracts (Experimental, first published with 1.4.0, #158)
 internal     impl !core::marker::Freeze for knotrel_storage::catalog::LocalCatalogStore
 internal     impl !core::marker::Freeze for knotrel_storage::catalog::MemoryCatalogStore
+experimental knotrel_storage::formats::Format::MigrationMark
+experimental knotrel_storage::transfer
+experimental knotrel_storage::transfer::CopyMark
+experimental impl core::clone::Clone for knotrel_storage::transfer::CopyMark
+experimental impl core::cmp::Eq for knotrel_storage::transfer::CopyMark
+experimental impl core::cmp::PartialEq for knotrel_storage::transfer::CopyMark
+experimental impl core::fmt::Debug for knotrel_storage::transfer::CopyMark
+experimental impl core::hash::Hash for knotrel_storage::transfer::CopyMark
+internal     impl core::marker::Freeze for knotrel_storage::transfer::CopyMark
+experimental impl core::marker::Send for knotrel_storage::transfer::CopyMark
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyMark
+experimental impl core::marker::Sync for knotrel_storage::transfer::CopyMark
+experimental impl core::marker::Unpin for knotrel_storage::transfer::CopyMark
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyMark
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyMark
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyMark
+experimental knotrel_storage::transfer::CopyMark::graph_id
+experimental knotrel_storage::transfer::CopyMark::migration_id
+experimental knotrel_storage::transfer::CopyMark::state
+experimental knotrel_storage::transfer::CopyOptions
+experimental impl core::clone::Clone for knotrel_storage::transfer::CopyOptions
+internal     impl core::clone::TrivialClone for knotrel_storage::transfer::CopyOptions
+experimental impl core::cmp::Eq for knotrel_storage::transfer::CopyOptions
+experimental impl core::cmp::PartialEq for knotrel_storage::transfer::CopyOptions
+experimental impl core::default::Default for knotrel_storage::transfer::CopyOptions
+experimental impl core::fmt::Debug for knotrel_storage::transfer::CopyOptions
+experimental impl core::marker::Copy for knotrel_storage::transfer::CopyOptions
+internal     impl core::marker::Freeze for knotrel_storage::transfer::CopyOptions
+experimental impl core::marker::Send for knotrel_storage::transfer::CopyOptions
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyOptions
+experimental impl core::marker::Sync for knotrel_storage::transfer::CopyOptions
+experimental impl core::marker::Unpin for knotrel_storage::transfer::CopyOptions
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyOptions
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyOptions
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyOptions
+experimental knotrel_storage::transfer::CopyOptions::limits
+experimental knotrel_storage::transfer::CopyOptions::log
+experimental knotrel_storage::transfer::CopyReport
+experimental impl core::clone::Clone for knotrel_storage::transfer::CopyReport
+experimental impl core::cmp::Eq for knotrel_storage::transfer::CopyReport
+experimental impl core::cmp::PartialEq for knotrel_storage::transfer::CopyReport
+experimental impl core::fmt::Debug for knotrel_storage::transfer::CopyReport
+internal     impl core::marker::Freeze for knotrel_storage::transfer::CopyReport
+experimental impl core::marker::Send for knotrel_storage::transfer::CopyReport
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyReport
+experimental impl core::marker::Sync for knotrel_storage::transfer::CopyReport
+experimental impl core::marker::Unpin for knotrel_storage::transfer::CopyReport
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyReport
+experimental knotrel_storage::transfer::CopyReport::checkpoint_position
+experimental knotrel_storage::transfer::CopyReport::final_position
+experimental knotrel_storage::transfer::CopyReport::graph_id
+experimental knotrel_storage::transfer::CopyReport::records
+experimental knotrel_storage::transfer::CopyReport::window_keys
+experimental knotrel_storage::transfer::CopyState
+experimental impl core::clone::Clone for knotrel_storage::transfer::CopyState
+internal     impl core::clone::TrivialClone for knotrel_storage::transfer::CopyState
+experimental impl core::cmp::Eq for knotrel_storage::transfer::CopyState
+experimental impl core::cmp::PartialEq for knotrel_storage::transfer::CopyState
+experimental impl core::fmt::Debug for knotrel_storage::transfer::CopyState
+experimental impl core::hash::Hash for knotrel_storage::transfer::CopyState
+experimental impl core::marker::Copy for knotrel_storage::transfer::CopyState
+internal     impl core::marker::Freeze for knotrel_storage::transfer::CopyState
+experimental impl core::marker::Send for knotrel_storage::transfer::CopyState
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyState
+experimental impl core::marker::Sync for knotrel_storage::transfer::CopyState
+experimental impl core::marker::Unpin for knotrel_storage::transfer::CopyState
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyState
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyState
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyState
+experimental knotrel_storage::transfer::CopyState::Published
+experimental knotrel_storage::transfer::CopyState::Published::checkpoint
+experimental knotrel_storage::transfer::CopyState::Published::final_position
+experimental knotrel_storage::transfer::CopyState::Receiving
+experimental knotrel_storage::transfer::MAX_MIGRATION_ID_BYTES
+experimental knotrel_storage::transfer::MIGRATION_MARK_FILE
+experimental knotrel_storage::transfer::MIGRATION_MARK_FORMAT_VERSION
+experimental knotrel_storage::transfer::MigrationCopy
+internal     impl !core::marker::Freeze for knotrel_storage::transfer::MigrationCopy
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::MigrationCopy
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::MigrationCopy
+experimental impl core::fmt::Debug for knotrel_storage::transfer::MigrationCopy
+experimental impl core::marker::Send for knotrel_storage::transfer::MigrationCopy
+experimental impl core::marker::Sync for knotrel_storage::transfer::MigrationCopy
+experimental impl core::marker::Unpin for knotrel_storage::transfer::MigrationCopy
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::MigrationCopy
+experimental knotrel_storage::transfer::MigrationCopy::checkpoint_position
+experimental knotrel_storage::transfer::MigrationCopy::create
+experimental knotrel_storage::transfer::MigrationCopy::delete
+experimental knotrel_storage::transfer::MigrationCopy::dir
+experimental knotrel_storage::transfer::MigrationCopy::mark
+experimental knotrel_storage::transfer::MigrationCopy::publish
+experimental knotrel_storage::transfer::MigrationCopy::receive_checkpoint
+experimental knotrel_storage::transfer::MigrationCopy::receive_records
+experimental knotrel_storage::transfer::MigrationCopy::received_position
+experimental knotrel_storage::transfer::RecordChunk
+experimental impl core::clone::Clone for knotrel_storage::transfer::RecordChunk
+internal     impl core::clone::TrivialClone for knotrel_storage::transfer::RecordChunk
+experimental impl core::cmp::Eq for knotrel_storage::transfer::RecordChunk
+experimental impl core::cmp::PartialEq for knotrel_storage::transfer::RecordChunk
+experimental impl core::fmt::Debug for knotrel_storage::transfer::RecordChunk
+experimental impl core::marker::Copy for knotrel_storage::transfer::RecordChunk
+internal     impl core::marker::Freeze for knotrel_storage::transfer::RecordChunk
+experimental impl core::marker::Send for knotrel_storage::transfer::RecordChunk
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::transfer::RecordChunk
+experimental impl core::marker::Sync for knotrel_storage::transfer::RecordChunk
+experimental impl core::marker::Unpin for knotrel_storage::transfer::RecordChunk
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::RecordChunk
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::RecordChunk
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::RecordChunk
+experimental knotrel_storage::transfer::RecordChunk::bytes
+experimental knotrel_storage::transfer::RecordChunk::from
+experimental knotrel_storage::transfer::RecordChunk::records
+experimental knotrel_storage::transfer::RecordChunk::to
+experimental knotrel_storage::transfer::SNAPSHOTS_DIR
+experimental knotrel_storage::transfer::TransferError
+experimental impl core::clone::Clone for knotrel_storage::transfer::TransferError
+experimental impl core::cmp::Eq for knotrel_storage::transfer::TransferError
+experimental impl core::cmp::PartialEq for knotrel_storage::transfer::TransferError
+experimental impl core::convert::From<knotrel_storage::StoreError> for knotrel_storage::transfer::TransferError
+experimental impl core::convert::From<knotrel_storage::wal::WalError> for knotrel_storage::transfer::TransferError
+experimental impl core::error::Error for knotrel_storage::transfer::TransferError
+experimental impl core::fmt::Debug for knotrel_storage::transfer::TransferError
+experimental impl core::fmt::Display for knotrel_storage::transfer::TransferError
+internal     impl core::marker::Freeze for knotrel_storage::transfer::TransferError
+experimental impl core::marker::Send for knotrel_storage::transfer::TransferError
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::transfer::TransferError
+experimental impl core::marker::Sync for knotrel_storage::transfer::TransferError
+experimental impl core::marker::Unpin for knotrel_storage::transfer::TransferError
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::TransferError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::TransferError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::TransferError
+experimental knotrel_storage::transfer::TransferError::AlreadyExists
+experimental knotrel_storage::transfer::TransferError::CorruptMark
+experimental knotrel_storage::transfer::TransferError::CorruptMark::0
+experimental knotrel_storage::transfer::TransferError::FinalPosition
+experimental knotrel_storage::transfer::TransferError::FinalPosition::expected
+experimental knotrel_storage::transfer::TransferError::FinalPosition::reached
+experimental knotrel_storage::transfer::TransferError::Gap
+experimental knotrel_storage::transfer::TransferError::Gap::available
+experimental knotrel_storage::transfer::TransferError::Gap::requested
+experimental knotrel_storage::transfer::TransferError::GraphMismatch
+experimental knotrel_storage::transfer::TransferError::GraphMismatch::expected
+experimental knotrel_storage::transfer::TransferError::GraphMismatch::found
+experimental knotrel_storage::transfer::TransferError::InvalidId
+experimental knotrel_storage::transfer::TransferError::InvalidState
+experimental knotrel_storage::transfer::TransferError::InvalidState::0
+experimental knotrel_storage::transfer::TransferError::Io
+experimental knotrel_storage::transfer::TransferError::Io::kind
+experimental knotrel_storage::transfer::TransferError::Io::op
+experimental knotrel_storage::transfer::TransferError::Log
+experimental knotrel_storage::transfer::TransferError::Log::0
+experimental knotrel_storage::transfer::TransferError::NoCheckpoint
+experimental knotrel_storage::transfer::TransferError::NotAMigrationCopy
+experimental knotrel_storage::transfer::TransferError::Overlap
+experimental knotrel_storage::transfer::TransferError::Overlap::expected
+experimental knotrel_storage::transfer::TransferError::Overlap::found
+experimental knotrel_storage::transfer::TransferError::Store
+experimental knotrel_storage::transfer::TransferError::Store::0
+experimental knotrel_storage::transfer::TransferError::UnsupportedMarkVersion
+experimental knotrel_storage::transfer::TransferError::UnsupportedMarkVersion::found
+experimental knotrel_storage::transfer::TransferSource
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::TransferSource
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::TransferSource
+experimental impl core::fmt::Debug for knotrel_storage::transfer::TransferSource
+internal     impl core::marker::Freeze for knotrel_storage::transfer::TransferSource
+experimental impl core::marker::Send for knotrel_storage::transfer::TransferSource
+experimental impl core::marker::Sync for knotrel_storage::transfer::TransferSource
+experimental impl core::marker::Unpin for knotrel_storage::transfer::TransferSource
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::transfer::TransferSource
+experimental impl core::ops::drop::Drop for knotrel_storage::transfer::TransferSource
+experimental knotrel_storage::transfer::TransferSource::advance_hold
+experimental knotrel_storage::transfer::TransferSource::checkpoint
+experimental knotrel_storage::transfer::TransferSource::durable_position
+experimental knotrel_storage::transfer::TransferSource::graph_id
+experimental knotrel_storage::transfer::TransferSource::held_from
+experimental knotrel_storage::transfer::TransferSource::open
+experimental knotrel_storage::transfer::TransferSource::write_checkpoint
+experimental knotrel_storage::transfer::TransferSource::write_records
+experimental knotrel_storage::transfer::WAL_DIR
+experimental knotrel_storage::transfer::claim_migration_copy
+experimental knotrel_storage::transfer::delete_migration_copy
+experimental knotrel_storage::transfer::read_copy_mark
+experimental knotrel_storage::transfer::verify_migration_copy
 internal     impl !core::marker::Freeze for knotrel_storage::wal::LocalLogStore
 internal     impl !core::marker::Freeze for knotrel_storage::wal::MemoryLogStore
 experimental impl core::clone::Clone for knotrel_storage::catalog::Catalog
