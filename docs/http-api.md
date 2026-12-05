@@ -1899,7 +1899,7 @@ writes acknowledged after it are lost.
 
 **Planned, not implemented.** Designed in
 [ADR 0024](architecture/0024-whole-graph-distribution.md) to
-[ADR 0029](architecture/0029-migration-transport-trust-boundary.md) and
+[ADR 0032](architecture/0032-cluster-code-in-the-published-binary.md) and
 tracked on [#161](https://github.com/knotrel/knotrel/issues/161). Everything
 in this section will be Experimental. Names may change before the release,
 and routes, headers and errors will enter [openapi.yaml](openapi.yaml) with
@@ -1930,10 +1930,10 @@ without persistence stay on their node.
 
 | Code | Status | When | Applied? | What the client does |
 | --- | --- | --- | --- | --- |
-| `graph_not_owned` | 421 | Another node owns the graph, or this node no longer holds it | **No**, guaranteed | Send the same request, writes included, to `owner.url`. Follow at most three hints, and stop on a hint that names the node that gave it, or an epoch not higher than the previous one |
-| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and feeder requests of a `source_managed` graph | **No**, guaranteed | Retry after `Retry-After`. The next answer may be 421 with the new owner |
-| `graph_owner_unavailable` | 503 | The graph's owner is lost and nobody owns it yet | **No**, not by this node. An earlier attempt sent to the lost owner keeps an unknown outcome | Retry later |
-| `commit_unconfirmed` | 503 | The owner lost its lease between the log sync and the answer | **Unknown**: the write may be committed | As after a timeout. For a durable graph, retry with the same `Idempotency-Key` on the current owner: the original outcome is returned, and the write applies at most once |
+| `graph_not_owned` | 421 | The cluster catalog, as this node reads it, names another owner | **No**, guaranteed | Send the same request, writes included, to `owner.url`. Follow at most three hints, and stop on a hint that names the node that gave it, or an epoch not higher than the previous one |
+| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and imports, events and gaps of a `source_managed` graph (feeder sessions and heartbeats are still served). Also `replace` and same-identity restores while a move is open, and the new owner's answer until it takes over | **No**, guaranteed | Retry after `Retry-After`. The next answer may be 421 with the new owner |
+| `graph_owner_unavailable` | 503 | This node cannot answer for the graph: its owner is lost, or this node has lost its lease or cannot reach the cluster catalog | **No**, not by this node. An earlier attempt sent to another node keeps an unknown outcome | Retry later, on this or another node |
+| `commit_unconfirmed` | 503 | The owner lost its lease after applying the change (after the log sync, for a durable graph) and before the answer | **Unknown**: the write may be committed | As after a timeout. For a durable graph, retry with the same `Idempotency-Key` on the current owner: the original outcome is returned, and the write applies at most once |
 
 A 421 body adds an `owner` object to the usual error body:
 
@@ -1942,9 +1942,9 @@ A 421 body adds an `owner` object to the usual error body:
  "owner":{"node":"n2","url":"https://n2.example:8080","epoch":"7"}}
 ```
 
-`owner` is `null` while the graph has no owner. `url` is the client endpoint
-the owner's operator configured, never a value taken from a request. The
-epoch is a decimal string.
+`url` is the client endpoint the owner's operator configured, never a value
+taken from a request. The epoch is a decimal string, and it grows each time
+a node takes the graph over.
 
 **Timeouts and lost connections** keep the 1.4 rule: the outcome is unknown,
 and only a durable graph with an `Idempotency-Key` makes a retry safe. The
@@ -1954,6 +1954,21 @@ idempotency window moves with the graph.
 `stale_instance_id` from the new one. It opens a session, resumes after
 `applied_source_position` and sends a barrier, as after a restart.
 `generation`, `state_version` and `applied_source_position` are preserved.
+Until the barrier, the graph's sync status is not `ready`, as for a restored
+snapshot. A `source_managed` graph that is uninitialized or desynchronized
+cannot move.
+
+**Backups and owner loss.** Backup directories are per node: after a move,
+`GET /v1/backups` on the new owner does not list backups taken on the old
+one. A restore that keeps the identity of a graph still in the cluster
+catalog answers 409 `graph_id_taken`. A graph whose owner is lost comes back
+only on a node given that owner's data, or it can be deleted from any node
+([ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)). A
+`standalone` graph is gone when its owner restarts, as in 1.4.
+
+**Quotas.** `KNOTREL_TENANT_MAX_GRAPHS` and `KNOTREL_MAX_GRAPHS` keep
+counting each node's graphs. A cluster-wide tenant quota is a separate
+cluster setting.
 
 **Planned settings.**
 

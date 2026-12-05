@@ -11,7 +11,8 @@ Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (fencing),
 [ADR 0028](0028-planned-migration-and-bounded-cutover.md) (migration),
 [ADR 0017](0017-authentication-and-trust-boundary.md) (trust boundary),
-[ADR 0019](0019-durable-writes.md) (idempotency).
+[ADR 0019](0019-durable-writes.md) (idempotency),
+[ADR 0031](0031-owner-loss-and-catalog-cleanup.md) (cleanup).
 
 ## Context
 
@@ -36,16 +37,19 @@ for each answer, whether resending the request is safe.
    from a request, and it is never the internal migration listener.
 4. **Answers that guarantee no effect.** These answers are given only when
    the request was refused before admission, or under the write lock before
-   the batch was applied:
-   - 421 `graph_not_owned`, with the hint, when another node owns the
-     graph or this node no longer holds the claim (Q4);
-   - 503 `graph_moving`, with `Retry-After`, during a planned cutover;
-   - 503 `graph_owner_unavailable` when the graph's owner is lost. This
-     node applied nothing. An earlier attempt sent to the lost owner keeps
-     an unknown outcome.
+   anything was applied:
+   - 421 `graph_not_owned`, with the hint, when the node can read the
+     catalog and it names another owner (Q4);
+   - 503 `graph_moving`, with `Retry-After`, during a planned cutover, and
+     on the destination between the commit of a move and its claim;
+   - 503 `graph_owner_unavailable` when this node cannot answer for the
+     graph: the owner is lost, or this node is past its lease deadline or
+     cannot reach the control plane. This node applied nothing. An earlier
+     attempt sent to another node keeps an unknown outcome.
 5. **When a commit may have happened, the outcome stays unknown, as in
-   1.4.** The answer is a distinct 503 `commit_unconfirmed`: the owner lost
-   its lease after the sync and before the answer. It is never one of the
+   1.4.** The answer is a distinct 503 `commit_unconfirmed`: the owner's
+   lease deadline passed after a change was applied (synced, for a durable
+   graph) and before the answer. It is never one of the
    answers above, and the graph does not fail. As for a timeout, a client of
    a durable graph retries with the same `Idempotency-Key` on the current
    owner. The idempotency window moves with the graph, so the retry returns
@@ -54,10 +58,15 @@ for each answer, whether resending the request is safe.
 6. **Which routes answer where.**
    - **Any node** serves the resource routes from the control-plane catalog:
      `GET /v1/graphs`, `GET`, `PATCH` and `DELETE /v1/graphs/{graph_id}`.
-     Listing is cluster-wide within the tenant, a record update is a
-     transaction on the catalog, and a deletion is completed by the owner.
+     Listing is cluster-wide within the tenant, and a record update is a
+     transaction on the catalog. A deletion is marked in the catalog and
+     completed by the owner. A graph that no owner can delete is removed as
+     in [ADR 0031](0031-owner-loss-and-catalog-cleanup.md). A deletion
+     during a move aborts the move first.
    - **Only the owner** serves the data, feeder, snapshot and backup routes
-     of a created graph.
+     of a created graph. While a move of the graph is open, `replace` and
+     same-identity restores answer 503 `graph_moving`, and nothing is
+     applied.
    - The default graph's routes never give the answers of decisions 4
      and 5.
 7. **Clients follow at most three hints.** They stop when a hint names the

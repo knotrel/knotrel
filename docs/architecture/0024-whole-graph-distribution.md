@@ -12,7 +12,10 @@ Related, all from the same decision of 2026-12-05:
 [ADR 0027](0027-owner-routing-and-no-effect-answers.md) (routing and
 answers), [ADR 0028](0028-planned-migration-and-bounded-cutover.md)
 (migration), [ADR 0029](0029-migration-transport-trust-boundary.md)
-(migration transport). Earlier: [ADR 0015](0015-graph-runtime-and-registry.md),
+(migration transport), [ADR 0030](0030-graph-creation-in-cluster-mode.md)
+(creation), [ADR 0031](0031-owner-loss-and-catalog-cleanup.md) (owner
+loss), [ADR 0032](0032-cluster-code-in-the-published-binary.md)
+(packaging). Earlier: [ADR 0015](0015-graph-runtime-and-registry.md),
 [ADR 0019](0019-durable-writes.md),
 [ADR 0021](0021-backup-restore-and-format-upgrade.md),
 [ADR 0022](0022-persistent-catalog-and-idempotent-creation.md).
@@ -39,8 +42,9 @@ change any Stable contract of the
    single-graph routes keep serving it as in 1.4. A created graph lives on
    exactly one node at a time, its owner.
 3. **Compatibility constraints:**
-   - With the default configuration every stable 1.4 contract holds: graph
-     IDs; feeder cursors (`generation`, `state_version`,
+   - With the default configuration, 1.4 behavior is kept unchanged: every
+     Stable contract, and also the Experimental contracts of created graphs.
+     That covers graph IDs; feeder cursors (`generation`, `state_version`,
      `applied_source_position`, delivery sequences); the meaning of every
      `/v1/info` field; HTTP statuses and error codes for every existing
      condition.
@@ -66,7 +70,7 @@ change any Stable contract of the
    move preserves them by staying where it is.
 5. **No automatic failover.** A graph whose owner is lost is unavailable
    until the owner returns or the operator acts
-   ([ADR 0026](0026-ownership-epochs-and-fencing.md)).
+   ([ADR 0031](0031-owner-loss-and-catalog-cleanup.md)).
 
 ## Alternatives considered
 
