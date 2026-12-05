@@ -36,8 +36,10 @@ pub struct RestoreTarget<'a> {
     /// of changes, so a shift changes no content and no outcome.
     pub position_shift: u64,
     /// `external/snapshot` backups: the generation written into the
-    /// snapshot's progress, or `None` to keep the backup's. A replace
-    /// passes one more than the replaced graph's generation.
+    /// snapshot's progress, or `None` to keep the backup's. The server
+    /// passes `None` for a restore and for a replace: the recorded
+    /// generation is information only, and a restored graph's live
+    /// generation is set when its state is built.
     pub generation: Option<u64>,
 }
 

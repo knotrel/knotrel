@@ -1126,6 +1126,46 @@ impl GraphState {
         Ok(state)
     }
 
+    /// Whether the generation counter can advance: a replace from a backup
+    /// checks it before it publishes anything ([`Self::begin_replaced_generation`]).
+    pub(crate) fn generation_can_advance(&self) -> bool {
+        self.sync.generation() < u64::MAX
+    }
+
+    /// Installs `restored` in place of this `external/snapshot` graph's
+    /// content, for a replace from a backup (ADR 0021 decision 6, #293):
+    /// the next generation at the snapshot's source position, with
+    /// `state_version` `0`, an empty deduplication window and status
+    /// `catching_up`, never ready before the feeder's barrier (ADR 0016
+    /// decision 5). The feeder session and lease are kept, so a feeder
+    /// sees `stale_generation` and resumes from the reported position.
+    /// Call it under the exclusive lock. Returns the previous engine, for
+    /// the caller to drop after the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// The reason, with nothing changed, when the snapshot has no source
+    /// position or the generation cannot advance.
+    pub(crate) fn begin_replaced_generation(
+        &mut self,
+        restored: crate::snapshot::RestoredGraph,
+    ) -> Result<ServiceGraph, String> {
+        let crate::snapshot::RestoredGraph {
+            graph,
+            progress,
+            snapshot,
+        } = restored;
+        self.sync
+            .begin_restored_generation(&progress)
+            .map_err(crate::snapshot::because(
+                "the snapshot cannot start a generation",
+            ))?;
+        self.catchup = None;
+        self.completed_catchup = None;
+        self.restored = Some(snapshot);
+        Ok(std::mem::replace(&mut self.graph, graph))
+    }
+
     /// The snapshot to save, if any, before this state of a `bounded` graph
     /// is unloaded, so that a later load rebuilds it (ADR 0020 decisions 3 and
     /// 8). Called under the read lock by the runtime's eviction.

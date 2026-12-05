@@ -1,5 +1,12 @@
-//! `POST /v1/graphs/{graph_id}/replace`: replaces a durable graph's content
-//! with a backup of the same graph (ADR 0021, decision 6).
+//! `POST /v1/graphs/{graph_id}/replace`: replaces a catalogued graph's
+//! content with a backup of the same graph, in place (ADR 0021, decision 6).
+//!
+//! The backup must be of the graph being replaced (same `GraphId` and
+//! tenant) and of its kind: a durable backup for a `knotrel/wal` graph, an
+//! `external/snapshot` backup for an `external/snapshot` graph. The graph's
+//! record (name, metadata, engine) is kept; only its data is replaced.
+//!
+//! **Durable graphs.**
 //!
 //! 1. The backup is read, its tenant and graph checked, verified completely
 //!    and staged in `graphs/<graph_id>.replace/` at positions shifted past
@@ -17,18 +24,39 @@
 //!    recovered from them; if that fails too, the graph is failed and
 //!    startup finishes the rollback.
 //!
-//! The graph's record (name, metadata, engine) is kept; only its data is
-//! replaced. Replacing an `external/snapshot` graph is refused for now.
+//! **`external/snapshot` graphs** follow the same staging and swap, and
+//! start a new generation that is never ready before the feeder's barrier
+//! ([`snapshot`]).
 
 use super::*;
 
 use knotrel_runtime::{GraphCatalog, GraphHandle};
+
+mod snapshot;
 
 /// `POST /v1/graphs/{graph_id}/replace` body.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReplaceBody {
     backup_id: String,
+}
+
+/// The backup a replace restores, with the graph's settings.
+struct Source<'a> {
+    /// The backup set's directory.
+    dir: &'a Path,
+    /// Its manifest, read when the request was checked.
+    manifest: &'a BackupManifest,
+    /// The replaced graph's settings (engine, limits).
+    settings: crate::snapshot::GraphSettings,
+}
+
+impl Source<'_> {
+    /// The bytes of the backup's files: the restored graph's estimate
+    /// ([`crate::residency::restore_estimate`]).
+    fn stored_bytes(&self) -> u64 {
+        self.manifest.files.iter().map(|file| file.length).sum()
+    }
 }
 
 /// A replace request, checked.
@@ -120,11 +148,12 @@ fn admission_refused(_: knotrel_runtime::AdmitError) -> Refusal {
     refused(unavailable("the graph cannot take a replace now; retry"))
 }
 
-/// 409 `backup_unsupported`: only durable graphs are replaced.
+/// 409 `backup_unsupported`: only catalogued durable and `external/snapshot`
+/// graphs are replaced, each from a backup of its own kind.
 fn not_replaceable() -> Refusal {
     refused(unsupported(
-        "only catalogued durable (knotrel/wal) graphs can be replaced from a durable backup; \
-         replacing an external/snapshot graph is not supported yet"
+        "only catalogued graphs are replaced, a durable (knotrel/wal) graph from a durable \
+         backup and an external/snapshot graph from an external/snapshot backup"
             .into(),
     ))
 }
@@ -152,7 +181,11 @@ fn current_graph(
         .map(BackupGraphRecord::from)
         .ok_or_else(not_replaceable)?;
     let kind = backup_kind(&record)
-        .filter(|kind| kind.persistence() == Persistence::Wal && backup == BackupKind::Durable)
+        .filter(|kind| match kind.persistence() {
+            Persistence::Wal => backup == BackupKind::Durable,
+            Persistence::Snapshot => backup == BackupKind::ExternalSnapshot,
+            _ => false,
+        })
         .ok_or_else(not_replaceable)?;
     Ok(CataloguedGraph::new(
         catalog.layout(),
@@ -193,68 +226,16 @@ fn replace_blocking(
         crate::persistence::settings(&graphs.config, &graph).map_err(not_restorable_here)?;
     let mut staging = graph.clone();
     staging.dirs = catalog.layout().replace_staging(id);
-    let stage = |position| {
-        stage(
-            &dir,
-            &manifest,
-            &staging,
-            settings,
-            &graphs.config,
-            position,
-        )
+    let source = Source {
+        dir: &dir,
+        manifest: &manifest,
+        settings,
     };
-    let publish = || {
-        // The job's pin keeps the graph loaded until the swap settles; a
-        // bare handle does not (ADR 0020, decision 7).
-        let admitted = request
-            .handle
-            .admit(knotrel_runtime::Lane::Shared)
-            .map_err(admission_refused)?;
-        let job = tokio::runtime::Handle::current().block_on(admitted.start());
-        service
-            .make_resident(&job)
-            .map_err(crate::api::service_error)
-            .map_err(refused)?;
-        let position = request
-            .handle
-            .read_now(GraphState::durable_position)
-            .map_err(graph_unavailable)
-            .map_err(refused)?
-            .expect("a catalogued knotrel/wal graph has a log");
-        let staged = stage(position)?;
-        // The restored graph's full size, held until the swap settles: the
-        // previous content stays counted meanwhile (ADR 0020, decision 5).
-        let stored = manifest.files.iter().map(|file| file.length).sum();
-        let estimate = crate::residency::restore_estimate(stored);
-        let reservation = crate::residency::reserve(service, &request.tenant, Some(id), estimate)
-            .map_err(memory_refusal)?;
-        let published = request.handle.write_now(|state| {
-            let current = state
-                .durable_position()
-                .expect("a catalogued knotrel/wal graph has a log");
-            // Writes admitted before this job completed since the staging.
-            let report = if current == position {
-                staged
-            } else {
-                stage(current)?
-            };
-            state
-                .close_durable()
-                .then_some(())
-                .ok_or_else(checkpoint_running)?;
-            // Afterwards the graph's files are complete either way: the
-            // restored ones, or the previous ones renamed back.
-            let swapped = catalog.layout().swap_replacement(id);
-            let reopened = crate::durable::open(&graph, &settings, &graphs.config);
-            *state = reopened.map_err(|reason| unrecoverable(&request.handle, &reason))?;
-            swapped.map(|()| report).map_err(failed)
-        });
-        let report = published.map_err(graph_unavailable).map_err(refused)?;
-        drop(reservation);
-        drop(job);
-        report
+    let published = if graph.kind.persistence() == Persistence::Snapshot {
+        snapshot::publish(service, request, &source, &staging, catalog.layout())
+    } else {
+        publish_durable(service, graphs, request, &source, &graph, &staging)
     };
-    let published = publish();
     // Moved into place by a published replace; a leftover otherwise.
     discard(&staging);
     let report = published?;
@@ -284,6 +265,83 @@ fn replace_blocking(
     headers.insert(header::ETAG, crate::graphs::etag(record.revision()));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok((response, report))
+}
+
+/// Publishes a staged durable replace (module documentation, steps 2 and
+/// 3). Blocking.
+fn publish_durable(
+    service: &Service,
+    graphs: &Graphs,
+    request: &ReplaceRequest,
+    source: &Source<'_>,
+    graph: &CataloguedGraph,
+    staging: &CataloguedGraph,
+) -> Result<RestoreReport, Refusal> {
+    let data_dir = graphs
+        .data_dir
+        .as_ref()
+        .expect("a backup directory needs a data directory");
+    let catalog = data_dir.catalog();
+    let id = request.handle.id();
+    let settings = source.settings;
+    let stage = |position| {
+        stage(
+            source.dir,
+            source.manifest,
+            staging,
+            settings,
+            &graphs.config,
+            position,
+        )
+    };
+    // The job's pin keeps the graph loaded until the swap settles; a bare
+    // handle does not (ADR 0020, decision 7).
+    let admitted = request
+        .handle
+        .admit(knotrel_runtime::Lane::Shared)
+        .map_err(admission_refused)?;
+    let job = tokio::runtime::Handle::current().block_on(admitted.start());
+    service
+        .make_resident(&job)
+        .map_err(crate::api::service_error)
+        .map_err(refused)?;
+    let position = request
+        .handle
+        .read_now(GraphState::durable_position)
+        .map_err(graph_unavailable)
+        .map_err(refused)?
+        .expect("a catalogued knotrel/wal graph has a log");
+    let staged = stage(position)?;
+    // The restored graph's full size, held until the swap settles: the
+    // previous content stays counted meanwhile (ADR 0020, decision 5).
+    let estimate = crate::residency::restore_estimate(source.stored_bytes());
+    let reservation = crate::residency::reserve(service, &request.tenant, Some(id), estimate)
+        .map_err(memory_refusal)?;
+    let published = request.handle.write_now(|state| {
+        let current = state
+            .durable_position()
+            .expect("a catalogued knotrel/wal graph has a log");
+        // Writes admitted before this job completed since the staging.
+        let report = if current == position {
+            staged
+        } else {
+            stage(current)?
+        };
+        state
+            .close_durable()
+            .then_some(())
+            .ok_or_else(checkpoint_running)?;
+        // Afterwards the graph's files are complete either way: the
+        // restored ones, or the previous ones renamed back.
+        let swapped = catalog.layout().swap_replacement(id);
+        let reopened = crate::durable::open(graph, &settings, &graphs.config);
+        *state = reopened.map_err(|reason| unrecoverable(&request.handle, &reason))?;
+        swapped.map(|()| report).map_err(failed)
+    });
+    let report = published.map_err(graph_unavailable).map_err(refused)?;
+    drop(reservation);
+    drop(job);
+    report
 }
 
 /// Fails a graph whose files did not recover after its stores were closed
