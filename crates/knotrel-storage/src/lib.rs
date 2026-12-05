@@ -66,6 +66,14 @@
 //! The log and the catalog also have in-memory implementations with fault
 //! injection ([`wal::MemoryLogStore`], [`catalog::MemoryCatalogStore`]).
 //!
+//! # Storage format upgrade (new in 1.5)
+//!
+//! [`upgrade::prepare_data_dir`] runs before a data directory's catalog is
+//! opened. It refuses a directory that needs a newer format version unless
+//! the operator opts in, and then rewrites it crash-safely
+//! ([ADR 0021](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0021-backup-restore-and-format-upgrade.md),
+//! decision 7). No format of this release needs an upgrade yet.
+//!
 //! # Guarantees and limits
 //!
 //! - One logical image always encodes to the same bytes, whatever order its
@@ -130,6 +138,7 @@ mod local;
 mod store;
 #[cfg(test)]
 mod testfs;
+pub mod upgrade;
 pub mod wal;
 
 pub use error::{CorruptKind, ImageError, IoOp, Limit, StoreError};

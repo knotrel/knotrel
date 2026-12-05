@@ -33,6 +33,7 @@ use knotrel_runtime::{
     Persistence as PersistenceKind, Runtime, StartupReport, TenantId,
 };
 use knotrel_storage::catalog::CatalogError;
+use knotrel_storage::upgrade::{UpgradeError, UpgradeOptions, prepare_data_dir};
 use parking_lot::Mutex;
 
 use crate::ServerConfig;
@@ -104,6 +105,46 @@ pub(crate) fn settings(
     })
 }
 
+/// Checks the storage format of the data directory `dir` and upgrades it if
+/// `KNOTREL_STORAGE_FORMAT_UPGRADE` allows it (ADR 0021 decision 7, #294),
+/// before the catalog is opened. Finishes an interrupted upgrade. Blocking.
+fn upgrade_formats(
+    dir: &std::path::Path,
+    config: &ServerConfig,
+    locked: impl FnOnce() -> String,
+) -> Result<(), String> {
+    let options = UpgradeOptions {
+        allow_upgrade: config.storage_format_upgrade(),
+        max_graphs: config.max_graphs(),
+    };
+    let report = prepare_data_dir(dir, options).map_err(|error| match error {
+        UpgradeError::Catalog(CatalogError::Locked) => locked(),
+        UpgradeError::Required { .. } => format!(
+            "{error}. Back up {} first (restoring that backup with the previous release is \
+             the only way back), then start with KNOTREL_STORAGE_FORMAT_UPGRADE=true",
+            dir.display()
+        ),
+        other => format!("cannot open {}: {other}", dir.display()),
+    })?;
+    if report.resumed {
+        tracing::warn!(
+            data_dir = %dir.display(),
+            "finished a storage format upgrade interrupted before the restart"
+        );
+    }
+    for change in &report.upgraded {
+        tracing::warn!(
+            data_dir = %dir.display(),
+            format = %change.format,
+            from = change.from,
+            to = change.to,
+            "upgraded the storage format; the previous release can no longer open this \
+             data directory"
+        );
+    }
+    Ok(())
+}
+
 impl Persistence {
     /// Opens the data directory `dir` and checks every catalogued graph
     /// against `config` (its tenant quotas, topology lifecycle and graph
@@ -116,13 +157,17 @@ impl Persistence {
         if dir.as_os_str().is_empty() {
             return Err("must be a nonempty directory path".into());
         }
-        let options = CatalogOptions::default().with_max_graphs(config.max_graphs());
-        let (catalog, report) = GraphCatalog::open(&dir, options).map_err(|error| match error {
-            CatalogOpenError::Catalog(CatalogError::Locked) => format!(
+        let locked = || {
+            format!(
                 "{} is locked by another process or server: two servers never share one \
                  data directory",
                 dir.display()
-            ),
+            )
+        };
+        upgrade_formats(&dir, config, locked)?;
+        let options = CatalogOptions::default().with_max_graphs(config.max_graphs());
+        let (catalog, report) = GraphCatalog::open(&dir, options).map_err(|error| match error {
+            CatalogOpenError::Catalog(CatalogError::Locked) => locked(),
             other => format!("cannot open {}: {other}", dir.display()),
         })?;
         let catalog = match clock {

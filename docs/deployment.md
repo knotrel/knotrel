@@ -330,6 +330,27 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
   every persisted graph.
 - **Permissions.** The catalog holds tenant names and metadata, unencrypted:
   protect the directory like the data.
+- **Storage format upgrades.** A release that needs a newer format than the
+  directory holds refuses to start, naming the format, the version found and
+  the version required. It never upgrades the directory on its own, because
+  the previous release cannot open an upgraded directory. To upgrade:
+  1. with the previous release still running, back up every durable and
+     snapshot graph ([Backup and restore](#backup-and-restore)) and copy the
+     backup sets off the host;
+  2. stop the server; if you can, also keep a copy of the stopped data
+     directory;
+  3. start the new release once with `KNOTREL_STORAGE_FORMAT_UPGRADE=true`
+     (experimental, new in 1.5). The upgrade runs before the directory is
+     opened, and the log names each format it rewrote. If it is
+     interrupted, start the same release again: it finishes the upgrade,
+     with or without the setting;
+  4. remove the setting for later starts, so that no future upgrade happens
+     without a decision.
+
+  To roll back, restore the backups with the previous release into a fresh
+  data directory; what was written after them is lost. No format of 1.5
+  needs an upgrade: a 1.4 data directory opens as it is
+  ([compatibility.md](compatibility.md#71-storage-format-versions)).
 
 ## Backup and restore
 
@@ -385,8 +406,10 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
   previous files, which the next startup restores. Retry on 409
   `snapshot_in_progress` (a checkpoint was being published). Replacing a
   snapshot graph is not supported yet: restore it into a new graph instead.
-- **Upgrades.** 1.4 rewrites no file of a 1.3 directory
-  ([compatibility.md](compatibility.md#71-storage-format-versions)). A file
+- **Upgrades.** 1.4 rewrites no file of a 1.3 directory, and 1.5 none of a
+  1.4 directory ([compatibility.md](compatibility.md#71-storage-format-versions)).
+  A release that needs a newer format rewrites files only after the opt-in
+  described in [Data directory](#data-directory). A file
   of a version this release does not read, for example one written by a
   newer release, stops startup with the file, the version found and the
   versions supported; it is never skipped or rewritten. Take backups before
@@ -613,9 +636,12 @@ every condition below holds.** Exposing the Knotrel listener itself to them
 
 ## Upgrade between minor versions
 
-Knotrel keeps no state on disk, so an upgrade carries nothing over: the new
-process starts empty and is rebuilt like after any restart. Compatibility
-rules are in [compatibility.md](compatibility.md).
+Without a data directory, Knotrel keeps no state on disk, so an upgrade
+carries nothing over: the new process starts empty and is rebuilt like after
+any restart. With `KNOTREL_DATA_DIR`, the new release opens the directory as
+it is, unless it needs a newer storage format; see
+[Data directory](#data-directory) for the opt-in upgrade and its rollback.
+Compatibility rules are in [compatibility.md](compatibility.md).
 
 1. **Before:** read the release notes for deprecated or changed surfaces and
    for new `KNOTREL_*` settings (new settings default to the previous
