@@ -137,13 +137,13 @@ impl MigrationCopy {
             state: CopyState::Receiving,
         };
         mark.validate()?;
-        if let Some(parent) = dir.parent() {
-            fs::create_dir_all(parent).map_err(|e| TransferError::io(IoOp::CreateDir, &e))?;
-        }
-        fs::create_dir(dir).map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => TransferError::AlreadyExists,
-            _ => TransferError::io(IoOp::CreateDir, &e),
-        })?;
+        // A directory without a parent is the root, which always exists.
+        fs::create_dir_all(dir.parent().unwrap_or(dir))
+            .and_then(|()| fs::create_dir(dir))
+            .map_err(|e| match e.kind() {
+                io::ErrorKind::AlreadyExists => TransferError::AlreadyExists,
+                _ => TransferError::io(IoOp::CreateDir, &e),
+            })?;
         let created = (|| {
             let fs = new_fs();
             publish_mark(fs.as_ref(), dir, &mark)?;
@@ -434,8 +434,8 @@ fn checkpoint_options(options: &CopyOptions) -> LocalStoreOptions {
 }
 
 /// Checks that `checkpoints` hold a checkpoint at C and that `log` holds
-/// every record from C to P, durably and contiguously, reading the records
-/// back (the log verifies every checksum it reads).
+/// every record from C to P durably, reading the records back: the log
+/// verifies every checksum and position it reads ([`LogStore::read_from`]).
 ///
 /// `O(records after C + checkpoint files)` time, constant memory beyond one
 /// record.
@@ -452,30 +452,17 @@ fn verify_stores(
         .find(|info| info.position == checkpoint)
         .map(|info| info.window_keys)
         .ok_or(TransferError::Store(StoreError::NotFound))?;
-    if log.durable_position() != final_position {
-        return Err(TransferError::FinalPosition {
-            expected: final_position,
-            reached: log.durable_position(),
-        });
-    }
-    let mut position = checkpoint;
+    // The log returns its records contiguously, each with its checksum
+    // verified, up to its durable position.
     let mut records = 0u64;
-    let end = log.read_from(checkpoint, &mut |record| {
-        if record.before != position {
-            return Err(WalError::Corrupt {
-                segment: checkpoint,
-                offset: 0,
-                kind: CorruptKind::PositionGap,
-            });
-        }
-        position = record.after;
+    let end = log.read_from(checkpoint, &mut |_| {
         records += 1;
         Ok(())
     })?;
-    if end != final_position || position != final_position {
+    if end != final_position {
         return Err(TransferError::FinalPosition {
             expected: final_position,
-            reached: position,
+            reached: end,
         });
     }
     Ok(CopyReport {
@@ -624,21 +611,17 @@ pub fn delete_migration_copy(dir: impl AsRef<Path>) -> Result<bool, TransferErro
         } else {
             fs::remove_file(path)
         };
-        match removed {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(TransferError::io(IoOp::Remove, &e)),
-        }
+        removed.map_err(|e| TransferError::io(IoOp::Remove, &e))
     };
     for name in names.iter().filter(|name| *name != MIGRATION_MARK_FILE) {
         remove(&dir.join(name))?;
     }
-    remove(&dir.join(MIGRATION_MARK_FILE))?;
-    fs::remove_dir(dir).map_err(|e| TransferError::io(IoOp::Remove, &e))?;
-    if let Some(parent) = dir.parent() {
-        // Best effort: the deletion is complete either way, and a copy that
-        // reappears after a crash is still marked or empty.
-        let _ = RealFs.sync_dir(parent);
+    if marked {
+        remove(&dir.join(MIGRATION_MARK_FILE))?;
     }
+    fs::remove_dir(dir).map_err(|e| TransferError::io(IoOp::Remove, &e))?;
+    // Best effort: the deletion is complete either way, and a copy that
+    // reappears after a crash is still marked or empty.
+    let _ = RealFs.sync_dir(dir.parent().unwrap_or(dir));
     Ok(true)
 }

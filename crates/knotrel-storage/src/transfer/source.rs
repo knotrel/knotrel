@@ -49,8 +49,8 @@ pub struct TransferSource {
     checkpoint: CheckpointInfo,
     /// The pinned checkpoint, until it is written once.
     image: Option<(CheckpointState, LogicalImage)>,
-    /// The hold and its position; `None` only while it is being moved.
-    hold: Option<(HoldId, CommitPosition)>,
+    /// The hold and its position.
+    hold: (HoldId, CommitPosition),
 }
 
 impl fmt::Debug for TransferSource {
@@ -66,17 +66,16 @@ impl fmt::Debug for TransferSource {
 impl TransferSource {
     /// Pins the newest published checkpoint of graph `graph_id`, at position
     /// C: places a truncation hold at C on `log`, then restores the
-    /// checkpoint into memory. If retention removed the checkpoint, or the
-    /// segments after it, before it was pinned, it starts again with the
-    /// newest one, up to three times.
+    /// checkpoint into memory. If retention removed the checkpoint before it
+    /// could be read, it starts again with the newest one, up to three
+    /// times.
     ///
     /// # Errors
     ///
     /// - [`TransferError::GraphMismatch`] if `log` belongs to another graph;
     /// - [`TransferError::NoCheckpoint`] without a published checkpoint;
     /// - [`TransferError::Store`] if the checkpoint cannot be listed or read
-    ///   ([`StoreError::NotFound`] if it kept disappearing, or its records
-    ///   kept being removed);
+    ///   ([`StoreError::NotFound`] if it kept disappearing);
     /// - [`TransferError::Log`] if the hold cannot be placed, or the log is
     ///   not durable up to C.
     pub fn open(
@@ -103,17 +102,7 @@ impl TransferSource {
                     last: durable,
                 }));
             }
-            let hold = match log.place_hold(info.position) {
-                Ok(hold) => hold,
-                // A newer checkpoint let retention remove segments after
-                // this one before the hold was placed: look again.
-                Err(WalError::PositionUnavailable { .. })
-                    if info.position < log.first_position() =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error.into()),
-            };
+            let hold = log.place_hold(info.position)?;
             let mut collector = ImageCollector::new();
             let restored = checkpoints
                 .restore_checkpoint(&info, graph_id, &mut collector)
@@ -128,7 +117,7 @@ impl TransferSource {
                         graph_id: graph_id.to_owned(),
                         checkpoints,
                         log,
-                        hold: Some((hold, info.position)),
+                        hold: (hold, info.position),
                         checkpoint: info,
                         image: Some((state, image)),
                     });
@@ -162,7 +151,7 @@ impl TransferSource {
     /// moves it.
     #[must_use]
     pub fn held_from(&self) -> CommitPosition {
-        self.hold.map_or(self.checkpoint.position, |(_, at)| at)
+        self.hold.1
     }
 
     /// The source log's durable position: the records [`write_records`]
@@ -306,19 +295,16 @@ impl TransferSource {
             return Err(TransferError::InvalidState("a hold only moves forward"));
         }
         let new = self.log.place_hold(to)?;
-        if let Some((old, _)) = self.hold.replace((new, to)) {
-            // Placed by this source; releasing it cannot fail otherwise.
-            let _ = self.log.release_hold(old);
-        }
+        let (old, _) = std::mem::replace(&mut self.hold, (new, to));
+        // Placed by this source; releasing it cannot fail otherwise.
+        let _ = self.log.release_hold(old);
         Ok(())
     }
 }
 
 impl Drop for TransferSource {
     fn drop(&mut self) {
-        if let Some((hold, _)) = self.hold.take() {
-            // Placed by this source; a hold never outlives its store anyway.
-            let _ = self.log.release_hold(hold);
-        }
+        // Placed by this source; a hold never outlives its store anyway.
+        let _ = self.log.release_hold(self.hold.0);
     }
 }

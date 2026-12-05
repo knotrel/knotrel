@@ -1161,3 +1161,148 @@ fn every_error_has_a_distinct_message() {
     assert!(errors[13].source().is_some());
     assert!(errors[0].source().is_none());
 }
+
+/// A checkpoint store whose checkpoints always vanish before they are read,
+/// as if retention kept removing them.
+struct Vanishing(Arc<LocalStore>);
+
+impl CheckpointStore for Vanishing {
+    fn publish_checkpoint(
+        &self,
+        state: &CheckpointState,
+        source: &mut dyn crate::image::ImageSource,
+    ) -> Result<crate::store::PublishReport, StoreError> {
+        self.0.publish_checkpoint(state, source)
+    }
+
+    fn checkpoints(&self) -> Result<Vec<crate::checkpoint::CheckpointInfo>, StoreError> {
+        self.0.checkpoints()
+    }
+
+    fn restore_checkpoint(
+        &self,
+        _info: &crate::checkpoint::CheckpointInfo,
+        _expected_graph_id: &str,
+        _sink: &mut dyn crate::image::ImageSink,
+    ) -> Result<IdempotencyWindow, StoreError> {
+        Err(StoreError::NotFound)
+    }
+}
+
+#[test]
+fn a_checkpoint_that_keeps_vanishing_is_reported_and_holds_nothing() {
+    let src = Source::new();
+    src.checkpoint();
+    let vanishing = Arc::new(Vanishing(src.checkpoints.clone()));
+    assert_eq!(
+        TransferSource::open(GRAPH, vanishing, src.log.clone()).err(),
+        Some(TransferError::Store(StoreError::NotFound))
+    );
+    assert!(src.log.holds().is_empty());
+}
+
+/// A writer whose flush fails.
+struct FailingFlush;
+
+impl io::Write for FailingFlush {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Err(io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+#[test]
+fn a_failing_flush_is_reported() {
+    let src = Source::new();
+    src.checkpoint();
+    let source = src.open().unwrap();
+    assert_eq!(
+        source.write_records(p(0), None, u64::MAX, FailingFlush),
+        Err(TransferError::Io {
+            op: IoOp::Write,
+            kind: io::ErrorKind::BrokenPipe,
+        })
+    );
+}
+
+#[test]
+fn marks_with_missing_or_extra_fields_are_corrupt() {
+    let mark = CopyMark {
+        graph_id: GRAPH.into(),
+        migration_id: "m".into(),
+        state: CopyState::Receiving,
+    };
+    let bytes = mark.encode();
+    /// Replaces the body before the checksum and fixes the checksum.
+    fn with_body(body: &[u8]) -> Vec<u8> {
+        let mut out = body.to_vec();
+        let crc = crate::crc::crc32c(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    }
+    let body = &bytes[..bytes.len() - 4];
+    // Cut right after the graph ID: the migration ID's length is missing.
+    let without_migration = &body[..29 + 2 + GRAPH.len()];
+    assert_eq!(
+        CopyMark::decode(&with_body(without_migration)),
+        Err(TransferError::CorruptMark(CorruptKind::LengthMismatch))
+    );
+    let mut extra = body.to_vec();
+    extra.push(0);
+    assert_eq!(
+        CopyMark::decode(&with_body(&extra)),
+        Err(TransferError::CorruptMark(CorruptKind::LengthMismatch))
+    );
+}
+
+#[test]
+fn marks_that_cannot_be_read_are_io_errors() {
+    let dir = TestDir::new();
+    let root = copy_dir(&dir);
+    drop(MigrationCopy::create(&root, GRAPH, "move-1", CopyOptions::default()).unwrap());
+    let fault = FaultFs::default();
+    fault.arm(Op::Open, 0, io::ErrorKind::PermissionDenied, false);
+    assert_eq!(
+        super::mark::read_mark_with(&fault, &root),
+        Err(TransferError::Io {
+            op: IoOp::Open,
+            kind: io::ErrorKind::PermissionDenied,
+        })
+    );
+    fault.arm(Op::Read, 0, io::ErrorKind::Other, false);
+    assert!(matches!(
+        super::mark::read_mark_with(&fault, &root),
+        Err(TransferError::Io { op: IoOp::Read, .. })
+    ));
+    // A mark that is a directory cannot be read: the copy is not deleted.
+    std::fs::remove_file(root.join(MIGRATION_MARK_FILE)).unwrap();
+    std::fs::create_dir(root.join(MIGRATION_MARK_FILE)).unwrap();
+    assert!(matches!(
+        delete_migration_copy(&root),
+        Err(TransferError::Io { .. })
+    ));
+    assert!(root.join(SNAPSHOTS_DIR).is_dir());
+}
+
+#[test]
+fn a_copy_under_a_file_cannot_be_created() {
+    let dir = TestDir::new();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let file = dir.0.join("file");
+    std::fs::write(&file, b"x").unwrap();
+    assert!(matches!(
+        MigrationCopy::create(
+            file.join("sub").join("copy"),
+            GRAPH,
+            "m",
+            CopyOptions::default()
+        ),
+        Err(TransferError::Io {
+            op: IoOp::CreateDir,
+            ..
+        })
+    ));
+}
