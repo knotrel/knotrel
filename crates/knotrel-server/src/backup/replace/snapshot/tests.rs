@@ -243,3 +243,35 @@ async fn a_failure_after_the_files_moved_fails_the_graph_until_a_restart() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_being_published_refuses_the_replace() {
+    let dirs = Dirs::new("snapshot-running");
+    let app = dirs.app();
+    let (id, _) = backed_up(&app, "compact-bfs").await;
+    // A publication holds the graph's snapshot store lock.
+    let store = knotrel_storage::LocalStore::open(
+        dirs.graphs().join(&id).join("snapshots"),
+        knotrel_storage::LocalStoreOptions::default(),
+    )
+    .unwrap();
+    let (status, body) = replace(&app, &id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body:?}");
+    assert_eq!(body["code"], "snapshot_in_progress");
+    let (_, after) = stats(&app, &id).await;
+    assert_eq!(after["generation"], 1);
+    assert_eq!(after["edge_count"], 2);
+    assert!(!dirs.graphs().join(format!("{id}.replace")).exists());
+    drop(store);
+    let (status, body) = replace(&app, &id).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+}
+
+#[test]
+fn refusals_answer_their_codes() {
+    let (exhausted, outcome) = super::generation_exhausted();
+    assert_eq!(exhausted.status(), StatusCode::CONFLICT);
+    assert_eq!(outcome, crate::backup::Outcome::Refused);
+    let (running, _) = super::snapshot_running();
+    assert_eq!(running.status(), StatusCode::CONFLICT);
+}
