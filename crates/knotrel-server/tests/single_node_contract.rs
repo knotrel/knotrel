@@ -292,6 +292,22 @@ fn on_disk(dir: &TempDir) -> ServerConfig {
     ServerConfig::default().with_data_dir(dir.path()).unwrap()
 }
 
+/// [`on_disk`] for a directory a dropped router used. Background jobs of
+/// that router, such as an automatic checkpoint, keep the directory locked
+/// until they finish, so opening it is retried for a while.
+async fn reopen(dir: &TempDir) -> ServerConfig {
+    let start = std::time::Instant::now();
+    loop {
+        match ServerConfig::default().with_data_dir(dir.path()) {
+            Ok(config) => return config,
+            Err(_) if start.elapsed() < Duration::from_secs(30) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("the data directory stayed unavailable: {error}"),
+        }
+    }
+}
+
 async fn create(app: &Router, body: Value) -> Reply {
     let created = send(app, "POST", "/v1/graphs", &[], Some(body)).await;
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
@@ -1094,7 +1110,7 @@ async fn graph_ids_keep_their_format_and_opacity() {
 
     // The persisted graphs come back under the same IDs; the standalone one
     // is gone, as in 1.4.
-    let app = router_with_config(on_disk(&dir));
+    let app = router_with_config(reopen(&dir).await);
     for id in &ids[..3] {
         let read = send(&app, "GET", &format!("/v1/graphs/{id}"), &[], None).await;
         assert_eq!(read.status, StatusCode::OK, "{id}");
@@ -1197,7 +1213,7 @@ async fn state_version_progresses_as_in_1_4() {
 
     // The durable graph keeps its version and content across a restart; the
     // in-memory default graph starts again at 0.
-    let app = router_with_config(on_disk(&dir));
+    let app = router_with_config(reopen(&dir).await);
     let stats = send(&app, "GET", &format!("{base}/stats"), &[], None).await;
     assert_eq!(stats.body["state_version"], "4", "{}", stats.body);
     assert_eq!(stats.body["node_count"], 3);
@@ -1264,7 +1280,7 @@ async fn idempotency_key_retries_on_durable_graphs_apply_at_most_once() {
 
     // After a restart: same outcome, nothing applied; a different request
     // under a committed key is refused.
-    let app = router_with_config(on_disk(&dir));
+    let app = router_with_config(reopen(&dir).await);
     let replayed = send(&app, "POST", &batch, &key, Some(write.clone())).await;
     assert_eq!(replayed.status, StatusCode::OK);
     assert_eq!(replayed.body, first.body);
@@ -1388,7 +1404,7 @@ async fn feeder_cursors_progress_and_resume_after_a_restart() {
     // position; the state version and the delivery sequence start again at
     // 0, as on every publication of a graph image. The graph is not ready before the
     // feeder's barrier.
-    let app = router_with_config(on_disk(&dir));
+    let app = router_with_config(reopen(&dir).await);
     let stats = settled(&app, &id).await;
     assert_eq!(stats.body["generation"], 1, "{}", stats.body);
     assert_eq!(stats.body["state_version"], "0");
