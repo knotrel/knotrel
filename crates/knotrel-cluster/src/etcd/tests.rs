@@ -1,0 +1,556 @@
+//! The etcd answer parsers, write construction and watch decoding, without
+//! a server. `tests/etcd.rs` runs the operations against a real etcd.
+
+use serde_json::{Value as Json, json};
+
+use super::watch::{Decoder, prefix};
+use super::*;
+use crate::model::{Change, GraphState, MigrationState};
+
+fn layout() -> Layout {
+    Layout::new("/k/")
+}
+
+fn graph(id: &str) -> GraphId {
+    GraphId::new(id).unwrap()
+}
+
+fn node(id: &str) -> ClusterNodeId {
+    ClusterNodeId::new(id).unwrap()
+}
+
+fn acme() -> TenantId {
+    TenantId::named("acme").unwrap()
+}
+
+fn entry(id: &str) -> CatalogEntry {
+    CatalogEntry {
+        graph: graph(id),
+        tenant: acme(),
+        record: "{}".into(),
+        owner: node("n1"),
+        epoch: Epoch::new(1),
+        state: GraphState::Active,
+        created_at_ms: 5,
+    }
+}
+
+fn claim(id: &str) -> Claim {
+    Claim {
+        graph: graph(id),
+        owner: node("n1"),
+        epoch: Epoch::new(1),
+        lease: LeaseId::new(7),
+    }
+}
+
+fn record(id: &str) -> MigrationRecord {
+    MigrationRecord {
+        graph: graph(id),
+        source: node("n1"),
+        destination: node("n2"),
+        epoch: Epoch::new(1),
+        state: MigrationState::Copying,
+    }
+}
+
+fn registration(id: &str) -> NodeRegistration {
+    NodeRegistration {
+        node: node(id),
+        lease: LeaseId::new(7),
+        client_url: "https://n:1".into(),
+        internal_url: "http://n:2".into(),
+        advertised: String::new(),
+    }
+}
+
+fn b64(text: &str) -> String {
+    base64_encode(text.as_bytes())
+}
+
+/// A gateway kv for `key` holding `value`.
+fn kv_json(key: &Key, value: &[u8], mod_revision: u64, lease: u64) -> Json {
+    json!({
+        "key": b64(&layout().key(key)),
+        "value": base64_encode(value),
+        "mod_revision": mod_revision.to_string(),
+        "lease": lease.to_string(),
+    })
+}
+
+fn decoded_key(json: &Json) -> String {
+    String::from_utf8(base64_decode(json.as_str().unwrap()).unwrap()).unwrap()
+}
+
+#[test]
+fn settings_are_checked_before_any_connection() {
+    let config = EtcdConfig::new(vec!["https://e:2379".into()], "/ca", "/cert", "/key");
+    assert_eq!(config.prefix, EtcdConfig::DEFAULT_PREFIX);
+    assert_eq!(config.request_timeout, EtcdConfig::DEFAULT_REQUEST_TIMEOUT);
+
+    let mut bad_prefix = config.clone();
+    bad_prefix.prefix = "knotrel".into();
+    let error = EtcdControlPlane::connect(bad_prefix).unwrap_err();
+    assert!(error.to_string().contains("prefix"), "{error}");
+    let mut no_slash = config.clone();
+    no_slash.prefix = "/knotrel".into();
+    assert!(EtcdControlPlane::connect(no_slash).is_err());
+
+    let mut zero = config.clone();
+    zero.request_timeout = Duration::ZERO;
+    let error = EtcdControlPlane::connect(zero).unwrap_err();
+    assert!(error.to_string().contains("timeout"), "{error}");
+
+    // The TLS files do not exist.
+    let error = EtcdControlPlane::connect(config).unwrap_err();
+    assert!(matches!(error, ControlPlaneError::Invalid(_)), "{error}");
+}
+
+#[test]
+fn integers_and_bytes_follow_proto3_json() {
+    assert_eq!(int(Some(&json!("-3"))), Some(-3));
+    assert_eq!(int(Some(&json!(4))), Some(4));
+    assert_eq!(int(Some(&json!("x"))), None);
+    assert_eq!(int(Some(&json!(true))), None);
+    assert_eq!(int(None), None);
+    assert_eq!(uint(None).unwrap(), 0);
+    assert_eq!(uint(Some(&json!("12"))).unwrap(), 12);
+    assert!(uint(Some(&json!("-1"))).is_err());
+    assert!(uint(Some(&json!([]))).is_err());
+    assert_eq!(
+        header_revision(&json!({"header": {"revision": "9"}})).unwrap(),
+        9
+    );
+    assert_eq!(header_revision(&json!({})).unwrap(), 0);
+
+    assert_eq!(bytes_field(None).unwrap(), Vec::<u8>::new());
+    assert_eq!(bytes_field(Some(&json!(b64("ab")))).unwrap(), b"ab");
+    assert!(bytes_field(Some(&json!("not base64!"))).is_err());
+    assert!(bytes_field(Some(&json!(3))).is_err());
+
+    let pairs =
+        kvs(&json!({"kvs": [{"key": b64("a"), "mod_revision": "2"}, {"key": b64("b")}]})).unwrap();
+    assert_eq!(pairs.len(), 2);
+    assert_eq!(pairs[0].key, b"a");
+    assert_eq!(pairs[0].mod_revision, 2);
+    assert_eq!(pairs[1].lease, 0);
+    assert!(kvs(&json!({})).unwrap().is_empty());
+    assert!(kvs(&json!({"kvs": [{"lease": "x"}]})).is_err());
+    let error = gateway_error("odd");
+    assert!(matches!(error, ControlPlaneError::Unavailable(_)));
+}
+
+#[test]
+fn lease_answers_are_read() {
+    let asked = LeaseTtl::from_secs(10).unwrap();
+    let grant = granted(&json!({"ID": "77", "TTL": "8"}), asked).unwrap();
+    assert_eq!(grant.lease, LeaseId::new(77));
+    assert_eq!(grant.ttl.as_secs(), 8);
+    // An out-of-range time-to-live keeps the one asked for.
+    assert_eq!(granted(&json!({"ID": "77"}), asked).unwrap().ttl, asked);
+    assert!(granted(&json!({"TTL": "8"}), asked).is_err());
+    assert!(granted(&json!({"ID": "x"}), asked).is_err());
+
+    let lease = LeaseId::new(77);
+    assert_eq!(
+        kept_alive(&json!({"result": {"TTL": "9"}}), lease)
+            .unwrap()
+            .as_secs(),
+        9
+    );
+    assert_eq!(
+        kept_alive(&json!({"TTL": "4"}), lease).unwrap().as_secs(),
+        4
+    );
+    assert_eq!(
+        kept_alive(&json!({"result": {"TTL": "999999"}}), lease)
+            .unwrap()
+            .as_secs(),
+        LeaseTtl::MAX_SECS
+    );
+    for gone in [json!({"result": {}}), json!({"result": {"TTL": "-1"}})] {
+        assert_eq!(
+            kept_alive(&gone, lease).unwrap_err(),
+            ControlPlaneError::Conflict(Conflict::LeaseNotFound { lease })
+        );
+    }
+}
+
+#[test]
+fn guarded_writes_report_their_outcome() {
+    assert_eq!(
+        committed(&json!({"succeeded": true, "header": {"revision": "5"}})).unwrap(),
+        Some(Revision::new(5))
+    );
+    assert_eq!(
+        committed(&json!({"header": {"revision": "5"}})).unwrap(),
+        None
+    );
+    assert!(committed(&json!({"succeeded": true, "header": {"revision": "x"}})).is_err());
+
+    let gone = || Failure::Status {
+        code: 5,
+        message: "etcdserver: requested lease not found".into(),
+    };
+    let claim_write = [Write::DeleteClaim(graph("g")), Write::PutClaim(claim("g"))];
+    assert_eq!(
+        write_failure(gone(), &claim_write),
+        ControlPlaneError::Conflict(Conflict::LeaseNotFound {
+            lease: LeaseId::new(7)
+        })
+    );
+    assert_eq!(
+        write_failure(gone(), &[Write::PutNode(registration("n1"))]),
+        ControlPlaneError::Conflict(Conflict::LeaseNotFound {
+            lease: LeaseId::new(7)
+        })
+    );
+    assert_eq!(
+        write_failure(gone(), &[]),
+        ControlPlaneError::Conflict(Conflict::LeaseNotFound {
+            lease: LeaseId::new(0)
+        })
+    );
+    assert!(write_failure(Failure::Sent("cut".into()), &claim_write).may_have_applied());
+}
+
+#[test]
+fn reads_decode_every_kind_and_remember_revisions() {
+    let token = TransferToken::generate().unwrap();
+    let tenant = TenantState {
+        graphs: 3,
+        creations: Vec::new(),
+    };
+    let keys = [
+        Key::Entry(graph("g")),
+        Key::Claim(graph("g")),
+        Key::Migration(graph("g")),
+        Key::Token(graph("g")),
+        Key::Node(node("n1")),
+        Key::Tenant(acme()),
+        Key::Index(acme(), graph("g")),
+        Key::Entry(graph("absent")),
+    ];
+    let values: [Vec<u8>; 7] = [
+        codec::encode_entry(&entry("g")),
+        codec::encode_claim(&claim("g")),
+        codec::encode_migration(&record("g")),
+        token.expose_hex().into_bytes(),
+        codec::encode_node(&registration("n1")),
+        codec::encode_tenant(&tenant),
+        Vec::new(),
+    ];
+    let mut responses: Vec<Json> = keys
+        .iter()
+        .zip(&values)
+        .enumerate()
+        .map(|(index, (key, value))| {
+            json!({"response_range": {"kvs": [kv_json(key, value, index as u64 + 1, 7)]}})
+        })
+        .collect();
+    responses.push(json!({"response_range": {}}));
+    let answer = json!({"header": {"revision": "20"}, "responses": responses});
+    let alive = HashMap::from([(LeaseId::new(9), false)]);
+    let snapshot = Snapshot::from_answer(&layout(), &keys, &answer, alive).unwrap();
+
+    assert_eq!(snapshot.revision, 20);
+    let revisions: Vec<u64> = snapshot
+        .read
+        .iter()
+        .map(|(_, revision)| *revision)
+        .collect();
+    assert_eq!(revisions, [1, 2, 3, 4, 5, 6, 7, 0]);
+    let g = graph("g");
+    assert_eq!(snapshot.entry(&g).unwrap().value, entry("g"));
+    assert_eq!(snapshot.entry(&g).unwrap().revision, Revision::new(1));
+    assert_eq!(snapshot.claim(&g).unwrap().value, claim("g"));
+    assert_eq!(snapshot.migration(&g).unwrap().value, record("g"));
+    assert_eq!(snapshot.token(&g), Some(&token));
+    assert_eq!(
+        snapshot.node(&node("n1")).unwrap().value,
+        registration("n1")
+    );
+    assert_eq!(snapshot.tenant(&acme()).unwrap().graphs, 3);
+    assert!(snapshot.entry(&graph("absent")).is_none());
+    assert!(!snapshot.lease_alive(LeaseId::new(9)));
+    assert!(snapshot.lease_alive(LeaseId::new(10)));
+
+    let compare = compares(&layout(), &snapshot);
+    assert_eq!(compare.len(), keys.len());
+    assert_eq!(decoded_key(&compare[0]["key"]), "/k/graphs/g");
+    assert_eq!(compare[0]["mod_revision"], "1");
+    assert_eq!(compare[7]["mod_revision"], "0");
+    assert_eq!(compare[7]["target"], "MOD");
+
+    let short = json!({"responses": [{"response_range": {}}]});
+    assert!(Snapshot::from_answer(&layout(), &keys, &short, HashMap::new()).is_err());
+    let corrupt =
+        json!({"responses": [{"response_range": {"kvs": [kv_json(&keys[0], b"{", 1, 0)]}}]});
+    assert!(matches!(
+        Snapshot::from_answer(&layout(), &keys[..1], &corrupt, HashMap::new()),
+        Err(ControlPlaneError::Corrupt { .. })
+    ));
+}
+
+#[test]
+fn writes_keep_the_index_and_tokens_in_step() {
+    let token = TransferToken::generate().unwrap();
+    let empty = Snapshot::default();
+    let writes = [
+        Write::PutEntry(entry("g")),
+        Write::PutClaim(claim("g")),
+        Write::PutMigration(record("g"), Some(token.clone())),
+        Write::PutMigration(record("g"), None),
+        Write::DeleteMigration(graph("g")),
+        Write::DeleteClaim(graph("g")),
+        Write::DeleteEntry(graph("g")),
+        Write::PutTenant(acme(), TenantState::default()),
+        Write::PutNode(registration("n1")),
+    ];
+    let ops = operations(&layout(), &empty, &writes);
+    let described: Vec<(String, String, Option<String>)> = ops
+        .iter()
+        .map(|op| {
+            let (kind, body) = op.as_object().unwrap().iter().next().unwrap();
+            let lease = body.get("lease").and_then(Json::as_str).map(str::to_owned);
+            (kind.clone(), decoded_key(&body["key"]), lease)
+        })
+        .collect();
+    let index = layout().key(&Key::Index(acme(), graph("g")));
+    let expected = [
+        ("request_put", "/k/graphs/g".to_owned(), None),
+        ("request_put", index, None),
+        (
+            "request_put",
+            "/k/claims/g".to_owned(),
+            Some("7".to_owned()),
+        ),
+        ("request_put", "/k/migrations/g".to_owned(), None),
+        ("request_put", "/k/tokens/g".to_owned(), None),
+        ("request_put", "/k/migrations/g".to_owned(), None),
+        ("request_delete_range", "/k/migrations/g".to_owned(), None),
+        ("request_delete_range", "/k/tokens/g".to_owned(), None),
+        ("request_delete_range", "/k/claims/g".to_owned(), None),
+        ("request_delete_range", "/k/graphs/g".to_owned(), None),
+        ("request_put", "/k/tenants/nacme".to_owned(), None),
+        (
+            "request_put",
+            "/k/nodes/n1".to_owned(),
+            Some("7".to_owned()),
+        ),
+    ];
+    let expected: Vec<(String, String, Option<String>)> = expected
+        .into_iter()
+        .map(|(kind, key, lease)| (kind.to_owned(), key, lease))
+        .collect();
+    assert_eq!(described, expected);
+    let token_value = &ops[4]["request_put"]["value"];
+    assert_eq!(
+        base64_decode(token_value.as_str().unwrap()).unwrap(),
+        token.expose_hex().into_bytes()
+    );
+
+    // With the entry already stored, a put keeps its index key and a
+    // delete removes it.
+    let mut stored = Snapshot::default();
+    stored.entries.insert(
+        graph("g"),
+        Versioned {
+            value: entry("g"),
+            revision: Revision::new(3),
+        },
+    );
+    let ops = operations(
+        &layout(),
+        &stored,
+        &[Write::PutEntry(entry("g")), Write::DeleteEntry(graph("g"))],
+    );
+    let keys: Vec<String> = ops
+        .iter()
+        .map(|op| decoded_key(&op.as_object().unwrap().values().next().unwrap()["key"]))
+        .collect();
+    let index = layout().key(&Key::Index(acme(), graph("g")));
+    assert_eq!(keys, ["/k/graphs/g", "/k/graphs/g", index.as_str()]);
+}
+
+#[test]
+fn listings_decode_pages() {
+    let layout = layout();
+    let prefix = layout.index_prefix(&acme());
+    let kvs: Vec<Kv> = ["a", "b", "c"]
+        .into_iter()
+        .map(|id| Kv {
+            key: layout.key(&Key::Index(acme(), graph(id))).into_bytes(),
+            ..Kv::default()
+        })
+        .chain([Kv {
+            key: b"/k/index/other".to_vec(),
+            ..Kv::default()
+        }])
+        .collect();
+    let (graphs, more) = index_page(&layout, &prefix, &kvs, 2);
+    assert_eq!(graphs, [graph("a"), graph("b")]);
+    assert!(more);
+    let (graphs, more) = index_page(&layout, &prefix, &kvs, 3);
+    assert_eq!(graphs.len(), 3);
+    assert!(!more);
+
+    let nodes = [Kv {
+        key: b"/k/nodes/n1".to_vec(),
+        value: codec::encode_node(&registration("n1")),
+        mod_revision: 4,
+        lease: 7,
+    }];
+    let decoded = decode_all(&nodes, |name, kv| {
+        codec::decode_node(name, &kv.value, LeaseId::new(kv.lease))
+    })
+    .unwrap();
+    assert_eq!(decoded, [registration("n1")]);
+}
+
+#[test]
+fn watch_scopes_map_to_prefixes() {
+    let layout = layout();
+    let cases = [
+        (WatchScope::All, "/k/"),
+        (WatchScope::Graph(graph("g")), "/k/"),
+        (WatchScope::Catalog, "/k/graphs/"),
+        (WatchScope::Claims, "/k/claims/"),
+        (WatchScope::Migrations, "/k/migrations/"),
+        (WatchScope::Nodes, "/k/nodes/"),
+    ];
+    for (scope, expected) in cases {
+        assert_eq!(prefix(&layout, &scope), expected);
+    }
+}
+
+fn event(key: &Key, value: &[u8], revision: u64, deleted: Option<Json>) -> Json {
+    let mut event = json!({"kv": kv_json(key, value, revision, 7)});
+    if let Some(kind) = deleted {
+        event["type"] = kind;
+    }
+    event
+}
+
+#[test]
+fn watch_messages_become_events_across_chunks() {
+    let mut decoder = Decoder::new(layout(), WatchScope::All);
+    assert_eq!(decoder.next().unwrap(), None);
+    let message = json!({"result": {
+        "header": {"revision": "9"},
+        "events": [
+            event(&Key::Entry(graph("g")), &codec::encode_entry(&entry("g")), 3, None),
+            event(&Key::Claim(graph("g")), &codec::encode_claim(&claim("g")), 4, None),
+            event(&Key::Migration(graph("g")), &codec::encode_migration(&record("g")), 5, None),
+            event(&Key::Node(node("n1")), &codec::encode_node(&registration("n1")), 6, None),
+            event(&Key::Tenant(acme()), b"{}", 6, None),
+            event(&Key::Entry(graph("g")), b"", 7, Some(json!("DELETE"))),
+            event(&Key::Claim(graph("g")), b"", 7, Some(json!(1))),
+            event(&Key::Migration(graph("g")), b"", 7, Some(json!("DELETE"))),
+            event(&Key::Node(node("n1")), b"", 8, Some(json!("DELETE"))),
+            event(&Key::Token(graph("g")), b"", 8, Some(json!("DELETE"))),
+        ],
+    }});
+    let bytes = serde_json::to_vec(&json!({"result": {"created": true}})).unwrap();
+    let mut stream = bytes;
+    stream.extend_from_slice(b"\n");
+    stream.extend(serde_json::to_vec(&message).unwrap());
+    let (first, second) = stream.split_at(stream.len() / 2);
+    decoder.push(first);
+    assert_eq!(decoder.next().unwrap(), None);
+    decoder.push(second);
+    decoder.push(b"\n ");
+
+    let mut changes = Vec::new();
+    while let Some(event) = decoder.next().unwrap() {
+        changes.push((event.revision.get(), event.change));
+    }
+    let expected = vec![
+        (
+            3,
+            Change::Graph(Versioned {
+                value: entry("g"),
+                revision: Revision::new(3),
+            }),
+        ),
+        (
+            4,
+            Change::Claim(Versioned {
+                value: claim("g"),
+                revision: Revision::new(4),
+            }),
+        ),
+        (
+            5,
+            Change::Migration(Versioned {
+                value: record("g"),
+                revision: Revision::new(5),
+            }),
+        ),
+        (
+            6,
+            Change::Node(Versioned {
+                value: registration("n1"),
+                revision: Revision::new(6),
+            }),
+        ),
+        (7, Change::GraphRemoved(graph("g"))),
+        (7, Change::ClaimRemoved(graph("g"))),
+        (7, Change::MigrationRemoved(graph("g"))),
+        (8, Change::NodeRemoved(node("n1"))),
+    ];
+    assert_eq!(changes, expected);
+}
+
+#[test]
+fn watch_scopes_filter_events() {
+    let mut decoder = Decoder::new(layout(), WatchScope::Graph(graph("h")));
+    let message = json!({"result": {"events": [
+        event(&Key::Entry(graph("g")), b"", 3, Some(json!("DELETE"))),
+        event(&Key::Entry(graph("h")), b"", 4, Some(json!("DELETE"))),
+    ]}});
+    decoder.push(&serde_json::to_vec(&message).unwrap());
+    let event = decoder.next().unwrap().unwrap();
+    assert_eq!(event.change, Change::GraphRemoved(graph("h")));
+    assert_eq!(decoder.next().unwrap(), None);
+}
+
+#[test]
+fn watch_errors_are_reported() {
+    let failure = |message: Json| {
+        let mut decoder = Decoder::new(layout(), WatchScope::All);
+        decoder.push(&serde_json::to_vec(&message).unwrap());
+        decoder.next().unwrap_err()
+    };
+    assert_eq!(
+        failure(json!({"result": {"canceled": true, "compact_revision": "12"}})),
+        ControlPlaneError::Compacted {
+            compact_revision: Revision::new(12)
+        }
+    );
+    assert_eq!(
+        failure(json!({"result": {"canceled": true, "cancel_reason": "permission denied"}})),
+        ControlPlaneError::Unavailable("etcd: permission denied".into())
+    );
+    assert_eq!(
+        failure(json!({"result": {"canceled": true}})),
+        ControlPlaneError::Unavailable("etcd: the watch was canceled".into())
+    );
+    assert!(matches!(
+        failure(json!({"error": {"grpc_code": 14, "message": "stream lost"}})),
+        ControlPlaneError::Unavailable(detail) if detail.contains("stream lost")
+    ));
+    assert!(matches!(
+        failure(json!({"result": {"events": [{"kv": {"key": 3}}]}})),
+        ControlPlaneError::Unavailable(_)
+    ));
+    let corrupt = event(&Key::Entry(graph("g")), b"{", 3, None);
+    assert!(matches!(
+        failure(json!({"result": {"events": [corrupt]}})),
+        ControlPlaneError::Corrupt { .. }
+    ));
+
+    let mut decoder = Decoder::new(layout(), WatchScope::All);
+    decoder.push(b"]");
+    assert!(decoder.next().is_err());
+}

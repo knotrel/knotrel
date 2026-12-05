@@ -43,7 +43,14 @@ live in one external authority, an etcd v3 cluster
   controllable clock (`ManualClock`) and per-node fault injection (a cut-off
   connection, a request that is not delivered, an answer that is lost), for
   tests.
-- The etcd implementation follows in a later change.
+- `EtcdControlPlane`: the implementation on an etcd v3 cluster (3.5 or
+  later). Each node authenticates with its own TLS client certificate, given
+  by file path in `EtcdConfig`. Every write reads the values its
+  preconditions depend on and commits only if none of them changed, so the
+  preconditions are the same code as the in-memory implementation's. Claims
+  and registrations are attached to the node's etcd lease. It talks to
+  etcd's JSON gateway over HTTP/1.1, so building it needs no Protocol
+  Buffers compiler.
 
 The crate depends on no other Knotrel crate: identifiers are validated text,
 and graph records are opaque to it.
