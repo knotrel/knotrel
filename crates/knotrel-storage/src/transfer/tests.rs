@@ -1277,14 +1277,17 @@ fn marks_that_cannot_be_read_are_io_errors() {
         super::mark::read_mark_with(&fault, &root),
         Err(TransferError::Io { op: IoOp::Read, .. })
     ));
-    // A mark that is a directory cannot be read: the copy is not deleted.
-    std::fs::remove_file(root.join(MIGRATION_MARK_FILE)).unwrap();
-    std::fs::create_dir(root.join(MIGRATION_MARK_FILE)).unwrap();
-    assert!(matches!(
-        delete_migration_copy(&root),
-        Err(TransferError::Io { .. })
-    ));
+    // A mark that cannot be read: the copy is not deleted.
+    fault.arm(Op::Open, 0, io::ErrorKind::PermissionDenied, false);
+    assert_eq!(
+        copy::delete_with(&fault, &root),
+        Err(TransferError::Io {
+            op: IoOp::Open,
+            kind: io::ErrorKind::PermissionDenied,
+        })
+    );
     assert!(root.join(SNAPSHOTS_DIR).is_dir());
+    assert!(root.join(MIGRATION_MARK_FILE).is_file());
 }
 
 #[test]
@@ -1293,16 +1296,13 @@ fn a_copy_under_a_file_cannot_be_created() {
     std::fs::create_dir_all(&dir.0).unwrap();
     let file = dir.0.join("file");
     std::fs::write(&file, b"x").unwrap();
-    assert!(matches!(
-        MigrationCopy::create(
-            file.join("sub").join("copy"),
-            GRAPH,
-            "m",
-            CopyOptions::default()
-        ),
-        Err(TransferError::Io {
-            op: IoOp::CreateDir,
-            ..
-        })
-    ));
+    // The error kind differs between platforms; nothing is created either way.
+    let created = MigrationCopy::create(
+        file.join("sub").join("copy"),
+        GRAPH,
+        "m",
+        CopyOptions::default(),
+    );
+    assert!(created.is_err(), "{created:?}");
+    assert_eq!(std::fs::read(&file).unwrap(), b"x");
 }

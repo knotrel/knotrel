@@ -591,13 +591,18 @@ pub(crate) fn claim_with(
 /// - [`TransferError::Io`] if the mark cannot be read or a file cannot be
 ///   removed; what was removed before stays removed, and the mark stays.
 pub fn delete_migration_copy(dir: impl AsRef<Path>) -> Result<bool, TransferError> {
-    let dir = dir.as_ref();
-    let names = match RealFs.list(dir) {
+    delete_with(&RealFs, dir.as_ref())
+}
+
+/// [`delete_migration_copy`] reading the directory and its mark through
+/// `fs`.
+pub(crate) fn delete_with(fs: &dyn Fs, dir: &Path) -> Result<bool, TransferError> {
+    let names = match fs.list(dir) {
         Ok(names) => names,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(TransferError::io(IoOp::List, &e)),
     };
-    let marked = match read_mark_with(&RealFs, dir) {
+    let marked = match read_mark_with(fs, dir) {
         Ok(mark) => mark.is_some(),
         Err(TransferError::CorruptMark(_) | TransferError::UnsupportedMarkVersion { .. }) => true,
         Err(error) => return Err(error),
@@ -622,6 +627,6 @@ pub fn delete_migration_copy(dir: impl AsRef<Path>) -> Result<bool, TransferErro
     fs::remove_dir(dir).map_err(|e| TransferError::io(IoOp::Remove, &e))?;
     // Best effort: the deletion is complete either way, and a copy that
     // reappears after a crash is still marked or empty.
-    let _ = RealFs.sync_dir(dir.parent().unwrap_or(dir));
+    let _ = fs.sync_dir(dir.parent().unwrap_or(dir));
     Ok(true)
 }
