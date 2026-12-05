@@ -1895,6 +1895,80 @@ are covered in [compatibility.md](compatibility.md#71-storage-format-versions):
 **No point-in-time recovery.** A backup restores to its end position only;
 writes acknowledged after it are lost.
 
+## Cluster mode (planned for 1.5)
+
+**Planned, not implemented.** Designed in
+[ADR 0024](architecture/0024-whole-graph-distribution.md) to
+[ADR 0029](architecture/0029-migration-transport-trust-boundary.md) and
+tracked on [#161](https://github.com/knotrel/knotrel/issues/161). Everything
+in this section will be Experimental. Names may change before the release,
+and routes, headers and errors will enter [openapi.yaml](openapi.yaml) with
+their implementation.
+
+Cluster mode is off by default. Without it nothing in this section applies,
+and no answer, field or header changes. With it, created graphs are spread
+over several nodes, each graph owned by one node at a time. The default
+graph stays local to each node, and its routes never give the answers
+below.
+
+**Which graphs can move:** `durable` graphs and `source_managed` graphs with
+persistence `snapshot`. `standalone` graphs and `source_managed` graphs
+without persistence stay on their node.
+
+**Where each route is served.**
+
+- Any node serves the resource routes (`GET /v1/graphs`, and `GET`, `PATCH`
+  and `DELETE /v1/graphs/{graph_id}`) from the cluster catalog. Listing is
+  cluster-wide within the tenant.
+- Only the owner serves a created graph's data, feeder, snapshot and backup
+  routes.
+- Authentication, the role check and the lookup in the tenant's scope come
+  first, as today. A graph outside the tenant's scope answers 404
+  `graph_not_found` on every node.
+
+**Answers on the routes of created graphs.**
+
+| Code | Status | When | Applied? | What the client does |
+| --- | --- | --- | --- | --- |
+| `graph_not_owned` | 421 | Another node owns the graph, or this node no longer holds it | **No**, guaranteed | Send the same request, writes included, to `owner.url`. Follow at most three hints, and stop on a hint that names the node that gave it, or an epoch not higher than the previous one |
+| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and feeder requests of a `source_managed` graph | **No**, guaranteed | Retry after `Retry-After`. The next answer may be 421 with the new owner |
+| `graph_owner_unavailable` | 503 | The graph's owner is lost and nobody owns it yet | **No**, not by this node. An earlier attempt sent to the lost owner keeps an unknown outcome | Retry later |
+| `commit_unconfirmed` | 503 | The owner lost its lease between the log sync and the answer | **Unknown**: the write may be committed | As after a timeout. For a durable graph, retry with the same `Idempotency-Key` on the current owner: the original outcome is returned, and the write applies at most once |
+
+A 421 body adds an `owner` object to the usual error body:
+
+```json
+{"result":"error","code":"graph_not_owned","message":"...",
+ "owner":{"node":"n2","url":"https://n2.example:8080","epoch":"7"}}
+```
+
+`owner` is `null` while the graph has no owner. `url` is the client endpoint
+the owner's operator configured, never a value taken from a request. The
+epoch is a decimal string.
+
+**Timeouts and lost connections** keep the 1.4 rule: the outcome is unknown,
+and only a durable graph with an `Idempotency-Key` makes a retry safe. The
+idempotency window moves with the graph.
+
+**A feeder after a move** gets 421 from the old owner, then 409
+`stale_instance_id` from the new one. It opens a session, resumes after
+`applied_source_position` and sends a barrier, as after a restart.
+`generation`, `state_version` and `applied_source_position` are preserved.
+
+**Planned settings.**
+
+| Variable | Purpose |
+| --- | --- |
+| `KNOTREL_CLUSTER` | Turns cluster mode on. Requires `KNOTREL_DATA_DIR` and the storage format opt-in of [#294](https://github.com/knotrel/knotrel/issues/294) |
+| `KNOTREL_CLUSTER_NODE_ID` | This node's identifier |
+| `KNOTREL_CLUSTER_ADVERTISE_URL` | The client endpoint returned in hints |
+| `KNOTREL_CLUSTER_INTERNAL_LISTEN` | The internal listener for migration traffic, on a network only cluster nodes reach ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)) |
+| `KNOTREL_CLUSTER_ETCD_ENDPOINTS`, `_CA_FILE`, `_CERT_FILE`, `_KEY_FILE` | etcd endpoints and TLS client credentials |
+| `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | Bound of the write cutover, default 5000 |
+
+Administration routes (drain, move, node status, placement) will live under
+`/v1/cluster/` with a new role, `cluster-admin`.
+
 ## Inspection (opt-in)
 
 Four read-only routes let a client discover nodes and edges without knowing
