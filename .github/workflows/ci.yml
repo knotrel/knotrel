@@ -105,10 +105,11 @@ jobs:
       # API always fail; an approved one is declared in the crate's
       # cargo-semver-checks lint configuration, reviewed with the change.
       # knotrel-runtime and knotrel-storage have no release to compare against
-      # before v1.3.0 (their whole API is Experimental, docs/stability.md);
-      # drop the exclusions once the previous release tag contains the crates.
+      # before v1.3.0, nor knotrel-cluster before its first release (their
+      # whole API is Experimental, docs/stability.md); drop each exclusion
+      # once the previous release tag contains the crate.
       - name: Public Rust API (cargo-semver-checks)
-        run: cargo semver-checks check-release --workspace --exclude knotrel-runtime --exclude knotrel-storage --baseline-rev "${{ steps.base.outputs.tag }}" --release-type minor
+        run: cargo semver-checks check-release --workspace --exclude knotrel-cluster --exclude knotrel-runtime --exclude knotrel-storage --baseline-rev "${{ steps.base.outputs.tag }}" --release-type minor
       - name: HTTP API (OpenAPI compatibility)
         shell: bash
         run: |

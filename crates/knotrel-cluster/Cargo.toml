@@ -1,0 +1,21 @@
+[package]
+name = "knotrel-cluster"
+description = "Cluster control plane for Knotrel: graph catalog, ownership claims, migration records and creation idempotency."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+readme = "README.md"
+publish.workspace = true
+
+[dependencies]
+# Transfer tokens (ADR 0029) from the operating system's random source.
+getrandom.workspace = true
+
+[dev-dependencies]
+# Checks that the cluster-wide creation window keeps the 1.4 rule (ADR 0022).
+knotrel-storage.workspace = true
+
+[lints]
+workspace = true
