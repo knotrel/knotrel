@@ -179,8 +179,13 @@ async fn graph_lifecycle_and_claims() {
         cp.claim_of(id.clone()).await.unwrap().unwrap().value.lease,
         l1
     );
+    // Another node may not take a graph whose owner still holds its claim.
     assert!(matches!(
         conflict_of(cp.claim(claim_request(&id, &n2, l2, 1)).await),
+        Conflict::NotOwner { .. }
+    ));
+    assert!(matches!(
+        conflict_of(cp.adopt(claim_request(&id, &n2, l2, 1), n1.clone()).await),
         Conflict::ClaimHeld { .. }
     ));
     let active = cp
