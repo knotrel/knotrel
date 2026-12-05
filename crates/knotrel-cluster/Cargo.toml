@@ -30,7 +30,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 [dev-dependencies]
 # Checks that the cluster-wide creation window keeps the 1.4 rule (ADR 0022).
 knotrel-storage.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "io-util"] }
 
 [lints]
 workspace = true

@@ -229,7 +229,8 @@ impl Transport {
         let tcp = TcpStream::connect((endpoint.host.as_str(), endpoint.port))
             .await
             .map_err(|error| error.to_string())?;
-        tcp.set_nodelay(true).map_err(|error| error.to_string())?;
+        // Small requests and answers; Nagle's delay only adds latency.
+        let _ = tcp.set_nodelay(true);
         let tls = self
             .connector
             .connect(endpoint.server_name.clone(), tcp)
@@ -265,9 +266,11 @@ impl Transport {
 
     fn give_back(&self, sender: SendRequest<Full<Bytes>>, host: String) {
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        if idle.len() < MAX_IDLE {
-            idle.push((sender, host));
+        // Keep the newest connections: an old one is the likeliest to be closed.
+        if idle.len() >= MAX_IDLE {
+            idle.remove(0);
         }
+        idle.push((sender, host));
     }
 
     fn request(path: &str, host: &str, body: Vec<u8>) -> hyper::Request<Full<Bytes>> {
@@ -448,5 +451,196 @@ mod tests {
         .unwrap_err();
         assert!(matches!(error, ControlPlaneError::Invalid(detail) if detail.contains("CA file")));
         assert!(Transport::new(&[], missing, missing, missing, Duration::from_secs(1)).is_err());
+    }
+
+    use super::super::fake::{Reply, fixture, serve};
+    use std::io::Write as _;
+
+    fn transport(endpoints: Vec<String>, timeout: Duration) -> Transport {
+        Transport::new(
+            &endpoints,
+            &fixture("ca.pem"),
+            &fixture("client.pem"),
+            &fixture("client-key.pem"),
+            timeout,
+        )
+        .unwrap()
+    }
+
+    /// A temporary file holding `text`.
+    fn temp_file(name: &str, text: &str) -> std::path::PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("knotrel-cluster-{}-{name}", std::process::id()));
+        std::fs::File::create(&path)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+        path
+    }
+
+    fn invalid(error: ControlPlaneError, what: &str) {
+        assert!(
+            matches!(&error, ControlPlaneError::Invalid(detail) if detail.contains(what)),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn tls_files_are_checked() {
+        let (ca, cert, key) = (
+            fixture("ca.pem"),
+            fixture("client.pem"),
+            fixture("client-key.pem"),
+        );
+        let none = temp_file("none.pem", "no PEM here\n");
+        let garbage = temp_file(
+            "garbage.pem",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        );
+        let broken = temp_file(
+            "broken.pem",
+            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        );
+        let second = Duration::from_secs(1);
+        let endpoints = ["https://127.0.0.1:1".to_owned()];
+        let new = |ca: &Path, cert: &Path, key: &Path| {
+            Transport::new(&endpoints, ca, cert, key, second).unwrap_err()
+        };
+        invalid(new(&none, &cert, &key), "CA file");
+        invalid(new(&garbage, &cert, &key), "CA file");
+        invalid(new(&broken, &cert, &key), "CA file");
+        invalid(new(&ca, &none, &key), "certificate file");
+        invalid(new(&ca, &broken, &key), "certificate file");
+        invalid(new(&ca, &cert, &none), "key file");
+        // The server's key does not match the client certificate.
+        invalid(new(&ca, &cert, &fixture("server-key.pem")), "key file");
+        let bad_endpoint = ["http://127.0.0.1:1".to_owned()];
+        assert!(Transport::new(&bad_endpoint, &ca, &cert, &key, second).is_err());
+
+        let debug = format!("{:?}", transport(endpoints.to_vec(), second));
+        assert!(
+            debug.contains("Transport") && debug.contains("127.0.0.1"),
+            "{debug}"
+        );
+        for path in [none, garbage, broken] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[tokio::test]
+    async fn answers_and_failures_are_told_apart() {
+        let endpoint = serve(|path, body| match path {
+            "/ok" => Reply::Json(200, format!("{{\"echo\":{body}}}")),
+            "/refused" => Reply::Json(400, r#"{"code":9,"message":"no"}"#.into()),
+            "/bare" => Reply::Json(500, "{}".into()),
+            "/error" => Reply::Json(200, r#"{"error":{"grpc_code":14,"message":"lost"}}"#.into()),
+            "/garbled" => Reply::Json(200, "not json".into()),
+            "/truncated" => Reply::Truncated,
+            "/hang" => Reply::Hang,
+            _ => Reply::Close,
+        })
+        .await;
+        let client = transport(vec![endpoint], Duration::from_secs(5));
+        let value = client.post("/ok", b"[1]".to_vec()).await.unwrap();
+        assert_eq!(value["echo"], serde_json::json!([1]));
+        // The connection went back to the pool and is reused.
+        assert_eq!(client.post("/ok", b"2".to_vec()).await.unwrap()["echo"], 2);
+
+        let status = |failure| match failure {
+            Failure::Status { code, message } => (code, message),
+            other => panic!("{other:?}"),
+        };
+        let refused = client.post("/refused", b"{}".to_vec()).await.unwrap_err();
+        assert_eq!(status(refused), (9, "no".to_owned()));
+        let bare = client.post("/bare", b"{}".to_vec()).await.unwrap_err();
+        assert_eq!(status(bare), (0, "etcd answered HTTP 500".to_owned()));
+        let error = client.post("/error", b"{}".to_vec()).await.unwrap_err();
+        assert_eq!(status(error), (14, "lost".to_owned()));
+        for path in ["/garbled", "/truncated", "/closed"] {
+            let failure = client.post(path, b"{}".to_vec()).await.unwrap_err();
+            assert!(matches!(failure, Failure::Sent(_)), "{path}: {failure:?}");
+        }
+
+        let impatient = transport(client_endpoints(&client), Duration::from_millis(200));
+        let failure = impatient.post("/hang", b"{}".to_vec()).await.unwrap_err();
+        assert!(matches!(failure, Failure::Sent(detail) if detail.contains("within")));
+    }
+
+    fn client_endpoints(client: &Transport) -> Vec<String> {
+        client
+            .endpoints
+            .iter()
+            .map(|endpoint| format!("https://{}:{}", endpoint.host, endpoint.port))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_pool_keeps_the_newest_connections() {
+        let endpoint = serve(|_, _| Reply::Json(200, "{}".into())).await;
+        let client = transport(vec![endpoint], Duration::from_secs(5));
+        let post = || client.post("/a", b"{}".to_vec());
+        let answers = tokio::join!(post(), post(), post(), post(), post(), post());
+        for answer in [
+            answers.0, answers.1, answers.2, answers.3, answers.4, answers.5,
+        ] {
+            answer.unwrap();
+        }
+        let idle = client.idle.lock().unwrap().len();
+        assert_eq!(idle, MAX_IDLE);
+    }
+
+    #[tokio::test]
+    async fn closed_idle_connections_are_replaced() {
+        let endpoint = serve(|_, _| Reply::JsonThenClose(200, "{}".into())).await;
+        let client = transport(vec![endpoint], Duration::from_secs(5));
+        client.post("/a", b"{}".to_vec()).await.unwrap();
+        // Let the client see the server close the pooled connection.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.post("/b", b"{}".to_vec()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_server_without_tls_is_skipped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain = format!(
+            "https://127.0.0.1:{}",
+            listener.local_addr().unwrap().port()
+        );
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                use tokio::io::AsyncWriteExt as _;
+                let _ = tcp.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            }
+        });
+        let endpoint = serve(|_, _| Reply::Json(200, "{}".into())).await;
+        let client = transport(vec![plain.clone(), endpoint], Duration::from_secs(5));
+        client.post("/a", b"{}".to_vec()).await.unwrap();
+        // Port 1 refuses connections.
+        let alone = transport(
+            vec!["https://127.0.0.1:1".into(), plain],
+            Duration::from_secs(5),
+        );
+        let failure = alone.post("/a", b"{}".to_vec()).await.unwrap_err();
+        assert!(matches!(failure, Failure::NotSent(_)), "{failure:?}");
+    }
+
+    #[tokio::test]
+    async fn streams_report_refusals() {
+        let endpoint = serve(|path, _| match path {
+            "/refused" => Reply::Json(400, r#"{"code":3,"message":"bad watch"}"#.into()),
+            "/hang" => Reply::Hang,
+            _ => Reply::Close,
+        })
+        .await;
+        let client = transport(vec![endpoint], Duration::from_millis(300));
+        let refused = client.stream("/refused", b"{}".to_vec()).await.unwrap_err();
+        assert!(
+            matches!(refused, Failure::Status { code: 3, .. }),
+            "{refused:?}"
+        );
+        let closed = client.stream("/closed", b"{}".to_vec()).await.unwrap_err();
+        assert!(matches!(closed, Failure::Sent(_)), "{closed:?}");
+        let hung = client.stream("/hang", b"{}".to_vec()).await.unwrap_err();
+        assert!(matches!(hung, Failure::Sent(_)), "{hung:?}");
     }
 }

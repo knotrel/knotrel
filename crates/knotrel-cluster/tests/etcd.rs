@@ -207,6 +207,13 @@ async fn graph_lifecycle_and_claims() {
         .await
         .unwrap();
     assert_eq!(adopted.value.epoch.get(), 2);
+    // Releasing and claiming again takes the next epoch.
+    cp.release(id.clone(), n2.clone(), adopted.value.epoch)
+        .await
+        .unwrap();
+    assert!(cp.claim_of(id.clone()).await.unwrap().is_none());
+    let reclaimed = cp.claim(claim_request(&id, &n2, l2, 2)).await.unwrap();
+    assert_eq!(reclaimed.value.epoch.get(), 3);
     let entry = cp.graph(id.clone()).await.unwrap().unwrap();
     assert_eq!(entry.value.owner, n2);
 

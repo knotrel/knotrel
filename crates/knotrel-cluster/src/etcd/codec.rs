@@ -232,15 +232,15 @@ impl Layout {
 
 /// The smallest key after every key that starts with `prefix` (etcd's
 /// `range_end` for a prefix).
+///
+/// UTF-8 text never holds the byte `0xff`, so incrementing the last byte
+/// never overflows. Prefixes are never empty: [`EtcdControlPlane::connect`](super::EtcdControlPlane::connect)
+/// requires them to start with `/`.
 pub(crate) fn prefix_end(prefix: &str) -> Vec<u8> {
     let mut end = prefix.as_bytes().to_vec();
-    while let Some(last) = end.pop() {
-        if last < 0xff {
-            end.push(last + 1);
-            return end;
-        }
-    }
-    vec![0]
+    let last = end.len() - 1;
+    end[last] += 1;
+    end
 }
 
 // ----- Values -------------------------------------------------------------------
@@ -265,10 +265,8 @@ fn parse<'a, T: Deserialize<'a>>(key: &str, value: &'a [u8]) -> Result<T, Contro
 }
 
 fn field<T>(key: &str, result: Result<T, ControlPlaneError>) -> Result<T, ControlPlaneError> {
-    result.map_err(|error| match error {
-        ControlPlaneError::Invalid(detail) => corrupt(key, detail),
-        other => other,
-    })
+    // The identifier constructors fail only with `Invalid`.
+    result.map_err(|error| corrupt(key, error.to_string()))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -627,6 +625,13 @@ mod tests {
             created_at_ms: 7,
         };
         assert_eq!(decode_entry("k", &encode_entry(&entry)).unwrap(), entry);
+        for state in [GraphState::Loading, GraphState::Active] {
+            let entry = CatalogEntry {
+                state,
+                ..entry.clone()
+            };
+            assert_eq!(decode_entry("k", &encode_entry(&entry)).unwrap(), entry);
+        }
         let claim = Claim {
             graph: graph.clone(),
             owner: node.clone(),
@@ -712,5 +717,27 @@ mod tests {
             decode_token("k", b"zz"),
             Err(ControlPlaneError::Corrupt { .. })
         ));
+        let unknown_state = br#"{"v":1,"graph":"g","tenant":null,"record":"","owner":"n","epoch":0,"state":"gone","created_at_ms":0}"#;
+        assert!(matches!(
+            decode_entry("k", unknown_state),
+            Err(ControlPlaneError::Corrupt { .. })
+        ));
+        let unknown_move = br#"{"v":1,"graph":"g","source":"a","destination":"b","epoch":0,"state":"lost","position":null}"#;
+        assert!(matches!(
+            decode_migration("k", unknown_move),
+            Err(ControlPlaneError::Corrupt { .. })
+        ));
+        let tenant = TenantId::local_default();
+        for creation in [
+            r#"{"key":"k","digest":"0g","graph":"g","created_at_ms":0}"#,
+            r#"{"key":"k","digest":"abc","graph":"g","created_at_ms":0}"#,
+            r#"{"key":"","digest":"ab","graph":"g","created_at_ms":0}"#,
+        ] {
+            let value = format!(r#"{{"v":1,"graphs":1,"creations":[{creation}]}}"#);
+            assert!(matches!(
+                decode_tenant("k", value.as_bytes(), &tenant),
+                Err(ControlPlaneError::Corrupt { .. })
+            ));
+        }
     }
 }

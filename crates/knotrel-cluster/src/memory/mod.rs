@@ -65,17 +65,13 @@ impl ManualClock {
     /// Moves the clock forward by `by`, saturating at `u64::MAX` ms.
     pub fn advance(&self, by: Duration) {
         let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
-        let mut current = self.0.load(Ordering::SeqCst);
-        loop {
-            let next = current.saturating_add(by);
-            match self
-                .0
-                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
+        // `try_update` retries if another thread moved the clock meanwhile;
+        // the closure never refuses, so the result is always `Ok`.
+        let _ = self
+            .0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_add(by))
+            });
     }
 }
 
@@ -497,9 +493,8 @@ impl State {
                 self.emit(revision, Change::Graph(versioned));
             }
             Write::DeleteEntry(graph) => {
-                if self.graphs.remove(&graph).is_some() {
-                    self.emit(revision, Change::GraphRemoved(graph));
-                }
+                self.graphs.remove(&graph);
+                self.emit(revision, Change::GraphRemoved(graph));
             }
             Write::PutClaim(claim) => {
                 let versioned = Versioned {
@@ -511,9 +506,8 @@ impl State {
                 self.emit(revision, Change::Claim(versioned));
             }
             Write::DeleteClaim(graph) => {
-                if self.claims.remove(&graph).is_some() {
-                    self.emit(revision, Change::ClaimRemoved(graph));
-                }
+                self.claims.remove(&graph);
+                self.emit(revision, Change::ClaimRemoved(graph));
             }
             Write::PutMigration(record, token) => {
                 let versioned = Versioned {
@@ -521,25 +515,25 @@ impl State {
                     revision,
                 };
                 let graph = versioned.value.graph.clone();
-                match (self.migrations.get_mut(&graph), token) {
-                    (_, Some(token)) => {
-                        self.migrations.insert(
-                            graph,
-                            MigrationSlot {
-                                record: versioned.clone(),
-                                token,
-                            },
-                        );
+                // A new record comes with its token; a changed one keeps it.
+                match token {
+                    Some(token) => {
+                        let record = versioned.clone();
+                        self.migrations
+                            .insert(graph, MigrationSlot { record, token });
                     }
-                    (Some(slot), None) => slot.record = versioned.clone(),
-                    (None, None) => unreachable!("a new migration record comes with its token"),
+                    None => {
+                        self.migrations
+                            .get_mut(&graph)
+                            .expect("a changed migration record exists")
+                            .record = versioned.clone();
+                    }
                 }
                 self.emit(revision, Change::Migration(versioned));
             }
             Write::DeleteMigration(graph) => {
-                if self.migrations.remove(&graph).is_some() {
-                    self.emit(revision, Change::MigrationRemoved(graph));
-                }
+                self.migrations.remove(&graph);
+                self.emit(revision, Change::MigrationRemoved(graph));
             }
             Write::PutTenant(tenant, state) => {
                 self.tenants.insert(tenant, state);

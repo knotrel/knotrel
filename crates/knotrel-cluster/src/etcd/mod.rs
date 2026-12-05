@@ -1,6 +1,8 @@
 //! The etcd v3 implementation of [`ControlPlane`].
 
 mod codec;
+#[cfg(test)]
+mod fake;
 mod transport;
 mod watch;
 

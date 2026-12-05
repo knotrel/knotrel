@@ -554,3 +554,95 @@ fn watch_errors_are_reported() {
     decoder.push(b"]");
     assert!(decoder.next().is_err());
 }
+
+#[test]
+fn a_claim_past_the_last_epoch_is_refused() {
+    let mut snapshot = Snapshot::default();
+    let mut exhausted = entry("g");
+    exhausted.epoch = Epoch::new(u64::MAX);
+    let versioned = |value| Versioned {
+        value,
+        revision: Revision::new(1),
+    };
+    snapshot.entries.insert(graph("g"), versioned(exhausted));
+    snapshot.nodes.insert(
+        node("n1"),
+        Versioned {
+            value: registration("n1"),
+            revision: Revision::new(1),
+        },
+    );
+    let request = ClaimRequest {
+        graph: graph("g"),
+        node: node("n1"),
+        lease: LeaseId::new(7),
+        expected_epoch: Epoch::new(u64::MAX),
+    };
+    assert!(matches!(
+        rules::claim(&snapshot, request, None),
+        Err(ControlPlaneError::Conflict(Conflict::EpochExhausted))
+    ));
+}
+
+async fn fake_plane(
+    handler: impl Fn(&str, &str) -> super::fake::Reply + Send + Sync + 'static,
+) -> EtcdControlPlane {
+    use super::fake::{fixture, serve};
+    let endpoint = serve(handler).await;
+    EtcdControlPlane::connect(EtcdConfig::new(
+        vec![endpoint],
+        fixture("ca.pem"),
+        fixture("client.pem"),
+        fixture("client-key.pem"),
+    ))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn writes_give_up_when_values_keep_changing() {
+    use super::fake::Reply;
+    let cp = fake_plane(|_, body| {
+        let request: Json = serde_json::from_str(body).unwrap();
+        if request.get("compare").is_some() {
+            return Reply::Json(200, r#"{"header":{"revision":"5"}}"#.into());
+        }
+        let reads = request["success"].as_array().map_or(0, Vec::len);
+        let responses = vec![json!({"response_range": {}}); reads];
+        Reply::Json(
+            200,
+            json!({"header": {"revision": "5"}, "responses": responses}).to_string(),
+        )
+    })
+    .await;
+    let error = cp.register_node(registration("n1")).await.unwrap_err();
+    assert!(
+        matches!(&error, ControlPlaneError::Unavailable(detail) if detail.contains("32 attempts")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn broken_watch_streams_are_reported() {
+    use super::fake::Reply;
+    let watches = std::sync::atomic::AtomicUsize::new(0);
+    let cp = fake_plane(move |_, _| {
+        // The first watch ends at once; the second breaks mid-stream.
+        if watches.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            Reply::Json(200, String::new())
+        } else {
+            Reply::Chunks(vec![r#"{"result":{"created":true}}"#.into()])
+        }
+    })
+    .await;
+    let mut ended = cp.watch(WatchScope::Catalog, Revision::ZERO).await.unwrap();
+    let error = ended.next().await.unwrap_err();
+    assert_eq!(
+        error,
+        ControlPlaneError::Unavailable("etcd closed the watch".into())
+    );
+    let mut cut = cp.watch(WatchScope::Claims, Revision::ZERO).await.unwrap();
+    assert!(matches!(
+        cut.next().await,
+        Err(ControlPlaneError::Unavailable(_))
+    ));
+}
