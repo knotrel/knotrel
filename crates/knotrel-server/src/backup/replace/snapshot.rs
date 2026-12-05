@@ -119,10 +119,17 @@ fn stage(
         .load(source.settings)
         .map_err(not_replayable)?
         .ok_or_else(unusable_snapshot)?;
+    resumable(&restored)?;
+    Ok((report, restored))
+}
+
+/// 422 `backup_corrupt` unless `restored`'s progress can start a generation
+/// (a generation, a source ID, epoch and position to resume from).
+fn resumable(restored: &RestoredGraph) -> Result<(), Refusal> {
     knotrel_runtime::GraphSync::new(1)
         .begin_restored_generation(&restored.progress)
-        .map_err(|error| not_replayable(error.to_string()))?;
-    Ok((report, restored))
+        .map(drop)
+        .map_err(|error| not_replayable(error.to_string()))
 }
 
 /// Why an installation did not happen.
@@ -257,8 +264,8 @@ pub(crate) mod faults {
         let replaced = current.with_file_name(format!("{}.replaced", id.as_str()));
         let injected = Err(io::Error::other("injected fault"));
         Some(match fault {
-            Fault::Staged => unreachable!("taken after staging"),
-            Fault::SwapRefused => injected,
+            // `Staged` is taken after staging, never here.
+            Fault::Staged | Fault::SwapRefused => injected,
             Fault::RolledBack => std::fs::rename(&current, &replaced)
                 .and_then(|()| std::fs::rename(&replaced, &current))
                 .and(injected),

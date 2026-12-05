@@ -181,10 +181,12 @@ fn current_graph(
         .map(BackupGraphRecord::from)
         .ok_or_else(not_replaceable)?;
     let kind = backup_kind(&record)
-        .filter(|kind| match kind.persistence() {
-            Persistence::Wal => backup == BackupKind::Durable,
-            Persistence::Snapshot => backup == BackupKind::ExternalSnapshot,
-            _ => false,
+        .filter(|kind| {
+            matches!(
+                (kind.persistence(), backup),
+                (Persistence::Wal, BackupKind::Durable)
+                    | (Persistence::Snapshot, BackupKind::ExternalSnapshot)
+            )
         })
         .ok_or_else(not_replaceable)?;
     Ok(CataloguedGraph::new(

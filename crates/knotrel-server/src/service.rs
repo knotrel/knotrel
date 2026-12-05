@@ -1126,6 +1126,12 @@ impl GraphState {
         Ok(state)
     }
 
+    /// The synchronization state, for tests that seed it directly.
+    #[cfg(test)]
+    pub(crate) fn sync_mut_for_test(&mut self) -> &mut GraphSync {
+        &mut self.sync
+    }
+
     /// Whether the generation counter can advance: a replace from a backup
     /// checks it before it publishes anything ([`Self::begin_replaced_generation`]).
     pub(crate) fn generation_can_advance(&self) -> bool {

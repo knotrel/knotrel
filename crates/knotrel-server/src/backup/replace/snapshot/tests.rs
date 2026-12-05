@@ -275,3 +275,65 @@ fn refusals_answer_their_codes() {
     let (running, _) = super::snapshot_running();
     assert_eq!(running.status(), StatusCode::CONFLICT);
 }
+
+/// A restored graph with `progress`, for the checks that run before a swap.
+fn restored(progress: knotrel_storage::SourceProgress) -> super::RestoredGraph {
+    super::RestoredGraph {
+        graph: knotrel_core::ConnectivityGraph::default().into(),
+        progress,
+        snapshot: crate::snapshot::RestoredSnapshot {
+            snapshot_id: "1".into(),
+            generation: 1,
+            delivery_sequence: 0,
+        },
+    }
+}
+
+fn progress() -> knotrel_storage::SourceProgress {
+    knotrel_storage::SourceProgress {
+        generation: 1,
+        revision: "0".into(),
+        source_id: Some("source-1".into()),
+        source_epoch: Some("epoch-1".into()),
+        source_position: Some("pos-10".into()),
+        delivery_sequence: 0,
+    }
+}
+
+#[test]
+fn a_snapshot_without_a_source_position_is_not_resumable() {
+    assert!(super::resumable(&restored(progress())).is_ok());
+    let mut lost = progress();
+    lost.source_position = None;
+    let (response, _) = super::resumable(&restored(lost)).unwrap_err();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[test]
+fn checks_before_the_swap_leave_the_state_and_files_unchanged() {
+    use crate::service::GraphState;
+    let dirs = Dirs::new("install");
+    let layout = knotrel_runtime::DataLayout::new(dirs.0.join("data"));
+    let id = knotrel_runtime::GraphId::generate().unwrap();
+    let new_state = || GraphState::new(knotrel_core::ConnectivityGraph::default().into(), 4);
+    let unchanged = |failure| match failure {
+        super::Failure::Unchanged((response, _)) => response.status(),
+        super::Failure::Unrecoverable(reason) => panic!("{reason}"),
+    };
+
+    // An exhausted generation counter.
+    let mut state = new_state();
+    state.sync_mut_for_test().fields_mut_for_test().generation = u64::MAX;
+    let failure = super::install(&mut state, restored(progress()), &layout, &id).unwrap_err();
+    assert_eq!(unchanged(failure), StatusCode::CONFLICT);
+    assert!(!state.generation_can_advance());
+
+    // A snapshot store that cannot be opened: its directory is a file.
+    let id = knotrel_runtime::GraphId::generate().unwrap();
+    std::fs::create_dir_all(dirs.graphs()).unwrap();
+    std::fs::write(layout.graph(&id).dir, b"not a directory").unwrap();
+    let mut state = new_state();
+    let failure = super::install(&mut state, restored(progress()), &layout, &id).unwrap_err();
+    assert_eq!(unchanged(failure), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.generation_can_advance());
+}
