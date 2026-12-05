@@ -31,6 +31,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::budget::{BudgetScope, Reservation};
 use crate::deletion::DrainSignal;
+use crate::fence::{FencedError, Fencing, Refusal, Ticket};
 use crate::id::{GraphId, TenantId};
 use crate::record::GraphRecord;
 use crate::registry::RegistryInner;
@@ -170,6 +171,11 @@ pub enum GraphStatus {
     /// Deletion requested: new work is refused, admitted work finishes, and
     /// the graph is removed when the last pin is released.
     Deleting,
+    /// The graph's copy is quarantined ([`GraphHandle::quarantine`], ADR
+    /// 0026 decision 5): it is never served; every admission and job is
+    /// refused with [`Refusal::Quarantined`]. Reported in preference to
+    /// every status but `Deleting`.
+    Quarantined,
 }
 
 /// Why a job was not admitted. Nothing ran.
@@ -186,6 +192,9 @@ pub enum AdmitError {
     Deleting,
     /// The owning tenant has its quota of pending jobs over all its graphs.
     TenantQuota,
+    /// Ownership fencing refused the graph ([`crate::Runtime::enable_fencing`]),
+    /// or its copy is quarantined.
+    Fenced(Refusal),
 }
 
 impl std::fmt::Display for AdmitError {
@@ -196,6 +205,7 @@ impl std::fmt::Display for AdmitError {
             Self::Loading => f.write_str("graph is loading"),
             Self::Deleting => f.write_str("graph is being deleted"),
             Self::TenantQuota => f.write_str("tenant pending-job quota reached"),
+            Self::Fenced(refusal) => write!(f, "{refusal}"),
         }
     }
 }
@@ -293,6 +303,11 @@ pub(crate) struct GraphCell<S> {
     /// Writes waiting for a group commit ([`Job::write_group`]), in
     /// admission order; drained by whichever of them takes the lock first.
     pub(crate) group: parking_lot::Mutex<std::collections::VecDeque<crate::commit::Queued<S>>>,
+    /// Ownership fencing (`fence.rs`); `None` for the default graph and in
+    /// a runtime without fencing.
+    fencing: Option<Fencing>,
+    /// Set once by [`GraphHandle::quarantine`]; never cleared.
+    quarantined: AtomicBool,
 }
 
 /// How a cell starts.
@@ -302,6 +317,20 @@ pub(crate) struct CellInit<S> {
     /// Registered `Active` with no state, to be loaded on demand.
     pub(crate) unloaded: bool,
     pub(crate) residency_core: Option<Arc<ResidencyCore<S>>>,
+    /// Fencing of the graph; `None` for the default graph.
+    pub(crate) fencing: Option<Fencing>,
+}
+
+/// What a job's critical section did (shared by every write and read path).
+pub(crate) enum Outcome<R, E> {
+    /// The work ran; the ticket is the lease the lock check accepted.
+    Ran(R, Ticket),
+    /// The reservation was refused; the work did not run.
+    NotReserved(E),
+    /// Fencing refused the graph under the lock; the work did not run.
+    Refused(Refusal),
+    /// The graph has failed or holds no state; the work did not run.
+    Unavailable,
 }
 
 impl<S> GraphCell<S> {
@@ -319,6 +348,7 @@ impl<S> GraphCell<S> {
             residency,
             unloaded,
             residency_core,
+            fencing,
         } = init;
         let now = residency_core.as_ref().map_or(0, |core| core.now_ms());
         Self {
@@ -357,7 +387,38 @@ impl<S> GraphCell<S> {
             load_failure: parking_lot::Mutex::new(None),
             residency_core,
             group: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            fencing,
+            quarantined: AtomicBool::new(false),
         }
+    }
+
+    /// The fence check at admission and under the lock (`fence.rs`): the
+    /// accepted lease, `None` for an unfenced graph, or the refusal.
+    pub(crate) fn fence_check(&self) -> Result<Ticket, Refusal> {
+        if self.quarantined.load(Ordering::Acquire) {
+            return Err(Refusal::Quarantined);
+        }
+        match &self.fencing {
+            None => Ok(None),
+            Some(fencing) => fencing.check(&self.id).map(Some),
+        }
+    }
+
+    /// The confirmation before an answer (`fence.rs`): `true` when the work
+    /// that ran under `ticket` may be answered as done.
+    pub(crate) fn confirm(&self, ticket: Ticket) -> bool {
+        if self.quarantined.load(Ordering::Acquire) {
+            return false;
+        }
+        match (ticket, &self.fencing) {
+            (Some(accepted), Some(fencing)) => fencing.confirm(&self.id, accepted),
+            _ => true,
+        }
+    }
+
+    /// Whether the copy is quarantined. Lock-free.
+    pub(crate) fn is_quarantined(&self) -> bool {
+        self.quarantined.load(Ordering::Acquire)
     }
 
     /// Reserves a batch's `growth` (ADR 0023 decisions 1, 2 and 4); runs
@@ -442,8 +503,9 @@ impl<S> GraphCell<S> {
 
     pub(crate) fn status(&self) -> GraphStatus {
         match self.lifecycle.load(Ordering::SeqCst) {
-            LOADING => GraphStatus::Loading,
             DELETING => GraphStatus::Deleting,
+            _ if self.is_quarantined() => GraphStatus::Quarantined,
+            LOADING => GraphStatus::Loading,
             _ if self.failed.load(Ordering::Acquire) => GraphStatus::Failed,
             _ => GraphStatus::Active,
         }
@@ -518,27 +580,27 @@ impl<S> GraphCell<S> {
         }
     }
 
-    /// Shared body of every write job.
+    /// Shared body of every write job without a reservation.
     fn run_write<R>(
         &self,
         observer: &impl LockObserver,
         work: impl FnOnce(&mut S) -> R,
-    ) -> Result<R, GraphUnavailable> {
-        self.run_write_reserving(observer, |_| Ok::<_, ()>(None), work)
-            .map(|result| result.unwrap_or_else(|()| unreachable!("no reservation is refused")))
+    ) -> Outcome<R, std::convert::Infallible> {
+        self.run_write_reserving(observer, |_| Ok(None), work)
     }
 
     /// Shared body of every write job, with a reservation taken under the
     /// lock before the work ([ADR 0020 decision 5](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0020-memory-budgets-and-whole-graph-residency.md)).
-    /// `reserve` runs on the unchanged state; if it refuses, `work` does not
-    /// run. After `work` the graph's settled bytes are set from the state,
-    /// then the reservation is given back (also if `work` unwinds).
+    /// The fence is checked first, under the lock (ADR 0026 decision 4);
+    /// then `reserve` runs on the unchanged state; if either refuses, `work`
+    /// does not run. After `work` the graph's settled bytes are set from the
+    /// state, then the reservation is given back (also if `work` unwinds).
     fn run_write_reserving<R, E>(
         &self,
         observer: &impl LockObserver,
         reserve: impl FnOnce(&S) -> Result<Option<Reservation>, E>,
         work: impl FnOnce(&mut S) -> R,
-    ) -> Result<Result<R, E>, GraphUnavailable> {
+    ) -> Outcome<R, E> {
         // Declared first so it runs last: after the guard is released.
         let _released = ReleaseNotice(observer);
         observer.before_lock();
@@ -546,24 +608,28 @@ impl<S> GraphCell<S> {
         observer.lock_acquired();
         if guard.failed || self.failed.load(Ordering::Acquire) {
             self.failed.store(true, Ordering::Release);
-            return Err(GraphUnavailable);
+            return Outcome::Unavailable;
         }
         // Declared after the guard so it drops first: an unwinding writer
         // publishes the failure before the lock is released.
         let _marker = PanicMarker(&self.failed);
         let slot = &mut *guard;
         let Some(state) = slot.state.as_mut() else {
-            return Err(GraphUnavailable);
+            return Outcome::Unavailable;
+        };
+        let ticket = match self.fence_check() {
+            Ok(ticket) => ticket,
+            Err(refusal) => return Outcome::Refused(refusal),
         };
         let _reservation = match reserve(state) {
             Ok(reservation) => reservation,
-            Err(refused) => return Ok(Err(refused)),
+            Err(refused) => return Outcome::NotReserved(refused),
         };
         slot.failed = true;
         let result = work(state);
         self.settle_from(state);
         slot.failed = false;
-        Ok(Ok(result))
+        Outcome::Ran(result, ticket)
     }
 
     /// Shared body of every read job. Readers cannot write the `failed` bit
@@ -573,20 +639,54 @@ impl<S> GraphCell<S> {
         &self,
         observer: &impl LockObserver,
         work: impl FnOnce(&S) -> R,
-    ) -> Result<R, GraphUnavailable> {
+    ) -> Outcome<R, std::convert::Infallible> {
         let _released = ReleaseNotice(observer);
         observer.before_lock();
         let guard = self.slot.read();
         observer.lock_acquired();
         if guard.failed || self.failed.load(Ordering::Acquire) {
             self.failed.store(true, Ordering::Release);
-            return Err(GraphUnavailable);
+            return Outcome::Unavailable;
         }
         let _marker = PanicMarker(&self.failed);
         let Some(state) = guard.state.as_ref() else {
-            return Err(GraphUnavailable);
+            return Outcome::Unavailable;
         };
-        Ok(work(state))
+        let ticket = match self.fence_check() {
+            Ok(ticket) => ticket,
+            Err(refusal) => return Outcome::Refused(refusal),
+        };
+        Outcome::Ran(work(state), ticket)
+    }
+
+    /// Maps the outcome of a fenced job, confirming the lease after the
+    /// work (`fence.rs`).
+    fn fenced<R, E, F>(
+        &self,
+        outcome: Outcome<R, E>,
+        unavailable: F,
+        reserve: impl FnOnce(E) -> F,
+    ) -> Result<R, FencedError<R, F>> {
+        match outcome {
+            Outcome::Ran(result, ticket) if self.confirm(ticket) => Ok(result),
+            Outcome::Ran(result, _) => Err(FencedError::Unconfirmed(result)),
+            Outcome::NotReserved(error) => Err(FencedError::Job(reserve(error))),
+            Outcome::Refused(refusal) => Err(FencedError::Refused(refusal)),
+            Outcome::Unavailable => Err(FencedError::Job(unavailable)),
+        }
+    }
+}
+
+/// Maps the outcome of a plain job: every refusal is `unavailable`.
+fn plain<R, E, F>(
+    outcome: Outcome<R, E>,
+    unavailable: F,
+    reserve: impl FnOnce(E) -> F,
+) -> Result<R, F> {
+    match outcome {
+        Outcome::Ran(result, _) => Ok(result),
+        Outcome::NotReserved(error) => Err(reserve(error)),
+        Outcome::Refused(_) | Outcome::Unavailable => Err(unavailable),
     }
 }
 
@@ -762,6 +862,56 @@ impl<S> GraphHandle<S> {
         self.cell().failed.store(true, Ordering::Release);
     }
 
+    /// Quarantines the graph's copy (ADR 0026 decision 5): from now on it
+    /// is never served. Admission answers [`AdmitError::Fenced`] with
+    /// [`Refusal::Quarantined`], every job is refused without running, a
+    /// `*_fenced` job that already ran reports [`FencedError::Unconfirmed`],
+    /// and the status is [`GraphStatus::Quarantined`]. Applies whether or
+    /// not fencing is enabled, and is never cleared; deleting the graph is
+    /// still possible. The runtime keeps no files: keeping the copy's files
+    /// for the operator, and never adopting them, is the embedder's part.
+    ///
+    /// Returns `true` if this call quarantined the graph, `false` if it
+    /// already was.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use knotrel_runtime::{
+    ///     AdmissionLimits, AdmitError, GraphStatus, Lane, Refusal, Runtime, RuntimeConfig,
+    ///     TenantId,
+    /// };
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime: Runtime<u64> = Runtime::new(RuntimeConfig::default());
+    /// let limits = AdmissionLimits::new(8, 0, 0)?;
+    /// let graph = runtime.create(&TenantId::new("acme")?, limits, 0)?;
+    /// assert!(graph.quarantine());
+    /// assert_eq!(graph.status(), GraphStatus::Quarantined);
+    /// assert_eq!(
+    ///     graph.admit(Lane::Shared).unwrap_err(),
+    ///     AdmitError::Fenced(Refusal::Quarantined)
+    /// );
+    /// assert!(graph.read_now(|nodes| *nodes).is_err());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn quarantine(&self) -> bool {
+        !self.cell().quarantined.swap(true, Ordering::AcqRel)
+    }
+
+    /// Whether the graph's copy is quarantined ([`Self::quarantine`]).
+    /// Lock-free.
+    pub fn is_quarantined(&self) -> bool {
+        self.cell().is_quarantined()
+    }
+
+    /// Whether ownership fencing applies to the graph: fencing is enabled
+    /// on the runtime and the graph is not the default graph.
+    pub fn is_fenced(&self) -> bool {
+        self.cell().fencing.is_some()
+    }
+
     /// Permits of `lane` currently held and the lane's limit, as
     /// `(held, capacity)`. Lock-free. A held permit belongs to a job admitted
     /// and not yet finished (or dropped unrun).
@@ -782,8 +932,9 @@ impl<S> GraphHandle<S> {
     /// Admits one job on `lane`. Never waits: either a permit is taken at
     /// once or the job is refused.
     ///
-    /// Checks, in order: deletion, loading, failure, lane permits, then the
-    /// tenant's pending-job quota (none for the default graph). The
+    /// Checks, in order: deletion, loading, failure, the ownership fence
+    /// and quarantine (`fence.rs`), lane permits, then the tenant's
+    /// pending-job quota (none for the default graph). The
     /// returned [`Admitted`] owns the permits and a pin; move it into the
     /// worker, so that the permits stay taken and the graph stays pinned
     /// until the worker ends, whatever happens to the caller.
@@ -791,13 +942,14 @@ impl<S> GraphHandle<S> {
     /// # Errors
     ///
     /// [`AdmitError::Deleting`], [`AdmitError::Loading`],
-    /// [`AdmitError::Unavailable`], [`AdmitError::Busy`] or
-    /// [`AdmitError::TenantQuota`].
+    /// [`AdmitError::Unavailable`], [`AdmitError::Fenced`],
+    /// [`AdmitError::Busy`] or [`AdmitError::TenantQuota`].
     pub fn admit(&self, lane: Lane) -> Result<Admitted<S>, AdmitError> {
         self.check_lifecycle()?;
         if self.is_failed() {
             return Err(AdmitError::Unavailable);
         }
+        self.cell().fence_check().map_err(AdmitError::Fenced)?;
         let permit = Arc::clone(&self.cell().lanes[lane.index()])
             .try_acquire_owned()
             .map_err(|_| AdmitError::Busy(lane))?;
@@ -813,17 +965,19 @@ impl<S> GraphHandle<S> {
     /// Admits the job of an import, which holds the process's import permit
     /// instead of a lane permit.
     ///
-    /// Checks deletion, loading and the tenant's pending-job quota only: an
+    /// Checks deletion, loading, the ownership fence and quarantine, and the
+    /// tenant's pending-job quota only: an
     /// import reads and validates its body before it takes the graph lock,
     /// and a failed graph is reported when the lock is taken
     /// ([`Job::write`]), as for every other job.
     ///
     /// # Errors
     ///
-    /// [`AdmitError::Deleting`], [`AdmitError::Loading`] or
-    /// [`AdmitError::TenantQuota`].
+    /// [`AdmitError::Deleting`], [`AdmitError::Loading`],
+    /// [`AdmitError::Fenced`] or [`AdmitError::TenantQuota`].
     pub fn admit_import(&self, _permit: &ImportPermit) -> Result<Admitted<S>, AdmitError> {
         self.check_lifecycle()?;
+        self.cell().fence_check().map_err(AdmitError::Fenced)?;
         let pending = self.cell().take_pending()?;
         Ok(Admitted {
             pin: self.pin.clone(),
@@ -843,9 +997,13 @@ impl<S> GraphHandle<S> {
     /// # Errors
     ///
     /// [`GraphUnavailable`] if the graph has failed or holds no state
-    /// (loading or removed).
+    /// (loading or removed), or if fencing refuses it (`fence.rs`).
     pub fn write_now<R>(&self, work: impl FnOnce(&mut S) -> R) -> Result<R, GraphUnavailable> {
-        self.cell().run_write(&(), work)
+        plain(
+            self.cell().run_write(&(), work),
+            GraphUnavailable,
+            |never| match never {},
+        )
     }
 
     /// Runs `work` under the shared lock on the calling thread, without
@@ -855,7 +1013,11 @@ impl<S> GraphHandle<S> {
     ///
     /// [`GraphUnavailable`] as for [`Self::write_now`].
     pub fn read_now<R>(&self, work: impl FnOnce(&S) -> R) -> Result<R, GraphUnavailable> {
-        self.cell().run_read(&(), work)
+        plain(
+            self.cell().run_read(&(), work),
+            GraphUnavailable,
+            |never| match never {},
+        )
     }
 }
 
@@ -1016,15 +1178,49 @@ impl<S> Job<S> {
     /// before the lock is released, so no later job observes the state it
     /// left; the panic continues to unwind.
     ///
+    /// With ownership fencing (`fence.rs`) the fence is checked under the
+    /// lock before `work`, but the lease is not confirmed afterwards: use
+    /// [`Self::write_fenced`] to answer clients for a fenced graph.
+    ///
     /// # Errors
     ///
-    /// [`GraphUnavailable`] if the graph has failed.
+    /// [`GraphUnavailable`] if the graph has failed, or if fencing refuses
+    /// it (`work` did not run).
     pub fn write<R>(
         &self,
         observer: &impl LockObserver,
         work: impl FnOnce(&mut S) -> R,
     ) -> Result<R, GraphUnavailable> {
-        self.admitted.pin.cell().run_write(observer, work)
+        plain(
+            self.cell().run_write(observer, work),
+            GraphUnavailable,
+            |never| match never {},
+        )
+    }
+
+    /// [`Self::write`] with ownership fencing (`fence.rs`): the fence is
+    /// checked under the lock before `work`, and the lease is confirmed
+    /// after the lock is released, before the result is returned.
+    ///
+    /// # Errors
+    ///
+    /// [`FencedError::Refused`] if fencing refused the graph under the
+    /// lock (`work` did not run); [`FencedError::Unconfirmed`] with the
+    /// result of `work` if it ran but the lease could not be confirmed
+    /// afterwards (the change stays; its outcome is unknown to the client);
+    /// [`FencedError::Job`] with [`GraphUnavailable`] if the graph has
+    /// failed (`work` did not run).
+    pub fn write_fenced<R>(
+        &self,
+        observer: &impl LockObserver,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, FencedError<R, GraphUnavailable>> {
+        let cell = self.cell();
+        cell.fenced(
+            cell.run_write(observer, work),
+            GraphUnavailable,
+            |never| match never {},
+        )
     }
 
     /// Runs `work` under the shared graph lock, in parallel with other
@@ -1032,15 +1228,48 @@ impl<S> Job<S> {
     /// graph: readers already holding the shared lock finish, every later
     /// job is refused.
     ///
+    /// With ownership fencing the fence is checked under the lock, but the
+    /// lease is not confirmed afterwards: see [`Self::read_fenced`].
+    ///
     /// # Errors
     ///
-    /// [`GraphUnavailable`] if the graph has failed.
+    /// [`GraphUnavailable`] if the graph has failed, or if fencing refuses
+    /// it.
     pub fn read<R>(
         &self,
         observer: &impl LockObserver,
         work: impl FnOnce(&S) -> R,
     ) -> Result<R, GraphUnavailable> {
-        self.admitted.pin.cell().run_read(observer, work)
+        plain(
+            self.cell().run_read(observer, work),
+            GraphUnavailable,
+            |never| match never {},
+        )
+    }
+
+    /// [`Self::read`] with ownership fencing (`fence.rs`): the fence is
+    /// checked under the shared lock before `work`, and the lease is
+    /// confirmed after the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// [`FencedError::Refused`] if fencing refused the graph (`work` did
+    /// not run); [`FencedError::Unconfirmed`] with the value read if the
+    /// lease could not be confirmed afterwards: the value must not be
+    /// served, and since a read changes nothing the answer is the same as
+    /// a refusal's; [`FencedError::Job`] with [`GraphUnavailable`] if the
+    /// graph has failed.
+    pub fn read_fenced<R>(
+        &self,
+        observer: &impl LockObserver,
+        work: impl FnOnce(&S) -> R,
+    ) -> Result<R, FencedError<R, GraphUnavailable>> {
+        let cell = self.cell();
+        cell.fenced(
+            cell.run_read(observer, work),
+            GraphUnavailable,
+            |never| match never {},
+        )
     }
 
     /// Makes the graph's state resident before [`Self::write`] or
@@ -1093,7 +1322,7 @@ impl<S> Job<S> {
     /// # Errors
     ///
     /// [`WriteError::Unavailable`] if the graph has failed or is not
-    /// resident; [`WriteError::Memory`] with
+    /// resident, or if fencing refuses it; [`WriteError::Memory`] with
     /// [`MemoryError::BudgetExceeded`] (graph or tenant budget exceeded or
     /// without room), [`MemoryError::Busy`] (only the global budget) or
     /// [`MemoryError::TooLarge`] (the bound alone exceeds a budget). In
@@ -1105,13 +1334,37 @@ impl<S> Job<S> {
         growth: impl FnOnce(&S) -> Growth,
         work: impl FnOnce(&mut S) -> R,
     ) -> Result<R, WriteError> {
-        let cell = self.admitted.pin.cell();
+        let cell = self.cell();
         let reserve = |state: &S| cell.reserve_growth(|| growth(state));
-        match cell.run_write_reserving(observer, reserve, work) {
-            Ok(Ok(result)) => Ok(result),
-            Ok(Err(error)) => Err(WriteError::Memory(error)),
-            Err(GraphUnavailable) => Err(WriteError::Unavailable),
-        }
+        plain(
+            cell.run_write_reserving(observer, reserve, work),
+            WriteError::Unavailable,
+            WriteError::Memory,
+        )
+    }
+
+    /// [`Self::write_reserving`] with ownership fencing (`fence.rs`): the
+    /// fence is checked under the lock before the reservation and `work`,
+    /// and the lease is confirmed after the lock is released.
+    ///
+    /// # Errors
+    ///
+    /// [`FencedError::Refused`] (nothing ran), [`FencedError::Unconfirmed`]
+    /// (the batch was applied, outcome unknown to the client), or
+    /// [`FencedError::Job`] with the errors of [`Self::write_reserving`].
+    pub fn write_reserving_fenced<R>(
+        &self,
+        observer: &impl LockObserver,
+        growth: impl FnOnce(&S) -> Growth,
+        work: impl FnOnce(&mut S) -> R,
+    ) -> Result<R, FencedError<R, WriteError>> {
+        let cell = self.cell();
+        let reserve = |state: &S| cell.reserve_growth(|| growth(state));
+        cell.fenced(
+            cell.run_write_reserving(observer, reserve, work),
+            WriteError::Unavailable,
+            WriteError::Memory,
+        )
     }
 }
 

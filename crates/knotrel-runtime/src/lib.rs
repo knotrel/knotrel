@@ -61,6 +61,13 @@
 //!   [`ReadinessWord`], and the bounded [`DedupWindow`]. It is a plain value
 //!   inside the graph's state `S`, so each graph has its own and the graph
 //!   lock serializes its operations.
+//! - In cluster mode, [`Runtime::enable_fencing`] fences every created
+//!   graph by an [`OwnershipProvider`] (ADR 0026): admission, the critical
+//!   section and the answer check the node's lease deadline, and a change
+//!   applied under a lease that cannot be confirmed afterwards is reported
+//!   as [`FencedError::Unconfirmed`], never as not applied.
+//!   [`GraphHandle::quarantine`] marks a copy that must never be served.
+//!   Without fencing nothing changes.
 //!
 //! The runtime spawns no thread and does not depend on an executor: jobs are
 //! synchronous closures run on the caller's thread ([`Job::write`],
@@ -99,6 +106,7 @@ mod catalog;
 mod commit;
 mod deletion;
 mod durable;
+mod fence;
 mod graph;
 mod id;
 mod record;
@@ -122,6 +130,10 @@ pub use durable::{
     CheckpointError, CheckpointReport, CheckpointTicket, DurabilityError, DurableLog,
     DurableOptions, DurableStores, Recovered, RecoveryError, RecoveryReport, recover,
 };
+pub use fence::{
+    FencedError, Fencing, LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Refusal,
+    SystemClock,
+};
 pub use graph::{
     AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphStatus, GraphUnavailable, Job, Lane,
     LockObserver,
@@ -129,8 +141,8 @@ pub use graph::{
 pub use id::{GraphId, IdError, TenantId};
 pub use record::{GraphRecord, RecordError, RecordPatch};
 pub use registry::{
-    CreateError, DeleteError, DeletedWhileLoading, GraphEntry, GraphPage, ImportBusy, ImportPermit,
-    LoadingGraph, LookupError, Runtime, RuntimeConfig, UpdateError,
+    CreateError, DeleteError, DeletedWhileLoading, FencingError, GraphEntry, GraphPage, ImportBusy,
+    ImportPermit, LoadingGraph, LookupError, Runtime, RuntimeConfig, UpdateError,
 };
 pub use residency::{
     EvictionReport, Footprint, GraphKey, GraphLoader, Growth, LoadError, MemoryError, Residency,
