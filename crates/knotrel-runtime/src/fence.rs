@@ -819,6 +819,99 @@ mod tests {
         assert_eq!(handle.read_now(|n| *n), Err(GraphUnavailable));
     }
 
+    impl crate::Footprint for Counter {
+        fn accounted_bytes(&self) -> u64 {
+            0
+        }
+    }
+
+    /// The job's own errors pass through the fenced methods unchanged.
+    #[test]
+    fn job_errors_pass_through_the_fenced_methods() {
+        let fixture = Fixture::new();
+        let graph = fixture.owned(1, 10_000);
+        let job = job(&graph);
+        graph.fail();
+        assert_eq!(
+            job.write_fenced(&(), |c| c.value += 1),
+            Err(FencedError::Job(GraphUnavailable))
+        );
+        assert_eq!(
+            job.read_fenced(&(), |c| c.value),
+            Err(FencedError::Job(GraphUnavailable))
+        );
+        assert_eq!(
+            job.write_reserving_fenced(&(), |_| crate::Growth::NONE, |c| c.value += 1),
+            Err(FencedError::Job(crate::WriteError::Unavailable))
+        );
+        assert_eq!(
+            job.write_group_fenced(&(), |_| crate::Growth::NONE, |c| c.value += 1),
+            Err(FencedError::Job(GroupWriteError::Unavailable))
+        );
+    }
+
+    /// A state whose commit always fails.
+    struct Failing;
+
+    impl GroupCommit for Failing {
+        type Error = String;
+
+        fn commit(&mut self) -> Result<(), String> {
+            Err("disk".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_failed_commit_passes_through_the_fenced_group() {
+        let runtime: Runtime<Failing> = Runtime::new(RuntimeConfig::default());
+        let graph = runtime
+            .create(&TenantId::new("acme").unwrap(), limits(), Failing)
+            .unwrap();
+        let job = block_on(graph.admit(Lane::Shared).unwrap().start());
+        assert_eq!(
+            job.write_group_fenced(&(), |_| crate::Growth::NONE, |_| ()),
+            Err(FencedError::Job(GroupWriteError::Commit("disk".to_owned())))
+        );
+        assert!(graph.is_failed());
+    }
+
+    #[test]
+    fn a_refused_reservation_passes_through_the_fenced_writes() {
+        let provider = Arc::new(FakeProvider::default());
+        let clock = ManualClock::new();
+        let residency = crate::ResidencyConfig::default()
+            .with_budgets(crate::MemoryBudgets::new(10).unwrap())
+            .with_graph_overhead(0);
+        let runtime: Runtime<Counter> =
+            Runtime::with_residency(RuntimeConfig::default(), residency, None);
+        runtime
+            .enable_fencing(Fencing::new(provider.clone(), clock.clone()))
+            .unwrap();
+        let counter = Counter {
+            value: 0,
+            synced: 0,
+            clock: clock.clone(),
+            sync: None,
+        };
+        let graph = runtime
+            .create(&TenantId::new("acme").unwrap(), limits(), counter)
+            .unwrap();
+        let lease = OwnershipLease::new(1, clock.at(10_000));
+        provider.set(graph.id(), Ownership::Owned(lease));
+        let job = job(&graph);
+        let too_big = crate::Growth::at_most(1_000);
+        assert!(matches!(
+            job.write_reserving_fenced(&(), move |_| too_big, |c| c.value += 1),
+            Err(FencedError::Job(crate::WriteError::Memory(_)))
+        ));
+        assert!(matches!(
+            job.write_group_fenced(&(), move |_| too_big, |c| c.value += 1),
+            Err(FencedError::Job(GroupWriteError::Memory(_)))
+        ));
+        // Nothing was applied (the group still commits once, as before).
+        assert_eq!(graph.raw_value(), 0);
+    }
+
     #[test]
     fn refusals_and_errors_display() {
         for refusal in [
