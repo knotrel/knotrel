@@ -21,6 +21,14 @@
 //! A failed commit fails the graph before the lock is released, so no later
 //! job, reads included, observes the uncommitted batches (decision 5).
 //!
+//! **Fencing** (ADR 0026 decision 4, `fence.rs`). The writer holding the
+//! lock checks the ownership fence once, before any batch of the group
+//! runs; a refusal is delivered to every queued write, none of which ran.
+//! [`Job::write_group_fenced`] confirms the lease after the lock is
+//! released, that is after the sync: a write synced under a lease that
+//! cannot be confirmed by then is reported as unconfirmed, never as not
+//! applied.
+//!
 //! Cost: one queue push and one drain per job, `O(1)` amortized, and one
 //! commit per critical section instead of one per write.
 
@@ -29,6 +37,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::budget::Reservation;
+use crate::fence::{FencedError, Refusal, Ticket};
 use crate::graph::{GraphCell, Job, LockObserver, PanicMarker, ReleaseNotice};
 use crate::residency::{Growth, MemoryError};
 
@@ -94,11 +103,26 @@ pub(crate) struct Applied {
     _reservation: Option<Reservation>,
 }
 
-/// One write waiting in a graph's group-commit queue.
-pub(crate) type Queued<S> = Box<dyn FnOnce(&GraphCell<S>, &mut S) -> Applied + Send>;
+/// One write waiting in a graph's group-commit queue. It is called with the
+/// state and the lease the fence check accepted, or with the fence's
+/// refusal, in which case it does not run.
+pub(crate) type Queued<S> =
+    Box<dyn FnOnce(&GraphCell<S>, Result<(&mut S, Ticket), Refusal>) -> Applied + Send>;
 
-/// Where a queued write's result lands.
-type ResultSlot<R, E> = Arc<parking_lot::Mutex<Option<Result<R, GroupWriteError<E>>>>>;
+/// What happened to one queued write.
+enum Landed<R, E> {
+    /// Ran and committed, under the accepted lease.
+    Done(R, Ticket),
+    /// Its growth could not be reserved; it did not run.
+    Memory(MemoryError),
+    /// Ran; the group's commit failed.
+    Commit(E),
+    /// The fence refused the graph; it did not run.
+    Refused(Refusal),
+}
+
+/// Where a queued write's result lands; empty if its batch never ran.
+type ResultSlot<R, E> = Arc<parking_lot::Mutex<Option<Landed<R, E>>>>;
 
 impl<S: GroupCommit + 'static> Job<S> {
     /// Runs a write batch under the exclusive lock with group commit (ADR
@@ -124,37 +148,97 @@ impl<S: GroupCommit + 'static> Job<S> {
     /// [`GroupWriteError::Unavailable`] or [`GroupWriteError::Memory`] if the
     /// batch did not run; [`GroupWriteError::Commit`] if it ran and the
     /// commit failed, in which case the graph has been failed under the lock.
+    ///
+    /// With ownership fencing (`fence.rs`) the fence is checked under the
+    /// lock before the group runs (a refusal is
+    /// [`GroupWriteError::Unavailable`]), but the lease is not confirmed
+    /// after the sync: use [`Self::write_group_fenced`] to answer clients
+    /// for a fenced graph.
     pub fn write_group<R: Send + 'static>(
         &self,
         observer: &impl LockObserver,
         growth: impl FnOnce(&S) -> Growth + Send + 'static,
         work: impl FnOnce(&mut S) -> R + Send + 'static,
     ) -> Result<R, GroupWriteError<S::Error>> {
+        match self.queue_and_run(observer, growth, work) {
+            Some(Landed::Done(result, _)) => Ok(result),
+            Some(Landed::Memory(error)) => Err(GroupWriteError::Memory(error)),
+            Some(Landed::Commit(error)) => Err(GroupWriteError::Commit(error)),
+            Some(Landed::Refused(_)) | None => Err(GroupWriteError::Unavailable),
+        }
+    }
+
+    /// [`Self::write_group`] with ownership fencing (`fence.rs`): the fence
+    /// is checked under the lock before any batch of the group runs, and the
+    /// lease is confirmed after the lock is released, so after the commit
+    /// (the log sync of a durable graph).
+    ///
+    /// # Errors
+    ///
+    /// [`FencedError::Refused`] if fencing refused the graph (the batch did
+    /// not run); [`FencedError::Unconfirmed`] with the result if the batch
+    /// was applied and committed but the lease could not be confirmed
+    /// afterwards (the write stays committed; its outcome is unknown to the
+    /// client, who retries with the same idempotency key on the current
+    /// owner); [`FencedError::Job`] with the errors of
+    /// [`Self::write_group`].
+    pub fn write_group_fenced<R: Send + 'static>(
+        &self,
+        observer: &impl LockObserver,
+        growth: impl FnOnce(&S) -> Growth + Send + 'static,
+        work: impl FnOnce(&mut S) -> R + Send + 'static,
+    ) -> Result<R, FencedError<R, GroupWriteError<S::Error>>> {
+        match self.queue_and_run(observer, growth, work) {
+            Some(Landed::Done(result, ticket)) if self.cell().confirm(ticket) => Ok(result),
+            Some(Landed::Done(result, _)) => Err(FencedError::Unconfirmed(result)),
+            Some(Landed::Memory(error)) => Err(FencedError::Job(GroupWriteError::Memory(error))),
+            Some(Landed::Commit(error)) => Err(FencedError::Job(GroupWriteError::Commit(error))),
+            Some(Landed::Refused(refusal)) => Err(FencedError::Refused(refusal)),
+            None => Err(FencedError::Job(GroupWriteError::Unavailable)),
+        }
+    }
+
+    /// Queues one write and runs the group (see [`Self::write_group`]);
+    /// returns what happened to that write, `None` if its batch never ran.
+    fn queue_and_run<R: Send + 'static>(
+        &self,
+        observer: &impl LockObserver,
+        growth: impl FnOnce(&S) -> Growth + Send + 'static,
+        work: impl FnOnce(&mut S) -> R + Send + 'static,
+    ) -> Option<Landed<R, S::Error>> {
         let cell = self.cell();
         let slot: ResultSlot<R, S::Error> = Arc::new(parking_lot::Mutex::new(None));
         let landing = Arc::clone(&slot);
-        let queued: Queued<S> = Box::new(move |cell, state| {
+        let queued: Queued<S> = Box::new(move |cell, fenced| {
+            let unrun = || Applied {
+                deliver: Box::new(|_| {}),
+                _reservation: None,
+            };
+            let (state, ticket) = match fenced {
+                Ok(ran) => ran,
+                Err(refusal) => {
+                    *landing.lock() = Some(Landed::Refused(refusal));
+                    return unrun();
+                }
+            };
             let reservation = match cell.reserve_growth(|| growth(state)) {
                 Ok(reservation) => reservation,
                 Err(error) => {
-                    *landing.lock() = Some(Err(GroupWriteError::Memory(error)));
-                    return Applied {
-                        deliver: Box::new(|_| {}),
-                        _reservation: None,
-                    };
+                    *landing.lock() = Some(Landed::Memory(error));
+                    return unrun();
                 }
             };
             let result = work(state);
             Applied {
                 deliver: Box::new(move |committed| {
                     *landing.lock() = Some(match committed {
-                        Ok(()) => Ok(result),
-                        Err(error) => Err(GroupWriteError::Commit(
+                        Ok(()) => Landed::Done(result, ticket),
+                        Err(error) => Landed::Commit(
                             error
                                 .downcast_ref::<S::Error>()
                                 .expect("a group commits with its own state's error type")
                                 .clone(),
-                        )),
+                        ),
                     });
                 }),
                 _reservation: reservation,
@@ -162,8 +246,7 @@ impl<S: GroupCommit + 'static> Job<S> {
         });
         cell.group.lock().push_back(queued);
         run_group(cell, observer);
-        let result = slot.lock().take();
-        result.unwrap_or(Err(GroupWriteError::Unavailable))
+        slot.lock().take()
     }
 }
 
@@ -191,10 +274,20 @@ fn run_group<S: GroupCommit>(cell: &GraphCell<S>, observer: &impl LockObserver) 
     if batch.is_empty() {
         return;
     }
+    // Once for the whole group, before any batch runs.
+    let ticket = match cell.fence_check() {
+        Ok(ticket) => ticket,
+        Err(refusal) => {
+            for queued in batch {
+                let _unrun = queued(cell, Err(refusal));
+            }
+            return;
+        }
+    };
     slot.failed = true;
     let applied: Vec<Applied> = batch
         .into_iter()
-        .map(|queued| queued(cell, state))
+        .map(|queued| queued(cell, Ok((&mut *state, ticket))))
         .collect();
     let committed = state.commit();
     if committed.is_err() {

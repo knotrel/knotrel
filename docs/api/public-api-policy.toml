@@ -70,6 +70,13 @@ items = [
     "knotrel_runtime::Recovered",
     "knotrel_runtime::RecoveryError",
     "knotrel_runtime::RecoveryReport",
+    # Proposed in WP-F (#161, ADR 0026), for maintainer review in its pull
+    # request: ownership answers and fencing refusals may grow with the
+    # cluster control plane and owner routing (ADR 0027).
+    "knotrel_runtime::FencedError",
+    "knotrel_runtime::FencingError",
+    "knotrel_runtime::Ownership",
+    "knotrel_runtime::Refusal",
     # Approved for v1.3.0 (#185 design note, maintainer approval of 2026-11-29):
     # experimental authentication extension; actions and resources grow with the
     # graph registry.
