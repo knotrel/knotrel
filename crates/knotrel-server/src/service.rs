@@ -846,15 +846,82 @@ impl knotrel_runtime::GroupCommit for GraphState {
     }
 }
 
-/// The accounted bytes of a graph's state (ADR 0020 decision 1, the
-/// engine's part): the engine's containers and the inspection node index.
-/// The runtime adds its fixed amount per graph (64 KiB), which stands for
-/// the registry entry, record, admission lanes and synchronization state;
-/// none of those is counted here, so nothing is counted twice. The
-/// deduplication and idempotency windows are not accounted yet (#159).
+/// The accounted bytes of a graph's state (ADR 0020 decision 1): the
+/// engine's containers, the inspection node index, and the deduplication
+/// and idempotency windows by their measured bytes (#295, maintainer
+/// decision (b)). The runtime adds its fixed amount per graph (64 KiB),
+/// which stands for the registry entry, record, admission lanes and the
+/// rest of the synchronization state; none of those is counted here, so
+/// nothing is counted twice. O(1).
 impl knotrel_runtime::Footprint for GraphState {
     fn accounted_bytes(&self) -> u64 {
-        self.graph.allocated_bytes()
+        self.graph
+            .allocated_bytes()
+            .saturating_add(self.sync.dedup().allocated_bytes())
+            .saturating_add(
+                self.durable
+                    .as_ref()
+                    .map_or(0, |log| log.window().allocated_bytes()),
+            )
+    }
+}
+
+impl GraphState {
+    /// The upfront bound of a batch of feeder events (ADR 0023 decision 2):
+    /// the engine's bound for `ops`, plus the deduplication entries the
+    /// events can record (#295). O(1) beyond the engine's bound.
+    fn events_growth(&self, ops: &[knotrel_core::BatchOp], events: &EventsFootprint) -> Growth {
+        let engine = self.graph.growth_bound(ops);
+        let window = self.sync.dedup().record_bound(
+            events.first_sequence,
+            events.count,
+            events.event_id_bytes,
+            events.position_bytes,
+        );
+        Growth::new(engine.bytes().saturating_add(window), engine.may_exceed())
+    }
+
+    /// The upfront bound of a durable batch: the engine's bound for `ops`,
+    /// plus, with an idempotency key, the window entry the record adds:
+    /// key, digest and the bound of `operations` outcomes (#295).
+    fn durable_growth(
+        &self,
+        ops: &[knotrel_core::BatchOp],
+        stamp: Option<(u64, u64)>,
+        operations: usize,
+    ) -> Growth {
+        let engine = self.graph.growth_bound(ops);
+        let window = match (stamp, &self.durable) {
+            (Some((key, digest)), Some(log)) => {
+                log.window()
+                    .insert_bound(key, digest, crate::durable::outcomes_bound(operations))
+            }
+            _ => 0,
+        };
+        Growth::new(engine.bytes().saturating_add(window), engine.may_exceed())
+    }
+}
+
+/// What a batch of feeder events can add to the deduplication window,
+/// taken from the request before it moves to the worker.
+struct EventsFootprint {
+    first_sequence: u64,
+    count: usize,
+    event_id_bytes: u64,
+    position_bytes: u64,
+}
+
+impl EventsFootprint {
+    fn of(events: &[crate::api::FeederEvent]) -> Self {
+        Self {
+            first_sequence: events.first().map_or(0, |event| event.delivery_sequence),
+            count: events.len(),
+            event_id_bytes: events.iter().map(|event| event.event_id.len() as u64).sum(),
+            position_bytes: events
+                .iter()
+                .map(|event| event.source_position.len() as u64)
+                .sum(),
+        }
     }
 }
 
@@ -3508,6 +3575,10 @@ impl Service {
             request_digest: request_digest(&encoded),
             key,
         });
+        let stamp_bytes = stamp
+            .as_ref()
+            .map(|stamp| (stamp.key.len() as u64, stamp.request_digest.len() as u64));
+        let operation_count = operations.len();
         let (admitted, job_guard) = self.admit_on(target, Lane::Shared)?;
         let job = admitted.start().await;
         let worker_target = target.clone();
@@ -3535,7 +3606,7 @@ impl Service {
             let gauges = worker_target.is_default();
             let answer = job.write_group(
                 &timer,
-                move |state| state.graph.growth_bound(&ops),
+                move |state| state.durable_growth(&ops, stamp_bytes, operation_count),
                 move |state| {
                     let telemetry = worker.telemetry.as_deref().filter(|_| gauges);
                     let answer =
@@ -3960,7 +4031,8 @@ impl Service {
             true,
             {
                 let ops = event_ops(&req.events);
-                move |state: &GraphState| state.graph.growth_bound(&ops)
+                let events = EventsFootprint::of(&req.events);
+                move |state: &GraphState| state.events_growth(&ops, &events)
             },
             move |state, mode, inst| state.apply_events(req, mode, inst, telemetry.as_deref()),
         )
