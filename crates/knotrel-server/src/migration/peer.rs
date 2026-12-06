@@ -126,7 +126,7 @@ impl HttpPeer {
             .and_then(|value| value["error"]["code"].as_str().map(str::to_owned))
             .unwrap_or_default();
         Err(match code.as_str() {
-            "transfer_refused" => PeerError::Refused,
+            "transfer_refused" | "move_ended" => PeerError::Refused,
             "no_checkpoint" => PeerError::NoCheckpoint,
             "transfer_gap" => PeerError::Gap,
             _ => PeerError::Unavailable(format!(
@@ -134,6 +134,34 @@ impl HttpPeer {
                 self.authority
             )),
         })
+    }
+
+    /// Asks the source to cut its writes over
+    /// ([`super::source::cut_over`]) and returns the final position P it
+    /// recorded.
+    ///
+    /// # Errors
+    ///
+    /// [`PeerError::Refused`] if no open move matches, or the move ended
+    /// (aborted, committed, or the source lost the graph);
+    /// [`PeerError::Unavailable`] if the transport failed or P is not
+    /// recorded yet: the destination observes the record, then retries.
+    pub(crate) async fn cutover(&self) -> Result<CommitPosition, PeerError> {
+        let body = self
+            .send("POST", self.path("/cutover"), MAX_SMALL_BODY)
+            .await?;
+        self.position(&body, "cutover_position")
+    }
+
+    /// The decimal position named `field` in a JSON answer.
+    fn position(&self, body: &[u8], field: &str) -> Result<CommitPosition, PeerError> {
+        serde_json::from_slice::<serde_json::Value>(body)
+            .ok()
+            .and_then(|value| value[field].as_str()?.parse().ok())
+            .map(CommitPosition::new)
+            .ok_or_else(|| {
+                PeerError::Unavailable(format!("invalid answer from {}", self.authority))
+            })
     }
 
     /// One request on a connection of its own: the answer's status and its
@@ -175,13 +203,7 @@ impl TransferPeer for HttpPeer {
     fn open(&self) -> BoxFuture<'_, Result<CommitPosition, PeerError>> {
         Box::pin(async move {
             let body = self.send("POST", self.path(""), MAX_SMALL_BODY).await?;
-            serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|value| value["checkpoint_position"].as_str()?.parse().ok())
-                .map(CommitPosition::new)
-                .ok_or_else(|| {
-                    PeerError::Unavailable(format!("invalid answer from {}", self.authority))
-                })
+            self.position(&body, "checkpoint_position")
         })
     }
 

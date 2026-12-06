@@ -2355,10 +2355,14 @@ pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response
 
 /// The answer of a job that a node in cluster mode did not serve
 /// (ADR 0027): 503 `graph_owner_unavailable` when nothing was applied, 503
-/// `commit_unconfirmed` when a write was applied without a confirmed lease.
+/// `commit_unconfirmed` when a write was applied without a confirmed lease,
+/// 503 `graph_moving` when a write was refused in a move's cutover.
 pub(crate) fn cluster_refusal(refusal: crate::service::ClusterRefusal) -> Response {
     match refusal {
         crate::service::ClusterRefusal::OwnerUnavailable => crate::cluster::owner_unavailable(),
+        crate::service::ClusterRefusal::Moving { retry_after } => {
+            crate::cluster::moving(retry_after)
+        }
         crate::service::ClusterRefusal::CommitUnconfirmed => error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             ErrorCode::CommitUnconfirmed,

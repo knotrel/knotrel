@@ -252,9 +252,31 @@ impl Exports {
         self.open.lock().remove(graph).is_some()
     }
 
+    /// Whether an export matching every field of `request` is open.
+    pub(crate) fn is_open(&self, request: &TransferRequest) -> bool {
+        self.find(request).is_ok()
+    }
+
+    /// Drops the export of `request`'s graph if it matches every field of
+    /// `request`, which releases its hold.
+    pub(crate) fn close_matching(&self, request: &TransferRequest) {
+        let mut open = self.open.lock();
+        if self.find_in(&open, request).is_ok() {
+            open.remove(&request.graph);
+        }
+    }
+
     /// The export matching every field of `request`.
     fn find(&self, request: &TransferRequest) -> Result<Arc<Export>, ExportError> {
-        let open = self.open.lock();
+        self.find_in(&self.open.lock(), request)
+    }
+
+    /// The export of `open` matching every field of `request`.
+    fn find_in(
+        &self,
+        open: &HashMap<GraphId, Arc<Export>>,
+        request: &TransferRequest,
+    ) -> Result<Arc<Export>, ExportError> {
         let export = open.get(&request.graph).ok_or(ExportError::Refused)?;
         let opened = &export.request;
         if opened.epoch != request.epoch

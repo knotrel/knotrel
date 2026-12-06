@@ -2116,13 +2116,26 @@ before it reads anything about the graph.
 | `POST /internal/v1/transfers/{graph_id}` | Opens the copy: `{"checkpoint_position": "<decimal>"}` |
 | `GET /internal/v1/transfers/{graph_id}/checkpoint` | The checkpoint, `application/octet-stream` |
 | `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
+| `POST /internal/v1/transfers/{graph_id}/cutover` | The write cutover: `{"cutover_position": "<decimal>"}` |
+
+The cutover route stops the source's writes to the graph: later writes get
+503 `graph_moving` with `Retry-After`, while reads are still served. The
+source waits for the writes it already admitted, up to the cutover bound
+(`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`), then records the final position P in
+the catalog and answers it. Asking again answers the same position. If the
+admitted writes outlast the bound, the move is aborted and writes resume.
+Once the move is committed, the source stops serving the graph, reads
+included, quarantines its copy and releases its claim; once it is aborted,
+writes resume. While the catalog cannot be read, writes stay suspended.
 
 A refusal uses the error object of the client API: 400
 `invalid_transfer_request`, 403 `transfer_refused` (no recorded move
-matches), 409 `graph_not_served`, `graph_not_durable`, `no_checkpoint` or
+matches), 409 `graph_not_served`, `graph_not_durable`, `no_checkpoint`,
 `transfer_gap` (the records asked for are no longer kept: the destination
-copies again), and 503 `transfer_unavailable`. Moving graphs between nodes
-is not available yet; these routes are its first part.
+copies again) or `move_ended` (the move was aborted or committed, or the
+source no longer owns the graph), and 503 `transfer_unavailable` (also while
+the cutover position is not recorded yet). Moving graphs between nodes is
+not available yet; these routes are its first parts.
 
 ## Inspection (opt-in)
 

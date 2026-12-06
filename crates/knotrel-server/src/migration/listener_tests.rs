@@ -1,190 +1,17 @@
 //! The internal listener and the HTTP transport, between two cluster nodes
 //! of one process on the in-memory control plane, over a local socket.
 
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use axum::body::{Body, to_bytes};
-use axum::http::Request;
-use knotrel_cluster::{
-    ControlPlane, DestinationMove, MemoryClient, MemoryControlPlane, TransferToken,
-};
-use knotrel_runtime::{LeaseClock, SystemClock};
+use knotrel_cluster::{ControlPlane, MemoryControlPlane, TransferToken};
 use knotrel_storage::transfer::{CopyState, read_copy_mark};
-use serde_json::{Value, json};
-use tower::ServiceExt;
+use serde_json::json;
 
 use super::*;
-use crate::ClusterSettings;
 use crate::migration::peer::HttpPeer;
+use crate::migration::test_support::*;
 use crate::migration::transfer::{CopyDriver, PeerError, TransferPeer, copy_dir};
 use crate::{Lifecycle, ServerConfig};
-
-/// A unique directory, removed on drop.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "knotrel-internal-{name}-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// One cluster node: its service, client routes and internal routes.
-struct Node {
-    service: Service,
-    app: Router,
-    internal: Router,
-    client: MemoryClient,
-    _dir: TempDir,
-}
-
-fn config(
-    plane: &MemoryControlPlane,
-    name: &str,
-    listen: &str,
-    background: bool,
-    dir: &TempDir,
-) -> (ServerConfig, MemoryClient) {
-    let client = plane.connect();
-    let settings = ClusterSettings::new(
-        name,
-        &format!("https://{name}.example:8080"),
-        listen.parse().unwrap(),
-    )
-    .unwrap()
-    .with_control_plane_for_test(
-        Arc::new(client.clone()) as Arc<dyn ControlPlane>,
-        Arc::new(SystemClock) as Arc<dyn LeaseClock>,
-        background,
-    );
-    let config = ServerConfig::default()
-        .with_storage_format_upgrade(true)
-        .with_data_dir(&dir.0)
-        .unwrap()
-        .with_cluster(settings)
-        .unwrap();
-    (config, client)
-}
-
-async fn node(plane: &MemoryControlPlane, name: &str) -> Node {
-    let dir = TempDir::new(name);
-    let (config, client) = config(plane, name, "127.0.0.1:0", false, &dir);
-    let lifecycle = Lifecycle::ready();
-    let service = Service::with_config(
-        crate::empty_graph(&config),
-        config.max_pending_jobs(),
-        lifecycle.clone(),
-        &config,
-    );
-    let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
-    service.cluster().unwrap().join().await.unwrap();
-    let internal = router(service.clone(), Arc::default());
-    Node {
-        service,
-        app,
-        internal,
-        client,
-        _dir: dir,
-    }
-}
-
-async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .method("POST")
-        .uri(path)
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
-
-async fn create(node: &Node, body: Value) -> String {
-    let (status, body) = post_json(&node.app, "/v1/graphs", body).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body["id"].as_str().unwrap().to_owned()
-}
-
-async fn link(node: &Node, id: &str, source: u64) {
-    let body =
-        json!({"op": "link", "source": source.to_string(), "target": (source + 1).to_string()});
-    let (status, body) = post_json(&node.app, &format!("/v1/graphs/{id}/operations"), body).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-}
-
-/// Serves `router` on a local socket and returns its `http://` origin.
-async fn serve_locally(router: Router) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, router).await });
-    format!("http://{address}")
-}
-
-/// Opens a migration of `id` from n0 to n1 and returns its request.
-async fn migration(n1: &Node, id: &str) -> TransferRequest {
-    let graph = GraphId::new(id).unwrap();
-    let source = ClusterNodeId::new("n0").unwrap();
-    let destination = ClusterNodeId::new("n1").unwrap();
-    let mv = DestinationMove::begin(&n1.client, graph.clone(), source, destination.clone())
-        .await
-        .unwrap();
-    TransferRequest {
-        graph,
-        epoch: mv.epoch(),
-        destination,
-        token: mv.token().unwrap().expose_hex(),
-    }
-}
-
-fn presented_headers(request: &TransferRequest) -> [(&'static str, String); 3] {
-    [
-        (EPOCH_HEADER, request.epoch.get().to_string()),
-        (DESTINATION_HEADER, request.destination.as_str().to_owned()),
-        (TOKEN_HEADER, request.token.clone()),
-    ]
-}
-
-async fn internal(
-    router: &Router,
-    method: &str,
-    path: &str,
-    headers: &[(&str, String)],
-) -> (StatusCode, Value) {
-    let mut request = Request::builder().method(method).uri(path);
-    for (name, value) in headers {
-        request = request.header(*name, value);
-    }
-    let response = router
-        .clone()
-        .oneshot(request.body(Body::empty()).unwrap())
-        .await
-        .unwrap();
-    let status = response.status();
-    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
-}
 
 #[tokio::test]
 async fn a_durable_graph_is_copied_over_the_internal_listener() {
@@ -509,4 +336,132 @@ fn the_listener_needs_a_tokio_runtime() {
     );
     // Outside a Tokio runtime nothing is spawned.
     start(&service, Arc::default(), &config);
+}
+
+#[tokio::test]
+async fn a_cutover_stops_writes_records_the_position_and_hands_over() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    link(&n0, &id, 10).await;
+    let (mut dest, request) = begin(&n1, &id).await;
+    let origin = serve_locally(n0.internal.clone()).await;
+    let peer = HttpPeer::new(&origin, request.clone()).unwrap();
+    assert_eq!(peer.open().await.unwrap(), CommitPosition::new(2));
+    assert_eq!(peer.cutover().await.unwrap(), CommitPosition::new(2));
+
+    // Writes are refused with graph_moving; reads are served.
+    let (status, retry_after, body) = try_link(&n0, &id, 20).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "graph_moving");
+    assert!(retry_after.is_some());
+    let query = json!({"op": "connected", "source": "0", "target": "1"});
+    let (status, body) = post_json(&n0.app, &format!("/v1/graphs/{id}/operations"), query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Asking again answers the same position.
+    assert_eq!(peer.cutover().await.unwrap(), CommitPosition::new(2));
+
+    // The destination commits; the source stops serving and releases.
+    let position = knotrel_cluster::CutoverPosition(2);
+    assert_eq!(
+        dest.observe(&n1.client).await.unwrap(),
+        knotrel_cluster::DestinationStatus::Cutover { position }
+    );
+    assert_eq!(
+        dest.commit(&n1.client, position).await.unwrap(),
+        knotrel_cluster::DestinationStatus::Committed
+    );
+    let graph = request.graph.clone();
+    eventually(async || n1.client.claim_of(graph.clone()).await.unwrap().is_none()).await;
+    let (status, _, body) = try_link(&n0, &id, 30).await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{body}");
+    assert!(matches!(peer.checkpoint().await, Err(PeerError::Refused)));
+    assert!(matches!(peer.cutover().await, Err(PeerError::Refused)));
+}
+
+#[tokio::test]
+async fn an_aborted_cutover_resumes_writes() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let (mut dest, request) = begin(&n1, &id).await;
+    let origin = serve_locally(n0.internal.clone()).await;
+    let peer = HttpPeer::new(&origin, request).unwrap();
+    peer.open().await.unwrap();
+    assert_eq!(peer.cutover().await.unwrap(), CommitPosition::new(1));
+    assert_eq!(
+        dest.abort(&n1.client).await.unwrap(),
+        knotrel_cluster::DestinationStatus::Aborted
+    );
+    eventually(async || try_link(&n0, &id, 10).await.0 == StatusCode::OK).await;
+    assert!(matches!(peer.checkpoint().await, Err(PeerError::Refused)));
+}
+
+#[tokio::test]
+async fn a_cutover_waits_for_admitted_writes_within_its_bound() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node_with(&plane, "n0", |settings| {
+        settings
+            .with_cutover_timeout(Duration::from_millis(300))
+            .unwrap()
+    })
+    .await;
+    let n1 = node(&plane, "n1").await;
+    let origin = serve_locally(n0.internal.clone()).await;
+    let cluster = n0.service.cluster().unwrap();
+
+    // A write admitted before the cutover ends first.
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let (_dest, request) = begin(&n1, &id).await;
+    let ticket = cluster.gates().admit(&id, cluster.now()).unwrap();
+    let task = {
+        let origin = origin.clone();
+        tokio::spawn(async move { HttpPeer::new(&origin, request).unwrap().cutover().await })
+    };
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!task.is_finished());
+    drop(ticket);
+    assert_eq!(task.await.unwrap().unwrap(), CommitPosition::new(0));
+
+    // One that outlasts the bound aborts the move, and writes resume.
+    let other = create(&n0, json!({"mode": "durable"})).await;
+    let (mut dest, request) = begin(&n1, &other).await;
+    let ticket = cluster.gates().admit(&other, cluster.now()).unwrap();
+    let peer = HttpPeer::new(&origin, request).unwrap();
+    assert!(matches!(peer.cutover().await, Err(PeerError::Refused)));
+    drop(ticket);
+    assert_eq!(
+        dest.observe(&n1.client).await.unwrap(),
+        knotrel_cluster::DestinationStatus::Aborted
+    );
+    assert_eq!(try_link(&n0, &other, 0).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_export_closes_once_its_move_ends() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let (mut dest, request) = begin(&n1, &id).await;
+    let origin = serve_locally(n0.internal.clone()).await;
+    let peer = HttpPeer::new(&origin, request.clone()).unwrap();
+    // An export closed otherwise is no longer checked.
+    peer.open().await.unwrap();
+    assert!(n0.exports.close(&request.graph));
+    // An open move keeps its export, even while the catalog is unreachable.
+    peer.open().await.unwrap();
+    n0.client.set_reachable(false);
+    tokio::time::sleep(EXPORT_CHECK_EVERY + Duration::from_millis(200)).await;
+    n0.client.set_reachable(true);
+    tokio::time::sleep(EXPORT_CHECK_EVERY).await;
+    assert!(!peer.checkpoint().await.unwrap().is_empty());
+    // An aborted move's export goes, with its hold.
+    dest.abort(&n1.client).await.unwrap();
+    eventually(async || matches!(peer.checkpoint().await, Err(PeerError::Refused))).await;
+    n0.exports.close_matching(&request);
 }

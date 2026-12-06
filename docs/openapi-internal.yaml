@@ -165,6 +165,59 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/TransferUnavailable'
+  /internal/v1/transfers/{graph_id}/cutover:
+    post:
+      operationId: cutOverTransfer
+      summary: Stop the source's writes and record the final position
+      description: |
+        The write cutover of the move: the source refuses later writes to the graph with 503
+        `graph_moving` and a `Retry-After` header on the client API, and keeps serving reads.
+        It waits for the writes it already admitted, up to the cutover bound
+        (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`), then records the final position P in the
+        cluster catalog and answers it. Asking again answers the same position. If the admitted
+        writes outlast the bound, the move is aborted and writes resume. Once the move is
+        committed the source stops serving the graph, quarantines its copy and releases its
+        claim; once it is aborted, writes resume. While the catalog cannot be read, writes stay
+        suspended.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+      responses:
+        '200':
+          description: P is recorded.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CutoverRecorded'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/TransferRefused'
+        '404':
+          description: Cluster mode is off (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `graph_not_served` or `graph_not_durable`, as when opening. `move_ended`: the move
+            was aborted (for example because admitted writes outlasted the bound) or committed,
+            or this node no longer owns the graph.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            `transfer_unavailable`: the cluster catalog cannot be read, or P is not recorded
+            yet (the source records it again, or settles the move); retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   parameters:
     GraphId:
@@ -233,6 +286,15 @@ components:
           type: string
           pattern: '^[0-9]+$'
           description: The commit position of the pinned checkpoint, as a decimal string.
+    CutoverRecorded:
+      type: object
+      required: [cutover_position]
+      additionalProperties: false
+      properties:
+        cutover_position:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The final commit position P, as a decimal string.
     Error:
       type: object
       required: [error]
@@ -255,4 +317,5 @@ components:
         - graph_not_durable
         - no_checkpoint
         - transfer_gap
+        - move_ended
         - transfer_unavailable
