@@ -602,6 +602,10 @@ pub struct IdempotencyWindow {
     by_position: BTreeMap<CommitPosition, WindowEntry>,
     /// Commit position of each key.
     by_key: HashMap<String, CommitPosition>,
+    /// Bytes of the entries' keys (twice: entry and map key), digests and
+    /// outcomes, kept as entries enter and leave. A function of the
+    /// entries alone, so the derived equality is unaffected.
+    entry_bytes: u64,
 }
 
 impl Default for IdempotencyWindow {
@@ -624,7 +628,55 @@ impl IdempotencyWindow {
             capacity: capacity.max(1),
             by_position: BTreeMap::new(),
             by_key: HashMap::new(),
+            entry_bytes: 0,
         }
+    }
+
+    /// The window's accounted bytes, for memory budgets: the stored keys,
+    /// digests and outcomes, an upper estimate of the ordered map's nodes
+    /// and the key map's table, counted like the engines' reports (lengths
+    /// and allocator requests, not RSS). O(1).
+    ///
+    /// ```
+    /// use knotrel_storage::wal::{CommitPosition, IdempotencyWindow, WindowEntry};
+    /// let mut window = IdempotencyWindow::new();
+    /// assert_eq!(window.allocated_bytes(), 0);
+    /// window.insert(WindowEntry {
+    ///     key: "k".into(),
+    ///     request_digest: vec![0; 32],
+    ///     position: CommitPosition::new(1),
+    ///     outcomes: vec![0; 100],
+    /// })?;
+    /// assert!(window.allocated_bytes() > 100);
+    /// # Ok::<(), knotrel_storage::wal::WalError>(())
+    /// ```
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        btree_bytes(self.by_position.len())
+            .saturating_add(table_bytes(self.by_key.capacity()))
+            .saturating_add(self.entry_bytes)
+    }
+
+    /// An upper bound of the bytes that inserting one entry with a key of
+    /// `key_bytes`, a digest of `digest_bytes` and outcomes of
+    /// `outcome_bytes` can add to [`allocated_bytes`](Self::allocated_bytes),
+    /// at its peak. The entry it may evict is not subtracted. O(1).
+    #[must_use]
+    pub fn insert_bound(&self, key_bytes: u64, digest_bytes: u64, outcome_bytes: u64) -> u64 {
+        let len = self.by_position.len();
+        let nodes = btree_bytes(len + 1).saturating_sub(btree_bytes(len));
+        let items = len + 1;
+        let table = if items <= self.by_key.capacity() {
+            0
+        } else {
+            // The new table, allocated while the old one is still counted.
+            table_bytes(items.max(self.by_key.capacity().saturating_mul(2)))
+        };
+        nodes
+            .saturating_add(table)
+            .saturating_add(key_bytes.saturating_mul(2))
+            .saturating_add(digest_bytes)
+            .saturating_add(outcome_bytes)
     }
 
     /// The number of keys the window keeps.
@@ -700,12 +752,14 @@ impl IdempotencyWindow {
             ));
         }
         self.by_key.insert(entry.key.clone(), entry.position);
+        self.entry_bytes = self.entry_bytes.saturating_add(entry_bytes(&entry));
         self.by_position.insert(entry.position, entry);
         // One insertion exceeds the capacity by at most one key.
         if self.by_position.len() > self.capacity
             && let Some((_, evicted)) = self.by_position.pop_first()
         {
             self.by_key.remove(&evicted.key);
+            self.entry_bytes = self.entry_bytes.saturating_sub(entry_bytes(&evicted));
         }
         Ok(())
     }
@@ -727,6 +781,48 @@ impl IdempotencyWindow {
             }),
         }
     }
+}
+
+/// The heap bytes an entry adds to an [`IdempotencyWindow`]: its key twice
+/// (the entry and the key map), its digest and its outcomes.
+fn entry_bytes(entry: &WindowEntry) -> u64 {
+    (entry.key.len() as u64)
+        .saturating_mul(2)
+        .saturating_add(entry.request_digest.len() as u64)
+        .saturating_add(entry.outcomes.len() as u64)
+}
+
+/// An upper estimate of the node bytes of a `BTreeMap<CommitPosition,
+/// WindowEntry>` with `len` entries. A node holds at most 11 entries and
+/// every node but the root at least 5, so there are at most `len / 5 + 1`
+/// leaves; internal nodes, each with at least 6 children, add at most a
+/// fifth more. Each node is counted as an internal one (entries, parent
+/// link, lengths and 12 child pointers).
+fn btree_bytes(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    const NODE: u64 = (11 * (size_of::<CommitPosition>() + size_of::<WindowEntry>())
+        + 13 * size_of::<usize>()
+        + 8) as u64;
+    let leaves = len as u64 / 5 + 1;
+    (leaves + leaves.div_ceil(5)).saturating_mul(NODE)
+}
+
+/// Estimated bytes of the key map's table holding `items` entries: its
+/// buckets (a power of two, at most 7/8 full from 8 buckets on, as in
+/// hashbrown) times the entry size plus one control byte, and one 16-byte
+/// control group. Zero for an unallocated table.
+fn table_bytes(items: usize) -> u64 {
+    let buckets = match items {
+        0 => return 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        _ => items.saturating_mul(8).div_ceil(7).next_power_of_two(),
+    } as u64;
+    buckets
+        .saturating_mul((size_of::<(String, CommitPosition)>() + 1) as u64)
+        .saturating_add(16)
 }
 
 #[cfg(test)]
