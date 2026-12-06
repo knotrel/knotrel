@@ -2202,9 +2202,11 @@ impl ClusterSettings {
     }
 
     /// Sets the URL other nodes use to reach this node's internal listener
-    /// (`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`): an `http://` or
-    /// `https://` origin such as `http://10.0.0.1:7000`, with the same rules
-    /// as the advertised client URL. Needed when the internal listener binds
+    /// (`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`): an `http://` origin such
+    /// as `http://10.0.0.1:7000`, with the same rules as the advertised
+    /// client URL. The internal transfer speaks plain HTTP over a private
+    /// network or mesh ([ADR 0029]); `https://` is refused until native TLS
+    /// (planned, #223). Needed when the internal listener binds
     /// every interface (`0.0.0.0` or `[::]`) and other nodes reach it at an
     /// address other than the client URL's host, or through a proxy.
     ///
@@ -2215,7 +2217,9 @@ impl ClusterSettings {
     /// # Errors
     ///
     /// [`ConfigError`] naming `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` when
-    /// the value is not such an origin.
+    /// the value is not such an origin, or uses `https://`.
+    ///
+    /// [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
     ///
     /// ```
     /// use knotrel_server::ClusterSettings;
@@ -2226,11 +2230,15 @@ impl ClusterSettings {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn with_internal_advertise_url(mut self, url: &str) -> Result<Self, ConfigError> {
-        self.internal_advertise_url = Some(parse_origin(
-            Setting::ClusterInternalAdvertiseUrl,
-            url,
-            false,
-        )?);
+        let origin = parse_origin(Setting::ClusterInternalAdvertiseUrl, url, false)?;
+        if origin.starts_with("https://") {
+            return Err(ConfigError(format!(
+                "{} must use http://: the internal transfer runs over plain HTTP on a private \
+                 network or mesh, and native TLS is planned (#223)",
+                Setting::ClusterInternalAdvertiseUrl
+            )));
+        }
+        self.internal_advertise_url = Some(origin);
         Ok(self)
     }
 
@@ -3934,6 +3942,20 @@ pub(crate) mod tests {
             "http://10.0.0.9:7000/",
         ));
         let (config, dir) = load_cluster("cluster-cutover", &pairs);
+        let mut refused = cluster_variables();
+        refused.push((
+            "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
+            "https://10.0.0.9:7443",
+        ));
+        let (https, https_dir) = load_cluster("cluster-internal-https", &refused);
+        let message = https.unwrap_err().to_string();
+        assert!(
+            message.contains("KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL")
+                && message.contains("http://")
+                && message.contains("#223"),
+            "{message}"
+        );
+        let _ = std::fs::remove_dir_all(&https_dir);
         assert_eq!(
             config
                 .as_ref()
