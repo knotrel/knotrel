@@ -101,7 +101,9 @@ pub struct GraphKey {
 /// The size of a graph's state in accounted bytes.
 ///
 /// Implemented by the per-graph state. It reports the engine's own
-/// allocations (ADR 0020 decision 1); the runtime adds its fixed per-graph
+/// allocations (ADR 0020 decision 1) and those of per-graph structures that
+/// grow with use, such as the deduplication and idempotency windows (#295);
+/// the runtime adds its fixed per-graph
 /// amount ([`ResidencyConfig::graph_overhead`](crate::ResidencyConfig::graph_overhead))
 /// and the reservations, so nothing is counted twice.
 pub trait Footprint {
