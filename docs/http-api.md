@@ -1937,9 +1937,11 @@ Implemented: the [settings](#startup-configuration-and-engine-selection),
 the `cluster` object of `GET /v1/info`, the creation of a graph on the node
 that receives `POST /v1/graphs`, the resource routes served from the cluster
 catalog by any node, and the owner-only routes with the answers
-`graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`.
-Planned: the moves of graphs and `graph_moving` (except for a deletion
-during a move), placement on another node, and a cluster-wide tenant quota.
+`graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`, and
+the planned moves of graphs between nodes with the bounded write cutover
+(`graph_moving`) and the [internal listener](#internal-listener-cluster-mode-experimental)
+that carries their data. Planned: a route or command to start a move,
+placement on another node, and a cluster-wide tenant quota.
 Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
 
@@ -1959,7 +1961,13 @@ below.
 
 **Which graphs can move:** `durable` graphs and `source_managed` graphs with
 persistence `snapshot`. `standalone` graphs and `source_managed` graphs
-without persistence stay on their node.
+without persistence stay on their node: a `source_managed` graph with
+persistence `none` keeps nothing to move, and its feeder would rebuild it
+anyway. A move of such a graph is refused before it opens, so nothing is
+recorded in the cluster catalog and the graph keeps serving writes on its
+owner; asked to cut such a graph over, the source answers 409
+`graph_not_movable`. A `source_managed` graph that is not initialized or
+is desynchronized cannot move either, with the same answer.
 
 **Where each route is served.**
 
@@ -2121,13 +2129,12 @@ writes resume. While the catalog cannot be read, writes stay suspended.
 A refusal uses the error object of the client API: 400
 `invalid_transfer_request`, 403 `transfer_refused` (no recorded move
 matches), 409 `graph_not_served`, `graph_not_durable`, `graph_not_movable`,
-`no_checkpoint`,
-`transfer_gap` (the records asked for are no longer kept: the destination
-copies again) or `move_ended` (the move was aborted or committed, or the
+`no_checkpoint`, `transfer_gap` (the records asked for are no longer kept:
+the destination copies again) or `move_ended` (the move was aborted or committed, or the
 source no longer owns the graph; from the image route, also while the move
 is still copying), and 503 `transfer_unavailable` (also while the cutover
-position is not recorded yet, or the snapshot cannot be read now). Moving graphs between nodes is
-not available yet; these routes are its first parts.
+position is not recorded yet, or the snapshot cannot be read now). No
+route or command starts a move yet (planned).
 
 ## Inspection (opt-in)
 
