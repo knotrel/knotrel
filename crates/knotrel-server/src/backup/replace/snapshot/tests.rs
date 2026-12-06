@@ -194,7 +194,14 @@ async fn a_failure_before_or_rolled_back_at_the_swap_leaves_the_graph_unchanged(
             assert_eq!(after["generation"], 1, "{engine} {fault:?}");
             assert_eq!(after["edge_count"], 2, "{engine} {fault:?}");
             assert_eq!(after["source_position"], "pos-11", "{engine} {fault:?}");
-            assert_eq!(after["sync_status"], "ready", "{engine} {fault:?}");
+            // Still synchronized in generation 1: `ready`, or `stale` once
+            // the lease reads as expired (other tests in this binary move
+            // the shared test clock forward).
+            let status = after["sync_status"].as_str().unwrap();
+            assert!(
+                status == "ready" || status == "stale",
+                "{engine} {fault:?}: {status}"
+            );
             assert!(dirs.graphs().join(&id).is_dir());
             assert!(!dirs.graphs().join(format!("{id}.replace")).exists());
             assert!(!dirs.graphs().join(format!("{id}.replaced")).exists());
