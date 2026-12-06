@@ -53,6 +53,15 @@ live in one external authority, an etcd v3 cluster
   Buffers compiler. When etcd requires client certificates, its server
   certificate must allow client authentication too, because the gateway
   uses it to call etcd itself.
+- `DestinationMove`, `SourceMove` and `MigrationObserver`: the coordinator
+  of a planned move. The destination opens the move, commits once its copy
+  reaches the source's final position, and claims the next epoch only after
+  the source's claim is gone. The source suspends writes for at most the
+  cutover bound (`CutoverBound`, 5 s by default), then resumes after an
+  abort or hands over after a commit. When the outcome cannot be read,
+  writes stay suspended: the bound's expiry never gives the graph to
+  another node. Each party reports the answer its node gives for the graph
+  (`WriteGate`).
 
 The crate depends on no other Knotrel crate: identifiers are validated text,
 and graph records are opaque to it.

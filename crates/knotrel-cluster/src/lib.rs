@@ -30,7 +30,10 @@
 //!   [ADR 0029](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md)).
 //!
 //! [`ControlPlane`] states these primitives as atomic transactions with
-//! their preconditions. [`MemoryControlPlane`] implements it in memory,
+//! their preconditions. On top of them, the migration coordinator decides
+//! each party's next step in a planned move, with the bounded write cutover
+//! of ADR 0028 ([`DestinationMove`], [`SourceMove`], [`MigrationObserver`],
+//! [`CutoverBound`]). [`MemoryControlPlane`] implements it in memory,
 //! deterministically, with a [`ManualClock`] and fault injection, for tests.
 //! [`EtcdControlPlane`] implements it on an etcd v3 cluster, over TLS with a
 //! client certificate per node ([`EtcdConfig`]); its operations need a Tokio
@@ -122,6 +125,7 @@ mod error;
 mod etcd;
 mod ids;
 mod memory;
+mod migration;
 mod model;
 mod plane;
 mod rules;
@@ -137,6 +141,10 @@ pub use ids::{
     TenantId,
 };
 pub use memory::{Fault, ManualClock, MemoryClient, MemoryControlPlane};
+pub use migration::{
+    ClaimTicket, CutoverBound, DestinationMove, DestinationStatus, MigrationObserver, Observed,
+    SourceMove, SourceStatus, TakeOver, WriteGate,
+};
 pub use model::{
     CREATION_WINDOW_MS, CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CreationEntry,
     CreationRequest, CutoverPosition, GraphPage, GraphState, LeaseGrant, MAX_ADVERTISED_BYTES,
