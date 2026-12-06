@@ -3,12 +3,14 @@
 //!
 //! With `KNOTREL_MEMORY_BUDGET` the router's runtime accounts every graph:
 //! its engine's report of the containers it owns plus the inspection node
-//! index ([`crate::graph::ServiceGraph::allocated_bytes`]), and a fixed
-//! amount per graph for the runtime's own structures. Work that adds memory
+//! index ([`crate::graph::ServiceGraph::allocated_bytes`]), its
+//! deduplication and idempotency windows by their measured bytes (#295),
+//! and a fixed amount per graph for the runtime's own structures. Work that adds memory
 //! reserves it first, atomically over the graph, tenant and global budgets:
 //!
 //! - a batch reserves the growth its engine can bound beforehand
-//!   ([`crate::graph::ServiceGraph::growth_bound`]) under the graph lock;
+//!   ([`crate::graph::ServiceGraph::growth_bound`]), plus the window
+//!   entries it can add, under the graph lock;
 //!   after it, the graph's accounted bytes are reconciled with the engine's
 //!   report, growth beyond the bound included (ADR 0023 decisions 2 and 3);
 //! - a creation reserves the empty graph's bytes, and an import the bytes
