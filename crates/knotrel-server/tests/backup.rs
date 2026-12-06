@@ -1276,11 +1276,8 @@ async fn a_refused_snapshot_replace_leaves_the_graph_unchanged() {
     let missing = graph.replace("nope").await;
     assert_eq!(missing.status, StatusCode::NOT_FOUND);
     // A damaged backup is refused before the graph is touched.
-    let snapshot = std::fs::read_dir(dir.backups().join("snap"))
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| path.file_name().unwrap() != "MANIFEST" && path.is_file())
-        .unwrap();
+    // The snapshot is the set's `checkpoint` file.
+    let snapshot = dir.backups().join("snap").join("checkpoint");
     let mut bytes = std::fs::read(&snapshot).unwrap();
     let last = bytes.len() - 1;
     bytes[last] ^= 1;
