@@ -332,6 +332,10 @@ fn build_router_from_service(
         routing::{get, post},
     };
     let graph_resources = std::sync::Arc::new(graphs::Graphs::new(&config));
+    // In cluster mode the owner completes the deletions other nodes mark.
+    if let Some(cluster) = service.cluster() {
+        cluster.start_deletions(service.downgrade(), std::sync::Arc::clone(&graph_resources));
+    }
     let backups = std::sync::Arc::new(backup::Backups::new(&config));
     let ready_lifecycle = lifecycle.clone();
     let request_timeout = config.request_timeout();

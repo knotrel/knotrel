@@ -773,6 +773,18 @@ impl FeederError {
 #[derive(Clone)]
 pub(crate) struct Service(Arc<ServiceInner>);
 
+/// A [`Service`] reference that does not keep it alive
+/// ([`Service::downgrade`]).
+#[derive(Clone)]
+pub(crate) struct WeakService(std::sync::Weak<ServiceInner>);
+
+impl WeakService {
+    /// The service, while it is alive.
+    pub(crate) fn upgrade(&self) -> Option<Service> {
+        self.0.upgrade().map(Service)
+    }
+}
+
 impl std::ops::Deref for Service {
     type Target = ServiceInner;
 
@@ -2832,6 +2844,13 @@ impl Service {
     /// This node's cluster membership, in cluster mode only.
     pub(crate) fn cluster(&self) -> Option<&crate::cluster::ClusterNode> {
         self.cluster.as_ref()
+    }
+
+    /// A reference that does not keep the service alive, for background
+    /// tasks that must end with it (a live task would otherwise hold the
+    /// data directory's files open).
+    pub(crate) fn downgrade(&self) -> WeakService {
+        WeakService(Arc::downgrade(&self.0))
     }
 
     /// Rejection and uncertain-outcome counters, present when metrics are enabled.
