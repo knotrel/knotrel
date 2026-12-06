@@ -461,6 +461,8 @@ async fn commit_image(n1: &Node, id: &str, linked: bool) {
 async fn a_committed_image_move_is_installed_after_a_destination_crash() {
     let plane = MemoryControlPlane::new();
     let n0 = listening(&plane, "n0").await;
+    // The rounds, each with a crash and a restart, may outlast n0's lease.
+    keep_lease(&n0);
     let mut n1 = Process::start(&plane, "n1", Build::default).await;
     for linked in [false, true] {
         let id = fed(&n0, 1).await;
