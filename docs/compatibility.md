@@ -346,16 +346,22 @@ is not part of compatibility; it is reported per release in
 ### 7.1 Storage format versions
 
 Each file starts with a magic number and a format version. A release reads
-the versions listed for it below and refuses every other version; it never
-rewrites a file to upgrade it.
+the versions listed for it below and refuses every other version. It
+rewrites a file into a newer version only when the operator opts in to a
+format upgrade of the data directory (`KNOTREL_STORAGE_FORMAT_UPGRADE`,
+experimental, new in 1.5).
 
-| Format | Files | 1.3 writes / reads | 1.4 writes / reads |
-| --- | --- | --- | --- |
-| Snapshot | `snapshot-<sequence>.knrs` of a snapshot store | 1 / 1 | 1 / 1 |
-| Checkpoint | `snapshot-<sequence>.knrs` of a durable graph | — | 2 / 2 |
-| Log segment | `graphs/<graph_id>/wal/segment-<base>.knrw` | — | 1 / 1 |
-| Catalog | `catalog-<sequence>.knrc` | — | 1 / 1 |
-| Backup manifest | `<backup_id>/MANIFEST` | — | 1 / 1 |
+| Format | Files | 1.3 writes / reads | 1.4 writes / reads | 1.5 writes / reads |
+| --- | --- | --- | --- | --- |
+| Snapshot | `snapshot-<sequence>.knrs` of a snapshot store | 1 / 1 | 1 / 1 | 1 / 1 |
+| Checkpoint | `snapshot-<sequence>.knrs` of a durable graph | — | 2 / 2 | 2 / 2 |
+| Log segment | `graphs/<graph_id>/wal/segment-<base>.knrw` | — | 1 / 1 | 1 / 1 |
+| Catalog | `catalog-<sequence>.knrc` | — | 1 / 1 | 1 / 1 |
+| Backup manifest | `<backup_id>/MANIFEST` | — | 1 / 1 | 1 / 1 |
+| Upgrade marker | `format-upgrade.knru`, present only while an upgrade runs | — | — | 1 / 1 |
+
+The 1.5 column describes the release in development; it is final when 1.5.0
+is published.
 
 The same table, for the running build, is
 [`knotrel_storage::formats`](https://docs.rs/knotrel-storage/latest/knotrel_storage/formats/).
@@ -363,6 +369,25 @@ The same table, for the running build, is
 - **Upgrading from 1.3 to 1.4** rewrites nothing: 1.4 writes the snapshot
   format 1.3 wrote, and the other formats are new. A 1.3 data directory and
   snapshot directory open as they are.
+- **Upgrading from 1.4 to 1.5** rewrites nothing either: 1.5 writes the
+  versions 1.4 wrote, so a 1.4 data directory opens as it is, without the
+  opt-in, and 1.4 can still open it afterwards.
+- **A data directory that needs a newer format** (a release that writes a
+  newer version of a format than the directory holds, and no longer writes
+  the older one) refuses to start unless the operator opts in with
+  `KNOTREL_STORAGE_FORMAT_UPGRADE=true`. The error names the format, the
+  version found and the version required, and nothing is written. With the
+  opt-in, the server rewrites the older files in the newest version before
+  it opens the directory, and logs each format it upgraded. The upgrade is
+  crash-safe: it first records which formats it upgrades in
+  `format-upgrade.knru`, rewrites each file by atomic replacement, catalog
+  first, and removes the marker last. After an interruption, every file is
+  whole in its old or its new version, the directory cannot be opened until
+  the upgrade is finished, and the next start of the same release finishes
+  it, with or without the opt-in. A marker left by another release is
+  refused: finish the upgrade with that release. No 1.5 format needs an
+  upgrade; cluster mode, planned for 1.5, will be the first to use it, for
+  the catalog.
 - **A file of a version a release does not read stops startup** with an
   error naming the data directory or the graph and file, the version found
   and the versions the release reads, for example `cannot reopen catalogued
@@ -376,8 +401,11 @@ The same table, for the running build, is
   backup written by a newer release, or listing a file of a version the
   release does not read, is refused from its manifest with 409
   `backup_unsupported_version` before any file is read or written.
-- **Rolling back** after a future release writes a newer format means
-  restoring, with the older release, a backup taken before the upgrade
-  (ADR 0021, decision 7). A snapshot directory written by 1.4 still opens
-  with 1.3; a 1.4 data directory (`KNOTREL_DATA_DIR`) is new in 1.4 and 1.3
-  does not open it.
+- **Rolling back** after a format upgrade means restoring, with the older
+  release, a backup taken before the upgrade, and losing what was written
+  after that backup (ADR 0021, decision 7): once a file is rewritten, the
+  older release refuses the directory. Take a backup of every durable and
+  snapshot graph before you set `KNOTREL_STORAGE_FORMAT_UPGRADE=true`, and
+  keep a copy of the stopped data directory if you can. A snapshot directory
+  written by 1.4 still opens with 1.3; a 1.4 data directory
+  (`KNOTREL_DATA_DIR`) is new in 1.4 and 1.3 does not open it.

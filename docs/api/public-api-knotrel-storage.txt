@@ -800,6 +800,7 @@ pub enum knotrel_storage::catalog::CatalogError
 impl core::clone::Clone for knotrel_storage::catalog::CatalogError
 impl core::cmp::Eq for knotrel_storage::catalog::CatalogError
 impl core::cmp::PartialEq for knotrel_storage::catalog::CatalogError
+impl core::convert::From<knotrel_storage::catalog::CatalogError> for knotrel_storage::upgrade::UpgradeError
 impl core::error::Error for knotrel_storage::catalog::CatalogError
 impl core::fmt::Debug for knotrel_storage::catalog::CatalogError
 impl core::fmt::Display for knotrel_storage::catalog::CatalogError
@@ -832,6 +833,7 @@ pub knotrel_storage::catalog::CatalogError::UnknownGraph(alloc::string::String)
 pub knotrel_storage::catalog::CatalogError::UnknownGraph::0: alloc::string::String
 pub knotrel_storage::catalog::CatalogError::UnsupportedVersion { found }
 pub knotrel_storage::catalog::CatalogError::UnsupportedVersion::found: u16
+pub knotrel_storage::catalog::CatalogError::UpgradeUnfinished
 pub struct knotrel_storage::catalog::CatalogGraph
 impl core::clone::Clone for knotrel_storage::catalog::CatalogGraph
 impl core::cmp::Eq for knotrel_storage::catalog::CatalogGraph
@@ -1038,13 +1040,14 @@ impl core::marker::Unpin for knotrel_storage::formats::Format
 impl core::marker::UnsafeUnpin for knotrel_storage::formats::Format
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::formats::Format
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::formats::Format
-pub const knotrel_storage::formats::Format::ALL: [Self; 6]
+pub const knotrel_storage::formats::Format::ALL: [Self; 7]
 pub knotrel_storage::formats::Format::BackupManifest
 pub knotrel_storage::formats::Format::Catalog
 pub knotrel_storage::formats::Format::Checkpoint
 pub knotrel_storage::formats::Format::LogSegment
 pub knotrel_storage::formats::Format::MigrationMark
 pub knotrel_storage::formats::Format::Snapshot
+pub knotrel_storage::formats::Format::UpgradeMarker
 pub fn knotrel_storage::formats::Format::describe_readable(self) -> alloc::string::String
 pub const fn knotrel_storage::formats::Format::name(self) -> &'static str
 pub const fn knotrel_storage::formats::Format::readable(self) -> &'static [u16]
@@ -1236,6 +1239,94 @@ pub fn knotrel_storage::transfer::claim_migration_copy(dir: impl core::convert::
 pub fn knotrel_storage::transfer::delete_migration_copy(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<bool, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::read_copy_mark(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<core::option::Option<knotrel_storage::transfer::CopyMark>, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::verify_migration_copy(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
+pub mod knotrel_storage::upgrade
+pub struct knotrel_storage::upgrade::FormatChange
+impl core::clone::Clone for knotrel_storage::upgrade::FormatChange
+impl core::clone::TrivialClone for knotrel_storage::upgrade::FormatChange
+impl core::cmp::Eq for knotrel_storage::upgrade::FormatChange
+impl core::cmp::PartialEq for knotrel_storage::upgrade::FormatChange
+impl core::fmt::Debug for knotrel_storage::upgrade::FormatChange
+impl core::hash::Hash for knotrel_storage::upgrade::FormatChange
+impl core::marker::Copy for knotrel_storage::upgrade::FormatChange
+impl core::marker::Freeze for knotrel_storage::upgrade::FormatChange
+impl core::marker::Send for knotrel_storage::upgrade::FormatChange
+impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::FormatChange
+impl core::marker::Sync for knotrel_storage::upgrade::FormatChange
+impl core::marker::Unpin for knotrel_storage::upgrade::FormatChange
+impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::FormatChange
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::FormatChange
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::FormatChange
+pub knotrel_storage::upgrade::FormatChange::format: knotrel_storage::formats::Format
+pub knotrel_storage::upgrade::FormatChange::from: u16
+pub knotrel_storage::upgrade::FormatChange::to: u16
+pub const knotrel_storage::upgrade::MARKER_FORMAT_VERSION: u16 = 1u16
+pub enum knotrel_storage::upgrade::UpgradeError
+impl core::clone::Clone for knotrel_storage::upgrade::UpgradeError
+impl core::cmp::Eq for knotrel_storage::upgrade::UpgradeError
+impl core::cmp::PartialEq for knotrel_storage::upgrade::UpgradeError
+impl core::convert::From<knotrel_storage::catalog::CatalogError> for knotrel_storage::upgrade::UpgradeError
+impl core::error::Error for knotrel_storage::upgrade::UpgradeError
+impl core::fmt::Debug for knotrel_storage::upgrade::UpgradeError
+impl core::fmt::Display for knotrel_storage::upgrade::UpgradeError
+impl core::marker::Freeze for knotrel_storage::upgrade::UpgradeError
+impl core::marker::Send for knotrel_storage::upgrade::UpgradeError
+impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::UpgradeError
+impl core::marker::Sync for knotrel_storage::upgrade::UpgradeError
+impl core::marker::Unpin for knotrel_storage::upgrade::UpgradeError
+impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::UpgradeError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeError
+pub knotrel_storage::upgrade::UpgradeError::Catalog(knotrel_storage::catalog::CatalogError)
+pub knotrel_storage::upgrade::UpgradeError::Catalog::0: knotrel_storage::catalog::CatalogError
+pub knotrel_storage::upgrade::UpgradeError::CorruptMarker(knotrel_storage::CorruptKind)
+pub knotrel_storage::upgrade::UpgradeError::CorruptMarker::0: knotrel_storage::CorruptKind
+pub knotrel_storage::upgrade::UpgradeError::Io { op, kind }
+pub knotrel_storage::upgrade::UpgradeError::Io::kind: core::io::error::ErrorKind
+pub knotrel_storage::upgrade::UpgradeError::Io::op: knotrel_storage::IoOp
+pub knotrel_storage::upgrade::UpgradeError::Required { format, found, required }
+pub knotrel_storage::upgrade::UpgradeError::Required::format: knotrel_storage::formats::Format
+pub knotrel_storage::upgrade::UpgradeError::Required::found: u16
+pub knotrel_storage::upgrade::UpgradeError::Required::required: u16
+pub knotrel_storage::upgrade::UpgradeError::UnknownTarget { format, target }
+pub knotrel_storage::upgrade::UpgradeError::UnknownTarget::format: knotrel_storage::formats::Format
+pub knotrel_storage::upgrade::UpgradeError::UnknownTarget::target: u16
+pub knotrel_storage::upgrade::UpgradeError::UnsupportedMarker { found }
+pub knotrel_storage::upgrade::UpgradeError::UnsupportedMarker::found: u16
+pub struct knotrel_storage::upgrade::UpgradeOptions
+impl core::clone::Clone for knotrel_storage::upgrade::UpgradeOptions
+impl core::clone::TrivialClone for knotrel_storage::upgrade::UpgradeOptions
+impl core::cmp::Eq for knotrel_storage::upgrade::UpgradeOptions
+impl core::cmp::PartialEq for knotrel_storage::upgrade::UpgradeOptions
+impl core::default::Default for knotrel_storage::upgrade::UpgradeOptions
+impl core::fmt::Debug for knotrel_storage::upgrade::UpgradeOptions
+impl core::marker::Copy for knotrel_storage::upgrade::UpgradeOptions
+impl core::marker::Freeze for knotrel_storage::upgrade::UpgradeOptions
+impl core::marker::Send for knotrel_storage::upgrade::UpgradeOptions
+impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::UpgradeOptions
+impl core::marker::Sync for knotrel_storage::upgrade::UpgradeOptions
+impl core::marker::Unpin for knotrel_storage::upgrade::UpgradeOptions
+impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::UpgradeOptions
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeOptions
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeOptions
+pub knotrel_storage::upgrade::UpgradeOptions::allow_upgrade: bool
+pub knotrel_storage::upgrade::UpgradeOptions::max_graphs: u64
+pub struct knotrel_storage::upgrade::UpgradeReport
+impl core::clone::Clone for knotrel_storage::upgrade::UpgradeReport
+impl core::cmp::Eq for knotrel_storage::upgrade::UpgradeReport
+impl core::cmp::PartialEq for knotrel_storage::upgrade::UpgradeReport
+impl core::default::Default for knotrel_storage::upgrade::UpgradeReport
+impl core::fmt::Debug for knotrel_storage::upgrade::UpgradeReport
+impl core::marker::Freeze for knotrel_storage::upgrade::UpgradeReport
+impl core::marker::Send for knotrel_storage::upgrade::UpgradeReport
+impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::UpgradeReport
+impl core::marker::Sync for knotrel_storage::upgrade::UpgradeReport
+impl core::marker::Unpin for knotrel_storage::upgrade::UpgradeReport
+impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::UpgradeReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeReport
+pub knotrel_storage::upgrade::UpgradeReport::resumed: bool
+pub knotrel_storage::upgrade::UpgradeReport::upgraded: alloc::vec::Vec<knotrel_storage::upgrade::FormatChange>
+pub fn knotrel_storage::upgrade::prepare_data_dir(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::upgrade::UpgradeOptions) -> core::result::Result<knotrel_storage::upgrade::UpgradeReport, knotrel_storage::upgrade::UpgradeError>
 pub mod knotrel_storage::wal
 pub struct knotrel_storage::wal::CommitPosition(_);
 impl core::clone::Clone for knotrel_storage::wal::CommitPosition

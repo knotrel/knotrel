@@ -25,7 +25,7 @@
 //! the catalog's transaction in [`crate::graphs`].
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use knotrel_core::EngineConfig;
 use knotrel_runtime::{
@@ -33,6 +33,7 @@ use knotrel_runtime::{
     Persistence as PersistenceKind, Runtime, StartupReport, TenantId,
 };
 use knotrel_storage::catalog::CatalogError;
+use knotrel_storage::upgrade::{UpgradeError, UpgradeOptions, UpgradeReport, prepare_data_dir};
 use parking_lot::Mutex;
 
 use crate::ServerConfig;
@@ -104,6 +105,57 @@ pub(crate) fn settings(
     })
 }
 
+/// The refusal of a data directory locked by another owner.
+fn locked(dir: &Path) -> String {
+    format!(
+        "{} is locked by another process or server: two servers never share one data \
+         directory",
+        dir.display()
+    )
+}
+
+/// The reason a data directory's format check or upgrade refused it.
+fn upgrade_refusal(error: &UpgradeError, dir: &Path) -> String {
+    match error {
+        UpgradeError::Catalog(CatalogError::Locked) => locked(dir),
+        UpgradeError::Required { .. } => format!(
+            "{error}. Back up {} first (restoring that backup with the previous release is \
+             the only way back), then start with KNOTREL_STORAGE_FORMAT_UPGRADE=true",
+            dir.display()
+        ),
+        other => format!("cannot open {}: {other}", dir.display()),
+    }
+}
+
+/// The reason the catalog of a data directory could not be opened.
+fn catalog_refusal(error: &CatalogOpenError, dir: &Path) -> String {
+    match error {
+        CatalogOpenError::Catalog(CatalogError::Locked) => locked(dir),
+        other => format!("cannot open {}: {other}", dir.display()),
+    }
+}
+
+/// Logs what a format check did: an upgrade finished after a restart, and
+/// every format rewritten.
+fn log_upgrade(report: &UpgradeReport, dir: &Path) {
+    if report.resumed {
+        tracing::warn!(
+            data_dir = %dir.display(),
+            "finished a storage format upgrade interrupted before the restart"
+        );
+    }
+    for change in &report.upgraded {
+        tracing::warn!(
+            data_dir = %dir.display(),
+            format = %change.format,
+            from = change.from,
+            to = change.to,
+            "upgraded the storage format; the previous release can no longer open this \
+             data directory"
+        );
+    }
+}
+
 impl Persistence {
     /// Opens the data directory `dir` and checks every catalogued graph
     /// against `config` (its tenant quotas, topology lifecycle and graph
@@ -116,15 +168,18 @@ impl Persistence {
         if dir.as_os_str().is_empty() {
             return Err("must be a nonempty directory path".into());
         }
+        // The storage format is checked, and upgraded only with the opt-in
+        // (ADR 0021 decision 7, #294), before the catalog is opened.
+        let upgrade = UpgradeOptions {
+            allow_upgrade: config.storage_format_upgrade(),
+            max_graphs: config.max_graphs(),
+        };
+        let upgraded =
+            prepare_data_dir(&dir, upgrade).map_err(|error| upgrade_refusal(&error, &dir))?;
+        log_upgrade(&upgraded, &dir);
         let options = CatalogOptions::default().with_max_graphs(config.max_graphs());
-        let (catalog, report) = GraphCatalog::open(&dir, options).map_err(|error| match error {
-            CatalogOpenError::Catalog(CatalogError::Locked) => format!(
-                "{} is locked by another process or server: two servers never share one \
-                 data directory",
-                dir.display()
-            ),
-            other => format!("cannot open {}: {other}", dir.display()),
-        })?;
+        let (catalog, report) =
+            GraphCatalog::open(&dir, options).map_err(|error| catalog_refusal(&error, &dir))?;
         let catalog = match clock {
             Some(clock) => catalog.with_clock(clock),
             None => catalog,
@@ -366,4 +421,90 @@ fn reopen_one(
         "catalogued graph reopened"
     );
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use knotrel_storage::formats::Format;
+    use knotrel_storage::upgrade::FormatChange;
+
+    use super::*;
+
+    #[test]
+    fn format_refusals_name_the_directory_and_the_way_forward() {
+        let dir = Path::new("/srv/knotrel/data");
+        let required = UpgradeError::Required {
+            format: Format::Catalog,
+            found: 1,
+            required: 2,
+        };
+        let reason = upgrade_refusal(&required, dir);
+        assert!(reason.contains("catalog format version 1"), "{reason}");
+        assert!(reason.contains("requires version 2"), "{reason}");
+        assert!(
+            reason.contains("Back up /srv/knotrel/data first"),
+            "{reason}"
+        );
+        assert!(
+            reason.ends_with("KNOTREL_STORAGE_FORMAT_UPGRADE=true"),
+            "{reason}"
+        );
+        for reason in [
+            upgrade_refusal(&UpgradeError::Catalog(CatalogError::Locked), dir),
+            catalog_refusal(&CatalogOpenError::Catalog(CatalogError::Locked), dir),
+        ] {
+            assert!(reason.contains("is locked by another process"), "{reason}");
+        }
+        let marker = UpgradeError::UnsupportedMarker { found: 9 };
+        assert!(upgrade_refusal(&marker, dir).starts_with("cannot open /srv/knotrel/data: "));
+        let catalog = CatalogOpenError::Catalog(CatalogError::UpgradeUnfinished);
+        assert!(catalog_refusal(&catalog, dir).contains("unfinished"));
+    }
+
+    #[test]
+    fn upgrades_are_logged() {
+        let lines = std::sync::Arc::new(Mutex::new(Vec::<u8>::new()));
+        let writer = {
+            let lines = lines.clone();
+            move || Capture(lines.clone())
+        };
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log_upgrade(
+                &UpgradeReport {
+                    upgraded: vec![FormatChange {
+                        format: Format::Catalog,
+                        from: 1,
+                        to: 2,
+                    }],
+                    resumed: true,
+                },
+                Path::new("data"),
+            );
+            log_upgrade(&UpgradeReport::default(), Path::new("data"));
+        });
+        std::io::Write::flush(&mut Capture(lines.clone())).unwrap();
+        let text = String::from_utf8(lines.lock().clone()).unwrap();
+        assert!(text.contains("finished a storage format upgrade"), "{text}");
+        assert!(text.contains("upgraded the storage format"), "{text}");
+        assert!(text.contains("format=catalog from=1 to=2"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    /// A log writer into a shared buffer.
+    struct Capture(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 }

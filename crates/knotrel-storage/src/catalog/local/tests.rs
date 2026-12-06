@@ -526,3 +526,100 @@ fn store_errors_are_reported() {
         Err(CatalogError::Corrupt(CorruptKind::FieldTooLong))
     );
 }
+
+/// A graph that breaks a catalog invariant (here an engine token with a
+/// space) is corrupt, even when every field decodes.
+#[test]
+fn a_broken_invariant_is_corrupt() {
+    let mut catalog = Catalog::new();
+    catalog.create_graph(graph("ga", None), None, 0).unwrap();
+    assert_eq!(
+        decode_catalog(
+            &edited(&catalog, |b| replace(b, b"compact-bfs", b"compact bfs")),
+            10
+        ),
+        Err(CatalogError::Corrupt(CorruptKind::InvalidValue))
+    );
+}
+
+/// The clean-up that ends a format upgrade removes every older catalog file
+/// and reports a failure instead of ignoring it.
+#[test]
+fn removing_older_catalogs_reports_failures() {
+    let dir = TestDir::new();
+    let faults = FaultFs::default();
+    let store = LocalCatalogStore::open_with(
+        &dir.0,
+        LocalCatalogOptions::default(),
+        Box::new(faults.clone()),
+    )
+    .unwrap();
+    // No catalog yet: nothing to remove.
+    store.remove_older_catalogs().unwrap();
+    store.publish(&sample()).unwrap();
+    store.remove_older_catalogs().unwrap();
+    let leave_older =
+        || fs::copy(dir.0.join(catalog_name(1)), dir.0.join(catalog_name(0))).unwrap();
+
+    leave_older();
+    faults.arm(Op::Remove, 0, ErrorKind::PermissionDenied, false);
+    assert_eq!(
+        store.remove_older_catalogs(),
+        Err(CatalogError::Io {
+            op: IoOp::Remove,
+            kind: ErrorKind::PermissionDenied
+        })
+    );
+    faults.arm(Op::SyncDir, 0, ErrorKind::StorageFull, false);
+    assert_eq!(
+        store.remove_older_catalogs(),
+        Err(CatalogError::Io {
+            op: IoOp::SyncDir,
+            kind: ErrorKind::StorageFull
+        })
+    );
+    assert!(!dir.0.join(catalog_name(0)).exists());
+    store.remove_older_catalogs().unwrap();
+    assert_eq!(store.load().unwrap(), sample());
+}
+
+/// A catalog whose encoding exceeds [`MAX_CATALOG_BYTES`] is refused before
+/// anything is written: about 6 200 graphs with the largest metadata.
+#[test]
+fn a_catalog_over_the_size_bound_is_not_published() {
+    let value = "v".repeat(MAX_TEXT_BYTES);
+    let metadata: BTreeMap<String, String> = (0..MAX_METADATA_ENTRIES)
+        .map(|i| {
+            (
+                format!("{i:0>width$}", width = MAX_METADATA_KEY_BYTES),
+                value.clone(),
+            )
+        })
+        .collect();
+    let per_graph = encode_catalog(&{
+        let mut one = Catalog::new();
+        let mut g = graph("g_000000", None);
+        g.metadata = metadata.clone();
+        one.create_graph(g, None, 0).unwrap();
+        one
+    })
+    .len()
+        - encode_catalog(&Catalog::new()).len();
+    let count = MAX_CATALOG_BYTES as usize / per_graph + 1;
+    let mut catalog = Catalog::new();
+    for i in 0..count {
+        let mut g = graph(&format!("g_{i:06}"), None);
+        g.metadata = metadata.clone();
+        catalog.create_graph(g, None, 0).unwrap();
+    }
+    let dir = TestDir::new();
+    let options = LocalCatalogOptions {
+        max_graphs: u64::MAX,
+    };
+    let store = LocalCatalogStore::open(&dir.0, options).unwrap();
+    assert_eq!(
+        store.publish(&catalog),
+        Err(CatalogError::Invalid(TOO_LARGE.into()))
+    );
+    assert_eq!(store.load().unwrap(), Catalog::new());
+}

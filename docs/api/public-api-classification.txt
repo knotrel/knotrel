@@ -2287,6 +2287,8 @@ experimental knotrel_server::ServerConfig::MAX_WAL_CHECKPOINT_BYTES
 experimental knotrel_server::ServerConfig::MIN_WAL_CHECKPOINT_BYTES
 experimental knotrel_server::ServerConfig::backup_dir
 experimental knotrel_server::ServerConfig::with_backup_dir
+experimental knotrel_server::ServerConfig::storage_format_upgrade
+experimental knotrel_server::ServerConfig::with_storage_format_upgrade
 experimental knotrel_server::ServerConfig::wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::with_wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::durable_default_graph
@@ -3451,6 +3453,7 @@ experimental knotrel_storage::formats::Format::Catalog
 experimental knotrel_storage::formats::Format::Checkpoint
 experimental knotrel_storage::formats::Format::LogSegment
 experimental knotrel_storage::formats::Format::Snapshot
+experimental knotrel_storage::formats::Format::UpgradeMarker
 experimental knotrel_storage::formats::Format::describe_readable
 experimental knotrel_storage::formats::Format::name
 experimental knotrel_storage::formats::Format::readable
@@ -4328,6 +4331,7 @@ experimental knotrel_storage::catalog::CatalogError::UnknownGraph
 experimental knotrel_storage::catalog::CatalogError::UnknownGraph::0
 experimental knotrel_storage::catalog::CatalogError::UnsupportedVersion
 experimental knotrel_storage::catalog::CatalogError::UnsupportedVersion::found
+experimental knotrel_storage::catalog::CatalogError::UpgradeUnfinished
 experimental knotrel_storage::catalog::CatalogGraph
 experimental knotrel_storage::catalog::CatalogGraph::authority
 experimental knotrel_storage::catalog::CatalogGraph::created_at_ms
@@ -5232,3 +5236,93 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::Batc
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::GrowthBound
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_core::BatchOp
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_core::GrowthBound
+
+# knotrel-storage format upgrade (Experimental, new in 1.5, ADR 0021 decision 7, #294)
+experimental knotrel_storage::upgrade
+experimental knotrel_storage::upgrade::FormatChange
+experimental knotrel_storage::upgrade::FormatChange::format
+experimental knotrel_storage::upgrade::FormatChange::from
+experimental knotrel_storage::upgrade::FormatChange::to
+experimental impl core::clone::Clone for knotrel_storage::upgrade::FormatChange
+internal     impl core::clone::TrivialClone for knotrel_storage::upgrade::FormatChange
+experimental impl core::cmp::Eq for knotrel_storage::upgrade::FormatChange
+experimental impl core::cmp::PartialEq for knotrel_storage::upgrade::FormatChange
+experimental impl core::fmt::Debug for knotrel_storage::upgrade::FormatChange
+experimental impl core::hash::Hash for knotrel_storage::upgrade::FormatChange
+experimental impl core::marker::Copy for knotrel_storage::upgrade::FormatChange
+internal     impl core::marker::Freeze for knotrel_storage::upgrade::FormatChange
+experimental impl core::marker::Send for knotrel_storage::upgrade::FormatChange
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::FormatChange
+experimental impl core::marker::Sync for knotrel_storage::upgrade::FormatChange
+experimental impl core::marker::Unpin for knotrel_storage::upgrade::FormatChange
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::FormatChange
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::FormatChange
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::FormatChange
+experimental knotrel_storage::upgrade::MARKER_FORMAT_VERSION
+experimental knotrel_storage::upgrade::UpgradeError
+experimental knotrel_storage::upgrade::UpgradeError::Catalog
+experimental knotrel_storage::upgrade::UpgradeError::Catalog::0
+experimental knotrel_storage::upgrade::UpgradeError::CorruptMarker
+experimental knotrel_storage::upgrade::UpgradeError::CorruptMarker::0
+experimental knotrel_storage::upgrade::UpgradeError::Io
+experimental knotrel_storage::upgrade::UpgradeError::Io::kind
+experimental knotrel_storage::upgrade::UpgradeError::Io::op
+experimental knotrel_storage::upgrade::UpgradeError::Required
+experimental knotrel_storage::upgrade::UpgradeError::Required::format
+experimental knotrel_storage::upgrade::UpgradeError::Required::found
+experimental knotrel_storage::upgrade::UpgradeError::Required::required
+experimental knotrel_storage::upgrade::UpgradeError::UnknownTarget
+experimental knotrel_storage::upgrade::UpgradeError::UnknownTarget::format
+experimental knotrel_storage::upgrade::UpgradeError::UnknownTarget::target
+experimental knotrel_storage::upgrade::UpgradeError::UnsupportedMarker
+experimental knotrel_storage::upgrade::UpgradeError::UnsupportedMarker::found
+experimental impl core::clone::Clone for knotrel_storage::upgrade::UpgradeError
+experimental impl core::cmp::Eq for knotrel_storage::upgrade::UpgradeError
+experimental impl core::cmp::PartialEq for knotrel_storage::upgrade::UpgradeError
+experimental impl core::convert::From<knotrel_storage::catalog::CatalogError> for knotrel_storage::upgrade::UpgradeError
+experimental impl core::error::Error for knotrel_storage::upgrade::UpgradeError
+experimental impl core::fmt::Debug for knotrel_storage::upgrade::UpgradeError
+experimental impl core::fmt::Display for knotrel_storage::upgrade::UpgradeError
+internal     impl core::marker::Freeze for knotrel_storage::upgrade::UpgradeError
+experimental impl core::marker::Send for knotrel_storage::upgrade::UpgradeError
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::UpgradeError
+experimental impl core::marker::Sync for knotrel_storage::upgrade::UpgradeError
+experimental impl core::marker::Unpin for knotrel_storage::upgrade::UpgradeError
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::UpgradeError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeError
+experimental knotrel_storage::upgrade::UpgradeOptions
+experimental knotrel_storage::upgrade::UpgradeOptions::allow_upgrade
+experimental knotrel_storage::upgrade::UpgradeOptions::max_graphs
+experimental impl core::clone::Clone for knotrel_storage::upgrade::UpgradeOptions
+internal     impl core::clone::TrivialClone for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::cmp::Eq for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::cmp::PartialEq for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::default::Default for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::fmt::Debug for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::marker::Copy for knotrel_storage::upgrade::UpgradeOptions
+internal     impl core::marker::Freeze for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::marker::Send for knotrel_storage::upgrade::UpgradeOptions
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::marker::Sync for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::marker::Unpin for knotrel_storage::upgrade::UpgradeOptions
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeOptions
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeOptions
+experimental knotrel_storage::upgrade::UpgradeReport
+experimental knotrel_storage::upgrade::UpgradeReport::resumed
+experimental knotrel_storage::upgrade::UpgradeReport::upgraded
+experimental impl core::clone::Clone for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::cmp::Eq for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::cmp::PartialEq for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::default::Default for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::fmt::Debug for knotrel_storage::upgrade::UpgradeReport
+internal     impl core::marker::Freeze for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::marker::Send for knotrel_storage::upgrade::UpgradeReport
+internal     impl core::marker::StructuralPartialEq for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::marker::Sync for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::marker::Unpin for knotrel_storage::upgrade::UpgradeReport
+internal     impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeReport
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeReport
+experimental knotrel_storage::upgrade::prepare_data_dir

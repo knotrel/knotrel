@@ -34,7 +34,7 @@ use crate::error::{CorruptKind, IoOp};
 use crate::image::{MAX_METADATA_ENTRIES, MAX_METADATA_KEY_BYTES, MAX_TEXT_BYTES, check_token};
 use crate::wal::MAX_REQUEST_DIGEST_BYTES;
 
-mod local;
+pub(crate) mod local;
 mod memory;
 
 pub use local::{
@@ -548,6 +548,10 @@ pub enum CatalogError {
     GraphDeleting(String),
     /// A creation with an idempotency key was refused; carries the decision.
     CreationRefused(CreationDecision),
+    /// The data directory holds an interrupted storage format upgrade, which
+    /// [`crate::upgrade::prepare_data_dir`] must finish before the catalog
+    /// is opened (new in 1.5.0).
+    UpgradeUnfinished,
 }
 
 impl fmt::Display for CatalogError {
@@ -569,6 +573,10 @@ impl fmt::Display for CatalogError {
             Self::UnknownGraph(id) => write!(f, "graph {id:?} is not catalogued"),
             Self::GraphDeleting(id) => write!(f, "graph {id:?} is being deleted"),
             Self::CreationRefused(decision) => write!(f, "creation refused: {decision:?}"),
+            Self::UpgradeUnfinished => f.write_str(
+                "an interrupted storage format upgrade of the data directory is unfinished; \
+                 the release that started it finishes it at startup",
+            ),
         }
     }
 }

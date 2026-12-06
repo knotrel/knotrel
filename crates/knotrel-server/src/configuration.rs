@@ -73,10 +73,11 @@ enum Setting {
     MemoryHighWatermark,
     MemoryLowWatermark,
     BackupDir,
+    StorageFormatUpgrade,
 }
 
 impl Setting {
-    const ALL: [Self; 39] = [
+    const ALL: [Self; 40] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -116,6 +117,7 @@ impl Setting {
         Self::MemoryHighWatermark,
         Self::MemoryLowWatermark,
         Self::BackupDir,
+        Self::StorageFormatUpgrade,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -159,6 +161,7 @@ impl Setting {
             Self::MemoryHighWatermark => "KNOTREL_MEMORY_HIGH_WATERMARK",
             Self::MemoryLowWatermark => "KNOTREL_MEMORY_LOW_WATERMARK",
             Self::BackupDir => "KNOTREL_BACKUP_DIR",
+            Self::StorageFormatUpgrade => "KNOTREL_STORAGE_FORMAT_UPGRADE",
         }
     }
 
@@ -207,6 +210,7 @@ pub struct ServerConfig {
     persistence: Option<crate::persistence::SharedPersistence>,
     memory: MemorySettings,
     backup_dir: Option<std::path::PathBuf>,
+    storage_format_upgrade: bool,
 }
 
 /// The memory budgets and residency settings (experimental, new in 1.4,
@@ -282,6 +286,7 @@ impl Default for ServerConfig {
             persistence: None,
             memory: MemorySettings::default(),
             backup_dir: None,
+            storage_format_upgrade: false,
         }
     }
 }
@@ -457,6 +462,7 @@ impl ServerConfig {
             durable_default_graph: false,
             persistence: None,
             backup_dir: None,
+            storage_format_upgrade: false,
         })
     }
 
@@ -1041,16 +1047,21 @@ impl ServerConfig {
     /// catalogued graph. Created `source_managed` graphs are catalogued, with
     /// persistence `snapshot` by default; `standalone` graphs stay in memory.
     /// In source-managed mode the default graph also takes snapshots, in
-    /// `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. Call it
-    /// last, after [`Self::with_mode`], [`Self::with_topology_lifecycle`], [`Self::with_tenant_quotas`] and
-    /// [`Self::with_max_graphs`].
+    /// `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. Before
+    /// the catalog is loaded, the directory's storage format is checked, and
+    /// upgraded only if [`Self::with_storage_format_upgrade`] allows it. Call
+    /// it last, after [`Self::with_mode`], [`Self::with_topology_lifecycle`],
+    /// [`Self::with_tenant_quotas`], [`Self::with_max_graphs`] and
+    /// [`Self::with_storage_format_upgrade`].
     ///
     /// # Errors
     ///
     /// [`ConfigError`] naming `KNOTREL_DATA_DIR` when `KNOTREL_SNAPSHOT_DIR`
     /// is also set, the path is empty, another owner holds the lock, the
-    /// directory cannot be created, read or locked, the catalog is corrupt,
-    /// of an unknown format version or holds more than
+    /// directory cannot be created, read or locked, it needs a storage format
+    /// upgrade that is not allowed (the message names the versions found and
+    /// required), an unfinished upgrade cannot be finished, the catalog is
+    /// corrupt, of an unknown format version or holds more than
     /// [`Self::max_graphs`] graphs, or a catalogued graph cannot be reopened
     /// with these settings (an unknown engine, an engine without topology
     /// lifecycle support while it is enabled, more graphs for one tenant
@@ -1098,6 +1109,33 @@ impl ServerConfig {
             persistence,
         )));
         Ok(self)
+    }
+
+    /// Allows the upgrade of the data directory's storage format
+    /// (`KNOTREL_STORAGE_FORMAT_UPGRADE`, experimental, new in 1.5, [ADR 0021]
+    /// decision 7). Call it before [`Self::with_data_dir`]. Default off.
+    ///
+    /// When a data directory holds an older format version that this release
+    /// reads but no longer writes, [`Self::with_data_dir`] refuses it unless
+    /// the upgrade is allowed; with the opt-in it rewrites the older files in
+    /// the newest version, crash-safely, before the directory is opened.
+    /// After an upgrade the previous release can no longer open the
+    /// directory: back it up first, since restoring that backup with the
+    /// previous release is the only way back. No format of this release
+    /// needs an upgrade, so a 1.4 data directory opens unchanged with or
+    /// without the opt-in. An upgrade interrupted by a crash is finished at
+    /// the next start, with or without the opt-in.
+    ///
+    /// [ADR 0021]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0021-backup-restore-and-format-upgrade.md
+    pub fn with_storage_format_upgrade(mut self, allowed: bool) -> Self {
+        self.storage_format_upgrade = allowed;
+        self
+    }
+
+    /// Whether the storage format upgrade is allowed
+    /// ([`Self::with_storage_format_upgrade`]).
+    pub fn storage_format_upgrade(&self) -> bool {
+        self.storage_format_upgrade
     }
 
     /// The data directory set by [`Self::with_data_dir`], if any
@@ -1304,6 +1342,9 @@ impl ServerConfig {
     /// `KNOTREL_WAL_CHECKPOINT_BYTES` (experimental, new in 1.4) is `0` or an
     /// integer from 1 MiB to 1 TiB, default 64 MiB
     /// ([`Self::with_wal_checkpoint_bytes`]).
+    /// `KNOTREL_STORAGE_FORMAT_UPGRADE` (experimental, new in 1.5) is `true`
+    /// or `false`, default `false`, and `true` requires `KNOTREL_DATA_DIR`
+    /// ([`Self::with_storage_format_upgrade`]).
     ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
@@ -1586,6 +1627,28 @@ impl ServerConfig {
                 u64::try_from(parse_decimal(Setting::MaxGraphs, value)?).unwrap_or(u64::MAX),
             )?,
             None => config,
+        };
+        let config = match settings
+            .get(&Setting::StorageFormatUpgrade)
+            .map(String::as_str)
+        {
+            None | Some("false") => config,
+            Some("true") if settings.contains_key(&Setting::DataDir) => {
+                config.with_storage_format_upgrade(true)
+            }
+            Some("true") => {
+                return Err(ConfigError(format!(
+                    "{} requires {}: only a data directory is upgraded",
+                    Setting::StorageFormatUpgrade,
+                    Setting::DataDir
+                )));
+            }
+            Some(_) => {
+                return Err(ConfigError(format!(
+                    "{} must be true or false",
+                    Setting::StorageFormatUpgrade
+                )));
+            }
         };
         let config = if durable_default_graph {
             if !settings.contains_key(&Setting::DataDir) {
@@ -1887,6 +1950,7 @@ mod tests {
                 "KNOTREL_MEMORY_HIGH_WATERMARK",
                 "KNOTREL_MEMORY_LOW_WATERMARK",
                 "KNOTREL_BACKUP_DIR",
+                "KNOTREL_STORAGE_FORMAT_UPGRADE",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -3036,6 +3100,107 @@ mod tests {
         assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
         assert!(ServerConfig::default().data_dir().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The catalog format version of every catalog file of `dir`.
+    fn catalog_versions(dir: &std::path::Path) -> Vec<u16> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "knrc"))
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .map(|path| {
+                let bytes = std::fs::read(path).unwrap();
+                u16::from_le_bytes([bytes[8], bytes[9]])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_data_directory_of_this_format_opens_unchanged_with_or_without_the_upgrade() {
+        let dir = data_dir_for("format-upgrade");
+        // A directory with a published catalog, as 1.4 leaves it.
+        drop(
+            ServerConfig::from_variables(variables(&[("KNOTREL_DATA_DIR", dir.as_os_str())]))
+                .unwrap(),
+        );
+        let mut catalog = knotrel_storage::catalog::Catalog::new();
+        catalog.expire_creations(0);
+        {
+            use knotrel_storage::catalog::CatalogStore;
+            let store = knotrel_storage::catalog::LocalCatalogStore::open(
+                &dir,
+                knotrel_storage::catalog::LocalCatalogOptions::default(),
+            )
+            .unwrap();
+            store.publish(&catalog).unwrap();
+        }
+        assert_eq!(catalog_versions(&dir), [1]);
+        for value in [None, Some("false"), Some("true")] {
+            let mut pairs = vec![("KNOTREL_DATA_DIR", dir.as_os_str())];
+            if let Some(value) = value {
+                pairs.push(("KNOTREL_STORAGE_FORMAT_UPGRADE", value.as_ref()));
+            }
+            let config = ServerConfig::from_variables(variables(&pairs)).unwrap();
+            assert_eq!(config.storage_format_upgrade(), value == Some("true"));
+            drop(config);
+            assert_eq!(catalog_versions(&dir), [1], "{value:?}");
+            assert!(!dir.join("format-upgrade.knru").exists());
+        }
+        assert!(!ServerConfig::default().storage_format_upgrade());
+        assert!(
+            ServerConfig::default()
+                .with_storage_format_upgrade(true)
+                .storage_format_upgrade()
+        );
+
+        // A marker this release cannot finish refuses the directory.
+        std::fs::write(dir.join("format-upgrade.knru"), b"KNRLUPGR").unwrap();
+        let error =
+            ServerConfig::from_variables(variables(&[("KNOTREL_DATA_DIR", dir.as_os_str())]))
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.starts_with("KNOTREL_DATA_DIR: cannot open"),
+            "{error}"
+        );
+        assert!(error.contains("format upgrade marker"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_storage_format_upgrade_setting_is_validated() {
+        let error = ServerConfig::from_variables(variables(&[(
+            "KNOTREL_STORAGE_FORMAT_UPGRADE",
+            "true".as_ref(),
+        )]))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("KNOTREL_STORAGE_FORMAT_UPGRADE requires KNOTREL_DATA_DIR"),
+            "{error}"
+        );
+        for value in ["on", "TRUE", "1", ""] {
+            let error = ServerConfig::from_variables(variables(&[(
+                "KNOTREL_STORAGE_FORMAT_UPGRADE",
+                value.as_ref(),
+            )]))
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("KNOTREL_STORAGE_FORMAT_UPGRADE must be true or false"),
+                "{value}: {error}"
+            );
+        }
+        let config = ServerConfig::from_variables(variables(&[(
+            "KNOTREL_STORAGE_FORMAT_UPGRADE",
+            "false".as_ref(),
+        )]))
+        .unwrap();
+        assert!(!config.storage_format_upgrade());
     }
 
     #[test]

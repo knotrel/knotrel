@@ -5,7 +5,8 @@
 //! accepts exactly the versions listed here, the versions written by the
 //! releases in its supported window, and refuses the others with an error
 //! that names the version found and the versions it reads. A reader never
-//! rewrites a file to upgrade it.
+//! rewrites a file to upgrade it: only the opt-in upgrade of
+//! [`crate::upgrade`] does.
 //!
 //! | Format | Files | Written | Read |
 //! | --- | --- | --- | --- |
@@ -15,10 +16,12 @@
 //! | catalog | `catalog-<sequence>.knrc` | 1 | 1 |
 //! | backup manifest | `<backup_id>/MANIFEST` | 1 | 1 |
 //! | migration mark | `MIGRATION` of a migration copy (new in 1.5) | 1 | 1 |
+//! | upgrade marker | `format-upgrade.knru`, only during an upgrade | 1 | 1 |
 //!
 //! No release writes a newer version of a format into an existing directory
-//! without an explicit opt-in; 1.4 writes no newer version of any format 1.3
-//! wrote, so it has nothing to upgrade.
+//! without an explicit opt-in ([`crate::upgrade::prepare_data_dir`]). 1.4
+//! wrote no newer version of any format 1.3 wrote, and 1.5 writes the
+//! versions 1.4 wrote, so neither has anything to upgrade.
 //!
 //! ```
 //! use knotrel_storage::formats::Format;
@@ -38,6 +41,7 @@ use crate::catalog::CATALOG_FORMAT_VERSION;
 use crate::checkpoint::CHECKPOINT_FORMAT_VERSION;
 use crate::format::FORMAT_VERSION;
 use crate::transfer::MIGRATION_MARK_FORMAT_VERSION;
+use crate::upgrade::MARKER_FORMAT_VERSION;
 use crate::wal::SEGMENT_FORMAT_VERSION;
 
 /// A versioned storage format.
@@ -55,17 +59,21 @@ pub enum Format {
     BackupManifest,
     /// The mark of a migration copy ([`crate::transfer`]).
     MigrationMark,
+    /// The marker of an unfinished format upgrade of a data directory
+    /// (new in 1.5.0).
+    UpgradeMarker,
 }
 
 impl Format {
     /// Every format, in the order of the table above.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Snapshot,
         Self::Checkpoint,
         Self::LogSegment,
         Self::Catalog,
         Self::BackupManifest,
         Self::MigrationMark,
+        Self::UpgradeMarker,
     ];
 
     /// The format's name in messages, such as `"log segment"`.
@@ -78,6 +86,7 @@ impl Format {
             Self::Catalog => "catalog",
             Self::BackupManifest => "backup manifest",
             Self::MigrationMark => "migration mark",
+            Self::UpgradeMarker => "upgrade marker",
         }
     }
 
@@ -91,6 +100,7 @@ impl Format {
             Self::Catalog => CATALOG_FORMAT_VERSION,
             Self::BackupManifest => MANIFEST_FORMAT_VERSION,
             Self::MigrationMark => MIGRATION_MARK_FORMAT_VERSION,
+            Self::UpgradeMarker => MARKER_FORMAT_VERSION,
         }
     }
 
@@ -104,6 +114,7 @@ impl Format {
             Self::Catalog => &[CATALOG_FORMAT_VERSION],
             Self::BackupManifest => &[MANIFEST_FORMAT_VERSION],
             Self::MigrationMark => &[MIGRATION_MARK_FORMAT_VERSION],
+            Self::UpgradeMarker => &[MARKER_FORMAT_VERSION],
         }
     }
 
@@ -193,7 +204,8 @@ mod tests {
                 "log segment",
                 "catalog",
                 "backup manifest",
-                "migration mark"
+                "migration mark",
+                "upgrade marker"
             ]
         );
     }

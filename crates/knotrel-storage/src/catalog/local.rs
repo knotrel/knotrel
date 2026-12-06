@@ -68,10 +68,19 @@ const SEQUENCE_DIGITS: usize = 20;
 /// The catalog's invariants guarantee that every field fits the format.
 #[must_use]
 pub fn encode_catalog(catalog: &Catalog) -> Vec<u8> {
+    encode_catalog_as(catalog, CATALOG_FORMAT_VERSION)
+}
+
+/// Encodes `catalog` with `version` in its header.
+///
+/// Every version this build knows has the body of version 1: the format
+/// upgrade tests use a test-only version 2 with that body
+/// ([`crate::upgrade`]). A version with another body adds its own encoding
+/// here.
+pub(crate) fn encode_catalog_as(catalog: &Catalog, version: u16) -> Vec<u8> {
     let mut out = Writer(Vec::new());
     out.0.extend_from_slice(&MAGIC);
-    out.0
-        .extend_from_slice(&CATALOG_FORMAT_VERSION.to_le_bytes());
+    out.0.extend_from_slice(&version.to_le_bytes());
     out.0.extend_from_slice(&0u16.to_le_bytes());
     let crc = crc32c(&out.0);
     out.0.extend_from_slice(&crc.to_le_bytes());
@@ -149,6 +158,23 @@ pub fn encode_catalog(catalog: &Catalog) -> Vec<u8> {
 /// - [`CatalogError::UnsupportedVersion`] for an unknown format version;
 /// - [`CatalogError::LimitExceeded`] if the graph count exceeds `max_graphs`.
 pub fn decode_catalog(bytes: &[u8], max_graphs: u64) -> Result<Catalog, CatalogError> {
+    decode_catalog_accepting(
+        bytes,
+        max_graphs,
+        crate::formats::Format::Catalog.readable(),
+    )
+    .map(|(catalog, _)| catalog)
+}
+
+/// [`decode_catalog`] accepting the format versions `readable` instead of
+/// the versions this build reads, and returning the version found with the
+/// catalog. Used by the format upgrade ([`crate::upgrade`]), whose tests
+/// read a test-only newer version.
+pub(crate) fn decode_catalog_accepting(
+    bytes: &[u8],
+    max_graphs: u64,
+    readable: &[u16],
+) -> Result<(Catalog, u16), CatalogError> {
     let corrupt = CatalogError::Corrupt;
     if bytes.len() < HEADER_LEN {
         return Err(corrupt(CorruptKind::Truncated));
@@ -161,7 +187,7 @@ pub fn decode_catalog(bytes: &[u8], max_graphs: u64) -> Result<Catalog, CatalogE
         return Err(corrupt(CorruptKind::HeaderChecksum));
     }
     let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-    if !crate::formats::Format::Catalog.reads(version) {
+    if !readable.contains(&version) {
         return Err(CatalogError::UnsupportedVersion { found: version });
     }
     if u16::from_le_bytes([bytes[10], bytes[11]]) != 0 {
@@ -222,7 +248,9 @@ pub fn decode_catalog(bytes: &[u8], max_graphs: u64) -> Result<Catalog, CatalogE
     if !input.bytes.is_empty() {
         return Err(corrupt(CorruptKind::LengthMismatch));
     }
-    Catalog::from_parts(graphs, entries).map_err(|_| corrupt(CorruptKind::InvalidValue))
+    Catalog::from_parts(graphs, entries)
+        .map(|catalog| (catalog, version))
+        .map_err(|_| corrupt(CorruptKind::InvalidValue))
 }
 
 /// Encodes into a byte vector.
@@ -459,6 +487,8 @@ impl LocalCatalogStore {
     /// # Errors
     ///
     /// [`CatalogError::Locked`] if another owner holds the lock;
+    /// [`CatalogError::UpgradeUnfinished`] if an interrupted storage format
+    /// upgrade must be finished first ([`crate::upgrade::prepare_data_dir`]);
     /// [`CatalogError::Io`] if the directory cannot be created, listed or
     /// locked, or a temporary file cannot be removed.
     pub fn open(dir: impl AsRef<Path>, options: LocalCatalogOptions) -> Result<Self, CatalogError> {
@@ -467,6 +497,21 @@ impl LocalCatalogStore {
 
     /// [`open`](Self::open) with an injected file system.
     pub(crate) fn open_with(
+        dir: &Path,
+        options: LocalCatalogOptions,
+        fs: Box<dyn Fs>,
+    ) -> Result<Self, CatalogError> {
+        let store = Self::open_for_upgrade(dir, options, fs)?;
+        let names = store.fs.list(dir).map_err(|e| io_error(IoOp::List, &e))?;
+        if names.iter().any(|name| name == crate::upgrade::MARKER_FILE) {
+            return Err(CatalogError::UpgradeUnfinished);
+        }
+        Ok(store)
+    }
+
+    /// [`open_with`](Self::open_with) that accepts a directory with an
+    /// unfinished format upgrade, for the upgrade itself.
+    pub(crate) fn open_for_upgrade(
         dir: &Path,
         options: LocalCatalogOptions,
         fs: Box<dyn Fs>,
@@ -532,11 +577,17 @@ fn io_error(op: IoOp, error: &io::Error) -> CatalogError {
     }
 }
 
-impl CatalogStore for LocalCatalogStore {
-    fn load(&self) -> Result<Catalog, CatalogError> {
+impl LocalCatalogStore {
+    /// Reads the newest catalog file, accepting the format versions
+    /// `readable`, and returns it with its version; `None` if there is no
+    /// catalog file yet.
+    pub(crate) fn load_versioned(
+        &self,
+        readable: &[u16],
+    ) -> Result<Option<(Catalog, u16)>, CatalogError> {
         let _guard = self.lock();
         let Some(&newest) = self.sequences()?.last() else {
-            return Ok(Catalog::new());
+            return Ok(None);
         };
         let (reader, len) = self
             .fs
@@ -551,17 +602,19 @@ impl CatalogStore for LocalCatalogStore {
             .read_to_end(&mut bytes)
             .map_err(|e| io_error(IoOp::Read, &e))?;
         // A file that shrank since it was opened fails the length check.
-        decode_catalog(&bytes, self.options.max_graphs)
+        decode_catalog_accepting(&bytes, self.options.max_graphs, readable).map(Some)
     }
 
-    fn publish(&self, catalog: &Catalog) -> Result<(), CatalogError> {
+    /// Publishes `catalog` in format `version`; see
+    /// [`publish`](CatalogStore::publish).
+    pub(crate) fn publish_as(&self, catalog: &Catalog, version: u16) -> Result<(), CatalogError> {
         if catalog.len() as u64 > self.options.max_graphs {
             return Err(CatalogError::LimitExceeded {
                 limit: self.options.max_graphs,
                 found: catalog.len() as u64,
             });
         }
-        let bytes = encode_catalog(catalog);
+        let bytes = encode_catalog_as(catalog, version);
         if bytes.len() as u64 > MAX_CATALOG_BYTES {
             return Err(CatalogError::Invalid(TOO_LARGE.into()));
         }
@@ -588,6 +641,45 @@ impl CatalogStore for LocalCatalogStore {
             }
         }
         Ok(())
+    }
+
+    /// Removes every catalog file but the newest and syncs the directory if
+    /// one was removed. Unlike the clean-up after a publication, a failure is
+    /// reported: a format upgrade finishes only once no older file is left.
+    pub(crate) fn remove_older_catalogs(&self) -> Result<(), CatalogError> {
+        let _guard = self.lock();
+        let sequences = self.sequences()?;
+        let Some((_, older)) = sequences.split_last() else {
+            return Ok(());
+        };
+        let mut removed = false;
+        for &sequence in older {
+            removed |= remove_if_present(self.fs.as_ref(), &self.dir.join(catalog_name(sequence)))
+                .map_err(|e| io_error(IoOp::Remove, &e))?;
+        }
+        if removed {
+            self.fs
+                .sync_dir(&self.dir)
+                .map_err(|e| io_error(IoOp::SyncDir, &e))?;
+        }
+        Ok(())
+    }
+
+    /// The file system, for the format upgrade's marker.
+    pub(crate) fn fs(&self) -> &dyn Fs {
+        self.fs.as_ref()
+    }
+}
+
+impl CatalogStore for LocalCatalogStore {
+    fn load(&self) -> Result<Catalog, CatalogError> {
+        Ok(self
+            .load_versioned(crate::formats::Format::Catalog.readable())?
+            .map_or_else(Catalog::new, |(catalog, _)| catalog))
+    }
+
+    fn publish(&self, catalog: &Catalog) -> Result<(), CatalogError> {
+        self.publish_as(catalog, CATALOG_FORMAT_VERSION)
     }
 }
 
