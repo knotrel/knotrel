@@ -49,7 +49,7 @@
 //! | Part | Content |
 //! | --- | --- |
 //! | Header (16 bytes) | magic `KNRLUPGR`, format version `u16`, flags `u16` (none defined), CRC-32C `u32` of these 12 bytes |
-//! | Targets | count `u16` (at least 1), then per format in strictly ascending code: format code `u8` (1 snapshot, 2 checkpoint, 3 log segment, 4 catalog, 5 backup manifest), target version `u16` |
+//! | Targets | count `u16` (at least 1), then per format in strictly ascending code: format code `u8` (1 snapshot, 2 checkpoint, 3 log segment, 4 catalog, 5 backup manifest, 6 upgrade marker, 7 migration mark), target version `u16` |
 //! | Trailer (12 bytes) | total file length `u64`, CRC-32C `u32` of every preceding byte |
 //!
 //! Integers are little-endian.
@@ -357,6 +357,7 @@ const fn code(format: Format) -> u8 {
         Format::Catalog => 4,
         Format::BackupManifest => 5,
         Format::UpgradeMarker => 6,
+        Format::MigrationMark => 7,
     }
 }
 

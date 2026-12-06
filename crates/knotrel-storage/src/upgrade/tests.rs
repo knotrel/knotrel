@@ -357,7 +357,10 @@ fn a_marker_this_release_cannot_finish_is_refused() {
 fn the_marker_round_trips_and_every_damage_is_detected() {
     let targets = vec![(Format::LogSegment, 2), (Format::Catalog, 2)];
     let bytes = encode_marker(&targets);
-    assert_eq!(bytes.len() as u64, MAX_MARKER_BYTES - 4 * ENTRY_LEN as u64);
+    assert_eq!(
+        bytes.len() as u64,
+        MAX_MARKER_BYTES - ((Format::ALL.len() - targets.len()) * ENTRY_LEN) as u64
+    );
     assert_eq!(decode_marker(&bytes), Ok(targets));
     for len in 0..bytes.len() {
         assert!(decode_marker(&bytes[..len]).is_err(), "truncated to {len}");
