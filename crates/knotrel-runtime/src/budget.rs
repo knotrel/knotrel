@@ -278,8 +278,12 @@ impl ResidencyConfig {
     }
 
     /// Sets the fixed amount accounted per resident graph. An embedder adds
-    /// to it what it keeps per graph outside the engine, such as bounded
-    /// deduplication or idempotency windows.
+    /// to it what it keeps per graph outside the state's
+    /// [`Footprint`](crate::Footprint) and can bound in advance. Structures
+    /// whose size varies, such as the deduplication and idempotency
+    /// windows, are better reported by the footprint
+    /// ([`DedupWindow::allocated_bytes`](crate::DedupWindow::allocated_bytes)),
+    /// so they count what they hold.
     pub fn with_graph_overhead(mut self, bytes: u64) -> Self {
         self.graph_overhead = bytes;
         self

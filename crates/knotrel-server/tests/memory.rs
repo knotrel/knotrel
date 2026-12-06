@@ -605,3 +605,249 @@ async fn a_persisted_creation_that_cannot_fit_is_refused_before_the_catalog_chan
     let listed = send(&app, "GET", "/v1/graphs", None).await;
     assert_eq!(listed.body["graphs"], json!([]));
 }
+
+/// The graph's own accounted bytes, from its resource.
+async fn graph_accounted(app: &Router, id: &str) -> u64 {
+    let graph = send(app, "GET", &format!("/v1/graphs/{id}"), None).await;
+    assert_eq!(graph.status, StatusCode::OK, "{:?}", graph.body);
+    graph.body["accounted_bytes"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+/// A source-managed graph with a baseline and an open feeder session, and
+/// a sender of `progress` events (no engine growth: only the deduplication
+/// window grows) with 64-byte identifiers and 200-byte positions.
+struct Feeder {
+    app: Router,
+    id: String,
+    instance: String,
+    next: u64,
+}
+
+impl Feeder {
+    async fn new(app: Router) -> Self {
+        let id = create(&app, json!({"mode": "source_managed"})).await;
+        let stats = send(&app, "GET", "/v1/stats", None).await;
+        let instance = stats.headers["x-knotrel-instance-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let feeder = Self {
+            app,
+            id,
+            instance,
+            next: 1,
+        };
+        let (status, body) = feeder
+            .post("session", json!({"lease_duration_ms": 30_000}))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        let (status, body) = feeder
+            .post(
+                "import",
+                json!({"graph_id": feeder.id, "mode": "create_only", "source_id": "s",
+                       "source_epoch": "e", "source_position": Self::position(0),
+                       "nodes": ["1", "2"], "edges": []}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body:?}");
+        feeder
+    }
+
+    fn position(sequence: u64) -> String {
+        format!("{sequence:0>200}")
+    }
+
+    async fn post(&self, route: &str, mut body: Value) -> (StatusCode, Value) {
+        body["instance_id"] = json!(self.instance);
+        body["feeder_session_id"] = json!("feeder-1");
+        body["feeder_epoch"] = json!(1);
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/graphs/{}/feeder/{route}", self.id))
+            .header("content-type", "application/json")
+            .header("x-knotrel-instance-id", &self.instance)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = self.app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
+        (
+            status,
+            serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    /// Sends `count` progress events; advances the cursor only on success.
+    async fn progress(&mut self, count: u64) -> (StatusCode, Value) {
+        let events = (self.next..self.next + count)
+            .map(|sequence| {
+                json!({"event_id": format!("{sequence:x>64}"), "delivery_sequence": sequence,
+                       "prev_delivery_sequence": sequence - 1,
+                       "source_position": Self::position(sequence),
+                       "prev_source_position": Self::position(sequence - 1),
+                       "op": "progress"})
+            })
+            .collect::<Vec<_>>();
+        let reply = self
+            .post(
+                "events",
+                json!({"graph_id": self.id, "generation": 1, "source_id": "s",
+                       "source_epoch": "e", "events": events}),
+            )
+            .await;
+        if reply.0 == StatusCode::OK {
+            self.next += count;
+        }
+        reply
+    }
+}
+
+/// #295: a graph whose deduplication window is full is accounted for it
+/// (each retained event's identifier twice and its position once, plus the
+/// ring and the map), and the window's bytes stop growing once it is full.
+#[tokio::test]
+async fn a_full_deduplication_window_is_accounted() {
+    let app = server(|config| {
+        config
+            .with_mode(knotrel_server::ServerMode::SourceManaged)
+            .with_dedup_window_size(100)
+            .unwrap()
+            .with_memory_budget(64 * MIB)
+            .unwrap()
+    });
+    let mut feeder = Feeder::new(app.clone()).await;
+    let empty = graph_accounted(&app, &feeder.id).await;
+    let (status, body) = feeder.progress(100).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let full = graph_accounted(&app, &feeder.id).await;
+    // The first evictions leave deleted map slots, and the map grows its
+    // table once to make room; from then on the window stays the same size.
+    let (status, body) = feeder.progress(100).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let full = graph_accounted(&app, &feeder.id).await.max(full);
+    // 100 entries of 64 + 64 + 200 string bytes, and 100 ring slots.
+    assert!(
+        full - empty >= 100 * (328 + 88),
+        "a full window adds its bytes: {empty} -> {full}"
+    );
+    for _ in 0..3 {
+        let (status, body) = feeder.progress(100).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+    assert_eq!(
+        graph_accounted(&app, &feeder.id).await,
+        full,
+        "a full window evicts as much as it records"
+    );
+}
+
+/// #295: events whose window entries would exceed the graph budget are
+/// refused before they are applied, and the graph's accounted bytes never
+/// exceed its budget.
+#[tokio::test]
+async fn events_filling_the_deduplication_window_are_refused_rather_than_exceed_the_budget() {
+    const BUDGET: u64 = 256 * 1024;
+    let app = server(|config| {
+        config
+            .with_mode(knotrel_server::ServerMode::SourceManaged)
+            .with_memory_budget(64 * MIB)
+            .unwrap()
+            .with_graph_memory_budget(BUDGET)
+            .unwrap()
+    });
+    let mut feeder = Feeder::new(app.clone()).await;
+    let refused = loop {
+        let (status, body) = feeder.progress(50).await;
+        assert!(graph_accounted(&app, &feeder.id).await <= BUDGET);
+        if status != StatusCode::OK {
+            break body;
+        }
+        assert!(feeder.next < 10_000, "the budget never bound");
+    };
+    assert_eq!(refused["code"], "memory_budget_exceeded", "{refused:?}");
+    let before = version(&app, &feeder.id).await;
+    let (_, again) = feeder.progress(50).await;
+    assert_eq!(again["code"], "memory_budget_exceeded", "{again:?}");
+    assert_eq!(version(&app, &feeder.id).await, before, "nothing applied");
+}
+
+/// #295: a durable graph accounts its idempotency window, and a keyed
+/// request whose window entry has no room is refused before it is logged.
+#[tokio::test]
+async fn a_durable_graphs_idempotency_window_is_accounted_and_refused_rather_than_exceeded() {
+    const BUDGET: u64 = 256 * 1024;
+    let dir = TempDir::new("durable-window");
+    let app = server(|config| {
+        config
+            .with_memory_budget(64 * MIB)
+            .unwrap()
+            .with_graph_memory_budget(BUDGET)
+            .unwrap()
+            .with_data_dir(&dir.0)
+            .unwrap()
+    });
+    let id = create(&app, json!({"mode": "durable"})).await;
+    // A link or a cut of the same pair, so each request changes the graph
+    // and is logged with its key, and 63 queries; after the first requests
+    // the engine's containers keep their size and only the window grows.
+    let keyed = |key: u64| {
+        let request = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/graphs/{id}/batch"))
+            .header("content-type", "application/json")
+            .header("idempotency-key", format!("{key:k>64}"))
+            .body(Body::from(
+                json!({"operations": std::iter::once(if key.is_multiple_of(2) { link(1, 2) } else { cut(1, 2) })
+                    .chain((0..63).map(|_| connected(1, 2)))
+                    .collect::<Vec<_>>()})
+                    .to_string(),
+            ))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = to_bytes(response.into_body(), 4 << 20).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    for key in 0..2 {
+        let (status, body) = keyed(key).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+    }
+    let one = graph_accounted(&app, &id).await;
+    let (status, body) = keyed(2).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    let two = graph_accounted(&app, &id).await;
+    // Key twice, a 32-byte digest and 64 outcomes of 2 bytes.
+    assert!(
+        two - one >= 128 + 32 + 128,
+        "the window entry is accounted: {one} -> {two}"
+    );
+    let mut key = 3;
+    let refused = loop {
+        let (status, body) = keyed(key).await;
+        assert!(graph_accounted(&app, &id).await <= BUDGET);
+        if status != StatusCode::OK {
+            break body;
+        }
+        key += 1;
+        assert!(key < 10_000, "the budget never bound");
+    };
+    assert_eq!(refused["code"], "memory_budget_exceeded", "{refused:?}");
+    let before = version(&app, &id).await;
+    let (_, again) = keyed(key).await;
+    assert_eq!(again["code"], "memory_budget_exceeded", "{again:?}");
+    assert_eq!(
+        version(&app, &id).await,
+        before,
+        "nothing logged or applied"
+    );
+}
