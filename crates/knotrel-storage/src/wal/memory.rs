@@ -90,6 +90,9 @@ struct State {
     fail_sync: Option<io::ErrorKind>,
     holds: BTreeMap<HoldId, CommitPosition>,
     next_hold: u64,
+    /// The floor of the last [`LogStore::remove_segments`] call, reused when
+    /// a hold is released.
+    floor: Option<CommitPosition>,
 }
 
 impl State {
@@ -111,6 +114,31 @@ impl State {
         } else {
             Ok(())
         }
+    }
+
+    /// Removes the segments the retention rule allows for the recorded
+    /// floor and the current holds, oldest first; returns how many.
+    fn remove_covered(&mut self) -> usize {
+        let holds: Vec<CommitPosition> = self.holds.values().copied().collect();
+        let last = self.segments.len() - 1;
+        let floor = self.floor;
+        let removable = self
+            .segments
+            .iter()
+            .enumerate()
+            .take_while(|(index, segment)| {
+                let info = SegmentInfo {
+                    base: segment.base,
+                    end: segment.end(),
+                    records: segment.records.len() as u64,
+                    size_bytes: 0,
+                    active: *index == last,
+                };
+                segment_deletable(&info, floor, &holds)
+            })
+            .count();
+        self.segments.drain(..removable);
+        removable
     }
 
     fn unavailable(&self, requested: CommitPosition, last: CommitPosition) -> WalError {
@@ -323,11 +351,12 @@ impl LogStore for MemoryLogStore {
     }
 
     fn release_hold(&self, hold: HoldId) -> Result<(), WalError> {
-        self.lock()
-            .holds
-            .remove(&hold)
-            .map(|_| ())
-            .ok_or(WalError::UnknownHold)
+        let mut state = self.lock();
+        state.holds.remove(&hold).ok_or(WalError::UnknownHold)?;
+        if !state.failed {
+            state.remove_covered();
+        }
+        Ok(())
     }
 
     fn holds(&self) -> Vec<CommitPosition> {
@@ -337,24 +366,7 @@ impl LogStore for MemoryLogStore {
     fn remove_segments(&self, floor: CommitPosition) -> Result<usize, WalError> {
         let mut state = self.lock();
         state.check_usable()?;
-        let holds: Vec<CommitPosition> = state.holds.values().copied().collect();
-        let last = state.segments.len() - 1;
-        let removable = state
-            .segments
-            .iter()
-            .enumerate()
-            .take_while(|(index, segment)| {
-                let info = SegmentInfo {
-                    base: segment.base,
-                    end: segment.end(),
-                    records: segment.records.len() as u64,
-                    size_bytes: 0,
-                    active: *index == last,
-                };
-                segment_deletable(&info, Some(floor), &holds)
-            })
-            .count();
-        state.segments.drain(..removable);
-        Ok(removable)
+        state.floor = Some(floor);
+        Ok(state.remove_covered())
     }
 }

@@ -346,15 +346,18 @@ fn holds_and_retention() {
     let second_end = segments[1].end;
     let hold = log.place_hold(segments[0].end).unwrap();
     assert_eq!(
-        log.remove_segments(p(12)).unwrap(),
+        log.remove_segments(second_end).unwrap(),
         1,
         "the hold keeps the second"
     );
     assert_eq!(log.first_position(), segments[1].base);
     assert!(!log.segment_path(&segments[0]).exists());
+    // Releasing the hold removes at once the segment it kept, for the last
+    // floor, and nothing above that floor.
     log.release_hold(hold).unwrap();
     assert_eq!(log.release_hold(hold), Err(WalError::UnknownHold));
-    assert_eq!(log.remove_segments(second_end).unwrap(), 1);
+    assert!(!log.segment_path(&segments[1]).exists());
+    assert_eq!(log.first_position(), second_end);
     assert_eq!(
         log.remove_segments(p(100)).unwrap(),
         count - 3,
@@ -690,4 +693,90 @@ fn read_faults_are_reported() {
         );
     }
     assert_eq!(read_all(&log, 0).unwrap().len(), 3);
+}
+
+#[test]
+fn releasing_a_hold_removes_only_what_it_alone_kept() {
+    let dir = written(12, small());
+    let (log, _) = LocalLogStore::open(&dir.0, "g", small()).unwrap();
+    let segments = log.segments_from(p(0)).unwrap();
+    assert!(segments.len() >= 4, "{segments:?}");
+    // Before any floor is known, a release removes nothing.
+    let hold = log.place_hold(p(0)).unwrap();
+    log.release_hold(hold).unwrap();
+    assert_eq!(log.first_position(), p(0));
+
+    // Two holds: releasing the lower one leaves what the higher one keeps.
+    let low = log.place_hold(p(0)).unwrap();
+    let high = log.place_hold(segments[1].end).unwrap();
+    assert_eq!(
+        log.remove_segments(p(12)).unwrap(),
+        0,
+        "both holds keep all"
+    );
+    log.release_hold(low).unwrap();
+    assert_eq!(log.first_position(), segments[1].end);
+    assert!(!log.segment_path(&segments[1]).exists());
+    assert!(log.segment_path(&segments[2]).exists());
+    let kept = read_all(&log, segments[1].end.get()).unwrap();
+    assert_eq!(kept.last().unwrap().after, p(12));
+
+    // Moving a hold forward (place the new one, release the old one), as a
+    // streaming transfer does, removes what is behind the new position.
+    let moved = log.place_hold(segments[2].end).unwrap();
+    log.release_hold(high).unwrap();
+    assert_eq!(log.first_position(), segments[2].end);
+    log.release_hold(moved).unwrap();
+    assert_eq!(
+        log.segments_from(p(0)).unwrap().len(),
+        1,
+        "never the active one"
+    );
+
+    // Recovery reads what is left.
+    drop(log);
+    let (log, report) = LocalLogStore::open(&dir.0, "g", small()).unwrap();
+    assert_eq!(report.last, p(12));
+    assert_eq!(report.segments, 1);
+    assert_eq!(log.durable_position(), p(12));
+}
+
+#[test]
+fn a_failed_removal_on_release_keeps_the_segments_and_is_retried() {
+    let dir = written(12, small());
+    let faults = FaultFs::default();
+    let (log, _) =
+        LocalLogStore::open_with(&dir.0, "g", small(), Box::new(faults.clone())).unwrap();
+    let first_end = log.segments_from(p(0)).unwrap()[0].end;
+    let hold = log.place_hold(p(0)).unwrap();
+    assert_eq!(log.remove_segments(first_end).unwrap(), 0);
+    faults.arm(Op::Remove, 0, ErrorKind::PermissionDenied, false);
+    log.release_hold(hold).unwrap();
+    assert!(log.holds().is_empty(), "the hold is released all the same");
+    assert_eq!(log.first_position(), p(0));
+    assert_eq!(log.remove_segments(first_end).unwrap(), 1);
+    assert_eq!(log.first_position(), first_end);
+}
+
+#[test]
+fn releasing_a_hold_on_a_failed_store_removes_nothing() {
+    let dir = written(12, small());
+    let faults = FaultFs::default();
+    let (log, _) =
+        LocalLogStore::open_with(&dir.0, "g", small(), Box::new(faults.clone())).unwrap();
+    let first_end = log.segments_from(p(0)).unwrap()[0].end;
+    let hold = log.place_hold(p(0)).unwrap();
+    assert_eq!(log.remove_segments(first_end).unwrap(), 0);
+    faults.arm(Op::Sync, 0, ErrorKind::StorageFull, false);
+    // The append may sync a new segment's header itself.
+    let failed = log.append(&record(12)).and_then(|_| log.sync());
+    assert!(failed.is_err());
+    assert_eq!(log.sync(), Err(WalError::Failed));
+    log.release_hold(hold).unwrap();
+    assert!(log.holds().is_empty(), "the hold is released all the same");
+    drop(log);
+    let files = segment_files(&dir.0);
+    let (reopened, _) = LocalLogStore::open(&dir.0, "g", small()).unwrap();
+    assert_eq!(reopened.first_position(), p(0), "no segment was removed");
+    assert_eq!(segment_files(&dir.0), files);
 }
