@@ -1253,10 +1253,9 @@ impl DestinationMove {
 
     fn settle(&mut self, fate: Fate) {
         self.status = match fate {
-            Fate::Committed => match self.status {
-                DestinationStatus::Owner { epoch } => DestinationStatus::Owner { epoch },
-                _ => DestinationStatus::Committed,
-            },
+            // Never called once the move is `Owner`: `observe` returns early
+            // and `abort` refuses.
+            Fate::Committed => DestinationStatus::Committed,
             Fate::Aborted => DestinationStatus::Aborted,
             Fate::Lost => DestinationStatus::Lost,
             Fate::Open(record) => {

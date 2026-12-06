@@ -10,6 +10,8 @@
 
 #![allow(dead_code)] // Each test binary uses part of the harness.
 
+pub mod scripted;
+
 use std::future::Future;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -165,6 +167,12 @@ impl Harness {
         let node = &mut self.nodes[index];
         node.lease = register(&node.cp, &node.id);
         node.up = true;
+    }
+
+    /// A scripted connection over node `index`'s link (cut off and given
+    /// faults with it).
+    pub fn scripted(&self, index: usize) -> scripted::Scripted {
+        scripted::Scripted::new(self.nodes[index].cp.clone())
     }
 
     /// The graph's catalog entry.
