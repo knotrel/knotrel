@@ -69,6 +69,20 @@ pub(crate) fn copy_dir(data_dir: &Path, graph_id: &str) -> PathBuf {
     data_dir.join(MIGRATIONS_DIR).join(graph_id)
 }
 
+/// The suffix of an intent file in [`MIGRATIONS_DIR`]. Graph identifiers
+/// hold no dot, so an intent file never shares a name with a copy.
+pub(crate) const INTENT_SUFFIX: &str = ".move";
+
+/// Where the intent of a move of graph `graph_id` to this node lives in
+/// `data_dir`: an empty file, written durably before the destination opens
+/// the migration record and removed once the move ended, so a restarted
+/// destination finds every move it may have opened.
+pub(crate) fn intent_file(data_dir: &Path, graph_id: &str) -> PathBuf {
+    data_dir
+        .join(MIGRATIONS_DIR)
+        .join(format!("{graph_id}{INTENT_SUFFIX}"))
+}
+
 // ----- Source ------------------------------------------------------------------
 
 /// Why the source refused or failed a transfer request.
