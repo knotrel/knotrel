@@ -854,7 +854,7 @@ async fn create_in_cluster(
     cluster: crate::cluster::ClusterNode,
     request: PersistedCreation,
 ) -> Response {
-    use knotrel_cluster::{ControlPlaneError, CreateOutcome};
+    use knotrel_cluster::CreateOutcome;
 
     let PersistedCreation {
         tenant,
@@ -865,25 +865,19 @@ async fn create_in_cluster(
         residency,
         record,
     } = request;
-    let Some(scope) = crate::cluster::cluster_tenant(&tenant) else {
-        return invalid("the tenant cannot be used in cluster mode");
-    };
+    let scope = crate::cluster::cluster_tenant(&tenant);
     // Checked before anything changes: without a lease the claim would fail
     // after the catalog entry was created.
     if !cluster.has_valid_lease() {
         return crate::cluster::owner_unavailable();
     }
-    let creation = match key {
-        None => None,
-        Some(key) => match knotrel_cluster::CreationKey::new(key) {
-            Ok(key) => Some(knotrel_cluster::CreationRequest {
-                key,
-                digest: knotrel_cluster::RequestDigest::new(digest.to_vec())
-                    .expect("a SHA-256 digest is a valid request digest"),
-            }),
-            Err(_) => return invalid("the Idempotency-Key cannot be used in cluster mode"),
-        },
-    };
+    // An Idempotency-Key (1 to 64 printable bytes) is a valid creation key.
+    let creation = key.map(|key| knotrel_cluster::CreationRequest {
+        key: knotrel_cluster::CreationKey::new(key)
+            .expect("Idempotency-Key is a valid creation key"),
+        digest: knotrel_cluster::RequestDigest::new(digest.to_vec())
+            .expect("a SHA-256 digest is a valid request digest"),
+    });
     match cluster.placement(&scope, &record) {
         crate::cluster::Placement::Here => {}
     }
@@ -906,8 +900,7 @@ async fn create_in_cluster(
         Err(error) => return creation_failure(error),
     };
     let id = loading.id().clone();
-    let graph = knotrel_cluster::GraphId::new(id.as_str())
-        .expect("generated graph identifiers are valid cluster graph identifiers");
+    let graph = crate::cluster::cluster_graph(&id);
     match cluster
         .place(scope.clone(), graph.clone(), &record, creation)
         .await
@@ -918,26 +911,7 @@ async fn create_in_cluster(
             return replayed(&service, &cluster, &tenant, &scope, &entry.value).await;
         }
         Ok(CreateOutcome::Deleted { .. }) => return not_found(),
-        Err(ControlPlaneError::Conflict(conflict)) => {
-            use knotrel_cluster::Conflict;
-            return match conflict {
-                Conflict::CreationKeyReused { .. } => key_reused(),
-                Conflict::CreationWindowFull => window_full(),
-                Conflict::TenantQuotaExceeded { .. } => creation_failure(CreateError::TenantQuota),
-                other => {
-                    tracing::error!(conflict = %other, "graph creation refused by the control plane");
-                    unavailable("graph creation failed")
-                }
-            };
-        }
-        Err(error) if !error.may_have_applied() => {
-            tracing::warn!(%error, "graph creation refused: the cluster catalog cannot be reached");
-            return crate::cluster::owner_unavailable();
-        }
-        Err(error) => {
-            tracing::error!(%error, "graph creation failed: the catalog entry may exist");
-            return unavailable("graph creation failed");
-        }
+        Err(error) => return placement_failure(&error),
     }
     let epoch = match cluster
         .claim(&tenant, &graph, knotrel_cluster::Epoch::ZERO)
@@ -1027,6 +1001,29 @@ async fn create_in_cluster(
         handle.status(),
         Residence::of(&handle),
     )
+}
+
+/// The answer to a creation whose catalog entry was not created: the key's
+/// conflicts as in 1.4, 503 `graph_owner_unavailable` when nothing was
+/// applied, else 503 `unavailable` (the entry may exist; a retry with the
+/// same key settles it).
+fn placement_failure(error: &knotrel_cluster::ControlPlaneError) -> Response {
+    use knotrel_cluster::{Conflict, ControlPlaneError};
+    match error {
+        ControlPlaneError::Conflict(Conflict::CreationKeyReused { .. }) => key_reused(),
+        ControlPlaneError::Conflict(Conflict::CreationWindowFull) => window_full(),
+        ControlPlaneError::Conflict(Conflict::TenantQuotaExceeded { .. }) => {
+            creation_failure(CreateError::TenantQuota)
+        }
+        error if !error.may_have_applied() => {
+            tracing::warn!(%error, "graph creation refused by the cluster catalog");
+            crate::cluster::owner_unavailable()
+        }
+        error => {
+            tracing::error!(%error, "graph creation failed: the catalog entry may exist");
+            unavailable("graph creation failed")
+        }
+    }
 }
 
 /// The answer to a cluster-mode creation retried with the same key: the
@@ -1881,6 +1878,36 @@ pub(crate) fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_catalog_creation_keeps_the_single_node_answers() {
+        use knotrel_cluster::{Conflict, ControlPlaneError};
+        let graph = knotrel_cluster::GraphId::new("g_0123456789abcdef0123456789abcdef").unwrap();
+        for (error, status) in [
+            (
+                ControlPlaneError::Conflict(Conflict::CreationKeyReused { graph }),
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                ControlPlaneError::Conflict(Conflict::CreationWindowFull),
+                window_full().status(),
+            ),
+            (
+                ControlPlaneError::Conflict(Conflict::TenantQuotaExceeded { limit: 1 }),
+                creation_failure(CreateError::TenantQuota).status(),
+            ),
+            (
+                ControlPlaneError::Unavailable("down".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+            (
+                ControlPlaneError::OutcomeUnknown("lost".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            assert_eq!(placement_failure(&error).status(), status, "{error}");
+        }
+    }
 
     #[test]
     fn create_body_reads_only_a_json_object() {

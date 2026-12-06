@@ -2274,6 +2274,20 @@ impl ClusterSettings {
         self.etcd.as_ref()
     }
 
+    /// Sets the lease timing of the test control plane
+    /// ([`Self::with_control_plane_for_test`]), so a test can renew fast.
+    #[cfg(test)]
+    pub(crate) fn with_lease_timing_for_test(
+        mut self,
+        timing: crate::cluster::LeaseTiming,
+    ) -> Self {
+        self.link
+            .as_mut()
+            .expect("set after with_control_plane_for_test")
+            .timing = timing;
+        self
+    }
+
     /// The connection to the control plane, set once
     /// [`ServerConfig::with_cluster`] accepted these settings.
     pub(crate) fn control_plane_link(&self) -> Option<&crate::cluster::ControlPlaneLink> {
