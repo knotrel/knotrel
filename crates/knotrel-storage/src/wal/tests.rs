@@ -355,3 +355,44 @@ fn memory_store_release_on_a_failed_store_removes_nothing() {
     assert!(log.holds().is_empty());
     assert_eq!(log.first_position(), p(0));
 }
+
+#[test]
+fn window_bytes_follow_its_entries_and_the_insert_bound_holds() {
+    let mut window = IdempotencyWindow::with_capacity(20);
+    assert_eq!(window.allocated_bytes(), 0);
+    for n in 1..=100u64 {
+        let entry = WindowEntry {
+            key: format!("key-{n}"),
+            request_digest: vec![0; 32],
+            position: CommitPosition::new(n),
+            outcomes: vec![1; (n % 7) as usize * 10],
+        };
+        let before = window.allocated_bytes();
+        let bound = window.insert_bound(
+            entry.key.len() as u64,
+            entry.request_digest.len() as u64,
+            entry.outcomes.len() as u64,
+        );
+        window.insert(entry).unwrap();
+        let after = window.allocated_bytes();
+        assert!(
+            after.saturating_sub(before) <= bound,
+            "{n}: {before} -> {after}, bound {bound}"
+        );
+    }
+    let stored: u64 = window
+        .iter()
+        .map(|entry| {
+            2 * entry.key.len() as u64
+                + entry.request_digest.len() as u64
+                + entry.outcomes.len() as u64
+        })
+        .sum();
+    assert!(window.allocated_bytes() >= stored);
+    // Equal entries, equal windows: the byte count is part of the content.
+    let mut copy = IdempotencyWindow::with_capacity(20);
+    for entry in window.iter() {
+        copy.insert(entry.clone()).unwrap();
+    }
+    assert_eq!(copy, window);
+}

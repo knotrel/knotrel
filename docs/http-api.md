@@ -1626,9 +1626,19 @@ runtime's structures of a graph (registry entry, record, admission lanes and
 synchronization state), which no engine counts: the engines count only the
 containers they own, so nothing is counted twice. A graph's accounted bytes
 are its engine's report, plus the node index that inspection keeps
-(estimated per node), plus the 64 KiB. The per-graph windows of the server
-(feeder event deduplication and the idempotency window of durable graphs)
-are not accounted yet; how to account them is open on #159.
+(estimated per node), plus its windows, plus the 64 KiB.
+
+**Windows (new in 1.5).** The feeder event deduplication window and, on a
+`durable` graph, the idempotency window are accounted by what they hold:
+the stored event identifiers, source positions, keys, request digests and
+outcomes, plus their index structures
+([#295](https://github.com/knotrel/knotrel/issues/295)). An empty window
+counts nothing, and the deduplication window allocates its slots as events
+arrive. A graph's accounted bytes therefore rise as its windows fill and
+stop rising once they are full: with `KNOTREL_DEDUP_WINDOW_SIZE` at its
+default of 10 000 and identifiers and positions of a few dozen bytes, a full
+deduplication window counts about 2 MiB. A graph that never receives feeder
+events or keyed durable requests counts nothing for its windows.
 
 **What is reserved.** Work that adds memory reserves it first, atomically
 over the graph, tenant and global budgets, and is refused before any change
@@ -1637,7 +1647,9 @@ if it does not fit:
 - a feeder import reserves the bytes of the graph it built, while the
   graph's current bytes stay counted until it is replaced;
 - a batch, a single operation and feeder events reserve the growth their
-  engine can bound beforehand.
+  engine can bound beforehand, plus the window entries they can add: one
+  deduplication entry per event, and, for a request with an
+  `Idempotency-Key` on a `durable` graph, its key, digest and outcomes.
 
 A refused request changes nothing: data, revision and the feeder's cursor
 are unchanged, and the same request can be sent again.
@@ -1755,9 +1767,19 @@ runtime's structures of a graph (registry entry, record, admission lanes and
 synchronization state), which no engine counts: the engines count only the
 containers they own, so nothing is counted twice. A graph's accounted bytes
 are its engine's report, plus the node index that inspection keeps
-(estimated per node), plus the 64 KiB. The per-graph windows of the server
-(feeder event deduplication and the idempotency window of durable graphs)
-are not accounted yet; how to account them is open on #159.
+(estimated per node), plus its windows, plus the 64 KiB.
+
+**Windows (new in 1.5).** The feeder event deduplication window and, on a
+`durable` graph, the idempotency window are accounted by what they hold:
+the stored event identifiers, source positions, keys, request digests and
+outcomes, plus their index structures
+([#295](https://github.com/knotrel/knotrel/issues/295)). An empty window
+counts nothing, and the deduplication window allocates its slots as events
+arrive. A graph's accounted bytes therefore rise as its windows fill and
+stop rising once they are full: with `KNOTREL_DEDUP_WINDOW_SIZE` at its
+default of 10 000 and identifiers and positions of a few dozen bytes, a full
+deduplication window counts about 2 MiB. A graph that never receives feeder
+events or keyed durable requests counts nothing for its windows.
 
 **What is reserved.** Work that adds memory reserves it first, atomically
 over the graph, tenant and global budgets, and is refused before any change
@@ -1766,7 +1788,9 @@ if it does not fit:
 - a feeder import reserves the bytes of the graph it built, while the
   graph's current bytes stay counted until it is replaced;
 - a batch, a single operation and feeder events reserve the growth their
-  engine can bound beforehand.
+  engine can bound beforehand, plus the window entries they can add: one
+  deduplication entry per event, and, for a request with an
+  `Idempotency-Key` on a `durable` graph, its key, digest and outcomes.
 
 A refused request changes nothing: data, revision and the feeder's cursor
 are unchanged, and the same request can be sent again.

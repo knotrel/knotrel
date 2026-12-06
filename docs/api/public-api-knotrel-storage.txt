@@ -1424,9 +1424,11 @@ impl core::marker::Unpin for knotrel_storage::wal::IdempotencyWindow
 impl core::marker::UnsafeUnpin for knotrel_storage::wal::IdempotencyWindow
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::IdempotencyWindow
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::IdempotencyWindow
+pub fn knotrel_storage::wal::IdempotencyWindow::allocated_bytes(&self) -> u64
 pub fn knotrel_storage::wal::IdempotencyWindow::capacity(&self) -> usize
 pub fn knotrel_storage::wal::IdempotencyWindow::get(&self, key: &str) -> core::option::Option<&knotrel_storage::wal::WindowEntry>
 pub fn knotrel_storage::wal::IdempotencyWindow::insert(&mut self, entry: knotrel_storage::wal::WindowEntry) -> core::result::Result<(), knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::IdempotencyWindow::insert_bound(&self, key_bytes: u64, digest_bytes: u64, outcome_bytes: u64) -> u64
 pub fn knotrel_storage::wal::IdempotencyWindow::is_empty(&self) -> bool
 pub fn knotrel_storage::wal::IdempotencyWindow::iter(&self) -> impl core::iter::traits::iterator::Iterator<Item = &knotrel_storage::wal::WindowEntry>
 pub fn knotrel_storage::wal::IdempotencyWindow::len(&self) -> usize

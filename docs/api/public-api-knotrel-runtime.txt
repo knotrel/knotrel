@@ -416,6 +416,7 @@ impl core::marker::Unpin for knotrel_runtime::DedupWindow
 impl core::marker::UnsafeUnpin for knotrel_runtime::DedupWindow
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DedupWindow
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DedupWindow
+pub fn knotrel_runtime::DedupWindow::allocated_bytes(&self) -> u64
 pub fn knotrel_runtime::DedupWindow::capacity(&self) -> usize
 pub fn knotrel_runtime::DedupWindow::check_sequence(&self, sequence: u64, applied: u64) -> knotrel_runtime::DedupLookup<'_>
 pub fn knotrel_runtime::DedupWindow::contains_event_id(&self, event_id: &str) -> bool
@@ -423,6 +424,7 @@ pub fn knotrel_runtime::DedupWindow::is_empty(&self) -> bool
 pub fn knotrel_runtime::DedupWindow::len(&self) -> usize
 pub fn knotrel_runtime::DedupWindow::new(capacity: usize) -> Self
 pub fn knotrel_runtime::DedupWindow::record(&mut self, entry: knotrel_runtime::DedupEntry)
+pub fn knotrel_runtime::DedupWindow::record_bound(&self, first_sequence: u64, entries: usize, event_id_bytes: u64, position_bytes: u64) -> u64
 pub fn knotrel_runtime::DedupWindow::reset(&mut self)
 #[non_exhaustive] pub enum knotrel_runtime::DeleteError
 impl core::clone::Clone for knotrel_runtime::DeleteError
