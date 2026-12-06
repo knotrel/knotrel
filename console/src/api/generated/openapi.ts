@@ -1745,7 +1745,8 @@ export interface components {
      *     - `graph_not_owned` (421): another node owns the graph; the body carries `owner`
      *       (`node`, `url`, `epoch`), the address to send the request to.
      *     - `graph_moving` (503): the graph is in the write cutover of a planned move; sent with
-     *       `Retry-After`.
+     *       `Retry-After`. For a `source_managed` graph it answers the feeder's imports, events and
+     *       gaps; feeder sessions, heartbeats and barriers are still served.
      *     - `graph_owner_unavailable` (503): no node can serve the graph now (its owner lost its
      *       lease, is not registered, or the control plane cannot be reached); nothing was applied.
      *     - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the

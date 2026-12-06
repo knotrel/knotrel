@@ -156,7 +156,10 @@ async fn a_newer_catalog_stops_startup_with_the_versions() {
     let error = config(&dir).unwrap_err();
     assert!(error.contains("KNOTREL_DATA_DIR"), "{error}");
     assert!(error.contains("version 9"), "{error}");
-    assert!(error.contains("this release reads version 1"), "{error}");
+    assert!(
+        error.contains("this release reads versions 1 and 2"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

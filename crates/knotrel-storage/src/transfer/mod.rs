@@ -54,6 +54,13 @@
 //!    positions, and only then publishes the mark again in the
 //!    [`CopyState::Published`] state, durably.
 //!
+//! A graph without a log (a `source_managed` graph) moves as one snapshot
+//! image, taken by the source at the cutover:
+//! [`MigrationCopy::receive_image`] verifies and publishes it in the copy's
+//! checkpoint store, and [`MigrationCopy::publish_image`] publishes the mark
+//! in the [`CopyState::Image`] state with P, the source's identifier of
+//! that snapshot.
+//!
 //! [`claim_migration_copy`] removes the mark of a published copy once the
 //! destination owns the graph: from then on the directory is the graph's,
 //! and recovery opens it like any durable graph. [`verify_migration_copy`]
@@ -66,9 +73,10 @@
 //!   [`delete_migration_copy`] removes it.
 //! - Between the mark and the publication, the mark says
 //!   [`CopyState::Receiving`]: the copy is incomplete and is deleted.
-//! - After the publication, the mark says [`CopyState::Published`] with P:
-//!   every record up to P is durable in the copy, and the caller resolves
-//!   the move (commit and claim, or abort and delete).
+//! - After the publication, the mark says [`CopyState::Published`] with P,
+//!   and every record up to P is durable in the copy (or
+//!   [`CopyState::Image`] with P, and the image is durable); the caller
+//!   resolves the move (commit and claim, or abort and delete).
 //!
 //! # Integrity, not authentication
 //!

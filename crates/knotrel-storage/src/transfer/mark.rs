@@ -7,8 +7,8 @@
 //! | magic | `KNRLMIG\0` |
 //! | version | `u16`, [`MIGRATION_MARK_FORMAT_VERSION`] |
 //! | flags | `u16`, none defined (0) |
-//! | state | `u8`: 1 receiving, 2 published |
-//! | checkpoint position | `u64`; 0 while receiving |
+//! | state | `u8`: 1 receiving, 2 published, 3 image |
+//! | checkpoint position | `u64`; 0 while receiving and for an image |
 //! | final position | `u64`, P; 0 while receiving |
 //! | graph ID | `u16` length + 1 to 256 bytes of UTF-8 |
 //! | migration ID | `u16` length + 1 to [`MAX_MIGRATION_ID_BYTES`] bytes of UTF-8 |
@@ -46,6 +46,8 @@ const MAX_MARK_LEN: u64 = (FIXED_LEN + 2 + MAX_TEXT_BYTES + 2 + MAX_MIGRATION_ID
 const RECEIVING: u8 = 1;
 /// State byte of a published copy.
 const PUBLISHED: u8 = 2;
+/// State byte of a published image copy.
+const IMAGE: u8 = 3;
 
 /// Where a migration copy stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +62,13 @@ pub enum CopyState {
         checkpoint: CommitPosition,
         /// The final commit position P the copy was published at.
         final_position: CommitPosition,
+    },
+    /// The copy holds, durably, one verified snapshot image of a graph
+    /// without a log (a `source_managed` graph), and nothing else.
+    Image {
+        /// The final position P: the source's identifier of the snapshot
+        /// it took at the cutover. Opaque to this crate.
+        position: u64,
     },
 }
 
@@ -103,6 +112,7 @@ impl CopyMark {
                 checkpoint,
                 final_position,
             } => (PUBLISHED, checkpoint.get(), final_position.get()),
+            CopyState::Image { position } => (IMAGE, 0, position),
         };
         out.push(state);
         out.extend_from_slice(&checkpoint.to_le_bytes());
@@ -156,6 +166,9 @@ impl CopyMark {
             PUBLISHED if checkpoint <= final_position => CopyState::Published {
                 checkpoint,
                 final_position,
+            },
+            IMAGE if checkpoint == CommitPosition::ZERO => CopyState::Image {
+                position: final_position.get(),
             },
             _ => return Err(corrupt(CorruptKind::InvalidValue)),
         };

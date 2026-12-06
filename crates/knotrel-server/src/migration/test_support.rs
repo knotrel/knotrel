@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -51,7 +52,7 @@ pub(crate) struct Node {
     pub(crate) internal: Router,
     pub(crate) client: MemoryClient,
     pub(crate) exports: Arc<Exports>,
-    _dir: TempDir,
+    _dir: Arc<TempDir>,
 }
 
 impl Node {
@@ -68,25 +69,36 @@ pub(crate) fn config(
     background: bool,
     dir: &TempDir,
 ) -> (ServerConfig, MemoryClient) {
-    config_with(plane, name, listen, background, dir, Build::default())
+    let build = Build {
+        background,
+        ..Build::default()
+    };
+    config_with(plane, name, listen, dir, build)
 }
 
 /// How a test node differs from the default one.
 #[derive(Default)]
 pub(crate) struct Build {
     /// Changes the cluster settings.
-    pub(crate) settings: Option<Box<dyn FnOnce(ClusterSettings) -> ClusterSettings>>,
+    pub(crate) settings: Option<Box<dyn FnOnce(ClusterSettings) -> ClusterSettings + Send>>,
     /// Changes the server configuration (cluster mode is added after).
-    pub(crate) server: Option<Box<dyn FnOnce(ServerConfig) -> ServerConfig>>,
+    pub(crate) server: Option<Box<dyn FnOnce(ServerConfig) -> ServerConfig + Send>>,
     /// Serves the internal routes at the registered internal URL.
     pub(crate) listening: bool,
+    /// Runs the node's background tasks (lease renewal, recovery).
+    pub(crate) background: bool,
+    /// The data directory, to build the node again on it after a crash; a
+    /// new one if `None`.
+    pub(crate) dir: Option<Arc<TempDir>>,
+    /// The node's control plane, in place of its own in-memory client
+    /// (for example a [`crate::scripted_plane::ScriptedPlane`]).
+    pub(crate) plane: Option<Arc<dyn ControlPlane>>,
 }
 
 fn config_with(
     plane: &MemoryControlPlane,
     name: &str,
     listen: &str,
-    background: bool,
     dir: &TempDir,
     build: Build,
 ) -> (ServerConfig, MemoryClient) {
@@ -98,9 +110,11 @@ fn config_with(
     )
     .unwrap()
     .with_control_plane_for_test(
-        Arc::new(client.clone()) as Arc<dyn ControlPlane>,
+        build
+            .plane
+            .unwrap_or_else(|| Arc::new(client.clone()) as Arc<dyn ControlPlane>),
         Arc::new(SystemClock) as Arc<dyn LeaseClock>,
-        background,
+        build.background,
     );
     let settings = match build.settings {
         Some(configure) => configure(settings),
@@ -125,7 +139,7 @@ pub(crate) async fn node(plane: &MemoryControlPlane, name: &str) -> Node {
 pub(crate) async fn node_with(
     plane: &MemoryControlPlane,
     name: &str,
-    configure: impl FnOnce(ClusterSettings) -> ClusterSettings + 'static,
+    configure: impl FnOnce(ClusterSettings) -> ClusterSettings + Send + 'static,
 ) -> Node {
     let build = Build {
         settings: Some(Box::new(configure)),
@@ -144,8 +158,11 @@ pub(crate) async fn listening(plane: &MemoryControlPlane, name: &str) -> Node {
 }
 
 /// A node built as `build` says.
-pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, build: Build) -> Node {
-    let dir = TempDir::new(name);
+pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build: Build) -> Node {
+    let dir = build
+        .dir
+        .take()
+        .unwrap_or_else(|| Arc::new(TempDir::new(name)));
     let socket = build
         .listening
         .then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
@@ -153,7 +170,7 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, build: Bu
         || "127.0.0.1:0".to_owned(),
         |socket| socket.local_addr().unwrap().to_string(),
     );
-    let (config, client) = config_with(plane, name, &listen, false, &dir, build);
+    let (config, client) = config_with(plane, name, &listen, &dir, build);
     let lifecycle = Lifecycle::ready();
     let service = Service::with_config(
         crate::empty_graph(&config),
@@ -164,7 +181,11 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, build: Bu
     let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
     service.cluster().unwrap().join().await.unwrap();
     let exports = Arc::<Exports>::default();
-    let internal = router(service.clone(), Arc::clone(&exports));
+    let internal = router(
+        service.clone(),
+        Arc::clone(&exports),
+        config.persistence().cloned(),
+    );
     if let Some(socket) = socket {
         socket.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(socket).unwrap();
@@ -271,6 +292,21 @@ pub(crate) async fn try_link(
     )
 }
 
+/// Renews the lease of `node`, which runs without background tasks, every
+/// second until the test ends, as its background tasks would. A test that
+/// keeps such a node for long needs it: an unrenewed lease runs out after
+/// about nine seconds (10 s, less the drift margin), and the node then
+/// serves none of its graphs, which a slow machine reaches.
+pub(crate) fn keep_lease(node: &Node) {
+    let cluster = node.cluster().clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = cluster.renew().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
 /// Waits, up to five seconds, until `condition` holds.
 pub(crate) async fn eventually(mut condition: impl AsyncFnMut() -> bool) {
     for _ in 0..500 {
@@ -311,4 +347,264 @@ pub(crate) async fn internal(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+/// A node run in a Tokio runtime of its own, which a test crashes and
+/// restarts at a chosen step: the deterministic harness of the crash tests.
+///
+/// [`Process::crash`] stops the runtime, which drops every task of the node
+/// (its internal listener, a cutover's follow task) where it stands, drops
+/// the node, and revokes its lease as the lease's expiry would: its claims
+/// and registration go. [`Process::restart`] builds a node of the same name
+/// on the same data directory, which joins with a new lease. Requests a
+/// test sends through [`Node::app`] run in the test's runtime and end
+/// before the crash.
+pub(crate) struct Process {
+    plane: MemoryControlPlane,
+    name: &'static str,
+    /// Builds the node again: its options, without the data directory.
+    build: fn() -> Build,
+    dir: Arc<TempDir>,
+    runtime: Option<tokio::runtime::Runtime>,
+    node: Option<Node>,
+}
+
+impl Process {
+    /// Starts node `name` on `plane`, built as `build` says.
+    pub(crate) async fn start(
+        plane: &MemoryControlPlane,
+        name: &'static str,
+        build: fn() -> Build,
+    ) -> Self {
+        let mut process = Self {
+            plane: plane.clone(),
+            name,
+            build,
+            dir: Arc::new(TempDir::new(name)),
+            runtime: None,
+            node: None,
+        };
+        process.boot().await;
+        process
+    }
+
+    /// The running node.
+    pub(crate) fn node(&self) -> &Node {
+        self.node.as_ref().expect("the process is running")
+    }
+
+    /// Builds and joins the node in a new runtime.
+    async fn boot(&mut self) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let build = Build {
+            dir: Some(Arc::clone(&self.dir)),
+            ..(self.build)()
+        };
+        let (plane, name) = (self.plane.clone(), self.name);
+        let node = runtime
+            .spawn(async move { node_built(&plane, name, build).await })
+            .await
+            .unwrap();
+        self.runtime = Some(runtime);
+        self.node = Some(node);
+    }
+
+    /// Crashes the node (see the type's documentation).
+    pub(crate) async fn crash(&mut self) {
+        let id = ClusterNodeId::new(self.name).unwrap();
+        let lease = self
+            .plane
+            .connect()
+            .node(id)
+            .await
+            .unwrap()
+            .expect("a running node is registered")
+            .value
+            .lease;
+        let runtime = self.runtime.take().expect("the process is running");
+        // Waits until every task is dropped, which a runtime does only on a
+        // thread that may block.
+        tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        drop(self.node.take());
+        self.plane.connect().revoke_lease(lease).await.unwrap();
+    }
+
+    /// Starts the node again after [`Self::crash`].
+    pub(crate) async fn restart(&mut self) {
+        assert!(self.node.is_none(), "crash the process first");
+        self.boot().await;
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        drop(self.node.take());
+        // A crashed process has no runtime left to stop.
+        let runtime = self.runtime.take().into_iter();
+        runtime.for_each(tokio::runtime::Runtime::shutdown_background);
+    }
+}
+
+// ----- Feeders of source_managed graphs ---------------------------------------
+
+/// An answer: its status, two headers and its body.
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
+    pub(crate) instance: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) body: Value,
+}
+
+impl Reply {
+    pub(crate) fn code(&self) -> &str {
+        self.body["error"]["code"]
+            .as_str()
+            .or(self.body["code"].as_str())
+            .unwrap_or_default()
+    }
+}
+
+/// Sends `method path` with an optional JSON body and instance header.
+pub(crate) async fn send(
+    node: &Node,
+    method: &str,
+    path: &str,
+    instance: Option<&str>,
+    body: Option<Value>,
+) -> Reply {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(instance) = instance {
+        request = request.header("x-knotrel-instance-id", instance);
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+    let (instance, version) = (
+        header("x-knotrel-instance-id"),
+        header("x-knotrel-state-version"),
+    );
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    Reply {
+        status,
+        instance,
+        version,
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+/// The feeder of graph `id` on one node, of server instance `instance`.
+pub(crate) struct Feeder<'a> {
+    pub(crate) node: &'a Node,
+    pub(crate) id: &'a str,
+    pub(crate) instance: String,
+}
+
+impl<'a> Feeder<'a> {
+    /// The feeder of `id` on `node`, with the node's instance.
+    pub(crate) async fn on(node: &'a Node, id: &'a str) -> Self {
+        let stats = send(node, "GET", &format!("/v1/graphs/{id}/stats"), None, None).await;
+        let instance = stats.instance.expect("an instance header");
+        Self { node, id, instance }
+    }
+
+    async fn post(&self, route: &str, mut body: Value) -> Reply {
+        body["instance_id"] = self.instance.as_str().into();
+        body["feeder_session_id"] = "feeder-1".into();
+        body["feeder_epoch"] = 1.into();
+        let path = format!("/v1/graphs/{}/feeder/{route}", self.id);
+        send(self.node, "POST", &path, Some(&self.instance), Some(body)).await
+    }
+
+    pub(crate) async fn session(&self) -> Reply {
+        self.post("session", json!({"lease_duration_ms": 30_000}))
+            .await
+    }
+
+    pub(crate) async fn heartbeat(&self) -> Reply {
+        self.post("heartbeat", json!({})).await
+    }
+
+    pub(crate) async fn import(&self) -> Reply {
+        self.post(
+            "import",
+            json!({"graph_id": self.id, "mode": "create_only", "source_id": "source-1",
+                   "source_epoch": "epoch-1", "source_position": "pos-10",
+                   "nodes": ["1", "2", "3", "4"], "edges": [{"source": "1", "target": "2"}]}),
+        )
+        .await
+    }
+
+    /// Event `n` (from 1): links `n + 1` to `n + 2`, at `pos-{10 + n}`.
+    pub(crate) async fn event(&self, n: u64) -> Reply {
+        let (source, target) = ((n + 1).to_string(), (n + 2).to_string());
+        self.post(
+            "events",
+            json!({"graph_id": self.id, "generation": 1, "source_id": "source-1",
+                   "source_epoch": "epoch-1",
+                   "events": [{"event_id": format!("e-{n}"), "delivery_sequence": n,
+                               "prev_delivery_sequence": n - 1,
+                               "source_position": format!("pos-{}", 10 + n),
+                               "prev_source_position": format!("pos-{}", 9 + n),
+                               "op": "link", "source": source, "target": target}]}),
+        )
+        .await
+    }
+
+    /// A barrier after event `n`.
+    pub(crate) async fn barrier(&self, n: u64) -> Reply {
+        self.post(
+            "barrier",
+            json!({"graph_id": self.id, "generation": 1, "barrier_delivery_sequence": n,
+                   "barrier_source_position": format!("pos-{}", 10 + n)}),
+        )
+        .await
+    }
+
+    pub(crate) async fn gap(&self) -> Reply {
+        self.post(
+            "gap",
+            json!({"graph_id": self.id, "generation": 1, "failed_delivery_sequence": 9,
+                   "reason": "unrecoverable gap"}),
+        )
+        .await
+    }
+}
+
+/// `GET /v1/graphs/{id}/stats` on `node`.
+pub(crate) async fn stats(node: &Node, id: &str) -> Reply {
+    send(node, "GET", &format!("/v1/graphs/{id}/stats"), None, None).await
+}
+
+/// A `source_managed` graph on `node`, fed up to event `events` and
+/// synchronized.
+pub(crate) async fn fed(node: &Node, events: u64) -> String {
+    let id = create(node, json!({"mode": "source_managed"})).await;
+    let feeder = Feeder::on(node, &id).await;
+    assert_eq!(feeder.session().await.status, StatusCode::OK);
+    assert_eq!(feeder.import().await.status, StatusCode::CREATED);
+    for n in 1..=events {
+        let reply = feeder.event(n).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    let barrier = feeder.barrier(events).await;
+    assert_eq!(barrier.body["result"], "synchronized", "{}", barrier.body);
+    id
 }

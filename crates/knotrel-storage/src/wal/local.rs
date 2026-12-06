@@ -114,6 +114,9 @@ struct State {
     active: Option<Box<dyn WriteFile>>,
     holds: BTreeMap<HoldId, CommitPosition>,
     next_hold: u64,
+    /// The floor of the last [`LogStore::remove_segments`] call, reused when
+    /// a hold is released; `None` until the first call.
+    floor: Option<CommitPosition>,
 }
 
 impl State {
@@ -362,6 +365,7 @@ impl LocalLogStore {
                 active: None,
                 holds: BTreeMap::new(),
                 next_hold: 0,
+                floor: None,
             }),
         };
         let (segment, file) = store.new_segment(base)?;
@@ -499,6 +503,7 @@ impl LocalLogStore {
                 active: Some(active),
                 holds: BTreeMap::new(),
                 next_hold: 0,
+                floor: None,
             }),
         };
         Ok((store, report))
@@ -566,6 +571,34 @@ impl LocalLogStore {
         state.segments.push(segment);
         state.active = Some(file);
         Ok(())
+    }
+
+    /// Removes, oldest first, the segments that [`segment_deletable`] allows
+    /// for the recorded floor and the current holds, and returns how many.
+    ///
+    /// The removable segments are a prefix of the log (the rule is monotone
+    /// in a segment's end), and each removal is made durable by a directory
+    /// sync before the next one, so a crash at any point leaves a contiguous
+    /// log. `O(s)` file removals and directory syncs for `s` removed
+    /// segments, plus `O(h)` to copy the `h` holds.
+    fn remove_covered(&self, state: &mut State) -> Result<usize, WalError> {
+        let holds: Vec<CommitPosition> = state.holds.values().copied().collect();
+        let mut removed = 0;
+        while state.segments.len() > 1 {
+            let info = state.segments[0].durable_info(false);
+            if !segment_deletable(&info, state.floor, &holds) {
+                break;
+            }
+            let path = self.dir.join(segment_name(info.base));
+            remove_if_present(self.fs.as_ref(), &path)
+                .map_err(|e| WalError::io(IoOp::Remove, &e))?;
+            state.segments.remove(0);
+            removed += 1;
+            self.fs
+                .sync_dir(&self.dir)
+                .map_err(|e| WalError::io(IoOp::SyncDir, &e))?;
+        }
+        Ok(removed)
     }
 
     fn lock_state(&self) -> MutexGuard<'_, State> {
@@ -728,11 +761,15 @@ impl LogStore for LocalLogStore {
     }
 
     fn release_hold(&self, hold: HoldId) -> Result<(), WalError> {
-        self.lock_state()
-            .holds
-            .remove(&hold)
-            .map(|_| ())
-            .ok_or(WalError::UnknownHold)
+        let mut state = self.lock_state();
+        state.holds.remove(&hold).ok_or(WalError::UnknownHold)?;
+        // The hold is released whatever happens next. A removal error is not
+        // reported here: the segments stay, and the next `remove_segments`
+        // call tries again and reports it.
+        if state.check_usable().is_ok() {
+            let _ = self.remove_covered(&mut state);
+        }
+        Ok(())
     }
 
     fn holds(&self) -> Vec<CommitPosition> {
@@ -742,25 +779,8 @@ impl LogStore for LocalLogStore {
     fn remove_segments(&self, floor: CommitPosition) -> Result<usize, WalError> {
         let mut state = self.lock_state();
         state.check_usable()?;
-        let holds: Vec<CommitPosition> = state.holds.values().copied().collect();
-        let mut removed = 0;
-        while state.segments.len() > 1 {
-            let info = state.segments[0].durable_info(false);
-            if !segment_deletable(&info, Some(floor), &holds) {
-                break;
-            }
-            let path = self.dir.join(segment_name(info.base));
-            remove_if_present(self.fs.as_ref(), &path)
-                .map_err(|e| WalError::io(IoOp::Remove, &e))?;
-            state.segments.remove(0);
-            removed += 1;
-            // Each removal is durable before the next one, so a crash never
-            // leaves a gap.
-            self.fs
-                .sync_dir(&self.dir)
-                .map_err(|e| WalError::io(IoOp::SyncDir, &e))?;
-        }
-        Ok(removed)
+        state.floor = Some(floor);
+        self.remove_covered(&mut state)
     }
 }
 

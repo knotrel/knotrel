@@ -1899,6 +1899,7 @@ experimental knotrel_runtime::GraphSync::generation
 experimental knotrel_runtime::GraphSync::heartbeat
 experimental knotrel_runtime::GraphSync::increment_version
 experimental knotrel_runtime::GraphSync::restore_version
+experimental knotrel_runtime::GraphSync::resume_moved_generation
 experimental knotrel_runtime::GraphSync::is_fenced_epoch
 experimental knotrel_runtime::GraphSync::last_expired_epoch
 experimental knotrel_runtime::GraphSync::lease_deadline
@@ -4162,6 +4163,8 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::tran
 experimental knotrel_storage::transfer::CopyState::Published
 experimental knotrel_storage::transfer::CopyState::Published::checkpoint
 experimental knotrel_storage::transfer::CopyState::Published::final_position
+experimental knotrel_storage::transfer::CopyState::Image
+experimental knotrel_storage::transfer::CopyState::Image::position
 experimental knotrel_storage::transfer::CopyState::Receiving
 experimental knotrel_storage::transfer::MAX_MIGRATION_ID_BYTES
 experimental knotrel_storage::transfer::MIGRATION_MARK_FILE
@@ -4181,7 +4184,9 @@ experimental knotrel_storage::transfer::MigrationCopy::delete
 experimental knotrel_storage::transfer::MigrationCopy::dir
 experimental knotrel_storage::transfer::MigrationCopy::mark
 experimental knotrel_storage::transfer::MigrationCopy::publish
+experimental knotrel_storage::transfer::MigrationCopy::publish_image
 experimental knotrel_storage::transfer::MigrationCopy::receive_checkpoint
+experimental knotrel_storage::transfer::MigrationCopy::receive_image
 experimental knotrel_storage::transfer::MigrationCopy::receive_records
 experimental knotrel_storage::transfer::MigrationCopy::received_position
 experimental knotrel_storage::transfer::RecordChunk
@@ -5634,3 +5639,37 @@ internal     impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::Upgrad
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeReport
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeReport
 experimental knotrel_storage::upgrade::prepare_data_dir
+experimental impl core::clone::Clone for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::cmp::Eq for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::cmp::PartialEq for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::default::Default for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::fmt::Debug for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::hash::Hash for knotrel_storage::catalog::OwnershipStamp
+internal impl core::marker::Freeze for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::marker::Send for knotrel_storage::catalog::OwnershipStamp
+internal impl core::marker::StructuralPartialEq for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::marker::Sync for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::marker::Unpin for knotrel_storage::catalog::OwnershipStamp
+internal impl core::marker::UnsafeUnpin for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::OwnershipStamp
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::OwnershipStamp
+experimental knotrel_runtime::CatalogTxn::publish_ownership
+experimental knotrel_runtime::CatalogTxn::publish_quarantine
+experimental knotrel_runtime::CataloguedGraph::ownership
+experimental knotrel_runtime::CataloguedGraph::with_ownership
+experimental knotrel_runtime::StartupReport::quarantined
+experimental knotrel_storage::catalog::CLUSTER_CATALOG_FORMAT_VERSION
+experimental knotrel_storage::catalog::Catalog::quarantine
+experimental knotrel_storage::catalog::Catalog::required_version
+experimental knotrel_storage::catalog::Catalog::set_ownership
+experimental knotrel_storage::catalog::CatalogError::GraphQuarantined
+experimental knotrel_storage::catalog::CatalogError::GraphQuarantined::0
+experimental knotrel_storage::catalog::CatalogGraph::needs_cluster_format
+experimental knotrel_storage::catalog::CatalogGraph::ownership
+experimental knotrel_storage::catalog::GraphLifecycle::Quarantined
+experimental knotrel_storage::catalog::LocalCatalogStore::format_version
+experimental knotrel_storage::catalog::OwnershipStamp
+experimental knotrel_storage::catalog::OwnershipStamp::epoch
+experimental knotrel_storage::catalog::OwnershipStamp::node
+experimental knotrel_storage::catalog::OwnershipStamp::validate
+experimental knotrel_storage::upgrade::UpgradeOptions::cluster

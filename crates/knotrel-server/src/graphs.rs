@@ -1406,7 +1406,7 @@ pub(crate) fn publish_catalogued(
         residency,
         record,
     } = graph;
-    let graph = CataloguedGraph::new(
+    let mut graph = CataloguedGraph::new(
         data_dir.catalog().layout(),
         loading.id().clone(),
         graph_tenant.clone(),
@@ -1415,6 +1415,14 @@ pub(crate) fn publish_catalogued(
         record,
     )
     .expect("resolve_kind returns catalogued kinds only here");
+    // In cluster mode the epoch claimed before the local creation is
+    // recorded with it (ADR 0026 decision 3).
+    if let Some(stamp) = service
+        .cluster()
+        .and_then(|cluster| cluster.stamp_of(graph.id.as_str()))
+    {
+        graph = graph.with_ownership(stamp);
+    }
     // A durable graph's log is created and opened before the record is
     // published, so a published durable graph always has an open log.
     let mut durable = None;
@@ -2322,6 +2330,20 @@ fn placed_graph(text: &str) -> Option<(EngineConfig, GraphKind, Residency, Graph
         Residency::Resident
     };
     Some((engine, kind, residency, record))
+}
+
+/// Deletes, after a restart, the local copy of graph `id` of `tenant`, which
+/// the cluster catalog no longer has (ADR 0031 decision 4). The copy holds
+/// no claim, so nothing is served from it meanwhile.
+pub(crate) async fn delete_unclaimed(
+    service: &Service,
+    graphs: &Graphs,
+    tenant: TenantId,
+    id: &GraphId,
+) {
+    if let Ok(handle) = service.runtime().get(&tenant, id) {
+        let _ = delete_local(service, graphs, tenant, handle, Precondition::None).await;
+    }
 }
 
 /// The response to a refused creation: the tenant's quota (409), or no

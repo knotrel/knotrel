@@ -18,7 +18,12 @@ use crate::migration::test_support::*;
 use crate::migration::transfer::PeerError;
 
 /// Sends a keyed link operation: its status and body.
-async fn keyed_link(node: &Node, id: &str, key: &str, source: u64) -> (StatusCode, Value) {
+pub(super) async fn keyed_link(
+    node: &Node,
+    id: &str,
+    key: &str,
+    source: u64,
+) -> (StatusCode, Value) {
     let body =
         json!({"op": "link", "source": source.to_string(), "target": (source + 1).to_string()});
     let request = Request::builder()
@@ -37,12 +42,12 @@ async fn keyed_link(node: &Node, id: &str, key: &str, source: u64) -> (StatusCod
     )
 }
 
-fn graphs(node: &Node) -> Graphs {
+pub(super) fn graphs(node: &Node) -> Graphs {
     Graphs::new(&node.config)
 }
 
 /// The data directory's root of `node`.
-fn root(node: &Node) -> std::path::PathBuf {
+pub(super) fn root(node: &Node) -> std::path::PathBuf {
     node.config
         .persistence()
         .unwrap()
@@ -52,7 +57,7 @@ fn root(node: &Node) -> std::path::PathBuf {
         .to_owned()
 }
 
-fn graph(id: &str) -> GraphId {
+pub(super) fn graph(id: &str) -> GraphId {
     GraphId::new(id).unwrap()
 }
 
@@ -89,16 +94,81 @@ async fn a_durable_graph_moves_here_with_its_cursor_and_keys() {
     assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap());
     assert_eq!(entry.epoch, Epoch::new(2));
     assert!(!copy_dir(&root(&n1), &id).exists());
+    // The source keeps its quarantined copy: the graph does not move back
+    // before the catalog cleanup removes it.
+    let error = migrate(&n0.service, &graphs(&n0), &id).await.unwrap_err();
+    assert!(error.to_string().contains("earlier copy"), "{error}");
+}
+
+/// `GET path` on `node`: its status, `X-Knotrel-State-Version` and body.
+async fn get(node: &Node, path: &str) -> (StatusCode, Option<String>, Value) {
+    let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let version = response
+        .headers()
+        .get("x-knotrel-state-version")
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, version, serde_json::from_slice(&bytes).unwrap())
+}
+
+/// A node with inspection on.
+fn inspecting(listening: bool) -> Build {
+    Build {
+        server: Some(Box::new(|config: crate::ServerConfig| {
+            config.with_inspection(true)
+        })),
+        listening,
+        ..Build::default()
+    }
+}
+
+#[tokio::test]
+async fn a_durable_move_keeps_ids_cursors_and_the_idempotency_window() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node_built(&plane, "n0", inspecting(true)).await;
+    let n1 = node_built(&plane, "n1", inspecting(false)).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    for source in [0, 2, 4] {
+        link(&n0, &id, source).await;
+    }
+    let keyed = keyed_link(&n0, &id, "k1", 10).await;
+    assert_eq!(keyed.0, StatusCode::OK, "{}", keyed.1);
+    let first = format!("/v1/graphs/{id}/nodes?limit=3");
+    let (status, version, page) = get(&n0, &first).await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let after = page["next_after"].as_str().unwrap().to_owned();
+    let second = format!("/v1/graphs/{id}/nodes?limit=3&after={after}");
+    let next = get(&n0, &second).await.2;
+
+    migrate(&n1.service, &graphs(&n1), &id).await.unwrap();
+
+    // The same nodes under the same IDs and version; the source's cursor
+    // goes on where it stood.
+    assert_eq!(
+        get(&n1, &first).await,
+        (StatusCode::OK, version.clone(), page)
+    );
+    assert_eq!(get(&n1, &second).await.2, next);
+    // A retry with the key and body of a write the source confirmed gets the
+    // same answer, and applies nothing again.
+    assert_eq!(keyed_link(&n1, &id, "k1", 10).await, keyed);
+    assert_eq!(get(&n1, &first).await.1, version);
+    let (status, body) = keyed_link(&n1, &id, "k1", 99).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "idempotency_key_reused");
 }
 
 #[tokio::test]
 async fn a_bounded_graph_moves_and_stays_bounded() {
     let plane = MemoryControlPlane::new();
-    let budget = || -> Option<Box<dyn FnOnce(crate::ServerConfig) -> crate::ServerConfig>> {
-        Some(Box::new(|config: crate::ServerConfig| {
-            config.with_memory_budget(1 << 30).unwrap()
-        }))
-    };
+    let budget =
+        || -> Option<Box<dyn FnOnce(crate::ServerConfig) -> crate::ServerConfig + Send>> {
+            Some(Box::new(|config: crate::ServerConfig| {
+                config.with_memory_budget(1 << 30).unwrap()
+            }))
+        };
     let n0 = node_built(
         &plane,
         "n0",
@@ -151,6 +221,14 @@ async fn a_move_that_cannot_start_changes_nothing() {
     assert!(error.to_string().contains("no such graph"), "{error}");
     assert!(refused(migrate(&n0.service, &graphs(&n0), &durable).await));
     assert!(refused(migrate(&n1.service, &graphs(&n1), &memory).await));
+    // A move this node cannot record locally does not start.
+    let migrations = root(&n1).join(crate::migration::transfer::MIGRATIONS_DIR);
+    std::fs::write(&migrations, b"").unwrap();
+    let error = migrate(&n1.service, &graphs(&n1), &durable)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("cannot be recorded"), "{error}");
+    std::fs::remove_file(&migrations).unwrap();
     // Without the control plane nothing starts.
     n1.client.set_reachable(false);
     let error = migrate(&n1.service, &graphs(&n1), &durable)
@@ -248,23 +326,30 @@ impl TransferPeer for Gaps {
 }
 
 /// The move of `id` from n0 to n1, as [`migrate`] prepares it.
-async fn prepared<'a>(n1: &'a Node, graphs: &'a Graphs, id: &str, root: &'a Path) -> Move<'a> {
+pub(super) async fn prepared<'a>(
+    n1: &'a Node,
+    graphs: &'a Graphs,
+    id: &str,
+    root: &'a Path,
+) -> Move<'a> {
     let cluster = n1.cluster();
     let entry = cluster.entry(graph(id)).await.unwrap().unwrap().value;
+    let record = crate::cluster::decode_record(&entry.record).unwrap();
     Move {
         service: &n1.service,
         graphs,
         cluster,
         id: crate::graphs::graph_id(id).unwrap(),
         tenant: crate::cluster::runtime_tenant(&entry.tenant),
-        record: crate::cluster::decode_record(&entry.record).unwrap(),
+        kind: super::super::image::kind(&record.record).unwrap(),
+        record,
         root,
         rounds: 2,
     }
 }
 
 /// The internal URL n0 registered.
-async fn internal_url(n1: &Node) -> String {
+pub(super) async fn internal_url(n1: &Node) -> String {
     let n0 = ClusterNodeId::new("n0").unwrap();
     n1.client
         .node(n0)
@@ -326,9 +411,12 @@ async fn an_unsettled_move_is_left_as_it_is() {
     // The source does not answer: a recorded P is read from the record.
     let silent = HttpPeer::new(&internal_url(&n1).await, request).unwrap();
     n1.client.set_reachable(false);
+    let error = this.cut_over(&mut dest, &silent).await.unwrap_err();
+    assert!(matches!(error, MoveError::Copy(_)), "{error}");
+    // Without the control plane the move is not aborted either.
     assert!(matches!(
-        this.cut_over(&mut dest, &silent).await,
-        Err(MoveError::Unsettled)
+        this.give_up(&mut dest, error).await,
+        MoveError::Unsettled
     ));
     n1.client.set_reachable(true);
     let _source = cut_over_by_hand(&n0, &dest, 0).await;
@@ -442,4 +530,31 @@ fn move_errors_explain_themselves() {
     ] {
         assert!(!error.to_string().is_empty());
     }
+}
+
+#[test]
+fn an_image_copy_is_checked_and_restored_before_it_is_installed() {
+    let dir = TempDir::new("image-install");
+    let copy = dir.0.join("copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    // No mark: not a published image.
+    let error = verify_image(&copy, "g_1").unwrap_err();
+    assert!(error.contains("not a published image"), "{error}");
+    // An empty snapshot directory restores nothing.
+    let config = crate::ServerConfig::default();
+    let layout = knotrel_runtime::DataLayout::new(dir.0.join("data"));
+    let graph = CataloguedGraph::new(
+        &layout,
+        crate::graphs::graph_id("g_01234567-89ab-4def-8123-456789abcdef").unwrap(),
+        knotrel_runtime::TenantId::local_default(),
+        GraphKind::new(Authority::External, Persistence::Snapshot).unwrap(),
+        Residency::Resident,
+        knotrel_runtime::GraphRecord::new(0)
+            .with_engine("compact-bfs")
+            .unwrap(),
+    )
+    .unwrap();
+    let settings = crate::persistence::settings(&config, &graph).unwrap();
+    let error = restore(&graph, settings, 16).err().unwrap();
+    assert!(error.contains("no snapshot"), "{error}");
 }
