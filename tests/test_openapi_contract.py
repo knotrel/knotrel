@@ -12,6 +12,10 @@ from openapi_spec_validator import validate
 
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = yaml.safe_load((ROOT / 'docs/openapi.yaml').read_text())
+# The internal listener of cluster mode (ADR 0029): a separate contract,
+# never part of the client API or the console's generated types.
+INTERNAL_SPEC = yaml.safe_load((ROOT / 'docs/openapi-internal.yaml').read_text())
+LISTENER = (ROOT / 'crates/knotrel-server/src/migration/listener.rs').read_text()
 API = (ROOT / 'crates/knotrel-server/src/api.rs').read_text()
 SERVICE = (ROOT / 'crates/knotrel-server/src/service.rs').read_text()
 LIB = (ROOT / 'crates/knotrel-server/src/lib.rs').read_text()
@@ -131,6 +135,31 @@ class OpenApiContract(unittest.TestCase):
                 self.assertIn('503', post['responses'])
                 self.assertNotIn('504', post['responses'])
                 self.assertIn('request_timeout', post['responses']['503']['description'])
+
+
+class InternalListenerContract(unittest.TestCase):
+    def test_valid_specification(self):
+        validate(INTERNAL_SPEC)
+
+    def test_routes_match_the_listener(self):
+        routes = set(re.findall(r'_ROUTE: &str = "(/[^"]+)"', LISTENER))
+        self.assertTrue(routes)
+        self.assertEqual(routes, set(INTERNAL_SPEC['paths']))
+        self.assertFalse(routes & set(SPEC['paths']))
+
+    def test_transfer_headers_match(self):
+        headers = set(re.findall(r'_HEADER: &str = "([^"]+)"', LISTENER))
+        documented = {
+            parameter['name'].lower()
+            for parameter in INTERNAL_SPEC['components']['parameters'].values()
+            if parameter['in'] == 'header'
+        }
+        self.assertEqual(headers, documented)
+
+    def test_error_codes_match(self):
+        # Every refusal pairs a status with its code.
+        codes = set(re.findall(r'StatusCode::\w+,\s*"([a-z_]+)"', LISTENER))
+        self.assertEqual(codes, set(INTERNAL_SPEC['components']['schemas']['ErrorCode']['enum']))
 
 
 if __name__ == '__main__':

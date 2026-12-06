@@ -1,0 +1,258 @@
+openapi: 3.1.0
+info:
+  title: Knotrel internal listener (cluster mode)
+  version: 1.4.0
+  description: |
+    **Experimental, new in 1.5. For cluster nodes only; these routes may change between
+    releases.** Clients never call them, and they are not part of the client API described in
+    [openapi.yaml](openapi.yaml).
+
+    In cluster mode each node listens on `KNOTREL_CLUSTER_INTERNAL_LISTEN` for the data of
+    planned moves between nodes
+    ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)). The listener serves
+    only the routes below, never a client route. Other nodes reach it at
+    `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, over plain HTTP.
+
+    **Deployment conditions.** The listener does not authenticate its peers. A supported
+    deployment guarantees that only cluster nodes can reach it, that each end of a connection
+    is an authorized cluster node, and that traffic between nodes is encrypted and protected
+    against modification (for example a service mesh's mutual TLS, or an encrypted overlay such
+    as WireGuard or IPsec). See [http-api.md](http-api.md#internal-listener-cluster-mode-experimental).
+
+    **Checks.** Every request names the move's epoch, its destination and its transfer token in
+    the `X-Knotrel-Transfer-*` headers. Opening a transfer checks them with the cluster catalog
+    before anything about the graph is read: the catalog must record an open move of that graph,
+    at that epoch, to that destination, with that token. Every later request must repeat the
+    values of the open transfer exactly. Checksums in the checkpoint and log formats detect
+    corruption in transit; they do not detect tampering, which the channel prevents.
+
+    **Answers.** A refusal has the error object of the client API,
+    `{"error": {"code": "...", "message": "..."}}`. Unregistered paths get 404 with an empty
+    body.
+servers:
+  - url: http://10.0.0.1:7000
+    description: An internal listener, as other nodes reach it
+paths:
+  /internal/v1/transfers/{graph_id}:
+    post:
+      operationId: openTransfer
+      summary: Open the transfer of a durable graph this node serves
+      description: |
+        Checks the transfer headers with the cluster catalog, then pins the graph's newest
+        checkpoint: the log keeps every record after it while the transfer is open. A graph
+        without a checkpoint gets one first. Opening again replaces the open transfer of the
+        graph, from the newest checkpoint.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+      responses:
+        '200':
+          description: The transfer is open.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TransferOpened'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/TransferRefused'
+        '404':
+          description: Cluster mode is off (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `graph_not_served`: this node does not serve the graph (it holds no claim, or the
+            graph cannot be read). `graph_not_durable`: only a durable graph's log is
+            transferred. `no_checkpoint`: no checkpoint could be taken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+  /internal/v1/transfers/{graph_id}/checkpoint:
+    get:
+      operationId: transferCheckpoint
+      summary: The pinned checkpoint
+      description: |
+        The checkpoint of the open transfer, with its idempotency window, in the checkpoint file
+        format. Its size is the graph's: the body is not bounded.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+      responses:
+        '200':
+          description: The checkpoint.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/TransferRefused'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+  /internal/v1/transfers/{graph_id}/records:
+    get:
+      operationId: transferRecords
+      summary: The next durable log records
+      description: |
+        One record chunk: a log segment whose header names the graph and `after`, with every
+        record framed with its checksum. The chunk ends after the record that brings it to
+        `max_bytes` or more, and before the first record past `up_to`. A chunk without records
+        means the caller has every durable record. The destination has stored every record up
+        to `after`, so the log may reclaim the segments before it.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+        - name: after
+          in: query
+          required: true
+          description: The position after which records are sent.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: up_to
+          in: query
+          required: false
+          description: The last position to send; not below `after`.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: max_bytes
+          in: query
+          required: false
+          description: |
+            The size at which the chunk ends; a larger value is capped at 4 MiB (4194304). The
+            chunk may exceed it by one record.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 4194304
+      responses:
+        '200':
+          description: The record chunk.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/TransferRefused'
+        '409':
+          description: |
+            `transfer_gap`: the records after `after` are no longer kept (the transfer was
+            opened again from a newer checkpoint); the destination copies again.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/TransferUnavailable'
+components:
+  parameters:
+    GraphId:
+      name: graph_id
+      in: path
+      required: true
+      description: The graph's identifier in the cluster catalog.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 256
+    Epoch:
+      name: X-Knotrel-Transfer-Epoch
+      in: header
+      required: true
+      description: The move's epoch, a decimal integer.
+      schema:
+        type: string
+        pattern: '^[0-9]+$'
+    Destination:
+      name: X-Knotrel-Transfer-Destination
+      in: header
+      required: true
+      description: The identifier of the destination node.
+      schema:
+        type: string
+        minLength: 1
+    Token:
+      name: X-Knotrel-Transfer-Token
+      in: header
+      required: true
+      description: |
+        The move's transfer token, in hexadecimal: a random secret stored in the cluster catalog,
+        readable by cluster nodes only. Compared in constant time.
+      schema:
+        type: string
+        minLength: 1
+  responses:
+    InvalidTransferRequest:
+      description: A header, the graph identifier or the query is missing or invalid (`invalid_transfer_request`).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    TransferRefused:
+      description: No open move matches the request (`transfer_refused`). Nothing was read.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    TransferUnavailable:
+      description: |
+        The cluster catalog cannot check the request, or the source's storage failed
+        (`transfer_unavailable`); retry.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    TransferOpened:
+      type: object
+      required: [checkpoint_position]
+      additionalProperties: false
+      properties:
+        checkpoint_position:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The commit position of the pinned checkpoint, as a decimal string.
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              $ref: '#/components/schemas/ErrorCode'
+            message:
+              type: string
+    ErrorCode:
+      type: string
+      enum:
+        - invalid_transfer_request
+        - transfer_refused
+        - not_found
+        - graph_not_served
+        - graph_not_durable
+        - no_checkpoint
+        - transfer_gap
+        - transfer_unavailable
