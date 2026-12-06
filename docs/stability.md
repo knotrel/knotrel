@@ -108,6 +108,7 @@ fail when it disagrees with the classification file.
 | `Lifecycle`, `Phase` | Stable | `Phase` is `#[non_exhaustive]` from 1.0 |
 | `router_with_seeded_version`, `router_with_seeded_state`, `GateDecision`, `WorkerPauseHandle`, `advance_clock`, `lock_clock_for_test`, `reset_clock`, `percent_decode_position`, `percent_encode_position` | Internal | Behind the `test-support` feature: test instrumentation, unsupported in production |
 | `ServerConfig::with_data_dir_and_clock_for_test` | Internal | Behind the `test-support` feature: replaces the wall clock of creation keys in tests |
+| `ClusterSettings::with_control_plane_for_test` | Internal | Behind the `test-support` feature: runs a cluster node on a test control plane instead of etcd, so cluster tests run several nodes in one process |
 | `ServerConfig::with_load_delay_for_test` | Internal | Behind the `test-support` feature: delays every load of an unloaded `bounded` graph, so tests can overlap requests with a load |
 | `Lifecycle::pause_next_worker`, `Lifecycle::pause_next_worker_after_lock`, `Lifecycle::pause_next_lock_request`, `Lifecycle::pause_next_ready_probe`, `Lifecycle::on_drain_loop`, `Lifecycle::on_gate` | Internal | Behind the `test-support` feature |
 

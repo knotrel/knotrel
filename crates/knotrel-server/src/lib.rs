@@ -120,6 +120,7 @@ mod abuse;
 mod api;
 pub mod auth;
 mod backup;
+mod cluster;
 mod configuration;
 mod durable;
 mod graph;

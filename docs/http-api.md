@@ -1932,10 +1932,24 @@ writes acknowledged after it are lost.
 [ADR 0032](architecture/0032-cluster-code-in-the-published-binary.md) and
 tracked on [#161](https://github.com/knotrel/knotrel/issues/161). Everything
 in this section is Experimental, and names may change before the release.
-The [settings](#startup-configuration-and-engine-selection) and the
-`cluster` object of `GET /v1/info` are implemented. Routing, the answers
-below and the moves of graphs are planned: routes, headers and errors enter
+Implemented: the [settings](#startup-configuration-and-engine-selection),
+the `cluster` object of `GET /v1/info`, the creation of a graph on the node
+that receives `POST /v1/graphs`, and the owner-only routes with the answers
+`graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`.
+Planned: the resource routes served from the cluster catalog by any node
+(today each node serves its own graphs' resources), the moves of graphs and
+`graph_moving`, placement on another node, a cluster-wide tenant quota, and
+the recovery of a restarted node's graphs (until then they answer 503
+`graph_owner_unavailable`). Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
+
+**Creating a graph.** In cluster mode the node that receives
+`POST /v1/graphs` creates the graph and owns it. The `Idempotency-Key`
+window is cluster-wide: a retry with the same key and body answers 201 on
+the owner and 421 with the owner hint on any other node; a different body
+answers 422 `idempotency_key_reused` on every node. A creation that cannot
+reach the cluster catalog, or whose node has lost its lease, answers 503
+`graph_owner_unavailable` and creates nothing.
 
 Cluster mode is off by default. Without it nothing in this section applies,
 and no answer, field or header changes. With it, created graphs are spread

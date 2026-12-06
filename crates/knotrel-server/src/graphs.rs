@@ -721,6 +721,18 @@ pub(crate) async fn create(
         Ok(record) => record,
         Err(error) => return record_error(error),
     };
+    if let Some(cluster) = service.cluster().cloned() {
+        let request = PersistedCreation {
+            tenant,
+            key,
+            digest: creation_digest(&body),
+            engine,
+            kind,
+            residency,
+            record,
+        };
+        return create_in_cluster(service, graphs, cluster, request).await;
+    }
     if kind.is_catalogued()
         && let Some(data_dir) = graphs.data_dir.clone()
     {
@@ -819,6 +831,226 @@ pub(crate) async fn create(
         handle.status(),
         Residence::of(&handle),
     )
+}
+
+/// Creates a graph in cluster mode, placed on this node ([ADR 0030]
+/// decisions 1 and 2): the catalog entry is created first (with the
+/// creation key), then this node claims
+/// the graph at epoch 1, creates it locally (publishing a persisted graph
+/// in its local catalog without a key: the control plane holds the key) and
+/// activates the entry. The 201 follows the activation.
+///
+/// A retry with the same key is answered from the control plane: 201 on
+/// the node that owns the graph, 421 with the owner hint elsewhere, 404 if
+/// it was deleted. A failure after the entry was created answers 503
+/// `unavailable`; a retry with the same key then completes or reports the
+/// graph (cleanup of an entry left `Loading` is planned, ADR 0031).
+///
+/// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+async fn create_in_cluster(
+    service: Service,
+    graphs: Arc<Graphs>,
+    cluster: crate::cluster::ClusterNode,
+    request: PersistedCreation,
+) -> Response {
+    use knotrel_cluster::{ControlPlaneError, CreateOutcome};
+
+    let PersistedCreation {
+        tenant,
+        key,
+        digest,
+        engine,
+        kind,
+        residency,
+        record,
+    } = request;
+    let Some(scope) = crate::cluster::cluster_tenant(&tenant) else {
+        return invalid("the tenant cannot be used in cluster mode");
+    };
+    // Checked before anything changes: without a lease the claim would fail
+    // after the catalog entry was created.
+    if !cluster.has_valid_lease() {
+        return crate::cluster::owner_unavailable();
+    }
+    let creation = match key {
+        None => None,
+        Some(key) => match knotrel_cluster::CreationKey::new(key) {
+            Ok(key) => Some(knotrel_cluster::CreationRequest {
+                key,
+                digest: knotrel_cluster::RequestDigest::new(digest.to_vec())
+                    .expect("a SHA-256 digest is a valid request digest"),
+            }),
+            Err(_) => return invalid("the Idempotency-Key cannot be used in cluster mode"),
+        },
+    };
+    let reservation = match crate::residency::reserve(
+        &service,
+        &tenant,
+        None,
+        crate::residency::creation_bytes(&graphs.config, engine),
+    ) {
+        Ok(reservation) => reservation,
+        Err(refusal) => return refusal.response(),
+    };
+    let loading = match service.runtime().create_loading_with_record(
+        &tenant,
+        graphs.limits,
+        record.clone(),
+        residency,
+    ) {
+        Ok(loading) => loading,
+        Err(error) => return creation_failure(error),
+    };
+    let id = loading.id().clone();
+    let graph = knotrel_cluster::GraphId::new(id.as_str())
+        .expect("generated graph identifiers are valid cluster graph identifiers");
+    match cluster
+        .place(scope.clone(), graph.clone(), &record, creation)
+        .await
+    {
+        Ok(CreateOutcome::Created(_)) => {}
+        Ok(CreateOutcome::Replay(entry)) => {
+            drop(loading);
+            return replayed(&service, &cluster, &tenant, &scope, &entry.value).await;
+        }
+        Ok(CreateOutcome::Deleted { .. }) => return not_found(),
+        Err(ControlPlaneError::Conflict(conflict)) => {
+            use knotrel_cluster::Conflict;
+            return match conflict {
+                Conflict::CreationKeyReused { .. } => key_reused(),
+                Conflict::CreationWindowFull => window_full(),
+                Conflict::TenantQuotaExceeded { .. } => creation_failure(CreateError::TenantQuota),
+                other => {
+                    tracing::error!(conflict = %other, "graph creation refused by the control plane");
+                    unavailable("graph creation failed")
+                }
+            };
+        }
+        Err(error) if !error.may_have_applied() => {
+            tracing::warn!(%error, "graph creation refused: the cluster catalog cannot be reached");
+            return crate::cluster::owner_unavailable();
+        }
+        Err(error) => {
+            tracing::error!(%error, "graph creation failed: the catalog entry may exist");
+            return unavailable("graph creation failed");
+        }
+    }
+    let epoch = match cluster
+        .claim(&tenant, &graph, knotrel_cluster::Epoch::ZERO)
+        .await
+    {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            tracing::error!(%error, graph_id = id.as_str(), "graph creation failed: the graph could not be claimed");
+            return unavailable("graph creation failed");
+        }
+    };
+    let created_here = if kind.is_catalogued() {
+        let data_dir = Arc::clone(
+            graphs
+                .data_dir
+                .as_ref()
+                .expect("cluster mode requires a data directory"),
+        );
+        let (service, graphs, tenant) = (service.clone(), Arc::clone(&graphs), tenant.clone());
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let _reservation = reservation;
+                let catalog = data_dir.catalog();
+                let mut txn = catalog.transaction();
+                if !txn.has_room() {
+                    return Err(Box::new(server_graph_limit()));
+                }
+                publish_catalogued(
+                    &service,
+                    &graphs,
+                    &data_dir,
+                    &mut txn,
+                    loading,
+                    None,
+                    Catalogued {
+                        tenant: &tenant,
+                        engine,
+                        kind,
+                        residency,
+                        record,
+                    },
+                )
+            })
+            .await,
+        )
+    } else {
+        let mut state = GraphState::new(
+            ServiceGraph::empty(
+                engine,
+                graphs.config.graph_limits(),
+                graphs.config.topology_lifecycle(),
+                graphs.config.inspection(),
+            ),
+            graphs.config.dedup_window_size(),
+        );
+        state.set_graph_id(id.as_str());
+        let handle = loading
+            .finish(state)
+            .expect("a graph being created is not deleted before its creation answers");
+        drop(reservation);
+        Ok(handle)
+    };
+    let handle = match created_here {
+        Ok(handle) => handle,
+        Err(response) => {
+            cluster.forget(id.as_str());
+            return *response;
+        }
+    };
+    if let Err(error) = cluster.activate(graph, epoch).await {
+        tracing::error!(%error, graph_id = id.as_str(), "graph creation failed: the catalog entry was not activated");
+        return unavailable("graph creation failed");
+    }
+    let record = handle.record();
+    tracing::info!(
+        event = "graph_created",
+        graph_id = handle.id().as_str(),
+        revision = record.revision(),
+        persistence = kind.persistence().as_str(),
+        epoch = epoch.get(),
+        "graph resource changed"
+    );
+    created(
+        &record,
+        handle.id(),
+        &tenant,
+        handle.status(),
+        Residence::of(&handle),
+    )
+}
+
+/// The answer to a cluster-mode creation retried with the same key: the
+/// graph's 201 on its owner, otherwise where it lives (421 with the owner
+/// hint, or 503).
+async fn replayed(
+    service: &Service,
+    cluster: &crate::cluster::ClusterNode,
+    tenant: &TenantId,
+    scope: &knotrel_cluster::TenantId,
+    entry: &knotrel_cluster::CatalogEntry,
+) -> Response {
+    let local = GraphId::parse(entry.graph.as_str())
+        .ok()
+        .and_then(|id| service.runtime().get(tenant, &id).ok());
+    if cluster.owns_entry(entry)
+        && let Some(handle) = local
+    {
+        return created(
+            &handle.record(),
+            handle.id(),
+            tenant,
+            handle.status(),
+            Residence::of(&handle),
+        );
+    }
+    crate::cluster::answer(cluster.locate(&entry.graph).await, scope, cluster.cutover())
+        .unwrap_or_else(not_found)
 }
 
 /// A creation of a catalogued graph, resolved and validated.
@@ -920,10 +1152,76 @@ fn create_persisted(
         Ok(loading) => loading,
         Err(error) => return creation_failure(error),
     };
+    let handle = match publish_catalogued(
+        service,
+        graphs,
+        data_dir,
+        &mut txn,
+        loading,
+        creation,
+        Catalogued {
+            tenant: &tenant,
+            engine,
+            kind,
+            residency,
+            record,
+        },
+    ) {
+        Ok(handle) => handle,
+        Err(response) => return *response,
+    };
+    drop(txn);
+    let record = handle.record();
+    tracing::info!(
+        event = "graph_created",
+        graph_id = handle.id().as_str(),
+        revision = record.revision(),
+        persistence = kind.persistence().as_str(),
+        "graph resource changed"
+    );
+    created(
+        &record,
+        handle.id(),
+        &tenant,
+        handle.status(),
+        Residence::of(&handle),
+    )
+}
+
+/// A catalogued graph about to be published: what [`publish_catalogued`]
+/// writes.
+pub(crate) struct Catalogued<'a> {
+    pub(crate) tenant: &'a TenantId,
+    pub(crate) engine: EngineConfig,
+    pub(crate) kind: GraphKind,
+    pub(crate) residency: Residency,
+    pub(crate) record: GraphRecord,
+}
+
+/// Publishes the catalog record of `loading` under the caller's catalog
+/// transaction (with its creation key, if any), prepares its files, opens a
+/// durable graph's log, and installs its state. Dropping `loading` on a
+/// failed publication abandons the graph in memory.
+pub(crate) fn publish_catalogued(
+    service: &Service,
+    graphs: &Graphs,
+    data_dir: &DataDir,
+    txn: &mut knotrel_runtime::CatalogTxn<'_>,
+    loading: knotrel_runtime::LoadingGraph<GraphState>,
+    creation: Option<CreationKey<'_>>,
+    graph: Catalogued<'_>,
+) -> Result<knotrel_runtime::GraphHandle<GraphState>, Box<Response>> {
+    let Catalogued {
+        tenant: graph_tenant,
+        engine,
+        kind,
+        residency,
+        record,
+    } = graph;
     let graph = CataloguedGraph::new(
-        catalog.layout(),
+        data_dir.catalog().layout(),
         loading.id().clone(),
-        tenant.clone(),
+        graph_tenant.clone(),
         kind,
         residency,
         record,
@@ -944,7 +1242,7 @@ fn create_persisted(
         // Dropping `loading` abandons the graph in memory.
         drop(loading);
         tracing::error!(%error, "graph creation failed: the catalog was not published");
-        return unavailable("graph creation failed");
+        return Err(Box::new(unavailable("graph creation failed")));
     }
     let state = durable.unwrap_or_else(|| {
         let mut state = GraphState::new(
@@ -969,22 +1267,7 @@ fn create_persisted(
     {
         loader.track(graph);
     }
-    drop(txn);
-    let record = handle.record();
-    tracing::info!(
-        event = "graph_created",
-        graph_id = handle.id().as_str(),
-        revision = record.revision(),
-        persistence = kind.persistence().as_str(),
-        "graph resource changed"
-    );
-    created(
-        &record,
-        handle.id(),
-        &tenant,
-        handle.status(),
-        Residence::of(&handle),
-    )
+    Ok(handle)
 }
 
 pub(crate) fn key_reused() -> Response {
@@ -1148,8 +1431,9 @@ pub(crate) async fn snapshot(
         Ok(tenant) => tenant,
         Err(error) => return scope_error(error),
     };
-    let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
-        return not_found();
+    let handle = match crate::cluster::owned_graph(&service, &tenant, &id).await {
+        Ok(handle) => handle,
+        Err(response) => return *response,
     };
     if handle.record().mode() == Some(crate::durable::MODE) {
         // A durable graph's snapshot is a checkpoint (ADR 0019 decision 7).

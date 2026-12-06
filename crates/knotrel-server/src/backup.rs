@@ -587,9 +587,9 @@ async fn prepare_backup(
     let Query(query) = query.map_err(scope_only)?;
     let tenant =
         graph_scope(grant, query.tenant.as_deref(), Action::GraphAdmin).map_err(scope_error)?;
-    let handle = graph_id(id)
-        .and_then(|id| service.runtime().get(&tenant, &id).ok())
-        .ok_or_else(not_found)?;
+    let handle = crate::cluster::owned_graph(service, &tenant, id)
+        .await
+        .map_err(|response| *response)?;
     let root = backups.dir()?.to_path_buf();
     let body: CreateBody = optional_body(body)?;
     let id = handle.id().clone();

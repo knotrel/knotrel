@@ -2152,6 +2152,7 @@ experimental knotrel_server::ClusterSettings::cutover_timeout
 experimental knotrel_server::ClusterSettings::internal_listen
 experimental knotrel_server::ClusterSettings::new
 experimental knotrel_server::ClusterSettings::node_id
+internal     knotrel_server::ClusterSettings::with_control_plane_for_test
 experimental knotrel_server::ClusterSettings::with_cutover_timeout
 experimental knotrel_server::ClusterSettings::with_etcd
 stable       knotrel_server::ConfigError

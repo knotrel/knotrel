@@ -45,7 +45,7 @@ use crate::api::{
     Operation, QueryPairs, SessionRequest, SimdJson, error_response,
 };
 use crate::auth::{Action, Grant, graph_scope};
-use crate::graphs::{graph_id, not_found, scope_error};
+use crate::graphs::scope_error;
 use crate::service::BarrierRequest;
 use crate::service::{ScopedGraph, Service, Target};
 
@@ -87,7 +87,11 @@ fn invalid(message: &str) -> Response {
 
 /// Resolves the tenant, authorizes `action` on it and looks the graph up in
 /// its scope only (§4 of the design note on #155).
-fn resolve(
+///
+/// In cluster mode only the owner serves the graph: another node answers
+/// from the catalog (421, 503 or 404), after the same checks
+/// ([`crate::cluster::owned_graph`]).
+async fn resolve(
     service: &Service,
     grant: Option<&Grant>,
     selection: Option<&str>,
@@ -96,9 +100,7 @@ fn resolve(
 ) -> Result<Target, Refused> {
     let tenant =
         graph_scope(grant, selection, action).map_err(|error| Box::new(scope_error(error)))?;
-    let handle = graph_id(id)
-        .and_then(|id| service.runtime().get(&tenant, &id).ok())
-        .ok_or_else(|| Box::new(not_found()))?;
+    let handle = crate::cluster::owned_graph(service, &tenant, id).await?;
     let mode = recorded_mode(handle.record().mode(), service.mode());
     Ok(Target::Graph(std::sync::Arc::new(ScopedGraph::new(
         handle, mode,
@@ -156,7 +158,7 @@ pub(crate) async fn single(
         Err(response) => return *response,
     };
     let grant = grant.as_deref();
-    let target = match resolve(&service, grant, selection.as_deref(), &id, Action::Read) {
+    let target = match resolve(&service, grant, selection.as_deref(), &id, Action::Read).await {
         Ok(target) => target,
         Err(response) => return *response,
     };
@@ -184,7 +186,7 @@ pub(crate) async fn batch(
         Err(response) => return *response,
     };
     let grant = grant.as_deref();
-    let target = match resolve(&service, grant, selection.as_deref(), &id, Action::Read) {
+    let target = match resolve(&service, grant, selection.as_deref(), &id, Action::Read).await {
         Ok(target) => target,
         Err(response) => return *response,
     };
@@ -217,7 +219,9 @@ pub(crate) async fn stats(
         selection.as_deref(),
         &id,
         Action::Read,
-    ) {
+    )
+    .await
+    {
         Ok(target) => api::stats_on(&service, &target).await,
         Err(response) => *response,
     }
@@ -226,7 +230,7 @@ pub(crate) async fn stats(
 /// Resolves an inspection request: the `tenant` selection is taken out of
 /// the query and the remaining parameters are validated by the inspection
 /// handler, as on the single-graph routes.
-fn resolve_inspection(
+async fn resolve_inspection(
     service: &Service,
     grant: Option<&Grant>,
     id: &str,
@@ -237,7 +241,7 @@ fn resolve_inspection(
     let split = api::query_pairs(query).map(split_tenant);
     let (selection, pairs) = split.map_or(Ok((None, Err(()))), |s| s.map(|(t, r)| (t, Ok(r))))?;
     let pairs = pairs.map_err(|()| "malformed query string".to_owned());
-    let target = resolve(service, grant, selection.as_deref(), id, Action::Inspect)?;
+    let target = resolve(service, grant, selection.as_deref(), id, Action::Inspect).await?;
     Ok((target, pairs))
 }
 
@@ -258,7 +262,7 @@ pub(crate) async fn list_nodes(
     Path(id): Path<String>,
     query: QueryPairs,
 ) -> Response {
-    match resolve_inspection(&service, grant.as_deref(), &id, query) {
+    match resolve_inspection(&service, grant.as_deref(), &id, query).await {
         Ok((target, pairs)) => api::list_nodes_on(&service, &target, pairs).await,
         Err(response) => *response,
     }
@@ -277,7 +281,7 @@ pub(crate) async fn get_node(
     let Ok(Path((id, node))) = path else {
         return path_rejection(grant.as_deref());
     };
-    match resolve_inspection(&service, grant.as_deref(), &id, query) {
+    match resolve_inspection(&service, grant.as_deref(), &id, query).await {
         Ok((target, pairs)) => api::get_node_on(&service, &target, &node, pairs).await,
         Err(response) => *response,
     }
@@ -293,7 +297,7 @@ pub(crate) async fn list_node_edges(
     let Ok(Path((id, node))) = path else {
         return path_rejection(grant.as_deref());
     };
-    match resolve_inspection(&service, grant.as_deref(), &id, query) {
+    match resolve_inspection(&service, grant.as_deref(), &id, query).await {
         Ok((target, pairs)) => api::list_node_edges_on(&service, &target, &node, pairs).await,
         Err(response) => *response,
     }
@@ -306,7 +310,7 @@ pub(crate) async fn list_edges(
     Path(id): Path<String>,
     query: QueryPairs,
 ) -> Response {
-    match resolve_inspection(&service, grant.as_deref(), &id, query) {
+    match resolve_inspection(&service, grant.as_deref(), &id, query).await {
         Ok((target, pairs)) => api::list_edges_on(&service, &target, pairs).await,
         Err(response) => *response,
     }
@@ -314,7 +318,7 @@ pub(crate) async fn list_edges(
 
 /// Resolves a feeder request: its `tenant` selection (the only query
 /// parameter read), the route's role on that tenant, then the graph.
-fn resolve_feeder(
+async fn resolve_feeder(
     service: &Service,
     grant: Option<&Grant>,
     id: &str,
@@ -322,7 +326,7 @@ fn resolve_feeder(
     action: Action,
 ) -> Result<Target, Refused> {
     let selection = selection_only(query)?;
-    resolve(service, grant, selection.as_deref(), id, action)
+    resolve(service, grant, selection.as_deref(), id, action).await
 }
 
 /// `POST /v1/graphs/{graph_id}/feeder/session`.
@@ -340,7 +344,9 @@ pub(crate) async fn feeder_session(
         &id,
         query,
         Action::FeederControl,
-    ) {
+    )
+    .await
+    {
         Ok(target) => api::feeder_session_on(&service, &target, &headers, request).await,
         Err(response) => *response,
     }
@@ -361,7 +367,9 @@ pub(crate) async fn feeder_heartbeat(
         &id,
         query,
         Action::FeederControl,
-    ) {
+    )
+    .await
+    {
         Ok(target) => api::feeder_heartbeat_on(&service, &target, &headers, request).await,
         Err(response) => *response,
     }
@@ -376,7 +384,7 @@ pub(crate) async fn feeder_events(
     headers: HeaderMap,
     request: Result<SimdJson<FeederEventsRequest>, Response>,
 ) -> Response {
-    match resolve_feeder(&service, grant.as_deref(), &id, query, Action::FeederData) {
+    match resolve_feeder(&service, grant.as_deref(), &id, query, Action::FeederData).await {
         Ok(target) => api::feeder_events_on(&service, &target, &headers, request).await,
         Err(response) => *response,
     }
@@ -397,7 +405,9 @@ pub(crate) async fn feeder_gap(
         &id,
         query,
         Action::FeederControl,
-    ) {
+    )
+    .await
+    {
         Ok(target) => api::feeder_gap_on(&service, &target, &headers, request).await,
         Err(response) => *response,
     }
@@ -418,7 +428,9 @@ pub(crate) async fn feeder_barrier(
         &id,
         query,
         Action::FeederControl,
-    ) {
+    )
+    .await
+    {
         Ok(target) => api::feeder_barrier_on(&service, &target, &headers, request).await,
         Err(response) => *response,
     }
@@ -436,7 +448,7 @@ pub(crate) async fn feeder_import(
     headers: HeaderMap,
     body: axum::body::Body,
 ) -> Response {
-    match resolve_feeder(&service, grant.as_deref(), &id, query, Action::Import) {
+    match resolve_feeder(&service, grant.as_deref(), &id, query, Action::Import).await {
         Ok(target) => api::feeder_import_on(&service, &target, &headers, body).await,
         Err(response) => *response,
     }
