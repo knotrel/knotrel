@@ -195,6 +195,9 @@ pub(crate) enum ErrorCode {
     BarrierNotReached,
     BarrierPositionMismatch,
     Busy,
+    /// A write was applied but its owner's lease could not be confirmed
+    /// before the answer (cluster mode, experimental, new in 1.5).
+    CommitUnconfirmed,
     ConflictingDuplicate,
     Desynchronized,
     DirectMutationDisabled,
@@ -210,7 +213,15 @@ pub(crate) enum ErrorCode {
     /// Loading an unloaded `bounded` graph from its files failed
     /// (experimental, new in 1.4).
     GraphLoadFailed,
+    /// The graph is in the write cutover of a planned move (cluster mode,
+    /// experimental, new in 1.5).
+    GraphMoving,
     GraphNotFound,
+    /// Another node owns the graph (cluster mode, experimental, new in 1.5).
+    GraphNotOwned,
+    /// This node cannot answer for the graph (cluster mode, experimental,
+    /// new in 1.5).
+    GraphOwnerUnavailable,
     GraphQuotaExceeded,
     GraphTooLarge,
     GraphUnavailable,
@@ -266,7 +277,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 77] = [
+    pub(crate) const ALL: [Self; 81] = [
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
         Self::BackupExists,
@@ -279,6 +290,7 @@ impl ErrorCode {
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
+        Self::CommitUnconfirmed,
         Self::ConflictingDuplicate,
         Self::Desynchronized,
         Self::DirectMutationDisabled,
@@ -292,7 +304,10 @@ impl ErrorCode {
         Self::GraphDesynchronized,
         Self::GraphIdTaken,
         Self::GraphLoadFailed,
+        Self::GraphMoving,
         Self::GraphNotFound,
+        Self::GraphNotOwned,
+        Self::GraphOwnerUnavailable,
         Self::GraphQuotaExceeded,
         Self::GraphTooLarge,
         Self::GraphUnavailable,
@@ -360,6 +375,7 @@ impl ErrorCode {
             Self::BarrierNotReached => "barrier_not_reached",
             Self::BarrierPositionMismatch => "barrier_position_mismatch",
             Self::Busy => "busy",
+            Self::CommitUnconfirmed => "commit_unconfirmed",
             Self::ConflictingDuplicate => "conflicting_duplicate",
             Self::Desynchronized => "desynchronized",
             Self::DirectMutationDisabled => "direct_mutation_disabled",
@@ -373,6 +389,9 @@ impl ErrorCode {
             Self::GraphDesynchronized => "graph_desynchronized",
             Self::GraphIdTaken => "graph_id_taken",
             Self::GraphNotFound => "graph_not_found",
+            Self::GraphMoving => "graph_moving",
+            Self::GraphNotOwned => "graph_not_owned",
+            Self::GraphOwnerUnavailable => "graph_owner_unavailable",
             Self::GraphLoadFailed => "graph_load_failed",
             Self::GraphQuotaExceeded => "graph_quota_exceeded",
             Self::GraphTooLarge => "graph_too_large",
@@ -2076,6 +2095,7 @@ fn feeder_error_on(target: &Target, err: crate::service::FeederError) -> Respons
 pub(crate) fn feeder_error(err: crate::service::FeederError) -> Response {
     use crate::service::{FeederError, Lane};
     match err {
+        FeederError::Cluster(refusal) => cluster_refusal(refusal),
         FeederError::Memory(refusal) => refusal.response(),
         FeederError::GraphLoadFailed => graph_load_failed(),
         FeederError::ImportInProgress => error_response(
@@ -2284,6 +2304,7 @@ fn graph_loading() -> Response {
 
 pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response {
     let (status, code, message) = match error {
+        ServiceError::Cluster(refusal) => return cluster_refusal(refusal),
         ServiceError::Memory(refusal) => return refusal.response(),
         ServiceError::GraphLoadFailed => return graph_load_failed(),
         ServiceError::Busy | ServiceError::TenantQuota => (
@@ -2330,6 +2351,23 @@ pub(crate) fn service_error_on(target: &Target, error: ServiceError) -> Response
         }
     };
     error_response(status, code, message.into())
+}
+
+/// The answer of a job that a node in cluster mode did not serve
+/// (ADR 0027): 503 `graph_owner_unavailable` when nothing was applied, 503
+/// `commit_unconfirmed` when a write was applied without a confirmed lease.
+pub(crate) fn cluster_refusal(refusal: crate::service::ClusterRefusal) -> Response {
+    match refusal {
+        crate::service::ClusterRefusal::OwnerUnavailable => crate::cluster::owner_unavailable(),
+        crate::service::ClusterRefusal::CommitUnconfirmed => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorCode::CommitUnconfirmed,
+            "the change was applied, but this node lost its ownership of the graph before \
+             confirming it: the outcome is unknown; for a durable graph, retry with the same \
+             Idempotency-Key on the current owner"
+                .into(),
+        ),
+    }
 }
 
 /// 503 `graph_load_failed`: the unloaded graph could not be loaded from its
@@ -3309,6 +3347,7 @@ mod tests {
                 "barrier_not_reached",
                 "barrier_position_mismatch",
                 "busy",
+                "commit_unconfirmed",
                 "conflicting_duplicate",
                 "desynchronized",
                 "direct_mutation_disabled",
@@ -3322,7 +3361,10 @@ mod tests {
                 "graph_desynchronized",
                 "graph_id_taken",
                 "graph_load_failed",
+                "graph_moving",
                 "graph_not_found",
+                "graph_not_owned",
+                "graph_owner_unavailable",
                 "graph_quota_exceeded",
                 "graph_too_large",
                 "graph_unavailable",
