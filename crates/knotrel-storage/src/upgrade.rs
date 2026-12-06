@@ -17,10 +17,12 @@
 //!   the way back is a backup taken before the upgrade ([ADR 0021],
 //!   decision 7).
 //!
-//! No format of this release has an older version to upgrade from: the
-//! release writes the version it reads, so [`prepare_data_dir`] finds nothing
-//! to upgrade. The mechanism is in place, and tested with a test-only newer
-//! catalog version, for the first format change that needs it.
+//! Outside cluster mode this release requires the versions 1.4 wrote, so
+//! [`prepare_data_dir`] finds nothing to upgrade in a 1.4 directory. In
+//! cluster mode ([`UpgradeOptions::cluster`]) it requires catalog version 2
+//! ([`crate::catalog::CLUSTER_CATALOG_FORMAT_VERSION`]), which records the
+//! ownership stamps of ADR 0026: a version 1 catalog is upgraded with the
+//! opt-in, and a new data directory starts with an empty version 2 catalog.
 //!
 //! # Crash safety
 //!
@@ -75,7 +77,8 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use crate::catalog::{
-    CatalogError, DEFAULT_MAX_CATALOG_GRAPHS, LocalCatalogOptions, LocalCatalogStore,
+    CATALOG_FORMAT_VERSION, CLUSTER_CATALOG_FORMAT_VERSION, Catalog, CatalogError,
+    DEFAULT_MAX_CATALOG_GRAPHS, LocalCatalogOptions, LocalCatalogStore,
 };
 use crate::crc::crc32c;
 use crate::error::{CorruptKind, IoOp};
@@ -112,6 +115,11 @@ pub struct UpgradeOptions {
     /// [`LocalCatalogOptions::max_graphs`]; default
     /// [`DEFAULT_MAX_CATALOG_GRAPHS`].
     pub max_graphs: u64,
+    /// The data directory belongs to a cluster node: its catalog must be in
+    /// version [`CLUSTER_CATALOG_FORMAT_VERSION`] (ADR 0026). Default
+    /// `false`, which requires the versions 1.4 wrote. `knotrel-server`
+    /// sets it in cluster mode.
+    pub cluster: bool,
 }
 
 impl Default for UpgradeOptions {
@@ -119,6 +127,7 @@ impl Default for UpgradeOptions {
         Self {
             allow_upgrade: false,
             max_graphs: DEFAULT_MAX_CATALOG_GRAPHS,
+            cluster: false,
         }
     }
 }
@@ -203,9 +212,9 @@ impl fmt::Display for UpgradeError {
             Self::UnknownTarget { format, target } => write!(
                 f,
                 "an unfinished storage format upgrade targets {format} format version {target}, \
-                 which this release does not write (it writes version {}); finish it with the \
+                 which this release does not write (it writes {}); finish it with the \
                  release that started it",
-                format.written()
+                format.describe_readable()
             ),
             Self::CorruptMarker(kind) => write!(f, "corrupt format upgrade marker: {kind}"),
             Self::UnsupportedMarker { found } => write!(
@@ -228,20 +237,26 @@ impl From<CatalogError> for UpgradeError {
 }
 
 /// The catalog versions an upgrade reads and writes: those of this release,
-/// or a test-only set with a newer version.
+/// outside or in cluster mode, or a test-only set with a newer version.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CatalogVersions {
     /// The versions read, ascending.
     pub(crate) readable: &'static [u16],
-    /// The version required and written: the newest readable one.
+    /// The version required and written: one of the readable versions.
     pub(crate) target: u16,
 }
 
 impl CatalogVersions {
-    /// The versions of this release.
+    /// The versions of this release outside cluster mode.
     pub(crate) const RELEASE: Self = Self {
         readable: Format::Catalog.readable(),
-        target: Format::Catalog.written(),
+        target: CATALOG_FORMAT_VERSION,
+    };
+
+    /// The versions of this release in cluster mode.
+    pub(crate) const CLUSTER: Self = Self {
+        readable: Format::Catalog.readable(),
+        target: CLUSTER_CATALOG_FORMAT_VERSION,
     };
 }
 
@@ -251,8 +266,10 @@ impl CatalogVersions {
 /// catalog is opened: it takes the directory's lock (creating the directory
 /// if needed) and releases it on return.
 ///
-/// Writes nothing when no upgrade is needed or pending. Time and memory:
-/// one read of the catalog, plus one publication of it when it is upgraded.
+/// Writes nothing when no upgrade is needed or pending, except, in cluster
+/// mode, the empty version 2 catalog of a directory that has no catalog yet.
+/// Time and memory: one read of the catalog, plus one publication of it when
+/// it is upgraded.
 ///
 /// # Errors
 ///
@@ -272,12 +289,12 @@ pub fn prepare_data_dir(
     dir: impl AsRef<Path>,
     options: UpgradeOptions,
 ) -> Result<UpgradeReport, UpgradeError> {
-    prepare_with(
-        dir.as_ref(),
-        options,
-        CatalogVersions::RELEASE,
-        Box::new(RealFs),
-    )
+    let versions = if options.cluster {
+        CatalogVersions::CLUSTER
+    } else {
+        CatalogVersions::RELEASE
+    };
+    prepare_with(dir.as_ref(), options, versions, Box::new(RealFs))
 }
 
 /// [`prepare_data_dir`] with injected catalog versions and file system.
@@ -287,7 +304,7 @@ pub(crate) fn prepare_with(
     versions: CatalogVersions,
     fs: Box<dyn Fs>,
 ) -> Result<UpgradeReport, UpgradeError> {
-    debug_assert_eq!(versions.readable.last(), Some(&versions.target));
+    debug_assert!(versions.readable.contains(&versions.target));
     let catalog_options = LocalCatalogOptions {
         max_graphs: options.max_graphs,
     };
@@ -295,17 +312,27 @@ pub(crate) fn prepare_with(
     let fs = store.fs();
     remove_if_present(fs, &dir.join(MARKER_TEMP)).map_err(|e| io_error(IoOp::Remove, &e))?;
     let pending = read_marker(fs, dir)?;
+    // An unfinished upgrade is finished to the version it recorded, which
+    // this release writes (in cluster mode or not), or to a newer target.
+    let mut target = versions.target;
     if let Some(targets) = &pending {
-        for &(format, target) in targets {
-            if format != Format::Catalog || target != versions.target {
-                return Err(UpgradeError::UnknownTarget { format, target });
+        for &(format, recorded) in targets {
+            if format != Format::Catalog || !versions.readable.contains(&recorded) {
+                return Err(UpgradeError::UnknownTarget {
+                    format,
+                    target: recorded,
+                });
             }
+            target = target.max(recorded);
         }
     }
     let newest = store.load_versioned(versions.readable)?;
-    let outdated = newest
-        .as_ref()
-        .filter(|(_, found)| *found < versions.target);
+    if newest.is_none() && pending.is_none() && target > CATALOG_FORMAT_VERSION {
+        // A new data directory starts in the version it requires.
+        store.publish_as(&Catalog::new(), target)?;
+        return Ok(UpgradeReport::default());
+    }
+    let outdated = newest.as_ref().filter(|(_, found)| *found < target);
     let mut report = UpgradeReport {
         upgraded: Vec::new(),
         resumed: pending.is_some(),
@@ -318,19 +345,19 @@ pub(crate) fn prepare_with(
             return Err(UpgradeError::Required {
                 format: Format::Catalog,
                 found: *found,
-                required: versions.target,
+                required: target,
             });
         }
         // Step 1: from here on the directory records the upgrade.
-        write_marker(fs, dir, &[(Format::Catalog, versions.target)])?;
+        write_marker(fs, dir, &[(Format::Catalog, target)])?;
     }
     // Step 2: rewrite the catalog, then remove the older catalog files.
     if let Some((catalog, found)) = outdated {
-        store.publish_as(catalog, versions.target)?;
+        store.publish_as(catalog, target)?;
         report.upgraded.push(FormatChange {
             format: Format::Catalog,
             from: *found,
-            to: versions.target,
+            to: target,
         });
     }
     store.remove_older_catalogs()?;

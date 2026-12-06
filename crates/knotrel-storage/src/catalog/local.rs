@@ -17,16 +17,26 @@
 //! Every length and count is checked against its bound and the bytes left
 //! before allocation, and the decoded catalog must satisfy every invariant of
 //! [`Catalog`].
+//!
+//! # Catalog byte format, version 2 (cluster mode, new in 1.5.0)
+//!
+//! Version 1 with two changes to each graph: the lifecycle may also be 2
+//! (quarantined), and it is followed by the ownership stamp, an optional
+//! value of the node identifier (text) and the epoch (`u64`, at least 1).
+//! Only a catalog that needs it is written in version 2
+//! ([`Catalog::required_version`]), or a data directory already upgraded
+//! to it ([`LocalCatalogStore`]).
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{
-    CATALOG_FORMAT_VERSION, Catalog, CatalogError, CatalogGraph, CatalogStore, CreationEntry,
-    GraphLifecycle, MAX_CREATION_KEY_BYTES,
+    CATALOG_FORMAT_VERSION, CLUSTER_CATALOG_FORMAT_VERSION, Catalog, CatalogError, CatalogGraph,
+    CatalogStore, CreationEntry, GraphLifecycle, MAX_CREATION_KEY_BYTES, OwnershipStamp,
 };
 use crate::crc::crc32c;
 use crate::error::{CorruptKind, IoOp};
@@ -63,21 +73,22 @@ const TEMP_SUFFIX: &str = ".tmp";
 /// Digits of the zero-padded sequence number in a file name.
 const SEQUENCE_DIGITS: usize = 20;
 
-/// Encodes `catalog` (format version [`CATALOG_FORMAT_VERSION`]).
+/// Encodes `catalog` in the oldest format version that holds it
+/// ([`Catalog::required_version`]): version [`CATALOG_FORMAT_VERSION`]
+/// unless it has cluster data.
 ///
 /// The catalog's invariants guarantee that every field fits the format.
 #[must_use]
 pub fn encode_catalog(catalog: &Catalog) -> Vec<u8> {
-    encode_catalog_as(catalog, CATALOG_FORMAT_VERSION)
+    encode_catalog_as(catalog, catalog.required_version())
 }
 
-/// Encodes `catalog` with `version` in its header.
-///
-/// Every version this build knows has the body of version 1: the format
-/// upgrade tests use a test-only version 2 with that body
-/// ([`crate::upgrade`]). A version with another body adds its own encoding
-/// here.
+/// Encodes `catalog` with `version` in its header: the body of version 2
+/// from version 2 on, else the body of version 1. `version` is at least
+/// [`Catalog::required_version`].
 pub(crate) fn encode_catalog_as(catalog: &Catalog, version: u16) -> Vec<u8> {
+    debug_assert!(version >= catalog.required_version());
+    let cluster = version >= CLUSTER_CATALOG_FORMAT_VERSION;
     let mut out = Writer(Vec::new());
     out.0.extend_from_slice(&MAGIC);
     out.0.extend_from_slice(&version.to_le_bytes());
@@ -111,7 +122,18 @@ pub(crate) fn encode_catalog_as(catalog: &Catalog, version: u16) -> Vec<u8> {
         out.0.push(match graph.lifecycle {
             GraphLifecycle::Active => 0,
             GraphLifecycle::Deleting => 1,
+            GraphLifecycle::Quarantined => 2,
         });
+        if cluster {
+            match &graph.ownership {
+                None => out.0.push(0),
+                Some(stamp) => {
+                    out.0.push(1);
+                    out.text(&stamp.node);
+                    out.u64(stamp.epoch);
+                }
+            }
+        }
     }
     out.u32(catalog.creations().len());
     for entry in catalog.creations() {
@@ -220,9 +242,10 @@ pub(crate) fn decode_catalog_accepting(
     if graph_count as usize > input.bytes.len() / MIN_GRAPH_LEN {
         return Err(corrupt(CorruptKind::LengthMismatch));
     }
+    let cluster = version >= CLUSTER_CATALOG_FORMAT_VERSION;
     let mut graphs = Vec::with_capacity(graph_count as usize);
     for _ in 0..graph_count {
-        let graph = input.graph()?;
+        let graph = input.graph(cluster)?;
         if graphs
             .last()
             .is_some_and(|last: &CatalogGraph| graph.graph_id <= last.graph_id)
@@ -346,7 +369,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn graph(&mut self) -> Result<CatalogGraph, CatalogError> {
+    /// One graph; `cluster` for the body of version 2.
+    fn graph(&mut self, cluster: bool) -> Result<CatalogGraph, CatalogError> {
         let graph_id = self.text(MAX_TEXT_BYTES)?;
         let tenant_id = self.opt_text(MAX_TEXT_BYTES)?;
         let created_at_ms = self.u64()?;
@@ -376,7 +400,20 @@ impl<'a> Reader<'a> {
         let lifecycle = match self.u8()? {
             0 => GraphLifecycle::Active,
             1 => GraphLifecycle::Deleting,
+            2 if cluster => GraphLifecycle::Quarantined,
             _ => return Err(CatalogError::Corrupt(CorruptKind::InvalidValue)),
+        };
+        let ownership = if cluster {
+            match self.u8()? {
+                0 => None,
+                1 => Some(OwnershipStamp {
+                    node: self.text(MAX_TEXT_BYTES)?,
+                    epoch: self.u64()?,
+                }),
+                _ => return Err(CatalogError::Corrupt(CorruptKind::InvalidValue)),
+            }
+        } else {
+            None
         };
         Ok(CatalogGraph {
             graph_id,
@@ -392,6 +429,7 @@ impl<'a> Reader<'a> {
             environment,
             metadata,
             lifecycle,
+            ownership,
         })
     }
 }
@@ -432,6 +470,11 @@ impl Default for LocalCatalogOptions {
 ///   it is invalid, loading fails: an older catalog is never used instead,
 ///   because it could bring back a graph whose deletion was published.
 ///   Leftover temporary files are removed at [`open`](Self::open).
+/// - **Version.** A publication writes the newer of the version the catalog
+///   needs ([`Catalog::required_version`]) and the version this store last
+///   loaded or published, so a data directory upgraded to version 2
+///   (cluster mode) never goes back to version 1, and a 1.4 directory
+///   without cluster data stays in version 1.
 #[derive(Debug)]
 pub struct LocalCatalogStore {
     dir: PathBuf,
@@ -441,6 +484,8 @@ pub struct LocalCatalogStore {
     _lock: File,
     /// Next sequence number; the mutex also serializes all operations.
     next: Mutex<u64>,
+    /// The newest format version loaded or published by this store.
+    version: AtomicU16,
 }
 
 /// The file name of catalog `sequence`.
@@ -538,6 +583,7 @@ impl LocalCatalogStore {
             fs,
             _lock: lock,
             next: Mutex::new(next),
+            version: AtomicU16::new(CATALOG_FORMAT_VERSION),
         })
     }
 
@@ -602,12 +648,25 @@ impl LocalCatalogStore {
             .read_to_end(&mut bytes)
             .map_err(|e| io_error(IoOp::Read, &e))?;
         // A file that shrank since it was opened fails the length check.
-        decode_catalog_accepting(&bytes, self.options.max_graphs, readable).map(Some)
+        let (catalog, version) =
+            decode_catalog_accepting(&bytes, self.options.max_graphs, readable)?;
+        self.version.fetch_max(version, Ordering::AcqRel);
+        Ok(Some((catalog, version)))
+    }
+
+    /// The newest format version this store loaded or published, at least
+    /// [`CATALOG_FORMAT_VERSION`]: the floor of its next publication.
+    #[must_use]
+    pub fn format_version(&self) -> u16 {
+        self.version.load(Ordering::Acquire)
     }
 
     /// Publishes `catalog` in format `version`; see
     /// [`publish`](CatalogStore::publish).
+    /// The catalog is written in at least the version it needs
+    /// ([`Catalog::required_version`]).
     pub(crate) fn publish_as(&self, catalog: &Catalog, version: u16) -> Result<(), CatalogError> {
+        let version = version.max(catalog.required_version());
         if catalog.len() as u64 > self.options.max_graphs {
             return Err(CatalogError::LimitExceeded {
                 limit: self.options.max_graphs,
@@ -627,6 +686,7 @@ impl LocalCatalogStore {
         let temp = self.dir.join(format!("{name}{TEMP_SUFFIX}"));
         publish_atomically(self.fs.as_ref(), &self.dir, &temp, &target, &bytes)
             .map_err(|(op, e)| io_error(op, &e))?;
+        self.version.fetch_max(version, Ordering::AcqRel);
         // The new catalog is durable: older ones are no longer needed. Best
         // effort; a leftover older file is never read while a newer exists,
         // and is removed by a later publication.
@@ -679,7 +739,7 @@ impl CatalogStore for LocalCatalogStore {
     }
 
     fn publish(&self, catalog: &Catalog) -> Result<(), CatalogError> {
-        self.publish_as(catalog, CATALOG_FORMAT_VERSION)
+        self.publish_as(catalog, self.format_version())
     }
 }
 

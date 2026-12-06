@@ -30,11 +30,20 @@
 //!   - [`CatalogTxn::publish_record`] makes a record update durable.
 //!   - [`CatalogTxn::publish_deleting`] makes a deletion durable;
 //!     [`CatalogTxn::finish_deletion`] then removes the files and the entry.
+//!   - In cluster mode (new in 1.5.0, Experimental),
+//!     [`CatalogTxn::publish_ownership`] records the epoch a node is about
+//!     to claim, before it claims ([ADR 0026] decision 3), and
+//!     [`CatalogTxn::publish_quarantine`] keeps a copy the cluster gave to
+//!     another node out of every later startup (decision 5). A quarantined
+//!     graph is reported in [`StartupReport::quarantined`], never in
+//!     [`StartupReport::graphs`].
 //!
 //! `direct/none` graphs are never catalogued: they stay ephemeral.
 //!
 //! Every method that touches the file system blocks: call it on a worker
 //! thread, as graph jobs.
+//!
+//! [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
 
 use std::fmt;
 use std::io;
@@ -45,6 +54,7 @@ use std::sync::Arc;
 use knotrel_storage::catalog::{
     Catalog, CatalogError, CatalogGraph, CatalogStore, CreationDecision, CreationEntry,
     DEFAULT_MAX_CATALOG_GRAPHS, GraphLifecycle, LocalCatalogOptions, LocalCatalogStore,
+    OwnershipStamp,
 };
 use parking_lot::{Mutex, MutexGuard};
 
@@ -498,6 +508,10 @@ pub struct CataloguedGraph {
     pub record: GraphRecord,
     /// The graph's directories.
     pub dirs: GraphDirs,
+    /// The newest claim recorded for the graph in cluster mode (ADR 0026
+    /// decision 3; new in 1.5.0, Experimental); `None` outside cluster
+    /// mode.
+    pub ownership: Option<OwnershipStamp>,
 }
 
 impl CataloguedGraph {
@@ -527,7 +541,18 @@ impl CataloguedGraph {
             kind,
             residency,
             record,
+            ownership: None,
         })
+    }
+
+    /// The graph with the ownership stamp `stamp`, recorded with its
+    /// creation ([`CatalogTxn::publish_creation`]): the epoch its node
+    /// claimed before creating it locally, in cluster mode (new in 1.5.0,
+    /// Experimental).
+    #[must_use]
+    pub fn with_ownership(mut self, stamp: OwnershipStamp) -> Self {
+        self.ownership = Some(stamp);
+        self
     }
 
     /// The catalog entry of this graph, active.
@@ -550,6 +575,7 @@ impl CataloguedGraph {
             environment: self.record.environment().map(str::to_owned),
             metadata: self.record.metadata().clone(),
             lifecycle: GraphLifecycle::Active,
+            ownership: self.ownership.clone(),
         })
     }
 
@@ -592,6 +618,7 @@ impl CataloguedGraph {
             kind,
             residency,
             record,
+            ownership: entry.ownership.clone(),
         })
     }
 }
@@ -644,6 +671,10 @@ pub struct StartupReport {
     /// Every active graph, in `GraphId` order. Register each one, then build
     /// its state from its directories.
     pub graphs: Vec<CataloguedGraph>,
+    /// Every quarantined graph, in `GraphId` order (cluster mode, new in
+    /// 1.5.0, Experimental): its files are kept for the operator; never
+    /// load, serve or adopt it.
+    pub quarantined: Vec<CataloguedGraph>,
     /// Graphs whose published deletion was finished (files and entry
     /// removed).
     pub finished_deletions: Vec<String>,
@@ -746,6 +777,7 @@ impl From<CatalogError> for CatalogWriteError {
             CatalogError::LimitExceeded { limit, .. } => Self::Full { limit },
             CatalogError::Invalid(reason) => Self::Invalid(reason),
             CatalogError::GraphDeleting(_) => Self::Invalid("the graph is being deleted".into()),
+            CatalogError::GraphQuarantined(_) => Self::Invalid("the graph is quarantined".into()),
             other => Self::Catalog(other),
         }
     }
@@ -854,7 +886,7 @@ impl GraphCatalog {
         report.rolled_back_replacements = rolled_back;
         report.removed_replace_leftovers = leftovers;
 
-        // 3. Validate the active graphs.
+        // 3. Validate the active and quarantined graphs.
         for entry in catalog.graphs() {
             let graph = CataloguedGraph::from_entry(&layout, entry).map_err(|reason| {
                 CatalogOpenError::InvalidGraph {
@@ -862,7 +894,11 @@ impl GraphCatalog {
                     reason,
                 }
             })?;
-            report.graphs.push(graph);
+            if entry.lifecycle == GraphLifecycle::Quarantined {
+                report.quarantined.push(graph);
+            } else {
+                report.graphs.push(graph);
+            }
         }
 
         // 4. Remove orphan graph directories.
@@ -1103,6 +1139,54 @@ impl CatalogTxn<'_> {
         entry.metadata = record.metadata().clone();
         let mut next = self.published.clone();
         next.update_graph(entry)?;
+        self.publish(next)
+    }
+
+    /// Records `stamp`, the epoch this node is about to claim and its node
+    /// identifier, for the active graph `id`, before the claim (cluster
+    /// mode, [ADR 0026] decision 3; new in 1.5.0, Experimental). The
+    /// catalog is written in format version 2 from then on.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogWriteError::NotCatalogued`]; [`CatalogWriteError::Invalid`]
+    /// if the stamp is invalid, or the graph is being deleted or
+    /// quarantined; [`CatalogWriteError::Catalog`] if the publication
+    /// failed.
+    ///
+    /// [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
+    pub fn publish_ownership(
+        &mut self,
+        id: &GraphId,
+        stamp: OwnershipStamp,
+    ) -> Result<(), CatalogWriteError> {
+        let mut next = self.published.clone();
+        next.set_ownership(id.as_str(), stamp)?;
+        self.publish(next)
+    }
+
+    /// Quarantines the graph `id` durably (cluster mode, [ADR 0026]
+    /// decision 5; new in 1.5.0, Experimental): its files stay, and no
+    /// later startup loads it ([`StartupReport::quarantined`]). Quarantining
+    /// a graph already quarantined publishes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogWriteError::NotCatalogued`]; [`CatalogWriteError::Invalid`]
+    /// if the graph is being deleted; [`CatalogWriteError::Catalog`] if the
+    /// publication failed.
+    ///
+    /// [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
+    pub fn publish_quarantine(&mut self, id: &GraphId) -> Result<(), CatalogWriteError> {
+        let current = self
+            .published
+            .graph(id.as_str())
+            .ok_or(CatalogWriteError::NotCatalogued)?;
+        if current.lifecycle == GraphLifecycle::Quarantined {
+            return Ok(());
+        }
+        let mut next = self.published.clone();
+        next.quarantine(id.as_str())?;
         self.publish(next)
     }
 

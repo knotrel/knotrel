@@ -304,9 +304,79 @@ fn every_error_has_a_distinct_message() {
         CatalogError::DuplicateGraph("g".into()),
         CatalogError::UnknownGraph("g".into()),
         CatalogError::GraphDeleting("g".into()),
+        CatalogError::GraphQuarantined("g".into()),
         CatalogError::CreationRefused(CreationDecision::WindowFull),
     ];
     let messages: std::collections::BTreeSet<String> =
         errors.iter().map(ToString::to_string).collect();
     assert_eq!(messages.len(), errors.len());
+}
+
+fn stamp(node: &str, epoch: u64) -> OwnershipStamp {
+    OwnershipStamp {
+        node: node.into(),
+        epoch,
+    }
+}
+
+#[test]
+fn ownership_stamps_and_quarantine_follow_the_lifecycle() {
+    let mut catalog = Catalog::new();
+    catalog.create_graph(graph("ga", None), None, 0).unwrap();
+    catalog.create_graph(graph("gb", None), None, 0).unwrap();
+    assert_eq!(catalog.required_version(), CATALOG_FORMAT_VERSION);
+
+    // A stamp needs version 2; an invalid one is refused.
+    for invalid in [
+        stamp("", 1),
+        stamp("n1", 0),
+        stamp(&"n".repeat(MAX_TEXT_BYTES + 1), 1),
+    ] {
+        assert!(matches!(
+            catalog.set_ownership("ga", invalid),
+            Err(CatalogError::Invalid(_))
+        ));
+    }
+    assert_eq!(
+        catalog.set_ownership("gx", stamp("n1", 1)),
+        Err(CatalogError::UnknownGraph("gx".into()))
+    );
+    catalog.set_ownership("ga", stamp("n1", 3)).unwrap();
+    assert_eq!(catalog.graph("ga").unwrap().ownership, Some(stamp("n1", 3)));
+    assert!(catalog.graph("ga").unwrap().needs_cluster_format());
+    assert_eq!(catalog.required_version(), CLUSTER_CATALOG_FORMAT_VERSION);
+
+    // A quarantined graph takes no record update and no stamp, only a
+    // deletion; quarantining it again changes nothing.
+    catalog.quarantine("gb").unwrap();
+    catalog.quarantine("gb").unwrap();
+    assert_eq!(
+        catalog.graph("gb").unwrap().lifecycle,
+        GraphLifecycle::Quarantined
+    );
+    assert!(catalog.graph("gb").unwrap().needs_cluster_format());
+    assert_eq!(
+        catalog.set_ownership("gb", stamp("n1", 4)),
+        Err(CatalogError::GraphQuarantined("gb".into()))
+    );
+    let mut quarantined = graph("ga", None);
+    quarantined.lifecycle = GraphLifecycle::Quarantined;
+    assert_eq!(
+        catalog.update_graph(quarantined),
+        Err(CatalogError::GraphQuarantined("ga".into()))
+    );
+    assert_eq!(
+        catalog.quarantine("gx"),
+        Err(CatalogError::UnknownGraph("gx".into()))
+    );
+    catalog.mark_deleting("gb").unwrap();
+    assert_eq!(
+        catalog.quarantine("gb"),
+        Err(CatalogError::GraphDeleting("gb".into()))
+    );
+    catalog.remove_graph("gb").unwrap();
+    assert_eq!(
+        catalog.decide_creation(None, "k", &DIGEST, 0),
+        CreationDecision::New
+    );
 }

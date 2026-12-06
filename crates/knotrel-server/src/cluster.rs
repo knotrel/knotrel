@@ -40,15 +40,28 @@
 //! epoch is quarantined. Any other failure leaves the lease as it is: the
 //! deadline passes by itself if renewals keep failing.
 //!
-//! Restarting a node is not covered here: a restarted node holds no claim,
-//! so its created graphs answer 503 `graph_owner_unavailable` until claims
-//! are recovered from the data directory (planned with the catalog epoch
-//! record of #161).
+//! # Epoch records and restarts
+//!
+//! Before each claim the node records the epoch it is about to claim, with
+//! its node identifier, in the local catalog of the graph's data directory
+//! (an ownership stamp, catalog format version 2; [ADR 0026] decision 3). A
+//! graph created here gets the stamp of its first claim with its creation
+//! ([`ClusterNode::stamp_of`]). A copy the cluster gave to another node is
+//! quarantined in the catalog too ([`ClusterNode::quarantine_durably`]), so no
+//! later startup loads it.
+//!
+//! A restarted node holds no claim. [`crate::migration::recovery`] first
+//! resolves the planned moves it took part in, then adopts each local graph
+//! with [`ClusterNode::adopt`]: the node claims it again when the catalog names
+//! this node at the stamped epoch, or one less, and quarantines its copy
+//! when the catalog names another owner or epoch ([ADR 0026] decision 5,
+//! [ADR 0031]).
 //!
 //! [ADR 0024]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md
 //! [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
 //! [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
 //! [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+//! [ADR 0031]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0031-owner-loss-and-catalog-cleanup.md
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -239,13 +252,34 @@ struct Inner {
     /// The revision and advertised capacity of this node's latest
     /// registration ([`placement`]).
     registration: Mutex<(knotrel_cluster::Revision, String)>,
-    /// The data directory, whose catalog this node's capacity counts.
-    persistence: Arc<crate::persistence::Persistence>,
     /// The creations this node is finishing as their owner, so each is
     /// finished once.
     creating: Mutex<std::collections::HashSet<Arc<str>>>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
+    /// The data directory, whose catalog records the epochs and the
+    /// quarantined copies, and whose graphs this node's capacity counts.
+    persistence: Arc<crate::persistence::Persistence>,
+}
+
+/// What [`ClusterNode::adopt`] did with a local graph after a restart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Adoption {
+    /// Claimed again at this epoch.
+    Claimed(Epoch),
+    /// The catalog names another owner or epoch: the copy is quarantined.
+    Quarantined,
+    /// The catalog no longer has the graph: delete the local copy
+    /// ([ADR 0031] decision 4).
+    Deleted,
+    /// The graph is marked for deletion on this node: complete it.
+    Deleting(knotrel_cluster::Versioned<CatalogEntry>),
+    /// The copy was recorded by another node: only the operator may adopt
+    /// it ([ADR 0031] decision 2); left untouched.
+    Foreign,
+    /// Not settled yet (the catalog cannot be read, the previous claim is
+    /// still alive, a move is in cutover): try again later.
+    Retry,
 }
 
 /// The lease and claims of a node: its [`OwnershipProvider`].
@@ -307,9 +341,9 @@ impl ClusterNode {
                 }),
                 membership: tokio::sync::Mutex::new(()),
                 registration: Mutex::new((knotrel_cluster::Revision::ZERO, String::new())),
-                persistence,
                 creating: Mutex::default(),
                 gates: Arc::default(),
+                persistence,
             }),
         }
     }
@@ -538,12 +572,7 @@ impl ClusterNode {
             .next()
             .ok_or(ControlPlaneError::Conflict(Conflict::EpochExhausted))?;
         let key: Arc<str> = graph.as_str().into();
-        self.inner
-            .state
-            .claims
-            .lock()
-            .recorded
-            .insert(Arc::clone(&key), (tenant.clone(), next));
+        self.record(tenant, &key, next).await?;
         let claimed = self
             .inner
             .link
@@ -591,12 +620,7 @@ impl ClusterNode {
             TakeOver::WaitingForRelease { .. } => return Ok(None),
             TakeOver::AlreadyOwner { epoch } => epoch,
             TakeOver::Ready(ticket) => {
-                self.inner
-                    .state
-                    .claims
-                    .lock()
-                    .recorded
-                    .insert(Arc::clone(&key), (tenant.clone(), ticket.epoch()));
+                self.record(tenant, &key, ticket.epoch()).await?;
                 let DestinationStatus::Owner { epoch } = mv.claim(plane, ticket).await? else {
                     return Ok(None);
                 };
@@ -608,6 +632,70 @@ impl ClusterNode {
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { lease: current, .. } if current == lease);
         claims.held.extend(held.then_some((key, epoch)));
         Ok(Some(epoch))
+    }
+
+    /// Records `epoch`, which this node is about to claim for `graph`: in
+    /// memory, then as the graph's ownership stamp in the local catalog
+    /// when the graph is catalogued there ([ADR 0026] decision 3). A graph
+    /// not catalogued yet (a creation) gets the stamp with its creation
+    /// ([`Self::stamp_of`]); one without persistence keeps it in memory.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Unavailable`] if the stamp could not be
+    /// published: nothing may be claimed then.
+    async fn record(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        key: &Arc<str>,
+        epoch: Epoch,
+    ) -> Result<(), ControlPlaneError> {
+        self.inner
+            .state
+            .claims
+            .lock()
+            .recorded
+            .insert(Arc::clone(key), (tenant.clone(), epoch));
+        let Some(local) = knotrel_runtime::GraphId::parse(key)
+            .ok()
+            .filter(|id| self.inner.persistence.catalog().contains(id))
+        else {
+            return Ok(());
+        };
+        let persistence = Arc::clone(&self.inner.persistence);
+        let stamp = self.stamp(epoch);
+        let published = crate::graphs::joined(
+            tokio::task::spawn_blocking(move || {
+                persistence
+                    .catalog()
+                    .transaction()
+                    .publish_ownership(&local, stamp)
+                    .map_err(|error| error.to_string())
+            })
+            .await,
+        );
+        published.map_err(|error| {
+            tracing::error!(graph = %key, %error, "the epoch to claim could not be recorded");
+            ControlPlaneError::Unavailable(format!(
+                "the epoch to claim could not be recorded in the data directory: {error}"
+            ))
+        })
+    }
+
+    /// The ownership stamp of `epoch` claimed by this node.
+    fn stamp(&self, epoch: Epoch) -> knotrel_storage::catalog::OwnershipStamp {
+        knotrel_storage::catalog::OwnershipStamp {
+            node: self.inner.node.as_str().to_owned(),
+            epoch: epoch.get(),
+        }
+    }
+
+    /// The ownership stamp this node recorded for `graph`, for its local
+    /// creation after the first claim; `None` if it recorded none.
+    pub(crate) fn stamp_of(&self, graph: &str) -> Option<knotrel_storage::catalog::OwnershipStamp> {
+        let claims = self.inner.state.claims.lock();
+        let (_, epoch) = claims.recorded.get(graph)?;
+        Some(self.stamp(*epoch))
     }
 
     /// Forgets the claim of `graph` (after a release or a deletion).
@@ -655,7 +743,7 @@ impl ClusterNode {
                     recorded = epoch.get(),
                     "the catalog names another owner or epoch; quarantining this copy"
                 );
-                self.quarantine(&tenant, &key);
+                self.quarantine_durably(&tenant, &key).await;
                 self.forget(&key);
                 continue;
             }
@@ -675,6 +763,118 @@ impl ClusterNode {
         if let Some(handle) = local {
             handle.quarantine();
         }
+    }
+
+    /// Quarantines the local copy of `graph` ([`Self::quarantine`]), then
+    /// records the quarantine in the local catalog, so no later startup
+    /// loads the copy ([ADR 0026] decision 5). A failed publication is
+    /// logged: after a restart, [`Self::adopt`] quarantines the copy again.
+    pub(crate) async fn quarantine_durably(&self, tenant: &knotrel_runtime::TenantId, graph: &str) {
+        self.quarantine(tenant, graph);
+        let Ok(local) = knotrel_runtime::GraphId::parse(graph) else {
+            return;
+        };
+        let persistence = Arc::clone(&self.inner.persistence);
+        let published = crate::graphs::joined(
+            tokio::task::spawn_blocking(move || {
+                match persistence
+                    .catalog()
+                    .transaction()
+                    .publish_quarantine(&local)
+                {
+                    Err(knotrel_runtime::CatalogWriteError::NotCatalogued) => Ok(()),
+                    other => other.map_err(|error| error.to_string()),
+                }
+            })
+            .await,
+        );
+        if let Err(error) = published {
+            tracing::error!(%graph, %error, "the quarantine could not be recorded in the data directory");
+        }
+    }
+
+    /// Adopts, after a restart, the local graph `graph` of `tenant`, whose
+    /// local catalog entry carries `stamp` ([ADR 0026] decision 5,
+    /// [ADR 0031] decision 2):
+    ///
+    /// - a stamp of another node is left to the operator
+    ///   ([`Adoption::Foreign`]);
+    /// - an entry the catalog no longer has, or marks for deletion on this
+    ///   node, is deleted here ([`Adoption::Deleted`],
+    ///   [`Adoption::Deleting`]);
+    /// - an entry naming this node at the stamped epoch, or one less (a
+    ///   claim recorded whose transaction failed), is claimed at the next
+    ///   epoch, recorded first, and activated if its creation was never
+    ///   activated;
+    /// - any other entry quarantines the copy.
+    ///
+    /// Run it after the graph's planned move, if any, was resolved: a move
+    /// that committed changed the owner, so the copy is quarantined, never
+    /// claimed.
+    pub(crate) async fn adopt(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        graph: &knotrel_cluster::GraphId,
+        stamp: &knotrel_storage::catalog::OwnershipStamp,
+    ) -> Adoption {
+        let held = self
+            .inner
+            .state
+            .claims
+            .lock()
+            .held
+            .get(graph.as_str())
+            .copied();
+        if let Some(epoch) = held {
+            return Adoption::Claimed(epoch);
+        }
+        if stamp.node != self.inner.node.as_str() {
+            tracing::warn!(%graph, recorded_by = %stamp.node, "the local copy was recorded by another node; only the operator may adopt it");
+            return Adoption::Foreign;
+        }
+        let entry = match self.inner.link.plane.graph(graph.clone()).await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Adoption::Deleted,
+            Err(error) => {
+                tracing::warn!(%graph, %error, "the catalog entry cannot be read; adoption retries");
+                return Adoption::Retry;
+            }
+        };
+        let stamped = Epoch::new(stamp.epoch);
+        let current = entry.value.epoch;
+        let owned = entry.value.owner == self.inner.node;
+        if owned && entry.value.state == CatalogState::Deleting {
+            return Adoption::Deleting(entry);
+        }
+        if !owned
+            || entry.value.state == CatalogState::Deleting
+            || (current != stamped && current.next() != Some(stamped))
+        {
+            tracing::error!(
+                %graph,
+                owner = %entry.value.owner,
+                epoch = current.get(),
+                recorded = stamp.epoch,
+                "the catalog names another owner or epoch; quarantining this copy"
+            );
+            self.quarantine_durably(tenant, graph.as_str()).await;
+            self.forget(graph.as_str());
+            return Adoption::Quarantined;
+        }
+        let epoch = match self.claim(tenant, graph, current).await {
+            Ok(epoch) => epoch,
+            Err(error) => {
+                tracing::info!(%graph, %error, "claiming the graph again failed; adoption retries");
+                return Adoption::Retry;
+            }
+        };
+        if entry.value.state == CatalogState::Loading
+            && let Err(error) = self.activate(graph.clone(), epoch).await
+        {
+            tracing::warn!(%graph, %error, "the adopted graph's catalog entry was not activated");
+        }
+        tracing::info!(%graph, epoch = epoch.get(), "adopted the graph after a restart");
+        Adoption::Claimed(epoch)
     }
 
     /// Marks `graph` `Active` once this node holds it at `epoch`: the
@@ -1369,11 +1569,12 @@ mod node_tests {
     use axum::http::{HeaderMap, Request};
     use knotrel_cluster::{
         self as kc, ClusterNodeId, CutoverPosition, Fault, MemoryClient, MemoryControlPlane,
-        NewMigration, NodeRegistration, TransferToken,
+        NewMigration, TransferToken,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
+    use crate::scripted_plane::ScriptedPlane;
     use crate::service::Service;
     use crate::{Lifecycle, ServerConfig};
 
@@ -1416,76 +1617,6 @@ mod node_tests {
             }
             Instant::now() + Duration::from_secs(3600 * self.hours.load(SeqCst))
         }
-    }
-
-    /// A control plane that answers scripted errors, per method, and
-    /// passes every other call on to the in-memory client.
-    #[derive(Debug)]
-    struct ScriptedPlane {
-        inner: MemoryClient,
-        script: Mutex<Vec<(&'static str, ControlPlaneError)>>,
-    }
-
-    impl ScriptedPlane {
-        /// Fails the next `times` calls of `method` with `error`.
-        fn fail(&self, method: &'static str, error: ControlPlaneError, times: usize) {
-            let mut script = self.script.lock();
-            script.extend(std::iter::repeat_n((method, error), times));
-        }
-
-        fn scripted(&self, method: &str) -> Option<ControlPlaneError> {
-            let mut script = self.script.lock();
-            let at = script.iter().position(|(name, _)| *name == method)?;
-            Some(script.remove(at).1)
-        }
-    }
-
-    macro_rules! scripted {
-        ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
-            impl ControlPlane for ScriptedPlane {
-                $(fn $name(&self, $($arg: $ty),*) -> kc::BoxFuture<'_, kc::ControlPlaneResult<$out>> {
-                    match self.scripted(stringify!($name)) {
-                        Some(error) => Box::pin(std::future::ready(Err(error))),
-                        None => self.inner.$name($($arg),*),
-                    }
-                })*
-            }
-        };
-    }
-
-    scripted! {
-        current_revision() -> kc::Revision;
-        grant_lease(ttl: LeaseTtl) -> kc::LeaseGrant;
-        keep_alive(lease: LeaseId) -> LeaseTtl;
-        revoke_lease(lease: LeaseId) -> ();
-        register_node(registration: NodeRegistration) -> kc::Versioned<NodeRegistration>;
-        node(node: ClusterNodeId) -> Option<kc::Versioned<NodeRegistration>>;
-        nodes() -> Vec<kc::Versioned<NodeRegistration>>;
-        create_graph(request: kc::NewGraph) -> kc::CreateOutcome;
-        activate_graph(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch)
-            -> kc::Versioned<CatalogEntry>;
-        update_record(graph: kc::GraphId, expected: kc::Revision, record: String)
-            -> kc::Versioned<CatalogEntry>;
-        mark_deleting(graph: kc::GraphId, expected: kc::Revision) -> kc::Versioned<CatalogEntry>;
-        remove_graph(graph: kc::GraphId, expected: kc::Revision, by: ClusterNodeId) -> ();
-        graph(graph: kc::GraphId) -> Option<kc::Versioned<CatalogEntry>>;
-        list_graphs(tenant: TenantId, after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
-        reservations(node: ClusterNodeId) -> Vec<kc::Reservation>;
-        claim(request: ClaimRequest) -> kc::Versioned<kc::Claim>;
-        adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> kc::Versioned<kc::Claim>;
-        release(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();
-        claim_of(graph: kc::GraphId) -> Option<kc::Versioned<kc::Claim>>;
-        begin_migration(request: NewMigration) -> kc::Versioned<kc::MigrationRecord>;
-        enter_cutover(graph: kc::GraphId, expected: kc::Revision, position: CutoverPosition)
-            -> kc::Versioned<kc::MigrationRecord>;
-        commit_migration(graph: kc::GraphId, expected: kc::Revision)
-            -> kc::Versioned<kc::MigrationRecord>;
-        abort_migration(graph: kc::GraphId, expected: kc::Revision)
-            -> kc::Versioned<kc::MigrationRecord>;
-        clear_migration(graph: kc::GraphId, expected: kc::Revision) -> ();
-        migration(graph: kc::GraphId) -> Option<kc::Versioned<kc::MigrationRecord>>;
-        verify_transfer(request: kc::TransferRequest) -> kc::Versioned<kc::MigrationRecord>;
-        watch(scope: kc::WatchScope, after: kc::Revision) -> Box<dyn kc::Watcher>;
     }
 
     struct Node {
@@ -1538,10 +1669,7 @@ mod node_tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             let client = plane.connect();
-            let script = Arc::new(ScriptedPlane {
-                inner: client.clone(),
-                script: Mutex::new(Vec::new()),
-            });
+            let script = Arc::new(ScriptedPlane::new(client.clone()));
             let clock = TripClock::new();
             let mut settings = ClusterSettings::new(
                 self.name,

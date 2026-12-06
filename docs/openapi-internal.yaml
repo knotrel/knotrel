@@ -26,6 +26,12 @@ info:
     values of the open transfer exactly. Checksums in the checkpoint and log formats detect
     corruption in transit; they do not detect tampering, which the channel prevents.
 
+    **Two kinds of move.** A durable graph moves as its newest checkpoint and the later log
+    records: open the transfer, read the checkpoint and the records, then cut over. A
+    `source_managed` graph persisted as snapshots (`external/snapshot`) has no log and moves as
+    one snapshot: cut over, which takes the snapshot and answers its identifier as P, then read
+    its image. Other graphs do not move.
+
     **Answers.** A refusal has the error object of the client API,
     `{"error": {"code": "...", "message": "..."}}`. Unregistered paths get 404 with an empty
     body.
@@ -172,9 +178,16 @@ paths:
       description: |
         The write cutover of the move: the source refuses later writes to the graph with 503
         `graph_moving` and a `Retry-After` header on the client API, and keeps serving reads.
-        It waits for the writes it already admitted, up to the cutover bound
-        (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`), then records the final position P in the
-        cluster catalog and answers it. Asking again answers the same position. If the admitted
+        For a `source_managed` graph the writes are the feeder's imports, events and gaps;
+        feeder sessions, heartbeats and barriers are still served. It waits for the writes it
+        already admitted, up to the cutover bound (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`), then
+        records the final position P in the cluster catalog and answers it: a durable graph's
+        commit position, or, for a `source_managed` graph, the identifier of a snapshot it
+        takes then, which carries the graph's generation, state version, applied source
+        position and delivery sequence. Asking again answers the same position.
+
+        A `source_managed` graph that is not initialized or is desynchronized has no snapshot
+        to move: it is refused with 409 `graph_not_movable` before its writes stop. If the admitted
         writes outlast the bound, the move is aborted and writes resume. Once the move is
         committed the source stops serving the graph, quarantines its copy and releases its
         claim; once it is aborted, writes resume. While the catalog cannot be read, writes stay
@@ -203,9 +216,11 @@ paths:
                 $ref: '#/components/schemas/Error'
         '409':
           description: |
-            `graph_not_served` or `graph_not_durable`, as when opening. `move_ended`: the move
-            was aborted (for example because admitted writes outlasted the bound) or committed,
-            or this node no longer owns the graph.
+            `graph_not_served` or `graph_not_durable`, as when opening. `graph_not_movable`: the
+            graph does not move (neither durable nor `external/snapshot`), or a
+            `source_managed` graph is not initialized or is desynchronized; its writes did not
+            stop. `move_ended`: the move was aborted (for example because admitted writes
+            outlasted the bound) or committed, or this node no longer owns the graph.
           content:
             application/json:
               schema:
@@ -213,7 +228,57 @@ paths:
         '503':
           description: |
             `transfer_unavailable`: the cluster catalog cannot be read, or P is not recorded
-            yet (the source records it again, or settles the move); retry.
+            yet (the source records it again, for example once a snapshot in progress ends, or
+            settles the move); retry.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /internal/v1/transfers/{graph_id}/image:
+    get:
+      operationId: transferImage
+      summary: The image of the snapshot a source_managed graph moves as
+      description: |
+        The snapshot whose identifier is the move's final position P, in the snapshot image
+        format, read and verified on the source. The move must be in cutover, with P recorded.
+        The image's size is the graph's: the body is not bounded.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+      responses:
+        '200':
+          description: The image.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/TransferRefused'
+        '404':
+          description: Cluster mode is off (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `graph_not_served`, as when opening. `graph_not_movable`: the graph is not an
+            `external/snapshot` graph. `move_ended`: the move records no final position: it is
+            still copying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: |
+            `transfer_unavailable`: the cluster catalog cannot check the request, or the
+            snapshot cannot be read now (for example while a snapshot is being published);
+            retry.
           content:
             application/json:
               schema:
@@ -294,7 +359,9 @@ components:
         cutover_position:
           type: string
           pattern: '^[0-9]+$'
-          description: The final commit position P, as a decimal string.
+          description: |
+            The final position P, as a decimal string: a durable graph's commit position, or
+            the identifier of the snapshot a `source_managed` graph moves as.
     Error:
       type: object
       required: [error]
@@ -315,6 +382,7 @@ components:
         - not_found
         - graph_not_served
         - graph_not_durable
+        - graph_not_movable
         - no_checkpoint
         - transfer_gap
         - move_ended
