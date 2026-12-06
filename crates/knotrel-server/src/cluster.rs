@@ -2206,6 +2206,8 @@ mod node_tests {
         }
     }
 
+    mod contract;
+
     /// The deletion task's inputs for `node`.
     fn watch_of(node: &Node) -> DeletionWatch {
         DeletionWatch {
