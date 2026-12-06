@@ -110,6 +110,16 @@ experimental impl core::marker::Unpin for knotrel_cluster::ClaimRequest
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::ClaimRequest
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ClaimRequest
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ClaimRequest
+experimental knotrel_cluster::ClaimTicket
+experimental knotrel_cluster::ClaimTicket::epoch
+experimental impl core::fmt::Debug for knotrel_cluster::ClaimTicket
+internal     impl core::marker::Freeze for knotrel_cluster::ClaimTicket
+experimental impl core::marker::Send for knotrel_cluster::ClaimTicket
+experimental impl core::marker::Sync for knotrel_cluster::ClaimTicket
+experimental impl core::marker::Unpin for knotrel_cluster::ClaimTicket
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::ClaimTicket
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ClaimTicket
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ClaimTicket
 experimental knotrel_cluster::ClusterNodeId
 experimental knotrel_cluster::ClusterNodeId::MAX_LEN
 experimental knotrel_cluster::ClusterNodeId::as_str
@@ -307,6 +317,30 @@ experimental impl core::marker::Unpin for knotrel_cluster::CreationRequest
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::CreationRequest
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CreationRequest
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CreationRequest
+experimental knotrel_cluster::CutoverBound
+experimental knotrel_cluster::CutoverBound::DEFAULT_MS
+experimental knotrel_cluster::CutoverBound::MAX_MS
+experimental knotrel_cluster::CutoverBound::as_duration
+experimental knotrel_cluster::CutoverBound::as_millis
+experimental knotrel_cluster::CutoverBound::from_millis
+experimental impl core::clone::Clone for knotrel_cluster::CutoverBound
+internal     impl core::clone::TrivialClone for knotrel_cluster::CutoverBound
+experimental impl core::cmp::Eq for knotrel_cluster::CutoverBound
+experimental impl core::cmp::Ord for knotrel_cluster::CutoverBound
+experimental impl core::cmp::PartialEq for knotrel_cluster::CutoverBound
+experimental impl core::cmp::PartialOrd for knotrel_cluster::CutoverBound
+experimental impl core::default::Default for knotrel_cluster::CutoverBound
+experimental impl core::fmt::Debug for knotrel_cluster::CutoverBound
+experimental impl core::hash::Hash for knotrel_cluster::CutoverBound
+experimental impl core::marker::Copy for knotrel_cluster::CutoverBound
+internal     impl core::marker::Freeze for knotrel_cluster::CutoverBound
+experimental impl core::marker::Send for knotrel_cluster::CutoverBound
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::CutoverBound
+experimental impl core::marker::Sync for knotrel_cluster::CutoverBound
+experimental impl core::marker::Unpin for knotrel_cluster::CutoverBound
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::CutoverBound
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CutoverBound
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CutoverBound
 experimental knotrel_cluster::CutoverPosition
 experimental knotrel_cluster::CutoverPosition::0
 experimental impl core::clone::Clone for knotrel_cluster::CutoverPosition
@@ -326,6 +360,52 @@ experimental impl core::marker::Unpin for knotrel_cluster::CutoverPosition
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::CutoverPosition
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CutoverPosition
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CutoverPosition
+experimental knotrel_cluster::DestinationMove
+experimental knotrel_cluster::DestinationMove::abort
+experimental knotrel_cluster::DestinationMove::begin
+experimental knotrel_cluster::DestinationMove::claim
+experimental knotrel_cluster::DestinationMove::clear
+experimental knotrel_cluster::DestinationMove::commit
+experimental knotrel_cluster::DestinationMove::epoch
+experimental knotrel_cluster::DestinationMove::gate
+experimental knotrel_cluster::DestinationMove::observe
+experimental knotrel_cluster::DestinationMove::prepare_claim
+experimental knotrel_cluster::DestinationMove::record
+experimental knotrel_cluster::DestinationMove::recover
+experimental knotrel_cluster::DestinationMove::status
+experimental knotrel_cluster::DestinationMove::token
+experimental impl core::fmt::Debug for knotrel_cluster::DestinationMove
+internal     impl core::marker::Freeze for knotrel_cluster::DestinationMove
+experimental impl core::marker::Send for knotrel_cluster::DestinationMove
+experimental impl core::marker::Sync for knotrel_cluster::DestinationMove
+experimental impl core::marker::Unpin for knotrel_cluster::DestinationMove
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::DestinationMove
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::DestinationMove
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::DestinationMove
+experimental knotrel_cluster::DestinationStatus
+experimental knotrel_cluster::DestinationStatus::Aborted
+experimental knotrel_cluster::DestinationStatus::Committed
+experimental knotrel_cluster::DestinationStatus::Copying
+experimental knotrel_cluster::DestinationStatus::Cutover
+experimental knotrel_cluster::DestinationStatus::Cutover::position
+experimental knotrel_cluster::DestinationStatus::Lost
+experimental knotrel_cluster::DestinationStatus::Owner
+experimental knotrel_cluster::DestinationStatus::Owner::epoch
+experimental knotrel_cluster::DestinationStatus::Uncertain
+experimental impl core::clone::Clone for knotrel_cluster::DestinationStatus
+internal     impl core::clone::TrivialClone for knotrel_cluster::DestinationStatus
+experimental impl core::cmp::Eq for knotrel_cluster::DestinationStatus
+experimental impl core::cmp::PartialEq for knotrel_cluster::DestinationStatus
+experimental impl core::fmt::Debug for knotrel_cluster::DestinationStatus
+experimental impl core::marker::Copy for knotrel_cluster::DestinationStatus
+internal     impl core::marker::Freeze for knotrel_cluster::DestinationStatus
+experimental impl core::marker::Send for knotrel_cluster::DestinationStatus
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::DestinationStatus
+experimental impl core::marker::Sync for knotrel_cluster::DestinationStatus
+experimental impl core::marker::Unpin for knotrel_cluster::DestinationStatus
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::DestinationStatus
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::DestinationStatus
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::DestinationStatus
 experimental knotrel_cluster::Epoch
 experimental knotrel_cluster::Epoch::ZERO
 experimental knotrel_cluster::Epoch::get
@@ -565,6 +645,17 @@ experimental impl core::marker::Unpin for knotrel_cluster::MemoryControlPlane
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::MemoryControlPlane
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MemoryControlPlane
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MemoryControlPlane
+experimental knotrel_cluster::MigrationObserver
+experimental knotrel_cluster::MigrationObserver::new
+experimental knotrel_cluster::MigrationObserver::reconcile
+experimental impl core::fmt::Debug for knotrel_cluster::MigrationObserver
+internal     impl core::marker::Freeze for knotrel_cluster::MigrationObserver
+experimental impl core::marker::Send for knotrel_cluster::MigrationObserver
+experimental impl core::marker::Sync for knotrel_cluster::MigrationObserver
+experimental impl core::marker::Unpin for knotrel_cluster::MigrationObserver
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::MigrationObserver
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MigrationObserver
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MigrationObserver
 experimental knotrel_cluster::MigrationRecord
 experimental knotrel_cluster::MigrationRecord::destination
 experimental knotrel_cluster::MigrationRecord::epoch
@@ -663,6 +754,30 @@ experimental impl core::marker::Unpin for knotrel_cluster::NodeRegistration
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::NodeRegistration
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NodeRegistration
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NodeRegistration
+experimental knotrel_cluster::Observed
+experimental knotrel_cluster::Observed::Aborted
+experimental knotrel_cluster::Observed::Aborted::0
+experimental knotrel_cluster::Observed::Committed
+experimental knotrel_cluster::Observed::Committed::0
+experimental knotrel_cluster::Observed::Copying
+experimental knotrel_cluster::Observed::Copying::0
+experimental knotrel_cluster::Observed::Cutover
+experimental knotrel_cluster::Observed::Cutover::abort_after
+experimental knotrel_cluster::Observed::Cutover::record
+experimental knotrel_cluster::Observed::NoMigration
+experimental knotrel_cluster::Observed::Uncertain
+experimental impl core::clone::Clone for knotrel_cluster::Observed
+experimental impl core::cmp::Eq for knotrel_cluster::Observed
+experimental impl core::cmp::PartialEq for knotrel_cluster::Observed
+experimental impl core::fmt::Debug for knotrel_cluster::Observed
+internal     impl core::marker::Freeze for knotrel_cluster::Observed
+experimental impl core::marker::Send for knotrel_cluster::Observed
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::Observed
+experimental impl core::marker::Sync for knotrel_cluster::Observed
+experimental impl core::marker::Unpin for knotrel_cluster::Observed
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Observed
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Observed
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Observed
 experimental knotrel_cluster::RequestDigest
 experimental knotrel_cluster::RequestDigest::MAX_LEN
 experimental knotrel_cluster::RequestDigest::as_bytes
@@ -703,6 +818,63 @@ experimental impl core::marker::Unpin for knotrel_cluster::Revision
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Revision
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Revision
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Revision
+experimental knotrel_cluster::SourceMove
+experimental knotrel_cluster::SourceMove::deadline
+experimental knotrel_cluster::SourceMove::enter_cutover
+experimental knotrel_cluster::SourceMove::gate
+experimental knotrel_cluster::SourceMove::reconcile
+experimental knotrel_cluster::SourceMove::record
+experimental knotrel_cluster::SourceMove::recover
+experimental knotrel_cluster::SourceMove::release
+experimental knotrel_cluster::SourceMove::status
+experimental knotrel_cluster::SourceMove::suspend
+experimental impl core::fmt::Debug for knotrel_cluster::SourceMove
+internal     impl core::marker::Freeze for knotrel_cluster::SourceMove
+experimental impl core::marker::Send for knotrel_cluster::SourceMove
+experimental impl core::marker::Sync for knotrel_cluster::SourceMove
+experimental impl core::marker::Unpin for knotrel_cluster::SourceMove
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::SourceMove
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::SourceMove
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::SourceMove
+experimental knotrel_cluster::SourceStatus
+experimental knotrel_cluster::SourceStatus::Cutover
+experimental knotrel_cluster::SourceStatus::Cutover::position
+experimental knotrel_cluster::SourceStatus::Draining
+experimental knotrel_cluster::SourceStatus::HandedOver
+experimental knotrel_cluster::SourceStatus::Lost
+experimental knotrel_cluster::SourceStatus::Released
+experimental knotrel_cluster::SourceStatus::Resumed
+experimental knotrel_cluster::SourceStatus::Uncertain
+experimental impl core::clone::Clone for knotrel_cluster::SourceStatus
+internal     impl core::clone::TrivialClone for knotrel_cluster::SourceStatus
+experimental impl core::cmp::Eq for knotrel_cluster::SourceStatus
+experimental impl core::cmp::PartialEq for knotrel_cluster::SourceStatus
+experimental impl core::fmt::Debug for knotrel_cluster::SourceStatus
+experimental impl core::marker::Copy for knotrel_cluster::SourceStatus
+internal     impl core::marker::Freeze for knotrel_cluster::SourceStatus
+experimental impl core::marker::Send for knotrel_cluster::SourceStatus
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::SourceStatus
+experimental impl core::marker::Sync for knotrel_cluster::SourceStatus
+experimental impl core::marker::Unpin for knotrel_cluster::SourceStatus
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::SourceStatus
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::SourceStatus
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::SourceStatus
+experimental knotrel_cluster::TakeOver
+experimental knotrel_cluster::TakeOver::AlreadyOwner
+experimental knotrel_cluster::TakeOver::AlreadyOwner::epoch
+experimental knotrel_cluster::TakeOver::Ready
+experimental knotrel_cluster::TakeOver::Ready::0
+experimental knotrel_cluster::TakeOver::WaitingForRelease
+experimental knotrel_cluster::TakeOver::WaitingForRelease::epoch
+experimental knotrel_cluster::TakeOver::WaitingForRelease::holder
+experimental impl core::fmt::Debug for knotrel_cluster::TakeOver
+internal     impl core::marker::Freeze for knotrel_cluster::TakeOver
+experimental impl core::marker::Send for knotrel_cluster::TakeOver
+experimental impl core::marker::Sync for knotrel_cluster::TakeOver
+experimental impl core::marker::Unpin for knotrel_cluster::TakeOver
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::TakeOver
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TakeOver
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TakeOver
 experimental knotrel_cluster::TenantId
 experimental knotrel_cluster::TenantId::MAX_LEN
 experimental knotrel_cluster::TenantId::is_local_default
@@ -813,6 +985,26 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::W
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::WatchScope
 experimental knotrel_cluster::Watcher
 experimental knotrel_cluster::Watcher::next
+experimental knotrel_cluster::WriteGate
+experimental knotrel_cluster::WriteGate::Moving
+experimental knotrel_cluster::WriteGate::Moving::reads
+experimental knotrel_cluster::WriteGate::Moving::retry_after
+experimental knotrel_cluster::WriteGate::NotOwner
+experimental knotrel_cluster::WriteGate::Open
+experimental impl core::clone::Clone for knotrel_cluster::WriteGate
+internal     impl core::clone::TrivialClone for knotrel_cluster::WriteGate
+experimental impl core::cmp::Eq for knotrel_cluster::WriteGate
+experimental impl core::cmp::PartialEq for knotrel_cluster::WriteGate
+experimental impl core::fmt::Debug for knotrel_cluster::WriteGate
+experimental impl core::marker::Copy for knotrel_cluster::WriteGate
+internal     impl core::marker::Freeze for knotrel_cluster::WriteGate
+experimental impl core::marker::Send for knotrel_cluster::WriteGate
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::WriteGate
+experimental impl core::marker::Sync for knotrel_cluster::WriteGate
+experimental impl core::marker::Unpin for knotrel_cluster::WriteGate
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::WriteGate
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::WriteGate
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::WriteGate
 
 # knotrel-core
 stable       knotrel_core::BfsWorkspace
