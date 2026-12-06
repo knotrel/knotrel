@@ -1806,7 +1806,7 @@ identifier inside the backup directory and never accept a filesystem path.
 | `GET /v1/backups?graph_id=&limit=` | The tenant's complete backups, newest first (`limit` 1–1000, default 100; `truncated` when more match) |
 | `GET /v1/backups/{backup_id}` | One backup, from its manifest |
 | `POST /v1/backups/{backup_id}/restore` | 201: a new graph restored from the backup, optional body `{"keep_graph_id": true}` |
-| `POST /v1/graphs/{graph_id}/replace` | 200: the graph's content replaced with a backup of it, body `{"backup_id": "..."}` (durable graphs) |
+| `POST /v1/graphs/{graph_id}/replace` | 200: the graph's content replaced with a backup of it, body `{"backup_id": "..."}` (durable graphs; `external/snapshot` graphs new in 1.5) |
 
 **What a backup holds.** One graph at one position, in plain files under
 `<KNOTREL_BACKUP_DIR>/<backup_id>/` with a `MANIFEST` written and synced last:
@@ -1867,30 +1867,51 @@ creation keys, and a retry with the same key, backup and `keep_graph_id`
 answers 201 with the same graph.
 
 **Replace.** `POST /v1/graphs/{graph_id}/replace` with `{"backup_id": "..."}`
-puts a durable graph back to a backup of that same graph, in place
-(ADR 0021, decision 6). It keeps the `GraphId` and the record (name,
-metadata, engine); only the data is replaced.
+puts a graph back to a backup of that same graph, in place (ADR 0021,
+decision 6): a durable graph from a `durable` backup, and, new in 1.5, an
+`external/snapshot` graph from an `external_snapshot` backup. It keeps the
+`GraphId` and the record (name, metadata, engine); only the data is replaced.
 
-1. The backup is verified completely and staged while the graph keeps
-   serving. A backup of another graph or of a snapshot graph answers 409
+1. The graph is made resident (an unloaded `bounded` graph is loaded first)
+   and the restored graph's size, the backup's stored bytes, is reserved in
+   the memory budgets. A refusal (409 `memory_budget_exceeded` or
+   `graph_too_large`, 503 `memory_busy`) leaves the graph unchanged.
+2. The backup is verified completely and staged while the graph keeps
+   serving. A backup of another graph, or of another kind, answers 409
    `backup_unsupported`; a damaged one 422 `backup_corrupt`. Either way the
    graph is unchanged.
-2. One exclusive job publishes it. Writes admitted before it complete
-   first; later ones see the restored graph. The restored positions are
-   shifted past the graph's current position P: the graph is at state
-   version E + P + 1, so its state version only grows and no version a
-   client has seen is reused for different content. The idempotency window
-   is the one recorded at E.
-3. The staged files are swapped in atomically. A crash during the swap
-   leaves the previous files, which the next startup puts back. A checkpoint
-   being published answers 409 `snapshot_in_progress` (retry). A graph whose
-   files do not recover after the swap is failed until restart.
+3. One exclusive job publishes it. Writes admitted before it complete
+   first; later ones see the restored graph.
+4. The staged files are swapped in atomically. A crash during the swap
+   leaves complete files: the previous ones, which the next startup puts
+   back, or the restored ones. A checkpoint or snapshot being published
+   answers 409 `snapshot_in_progress` (retry). A swap that fails after
+   putting the previous files back leaves the graph unchanged (503
+   `unavailable`); after any other failure the graph is failed until
+   restart. A replace never leaves a graph ready with content it did not
+   have, an empty one included.
+
+**Durable graph.** The restored positions are shifted past the graph's
+current position P: the graph is at state version E + P + 1, so its state
+version only grows and no version a client has seen is reused for different
+content. The idempotency window is the one recorded at E.
+
+**`external/snapshot` graph** (new in 1.5). The graph holds the backup's
+snapshot and starts the next generation (`generation` plus one, or 409
+`generation_exhausted` with nothing changed) at the snapshot's source
+position, with `state_version` `"0"`, `applied_delivery_sequence` `0` and
+`restored_snapshot` set. It is `catching_up`, read as `stale` while no
+feeder lease covers it, and never ready before its feeder's barrier. The
+feeder session and lease are kept: events of the previous generation answer
+409 `stale_generation`, and the feeder resumes in the new generation after
+the reported `source_position`, or replaces the graph with an import. A
+later restart restores the same snapshot unless a newer one was taken.
 
 The response is the graph resource with the `restore` report. A backup or
 replace of the graph already running answers 409 `backup_in_progress`.
-Replacing an `external/snapshot` graph is not supported yet. Format versions
-are covered in [compatibility.md](compatibility.md#71-storage-format-versions):
-1.4 needs no format upgrade.
+Format versions are covered in
+[compatibility.md](compatibility.md#71-storage-format-versions): 1.4 needs
+no format upgrade.
 
 **No point-in-time recovery.** A backup restores to its end position only;
 writes acknowledged after it are lost.

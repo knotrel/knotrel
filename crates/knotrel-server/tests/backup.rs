@@ -991,21 +991,429 @@ async fn a_replace_refuses_another_graphs_backup_and_leaves_the_graph_unchanged(
 }
 
 #[tokio::test]
-async fn only_durable_graphs_are_replaced() {
+async fn a_replace_needs_a_backup_of_the_graphs_own_kind() {
     let dir = TempDir::new("replace-kind");
     let app = server(&dir);
-    let (_, _) = backed_up(&app, "orders-1").await;
-    let snapshot = post(&app, "/v1/graphs", Some(json!({"mode": "source_managed"})))
+    let (durable, _) = backed_up(&app, "orders-1").await;
+    let fed = SnapshotGraph::ready(&app, "compact-bfs").await;
+    fed.backup("snap-1").await;
+    for (id, backup) in [(&fed.id, "orders-1"), (&durable, "snap-1")] {
+        let reply = post(
+            &app,
+            &format!("/v1/graphs/{id}/replace"),
+            Some(json!({"backup_id": backup})),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
+        assert_eq!(reply.code(), "backup_unsupported");
+    }
+    // The backup of another snapshot graph.
+    let other = SnapshotGraph::ready(&app, "compact-bfs").await;
+    let mismatch = other.replace("snap-1").await;
+    assert_eq!(mismatch.status, StatusCode::CONFLICT, "{:?}", mismatch.body);
+    assert_eq!(mismatch.code(), "backup_unsupported");
+    fed.assert_unchanged().await;
+    assert_eq!(stats(&app, &durable).await["node_count"], 4);
+}
+
+/// The stats of graph `id` once its restore at startup has finished.
+async fn settled_stats(app: &Router, id: &str) -> Value {
+    for _ in 0..500 {
+        let reply = get(app, &format!("/v1/graphs/{id}/stats")).await;
+        if reply.status != StatusCode::SERVICE_UNAVAILABLE {
+            return reply.body;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("graph {id} is still restoring");
+}
+
+/// The engines of every graph-level test.
+const ENGINES: [&str; 4] = ["compact-bfs", "ett", "hdt", "cluster-forest"];
+
+/// The server instance, from the response headers of the default graph.
+async fn instance_id(app: &Router) -> String {
+    let request = Request::get("/v1/stats").body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    response.headers()["x-knotrel-instance-id"]
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// A created `external/snapshot` graph and its feeder (session `feeder-1`,
+/// epoch 1, source `source-1` at epoch `epoch-1`).
+struct SnapshotGraph<'a> {
+    app: &'a Router,
+    id: String,
+    instance: String,
+}
+
+impl<'a> SnapshotGraph<'a> {
+    /// A graph of `engine` imported at `pos-10` with nodes 1–3 and edge
+    /// 1–2, made ready by a barrier, then snapshotted.
+    async fn ready(app: &'a Router, engine: &str) -> Self {
+        let created = post(
+            app,
+            "/v1/graphs",
+            Some(json!({"mode": "source_managed", "engine": engine, "name": "edges"})),
+        )
+        .await;
+        assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+        let graph = Self {
+            app,
+            id: created.id(),
+            instance: instance_id(app).await,
+        };
+        let session = graph
+            .feed("session", json!({"lease_duration_ms": 60_000}))
+            .await;
+        assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+        let import = graph
+            .feed(
+                "import",
+                json!({"mode": "create_only", "source_id": "source-1",
+                       "source_epoch": "epoch-1", "source_position": "pos-10",
+                       "nodes": ["1", "2", "3"], "edges": [{"source": "1", "target": "2"}]}),
+            )
+            .await;
+        assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
+        let barrier = graph.barrier(1, 0, "pos-10").await;
+        assert_eq!(barrier.status, StatusCode::OK, "{:?}", barrier.body);
+        let snapshot = post(app, &format!("/v1/graphs/{}/snapshots", graph.id), None).await;
+        assert_eq!(snapshot.status, StatusCode::OK, "{:?}", snapshot.body);
+        graph
+    }
+
+    /// Posts `body` to feeder route `route`, with the session fields.
+    async fn feed(&self, route: &str, mut body: Value) -> Reply {
+        let fields = body.as_object_mut().unwrap();
+        fields.insert("instance_id".into(), json!(self.instance));
+        fields.insert("feeder_session_id".into(), json!("feeder-1"));
+        fields.insert("feeder_epoch".into(), json!(1));
+        if route != "session" {
+            fields.insert("graph_id".into(), json!(self.id));
+        }
+        send(
+            self.app,
+            "POST",
+            &format!("/v1/graphs/{}/feeder/{route}", self.id),
+            &[("x-knotrel-instance-id", self.instance.as_str())],
+            Some(body),
+        )
         .await
-        .id();
-    let reply = post(
+    }
+
+    async fn barrier(&self, generation: u64, sequence: u64, position: &str) -> Reply {
+        self.feed(
+            "barrier",
+            json!({"generation": generation, "barrier_delivery_sequence": sequence,
+                   "barrier_source_position": position}),
+        )
+        .await
+    }
+
+    /// Event 1 of `generation`: link 2–3 at `pos-11`.
+    async fn link_2_3(&self, generation: u64) -> Reply {
+        self.feed(
+            "events",
+            json!({"generation": generation, "source_id": "source-1", "source_epoch": "epoch-1",
+                   "events": [{"event_id": format!("e-{generation}"), "delivery_sequence": 1,
+                               "prev_delivery_sequence": 0, "source_position": "pos-11",
+                               "prev_source_position": "pos-10", "op": "link",
+                               "source": "2", "target": "3"}]}),
+        )
+        .await
+    }
+
+    async fn backup(&self, backup_id: &str) {
+        let backup = post(
+            self.app,
+            &format!("/v1/graphs/{}/backups", self.id),
+            Some(json!({ "backup_id": backup_id })),
+        )
+        .await;
+        assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+        assert_eq!(backup.body["kind"], "external_snapshot");
+    }
+
+    async fn replace(&self, backup_id: &str) -> Reply {
+        post(
+            self.app,
+            &format!("/v1/graphs/{}/replace", self.id),
+            Some(json!({ "backup_id": backup_id })),
+        )
+        .await
+    }
+
+    async fn stats(&self) -> Value {
+        stats(self.app, &self.id).await
+    }
+
+    /// Still generation 1 after the import, ready, with nodes 1–3 and edge
+    /// 1–2, and no staged replace left.
+    async fn assert_unchanged(&self) {
+        let stats = self.stats().await;
+        assert_eq!(stats["generation"], 1, "{stats:?}");
+        assert_eq!(stats["sync_status"], "ready", "{stats:?}");
+        assert_eq!(
+            (stats["node_count"].clone(), stats["edge_count"].clone()),
+            (json!(3), json!(1)),
+            "{stats:?}"
+        );
+        assert_eq!(stats["source_position"], "pos-10", "{stats:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_external_snapshot_graph_is_replaced_in_place_and_waits_for_its_barrier() {
+    for engine in ENGINES {
+        let dir = TempDir::new(&format!("replace-snapshot-{engine}"));
+        let app = server(&dir);
+        let graph = SnapshotGraph::ready(&app, engine).await;
+        graph.backup("snap").await;
+        // After the backup: edge 2–3 at pos-11.
+        let linked = graph.link_2_3(1).await;
+        assert_eq!(linked.status, StatusCode::OK, "{engine}: {:?}", linked.body);
+        let before = graph.stats().await;
+        assert_eq!(before["edge_count"], 2, "{engine}");
+        assert_eq!(before["source_position"], "pos-11", "{engine}");
+
+        let replaced = graph.replace("snap").await;
+        assert_eq!(
+            replaced.status,
+            StatusCode::OK,
+            "{engine}: {:?}",
+            replaced.body
+        );
+        assert_eq!(replaced.body["id"], graph.id.as_str());
+        assert_eq!(replaced.body["name"], "edges");
+        assert_eq!(replaced.body["engine"], engine);
+        assert_eq!(replaced.body["persistence"], "snapshot");
+        assert_eq!(replaced.body["restore"]["backup_id"], "snap");
+        assert_eq!(replaced.body["restore"]["records_replayed"], 0);
+
+        // The backup's content and source position, in the next generation,
+        // catching up: never ready before the feeder's barrier.
+        let after = graph.stats().await;
+        assert_eq!(
+            (after["node_count"].clone(), after["edge_count"].clone()),
+            (json!(3), json!(1)),
+            "{engine}: {after:?}"
+        );
+        assert_eq!(after["generation"], 2, "{engine}: {after:?}");
+        assert_eq!(after["source_position"], "pos-10", "{engine}: {after:?}");
+        assert_eq!(after["state_version"], "0", "{engine}: {after:?}");
+        assert_eq!(after["applied_delivery_sequence"], 0, "{engine}: {after:?}");
+        assert_eq!(after["sync_status"], "catching_up", "{engine}: {after:?}");
+        assert!(
+            after["restored_snapshot"].is_object(),
+            "{engine}: {after:?}"
+        );
+        assert!(!connected(&app, &graph.id, "2", "3").await, "{engine}");
+        assert!(
+            !dir.data()
+                .join("graphs")
+                .join(format!("{}.replace", graph.id))
+                .exists()
+        );
+        assert!(
+            !dir.data()
+                .join("graphs")
+                .join(format!("{}.replaced", graph.id))
+                .exists()
+        );
+
+        // The feeder keeps its session: its old generation is stale, and it
+        // resumes from the reported position.
+        let stale = graph.link_2_3(1).await;
+        assert_eq!(
+            stale.status,
+            StatusCode::CONFLICT,
+            "{engine}: {:?}",
+            stale.body
+        );
+        assert_eq!(stale.code(), "stale_generation", "{engine}");
+        let barrier = graph.barrier(2, 0, "pos-10").await;
+        assert_eq!(
+            barrier.status,
+            StatusCode::OK,
+            "{engine}: {:?}",
+            barrier.body
+        );
+        assert_eq!(graph.stats().await["sync_status"], "ready", "{engine}");
+        let resumed = graph.link_2_3(2).await;
+        assert_eq!(
+            resumed.status,
+            StatusCode::OK,
+            "{engine}: {:?}",
+            resumed.body
+        );
+        assert!(connected(&app, &graph.id, "2", "3").await, "{engine}");
+
+        // After a restart the graph restores the backup's snapshot, its
+        // newest, and catches up again.
+        let id = graph.id.clone();
+        drop(graph);
+        drop(app);
+        let app = server(&dir);
+        let restarted = settled_stats(&app, &id).await;
+        assert_eq!(restarted["edge_count"], 1, "{engine}: {restarted:?}");
+        assert_eq!(
+            restarted["source_position"], "pos-10",
+            "{engine}: {restarted:?}"
+        );
+        assert_eq!(restarted["sync_status"], "stale", "{engine}: {restarted:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_snapshot_replace_leaves_the_graph_unchanged() {
+    let dir = TempDir::new("replace-snapshot-refused");
+    let app = server(&dir);
+    let graph = SnapshotGraph::ready(&app, "ett").await;
+    graph.backup("snap").await;
+    let missing = graph.replace("nope").await;
+    assert_eq!(missing.status, StatusCode::NOT_FOUND);
+    // A damaged backup is refused before the graph is touched.
+    // The snapshot is the set's `checkpoint` file.
+    let snapshot = dir.backups().join("snap").join("checkpoint");
+    let mut bytes = std::fs::read(&snapshot).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&snapshot, bytes).unwrap();
+    let corrupt = graph.replace("snap").await;
+    assert_eq!(
+        corrupt.status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        corrupt.body
+    );
+    assert_eq!(corrupt.code(), "backup_corrupt");
+    graph.assert_unchanged().await;
+    assert!(
+        !dir.data()
+            .join("graphs")
+            .join(format!("{}.replace", graph.id))
+            .exists()
+    );
+    // The feeder carries on in its generation.
+    let linked = graph.link_2_3(1).await;
+    assert_eq!(linked.status, StatusCode::OK, "{:?}", linked.body);
+}
+
+#[tokio::test]
+async fn a_snapshot_replace_over_the_memory_budget_leaves_the_graph_unchanged() {
+    let dir = TempDir::new("replace-snapshot-memory");
+    let app = server(&dir);
+    let id = {
+        let graph = SnapshotGraph::ready(&app, "compact-bfs").await;
+        graph.backup("snap").await;
+        graph.id.clone()
+    };
+    drop(app);
+    quiet();
+    let app = router_with_config(
+        ServerConfig::default()
+            .with_memory_budget(512)
+            .unwrap()
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap(),
+    );
+    let before = settled_stats(&app, &id).await;
+    assert_eq!(before["edge_count"], 1, "{before:?}");
+    let refused = post(
         &app,
-        &format!("/v1/graphs/{snapshot}/replace"),
-        Some(json!({"backup_id": "orders-1"})),
+        &format!("/v1/graphs/{id}/replace"),
+        Some(json!({"backup_id": "snap"})),
     )
     .await;
-    assert_eq!(reply.status, StatusCode::CONFLICT, "{:?}", reply.body);
-    assert_eq!(reply.code(), "backup_unsupported");
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+    assert_eq!(refused.code(), "memory_budget_exceeded");
+    let after = stats(&app, &id).await;
+    assert_eq!(after["generation"], before["generation"]);
+    assert_eq!(after["edge_count"], 1);
+    assert!(
+        !dir.data()
+            .join("graphs")
+            .join(format!("{id}.replace"))
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn an_unloaded_snapshot_graph_is_loaded_then_replaced_within_its_budget() {
+    let dir = TempDir::new("replace-snapshot-bounded");
+    let config = || {
+        ServerConfig::default()
+            .with_memory_budget(64 << 20)
+            .unwrap()
+            .with_data_dir(dir.data())
+            .unwrap()
+            .with_backup_dir(dir.backups())
+            .unwrap()
+    };
+    quiet();
+    let app = router_with_config(config());
+    let created = post(
+        &app,
+        "/v1/graphs",
+        Some(json!({"mode": "source_managed", "residency": "bounded"})),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let graph = SnapshotGraph {
+        app: &app,
+        id: created.id(),
+        instance: instance_id(&app).await,
+    };
+    let session = graph
+        .feed("session", json!({"lease_duration_ms": 60_000}))
+        .await;
+    assert_eq!(session.status, StatusCode::OK, "{:?}", session.body);
+    let import = graph
+        .feed(
+            "import",
+            json!({"mode": "create_only", "source_id": "source-1", "source_epoch": "epoch-1",
+                   "source_position": "pos-10", "nodes": ["1", "2"],
+                   "edges": [{"source": "1", "target": "2"}]}),
+        )
+        .await;
+    assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
+    let snapshot = post(&app, &format!("/v1/graphs/{}/snapshots", graph.id), None).await;
+    assert_eq!(snapshot.status, StatusCode::OK, "{:?}", snapshot.body);
+    graph.backup("snap").await;
+    let id = graph.id.clone();
+    drop(graph);
+    drop(app);
+    // After a restart the `bounded` graph is registered unloaded.
+    let app = router_with_config(config());
+    let resource = get(&app, &format!("/v1/graphs/{id}")).await;
+    assert_eq!(
+        resource.body["residency_state"], "unloaded",
+        "{:?}",
+        resource.body
+    );
+    let replaced = post(
+        &app,
+        &format!("/v1/graphs/{id}/replace"),
+        Some(json!({"backup_id": "snap"})),
+    )
+    .await;
+    assert_eq!(replaced.status, StatusCode::OK, "{:?}", replaced.body);
+    assert_eq!(
+        replaced.body["residency_state"], "resident",
+        "{:?}",
+        replaced.body
+    );
+    let after = stats(&app, &id).await;
+    assert_eq!(after["edge_count"], 1, "{after:?}");
+    assert_eq!(after["source_position"], "pos-10", "{after:?}");
+    // Loaded as generation 1, replaced as generation 2.
+    assert_eq!(after["generation"], 2, "{after:?}");
+    assert_eq!(get(&app, "/v1/stats").await.status, StatusCode::OK);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

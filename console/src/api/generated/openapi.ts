@@ -1208,26 +1208,43 @@ export interface paths {
     get?: never;
     put?: never;
     /**
-     * Replace a durable graph's content with a backup of it
-     * @description Experimental, new in 1.4 (ADR 0021, decision 6). Needs `KNOTREL_DATA_DIR` and
-     *     `KNOTREL_BACKUP_DIR`. Replaces the content of catalogued durable (`knotrel/wal`) graph
-     *     `graph_id` with a durable backup of that same graph, keeping its `GraphId` and record:
+     * Replace a graph's content with a backup of it, in place
+     * @description Experimental, new in 1.4 (ADR 0021, decision 6); `external/snapshot` graphs new in 1.5.
+     *     Needs `KNOTREL_DATA_DIR` and `KNOTREL_BACKUP_DIR`. Replaces the content of catalogued
+     *     graph `graph_id` with a backup of that same graph and of its kind, keeping its `GraphId`
+     *     and record (name, metadata, engine): a durable (`knotrel/wal`) graph from a `durable`
+     *     backup, an `external/snapshot` graph from an `external_snapshot` backup.
      *
-     *     1. The backup is verified completely and staged while the graph keeps serving. A
+     *     1. The graph is made resident (an unloaded `bounded` graph is loaded) and the restored
+     *        graph's size is reserved in the memory budgets; a refusal (409
+     *        `memory_budget_exceeded` or `graph_too_large`, 503 `memory_busy`) changes nothing.
+     *     2. The backup is verified completely and staged while the graph keeps serving. A
      *        corrupt or incompatible backup answers 422 `backup_corrupt` or 409 and changes
      *        nothing.
-     *     2. One exclusive job publishes it: writes admitted before it complete first, later
-     *        ones see the restored graph. The restored positions follow the graph's current
-     *        one, so the graph's state version only grows and no version a client has seen is
-     *        reused for different content.
-     *     3. Any refusal or failure before the files are swapped leaves the graph unchanged and
-     *        serving. The swap is atomic: a crash during it leaves the previous files, restored
-     *        at the next startup.
+     *     3. One exclusive job publishes it: writes admitted before it complete first, later
+     *        ones see the restored graph.
+     *     4. Any refusal or failure before the files are swapped, or a swap that put the previous
+     *        files back, leaves the graph unchanged and serving. The swap is atomic: a crash
+     *        during it leaves complete files, the previous ones restored at the next startup.
+     *        After any other failure the graph is failed until restart; it is never left ready
+     *        with other content, an empty one included.
      *
-     *     The restored graph holds exactly the backup's content at its end position E, with the
-     *     idempotency window recorded at E, at state version E plus the graph's position before
-     *     the replace plus one. Replacing an `external/snapshot` graph is not supported yet (409
-     *     `backup_unsupported`). At most one backup or replace of a graph runs at a time.
+     *     **Durable graph.** The restored positions follow the graph's current one, so the
+     *     graph's state version only grows and no version a client has seen is reused for
+     *     different content. The restored graph holds exactly the backup's content at its end
+     *     position E, with the idempotency window recorded at E, at state version E plus the
+     *     graph's position before the replace plus one.
+     *
+     *     **`external/snapshot` graph.** The restored graph holds the backup's snapshot and
+     *     starts the next generation (the previous `generation` plus one) at the snapshot's
+     *     source position, with `state_version` `"0"`, `applied_delivery_sequence` `0` and
+     *     `restored_snapshot` set. It is `catching_up` (read as `stale` without a feeder lease)
+     *     and never ready before its feeder's barrier. The feeder session and lease are kept: an
+     *     event of the previous generation answers 409 `stale_generation`, and the feeder resumes
+     *     after the reported `source_position` in the new generation, or replaces the graph with
+     *     an import. A snapshot of the graph being published answers 409 `snapshot_in_progress`.
+     *
+     *     At most one backup or replace of a graph runs at a time.
      */
     post: operations['replace_graph'];
     delete?: never;
@@ -5556,9 +5573,13 @@ export interface operations {
       };
       /**
        * @description `backups_disabled`, `backup_in_progress` (a backup or replace of this graph is
-       *     running), `backup_incomplete`, `backup_unsupported` (the backup is of another graph,
-       *     or the graph or backup is not durable), `backup_unsupported_version`,
-       *     `snapshot_in_progress` (a checkpoint of this graph is being published; retry).
+       *     running), `backup_incomplete`, `backup_unsupported` (the backup is of another graph
+       *     or of another kind, or the graph is neither durable nor `external/snapshot`),
+       *     `backup_unsupported_version`, `snapshot_in_progress` (a checkpoint or snapshot of
+       *     this graph is being published; retry), `generation_exhausted` (an
+       *     `external/snapshot` graph whose generation counter cannot advance),
+       *     `memory_budget_exceeded` or `graph_too_large` (the restored graph does not fit in
+       *     its graph, tenant or global budget). The graph is unchanged.
        */
       409: {
         headers: {
@@ -5568,7 +5589,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description `backup_corrupt` (a file is missing, truncated, altered or undecodable, or the records do not replay; the graph is unchanged), `invalid_request` (the body is not `{"backup_id": ...}`). */
+      /** @description `backup_corrupt` (a file is missing, truncated, altered or undecodable, the records do not replay, or the snapshot has no source position to resume from; the graph is unchanged), `invalid_request` (the body is not `{"backup_id": ...}`). */
       422: {
         headers: {
           [name: string]: unknown;
@@ -5578,7 +5599,7 @@ export interface operations {
         };
       };
       429: components['responses']['RateLimited'];
-      /** @description `unavailable` (the graph is loading or failed, or staging or the swap failed; the graph is unchanged unless it did not recover, then it is failed until restart), draining (`shutting_down`) or `request_timeout` (a started replace may still complete). */
+      /** @description `unavailable` (the graph is loading or failed, or staging or the swap failed; the graph is unchanged unless it did not recover, then it is failed until restart), `memory_busy` (no room in the global budget now; with `Retry-After`), `graph_load_failed` (an unloaded graph could not be loaded; unchanged), draining (`shutting_down`) or `request_timeout` (a started replace may still complete). */
       503: {
         headers: {
           [name: string]: unknown;
