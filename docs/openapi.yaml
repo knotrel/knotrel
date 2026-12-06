@@ -4390,8 +4390,9 @@ components:
           pattern: '^[0-9]+$'
           description: >-
             Experimental, new in 1.4. The graph's accounted bytes (decimal string): its engine's
-            report, inspection index estimate, the fixed 64 KiB and reservations in progress; `0`
-            settled while unloaded. Not RSS. Only with `KNOTREL_MEMORY_BUDGET`.
+            report, inspection index estimate, its deduplication and idempotency windows (by what
+            they hold, new in 1.5), the fixed 64 KiB and reservations in progress; `0` settled while
+            unloaded. Not RSS. Only with `KNOTREL_MEMORY_BUDGET`.
     GraphCreateRequest:
       type: object
       additionalProperties: false

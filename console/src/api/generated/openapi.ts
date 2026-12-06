@@ -1417,7 +1417,7 @@ export interface components {
        * @enum {string}
        */
       residency_state: 'resident' | 'unloading' | 'unloaded' | 'loading';
-      /** @description Experimental, new in 1.4. The graph's accounted bytes (decimal string): its engine's report, inspection index estimate, the fixed 64 KiB and reservations in progress; `0` settled while unloaded. Not RSS. Only with `KNOTREL_MEMORY_BUDGET`. */
+      /** @description Experimental, new in 1.4. The graph's accounted bytes (decimal string): its engine's report, inspection index estimate, its deduplication and idempotency windows (by what they hold, new in 1.5), the fixed 64 KiB and reservations in progress; `0` settled while unloaded. Not RSS. Only with `KNOTREL_MEMORY_BUDGET`. */
       accounted_bytes?: string;
     };
     /** @description A JSON object (an array, `null` or a scalar is 422 `invalid_request`); every member is optional, so `{}` takes every default. Server-generated fields cannot be set. */

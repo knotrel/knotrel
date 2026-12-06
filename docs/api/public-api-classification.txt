@@ -1390,6 +1390,7 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::D
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DedupLookup<'a>
 experimental knotrel_runtime::DedupLookup::InWindow::0
 experimental knotrel_runtime::DedupWindow
+experimental knotrel_runtime::DedupWindow::allocated_bytes
 experimental knotrel_runtime::DedupWindow::capacity
 experimental knotrel_runtime::DedupWindow::check_sequence
 experimental knotrel_runtime::DedupWindow::contains_event_id
@@ -1397,6 +1398,7 @@ experimental knotrel_runtime::DedupWindow::is_empty
 experimental knotrel_runtime::DedupWindow::len
 experimental knotrel_runtime::DedupWindow::new
 experimental knotrel_runtime::DedupWindow::record
+experimental knotrel_runtime::DedupWindow::record_bound
 experimental knotrel_runtime::DedupWindow::reset
 experimental impl core::fmt::Debug for knotrel_runtime::DedupWindow
 internal     impl core::marker::Freeze for knotrel_runtime::DedupWindow
@@ -4423,9 +4425,11 @@ experimental knotrel_storage::wal::IdempotencyStamp
 experimental knotrel_storage::wal::IdempotencyStamp::key
 experimental knotrel_storage::wal::IdempotencyStamp::request_digest
 experimental knotrel_storage::wal::IdempotencyWindow
+experimental knotrel_storage::wal::IdempotencyWindow::allocated_bytes
 experimental knotrel_storage::wal::IdempotencyWindow::capacity
 experimental knotrel_storage::wal::IdempotencyWindow::get
 experimental knotrel_storage::wal::IdempotencyWindow::insert
+experimental knotrel_storage::wal::IdempotencyWindow::insert_bound
 experimental knotrel_storage::wal::IdempotencyWindow::is_empty
 experimental knotrel_storage::wal::IdempotencyWindow::iter
 experimental knotrel_storage::wal::IdempotencyWindow::len
