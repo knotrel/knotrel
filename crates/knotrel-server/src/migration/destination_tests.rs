@@ -1,0 +1,445 @@
+//! The destination of a move, between cluster nodes of one process on the
+//! in-memory control plane, over local sockets.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use knotrel_cluster::BoxFuture;
+use knotrel_cluster::{
+    ClusterNodeId, ControlPlane, CutoverBound, GraphId, MemoryControlPlane, SourceMove,
+    SourceStatus,
+};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::*;
+use crate::migration::test_support::*;
+use crate::migration::transfer::PeerError;
+
+/// Sends a keyed link operation: its status and body.
+async fn keyed_link(node: &Node, id: &str, key: &str, source: u64) -> (StatusCode, Value) {
+    let body =
+        json!({"op": "link", "source": source.to_string(), "target": (source + 1).to_string()});
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/graphs/{id}/operations"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn graphs(node: &Node) -> Graphs {
+    Graphs::new(&node.config)
+}
+
+/// The data directory's root of `node`.
+fn root(node: &Node) -> std::path::PathBuf {
+    node.config
+        .persistence()
+        .unwrap()
+        .catalog()
+        .layout()
+        .root()
+        .to_owned()
+}
+
+fn graph(id: &str) -> GraphId {
+    GraphId::new(id).unwrap()
+}
+
+#[tokio::test]
+async fn a_durable_graph_moves_here_with_its_cursor_and_keys() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let (status, body) = keyed_link(&n0, &id, "k1", 10).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let moved = migrate(&n1.service, &graphs(&n1), &id).await.unwrap();
+    assert_eq!(moved.epoch, Epoch::new(2));
+    assert_eq!(moved.position, CommitPosition::new(2));
+
+    // The new owner serves the graph, its content and its idempotency keys.
+    let query = json!({"op": "connected", "source": "10", "target": "11"});
+    let (status, body) = post_json(&n1.app, &format!("/v1/graphs/{id}/operations"), query).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = keyed_link(&n1, &id, "k1", 99).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(body["code"], "idempotency_key_reused");
+    link(&n1, &id, 20).await;
+    // The source sends clients to it.
+    assert_eq!(
+        try_link(&n0, &id, 30).await.0,
+        StatusCode::MISDIRECTED_REQUEST
+    );
+    // The record is cleared, the catalog names this node, the copy is gone.
+    assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+    let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+    assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap());
+    assert_eq!(entry.epoch, Epoch::new(2));
+    assert!(!copy_dir(&root(&n1), &id).exists());
+}
+
+#[tokio::test]
+async fn a_bounded_graph_moves_and_stays_bounded() {
+    let plane = MemoryControlPlane::new();
+    let budget = || -> Option<Box<dyn FnOnce(crate::ServerConfig) -> crate::ServerConfig>> {
+        Some(Box::new(|config: crate::ServerConfig| {
+            config.with_memory_budget(1 << 30).unwrap()
+        }))
+    };
+    let n0 = node_built(
+        &plane,
+        "n0",
+        Build {
+            server: budget(),
+            listening: true,
+            ..Build::default()
+        },
+    )
+    .await;
+    let n1 = node_built(
+        &plane,
+        "n1",
+        Build {
+            server: budget(),
+            ..Build::default()
+        },
+    )
+    .await;
+    let id = create(&n0, json!({"mode": "durable", "residency": "bounded"})).await;
+    link(&n0, &id, 0).await;
+    migrate(&n1.service, &graphs(&n1), &id).await.unwrap();
+    link(&n1, &id, 10).await;
+}
+
+#[tokio::test]
+async fn a_move_that_cannot_start_changes_nothing() {
+    let refused = |result: Result<Moved, MoveError>| matches!(result, Err(MoveError::Refused(_)));
+    let config = crate::ServerConfig::default();
+    let standalone = Service::with_config(
+        crate::empty_graph(&config),
+        config.max_pending_jobs(),
+        crate::Lifecycle::ready(),
+        &config,
+    );
+    assert!(refused(
+        migrate(&standalone, &Graphs::new(&config), "g_1").await
+    ));
+
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let durable = create(&n0, json!({"mode": "durable"})).await;
+    let memory = create(&n0, json!({})).await;
+    let unknown = "g_01234567-89ab-4def-8123-456789abcdef";
+    assert!(refused(migrate(&n1.service, &graphs(&n1), "default").await));
+    let error = migrate(&n1.service, &graphs(&n1), unknown)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("no such graph"), "{error}");
+    assert!(refused(migrate(&n0.service, &graphs(&n0), &durable).await));
+    assert!(refused(migrate(&n1.service, &graphs(&n1), &memory).await));
+    // Without the control plane nothing starts.
+    n1.client.set_reachable(false);
+    let error = migrate(&n1.service, &graphs(&n1), &durable)
+        .await
+        .unwrap_err();
+    n1.client.set_reachable(true);
+    assert!(matches!(error, MoveError::ControlPlane(_)), "{error}");
+    // Once the owner's lease expired, it is no longer registered.
+    plane.advance(Duration::from_secs(3600));
+    let error = migrate(&n1.service, &graphs(&n1), &durable)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("not registered"), "{error}");
+    assert!(
+        n1.client
+            .migration(graph(&durable))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_move_the_source_cannot_cut_over_in_time_is_aborted() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node_built(
+        &plane,
+        "n0",
+        Build {
+            settings: Some(Box::new(|settings: crate::ClusterSettings| {
+                settings
+                    .with_cutover_timeout(Duration::from_millis(200))
+                    .unwrap()
+            })),
+            listening: true,
+            ..Build::default()
+        },
+    )
+    .await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let ticket = n0.cluster().gates().admit(&id, n0.cluster().now()).unwrap();
+    let error = migrate(&n1.service, &graphs(&n1), &id).await.unwrap_err();
+    assert!(matches!(error, MoveError::Ended), "{error}");
+    drop(ticket);
+    assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+    assert!(!copy_dir(&root(&n1), &id).exists());
+    eventually(async || try_link(&n0, &id, 0).await.0 == StatusCode::OK).await;
+}
+
+#[tokio::test]
+async fn an_unreachable_source_aborts_the_move() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let error = migrate(&n1.service, &graphs(&n1), &id).await.unwrap_err();
+    assert!(matches!(error, MoveError::Copy(_)), "{error}");
+    assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+    assert!(!copy_dir(&root(&n1), &id).exists());
+}
+
+/// A transport that reports a gap for the first `gaps` record requests.
+struct Gaps {
+    inner: HttpPeer,
+    gaps: AtomicUsize,
+}
+
+impl TransferPeer for Gaps {
+    fn open(&self) -> BoxFuture<'_, Result<CommitPosition, PeerError>> {
+        self.inner.open()
+    }
+
+    fn checkpoint(&self) -> BoxFuture<'_, Result<Vec<u8>, PeerError>> {
+        self.inner.checkpoint()
+    }
+
+    fn records(
+        &self,
+        after: CommitPosition,
+        up_to: Option<CommitPosition>,
+        max_bytes: u64,
+    ) -> BoxFuture<'_, Result<Vec<u8>, PeerError>> {
+        let gap = self
+            .gaps
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if gap {
+            return Box::pin(std::future::ready(Err(PeerError::Gap)));
+        }
+        self.inner.records(after, up_to, max_bytes)
+    }
+}
+
+/// The move of `id` from n0 to n1, as [`migrate`] prepares it.
+async fn prepared<'a>(n1: &'a Node, graphs: &'a Graphs, id: &str, root: &'a Path) -> Move<'a> {
+    let cluster = n1.cluster();
+    let entry = cluster.entry(graph(id)).await.unwrap().unwrap().value;
+    Move {
+        service: &n1.service,
+        graphs,
+        cluster,
+        id: crate::graphs::graph_id(id).unwrap(),
+        tenant: crate::cluster::runtime_tenant(&entry.tenant),
+        record: crate::cluster::decode_record(&entry.record).unwrap(),
+        root,
+        rounds: 2,
+    }
+}
+
+/// The internal URL n0 registered.
+async fn internal_url(n1: &Node) -> String {
+    let n0 = ClusterNodeId::new("n0").unwrap();
+    n1.client
+        .node(n0)
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .internal_url
+}
+
+#[tokio::test]
+async fn a_gap_starts_the_copy_over_a_few_times() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (graphs(&n1), root(&n1));
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let this = prepared(&n1, &graphs, &id, &root).await;
+    let (mv, request) = begin(&n1, &id).await;
+    let url = internal_url(&n1).await;
+    let peer = |gaps| {
+        Arc::new(Gaps {
+            inner: HttpPeer::new(&url, request.clone()).unwrap(),
+            gaps: AtomicUsize::new(gaps),
+        }) as Arc<dyn TransferPeer>
+    };
+    let copy = this.catch_up(&mv, peer(1)).await.unwrap();
+    copy.delete().await.unwrap();
+    let error = this.catch_up(&mv, peer(COPY_ATTEMPTS)).await.unwrap_err();
+    assert!(
+        matches!(error, MoveError::Copy(ref copy) if copy.is_gap()),
+        "{error}"
+    );
+}
+
+/// Records P = `position` for the move of `id` on its source n0, by hand.
+async fn cut_over_by_hand(n0: &Node, dest: &DestinationMove, position: u64) -> SourceMove {
+    let n0_id = ClusterNodeId::new("n0").unwrap();
+    let now = n0.cluster().now();
+    let mut source =
+        SourceMove::suspend(dest.record().clone(), &n0_id, CutoverBound::default(), now).unwrap();
+    source
+        .enter_cutover(&n0.client, CutoverPosition(position), now)
+        .await
+        .unwrap();
+    source
+}
+
+#[tokio::test]
+async fn an_unsettled_move_is_left_as_it_is() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (graphs(&n1), root(&n1));
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let this = prepared(&n1, &graphs, &id, &root).await;
+    let (mut dest, request) = begin(&n1, &id).await;
+    // The source does not answer: a recorded P is read from the record.
+    let silent = HttpPeer::new(&internal_url(&n1).await, request).unwrap();
+    n1.client.set_reachable(false);
+    assert!(matches!(
+        this.cut_over(&mut dest, &silent).await,
+        Err(MoveError::Unsettled)
+    ));
+    n1.client.set_reachable(true);
+    let _source = cut_over_by_hand(&n0, &dest, 0).await;
+    let position = this.cut_over(&mut dest, &silent).await.unwrap();
+    assert_eq!(position, CutoverPosition(0));
+    // Neither a commit nor an abort is known.
+    n1.client.set_reachable(false);
+    assert!(matches!(
+        this.commit(&mut dest, position).await,
+        Err(MoveError::Unsettled)
+    ));
+    assert!(matches!(
+        this.give_up(&mut dest, MoveError::Ended).await,
+        MoveError::Unsettled
+    ));
+    assert!(matches!(
+        this.give_up(&mut dest, MoveError::Unsettled).await,
+        MoveError::Unsettled
+    ));
+    n1.client.set_reachable(true);
+    // Aborted meanwhile by another node: the commit reports it.
+    let revision = n1
+        .client
+        .migration(graph(&id))
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    n0.client
+        .abort_migration(graph(&id), revision)
+        .await
+        .unwrap();
+    assert!(matches!(
+        this.commit(&mut dest, position).await,
+        Err(MoveError::Ended)
+    ));
+    // A committed move whose copy is missing cannot be installed.
+    let error = this.install().await.unwrap_err();
+    assert!(matches!(error, MoveError::Install(_)), "{error}");
+}
+
+#[tokio::test]
+async fn the_destination_claims_once_the_source_released() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (graphs(&n1), root(&n1));
+    let n1_id = ClusterNodeId::new("n1").unwrap();
+    for deleted in [false, true] {
+        let id = create(&n0, json!({"mode": "durable"})).await;
+        let this = prepared(&n1, &graphs, &id, &root).await;
+        let (mut dest, _) = begin(&n1, &id).await;
+        let mut source = cut_over_by_hand(&n0, &dest, 0).await;
+        dest.observe(&n1.client).await.unwrap();
+        dest.commit(&n1.client, CutoverPosition(0)).await.unwrap();
+        // The source still holds its claim.
+        assert_eq!(
+            n1.cluster()
+                .take_over(&this.tenant, &mut dest)
+                .await
+                .unwrap(),
+            None
+        );
+        let now = n0.cluster().now();
+        assert_eq!(
+            source.reconcile(&n0.client, now).await.unwrap(),
+            SourceStatus::HandedOver
+        );
+        source.release(&n0.client).await.unwrap();
+        if deleted {
+            // The graph is being deleted: it went elsewhere.
+            let entry = n0.client.graph(graph(&id)).await.unwrap().unwrap();
+            n0.client
+                .mark_deleting(graph(&id), entry.revision)
+                .await
+                .unwrap();
+            assert!(matches!(this.claim(&mut dest).await, Err(MoveError::Ended)));
+            continue;
+        }
+        // A failed claim is retried.
+        n1.client.set_reachable(false);
+        let (claimed, ()) = tokio::join!(this.claim(&mut dest), async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            n1.client.set_reachable(true);
+        });
+        assert_eq!(claimed.unwrap(), Epoch::new(2));
+        // A claim whose answer was lost is found again.
+        let mut again = DestinationMove::recover(&n1.client, graph(&id), &n1_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            n1.cluster()
+                .take_over(&this.tenant, &mut again)
+                .await
+                .unwrap(),
+            Some(Epoch::new(2))
+        );
+    }
+}
+
+#[test]
+fn move_errors_explain_themselves() {
+    for error in [
+        MoveError::Refused("why".into()),
+        MoveError::ControlPlane(ControlPlaneError::Unavailable("down".into())),
+        MoveError::Copy(CopyError::Stopped),
+        MoveError::Ended,
+        MoveError::Unsettled,
+        MoveError::Install("disk".into()),
+    ] {
+        assert!(!error.to_string().is_empty());
+    }
+}
