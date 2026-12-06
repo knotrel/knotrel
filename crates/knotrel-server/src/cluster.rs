@@ -16,11 +16,12 @@
 //!   is [`Ownership::Owned`] only while this node holds its claim and the
 //!   lease deadline has not passed. The answer comes from memory, under a
 //!   short mutex, as the runtime requires.
-//! - **Creation.** A graph created through this node is placed on it
-//!   ([`ClusterNode::place`]): its catalog entry is created naming this
-//!   node, the node claims it at epoch 1, creates it locally and activates
-//!   the entry ([ADR 0030] decisions 1 and 2, without placement on another
-//!   node, which is planned).
+//! - **Creation.** The node that receives a creation chooses its owner
+//!   from the capacities the nodes advertise, itself first when it has room
+//!   ([`placement`]). It creates the catalog entry naming the owner, with a
+//!   capacity reservation on it; the owner claims the graph at epoch 1,
+//!   creates it locally and activates the entry, and the receiving node
+//!   answers once it sees the activation ([ADR 0030] decisions 1 and 2).
 //! - **Routing.** [`ClusterNode::locate`] reads a graph's catalog entry and
 //!   its owner's registration, so the HTTP layer can answer a request for a
 //!   graph this node does not serve ([ADR 0027]).
@@ -56,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use knotrel_cluster::{
     CatalogEntry, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch,
-    GraphState as CatalogState, LeaseId, LeaseTtl, MigrationState, NodeRegistration, TenantId,
+    GraphState as CatalogState, LeaseId, LeaseTtl, MigrationState, TenantId,
 };
 use knotrel_runtime::{
     LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Runtime, SystemClock,
@@ -69,6 +70,8 @@ use axum::response::{IntoResponse, Response};
 use crate::ClusterSettings;
 use crate::api::{ErrorCode, error_response};
 use crate::service::GraphState;
+
+pub(crate) mod placement;
 
 /// The lease time-to-live and renewal pacing of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,14 +166,6 @@ impl ControlPlaneLink {
     }
 }
 
-/// Where a new graph goes ([`ClusterNode::placement`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Placement {
-    /// On this node, which creates the catalog entry naming itself, claims
-    /// the graph and creates it locally.
-    Here,
-}
-
 /// The node lease, as this node knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseState {
@@ -241,9 +236,14 @@ struct Inner {
     state: Arc<Ownerships>,
     /// Serializes joining and renewing, so a renewal never races a rejoin.
     membership: tokio::sync::Mutex<()>,
-    /// The revision of this node's latest registration, which the room a
-    /// creation reserves on this node is read from.
-    registration: Mutex<knotrel_cluster::Revision>,
+    /// The revision and advertised capacity of this node's latest
+    /// registration ([`placement`]).
+    registration: Mutex<(knotrel_cluster::Revision, String)>,
+    /// The data directory, whose catalog this node's capacity counts.
+    persistence: Arc<crate::persistence::Persistence>,
+    /// The creations this node is finishing as their owner, so each is
+    /// finished once.
+    creating: Mutex<std::collections::HashSet<Arc<str>>>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
 }
@@ -291,6 +291,7 @@ impl ClusterNode {
         settings: &ClusterSettings,
         link: ControlPlaneLink,
         runtime: Runtime<GraphState>,
+        persistence: Arc<crate::persistence::Persistence>,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -305,7 +306,9 @@ impl ClusterNode {
                     claims: Mutex::new(Claims::default()),
                 }),
                 membership: tokio::sync::Mutex::new(()),
-                registration: Mutex::new(knotrel_cluster::Revision::ZERO),
+                registration: Mutex::new((knotrel_cluster::Revision::ZERO, String::new())),
+                persistence,
+                creating: Mutex::default(),
                 gates: Arc::default(),
             }),
         }
@@ -342,7 +345,8 @@ impl ClusterNode {
     pub(crate) async fn maintain(&self) -> Result<(), ControlPlaneError> {
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
         if held {
-            self.renew().await
+            self.renew().await?;
+            self.advertise().await
         } else {
             self.join().await
         }
@@ -413,16 +417,12 @@ impl ClusterNode {
         let plane = &self.inner.link.plane;
         let sent = self.inner.link.clock.now();
         let grant = plane.grant_lease(self.inner.link.timing.ttl).await?;
-        let registration = NodeRegistration {
-            node: self.inner.node.clone(),
-            lease: grant.lease,
-            client_url: self.inner.client_url.clone(),
-            internal_url: self.inner.internal_url.clone(),
-            // Capacity advertisement is planned with placement (#161).
-            advertised: "{}".to_owned(),
-        };
+        let registration = self.registration(grant.lease, self.capacity().encode());
         match plane.register_node(registration).await {
-            Ok(registered) => *self.inner.registration.lock() = registered.revision,
+            Ok(registered) => {
+                *self.inner.registration.lock() =
+                    (registered.revision, registered.value.advertised);
+            }
             Err(error) => {
                 let _ = plane.revoke_lease(grant.lease).await;
                 return Err(error);
@@ -677,73 +677,6 @@ impl ClusterNode {
         }
     }
 
-    /// Chooses the node a new graph is placed on ([ADR 0030] decision 1).
-    ///
-    /// The single seam of placement: today every graph is placed on the
-    /// node that receives the creation. Placement on another node, by
-    /// capacity, replaces this function (planned).
-    ///
-    /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
-    pub(crate) fn placement(
-        &self,
-        _tenant: &TenantId,
-        _record: &knotrel_runtime::GraphRecord,
-    ) -> Placement {
-        Placement::Here
-    }
-
-    /// Creates `graph`'s catalog entry, in state `Loading` and naming this
-    /// node as its owner, with its creation key checked and `bytes`
-    /// reserved on this node in the same transaction ([ADR 0030] decision
-    /// 1). No cluster-wide tenant quota is applied yet (a separate cluster
-    /// setting, planned): `KNOTREL_TENANT_MAX_GRAPHS` keeps counting this
-    /// node's graphs. The reservation's room is not bounded yet (capacity
-    /// advertisement is planned): this node's own limits apply when it
-    /// creates the graph.
-    ///
-    /// # Errors
-    ///
-    /// The control plane's error; only
-    /// [`ControlPlaneError::OutcomeUnknown`] may have created the entry.
-    ///
-    /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
-    pub(crate) async fn place(
-        &self,
-        tenant: TenantId,
-        graph: knotrel_cluster::GraphId,
-        record: &knotrel_runtime::GraphRecord,
-        residency: knotrel_runtime::Residency,
-        creation: Option<knotrel_cluster::CreationRequest>,
-        bytes: u64,
-    ) -> Result<knotrel_cluster::CreateOutcome, ControlPlaneError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
-        // Without a registration since this node joined, the control plane
-        // refuses the stale revision: no effect.
-        let registration = *self.inner.registration.lock();
-        self.inner
-            .link
-            .plane
-            .create_graph(knotrel_cluster::NewGraph {
-                graph,
-                tenant,
-                record: encode_record(record, residency),
-                owner: self.inner.node.clone(),
-                creation,
-                tenant_max_graphs: None,
-                reservation: knotrel_cluster::ReservationRequest {
-                    bytes,
-                    registration,
-                    room: knotrel_cluster::Room::UNBOUNDED,
-                },
-                now_ms,
-            })
-            .await
-    }
-
     /// Marks `graph` `Active` once this node holds it at `epoch`: the
     /// owner's confirmation of a creation ([ADR 0030] decision 2). A node
     /// whose lease deadline passed confirms nothing.
@@ -975,9 +908,13 @@ async fn deletion_round(watch: &DeletionWatch) -> Option<Duration> {
     }
 }
 
-/// Completes the deletions marked on this node's graphs: those already
-/// marked, then those the catalog watch reports, until the watch breaks
-/// (`Ok(true)`) or the node or service is gone (`Ok(false)`).
+/// Completes the deletions marked on this node's graphs, and finishes the
+/// creations placed on it ([ADR 0030] decision 2): those already pending
+/// (claims held, reservations), then those the catalog watch reports, until
+/// the watch breaks (`Ok(true)`) or the node or service is gone
+/// (`Ok(false)`).
+///
+/// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
 ///
 /// # Errors
 ///
@@ -990,6 +927,12 @@ async fn follow_deletions(watch: &DeletionWatch) -> Result<bool, ControlPlaneErr
     let Some(held) = watch.state.upgrade().map(|state| state.held()) else {
         return Ok(false);
     };
+    // Creations placed on this node and not finished yet.
+    for reservation in watch.plane.reservations(watch.node.clone()).await? {
+        if !start_creation(watch, reservation.graph) {
+            return Ok(false);
+        }
+    }
     for graph in held {
         let graph = knotrel_cluster::GraphId::new(&*graph)
             .expect("claims are held under valid graph identifiers");
@@ -1006,13 +949,28 @@ async fn follow_deletions(watch: &DeletionWatch) -> Result<bool, ControlPlaneErr
         .await?;
     while let Ok(event) = watcher.next().await {
         if let knotrel_cluster::Change::Graph(entry) = event.change
-            && marked_here(&entry)
-            && !complete_deletion(watch, &entry).await
+            && ((marked_here(&entry) && !complete_deletion(watch, &entry).await)
+                || (placement::awaits(&watch.node, &entry.value)
+                    && !start_creation(watch, entry.value.graph)))
         {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Starts finishing `graph`, a creation placed on this node, in its own
+/// task ([`crate::graphs::finish_cluster_creation`]); `false` once the
+/// service is gone.
+fn start_creation(watch: &DeletionWatch, graph: knotrel_cluster::GraphId) -> bool {
+    let Some(service) = watch.service.upgrade() else {
+        return false;
+    };
+    let graphs = Arc::clone(&watch.graphs);
+    tokio::spawn(async move {
+        crate::graphs::finish_cluster_creation(&service, &graphs, graph).await;
+    });
+    true
 }
 
 /// Completes one marked deletion; `false` once the service is gone.
@@ -1411,7 +1369,7 @@ mod node_tests {
     use axum::http::{HeaderMap, Request};
     use knotrel_cluster::{
         self as kc, ClusterNodeId, CutoverPosition, Fault, MemoryClient, MemoryControlPlane,
-        NewMigration, TransferToken,
+        NewMigration, NodeRegistration, TransferToken,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -2071,9 +2029,11 @@ mod node_tests {
         let mut budget = build("n2", "budget");
         budget.configure = |config| config.with_memory_budget(1).unwrap();
         let budget = budget.join(&plane).await;
+        // Alone on its control plane: no other node has room for its graph,
+        // so its own limit answers.
         let mut room = build("n3", "room");
         room.configure = |config| config.with_max_graphs(1).unwrap();
-        let room = room.join(&plane).await;
+        let room = room.join(&MemoryControlPlane::new()).await;
 
         create(&quota, json!({})).await;
         let (status, _, body) = send(&quota, "POST", "/v1/graphs", &[], Some(json!({}))).await;
@@ -2301,6 +2261,7 @@ mod node_tests {
     }
 
     mod contract;
+    mod placement;
 
     /// The deletion task's inputs for `node`.
     fn watch_of(node: &Node) -> DeletionWatch {

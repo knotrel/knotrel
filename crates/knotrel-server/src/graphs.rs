@@ -844,18 +844,29 @@ pub(crate) async fn create(
     )
 }
 
-/// Creates a graph in cluster mode, placed by [`ClusterNode::placement`]
-/// (today always this node; [ADR 0030] decisions 1 and 2): the catalog entry is created first (with the
-/// creation key), then this node claims
-/// the graph at epoch 1, creates it locally (publishing a persisted graph
-/// in its local catalog without a key: the control plane holds the key) and
-/// activates the entry. The 201 follows the activation.
+/// How many owners a creation tries before it falls back to this node: an
+/// owner whose room changed since it advertised it refuses the reservation,
+/// and the next placement passes it over.
+const PLACEMENT_ATTEMPTS: usize = 3;
+
+/// Creates a graph in cluster mode ([ADR 0030]). A persisted graph goes
+/// where [`ClusterNode::placement`] chooses: this node when it has room,
+/// else the registered node with the most room. A graph with persistence
+/// `none` is always created here.
 ///
-/// A retry with the same key is answered from the control plane: 201 on
-/// the node that owns the graph, 421 with the owner hint elsewhere, 404 if
-/// it was deleted. A failure after the entry was created answers 503
-/// `unavailable`; a retry with the same key then completes or reports the
-/// graph (cleanup of an entry left `Loading` is planned, ADR 0031).
+/// The catalog entry is created first, naming the owner, with the creation
+/// key and a capacity reservation on the owner in the same transaction.
+/// Then the owner claims the graph at epoch 1, creates it locally
+/// (publishing a persisted graph in its local catalog without a key: the
+/// control plane holds the key) and activates the entry. The 201 follows
+/// the activation; on another node, it is served from the catalog.
+///
+/// A retry with the same key is answered from the control plane, once a
+/// creation still `loading` is confirmed: 201 on the node that owns the
+/// graph, 421 with the owner hint elsewhere, 404 if it was deleted. A
+/// failure after the entry was created, or an owner that does not confirm
+/// within the wait, answers 503 `unavailable`; a retry with the same key
+/// then completes or reports the graph.
 ///
 /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
 /// [`ClusterNode::placement`]: crate::cluster::ClusterNode::placement
@@ -865,34 +876,163 @@ async fn create_in_cluster(
     cluster: crate::cluster::ClusterNode,
     request: PersistedCreation,
 ) -> Response {
-    use knotrel_cluster::CreateOutcome;
+    use crate::cluster::placement::{Choice, Owner};
 
-    let PersistedCreation {
-        tenant,
-        key,
-        digest,
-        engine,
-        kind,
-        residency,
-        record,
-    } = request;
-    let scope = crate::cluster::cluster_tenant(&tenant);
     // Checked before anything changes: without a lease the claim would fail
     // after the catalog entry was created.
     if !cluster.has_valid_lease() {
         return crate::cluster::owner_unavailable();
     }
-    // An Idempotency-Key (1 to 64 printable bytes) is a valid creation key.
-    let creation = key.map(|key| knotrel_cluster::CreationRequest {
-        key: knotrel_cluster::CreationKey::new(key)
-            .expect("Idempotency-Key is a valid creation key"),
-        digest: knotrel_cluster::RequestDigest::new(digest.to_vec())
-            .expect("a SHA-256 digest is a valid request digest"),
-    });
-    match cluster.placement(&scope, &record) {
-        crate::cluster::Placement::Here => {}
+    let bytes = crate::residency::creation_bytes(&graphs.config, request.engine);
+    if request.kind.is_catalogued() {
+        let mut full = Vec::new();
+        for _ in 0..PLACEMENT_ATTEMPTS {
+            let owner = match cluster.placement(&full, bytes).await {
+                Ok(Choice::Here) => break,
+                Ok(Choice::On {
+                    node,
+                    registration,
+                    room,
+                }) => Owner {
+                    node,
+                    registration,
+                    room,
+                },
+                Err(error) => return placement_failure(&error),
+            };
+            let node = owner.node.clone();
+            match create_elsewhere(&service, &graphs, &cluster, &request, owner, bytes).await {
+                Some(response) => return response,
+                None => full.push(node),
+            }
+        }
     }
-    let bytes = crate::residency::creation_bytes(&graphs.config, engine);
+    create_here(service, graphs, cluster, request, bytes).await
+}
+
+/// The creation key of `request`, if it has one. An Idempotency-Key (1 to
+/// 64 printable bytes) is a valid creation key.
+fn creation_request(request: &PersistedCreation) -> Option<knotrel_cluster::CreationRequest> {
+    request
+        .key
+        .as_deref()
+        .map(|key| knotrel_cluster::CreationRequest {
+            key: knotrel_cluster::CreationKey::new(key)
+                .expect("Idempotency-Key is a valid creation key"),
+            digest: knotrel_cluster::RequestDigest::new(request.digest.to_vec())
+                .expect("a SHA-256 digest is a valid request digest"),
+        })
+}
+
+/// How long a creation waits for its owner's confirmation: most of the
+/// request timeout, so the answer leaves before the timeout's 503.
+fn confirmation_wait(graphs: &Graphs) -> std::time::Duration {
+    graphs.config.request_timeout().mul_f64(0.8)
+}
+
+/// Creates `request`'s graph on `owner`, another node: writes the entry
+/// naming it, then waits for its confirmation. `None` when the owner has no
+/// room for the reservation (nothing was written): the caller places the
+/// graph again.
+async fn create_elsewhere(
+    service: &Service,
+    graphs: &Graphs,
+    cluster: &crate::cluster::ClusterNode,
+    request: &PersistedCreation,
+    owner: crate::cluster::placement::Owner,
+    bytes: u64,
+) -> Option<Response> {
+    use crate::cluster::placement::Confirmation;
+    use knotrel_cluster::{Conflict, ControlPlaneError, CreateOutcome};
+
+    let id = match GraphId::generate() {
+        Ok(id) => id,
+        Err(error) => return Some(creation_failure(CreateError::Id(error))),
+    };
+    let graph = crate::cluster::cluster_graph(&id);
+    let scope = crate::cluster::cluster_tenant(&request.tenant);
+    let record = crate::cluster::encode_record(&request.record, request.residency);
+    let placed = cluster
+        .place(
+            scope.clone(),
+            graph.clone(),
+            record,
+            creation_request(request),
+            bytes,
+            Some(owner),
+        )
+        .await;
+    let wait = confirmation_wait(graphs);
+    Some(match placed {
+        Ok(CreateOutcome::Created(_)) => match cluster.confirmation(&graph, wait).await {
+            Confirmation::Active(entry) => {
+                tracing::info!(
+                    event = "graph_created",
+                    graph_id = id.as_str(),
+                    owner = entry.value.owner.as_str(),
+                    "graph resource changed"
+                );
+                let mut response =
+                    catalog_resource(service, &request.tenant, &entry, StatusCode::CREATED);
+                response.headers_mut().insert(
+                    header::LOCATION,
+                    HeaderValue::from_str(&format!("/v1/graphs/{}", id.as_str()))
+                        .expect("graph identifiers are valid header text"),
+                );
+                response
+            }
+            Confirmation::Abandoned => {
+                tracing::error!(
+                    graph_id = id.as_str(),
+                    "graph creation failed: the owner gave it up"
+                );
+                unavailable("graph creation failed")
+            }
+            Confirmation::Unknown => {
+                tracing::warn!(
+                    graph_id = id.as_str(),
+                    "the graph's owner did not confirm its creation in time"
+                );
+                unavailable(
+                    "the graph's owner did not confirm the creation in time; retry with the same \
+                     Idempotency-Key to learn its outcome",
+                )
+            }
+        },
+        Ok(CreateOutcome::Replay(entry)) => {
+            replayed(service, cluster, &request.tenant, &scope, &entry, wait).await
+        }
+        Ok(CreateOutcome::Deleted { .. }) => not_found(),
+        Err(ControlPlaneError::Conflict(
+            Conflict::CapacityExceeded { .. }
+            | Conflict::RevisionMismatch { .. }
+            | Conflict::NodeNotRegistered,
+        )) => return None,
+        Err(error) => placement_failure(&error),
+    })
+}
+
+/// Creates `request`'s graph on this node: the entry first, then the claim
+/// at epoch 1, the local graph and the confirmation.
+async fn create_here(
+    service: Service,
+    graphs: Arc<Graphs>,
+    cluster: crate::cluster::ClusterNode,
+    request: PersistedCreation,
+    bytes: u64,
+) -> Response {
+    use knotrel_cluster::CreateOutcome;
+
+    let creation = creation_request(&request);
+    let PersistedCreation {
+        tenant,
+        engine,
+        kind,
+        residency,
+        record,
+        ..
+    } = request;
+    let scope = crate::cluster::cluster_tenant(&tenant);
     let reservation = match crate::residency::reserve(&service, &tenant, None, bytes) {
         Ok(reservation) => reservation,
         Err(refusal) => return refusal.response(),
@@ -908,21 +1048,25 @@ async fn create_in_cluster(
     };
     let id = loading.id().clone();
     let graph = crate::cluster::cluster_graph(&id);
+    // Held until the confirmation, so this node's creation task does not
+    // finish the same creation meanwhile.
+    let _creating = cluster.begin_creation(id.as_str());
     match cluster
         .place(
             scope.clone(),
             graph.clone(),
-            &record,
-            residency,
+            crate::cluster::encode_record(&record, residency),
             creation,
             bytes,
+            None,
         )
         .await
     {
         Ok(CreateOutcome::Created(_)) => {}
         Ok(CreateOutcome::Replay(entry)) => {
             drop(loading);
-            return replayed(&service, &cluster, &tenant, &scope, &entry.value).await;
+            let wait = confirmation_wait(&graphs);
+            return replayed(&service, &cluster, &tenant, &scope, &entry, wait).await;
         }
         Ok(CreateOutcome::Deleted { .. }) => return not_found(),
         Err(error) => return placement_failure(&error),
@@ -995,7 +1139,7 @@ async fn create_in_cluster(
             return *response;
         }
     };
-    if let Err(error) = cluster.activate(graph, epoch).await {
+    if let Err(error) = cluster.confirm(graph, epoch).await {
         tracing::error!(%error, graph_id = id.as_str(), "graph creation failed: the catalog entry was not activated");
         return unavailable("graph creation failed");
     }
@@ -1040,16 +1184,22 @@ fn placement_failure(error: &knotrel_cluster::ControlPlaneError) -> Response {
     }
 }
 
-/// The answer to a cluster-mode creation retried with the same key: the
-/// graph's 201 on its owner, otherwise where it lives (421 with the owner
-/// hint, or 503).
+/// The answer to a cluster-mode creation retried with the same key, once
+/// a creation still `loading` is confirmed or `wait` ends: the graph's 201
+/// on its owner, otherwise where it lives (421 with the owner hint, 404, or
+/// 503).
 async fn replayed(
     service: &Service,
     cluster: &crate::cluster::ClusterNode,
     tenant: &TenantId,
     scope: &knotrel_cluster::TenantId,
-    entry: &knotrel_cluster::CatalogEntry,
+    entry: &knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>,
+    wait: std::time::Duration,
 ) -> Response {
+    let entry = &entry.value;
+    if entry.state == knotrel_cluster::GraphState::Loading {
+        cluster.confirmation(&entry.graph, wait).await;
+    }
     let local = GraphId::parse(entry.graph.as_str())
         .ok()
         .and_then(|id| service.runtime().get(tenant, &id).ok());
@@ -1990,6 +2140,165 @@ pub(crate) async fn complete_cluster_deletion(
     {
         tracing::warn!(%error, graph_id = id, "the deleted graph's catalog entry was not removed");
     }
+}
+
+/// Finishes `graph`, a creation placed on this node ([ADR 0030] decision
+/// 2), unless it is already being finished or no longer awaits this node:
+/// reserves its memory, claims it at epoch 1, publishes it in the local
+/// catalog (a durable graph's empty log included) and confirms it. A
+/// creation this node cannot take (its local limits, memory or an
+/// unreadable record) is abandoned, and the receiving node answers 503; a
+/// failed claim or confirmation is only logged.
+///
+/// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+pub(crate) async fn finish_cluster_creation(
+    service: &Service,
+    graphs: &Arc<Graphs>,
+    graph: knotrel_cluster::GraphId,
+) {
+    let cluster = service
+        .cluster()
+        .expect("only a node in cluster mode finishes creations")
+        .clone();
+    let Some(_creating) = cluster.begin_creation(graph.as_str()) else {
+        return;
+    };
+    // Read again under the guard: a creation finished or deleted meanwhile
+    // is left alone.
+    let entry = match cluster.entry(graph.clone()).await {
+        Ok(Some(entry)) if cluster.awaits_here(&entry.value) => entry.value,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::debug!(%error, graph_id = graph.as_str(), "a placed creation cannot be read");
+            return;
+        }
+    };
+    let tenant = crate::cluster::runtime_tenant(&entry.tenant);
+    let (Ok(id), Some((engine, kind, residency, record))) =
+        (GraphId::parse(graph.as_str()), placed_graph(&entry.record))
+    else {
+        tracing::error!(
+            graph_id = graph.as_str(),
+            "a placed creation's record cannot be read"
+        );
+        cluster.abandon(&graph).await;
+        return;
+    };
+    let bytes = crate::residency::creation_bytes(&graphs.config, engine);
+    let Ok(reservation) = crate::residency::reserve(service, &tenant, None, bytes) else {
+        tracing::warn!(
+            graph_id = graph.as_str(),
+            "a placed creation does not fit this node's memory budget"
+        );
+        cluster.abandon(&graph).await;
+        return;
+    };
+    let epoch = match cluster
+        .claim(&tenant, &graph, knotrel_cluster::Epoch::ZERO)
+        .await
+    {
+        Ok(epoch) => epoch,
+        Err(error) => {
+            tracing::warn!(%error, graph_id = graph.as_str(), "a placed creation could not be claimed");
+            return;
+        }
+    };
+    let data_dir = Arc::clone(
+        graphs
+            .data_dir
+            .as_ref()
+            .expect("cluster mode requires a data directory"),
+    );
+    let (service_now, graphs_now, tenant_now) =
+        (service.clone(), Arc::clone(graphs), tenant.clone());
+    let published = joined(
+        tokio::task::spawn_blocking(move || {
+            let _reservation = reservation;
+            let catalogued = CataloguedGraph::new(
+                data_dir.catalog().layout(),
+                id,
+                tenant_now.clone(),
+                kind,
+                residency,
+                record.clone(),
+            )
+            .expect("placed_graph returns catalogued kinds only");
+            let loading = service_now
+                .runtime()
+                .register_catalogued(&catalogued, graphs_now.limits)
+                .map_err(|error| error.to_string())?;
+            let catalog = data_dir.catalog();
+            let mut txn = catalog.transaction();
+            if !txn.has_room() {
+                return Err("the server's limit of persisted graphs is reached".to_owned());
+            }
+            publish_catalogued(
+                &service_now,
+                &graphs_now,
+                &data_dir,
+                &mut txn,
+                loading,
+                None,
+                Catalogued {
+                    tenant: &tenant_now,
+                    engine,
+                    kind,
+                    residency,
+                    record,
+                },
+            )
+            .map(drop)
+            .map_err(|_| "the local catalog was not published".to_owned())
+        })
+        .await,
+    );
+    if let Err(reason) = published {
+        tracing::warn!(
+            graph_id = graph.as_str(),
+            reason,
+            "this node cannot create a placed graph"
+        );
+        cluster.forget(graph.as_str());
+        cluster.abandon(&graph).await;
+        return;
+    }
+    match cluster.confirm(graph.clone(), epoch).await {
+        Ok(()) => tracing::info!(
+            event = "graph_created",
+            graph_id = graph.as_str(),
+            persistence = kind.persistence().as_str(),
+            epoch = epoch.get(),
+            "graph resource changed"
+        ),
+        Err(error) => {
+            tracing::error!(%error, graph_id = graph.as_str(), "a placed creation was not confirmed");
+        }
+    }
+}
+
+/// The engine, kind, residency and record of a placed creation, from its
+/// catalog record; `None` for a record this node cannot create (unreadable,
+/// or not persisted).
+fn placed_graph(text: &str) -> Option<(EngineConfig, GraphKind, Residency, GraphRecord)> {
+    let decoded = crate::cluster::decode_record(text)?;
+    let record = decoded.record;
+    let engine = crate::persistence::engine_from_token(record.engine()?)?;
+    let authority = match record.mode()? {
+        mode if mode == ServerMode::Standalone.as_str() => Authority::Direct,
+        mode if mode == ServerMode::SourceManaged.as_str() => Authority::External,
+        mode if mode == crate::durable::MODE => Authority::Knotrel,
+        _ => return None,
+    };
+    let persistence = Persistence::parse(record.persistence()?)?;
+    let kind = GraphKind::new(authority, persistence)
+        .ok()
+        .filter(|kind| kind.is_catalogued())?;
+    let residency = if decoded.bounded {
+        Residency::Bounded
+    } else {
+        Residency::Resident
+    };
+    Some((engine, kind, residency, record))
 }
 
 /// The response to a refused creation: the tenant's quota (409), or no

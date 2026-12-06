@@ -1,0 +1,396 @@
+//! Placement and creation on another node ([ADR 0030]): a node without room
+//! places a persisted graph on the node with the most advertised room, the
+//! owner finishes it (or gives it up) and the receiving node answers once
+//! the owner confirms; a creation the owner does not confirm in time is
+//! settled by a retry with the same key.
+//!
+//! [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+
+use super::*;
+use crate::cluster::placement::{Capacity, Confirmation};
+
+const G1: &str = "g_00000000-0000-4000-8000-000000000001";
+const G2: &str = "g_00000000-0000-4000-8000-000000000002";
+const G3: &str = "g_00000000-0000-4000-8000-000000000003";
+const G4: &str = "g_00000000-0000-4000-8000-000000000004";
+const G5: &str = "g_00000000-0000-4000-8000-000000000005";
+const G6: &str = "g_00000000-0000-4000-8000-000000000006";
+const G9: &str = "g_00000000-0000-4000-8000-000000000009";
+
+const DURABLE: &str = r#"{"mode": "durable"}"#;
+
+fn durable() -> Value {
+    serde_json::from_str(DURABLE).unwrap()
+}
+
+/// A node that holds at most one persisted graph, and already holds one.
+async fn full_node(plane: &MemoryControlPlane, name: &str, test: &str) -> Node {
+    let mut full = build(name, test);
+    full.configure = |config| {
+        config
+            .with_max_graphs(1)
+            .unwrap()
+            .with_request_timeout(Duration::from_secs(2))
+            .unwrap()
+    };
+    let full = full.join(plane).await;
+    create(&full, durable()).await;
+    full
+}
+
+/// The record of a durable graph as a catalog entry stores it.
+fn durable_record() -> String {
+    record_of(crate::durable::MODE, knotrel_runtime::Residency::Resident)
+}
+
+/// The record of a graph with persistence `wal` in `mode`.
+fn record_of(mode: &str, residency: knotrel_runtime::Residency) -> String {
+    let record = knotrel_runtime::GraphRecord::new(1)
+        .with_engine("compact-bfs")
+        .and_then(|record| record.with_mode(mode))
+        .and_then(|record| record.with_persistence("wal"))
+        .unwrap();
+    encode_record(&record, residency)
+}
+
+/// Writes a creation placed on `owner` directly in the control plane, as
+/// another node would.
+async fn placed(plane: &MemoryControlPlane, owner: &Node, id: &str, record: String) {
+    let client = plane.connect();
+    let name = owner.cluster().inner.node.clone();
+    let registration = client.node(name.clone()).await.unwrap().unwrap();
+    let outcome = client
+        .create_graph(kc::NewGraph {
+            graph: graph(id),
+            tenant: TenantId::local_default(),
+            record,
+            owner: name,
+            creation: None,
+            tenant_max_graphs: None,
+            reservation: kc::ReservationRequest {
+                bytes: 0,
+                registration: registration.revision,
+                room: kc::Room::UNBOUNDED,
+            },
+            now_ms: 0,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(outcome, kc::CreateOutcome::Created(_)));
+}
+
+async fn finish(node: &Node, id: &str) {
+    let graphs = Arc::new(crate::graphs::Graphs::new(&node.config));
+    crate::graphs::finish_cluster_creation(&node.service, &graphs, graph(id)).await;
+}
+
+async fn state_of(plane: &MemoryControlPlane, id: &str) -> Option<kc::GraphState> {
+    let entry = plane.connect().graph(graph(id)).await.unwrap();
+    entry.map(|entry| entry.value.state)
+}
+
+async fn reservations(plane: &MemoryControlPlane, node: &str) -> usize {
+    let held = plane.connect().reservations(node_id(node)).await.unwrap();
+    held.len()
+}
+
+fn keyed(key: &str) -> [(&str, &str); 1] {
+    [("idempotency-key", key)]
+}
+
+#[tokio::test]
+async fn a_full_node_places_the_graph_on_the_node_with_the_most_room() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = full_node(&plane, "n1", "most-room").await;
+    let n2 = node(&plane, "n2", "most-room").await;
+    let round = spawn_round(watch_of(&n2)).await;
+
+    let (status, headers, body) = send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    assert_eq!(headers["location"], format!("/v1/graphs/{id}"));
+    assert_eq!(body["mode"], "durable");
+    let entry = plane.connect().graph(graph(&id)).await.unwrap().unwrap();
+    assert_eq!(entry.value.owner, node_id("n2"));
+    assert_eq!(entry.value.state, kc::GraphState::Active);
+    assert_eq!(reservations(&plane, "n2").await, 0);
+    assert_eq!(local_graphs(&n2), 1);
+    // The owner advertised the room the graph took.
+    let advertised = plane.connect().node(node_id("n2")).await.unwrap().unwrap();
+    assert_eq!(
+        Capacity::decode(&advertised.value.advertised)
+            .unwrap()
+            .graphs,
+        1
+    );
+    // The owner serves it.
+    let (status, _, _) = send(&n2, "GET", &format!("/v1/graphs/{id}/stats"), &[], None).await;
+    assert_eq!(status, StatusCode::OK);
+    // A graph with persistence none stays on the receiving node.
+    create(&n1, json!({})).await;
+    assert_eq!(local_graphs(&n1), 2);
+    end_round(&n2, round).await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_creation_is_settled_by_a_retry_with_the_same_key() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = full_node(&plane, "n1", "unconfirmed").await;
+    let n2 = node(&plane, "n2", "unconfirmed").await;
+
+    // No owner task: the owner does not confirm within the wait.
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &keyed("k1"), Some(durable())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "unavailable");
+    assert_eq!(reservations(&plane, "n2").await, 1);
+    // A retry still unconfirmed after its wait answers where the graph is
+    // meant to live.
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &keyed("k1"), Some(durable())).await;
+    assert_ne!(status, StatusCode::CREATED, "{body}");
+
+    // The owner finds the pending creation when its task starts.
+    let round = spawn_round(watch_of(&n2)).await;
+    assert!(eventually(async || reservations(&plane, "n2").await == 0).await);
+    let (status, _, refused) = send(&n1, "POST", "/v1/graphs", &keyed("k1"), Some(durable())).await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{refused}");
+    assert_eq!(refused["owner"]["node"], "n2");
+    let (status, _, body) = send(&n2, "POST", "/v1/graphs", &keyed("k1"), Some(durable())).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert_eq!(local_graphs(&n2), 1);
+
+    // Deleted, the creation answers 404 to its key.
+    let id = body["id"].as_str().unwrap().to_owned();
+    let (status, _, _) = send(&n1, "DELETE", &format!("/v1/graphs/{id}"), &[], None).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(eventually(async || state_of(&plane, &id).await.is_none()).await);
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &keyed("k1"), Some(durable())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    end_round(&n2, round).await;
+}
+
+#[tokio::test]
+async fn an_owner_gives_up_a_creation_it_cannot_take() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = full_node(&plane, "n1", "gives-up").await;
+    // Room for persisted graphs, but its tenant quota is reached.
+    let mut quota = build("n2", "gives-up");
+    quota.configure = |config| config.with_tenant_quotas(1, 64, 4).unwrap();
+    let n2 = quota.join(&plane).await;
+    create(&n2, json!({})).await;
+    let round = spawn_round(watch_of(&n2)).await;
+
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["message"], "graph creation failed");
+    assert_eq!(reservations(&plane, "n2").await, 0);
+    let page = plane
+        .connect()
+        .list_graphs(TenantId::local_default(), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(page.entries.len(), 2, "the two graphs created before");
+    end_round(&n2, round).await;
+}
+
+#[tokio::test]
+async fn placement_falls_back_to_this_node_and_reports_control_plane_failures() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = full_node(&plane, "n1", "fallback").await;
+    let _n2 = node(&plane, "n2", "fallback").await;
+    let post = async || send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
+
+    // The registrations cannot be read: nothing was written.
+    n1.script.fail("nodes", unavailable(), 1);
+    let (status, _, body) = post().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "graph_owner_unavailable");
+    // The entry cannot be written.
+    n1.script.fail("create_graph", unavailable(), 1);
+    let (status, _, body) = post().await;
+    assert_eq!(body["code"], "graph_owner_unavailable", "{status} {body}");
+    // The owner's room changed since it advertised it: the next placement
+    // passes it over, and with no other node this node's limit answers.
+    n1.script.fail("create_graph", mismatch(), 1);
+    let (status, _, body) = post().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "graph_quota_exceeded");
+    assert_eq!(reservations(&plane, "n2").await, 0);
+}
+
+#[tokio::test]
+async fn the_owner_finishes_or_abandons_placed_creations() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let mut owner = build("n2", "finishes");
+    owner.configure = |config| config.with_max_graphs(2).unwrap();
+    let n2 = owner.join(&plane).await;
+
+    // Finished once, then left alone.
+    placed(&plane, &n2, G1, durable_record()).await;
+    finish(&n2, G1).await;
+    assert_eq!(state_of(&plane, G1).await, Some(kc::GraphState::Active));
+    finish(&n2, G1).await;
+    assert_eq!(local_graphs(&n2), 1);
+    // Already being finished, or unreadable: nothing happens now.
+    placed(&plane, &n2, G2, durable_record()).await;
+    let creating = n2.cluster().begin_creation(G2).unwrap();
+    finish(&n2, G2).await;
+    drop(creating);
+    n2.script.fail("graph", unavailable(), 1);
+    finish(&n2, G2).await;
+    // A claim that fails, or a confirmation, leaves the entry loading.
+    n2.script.fail("claim", unavailable(), 1);
+    finish(&n2, G2).await;
+    assert_eq!(state_of(&plane, G2).await, Some(kc::GraphState::Loading));
+    n2.script.fail("activate_graph", unavailable(), 1);
+    n2.script.fail("register_node", unavailable(), 1);
+    finish(&n2, G2).await;
+    assert_eq!(state_of(&plane, G2).await, Some(kc::GraphState::Loading));
+    assert_eq!(local_graphs(&n2), 2);
+
+    // An unreadable record, or no room left here: abandoned.
+    placed(&plane, &n2, G3, "{}".into()).await;
+    finish(&n2, G3).await;
+    assert_eq!(state_of(&plane, G3).await, None);
+    placed(&plane, &n2, G4, durable_record()).await;
+    finish(&n2, G4).await;
+    assert_eq!(state_of(&plane, G4).await, None);
+    assert_eq!(reservations(&plane, "n2").await, 1, "the second graph's");
+    // An abandonment that fails is logged; one of a finished creation
+    // changes nothing.
+    placed(&plane, &n2, G5, "{}".into()).await;
+    n2.script.fail("mark_deleting", unavailable(), 1);
+    finish(&n2, G5).await;
+    assert_eq!(state_of(&plane, G5).await, Some(kc::GraphState::Loading));
+    n2.cluster().abandon(&graph(G1)).await;
+    assert_eq!(state_of(&plane, G1).await, Some(kc::GraphState::Active));
+}
+
+#[tokio::test]
+async fn a_memory_budget_refuses_a_placed_creation() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let mut owner = build("n2", "budget");
+    owner.configure = |config| config.with_memory_budget(1).unwrap();
+    let n2 = owner.join(&plane).await;
+    placed(&plane, &n2, G1, durable_record()).await;
+    finish(&n2, G1).await;
+    assert_eq!(state_of(&plane, G1).await, None);
+    // Its advertisement has no room for another node's graph.
+    let advertised = plane.connect().node(node_id("n2")).await.unwrap().unwrap();
+    let room = Capacity::decode(&advertised.value.advertised)
+        .unwrap()
+        .room();
+    assert!(!room.fits(1, 1));
+}
+
+#[tokio::test]
+async fn nodes_advertise_their_capacity_when_it_changes() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = node(&plane, "n1", "advertise").await;
+    let client = plane.connect();
+    let registered = async || client.node(node_id("n1")).await.unwrap().unwrap();
+    let before = registered().await;
+    // Unchanged: no new registration.
+    n1.cluster().maintain().await.unwrap();
+    assert_eq!(registered().await.revision, before.revision);
+    create(&n1, durable()).await;
+    let after = registered().await;
+    assert_eq!(Capacity::decode(&after.value.advertised).unwrap().graphs, 1);
+    n1.cluster().advertise().await.unwrap();
+    assert_eq!(registered().await.revision, after.revision);
+    // Without a lease there is nothing to advertise under.
+    let alone = build("n9", "advertise").service(&plane);
+    alone.cluster().advertise().await.unwrap();
+    assert!(client.node(node_id("n9")).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_creation_waits_for_its_owner_and_reads_through_failures() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = node(&plane, "n1", "waits").await;
+    let n2 = node(&plane, "n2", "waits").await;
+    let wait = Duration::from_millis(100);
+
+    placed(&plane, &n2, G1, durable_record()).await;
+    n1.script.fail("graph", unavailable(), 1);
+    assert_eq!(
+        n1.cluster().confirmation(&graph(G1), wait).await,
+        Confirmation::Unknown
+    );
+    finish(&n2, G1).await;
+    assert!(matches!(
+        n1.cluster().confirmation(&graph(G1), wait).await,
+        Confirmation::Active(_)
+    ));
+    assert_eq!(
+        n1.cluster().confirmation(&graph(G9), wait).await,
+        Confirmation::Abandoned
+    );
+}
+
+#[tokio::test]
+async fn placed_creations_of_every_kind_are_finished_or_refused() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n2 = node(&plane, "n2", "kinds").await;
+
+    // A bounded durable graph.
+    placed(
+        &plane,
+        &n2,
+        G1,
+        record_of(crate::durable::MODE, knotrel_runtime::Residency::Bounded),
+    )
+    .await;
+    finish(&n2, G1).await;
+    assert_eq!(state_of(&plane, G1).await, Some(kc::GraphState::Active));
+    // A mode this release does not know.
+    placed(
+        &plane,
+        &n2,
+        G2,
+        record_of("future", knotrel_runtime::Residency::Resident),
+    )
+    .await;
+    finish(&n2, G2).await;
+    assert_eq!(state_of(&plane, G2).await, None);
+    // The graph's directory cannot be created: nothing is published.
+    let graphs_dir = n2.dir.join("graphs");
+    std::fs::create_dir_all(&graphs_dir).unwrap();
+    std::fs::write(graphs_dir.join(G6), b"in the way").unwrap();
+    placed(&plane, &n2, G6, durable_record()).await;
+    finish(&n2, G6).await;
+    assert_eq!(state_of(&plane, G6).await, None);
+    assert_eq!(local_graphs(&n2), 1);
+}
+
+#[tokio::test]
+async fn the_creation_task_ends_with_the_service() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n2 = node(&plane, "n2", "task-ends").await;
+    let dead = {
+        let other = node(&plane, "n3", "task-ends").await;
+        other.service.downgrade()
+    };
+    // A pending creation found first ...
+    placed(&plane, &n2, G1, durable_record()).await;
+    let mut ended = watch_of(&n2);
+    ended.service = dead.clone();
+    assert_eq!(deletion_round(&ended).await, None);
+    finish(&n2, G1).await;
+    // ... or watched.
+    let mut watched = watch_of(&n2);
+    watched.service = dead;
+    let round = spawn_round(watched).await;
+    placed(&plane, &n2, G2, durable_record()).await;
+    assert_eq!(round.await.unwrap(), None);
+    assert_eq!(state_of(&plane, G2).await, Some(kc::GraphState::Loading));
+}
