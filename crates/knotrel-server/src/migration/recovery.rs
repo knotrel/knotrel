@@ -16,13 +16,20 @@
 //!   commit the local copy is quarantined
 //!   ([`super::source::follow_recovered`]).
 //!
-//! A move whose outcome cannot be read yet is tried again in the next round,
-//! every [`RECOVER_EVERY`], until nothing is left.
+//! Then each local graph is adopted ([`ClusterNode::adopt`], ADR 0026
+//! decision 5), once its own move, if any, was read: the node claims it
+//! again when the catalog names this node at the epoch recorded in the
+//! local catalog, or one less, quarantines it when the catalog names
+//! another owner or epoch (a committed move included), and deletes it when
+//! the catalog deleted it ([ADR 0031] decision 4). A local graph without a
+//! recorded epoch is not adopted: a destination's installed copy is claimed
+//! by the move's recovery, and a graph the cluster catalog does not have is
+//! reported and not served.
 //!
-//! Recovery does not claim this node's own graphs again: a restarted node
-//! holds no claim, and its graphs answer 503 `graph_owner_unavailable` until
-//! the planned join and adoption (#161). A source therefore resumes no write
-//! after an abort found here.
+//! A move whose outcome cannot be read yet, and an adoption that cannot be
+//! settled yet (the previous claim is still alive, a move is in cutover),
+//! are tried again in the next round, every [`RECOVER_EVERY`], until
+//! nothing is left.
 //!
 //! # Cost
 //!
@@ -32,6 +39,7 @@
 //! cluster.
 //!
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
+//! [ADR 0031]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0031-owner-loss-and-catalog-cleanup.md
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -40,10 +48,11 @@ use std::time::Duration;
 
 use knotrel_cluster::SourceMove;
 use knotrel_runtime::{GraphId, TenantId};
+use knotrel_storage::catalog::{GraphLifecycle, OwnershipStamp};
 
 use super::source::{bound, follow_recovered, warn_failed};
 use super::transfer::{INTENT_SUFFIX, MIGRATIONS_DIR};
-use crate::cluster::ClusterNode;
+use crate::cluster::{Adoption, ClusterNode};
 use crate::graphs::Graphs;
 use crate::service::Service;
 
@@ -58,6 +67,8 @@ pub(crate) struct Recovery {
     sources: Vec<(GraphId, TenantId)>,
     /// Moves to this node, by graph identifier, not resolved yet.
     destinations: BTreeSet<String>,
+    /// Active local graphs not adopted yet, with their recorded epoch.
+    adoptions: Vec<(GraphId, TenantId, Option<OwnershipStamp>)>,
 }
 
 impl Recovery {
@@ -67,26 +78,42 @@ impl Recovery {
         let Some(data_dir) = &graphs.data_dir else {
             return Self::default();
         };
-        let sources = data_dir
+        // Quarantined copies are neither moved nor adopted.
+        let adoptions: Vec<_> = data_dir
             .catalog()
             .snapshot()
             .graphs()
+            .filter(|graph| graph.lifecycle == GraphLifecycle::Active)
             .filter_map(|graph| {
                 let tenant = graph
                     .tenant_id
                     .as_deref()
                     .map_or(Ok(TenantId::local_default()), TenantId::new);
-                Some((crate::graphs::graph_id(&graph.graph_id)?, tenant.ok()?))
+                Some((
+                    crate::graphs::graph_id(&graph.graph_id)?,
+                    tenant.ok()?,
+                    graph.ownership.clone(),
+                ))
             })
             .collect();
         Self {
-            sources,
+            sources: adoptions
+                .iter()
+                .map(|(id, tenant, _)| (id.clone(), tenant.clone()))
+                .collect(),
             destinations: moves_in(data_dir.catalog().layout().root()),
+            adoptions,
         }
     }
 
     /// Whether nothing is left to resolve.
     pub(crate) fn is_done(&self) -> bool {
+        self.sources.is_empty() && self.destinations.is_empty() && self.adoptions.is_empty()
+    }
+
+    /// Whether every move was resolved; adoptions may be left.
+    #[cfg(test)]
+    pub(crate) fn moves_resolved(&self) -> bool {
         self.sources.is_empty() && self.destinations.is_empty()
     }
 
@@ -104,6 +131,13 @@ impl Recovery {
             let id = crate::graphs::graph_id(&name).expect("scanned names are graph identifiers");
             if !super::destination::recover(service, graphs, id).await {
                 self.destinations.insert(name);
+            }
+        }
+        for (id, tenant, stamp) in std::mem::take(&mut self.adoptions) {
+            // A graph whose move was not read yet waits for it.
+            let pending = self.sources.iter().any(|(source, _)| *source == id);
+            if pending || !adopt(service, graphs, &id, &tenant, stamp.as_ref()).await {
+                self.adoptions.push((id, tenant, stamp));
             }
         }
         self.is_done()
@@ -165,6 +199,40 @@ async fn recover_source(cluster: &ClusterNode, id: &GraphId, tenant: &TenantId) 
     }
 }
 
+/// Adopts the local graph `id` of `tenant`, recorded with `stamp`
+/// ([`ClusterNode::adopt`]), and returns whether that is settled.
+async fn adopt(
+    service: &Service,
+    graphs: &Graphs,
+    id: &GraphId,
+    tenant: &TenantId,
+    stamp: Option<&OwnershipStamp>,
+) -> bool {
+    let cluster = service.cluster().expect("recovery runs in cluster mode");
+    let graph = crate::cluster::cluster_graph(id);
+    let Some(stamp) = stamp else {
+        // Never claimed here: a move's installed copy (its recovery claims
+        // it), or a graph created before the node joined a cluster.
+        if let Ok(None) = cluster.entry(graph).await {
+            tracing::warn!(graph = %id.as_str(), "the local graph is not in the cluster catalog; it is not served");
+        }
+        return true;
+    };
+    match cluster.adopt(tenant, &graph, stamp).await {
+        Adoption::Retry => false,
+        Adoption::Deleted => {
+            tracing::info!(graph = %id.as_str(), "the cluster deleted the graph; deleting the local copy");
+            crate::graphs::delete_unclaimed(service, graphs, tenant.clone(), id).await;
+            true
+        }
+        Adoption::Deleting(entry) => {
+            crate::graphs::complete_cluster_deletion(service, graphs, &entry).await;
+            true
+        }
+        Adoption::Claimed(_) | Adoption::Quarantined | Adoption::Foreign => true,
+    }
+}
+
 /// The graphs with an intent file or a copy in the migrations directory of
 /// data directory `root`. Other names are ignored.
 fn moves_in(root: &Path) -> BTreeSet<String> {
@@ -183,3 +251,7 @@ fn moves_in(root: &Path) -> BTreeSet<String> {
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "adoption_tests.rs"]
+mod adoption_tests;
