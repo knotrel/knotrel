@@ -202,7 +202,7 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
         tenant,
         graph: graph.clone(),
         epoch: source.record().value.epoch,
-        log,
+        log: Some(log),
     };
     n0.client.set_reachable(false);
     assert!(!cutover.settle(&mut source).await);

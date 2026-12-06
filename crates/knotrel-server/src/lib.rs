@@ -132,6 +132,8 @@ mod metrics;
 mod migration;
 mod persistence;
 mod residency;
+#[cfg(test)]
+mod scripted_plane;
 mod serve;
 mod service;
 mod snapshot;
@@ -337,6 +339,8 @@ fn build_router_from_service(
     if let Some(cluster) = service.cluster() {
         cluster.start_deletions(service.downgrade(), std::sync::Arc::clone(&graph_resources));
     }
+    // In cluster mode a restarted node resolves the moves it took part in.
+    migration::recovery::start(&service, &graph_resources);
     // In cluster mode the internal listener serves migration transfers.
     migration::listener::start(&service, std::sync::Arc::default(), &config);
     let backups = std::sync::Arc::new(backup::Backups::new(&config));

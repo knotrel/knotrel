@@ -42,7 +42,8 @@
 //! Restarting a node is not covered here: a restarted node holds no claim,
 //! so its created graphs answer 503 `graph_owner_unavailable` until claims
 //! are recovered from the data directory (planned with the catalog epoch
-//! record of #161).
+//! record of #161). The planned moves it took part in are resolved by
+//! [`crate::migration::recovery`].
 //!
 //! [ADR 0024]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md
 //! [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
@@ -1397,6 +1398,7 @@ mod node_tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
+    use crate::scripted_plane::ScriptedPlane;
     use crate::service::Service;
     use crate::{Lifecycle, ServerConfig};
 
@@ -1439,75 +1441,6 @@ mod node_tests {
             }
             Instant::now() + Duration::from_secs(3600 * self.hours.load(SeqCst))
         }
-    }
-
-    /// A control plane that answers scripted errors, per method, and
-    /// passes every other call on to the in-memory client.
-    #[derive(Debug)]
-    struct ScriptedPlane {
-        inner: MemoryClient,
-        script: Mutex<Vec<(&'static str, ControlPlaneError)>>,
-    }
-
-    impl ScriptedPlane {
-        /// Fails the next `times` calls of `method` with `error`.
-        fn fail(&self, method: &'static str, error: ControlPlaneError, times: usize) {
-            let mut script = self.script.lock();
-            script.extend(std::iter::repeat_n((method, error), times));
-        }
-
-        fn scripted(&self, method: &str) -> Option<ControlPlaneError> {
-            let mut script = self.script.lock();
-            let at = script.iter().position(|(name, _)| *name == method)?;
-            Some(script.remove(at).1)
-        }
-    }
-
-    macro_rules! scripted {
-        ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
-            impl ControlPlane for ScriptedPlane {
-                $(fn $name(&self, $($arg: $ty),*) -> kc::BoxFuture<'_, kc::ControlPlaneResult<$out>> {
-                    match self.scripted(stringify!($name)) {
-                        Some(error) => Box::pin(std::future::ready(Err(error))),
-                        None => self.inner.$name($($arg),*),
-                    }
-                })*
-            }
-        };
-    }
-
-    scripted! {
-        current_revision() -> kc::Revision;
-        grant_lease(ttl: LeaseTtl) -> kc::LeaseGrant;
-        keep_alive(lease: LeaseId) -> LeaseTtl;
-        revoke_lease(lease: LeaseId) -> ();
-        register_node(registration: NodeRegistration) -> kc::Versioned<NodeRegistration>;
-        node(node: ClusterNodeId) -> Option<kc::Versioned<NodeRegistration>>;
-        nodes() -> Vec<kc::Versioned<NodeRegistration>>;
-        create_graph(request: kc::NewGraph) -> kc::CreateOutcome;
-        activate_graph(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch)
-            -> kc::Versioned<CatalogEntry>;
-        update_record(graph: kc::GraphId, expected: kc::Revision, record: String)
-            -> kc::Versioned<CatalogEntry>;
-        mark_deleting(graph: kc::GraphId, expected: kc::Revision) -> kc::Versioned<CatalogEntry>;
-        remove_graph(graph: kc::GraphId, expected: kc::Revision, by: ClusterNodeId) -> ();
-        graph(graph: kc::GraphId) -> Option<kc::Versioned<CatalogEntry>>;
-        list_graphs(tenant: TenantId, after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
-        claim(request: ClaimRequest) -> kc::Versioned<kc::Claim>;
-        adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> kc::Versioned<kc::Claim>;
-        release(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();
-        claim_of(graph: kc::GraphId) -> Option<kc::Versioned<kc::Claim>>;
-        begin_migration(request: NewMigration) -> kc::Versioned<kc::MigrationRecord>;
-        enter_cutover(graph: kc::GraphId, expected: kc::Revision, position: CutoverPosition)
-            -> kc::Versioned<kc::MigrationRecord>;
-        commit_migration(graph: kc::GraphId, expected: kc::Revision)
-            -> kc::Versioned<kc::MigrationRecord>;
-        abort_migration(graph: kc::GraphId, expected: kc::Revision)
-            -> kc::Versioned<kc::MigrationRecord>;
-        clear_migration(graph: kc::GraphId, expected: kc::Revision) -> ();
-        migration(graph: kc::GraphId) -> Option<kc::Versioned<kc::MigrationRecord>>;
-        verify_transfer(request: kc::TransferRequest) -> kc::Versioned<kc::MigrationRecord>;
-        watch(scope: kc::WatchScope, after: kc::Revision) -> Box<dyn kc::Watcher>;
     }
 
     struct Node {
@@ -1560,10 +1493,7 @@ mod node_tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             let client = plane.connect();
-            let script = Arc::new(ScriptedPlane {
-                inner: client.clone(),
-                script: Mutex::new(Vec::new()),
-            });
+            let script = Arc::new(ScriptedPlane::new(client.clone()));
             let clock = TripClock::new();
             let mut settings = ClusterSettings::new(
                 self.name,

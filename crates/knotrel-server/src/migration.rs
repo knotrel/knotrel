@@ -14,7 +14,9 @@
 //! - [`source`]: the source's write cutover, which stops admitting writes,
 //!   lets admitted ones finish and records the final position;
 //! - [`destination`]: the destination's side, which coordinates the move,
-//!   copies, commits and takes the graph over.
+//!   copies, commits and takes the graph over;
+//! - [`recovery`]: the resolution of the moves a restarted node took part
+//!   in.
 //!
 //! Nothing starts a move yet: an operator route is planned (#161).
 //!
@@ -31,6 +33,7 @@
 pub(crate) mod destination;
 pub(crate) mod listener;
 pub(crate) mod peer;
+pub(crate) mod recovery;
 pub(crate) mod source;
 #[cfg(test)]
 pub(crate) mod test_support;
