@@ -142,8 +142,28 @@ describe('decoders', () => {
     expect(info.rateLimit).toEqual({ requests: '6000', per: 'minute', burst: '200' });
   });
 
+  it('decodes the cluster node only when present', () => {
+    const base =
+      '"engine":"compact-bfs","experimental":false,"max_pending_jobs":32,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":5,"max_edges":6';
+    expect(decodeInfo(j(`{${base}}`)).cluster).toBeUndefined();
+    const info = decodeInfo(j(`{${base},"cluster":{"node":"n1","url":"https://n1.example:8080"}}`));
+    expect(info.cluster).toEqual({ node: 'n1', url: 'https://n1.example:8080' });
+  });
+
   it.each([
     ['{"engine":"bogus"}', /engine/],
+    [
+      '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"cluster":{"node":"n/1","url":"https://n1"}}',
+      /cluster\.node/,
+    ],
+    [
+      '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"cluster":{"node":"n1","url":"javascript:alert(1)"}}',
+      /cluster\.url/,
+    ],
+    [
+      '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"cluster":[]}',
+      /cluster/,
+    ],
     [
       '{"engine":"ett","experimental":false,"max_pending_jobs":1,"max_body_bytes":1,"max_batch_operations":1,"max_nodes":1,"max_edges":1,"inspection":false}',
       /inspection/,

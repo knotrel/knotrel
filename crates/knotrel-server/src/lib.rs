@@ -133,7 +133,7 @@ mod residency;
 mod serve;
 mod service;
 mod snapshot;
-pub use configuration::{ConfigError, ServerConfig, ServerMode};
+pub use configuration::{ClusterSettings, ConfigError, ServerConfig, ServerMode};
 #[cfg(feature = "test-support")]
 pub use lifecycle::{GateDecision, WorkerPauseHandle};
 pub use lifecycle::{Lifecycle, Phase};
@@ -550,6 +550,27 @@ pub(crate) struct ServerInfo {
     /// (`knotrel`, `KNOTREL_MODE=durable`): elsewhere `mode` implies it.
     #[serde(skip_serializing_if = "Option::is_none")]
     authority: Option<&'static str>,
+    /// This node in cluster mode (experimental, new in 1.5); serialized
+    /// only when cluster mode is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<ClusterInfo>,
+}
+
+/// The `cluster` member of `GET /v1/info`: this node's identifier and the
+/// client URL that owner hints name. The internal listener is never shown.
+#[derive(Clone, serde::Serialize)]
+pub(crate) struct ClusterInfo {
+    node: String,
+    url: String,
+}
+
+impl From<&ClusterSettings> for ClusterInfo {
+    fn from(settings: &ClusterSettings) -> Self {
+        Self {
+            node: settings.node_id().to_owned(),
+            url: settings.advertise_url().to_owned(),
+        }
+    }
 }
 
 #[cfg(test)]

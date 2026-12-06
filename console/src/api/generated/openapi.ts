@@ -1945,6 +1945,20 @@ export interface components {
        * @constant
        */
       authority?: 'knotrel';
+      /**
+       * @description Experimental, new in 1.5 (ADR 0024). Present only in cluster mode (`KNOTREL_CLUSTER=true`):
+       *     this node's identifier and the client URL that owner hints name. The internal listener
+       *     for migration traffic is never shown. Absent otherwise.
+       */
+      cluster?: {
+        /** @description This node's identifier (`KNOTREL_CLUSTER_NODE_ID`). */
+        node: string;
+        /**
+         * @description The `http://` or `https://` origin where clients reach this node
+         *     (`KNOTREL_CLUSTER_ADVERTISE_URL`), without a trailing `/`.
+         */
+        url: string;
+      };
     };
     GraphSnapshot: {
       /** @description Current count of registered vertices, active or inactive. */

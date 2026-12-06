@@ -2564,6 +2564,7 @@ impl Service {
                     })
                 },
                 authority: durable.then_some(crate::durable::AUTHORITY),
+                cluster: config.cluster().map(crate::ClusterInfo::from),
             },
             runtime,
             graph: default_graph,
@@ -5940,6 +5941,46 @@ mod tests {
                 service.feeder_control_permits().available_permits(),
                 FEEDER_CONTROL_PERMITS
             );
+        }
+
+        /// `GET /v1/info` names this node and its client URL only in cluster
+        /// mode, never the internal listener; without it no `cluster` member
+        /// appears.
+        #[tokio::test]
+        async fn info_reports_the_cluster_node_only_in_cluster_mode() {
+            let standalone = Service::new(ConnectivityGraph::default(), 2, Lifecycle::ready());
+            let info = serde_json::to_value(standalone.info()).unwrap();
+            assert!(info.get("cluster").is_none(), "{info}");
+
+            let dir = std::env::temp_dir().join(format!(
+                "knotrel-service-cluster-info-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cluster = crate::ClusterSettings::new(
+                "n1",
+                "https://n1.example:8080/",
+                "10.0.0.1:7000".parse().unwrap(),
+            )
+            .unwrap()
+            .with_etcd(vec!["https://etcd:2379".into()], "ca", "cert", "key")
+            .unwrap();
+            let config = crate::ServerConfig::default()
+                .with_storage_format_upgrade(true)
+                .with_data_dir(&dir)
+                .unwrap()
+                .with_cluster(cluster)
+                .unwrap();
+            let service =
+                Service::with_config(ConnectivityGraph::default(), 2, Lifecycle::ready(), &config);
+            let info = serde_json::to_value(service.info()).unwrap();
+            assert_eq!(
+                info["cluster"],
+                serde_json::json!({"node": "n1", "url": "https://n1.example:8080"})
+            );
+            assert!(!info.to_string().contains("7000"), "{info}");
+            drop((service, config));
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// Queries holding every shared permit refuse neither feeder data nor

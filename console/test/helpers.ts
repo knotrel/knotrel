@@ -56,6 +56,7 @@ export function info(patch: Partial<ServerInfo> = {}): ServerInfo {
     inspection: true,
     authentication: undefined,
     rateLimit: undefined,
+    cluster: undefined,
     ...patch,
   };
 }
