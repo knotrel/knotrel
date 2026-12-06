@@ -1,0 +1,395 @@
+//! The source's write cutover ([ADR 0028] decisions 3 to 5).
+//!
+//! While a move is copying, the source serves the graph as usual. When the
+//! destination asks it to cut over (the internal listener's cutover route),
+//! the source:
+//!
+//! 1. closes the graph's [`Gates`] entry: every later write is refused with
+//!    503 `graph_moving` and a `Retry-After` until the cutover bound passes,
+//!    while reads keep being served;
+//! 2. waits for the writes admitted before, which hold a [`WriteTicket`]
+//!    until their job ends;
+//! 3. records the final position P, the log's durable position once every
+//!    admitted write ended, with [`SourceMove::enter_cutover`].
+//!
+//! A task then follows the move to its end with [`SourceMove::reconcile`]:
+//! after an abort (or a move that never recorded P) the gate opens and
+//! writes resume under the same epoch; after the commit the node stops
+//! serving the graph, reads included, quarantines its copy and releases its
+//! claim. Losing the control plane is neither: writes stay suspended until
+//! a read settles the move.
+//!
+//! # Correctness
+//!
+//! A durable write takes its ticket before it is admitted and gives it back
+//! when its worker ends, after the write was synced or refused, even if the
+//! caller is gone. [`Gates::admit`] and the start of a cutover take the
+//! same lock, so once the gate is closed no new ticket exists, and once the
+//! count of tickets is zero every admitted write has ended: the durable
+//! position then covers every confirmed write, and no later write is
+//! confirmed while the gate stays closed. That is the precondition of
+//! [`SourceMove::enter_cutover`].
+//!
+//! The gate does not replace fencing: a write admitted after the commit
+//! (the gate opened once the claim was forgotten) is refused by the
+//! runtime, which no longer finds the claim.
+//!
+//! # Cost
+//!
+//! Admitting a write and giving its ticket back are one hash map operation
+//! each under a mutex: O(1) expected time. The map holds an entry only per
+//! graph with writes in flight or in a cutover. The drain waits on a
+//! notification, without polling.
+//!
+//! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use knotrel_cluster::{
+    CutoverBound, CutoverPosition, Epoch, MigrationRecord, SourceMove, SourceStatus, Versioned,
+};
+use knotrel_storage::wal::LogStore;
+use parking_lot::Mutex;
+
+use super::transfer::Exports;
+use crate::cluster::ClusterNode;
+
+/// The `Retry-After` of a write refused while the outcome of a move is
+/// unknown, and the least one given.
+const UNSETTLED_RETRY_AFTER: Duration = Duration::from_secs(1);
+
+/// How often the follow task reads the migration record.
+const FOLLOW_EVERY: Duration = Duration::from_millis(200);
+
+/// The write gates of the graphs this node serves, keyed by graph
+/// identifier. A graph has an entry only while it has writes in flight or
+/// is in a cutover.
+#[derive(Debug, Default)]
+pub(crate) struct Gates {
+    graphs: Mutex<HashMap<Arc<str>, Gate>>,
+    /// Woken whenever a graph's last ticket is given back.
+    drained: tokio::sync::Notify,
+}
+
+/// One graph's gate.
+#[derive(Debug, Default)]
+struct Gate {
+    /// Why writes are refused; `None` while they are admitted.
+    closed: Option<Closed>,
+    /// The tickets held by admitted writes.
+    in_flight: usize,
+    /// The cutover of the move at this epoch, if one started.
+    cutover: Option<(Epoch, SourceStatus)>,
+}
+
+/// Why a gate refuses writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Closed {
+    /// In the cutover, until the bound passes at this instant.
+    Until(Instant),
+    /// The outcome of the move is unknown.
+    Unsettled,
+}
+
+impl Closed {
+    /// The `Retry-After` of a refused write at `now`.
+    fn retry_after(self, now: Instant) -> Duration {
+        match self {
+            Self::Until(deadline) => deadline
+                .saturating_duration_since(now)
+                .max(UNSETTLED_RETRY_AFTER),
+            Self::Unsettled => UNSETTLED_RETRY_AFTER,
+        }
+    }
+}
+
+/// An admitted write: the cutover waits for it. Given back when dropped.
+#[derive(Debug)]
+pub(crate) struct WriteTicket {
+    gates: Arc<Gates>,
+    graph: Arc<str>,
+}
+
+impl Drop for WriteTicket {
+    fn drop(&mut self) {
+        let mut graphs = self.gates.graphs.lock();
+        let gate = graphs
+            .get_mut(&self.graph)
+            .expect("a gate with tickets in flight is kept");
+        gate.in_flight -= 1;
+        if gate.in_flight == 0 {
+            if gate.closed.is_none() && gate.cutover.is_none() {
+                graphs.remove(&self.graph);
+            }
+            self.gates.drained.notify_waiters();
+        }
+    }
+}
+
+impl Gates {
+    /// Admits a write of `graph` at `now`, or refuses it with the
+    /// `Retry-After` of its 503 `graph_moving` answer.
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        graph: &str,
+        now: Instant,
+    ) -> Result<WriteTicket, Duration> {
+        let mut graphs = self.graphs.lock();
+        let gate = graphs.entry(graph.into()).or_default();
+        if let Some(closed) = gate.closed {
+            return Err(closed.retry_after(now));
+        }
+        gate.in_flight += 1;
+        Ok(WriteTicket {
+            gates: Arc::clone(self),
+            graph: graph.into(),
+        })
+    }
+
+    /// Starts the cutover of `graph` at `epoch`: closes its gate until
+    /// `deadline`. Returns the status of the cutover already started at
+    /// that epoch, if any, without changing it.
+    fn begin(&self, graph: &str, epoch: Epoch, deadline: Instant) -> Result<(), SourceStatus> {
+        let mut graphs = self.graphs.lock();
+        let gate = graphs.entry(graph.into()).or_default();
+        if let Some((started, status)) = gate.cutover
+            && started == epoch
+        {
+            return Err(status);
+        }
+        gate.closed = Some(Closed::Until(deadline));
+        gate.cutover = Some((epoch, SourceStatus::Draining));
+        Ok(())
+    }
+
+    /// Records the status of `graph`'s cutover and closes or opens its gate
+    /// to match: writes stay refused until the move resumed or ended.
+    fn record(&self, graph: &str, epoch: Epoch, status: SourceStatus, deadline: Instant) {
+        let mut graphs = self.graphs.lock();
+        let gate = graphs.entry(graph.into()).or_default();
+        gate.closed = match status {
+            SourceStatus::Draining | SourceStatus::Cutover { .. } => Some(Closed::Until(deadline)),
+            SourceStatus::Uncertain => Some(Closed::Unsettled),
+            // Writes resume, or the runtime refuses them without the claim.
+            SourceStatus::Resumed
+            | SourceStatus::HandedOver
+            | SourceStatus::Released
+            | SourceStatus::Lost => None,
+        };
+        gate.cutover = match status {
+            SourceStatus::Resumed | SourceStatus::Released | SourceStatus::Lost => None,
+            _ => Some((epoch, status)),
+        };
+        if gate.closed.is_none() && gate.cutover.is_none() && gate.in_flight == 0 {
+            graphs.remove(graph);
+        }
+    }
+
+    /// The number of admitted writes of `graph` still running.
+    fn in_flight(&self, graph: &str) -> usize {
+        self.graphs
+            .lock()
+            .get(graph)
+            .map_or(0, |gate| gate.in_flight)
+    }
+
+    /// Waits until no admitted write of `graph` is running.
+    async fn drained(&self, graph: &str) {
+        loop {
+            let notified = self.drained.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.in_flight(graph) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Admits a replace of `graph`, which this node serves, in cluster mode:
+/// refused while a move of the graph from this node is open, copying
+/// included, since the copy follows the graph's log. The ticket is held
+/// until the replace ends, so a cutover waits for it.
+///
+/// # Errors
+///
+/// 503 `graph_moving` while a move is open or in its cutover, 503
+/// `graph_owner_unavailable` if the control plane cannot be read.
+pub(crate) async fn admit_replace(
+    cluster: &ClusterNode,
+    graph: &knotrel_runtime::GraphId,
+) -> Result<WriteTicket, Box<axum::response::Response>> {
+    let ticket = cluster
+        .gates()
+        .admit(graph.as_str(), cluster.now())
+        .map_err(|retry_after| Box::new(crate::cluster::moving(retry_after)))?;
+    let open = cluster
+        .plane()
+        .migration(crate::cluster::cluster_graph(graph))
+        .await
+        .map_err(|_| Box::new(crate::cluster::owner_unavailable()))?
+        .is_some_and(|record| {
+            !record.value.state.is_terminal() && record.value.source == *cluster.node_id()
+        });
+    if open {
+        return Err(Box::new(crate::cluster::moving(cluster.cutover())));
+    }
+    Ok(ticket)
+}
+
+/// The source's cutover of one move: what its follow task needs.
+struct Cutover {
+    cluster: ClusterNode,
+    exports: Arc<Exports>,
+    tenant: knotrel_runtime::TenantId,
+    graph: knotrel_cluster::GraphId,
+    epoch: Epoch,
+    log: Arc<dyn LogStore>,
+}
+
+/// Cuts the writes of `record`'s graph over to its destination, on this
+/// node, its source: closes the gate, waits for the admitted writes and
+/// records P, the durable position of `log` (see the module
+/// documentation). Returns the source's status; unless the move is settled,
+/// a task follows it to its end.
+///
+/// A second call for the same move answers the current status of the first
+/// one and changes nothing.
+pub(crate) async fn cut_over(
+    cluster: &ClusterNode,
+    exports: &Arc<Exports>,
+    record: Versioned<MigrationRecord>,
+    tenant: knotrel_runtime::TenantId,
+    log: Arc<dyn LogStore>,
+) -> SourceStatus {
+    let gates = cluster.gates();
+    let plane = Arc::clone(cluster.plane());
+    let bound = CutoverBound::from_millis(
+        u64::try_from(cluster.cutover().as_millis()).unwrap_or(CutoverBound::MAX_MS),
+    )
+    .unwrap_or_default();
+    let cutover = Cutover {
+        cluster: cluster.clone(),
+        exports: Arc::clone(exports),
+        tenant,
+        graph: record.value.graph.clone(),
+        epoch: record.value.epoch,
+        log,
+    };
+    let key = cutover.graph.as_str();
+    let now = cluster.now();
+    let deadline = now + Duration::from_millis(bound.as_millis());
+    if let Err(status) = gates.begin(key, cutover.epoch, deadline) {
+        return status;
+    }
+    let mut source = match SourceMove::suspend(record, cluster.node_id(), bound, now) {
+        Ok(source) => source,
+        // Not this node's move, or no longer copying.
+        Err(_) => {
+            gates.record(key, cutover.epoch, SourceStatus::Lost, now);
+            return SourceStatus::Lost;
+        }
+    };
+    let wait = source.deadline().saturating_duration_since(cluster.now());
+    let drained = tokio::time::timeout(wait, gates.drained(key)).await.is_ok();
+    let result = if drained {
+        source
+            .enter_cutover(plane.as_ref(), cutover.position(), cluster.now())
+            .await
+    } else {
+        // The bound passed first: P is not recorded, so the move aborts.
+        source.reconcile(plane.as_ref(), cluster.now()).await
+    };
+    warn_failed(&cutover.graph, "recording the cutover position", result);
+    let status = source.status();
+    if !cutover.settle(&mut source).await {
+        tokio::spawn(cutover.follow(source));
+    }
+    status
+}
+
+/// Logs the failure of a step of the move; the next step retries.
+fn warn_failed<T>(
+    graph: &knotrel_cluster::GraphId,
+    step: &str,
+    result: knotrel_cluster::ControlPlaneResult<T>,
+) {
+    if let Err(error) = result {
+        tracing::warn!(%graph, %error, step, "a step of the move failed; retrying");
+    }
+}
+
+impl Cutover {
+    /// P: the durable position of the log, once every admitted write ended.
+    fn position(&self) -> CutoverPosition {
+        CutoverPosition(self.log.durable_position().get())
+    }
+
+    /// Follows the move until it is settled, every [`FOLLOW_EVERY`]: records
+    /// P again while it was not delivered and every admitted write ended,
+    /// else reads the record.
+    async fn follow(self, mut source: SourceMove) {
+        loop {
+            tokio::time::sleep(FOLLOW_EVERY).await;
+            self.step(&mut source).await;
+            if self.settle(&mut source).await {
+                return;
+            }
+        }
+    }
+
+    /// One step of [`Self::follow`].
+    async fn step(&self, source: &mut SourceMove) {
+        let plane = Arc::clone(self.cluster.plane());
+        let now = self.cluster.now();
+        let drained = self.cluster.gates().in_flight(self.graph.as_str()) == 0;
+        let result = if source.status() == SourceStatus::Draining && drained {
+            source
+                .enter_cutover(plane.as_ref(), self.position(), now)
+                .await
+        } else {
+            source.reconcile(plane.as_ref(), now).await
+        };
+        warn_failed(&self.graph, "following the move", result);
+    }
+
+    /// Applies the move's status to the gate and, once it ended, to the
+    /// node. Returns whether nothing is left to do.
+    async fn settle(&self, source: &mut SourceMove) -> bool {
+        let key = self.graph.as_str();
+        let gates = self.cluster.gates();
+        if source.status() == SourceStatus::HandedOver {
+            // Stop serving the graph, reads included, before the claim goes.
+            self.cluster.forget(key);
+            self.cluster.quarantine(&self.tenant, key);
+            self.exports.close(&self.graph);
+            let plane = Arc::clone(self.cluster.plane());
+            let released = source.release(plane.as_ref()).await;
+            warn_failed(&self.graph, "releasing the claim", released);
+        }
+        let status = source.status();
+        gates.record(key, self.epoch, status, source.deadline());
+        match status {
+            SourceStatus::Resumed | SourceStatus::Lost => {
+                self.exports.close(&self.graph);
+                tracing::info!(graph = %self.graph, ?status, "the move ended without a commit");
+                true
+            }
+            SourceStatus::Released => {
+                tracing::info!(graph = %self.graph, "the move committed; the claim is released");
+                true
+            }
+            SourceStatus::Draining
+            | SourceStatus::Cutover { .. }
+            | SourceStatus::Uncertain
+            | SourceStatus::HandedOver => false,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "source_tests.rs"]
+mod tests;

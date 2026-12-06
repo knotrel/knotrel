@@ -690,6 +690,13 @@ pub(crate) enum ClusterRefusal {
     /// not be confirmed before the answer: the outcome is unknown (HTTP 503
     /// `commit_unconfirmed`).
     CommitUnconfirmed,
+    /// The graph is in the write cutover of a planned move from this node:
+    /// the write was not admitted (HTTP 503 `graph_moving` with this
+    /// `Retry-After`, ADR 0028 decision 5).
+    Moving {
+        /// The advised wait before a retry.
+        retry_after: Duration,
+    },
 }
 
 /// The cluster answer of a fencing refusal: nothing ran.
@@ -3564,6 +3571,27 @@ impl Service {
         .await
     }
 
+    /// Admits a write of a created graph through its move's write gate, in
+    /// cluster mode: `None` without cluster mode and for the default graph.
+    ///
+    /// # Errors
+    ///
+    /// [`ClusterRefusal::Moving`] while the graph is in the write cutover
+    /// of a planned move from this node.
+    pub(crate) fn admit_write(
+        &self,
+        target: &Target,
+    ) -> Result<Option<crate::migration::source::WriteTicket>, ServiceError> {
+        let (Some(cluster), Target::Graph(scoped)) = (self.cluster(), target) else {
+            return Ok(None);
+        };
+        cluster
+            .gates()
+            .admit(scoped.handle.id().as_str(), cluster.now())
+            .map(Some)
+            .map_err(|retry_after| ServiceError::Cluster(ClusterRefusal::Moving { retry_after }))
+    }
+
     /// The durable write path of a request containing a mutation (ADR 0019).
     ///
     /// The batch runs under the exclusive lock inside a group commit
@@ -3595,6 +3623,7 @@ impl Service {
             request_digest: request_digest(&encoded),
             key,
         });
+        let ticket = self.admit_write(target)?;
         let (admitted, job_guard) = self.admit_on(target, Lane::Shared)?;
         let job = admitted.start().await;
         let worker_target = target.clone();
@@ -3608,6 +3637,9 @@ impl Service {
             let _span = span.enter();
             JobClock::start(clock.as_ref());
             let _job_guard = job_guard;
+            // Given back when the worker ends, even without a caller: a
+            // cutover waits for it (ADR 0028 decision 3).
+            let _ticket = ticket;
             let job = job;
             service.make_resident(&job)?;
             let mut panic_guard = WorkerPanicGuard {

@@ -241,6 +241,8 @@ struct Inner {
     state: Arc<Ownerships>,
     /// Serializes joining and renewing, so a renewal never races a rejoin.
     membership: tokio::sync::Mutex<()>,
+    /// The write gates of planned moves from this node.
+    gates: Arc<crate::migration::source::Gates>,
 }
 
 /// The lease and claims of a node: its [`OwnershipProvider`].
@@ -300,6 +302,7 @@ impl ClusterNode {
                     claims: Mutex::new(Claims::default()),
                 }),
                 membership: tokio::sync::Mutex::new(()),
+                gates: Arc::default(),
             }),
         }
     }
@@ -368,6 +371,21 @@ impl ClusterNode {
     /// them by hand).
     pub(crate) fn runs_background(&self) -> bool {
         self.inner.link.background
+    }
+
+    /// This node's identifier.
+    pub(crate) fn node_id(&self) -> &ClusterNodeId {
+        &self.inner.node
+    }
+
+    /// The current instant on the lease clock.
+    pub(crate) fn now(&self) -> Instant {
+        self.inner.link.clock.now()
+    }
+
+    /// The write gates of planned moves from this node (ADR 0028).
+    pub(crate) fn gates(&self) -> &Arc<crate::migration::source::Gates> {
+        &self.inner.gates
     }
 
     /// The bound of a planned move's write cutover
@@ -598,7 +616,7 @@ impl ClusterNode {
     }
 
     /// Quarantines the local copy of `graph`, if this node has one.
-    fn quarantine(&self, tenant: &knotrel_runtime::TenantId, graph: &str) {
+    pub(crate) fn quarantine(&self, tenant: &knotrel_runtime::TenantId, graph: &str) {
         let local = knotrel_runtime::GraphId::parse(graph)
             .ok()
             .and_then(|id| self.inner.runtime.get(tenant, &id).ok());
