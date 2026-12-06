@@ -63,6 +63,17 @@
 //!   their SHA-256 digests and is published last;
 //!   [`backup::verify_backup_set`] checks every file against it.
 //!
+//! # Moving a durable graph (planned, unreleased)
+//!
+//! - [`transfer`]: the storage side of moving a durable graph to another
+//!   node ([ADR 0028](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md)).
+//!   [`transfer::TransferSource`] pins the newest checkpoint with a
+//!   truncation hold and writes it, then the log records after a position;
+//!   [`transfer::MigrationCopy`] receives them on the destination under a
+//!   migration mark, detects a gap in the stream, and publishes the copy at
+//!   the final position once every record verifies. A migration copy is
+//!   never adopted as a graph until it is claimed.
+//!
 //! The log and the catalog also have in-memory implementations with fault
 //! injection ([`wal::MemoryLogStore`], [`catalog::MemoryCatalogStore`]).
 //!
@@ -130,6 +141,7 @@ mod local;
 mod store;
 #[cfg(test)]
 mod testfs;
+pub mod transfer;
 pub mod wal;
 
 pub use error::{CorruptKind, ImageError, IoOp, Limit, StoreError};
