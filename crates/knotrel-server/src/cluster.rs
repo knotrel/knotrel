@@ -250,6 +250,13 @@ pub(crate) struct Ownerships {
     claims: Mutex<Claims>,
 }
 
+impl Ownerships {
+    /// The graphs whose claims this node holds.
+    fn held(&self) -> Vec<Arc<str>> {
+        self.claims.lock().held.keys().cloned().collect()
+    }
+}
+
 impl OwnershipProvider for Ownerships {
     fn ownership(&self, graph: &knotrel_runtime::GraphId) -> Ownership {
         let LeaseState::Held { deadline, .. } = *self.lease.lock() else {
@@ -621,6 +628,7 @@ impl ClusterNode {
         tenant: TenantId,
         graph: knotrel_cluster::GraphId,
         record: &knotrel_runtime::GraphRecord,
+        residency: knotrel_runtime::Residency,
         creation: Option<knotrel_cluster::CreationRequest>,
     ) -> Result<knotrel_cluster::CreateOutcome, ControlPlaneError> {
         let now_ms = std::time::SystemTime::now()
@@ -634,7 +642,7 @@ impl ClusterNode {
             .create_graph(knotrel_cluster::NewGraph {
                 graph,
                 tenant,
-                record: encode_record(record),
+                record: encode_record(record, residency),
                 owner: self.inner.node.clone(),
                 creation,
                 tenant_max_graphs: None,
@@ -665,6 +673,178 @@ impl ClusterNode {
             .activate_graph(graph, self.inner.node.clone(), epoch)
             .await
             .map(drop)
+    }
+
+    /// `graph`'s catalog entry, if catalogued.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn entry(
+        &self,
+        graph: knotrel_cluster::GraphId,
+    ) -> Result<Option<knotrel_cluster::Versioned<CatalogEntry>>, ControlPlaneError> {
+        self.inner.link.plane.graph(graph).await
+    }
+
+    /// One page of `tenant`'s catalog entries after `after`.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn list(
+        &self,
+        tenant: TenantId,
+        after: Option<knotrel_cluster::GraphId>,
+        limit: usize,
+    ) -> Result<knotrel_cluster::GraphPage, ControlPlaneError> {
+        self.inner
+            .link
+            .plane
+            .list_graphs(tenant, after, limit)
+            .await
+    }
+
+    /// Replaces `graph`'s record if its entry is still at `expected`.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn update_record(
+        &self,
+        graph: knotrel_cluster::GraphId,
+        expected: knotrel_cluster::Revision,
+        record: String,
+    ) -> Result<knotrel_cluster::Versioned<CatalogEntry>, ControlPlaneError> {
+        self.inner
+            .link
+            .plane
+            .update_record(graph, expected, record)
+            .await
+    }
+
+    /// Marks `graph` `Deleting` if its entry is still at `expected`.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn mark_deleting(
+        &self,
+        graph: knotrel_cluster::GraphId,
+        expected: knotrel_cluster::Revision,
+    ) -> Result<knotrel_cluster::Versioned<CatalogEntry>, ControlPlaneError> {
+        self.inner.link.plane.mark_deleting(graph, expected).await
+    }
+
+    /// Removes a `Deleting` graph's entry (and this node's claim, if held),
+    /// then forgets the claim here.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn remove(
+        &self,
+        graph: knotrel_cluster::GraphId,
+        expected: knotrel_cluster::Revision,
+    ) -> Result<(), ControlPlaneError> {
+        let removed = self
+            .inner
+            .link
+            .plane
+            .remove_graph(graph.clone(), expected, self.inner.node.clone())
+            .await;
+        if removed.is_ok() {
+            self.forget(graph.as_str());
+        }
+        removed
+    }
+
+    /// Whether any node holds a claim on `graph`.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn is_claimed(
+        &self,
+        graph: knotrel_cluster::GraphId,
+    ) -> Result<bool, ControlPlaneError> {
+        Ok(self.inner.link.plane.claim_of(graph).await?.is_some())
+    }
+
+    /// Starts the task that completes the deletions other nodes mark on
+    /// this node's graphs ([ADR 0027] decision 6), when built inside a
+    /// Tokio runtime. It watches the catalog from the current revision; on
+    /// start and after each broken watch it first checks the entries of the
+    /// graphs this node holds, so a marking made meanwhile is not missed.
+    /// It holds the service weakly and ends with it.
+    ///
+    /// [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
+    pub(crate) fn start_deletions(
+        &self,
+        service: crate::service::WeakService,
+        graphs: Arc<crate::graphs::Graphs>,
+    ) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let plane = Arc::clone(&self.inner.link.plane);
+        let node = self.inner.node.clone();
+        let state = Arc::downgrade(&self.inner.state);
+        handle.spawn(async move {
+            loop {
+                let Ok(revision) = plane.current_revision().await else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                // The graphs held now: a marking made before the watch
+                // starts is found here.
+                let Some(held) = state.upgrade().map(|state| state.held()) else {
+                    return;
+                };
+                for graph in held {
+                    let Ok(graph) = knotrel_cluster::GraphId::new(&*graph) else {
+                        continue;
+                    };
+                    if let Ok(Some(entry)) = plane.graph(graph).await
+                        && entry.value.state == CatalogState::Deleting
+                        && entry.value.owner == node
+                        && !complete(&service, &graphs, &entry).await
+                    {
+                        return;
+                    }
+                }
+                let Ok(mut watcher) = plane
+                    .watch(knotrel_cluster::WatchScope::Catalog, revision)
+                    .await
+                else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                while let Ok(event) = watcher.next().await {
+                    if let knotrel_cluster::Change::Graph(entry) = event.change
+                        && entry.value.state == CatalogState::Deleting
+                        && entry.value.owner == node
+                        && !complete(&service, &graphs, &entry).await
+                    {
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+
+        /// Completes one marked deletion; `false` once the service is gone.
+        async fn complete(
+            service: &crate::service::WeakService,
+            graphs: &crate::graphs::Graphs,
+            entry: &knotrel_cluster::Versioned<CatalogEntry>,
+        ) -> bool {
+            let Some(service) = service.upgrade() else {
+                return false;
+            };
+            crate::graphs::complete_cluster_deletion(&service, graphs, entry).await;
+            true
+        }
     }
 
     /// Whether the catalog entry `entry` names this node as the owner.
@@ -856,12 +1036,24 @@ pub(crate) async fn owned_graph(
 /// The record of a graph as its catalog entry stores it: a JSON object with
 /// the record's fields (`created_at`, `revision`, and `engine`, `mode`,
 /// `persistence`, `name`, `description`, `environment` when set, and
-/// `metadata`). The control plane treats it as opaque text; any node serves
-/// the graph's resource from it.
-pub(crate) fn encode_record(record: &knotrel_runtime::GraphRecord) -> String {
+/// `metadata`) and the graph's `residency` (`resident` or `bounded`). The
+/// control plane treats it as opaque text; any node serves the graph's
+/// resource from it ([`decode_record`]).
+pub(crate) fn encode_record(
+    record: &knotrel_runtime::GraphRecord,
+    residency: knotrel_runtime::Residency,
+) -> String {
     let mut object = serde_json::Map::new();
     object.insert("created_at".into(), record.created_at().into());
     object.insert("revision".into(), record.revision().into());
+    object.insert(
+        "residency".into(),
+        match residency {
+            knotrel_runtime::Residency::Bounded => "bounded",
+            _ => "resident",
+        }
+        .into(),
+    );
     for (name, value) in [
         ("engine", record.engine()),
         ("mode", record.mode()),
@@ -885,6 +1077,72 @@ pub(crate) fn encode_record(record: &knotrel_runtime::GraphRecord) -> String {
         ),
     );
     serde_json::Value::Object(object).to_string()
+}
+
+/// A catalog entry's record, decoded ([`encode_record`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CatalogRecord {
+    /// The graph's record.
+    pub(crate) record: knotrel_runtime::GraphRecord,
+    /// Whether the graph is `bounded` (else `resident`).
+    pub(crate) bounded: bool,
+}
+
+/// Decodes a record written by [`encode_record`]; `None` for text this
+/// release does not read (a record written by a newer release, or
+/// damaged), which the caller reports as a server error.
+pub(crate) fn decode_record(text: &str) -> Option<CatalogRecord> {
+    use knotrel_runtime::{GraphRecord, RecordPatch};
+
+    let serde_json::Value::Object(object) = serde_json::from_str(text).ok()? else {
+        return None;
+    };
+    let text_of = |name: &str| object.get(name).and_then(serde_json::Value::as_str);
+    let mut record = GraphRecord::new(object.get("created_at")?.as_u64()?);
+    if let Some(engine) = text_of("engine") {
+        record = record.with_engine(engine).ok()?;
+    }
+    if let Some(mode) = text_of("mode") {
+        record = record.with_mode(mode).ok()?;
+    }
+    if let Some(persistence) = text_of("persistence") {
+        record = record.with_persistence(persistence).ok()?;
+    }
+    let some = |name: &str| text_of(name).map(|value| Some(value.to_owned()));
+    let metadata = match object.get("metadata") {
+        None => std::collections::BTreeMap::new(),
+        Some(serde_json::Value::Object(map)) => map
+            .iter()
+            .map(|(key, value)| Some((key.clone(), Some(value.as_str()?.to_owned()))))
+            .collect::<Option<_>>()?,
+        Some(_) => return None,
+    };
+    let patch = RecordPatch {
+        name: some("name"),
+        description: some("description"),
+        environment: some("environment"),
+        metadata,
+        clear_metadata: false,
+    };
+    let revision = std::num::NonZeroU64::new(object.get("revision")?.as_u64()?)?;
+    let record = record.with_patch(&patch).ok()?.with_revision(revision);
+    let bounded = match text_of("residency")? {
+        "bounded" => true,
+        "resident" => false,
+        _ => return None,
+    };
+    Some(CatalogRecord { record, bounded })
+}
+
+/// The control plane's tenant as the runtime's: the inverse of
+/// [`cluster_tenant`] (both accept the same names).
+pub(crate) fn runtime_tenant(tenant: &TenantId) -> knotrel_runtime::TenantId {
+    tenant
+        .name()
+        .map_or_else(knotrel_runtime::TenantId::local_default, |name| {
+            knotrel_runtime::TenantId::new(name)
+                .expect("runtime and cluster tenant names follow the same rules")
+        })
 }
 
 /// The runtime's tenant as the control plane's. Both accept the same names
@@ -962,6 +1220,54 @@ mod tests {
             .with_internal_advertise_url("https://n1.internal:7443")
             .unwrap();
         assert_eq!(internal_url(&explicit), "https://n1.internal:7443");
+    }
+
+    #[test]
+    fn catalog_records_round_trip() {
+        use knotrel_runtime::{GraphRecord, RecordPatch, Residency};
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("team".to_owned(), Some("graphs".to_owned()));
+        let record = GraphRecord::new(1_700_000_000)
+            .with_engine("cluster_forest")
+            .unwrap()
+            .with_mode("durable")
+            .unwrap()
+            .with_persistence("wal")
+            .unwrap()
+            .with_patch(&RecordPatch {
+                name: Some(Some("orders".into())),
+                description: Some(Some("a \"quoted\" text".into())),
+                environment: Some(Some("prod".into())),
+                metadata,
+                clear_metadata: false,
+            })
+            .unwrap()
+            .with_revision(std::num::NonZeroU64::new(7).unwrap());
+        for (residency, bounded) in [(Residency::Bounded, true), (Residency::Resident, false)] {
+            let decoded = decode_record(&encode_record(&record, residency)).unwrap();
+            assert_eq!(
+                decoded,
+                CatalogRecord {
+                    record: record.clone(),
+                    bounded
+                }
+            );
+        }
+        let bare = GraphRecord::new(0);
+        assert_eq!(
+            decode_record(&encode_record(&bare, Residency::Resident))
+                .unwrap()
+                .record,
+            bare
+        );
+        for damaged in [
+            "",
+            "[]",
+            "{}",
+            r#"{"created_at":1,"revision":0,"residency":"resident"}"#,
+        ] {
+            assert!(decode_record(damaged).is_none(), "{damaged}");
+        }
     }
 
     #[test]
@@ -1778,6 +2084,119 @@ mod node_tests {
         .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reused}");
         assert_eq!(reused["code"], "idempotency_key_reused");
+    }
+
+    /// Waits up to two seconds for `done`.
+    async fn eventually(mut done: impl AsyncFnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if done().await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn any_node_serves_the_resource_routes_from_the_catalog() {
+        let plane = knotrel_cluster::MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "resources").await;
+        let n2 = node(&plane, "n2", "resources").await;
+        let (_, _, first) = send(
+            &n1,
+            "POST",
+            "/v1/graphs",
+            &[],
+            Some(serde_json::json!({"name": "on-n1"})),
+        )
+        .await;
+        let (_, _, second) = send(
+            &n2,
+            "POST",
+            "/v1/graphs",
+            &[],
+            Some(serde_json::json!({"mode": "durable", "name": "on-n2"})),
+        )
+        .await;
+        let (a, b) = (
+            first["id"].as_str().unwrap(),
+            second["id"].as_str().unwrap(),
+        );
+
+        // The listing is cluster-wide on every node, in identifier order.
+        let mut expected = vec![a.to_owned(), b.to_owned()];
+        expected.sort();
+        for node in [&n1, &n2] {
+            let (status, _, body) = send(node, "GET", "/v1/graphs", &[], None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let ids: Vec<_> = body["graphs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|graph| graph["id"].as_str().unwrap().to_owned())
+                .collect();
+            assert_eq!(ids, expected);
+        }
+
+        // A record update on n2 of n1's graph is seen from both nodes.
+        let path = format!("/v1/graphs/{a}");
+        let (status, headers, body) = send(
+            &n2,
+            "PATCH",
+            &path,
+            &[("if-match", "\"1\"")],
+            Some(serde_json::json!({"description": "patched on n2"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(headers["etag"], "\"2\"");
+        let (status, _, body) = send(
+            &n2,
+            "PATCH",
+            &path,
+            &[("if-match", "\"1\"")],
+            Some(serde_json::json!({"description": "stale"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+        for node in [&n1, &n2] {
+            let (status, _, body) = send(node, "GET", &path, &[], None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(body["description"], "patched on n2");
+            assert_eq!(body["revision"], "2");
+            assert_eq!(body["name"], "on-n1");
+        }
+
+        // A deletion on n2 of n1's graph is completed by n1.
+        let (status, _, body) = send(&n2, "DELETE", &path, &[], None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let local = knotrel_runtime::GraphId::parse(a).unwrap();
+        let tenant = knotrel_runtime::TenantId::local_default();
+        let catalog = plane.connect();
+        assert!(
+            eventually(async || {
+                n1.service.runtime().get(&tenant, &local).is_err()
+                    && catalog
+                        .graph(knotrel_cluster::GraphId::new(a).unwrap())
+                        .await
+                        .unwrap()
+                        .is_none()
+            })
+            .await,
+            "n1 completes the deletion"
+        );
+        for node in [&n1, &n2] {
+            let (status, _, _) = send(node, "GET", &path, &[], None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+
+        // On its owner, a deletion is done at once.
+        let path = format!("/v1/graphs/{b}");
+        let (status, _, body) = send(&n2, "DELETE", &path, &[], None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let (status, _, body) = send(&n1, "GET", "/v1/graphs", &[], None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["graphs"], serde_json::json!([]));
     }
 
     #[tokio::test]
