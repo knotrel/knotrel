@@ -14,6 +14,7 @@
 //! | log segment | `wal/segment-<base>.knrw` | 1 | 1 |
 //! | catalog | `catalog-<sequence>.knrc` | 1 | 1 |
 //! | backup manifest | `<backup_id>/MANIFEST` | 1 | 1 |
+//! | migration mark | `MIGRATION` of a migration copy (new in 1.5) | 1 | 1 |
 //!
 //! No release writes a newer version of a format into an existing directory
 //! without an explicit opt-in; 1.4 writes no newer version of any format 1.3
@@ -36,6 +37,7 @@ use crate::backup::MANIFEST_FORMAT_VERSION;
 use crate::catalog::CATALOG_FORMAT_VERSION;
 use crate::checkpoint::CHECKPOINT_FORMAT_VERSION;
 use crate::format::FORMAT_VERSION;
+use crate::transfer::MIGRATION_MARK_FORMAT_VERSION;
 use crate::wal::SEGMENT_FORMAT_VERSION;
 
 /// A versioned storage format.
@@ -51,16 +53,19 @@ pub enum Format {
     Catalog,
     /// The manifest of a backup set.
     BackupManifest,
+    /// The mark of a migration copy ([`crate::transfer`]).
+    MigrationMark,
 }
 
 impl Format {
     /// Every format, in the order of the table above.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Snapshot,
         Self::Checkpoint,
         Self::LogSegment,
         Self::Catalog,
         Self::BackupManifest,
+        Self::MigrationMark,
     ];
 
     /// The format's name in messages, such as `"log segment"`.
@@ -72,6 +77,7 @@ impl Format {
             Self::LogSegment => "log segment",
             Self::Catalog => "catalog",
             Self::BackupManifest => "backup manifest",
+            Self::MigrationMark => "migration mark",
         }
     }
 
@@ -84,6 +90,7 @@ impl Format {
             Self::LogSegment => SEGMENT_FORMAT_VERSION,
             Self::Catalog => CATALOG_FORMAT_VERSION,
             Self::BackupManifest => MANIFEST_FORMAT_VERSION,
+            Self::MigrationMark => MIGRATION_MARK_FORMAT_VERSION,
         }
     }
 
@@ -96,6 +103,7 @@ impl Format {
             Self::LogSegment => &[SEGMENT_FORMAT_VERSION],
             Self::Catalog => &[CATALOG_FORMAT_VERSION],
             Self::BackupManifest => &[MANIFEST_FORMAT_VERSION],
+            Self::MigrationMark => &[MIGRATION_MARK_FORMAT_VERSION],
         }
     }
 
@@ -184,7 +192,8 @@ mod tests {
                 "checkpoint",
                 "log segment",
                 "catalog",
-                "backup manifest"
+                "backup manifest",
+                "migration mark"
             ]
         );
     }
