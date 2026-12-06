@@ -267,6 +267,23 @@ fn bounded(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// An upper bound of the encoded bytes of one outcome: the largest is an
+/// error, `1 + 2 + code + 2 + message + 1 + 8` bytes, and every code and
+/// message the server produces is far below the 240 bytes left for them
+/// (test `every_outcome_fits_its_bound`). For the idempotency window's
+/// reservation (#295); an outcome beyond it would still be accounted after
+/// the batch.
+pub(crate) const OUTCOME_BOUND_BYTES: u64 = 256;
+
+/// An upper bound of [`encode_outcomes`]'s length for `operations`
+/// outcomes. O(1).
+pub(crate) fn outcomes_bound(operations: usize) -> u64 {
+    (operations as u64)
+        .saturating_mul(OUTCOME_BOUND_BYTES)
+        .saturating_add(5)
+        .min(knotrel_storage::wal::MAX_OUTCOMES_BYTES as u64)
+}
+
 /// Encodes the outcomes of a request (module documentation, version 1).
 /// Messages longer than 65 535 bytes are truncated (none is). `O(n)`.
 pub(crate) fn encode_outcomes(outcomes: &[Outcome]) -> Vec<u8> {
@@ -834,6 +851,50 @@ fn check_checkpoint(image: &LogicalImage, settings: GraphSettings) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_outcome_fits_its_bound() {
+        use knotrel_core::{GraphError, LifecycleError};
+        let max = u64::MAX;
+        let mut outcomes: Vec<Outcome> = [
+            GraphError::NodeLimitExceeded { limit: usize::MAX },
+            GraphError::EdgeLimitExceeded { limit: usize::MAX },
+            GraphError::SelfLoop { node: max },
+            GraphError::UnknownNode { node: max },
+        ]
+        .into_iter()
+        .map(Outcome::from)
+        .collect();
+        outcomes.extend(
+            [
+                LifecycleError::UnknownEdge {
+                    source: max,
+                    target: max,
+                },
+                LifecycleError::ConflictingNode { node: max },
+                LifecycleError::ConflictingEdge {
+                    source: max,
+                    target: max,
+                },
+            ]
+            .into_iter()
+            .map(Outcome::from),
+        );
+        outcomes.push(Outcome::Error {
+            code: ErrorCode::TopologyLifecycleDisabled,
+            message: crate::api::LIFECYCLE_DISABLED_MESSAGE.to_owned(),
+            expected_sequence: Some(max),
+        });
+        for outcome in &outcomes {
+            let encoded = encode_outcomes(std::slice::from_ref(outcome));
+            assert!(
+                (encoded.len() as u64 - 5) <= OUTCOME_BOUND_BYTES,
+                "{outcome:?}"
+            );
+        }
+        assert!(encode_outcomes(&outcomes).len() as u64 <= outcomes_bound(outcomes.len()));
+        assert_eq!(outcomes_bound(0), 5);
+    }
 
     fn n(id: u64) -> WireNode {
         WireNode(id)
