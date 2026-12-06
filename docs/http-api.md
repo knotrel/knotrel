@@ -922,8 +922,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_RATE_LIMIT_BURST` | Experimental (new in 1.4). Bucket size from 1 to 1 000 000: requests an idle identity may send at once. Requires `KNOTREL_RATE_LIMIT` | `n` of `KNOTREL_RATE_LIMIT` |
 | `KNOTREL_AUDIT` | Experimental (new in 1.4). `off`, `changes` or `all`: which requests write an [audit event](#audit-output). A level other than `off` requires `KNOTREL_AUTH=gateway-identity` | `off` |
 | `KNOTREL_DATA_DIR` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md); [persisted graphs](#persisted-graphs-experimental-new-in-14)). Path of the data directory: the catalog of persisted graphs and one directory per graph, `graphs/<graph_id>/`. Created if missing and locked at startup, after every other setting is validated; startup fails if another process holds the lock, the directory cannot be created, read or locked, it needs a storage format upgrade that `KNOTREL_STORAGE_FORMAT_UPGRADE` does not allow, the catalog is corrupt, of an unknown format version or holds more than `KNOTREL_MAX_GRAPHS` graphs, or a catalogued graph cannot be reopened with the current settings (an engine without topology lifecycle support while `KNOTREL_TOPOLOGY_LIFECYCLE=true`, or more graphs for a tenant than `KNOTREL_TENANT_MAX_GRAPHS`). In source-managed mode the default graph's snapshots are in `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. The logs and checkpoints of [durable graphs](#durable-graphs-experimental-new-in-14) are in `graphs/<graph_id>/wal/` and `graphs/<graph_id>/snapshots/`; startup also fails if a durable graph's log is missing, locked or corrupt, has a gap, or replays differently. With `KNOTREL_MODE=durable` the default graph's log is created on first start in `graphs/default/wal/`, or the graph is recovered from it; startup fails if `graphs/default/` holds checkpoints or snapshots but no log. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR` | unset (nothing persisted) |
-| `KNOTREL_WAL_CHECKPOINT_BYTES` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md); [durable graphs](#durable-graphs-experimental-new-in-14)). Log bytes written since the newest checkpoint of a durable graph after which an automatic checkpoint is taken in the background; `0` or 1 048 576 (1 MiB) to 1 099 511 627 776 (1 TiB). `0` takes none: checkpoints are then only taken on demand, and the log grows until one is | `67108864` (64 MiB) |
-| `KNOTREL_STORAGE_FORMAT_UPGRADE` | Experimental (new in 1.5, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md) decision 7). Exactly `true` or `false`; `true` requires `KNOTREL_DATA_DIR`. `true` allows the server to rewrite a data directory whose files hold an older format version, which this release reads but no longer writes, into the newest version, before it opens the directory. With `false`, such a directory fails startup with the format, the version found and the version required, and nothing is written. After an upgrade the previous release can no longer open the directory: take backups first, since restoring one with the previous release is the only way back. An upgrade interrupted by a crash is finished at the next start, with or without the opt-in. No format of this release needs an upgrade: a 1.4 data directory opens unchanged either way ([storage format versions](compatibility.md#71-storage-format-versions)) | `false` |
+| `KNOTREL_WAL_CHECKPOINT_BYTES` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md); [durable graphs](#durable-graphs-experimental-new-in-14)). Log bytes written since the newest checkpoint of a durable graph after which an automatic checkpoint is taken in the background; `0` or 1 048 576 (1 MiB) to 1 099 511 627 776 (1 TiB). `0` takes none: checkpoints are then only taken on demand, and the log grows until one is. It also sets the size of the log's segment files, a quarter of it from 256 KiB to 64 MiB, which bounds how much log is kept ([log space](#durable-graphs-experimental-new-in-14)) | `67108864` (64 MiB) |
+| `KNOTREL_STORAGE_FORMAT_UPGRADE` | Experimental (new in 1.5, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md) decision 7). Exactly `true` or `false`; `true` requires `KNOTREL_DATA_DIR`. `true` allows the server to rewrite a data directory whose files hold an older format version, which this release reads but no longer writes, into the newest version, before it opens the directory. With `false`, such a directory fails startup with the format, the version found and the version required, and nothing is written. After an upgrade the previous release can no longer open the directory: take backups first, since restoring one with the previous release is the only way back. An upgrade interrupted by a crash is finished at the next start, with or without the opt-in. Outside cluster mode no format of this release needs an upgrade: a 1.4 data directory opens unchanged either way. Cluster mode upgrades the catalog to version 2 at its first start ([storage format versions](compatibility.md#71-storage-format-versions)) | `false` |
 | `KNOTREL_CLUSTER` | Experimental (new in 1.5, under development, [cluster mode](#cluster-mode-experimental-new-in-15)). Exactly `true` or `false`. `true` turns cluster mode on and requires `KNOTREL_DATA_DIR`, `KNOTREL_STORAGE_FORMAT_UPGRADE=true` (cluster mode records ownership epochs in a newer catalog format), and every `KNOTREL_CLUSTER_*` setting below except the cutover bound. With `false`, every `KNOTREL_CLUSTER_*` variable fails startup, and the server opens no connection to etcd | `false` |
 | `KNOTREL_CLUSTER_NODE_ID` | Experimental (new in 1.5). This node's identifier, unique in the cluster: 1 to 64 ASCII letters, digits, `.`, `_` and `-` | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` or `https://` origin where clients reach this node, such as `https://n1.example:8080`, returned in owner hints and in `GET /v1/info`: a host (name, IPv4 address or bracketed IPv6 address) and an optional port, with no user information, path, query or fragment; one trailing `/` is removed. At most 2048 bytes | none (required in cluster mode) |
@@ -1541,8 +1541,37 @@ position (its `state_version`), in `graphs/<graph_id>/snapshots/`. One is
 taken automatically, in the background, once `KNOTREL_WAL_CHECKPOINT_BYTES`
 of log have been written since the newest one, and on demand with
 `POST /v1/graphs/{graph_id}/snapshots` (role `graph-admin` on the graph's
-tenant). The two newest checkpoints are kept. Log segments are deleted only
-once a published checkpoint covers them.
+tenant). The two newest checkpoints are kept.
+
+**Log space.** The log of a durable graph is a sequence of segment files in
+`graphs/<graph_id>/wal/`. Writes go to the newest segment, the active one; a
+new segment is started once the active one reaches a quarter of
+`KNOTREL_WAL_CHECKPOINT_BYTES`, at least 256 KiB and at most 64 MiB (64 MiB
+when automatic checkpoints are off; new in 1.5, before which segments were
+always 64 MiB). A segment is deleted, and its space comes back, once all of
+these hold:
+
+- both kept checkpoints are at or after its last record, so recovery can
+  start from either without it;
+- it is not the active segment;
+- no backup is copying it and no migration is streaming it to another node.
+  Such a copy holds the records it still needs, and the segments it was the
+  only one to need are deleted as soon as it finishes or moves past them (new
+  in 1.5; before, they waited for the next checkpoint).
+
+Deletion happens when a checkpoint is published, when a backup or migration
+finishes or moves on, and when the graph is recovered at startup (new in 1.5).
+The space a segment holds comes back at the first checkpoint that is at
+least the second one after its last record and finds it closed. Under steady
+writes with automatic checkpoints, a graph therefore keeps roughly two
+checkpoint intervals of log plus part of a segment, about two to three times
+`KNOTREL_WAL_CHECKPOINT_BYTES`, and more while checkpoints take longer than
+writes take to fill an interval. What delays the
+space: a long-running backup or migration of the graph; a checkpoint that
+failed (the server logs it and the next one deletes the segments); and, with
+`KNOTREL_WAL_CHECKPOINT_BYTES=0`, the absence of on-demand checkpoints. A
+graph that stops writing keeps the log written since its older kept
+checkpoint, which is needed to recover from it.
 
 **Recovery.** At startup a durable graph opens its log (a torn tail record is
 truncated), restores its newest valid checkpoint and replays the later
@@ -1944,8 +1973,9 @@ The response is the graph resource with the `restore` report. A backup or
 replace of the graph already running answers 409 `backup_in_progress`.
 Format versions are covered in
 [compatibility.md](compatibility.md#71-storage-format-versions): neither 1.4
-nor 1.5 needs a format upgrade. Take a backup before you allow one with
-`KNOTREL_STORAGE_FORMAT_UPGRADE`: it is the way back to the older release.
+nor 1.5 outside cluster mode needs a format upgrade. Take a backup before you
+allow one with `KNOTREL_STORAGE_FORMAT_UPGRADE`: it is the way back to the
+older release.
 
 **No point-in-time recovery.** A backup restores to its end position only;
 writes acknowledged after it are lost.
@@ -1961,9 +1991,11 @@ Implemented: the [settings](#startup-configuration-and-engine-selection),
 the `cluster` object of `GET /v1/info`, the creation of a graph on the node
 that receives `POST /v1/graphs`, the resource routes served from the cluster
 catalog by any node, and the owner-only routes with the answers
-`graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`.
-Planned: the moves of graphs and `graph_moving` (except for a deletion
-during a move), placement on another node, and a cluster-wide tenant quota.
+`graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`, and
+the planned moves of graphs between nodes with the bounded write cutover
+(`graph_moving`) and the [internal listener](#internal-listener-cluster-mode-experimental)
+that carries their data. Planned: a route or command to start a move,
+placement on another node, and a cluster-wide tenant quota.
 Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
 
@@ -1983,7 +2015,13 @@ below.
 
 **Which graphs can move:** `durable` graphs and `source_managed` graphs with
 persistence `snapshot`. `standalone` graphs and `source_managed` graphs
-without persistence stay on their node.
+without persistence stay on their node: a `source_managed` graph with
+persistence `none` keeps nothing to move, and its feeder would rebuild it
+anyway. A move of such a graph is refused before it opens, so nothing is
+recorded in the cluster catalog and the graph keeps serving writes on its
+owner; asked to cut such a graph over, the source answers 409
+`graph_not_movable`. A `source_managed` graph that is not initialized or
+is desynchronized cannot move either, with the same answer.
 
 **Where each route is served.**
 
@@ -2007,6 +2045,12 @@ without persistence stay on their node.
   `graph_owner_unavailable` and change nothing.
 - Only the owner serves a created graph's data, feeder, snapshot and backup
   routes.
+- A restarted node serves its graphs again once it has rejoined the cluster;
+  until then their owner-only routes answer 503 `graph_owner_unavailable`.
+  A graph deleted while its owner was down is removed from that node when it
+  restarts. A copy that the cluster catalog has given to another node in the
+  meantime is kept on disk but never served again by the old node, which
+  answers 421 `graph_not_owned` for it.
 - Authentication, the role check and the lookup in the tenant's scope come
   first, as today. A graph outside the tenant's scope answers 404
   `graph_not_found` on every node.
@@ -2016,7 +2060,7 @@ without persistence stay on their node.
 | Code | Status | When | Applied? | What the client does |
 | --- | --- | --- | --- | --- |
 | `graph_not_owned` | 421 | The cluster catalog, as this node reads it, names another owner | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Send the same request, writes included, to `owner.url`. Follow at most three hints, and stop on a hint that names the node that gave it, or the same node as the previous hint with an epoch not higher than that hint's |
-| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and imports, events and gaps of a `source_managed` graph (feeder sessions and heartbeats are still served). Also `replace` while a move is open, and the new owner's answer until it takes over | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Retry after `Retry-After`. The next answer may be 421 with the new owner |
+| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and imports, events and gaps of a `source_managed` graph (feeder sessions, heartbeats and barriers are still served). Also `replace` while a move is open, and the new owner's answer until it takes over | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Retry after `Retry-After`. The next answer may be 421 with the new owner |
 | `graph_owner_unavailable` | 503 | This node cannot answer for the graph: its owner is lost, or this node has lost its lease or cannot reach the cluster catalog | **No**, not by this node. An earlier attempt sent to another node keeps an unknown outcome | Retry later, on this or another node |
 | `commit_unconfirmed` | 503 | The owner lost its lease after applying the change (after the log sync, for a durable graph) and before the answer | **Unknown**: the write may be committed | As after a timeout. For a durable graph, retry with the same `Idempotency-Key` on the current owner: the original outcome is returned, and the write applies at most once |
 
@@ -2117,9 +2161,23 @@ before it reads anything about the graph.
 | `GET /internal/v1/transfers/{graph_id}/checkpoint` | The checkpoint, `application/octet-stream` |
 | `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
 | `POST /internal/v1/transfers/{graph_id}/cutover` | The write cutover: `{"cutover_position": "<decimal>"}` |
+| `GET /internal/v1/transfers/{graph_id}/image` | The snapshot a `source_managed` graph moves as, `application/octet-stream` |
+
+A durable graph moves as its newest checkpoint and the later log records:
+the first three routes, then the cutover. A `source_managed` graph with
+persistence `snapshot` has no log and moves as one snapshot: the cutover
+takes it once the feeder's admitted writes have ended and answers its
+identifier as P, then the image route serves it. The snapshot carries the
+graph's generation, `state_version`, `applied_source_position` and applied
+delivery sequence, so they continue on the new owner. A graph that is not
+initialized or is desynchronized has no snapshot to move: its cutover is
+refused with 409 `graph_not_movable` before its writes stop.
 
 The cutover route stops the source's writes to the graph: later writes get
-503 `graph_moving` with `Retry-After`, while reads are still served. The
+503 `graph_moving` with `Retry-After`, while reads are still served. For a
+`source_managed` graph the writes are the feeder's imports, events and gaps;
+feeder sessions, heartbeats and barriers are still served, so the feeder's
+lease does not run out during the cutover. The
 source waits for the writes it already admitted, up to the cutover bound
 (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`), then records the final position P in
 the catalog and answers it. Asking again answers the same position. If the
@@ -2130,12 +2188,13 @@ writes resume. While the catalog cannot be read, writes stay suspended.
 
 A refusal uses the error object of the client API: 400
 `invalid_transfer_request`, 403 `transfer_refused` (no recorded move
-matches), 409 `graph_not_served`, `graph_not_durable`, `no_checkpoint`,
-`transfer_gap` (the records asked for are no longer kept: the destination
-copies again) or `move_ended` (the move was aborted or committed, or the
-source no longer owns the graph), and 503 `transfer_unavailable` (also while
-the cutover position is not recorded yet). Moving graphs between nodes is
-not available yet; these routes are its first parts.
+matches), 409 `graph_not_served`, `graph_not_durable`, `graph_not_movable`,
+`no_checkpoint`, `transfer_gap` (the records asked for are no longer kept:
+the destination copies again) or `move_ended` (the move was aborted or committed, or the
+source no longer owns the graph; from the image route, also while the move
+is still copying), and 503 `transfer_unavailable` (also while the cutover
+position is not recorded yet, or the snapshot cannot be read now). No
+route or command starts a move yet (planned).
 
 ## Inspection (opt-in)
 

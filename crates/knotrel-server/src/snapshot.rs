@@ -128,6 +128,25 @@ impl SnapshotDir {
     }
 }
 
+impl SnapshotDir {
+    /// The bytes of snapshot `id`, in the image format: read, verified and
+    /// encoded again (the encoding is a pure function of the image). The
+    /// image is held in memory once. Blocking.
+    ///
+    /// # Errors
+    ///
+    /// The store's: [`StoreError::NotFound`] once retention removed it, or
+    /// a corrupt or unreadable file.
+    pub(crate) fn encoded(&self, id: knotrel_storage::SnapshotId) -> Result<Vec<u8>, StoreError> {
+        let mut sink = knotrel_storage::ImageCollector::new();
+        self.store.restore(id, &mut sink)?;
+        let image = sink.into_image()?;
+        let mut bytes = Vec::new();
+        knotrel_storage::encode(&mut image.source(), &mut bytes)?;
+        Ok(bytes)
+    }
+}
+
 /// Prefixes an error with its context: `context: error`. The context is
 /// built where the error can occur, so failure paths share this one body.
 pub(crate) fn because<E: std::fmt::Display>(context: &str) -> impl FnOnce(E) -> String + '_ {

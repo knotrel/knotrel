@@ -69,6 +69,20 @@ pub(crate) fn copy_dir(data_dir: &Path, graph_id: &str) -> PathBuf {
     data_dir.join(MIGRATIONS_DIR).join(graph_id)
 }
 
+/// The suffix of an intent file in [`MIGRATIONS_DIR`]. Graph identifiers
+/// hold no dot, so an intent file never shares a name with a copy.
+pub(crate) const INTENT_SUFFIX: &str = ".move";
+
+/// Where the intent of a move of graph `graph_id` to this node lives in
+/// `data_dir`: an empty file, written durably before the destination opens
+/// the migration record and removed once the move ended, so a restarted
+/// destination finds every move it may have opened.
+pub(crate) fn intent_file(data_dir: &Path, graph_id: &str) -> PathBuf {
+    data_dir
+        .join(MIGRATIONS_DIR)
+        .join(format!("{graph_id}{INTENT_SUFFIX}"))
+}
+
 // ----- Source ------------------------------------------------------------------
 
 /// Why the source refused or failed a transfer request.
@@ -310,6 +324,10 @@ pub(crate) enum PeerError {
     NoCheckpoint,
     /// The source no longer holds the records asked for: copy again.
     Gap,
+    /// The source refused to cut the graph over: it cannot move now (a
+    /// `source_managed` graph not initialized, or desynchronized). The
+    /// message is the source's reason.
+    NotMovable(String),
     /// The transport or the source failed; retry.
     Unavailable(String),
 }
@@ -320,6 +338,7 @@ impl fmt::Display for PeerError {
             Self::Refused => f.write_str("the source refused the transfer request"),
             Self::NoCheckpoint => f.write_str("the source has no checkpoint yet"),
             Self::Gap => f.write_str("the source no longer holds the records asked for"),
+            Self::NotMovable(reason) => write!(f, "the graph cannot move: {reason}"),
             Self::Unavailable(reason) => write!(f, "the source cannot be reached: {reason}"),
         }
     }
@@ -492,6 +511,22 @@ impl CopyDriver {
             reached = chunk.to;
         }
         self.with_copy(move |copy| copy.publish(p)).await
+    }
+
+    /// Receives the snapshot image `bytes` of a `source_managed` graph and
+    /// publishes the copy with the final position `p`, the image's
+    /// identifier on the source.
+    ///
+    /// # Errors
+    ///
+    /// [`MigrationCopy::receive_image`]'s and
+    /// [`MigrationCopy::publish_image`]'s, as [`CopyError::Storage`].
+    pub(crate) async fn image(&mut self, bytes: Vec<u8>, p: u64) -> Result<(), CopyError> {
+        self.with_copy(move |copy| {
+            copy.receive_image(&bytes[..], bytes.len() as u64)?;
+            copy.publish_image(p)
+        })
+        .await
     }
 
     /// Deletes the copy's directory.

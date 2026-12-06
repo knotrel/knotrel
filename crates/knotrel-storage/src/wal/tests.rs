@@ -254,12 +254,14 @@ fn memory_store_retention_respects_floor_and_holds() {
         log.place_hold(p(1)),
         Err(WalError::PositionUnavailable { .. })
     ));
+    // Releasing the hold removes at once what it kept, for the last floor
+    // (6): (2,4] and (4,6].
     log.release_hold(hold).unwrap();
     assert_eq!(log.release_hold(hold), Err(WalError::UnknownHold));
-    assert_eq!(log.remove_segments(p(5)), Ok(1), "(4,6] is above the floor");
+    assert_eq!(log.first_position(), p(6));
     assert_eq!(
         log.remove_segments(p(100)),
-        Ok(1),
+        Ok(0),
         "never the active segment"
     );
     assert_eq!(log.first_position(), p(6));
@@ -315,6 +317,43 @@ fn every_error_has_a_distinct_message() {
     );
     assert_eq!(p(42).to_string(), "42");
     assert_eq!(HoldId::new(3).get(), 3);
+}
+
+#[test]
+fn memory_store_release_removes_what_the_hold_alone_kept() {
+    let log = MemoryLogStore::new("g", p(0), 2);
+    for n in 0..7 {
+        log.append(&record(n, None)).unwrap();
+    }
+    log.sync().unwrap();
+    // Segments: (0,2] (2,4] (4,6] (6,7] active. No floor yet: nothing goes.
+    let hold = log.place_hold(p(0)).unwrap();
+    log.release_hold(hold).unwrap();
+    assert_eq!(log.first_position(), p(0));
+    let low = log.place_hold(p(1)).unwrap();
+    let high = log.place_hold(p(3)).unwrap();
+    assert_eq!(log.remove_segments(p(4)), Ok(0));
+    log.release_hold(low).unwrap();
+    assert_eq!(log.first_position(), p(2), "the higher hold keeps (2,4]");
+    log.release_hold(high).unwrap();
+    assert_eq!(log.first_position(), p(4), "(4,6] is above the floor");
+    assert_eq!(read_all(&log, 4).unwrap().len(), 3);
+}
+
+#[test]
+fn memory_store_release_on_a_failed_store_removes_nothing() {
+    let log = MemoryLogStore::new("g", p(0), 2);
+    for n in 0..5 {
+        log.append(&record(n, None)).unwrap();
+    }
+    log.sync().unwrap();
+    let hold = log.place_hold(p(0)).unwrap();
+    assert_eq!(log.remove_segments(p(4)), Ok(0));
+    log.fail_next_sync(std::io::ErrorKind::StorageFull);
+    assert!(log.sync().is_err());
+    log.release_hold(hold).unwrap();
+    assert!(log.holds().is_empty());
+    assert_eq!(log.first_position(), p(0));
 }
 
 #[test]

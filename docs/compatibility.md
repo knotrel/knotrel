@@ -356,8 +356,9 @@ experimental, new in 1.5).
 | Snapshot | `snapshot-<sequence>.knrs` of a snapshot store | 1 / 1 | 1 / 1 | 1 / 1 |
 | Checkpoint | `snapshot-<sequence>.knrs` of a durable graph | — | 2 / 2 | 2 / 2 |
 | Log segment | `graphs/<graph_id>/wal/segment-<base>.knrw` | — | 1 / 1 | 1 / 1 |
-| Catalog | `catalog-<sequence>.knrc` | — | 1 / 1 | 1 / 1 |
+| Catalog | `catalog-<sequence>.knrc` | — | 1 / 1 | 1, or 2 in cluster mode / 1, 2 |
 | Backup manifest | `<backup_id>/MANIFEST` | — | 1 / 1 | 1 / 1 |
+| Migration mark | `migrations/<graph_id>/MIGRATION`, cluster mode only, present only while a graph moves to the node | — | — | 1 / 1 |
 | Upgrade marker | `format-upgrade.knru`, present only while an upgrade runs | — | — | 1 / 1 |
 
 The 1.5 column describes the release in development; it is final when 1.5.0
@@ -369,9 +370,15 @@ The same table, for the running build, is
 - **Upgrading from 1.3 to 1.4** rewrites nothing: 1.4 writes the snapshot
   format 1.3 wrote, and the other formats are new. A 1.3 data directory and
   snapshot directory open as they are.
-- **Upgrading from 1.4 to 1.5** rewrites nothing either: 1.5 writes the
-  versions 1.4 wrote, so a 1.4 data directory opens as it is, without the
-  opt-in, and 1.4 can still open it afterwards.
+- **Upgrading from 1.4 to 1.5** rewrites nothing either outside cluster
+  mode: 1.5 writes the versions 1.4 wrote, so a 1.4 data directory opens as
+  it is, without the opt-in, and 1.4 can still open it afterwards.
+- **Cluster mode** (experimental, new in 1.5) records, for each graph, which
+  node last claimed it and under which ownership epoch, in catalog version 2.
+  Cluster mode requires `KNOTREL_STORAGE_FORMAT_UPGRADE=true`, and its first
+  start upgrades the catalog from version 1 to 2; a new data directory starts
+  in version 2. Afterwards 1.4 can no longer open the directory. 1.5 still
+  opens it outside cluster mode and keeps writing version 2 there.
 - **A data directory that needs a newer format** (a release that writes a
   newer version of a format than the directory holds, and no longer writes
   the older one) refuses to start unless the operator opts in with
@@ -385,9 +392,8 @@ The same table, for the running build, is
   whole in its old or its new version, the directory cannot be opened until
   the upgrade is finished, and the next start of the same release finishes
   it, with or without the opt-in. A marker left by another release is
-  refused: finish the upgrade with that release. No 1.5 format needs an
-  upgrade; cluster mode, planned for 1.5, will be the first to use it, for
-  the catalog.
+  refused: finish the upgrade with that release. In 1.5 only cluster mode
+  upgrades a format: the catalog, from version 1 to 2.
 - **A file of a version a release does not read stops startup** with an
   error naming the data directory or the graph and file, the version found
   and the versions the release reads, for example `cannot reopen catalogued

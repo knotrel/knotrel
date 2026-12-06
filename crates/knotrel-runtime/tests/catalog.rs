@@ -18,7 +18,7 @@ use knotrel_runtime::{
 };
 use knotrel_storage::catalog::{
     Catalog, CatalogError, CatalogGraph, CatalogStore, CreationDecision, GraphLifecycle,
-    MAX_CREATION_ENTRIES_PER_TENANT, MemoryCatalogStore,
+    MAX_CREATION_ENTRIES_PER_TENANT, MemoryCatalogStore, OwnershipStamp,
 };
 
 /// A fresh, empty directory removed when dropped.
@@ -920,4 +920,124 @@ fn a_rolled_back_replace_of_a_deleted_graph_is_removed_as_an_orphan() {
     assert!(!replaced.exists());
     assert!(!layout.graph(&id).dir.exists());
     assert!(report.graphs.is_empty());
+}
+
+fn stamp(node: &str, epoch: u64) -> OwnershipStamp {
+    OwnershipStamp {
+        node: node.into(),
+        epoch,
+    }
+}
+
+/// The format version of the newest catalog file of `dir`.
+fn catalog_version(dir: &Path) -> u8 {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "knrc"))
+        .collect();
+    files.sort();
+    std::fs::read(files.last().unwrap()).unwrap()[8]
+}
+
+#[test]
+fn ownership_stamps_and_quarantines_survive_a_restart() {
+    let dir = TempDir::new("cluster");
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    let (stamped, quarantined) = {
+        let (catalog, _) = open(dir.path());
+        // A creation carries the epoch claimed before it.
+        let mut txn = catalog.transaction();
+        let loading = runtime
+            .create_loading_with_record(&acme(), limits(), record("a"), Residency::Resident)
+            .unwrap();
+        let first = CataloguedGraph::new(
+            catalog.layout(),
+            loading.id().clone(),
+            acme(),
+            snapshot_kind(),
+            Residency::Resident,
+            record("a"),
+        )
+        .unwrap()
+        .with_ownership(stamp("n1", 1));
+        txn.publish_creation(&first, None, |_| Ok(())).unwrap();
+        loading.finish(0).unwrap();
+        drop(txn);
+        let second = create(&runtime, &catalog, &acme(), "b", None).unwrap();
+        assert_eq!(catalog_version(dir.path()), 2);
+
+        let mut txn = catalog.transaction();
+        txn.publish_ownership(&first.id, stamp("n1", 2)).unwrap();
+        assert_eq!(
+            txn.graph(&first.id).unwrap().ownership,
+            Some(stamp("n1", 2))
+        );
+        assert!(matches!(
+            txn.publish_ownership(&first.id, stamp("n1", 0)),
+            Err(CatalogWriteError::Invalid(_))
+        ));
+        txn.publish_quarantine(&second.id).unwrap();
+        // Again: nothing to publish.
+        txn.publish_quarantine(&second.id).unwrap();
+        assert_eq!(
+            txn.publish_ownership(&second.id, stamp("n1", 3)),
+            Err(CatalogWriteError::Invalid(
+                "the graph is quarantined".into()
+            ))
+        );
+        let unknown = GraphId::parse(ID_A).unwrap();
+        assert_eq!(
+            txn.publish_quarantine(&unknown),
+            Err(CatalogWriteError::NotCatalogued)
+        );
+        assert_eq!(
+            txn.publish_ownership(&unknown, stamp("n1", 1)),
+            Err(CatalogWriteError::NotCatalogued)
+        );
+        drop(txn);
+        assert!(!catalog.contains(&second.id));
+        (first.id, second.id)
+    };
+    std::fs::create_dir_all(dir.path().join("graphs").join(quarantined.as_str())).unwrap();
+    let (catalog, report) = open(dir.path());
+    assert_eq!(report.graphs.len(), 1);
+    assert_eq!(report.graphs[0].id, stamped);
+    assert_eq!(report.graphs[0].ownership, Some(stamp("n1", 2)));
+    assert_eq!(report.quarantined.len(), 1);
+    assert_eq!(report.quarantined[0].id, quarantined);
+    // A quarantined copy keeps its files and is deleted like any graph.
+    assert!(report.removed_orphans.is_empty());
+    let mut txn = catalog.transaction();
+    txn.publish_deleting(&quarantined).unwrap();
+    assert_eq!(
+        txn.publish_quarantine(&quarantined),
+        Err(CatalogWriteError::Invalid(
+            "the graph is being deleted".into()
+        ))
+    );
+    txn.finish_deletion(&quarantined).unwrap();
+    assert!(
+        !dir.path()
+            .join("graphs")
+            .join(quarantined.as_str())
+            .exists()
+    );
+}
+
+#[test]
+fn a_catalog_without_cluster_data_keeps_version_1() {
+    let dir = TempDir::new("plain");
+    let runtime: Runtime<u32> = Runtime::new(RuntimeConfig::default());
+    let (catalog, _) = open(dir.path());
+    let graph = create(&runtime, &catalog, &acme(), "a", None).unwrap();
+    assert_eq!(catalog_version(dir.path()), 1);
+    catalog
+        .transaction()
+        .publish_record(
+            &graph.id,
+            &record("b").with_revision(std::num::NonZeroU64::new(2).unwrap()),
+        )
+        .unwrap();
+    assert_eq!(catalog_version(dir.path()), 1);
 }
