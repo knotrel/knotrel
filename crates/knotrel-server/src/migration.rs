@@ -12,22 +12,23 @@
 //!   transfer over HTTP;
 //! - [`peer`]: the destination's transport to that listener;
 //! - [`source`]: the source's write cutover, which stops admitting writes,
-//!   lets admitted ones finish and records the final position.
+//!   lets admitted ones finish and records the final position;
+//! - [`destination`]: the destination's side, which coordinates the move,
+//!   copies, commits and takes the graph over.
 //!
-//! The destination's takeover is planned (#161).
+//! Nothing starts a move yet: an operator route is planned (#161).
 //!
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 
-// The destination's side is driven by the move, in the next change of #161.
+// Nothing starts a move yet: the operator route that calls
+// `destination::migrate` is planned (#161).
 #![cfg_attr(
     not(test),
-    expect(
-        dead_code,
-        reason = "the destination side is driven by the move in the next change"
-    )
+    expect(dead_code, reason = "the operator route that starts a move is planned")
 )]
 
+pub(crate) mod destination;
 pub(crate) mod listener;
 pub(crate) mod peer;
 pub(crate) mod source;
