@@ -11,8 +11,9 @@
 //! - `POST /v1/backups/{backup_id}/restore` restores a backup into a new
 //!   catalogued graph, with a new `GraphId` by default or the original one
 //!   on request when the catalog does not hold it.
-//! - `POST /v1/graphs/{graph_id}/replace` replaces a durable graph's content
-//!   with a backup of the same graph, in place ([`replace`](mod@replace)).
+//! - `POST /v1/graphs/{graph_id}/replace` replaces a durable or
+//!   `external/snapshot` graph's content with a backup of the same graph, in
+//!   place ([`replace`](mod@replace)).
 //!
 //! Every route needs the `graph-admin` role. The tenant comes from the
 //! principal, or from `?tenant=` with `tenant-admin` (ADR 0017). A backup
