@@ -14,6 +14,7 @@ use crate::image::{
     GraphConfig, GraphIdentity, ImageCollector, LogicalImage, NodeRecord, SourceProgress,
 };
 use crate::local::{LocalStore, LocalStoreOptions};
+use crate::store::SnapshotStore;
 use crate::testfs::{FaultFs, Op, TestDir};
 use crate::wal::{
     CommitPosition, IdempotencyStamp, IdempotencyWindow, LocalLogOptions, LocalLogStore, LogRecord,
@@ -1020,6 +1021,11 @@ fn marks_round_trip_and_damage_is_detected() {
         ..published.clone()
     };
     assert_eq!(CopyMark::decode(&receiving.encode()), Ok(receiving));
+    let image = CopyMark {
+        state: CopyState::Image { position: 42 },
+        ..published.clone()
+    };
+    assert_eq!(CopyMark::decode(&image.encode()), Ok(image));
 
     let corrupt = |kind| Err(TransferError::CorruptMark(kind));
     assert_eq!(
@@ -1053,9 +1059,14 @@ fn marks_round_trip_and_damage_is_detected() {
         CopyMark::decode(&patched(&bytes, 12, 7)),
         corrupt(CorruptKind::InvalidValue)
     );
-    // Receiving with positions set, and published with C after P.
+    // Receiving with positions set, an image with a checkpoint, and
+    // published with C after P.
     assert_eq!(
         CopyMark::decode(&patched(&bytes, 12, 1)),
+        corrupt(CorruptKind::InvalidValue)
+    );
+    assert_eq!(
+        CopyMark::decode(&patched(&bytes, 12, 3)),
         corrupt(CorruptKind::InvalidValue)
     );
     assert_eq!(
@@ -1312,4 +1323,68 @@ fn a_copy_under_a_file_cannot_be_created() {
     );
     assert!(created.is_err(), "{created:?}");
     assert_eq!(std::fs::read(&file).unwrap(), b"x");
+}
+
+/// The bytes of `image`, as a source sends them.
+fn image_bytes(image: &LogicalImage) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    crate::encode(&mut image.source(), &mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_graph_without_a_log_moves_as_one_image() {
+    let dir = TestDir::new();
+    let root = copy_dir(&dir);
+    let mut copy = MigrationCopy::create(&root, GRAPH, "move-1", copy_options()).unwrap();
+    // Nothing to publish yet.
+    assert!(matches!(
+        copy.publish_image(7),
+        Err(TransferError::InvalidState(_))
+    ));
+    // A damaged image or another graph's is refused, and nothing is kept.
+    let bytes = image_bytes(&image(GRAPH, 3));
+    let mut damaged = bytes.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let len = damaged.len() as u64;
+    assert!(matches!(
+        copy.receive_image(damaged.as_slice(), len),
+        Err(TransferError::Store(_))
+    ));
+    let other = image_bytes(&image("g_other", 3));
+    assert!(matches!(
+        copy.receive_image(other.as_slice(), other.len() as u64),
+        Err(TransferError::GraphMismatch { .. })
+    ));
+    copy.receive_image(bytes.as_slice(), bytes.len() as u64)
+        .unwrap();
+    // One graph per copy.
+    assert!(matches!(
+        copy.receive_image(bytes.as_slice(), bytes.len() as u64),
+        Err(TransferError::InvalidState(_))
+    ));
+    assert!(matches!(
+        copy.receive_checkpoint(bytes.as_slice(), bytes.len() as u64),
+        Err(TransferError::InvalidState(_))
+    ));
+    copy.publish_image(7).unwrap();
+    assert!(matches!(
+        copy.publish_image(7),
+        Err(TransferError::InvalidState(_))
+    ));
+    drop(copy);
+    let mark = read_copy_mark(&root).unwrap().unwrap();
+    assert_eq!(mark.state, CopyState::Image { position: 7 });
+    // The image is in the checkpoint store; a log copy's checks refuse it.
+    let store = LocalStore::open(root.join(SNAPSHOTS_DIR), LocalStoreOptions::default()).unwrap();
+    let mut collector = ImageCollector::new();
+    let latest = store.latest().unwrap().unwrap();
+    store.restore(latest.id, &mut collector).unwrap();
+    assert_eq!(collector.into_image().unwrap(), image(GRAPH, 3));
+    drop(store);
+    assert!(matches!(
+        verify_migration_copy(&root, GRAPH, copy_options()),
+        Err(TransferError::InvalidState(_))
+    ));
+    assert!(delete_migration_copy(&root).unwrap());
 }

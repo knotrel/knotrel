@@ -324,6 +324,10 @@ pub(crate) enum PeerError {
     NoCheckpoint,
     /// The source no longer holds the records asked for: copy again.
     Gap,
+    /// The source refused to cut the graph over: it cannot move now (a
+    /// `source_managed` graph not initialized, or desynchronized). The
+    /// message is the source's reason.
+    NotMovable(String),
     /// The transport or the source failed; retry.
     Unavailable(String),
 }
@@ -334,6 +338,7 @@ impl fmt::Display for PeerError {
             Self::Refused => f.write_str("the source refused the transfer request"),
             Self::NoCheckpoint => f.write_str("the source has no checkpoint yet"),
             Self::Gap => f.write_str("the source no longer holds the records asked for"),
+            Self::NotMovable(reason) => write!(f, "the graph cannot move: {reason}"),
             Self::Unavailable(reason) => write!(f, "the source cannot be reached: {reason}"),
         }
     }
@@ -506,6 +511,22 @@ impl CopyDriver {
             reached = chunk.to;
         }
         self.with_copy(move |copy| copy.publish(p)).await
+    }
+
+    /// Receives the snapshot image `bytes` of a `source_managed` graph and
+    /// publishes the copy with the final position `p`, the image's
+    /// identifier on the source.
+    ///
+    /// # Errors
+    ///
+    /// [`MigrationCopy::receive_image`]'s and
+    /// [`MigrationCopy::publish_image`]'s, as [`CopyError::Storage`].
+    pub(crate) async fn image(&mut self, bytes: Vec<u8>, p: u64) -> Result<(), CopyError> {
+        self.with_copy(move |copy| {
+            copy.receive_image(&bytes[..], bytes.len() as u64)?;
+            copy.publish_image(p)
+        })
+        .await
     }
 
     /// Deletes the copy's directory.

@@ -167,7 +167,7 @@ async fn a_server_without_cluster_mode_has_no_transfers() {
         (TOKEN_HEADER, "00".to_owned()),
     ];
     let (status, body) = internal(
-        &router(service, Arc::default()),
+        &router(service, Arc::default(), None),
         "POST",
         "/internal/v1/transfers/g_1",
         &headers,

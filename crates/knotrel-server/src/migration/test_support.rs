@@ -181,7 +181,11 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
     let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
     service.cluster().unwrap().join().await.unwrap();
     let exports = Arc::<Exports>::default();
-    let internal = router(service.clone(), Arc::clone(&exports));
+    let internal = router(
+        service.clone(),
+        Arc::clone(&exports),
+        config.persistence().cloned(),
+    );
     if let Some(socket) = socket {
         socket.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(socket).unwrap();

@@ -534,6 +534,7 @@ fn errors_explain_themselves() {
         (PeerError::NoCheckpoint, "no checkpoint"),
         (PeerError::Gap, "no longer holds"),
         (PeerError::Unavailable("timeout".into()), "timeout"),
+        (PeerError::NotMovable("uninitialized".into()), "cannot move"),
     ] {
         assert!(error.to_string().contains(text), "{error}");
     }

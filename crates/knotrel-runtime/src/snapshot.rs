@@ -6,7 +6,7 @@
 
 use knotrel_storage::SourceProgress;
 
-use crate::GraphSync;
+use crate::{GraphSync, StateVersion};
 
 impl GraphSync {
     /// The graph's progress at this point, as recorded in a snapshot image.
@@ -123,6 +123,70 @@ impl GraphSync {
     }
 }
 
+impl GraphSync {
+    /// Resumes the generation of a graph moved here from another node, from
+    /// the snapshot its previous owner took at the cutover, and returns its
+    /// number. **Experimental** (new in 1.5, [ADR 0028] decision 3).
+    ///
+    /// Unlike [`begin_restored_generation`](Self::begin_restored_generation),
+    /// the move continues the graph: the snapshot's generation, revision
+    /// (state version), source ID, epoch and position, and applied delivery
+    /// sequence all carry over, so the feeder resumes after them. The
+    /// deduplication window starts empty and the status becomes
+    /// `CatchingUp`: the graph is not ready until a barrier proves it
+    /// synchronized. On an error nothing changes.
+    ///
+    /// ```
+    /// use knotrel_runtime::{GraphSync, SyncStatus};
+    /// use knotrel_storage::SourceProgress;
+    ///
+    /// let progress = SourceProgress {
+    ///     generation: 7,
+    ///     revision: "42".into(),
+    ///     source_id: Some("pg".into()),
+    ///     source_epoch: Some("e1".into()),
+    ///     source_position: Some("0/16".into()),
+    ///     delivery_sequence: 9,
+    /// };
+    /// let mut sync = GraphSync::new(16);
+    /// assert_eq!(sync.resume_moved_generation(&progress)?, 7);
+    /// assert_eq!(sync.status(), SyncStatus::CatchingUp);
+    /// assert_eq!(sync.source_progress(), progress);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`RestoreError::NoSourcePosition`] if the snapshot has generation 0,
+    /// lacks a source ID, epoch or position, or its revision is not a
+    /// decimal.
+    ///
+    /// [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
+    pub fn resume_moved_generation(
+        &mut self,
+        progress: &SourceProgress,
+    ) -> Result<u64, RestoreError> {
+        let version = StateVersion::parse(&progress.revision);
+        let (Some(source_id), Some(source_epoch), Some(source_position), Some(version), 1..) = (
+            progress.source_id.clone(),
+            progress.source_epoch.clone(),
+            progress.source_position.clone(),
+            version,
+            progress.generation,
+        ) else {
+            return Err(RestoreError::NoSourcePosition);
+        };
+        let source = (source_id, source_epoch, source_position);
+        self.resume(
+            progress.generation,
+            version,
+            source,
+            progress.delivery_sequence,
+        );
+        Ok(progress.generation)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -155,5 +219,32 @@ mod tests {
         assert_eq!(sync.source_id(), Some("pg"));
         assert!(!RestoreError::GenerationExhausted.to_string().is_empty());
         assert!(!RestoreError::NoSourcePosition.to_string().is_empty());
+    }
+
+    #[test]
+    fn a_moved_graph_resumes_only_from_a_known_position() {
+        let mut sync = GraphSync::new(4);
+        let mut progress = SourceProgress {
+            generation: 0,
+            revision: "5".into(),
+            source_id: Some("pg".into()),
+            source_epoch: Some("e".into()),
+            source_position: Some("p".into()),
+            delivery_sequence: 2,
+        };
+        assert_eq!(
+            sync.resume_moved_generation(&progress),
+            Err(RestoreError::NoSourcePosition)
+        );
+        progress.generation = 3;
+        progress.revision = "five".into();
+        assert_eq!(
+            sync.resume_moved_generation(&progress),
+            Err(RestoreError::NoSourcePosition)
+        );
+        assert_eq!(sync.generation(), 0, "nothing changed");
+        progress.revision = "5".into();
+        assert_eq!(sync.resume_moved_generation(&progress), Ok(3));
+        assert_eq!(sync.applied_delivery_sequence(), 2);
     }
 }

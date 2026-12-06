@@ -1216,6 +1216,46 @@ impl GraphState {
         dedup_capacity: usize,
         id: &str,
     ) -> Result<Self, String> {
+        Self::from_snapshot(
+            restored,
+            dedup_capacity,
+            id,
+            GraphSync::begin_restored_generation,
+        )
+    }
+
+    /// The state of `source_managed` graph `id` moved here, restored from
+    /// the snapshot its previous owner took at the cutover ([ADR 0028]
+    /// decision 3): like [`Self::restored`], but its generation, state
+    /// version, source position and applied delivery sequence carry over
+    /// ([`GraphSync::resume_moved_generation`]). Status `catching_up` until
+    /// the feeder's barrier.
+    ///
+    /// [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
+    pub(crate) fn moved(
+        restored: crate::snapshot::RestoredGraph,
+        dedup_capacity: usize,
+        id: &str,
+    ) -> Result<Self, String> {
+        Self::from_snapshot(
+            restored,
+            dedup_capacity,
+            id,
+            GraphSync::resume_moved_generation,
+        )
+    }
+
+    /// The state of graph `id` from `restored`, whose generation `start`
+    /// sets from the snapshot's progress.
+    fn from_snapshot(
+        restored: crate::snapshot::RestoredGraph,
+        dedup_capacity: usize,
+        id: &str,
+        start: fn(
+            &mut GraphSync,
+            &knotrel_storage::SourceProgress,
+        ) -> Result<u64, knotrel_runtime::RestoreError>,
+    ) -> Result<Self, String> {
         let crate::snapshot::RestoredGraph {
             graph,
             progress,
@@ -1223,12 +1263,9 @@ impl GraphState {
         } = restored;
         let mut state = Self::new(graph, dedup_capacity);
         state.set_graph_id(id);
-        state
-            .sync
-            .begin_restored_generation(&progress)
-            .map_err(crate::snapshot::because(
-                "the snapshot cannot start a generation",
-            ))?;
+        start(&mut state.sync, &progress).map_err(crate::snapshot::because(
+            "the snapshot cannot start a generation",
+        ))?;
         tracing::info!(
             graph_id = id,
             snapshot_id = %snapshot.snapshot_id,
@@ -1245,6 +1282,13 @@ impl GraphState {
     #[cfg(test)]
     pub(crate) fn sync_mut_for_test(&mut self) -> &mut GraphSync {
         &mut self.sync
+    }
+
+    /// The feeder generation and the effective sync status: a planned move
+    /// of a `source_managed` graph refuses one not initialized (generation
+    /// `0`) or desynchronized.
+    pub(crate) fn sync_position(&self) -> (u64, SyncStatus) {
+        (self.sync.generation(), self.effective_sync_status())
     }
 
     /// Whether the generation counter can advance: a replace from a backup
@@ -3207,6 +3251,10 @@ impl Service {
         // that started deleting after its lookup is gone. An import takes
         // no tenant pending-job slot: the single import permit bounds it.
         let is_default = target.is_default();
+        // Refused during a planned move's cutover (ADR 0028 decision 3).
+        let ticket = self
+            .admit_write(target)
+            .map_err(|error| FeederError::from_service(error, Lane::FeederData))?;
         let admitted = target
             .handle(self)
             .admit_import(&permit.permit)
@@ -3261,6 +3309,8 @@ impl Service {
             let mut job = job;
             // Pins the graph until the worker ends.
             let graph_job = graph_job;
+            // Given back when the worker ends: a cutover waits for it.
+            let _ticket = ticket;
             job.import.observe(ImportObservation::enter_worker);
             // An unloaded graph is loaded first: the import's checks and a
             // replacement need its state.
@@ -4059,6 +4109,14 @@ impl Service {
             return Err(FeederError::Unavailable);
         }
 
+        // Events and gaps are refused during a planned move's cutover
+        // (ADR 0028 decision 3); a barrier changes no data.
+        let ticket = if mutate {
+            self.admit_write(target)
+                .map_err(|error| FeederError::from_service(error, Lane::FeederData))?
+        } else {
+            None
+        };
         // Counted as `busy` (or `tenant_quota`) by `admit_on`; answered 503
         // `busy`.
         let (admitted, job_guard) = self
@@ -4078,6 +4136,8 @@ impl Service {
             let _span = span.enter();
             JobClock::start(clock.as_ref());
             let _job_guard = job_guard;
+            // Given back when the worker ends: a cutover waits for it.
+            let _ticket = ticket;
             // Holds the lane permit until the worker ends.
             let job = job;
             service
