@@ -365,19 +365,16 @@ impl ClusterNode {
     ///
     /// [ADR 0031]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0031-owner-loss-and-catalog-cleanup.md
     pub(crate) async fn abandon(&self, graph: &knotrel_cluster::GraphId) {
-        let removed = match self.entry(graph.clone()).await {
-            Ok(Some(entry))
-                if entry.value.state == GraphState::Loading
-                    && entry.value.owner == self.inner.node =>
-            {
-                match self.mark_deleting(graph.clone(), entry.revision).await {
-                    Ok(deleting) => self.remove(graph.clone(), deleting.revision).await,
-                    Err(error) => Err(error),
-                }
-            }
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        };
+        let removed: Result<(), ControlPlaneError> = async {
+            let Some(entry) = self.entry(graph.clone()).await?.filter(|entry| {
+                entry.value.state == GraphState::Loading && entry.value.owner == self.inner.node
+            }) else {
+                return Ok(());
+            };
+            let deleting = self.mark_deleting(graph.clone(), entry.revision).await?;
+            self.remove(graph.clone(), deleting.revision).await
+        }
+        .await;
         if let Err(error) = removed {
             tracing::warn!(%error, graph_id = graph.as_str(), "an abandoned creation was not removed");
         }
@@ -469,15 +466,15 @@ mod tests {
                 }
             }
         );
-        let Choice::On { node, .. } = choose(&this, full, &nodes, &[id("n4")], 1) else {
-            panic!("another node has room");
-        };
-        assert_eq!(node, id("n3"));
+        assert!(matches!(
+            choose(&this, full, &nodes, &[id("n4")], 1),
+            Choice::On { node, .. } if node == id("n3")
+        ));
         // A node whose bytes cannot hold the graph is passed over.
-        let Choice::On { node, .. } = choose(&this, full, &nodes, &[id("n4")], 101) else {
-            panic!("another node has room");
-        };
-        assert_eq!(node, id("n2"));
+        assert!(matches!(
+            choose(&this, full, &nodes, &[id("n4")], 101),
+            Choice::On { node, .. } if node == id("n2")
+        ));
         // With no room anywhere, this node answers.
         let everyone = [id("n2"), id("n3"), id("n4"), id("n7")];
         assert_eq!(choose(&this, full, &nodes, &everyone, 1), Choice::Here);

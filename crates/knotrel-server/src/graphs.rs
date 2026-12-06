@@ -876,13 +876,33 @@ async fn create_in_cluster(
     cluster: crate::cluster::ClusterNode,
     request: PersistedCreation,
 ) -> Response {
-    use crate::cluster::placement::{Choice, Owner};
-
     // Checked before anything changes: without a lease the claim would fail
     // after the catalog entry was created.
     if !cluster.has_valid_lease() {
         return crate::cluster::owner_unavailable();
     }
+    placed_creation(service, graphs, cluster, request)
+        .await
+        .unwrap_or_else(creation_failure)
+}
+
+/// The answer to a creation in cluster mode, placed by
+/// [`ClusterNode::placement`] (see [`create_in_cluster`]).
+///
+/// # Errors
+///
+/// [`CreateError::Id`] when no identifier could be generated for a graph
+/// placed on another node.
+///
+/// [`ClusterNode::placement`]: crate::cluster::ClusterNode::placement
+async fn placed_creation(
+    service: Service,
+    graphs: Arc<Graphs>,
+    cluster: crate::cluster::ClusterNode,
+    request: PersistedCreation,
+) -> Result<Response, CreateError> {
+    use crate::cluster::placement::{Choice, Owner};
+
     let bytes = crate::residency::creation_bytes(&graphs.config, request.engine);
     if request.kind.is_catalogued() {
         let mut full = Vec::new();
@@ -898,16 +918,16 @@ async fn create_in_cluster(
                     registration,
                     room,
                 },
-                Err(error) => return placement_failure(&error),
+                Err(error) => return Ok(placement_failure(&error)),
             };
             let node = owner.node.clone();
-            match create_elsewhere(&service, &graphs, &cluster, &request, owner, bytes).await {
-                Some(response) => return response,
+            match create_elsewhere(&service, &graphs, &cluster, &request, owner, bytes).await? {
+                Some(response) => return Ok(response),
                 None => full.push(node),
             }
         }
     }
-    create_here(service, graphs, cluster, request, bytes).await
+    Ok(create_here(service, graphs, cluster, request, bytes).await)
 }
 
 /// The creation key of `request`, if it has one. An Idempotency-Key (1 to
@@ -934,6 +954,11 @@ fn confirmation_wait(graphs: &Graphs) -> std::time::Duration {
 /// naming it, then waits for its confirmation. `None` when the owner has no
 /// room for the reservation (nothing was written): the caller places the
 /// graph again.
+///
+/// # Errors
+///
+/// [`CreateError::Id`] when no identifier could be generated; nothing was
+/// written.
 async fn create_elsewhere(
     service: &Service,
     graphs: &Graphs,
@@ -941,14 +966,11 @@ async fn create_elsewhere(
     request: &PersistedCreation,
     owner: crate::cluster::placement::Owner,
     bytes: u64,
-) -> Option<Response> {
+) -> Result<Option<Response>, CreateError> {
     use crate::cluster::placement::Confirmation;
     use knotrel_cluster::{Conflict, ControlPlaneError, CreateOutcome};
 
-    let id = match GraphId::generate() {
-        Ok(id) => id,
-        Err(error) => return Some(creation_failure(CreateError::Id(error))),
-    };
+    let id = GraphId::generate().map_err(CreateError::Id)?;
     let graph = crate::cluster::cluster_graph(&id);
     let scope = crate::cluster::cluster_tenant(&request.tenant);
     let record = crate::cluster::encode_record(&request.record, request.residency);
@@ -963,7 +985,7 @@ async fn create_elsewhere(
         )
         .await;
     let wait = confirmation_wait(graphs);
-    Some(match placed {
+    Ok(Some(match placed {
         Ok(CreateOutcome::Created(_)) => match cluster.confirmation(&graph, wait).await {
             Confirmation::Active(entry) => {
                 tracing::info!(
@@ -1007,9 +1029,9 @@ async fn create_elsewhere(
             Conflict::CapacityExceeded { .. }
             | Conflict::RevisionMismatch { .. }
             | Conflict::NodeNotRegistered,
-        )) => return None,
+        )) => return Ok(None),
         Err(error) => placement_failure(&error),
-    })
+    }))
 }
 
 /// Creates `request`'s graph on this node: the entry first, then the claim
