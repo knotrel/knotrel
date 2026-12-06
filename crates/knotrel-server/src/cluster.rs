@@ -163,6 +163,14 @@ impl ControlPlaneLink {
     }
 }
 
+/// Where a new graph goes ([`ClusterNode::placement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// On this node, which creates the catalog entry naming itself, claims
+    /// the graph and creates it locally.
+    Here,
+}
+
 /// The node lease, as this node knows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LeaseState {
@@ -579,6 +587,21 @@ impl ClusterNode {
         }
     }
 
+    /// Chooses the node a new graph is placed on ([ADR 0030] decision 1).
+    ///
+    /// The single seam of placement: today every graph is placed on the
+    /// node that receives the creation. Placement on another node, by
+    /// capacity, replaces this function (planned).
+    ///
+    /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+    pub(crate) fn placement(
+        &self,
+        _tenant: &TenantId,
+        _record: &knotrel_runtime::GraphRecord,
+    ) -> Placement {
+        Placement::Here
+    }
+
     /// Creates `graph`'s catalog entry, in state `Loading` and naming this
     /// node as its owner, with its creation key checked in the same
     /// transaction ([ADR 0030] decision 1). No cluster-wide tenant quota is
@@ -859,12 +882,16 @@ pub(crate) fn cluster_tenant(tenant: &knotrel_runtime::TenantId) -> Option<Tenan
 }
 
 /// The URL other nodes use to reach this node's internal listener: the
+/// configured `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, else the
 /// listener's address, or, when it listens on every interface, the
-/// advertised host with the listener's port. Plain HTTP: the internal
-/// network is trusted by deployment ([ADR 0029]).
+/// advertised host with the listener's port, over plain HTTP (the internal
+/// network is trusted by deployment, [ADR 0029]).
 ///
 /// [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 fn internal_url(settings: &ClusterSettings) -> String {
+    if let Some(url) = settings.internal_advertise_url() {
+        return url.to_owned();
+    }
     let listen = settings.internal_listen();
     if !listen.ip().is_unspecified() {
         return format!("http://{listen}");
@@ -909,6 +936,10 @@ mod tests {
             internal_url(&settings("https://[fd00::2]:8080", "[::]:7000")),
             "http://[fd00::2]:7000"
         );
+        let explicit = settings("https://n1.example:8080", "0.0.0.0:7000")
+            .with_internal_advertise_url("https://n1.internal:7443")
+            .unwrap();
+        assert_eq!(internal_url(&explicit), "https://n1.internal:7443");
     }
 
     #[test]

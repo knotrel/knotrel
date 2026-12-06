@@ -928,6 +928,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_CLUSTER_NODE_ID` | Experimental (new in 1.5). This node's identifier, unique in the cluster: 1 to 64 ASCII letters, digits, `.`, `_` and `-` | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` or `https://` origin where clients reach this node, such as `https://n1.example:8080`, returned in owner hints and in `GET /v1/info`: a host (name, IPv4 address or bracketed IPv6 address) and an optional port, with no user information, path, query or fragment; one trailing `/` is removed. At most 2048 bytes | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_INTERNAL_LISTEN` | Experimental (new in 1.5). IP socket address of the internal listener for migration traffic, on a network that only cluster nodes reach ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); it must differ from `KNOTREL_ADDR` and is never shown to clients | none (required in cluster mode) |
+| `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` or `https://` origin other cluster nodes use to reach this node's internal listener, such as `http://10.0.0.1:7000`, with the same rules as `KNOTREL_CLUSTER_ADVERTISE_URL`. Set it when the internal listener binds every interface and the other nodes reach it at another address than the client URL's host, or through a proxy. Never shown to clients | `http://` and `KNOTREL_CLUSTER_INTERNAL_LISTEN`; when that binds every interface, the host of `KNOTREL_CLUSTER_ADVERTISE_URL` with the internal listener's port |
 | `KNOTREL_CLUSTER_ETCD_ENDPOINTS` | Experimental (new in 1.5). Comma-separated etcd client origins, each `https://host:port` (1 to 16, distinct). etcd 3.5 or later, reached with TLS and a client certificate | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ETCD_CA_FILE`, `KNOTREL_CLUSTER_ETCD_CERT_FILE`, `KNOTREL_CLUSTER_ETCD_KEY_FILE` | Experimental (new in 1.5). Nonempty paths of PEM files: the certificate authorities that sign etcd's server certificates, this node's client certificate chain, and its private key (PKCS #8, PKCS #1 or SEC 1) | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | Experimental (new in 1.5, [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md)). ASCII decimal integer from 1 through 60000: how long writes to a graph may stay suspended in the cutover of a planned move before the move may be aborted | `5000` |
@@ -1938,9 +1939,8 @@ that receives `POST /v1/graphs`, and the owner-only routes with the answers
 `graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`.
 Planned: the resource routes served from the cluster catalog by any node
 (today each node serves its own graphs' resources), the moves of graphs and
-`graph_moving`, placement on another node, a cluster-wide tenant quota, and
-the recovery of a restarted node's graphs (until then they answer 503
-`graph_owner_unavailable`). Routes, headers and errors enter
+`graph_moving`, placement on another node, and a cluster-wide tenant
+quota. Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
 
 **Creating a graph.** In cluster mode the node that receives

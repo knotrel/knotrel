@@ -833,8 +833,8 @@ pub(crate) async fn create(
     )
 }
 
-/// Creates a graph in cluster mode, placed on this node ([ADR 0030]
-/// decisions 1 and 2): the catalog entry is created first (with the
+/// Creates a graph in cluster mode, placed by [`ClusterNode::placement`]
+/// (today always this node; [ADR 0030] decisions 1 and 2): the catalog entry is created first (with the
 /// creation key), then this node claims
 /// the graph at epoch 1, creates it locally (publishing a persisted graph
 /// in its local catalog without a key: the control plane holds the key) and
@@ -847,6 +847,7 @@ pub(crate) async fn create(
 /// graph (cleanup of an entry left `Loading` is planned, ADR 0031).
 ///
 /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+/// [`ClusterNode::placement`]: crate::cluster::ClusterNode::placement
 async fn create_in_cluster(
     service: Service,
     graphs: Arc<Graphs>,
@@ -883,6 +884,9 @@ async fn create_in_cluster(
             Err(_) => return invalid("the Idempotency-Key cannot be used in cluster mode"),
         },
     };
+    match cluster.placement(&scope, &record) {
+        crate::cluster::Placement::Here => {}
+    }
     let reservation = match crate::residency::reserve(
         &service,
         &tenant,
