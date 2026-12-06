@@ -830,7 +830,11 @@ pub(crate) fn open_stores(
         state, log, report, ..
     } = recovered;
     let (graph, sync, _) = state;
-    reclaim_after_recovery(&log, report.checkpoint);
+    reclaim_after_recovery(
+        log.log().as_ref(),
+        log.checkpoints().retained_floor(),
+        report.checkpoint,
+    );
     Ok(OpenedGraph {
         graph,
         sync,
@@ -841,9 +845,15 @@ pub(crate) fn open_stores(
 
 /// Removes the segments retention allows once `log` is recovered from the
 /// checkpoint at `restored` (`None`: replayed from the graph's creation, so
-/// nothing is removed). See [`open_stores`].
-fn reclaim_after_recovery(log: &knotrel_runtime::DurableLog, restored: Option<CommitPosition>) {
-    let floor = match log.checkpoints().retained_floor() {
+/// nothing is removed), given the checkpoint store's `retained` floor; returns
+/// how many. Errors are logged, never returned: the segments then stay until
+/// the next checkpoint. See [`open_stores`].
+pub(crate) fn reclaim_after_recovery(
+    log: &dyn LogStore,
+    retained: Result<Option<CommitPosition>, knotrel_storage::StoreError>,
+    restored: Option<CommitPosition>,
+) -> usize {
+    let floor = match retained {
         Ok(Some(floor)) => restored.map(|restored| floor.min(restored)),
         Ok(None) => None,
         Err(error) => {
@@ -851,18 +861,21 @@ fn reclaim_after_recovery(log: &knotrel_runtime::DurableLog, restored: Option<Co
             None
         }
     };
-    let Some(floor) = floor else { return };
-    match log.log().remove_segments(floor) {
-        Ok(0) => {}
+    let Some(floor) = floor else { return 0 };
+    match log.remove_segments(floor) {
         Ok(removed) => {
-            tracing::info!(
-                graph_id = log.graph_id(),
-                removed_segments = removed,
-                "log segments removed after recovery"
-            );
+            if removed > 0 {
+                tracing::info!(
+                    graph_id = log.graph_id(),
+                    removed_segments = removed,
+                    "log segments removed after recovery"
+                );
+            }
+            removed
         }
         Err(error) => {
             tracing::warn!(graph_id = log.graph_id(), %error, "log segment removal failed; segments kept until the next checkpoint");
+            0
         }
     }
 }

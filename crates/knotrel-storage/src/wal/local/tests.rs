@@ -757,3 +757,24 @@ fn a_failed_removal_on_release_keeps_the_segments_and_is_retried() {
     assert_eq!(log.remove_segments(first_end).unwrap(), 1);
     assert_eq!(log.first_position(), first_end);
 }
+
+#[test]
+fn releasing_a_hold_on_a_failed_store_removes_nothing() {
+    let dir = written(12, small());
+    let faults = FaultFs::default();
+    let (log, _) =
+        LocalLogStore::open_with(&dir.0, "g", small(), Box::new(faults.clone())).unwrap();
+    let first_end = log.segments_from(p(0)).unwrap()[0].end;
+    let hold = log.place_hold(p(0)).unwrap();
+    assert_eq!(log.remove_segments(first_end).unwrap(), 0);
+    faults.arm(Op::Sync, 0, ErrorKind::StorageFull, false);
+    log.append(&record(12)).unwrap();
+    assert!(log.sync().is_err());
+    log.release_hold(hold).unwrap();
+    assert!(log.holds().is_empty(), "the hold is released all the same");
+    drop(log);
+    let files = segment_files(&dir.0);
+    let (reopened, _) = LocalLogStore::open(&dir.0, "g", small()).unwrap();
+    assert_eq!(reopened.first_position(), p(0), "no segment was removed");
+    assert_eq!(segment_files(&dir.0), files);
+}

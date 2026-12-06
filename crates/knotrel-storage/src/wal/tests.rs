@@ -339,3 +339,19 @@ fn memory_store_release_removes_what_the_hold_alone_kept() {
     assert_eq!(log.first_position(), p(4), "(4,6] is above the floor");
     assert_eq!(read_all(&log, 4).unwrap().len(), 3);
 }
+
+#[test]
+fn memory_store_release_on_a_failed_store_removes_nothing() {
+    let log = MemoryLogStore::new("g", p(0), 2);
+    for n in 0..5 {
+        log.append(&record(n, None)).unwrap();
+    }
+    log.sync().unwrap();
+    let hold = log.place_hold(p(0)).unwrap();
+    assert_eq!(log.remove_segments(p(4)), Ok(0));
+    log.fail_next_sync(std::io::ErrorKind::StorageFull);
+    assert!(log.sync().is_err());
+    log.release_hold(hold).unwrap();
+    assert!(log.holds().is_empty());
+    assert_eq!(log.first_position(), p(0));
+}

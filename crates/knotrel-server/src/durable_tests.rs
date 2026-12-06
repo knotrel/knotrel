@@ -1227,3 +1227,44 @@ async fn a_hold_keeps_segments_and_recovery_removes_them_after_a_restart() {
     assert!(is_connected(&service, 0, 120).await);
     close(service).await;
 }
+
+/// Recovery reclamation removes up to the older of the retained floor and the
+/// restored checkpoint, and keeps every segment when the checkpoints cannot
+/// be listed or the log fails.
+#[test]
+fn recovery_reclamation_is_bounded_and_keeps_segments_on_errors() {
+    use crate::durable::reclaim_after_recovery;
+    use knotrel_storage::StoreError;
+    use knotrel_storage::wal::{LogRecord, MemoryLogStore};
+    let p = CommitPosition::new;
+    let log = MemoryLogStore::new("g", CommitPosition::ZERO, 1);
+    for n in 0..4 {
+        log.append(&LogRecord {
+            before: p(n),
+            after: p(n + 1),
+            operations: vec![1],
+            idempotency: None,
+            outcomes: vec![],
+        })
+        .unwrap();
+    }
+    log.sync().unwrap();
+    // Segments (0,1] (1,2] (2,3] (3,4], the last one active.
+    assert_eq!(
+        reclaim_after_recovery(&log, Err(StoreError::Cancelled), Some(p(3))),
+        0
+    );
+    assert_eq!(reclaim_after_recovery(&log, Ok(None), Some(p(3))), 0);
+    assert_eq!(reclaim_after_recovery(&log, Ok(Some(p(3))), None), 0);
+    assert_eq!(log.first_position(), CommitPosition::ZERO);
+    assert_eq!(reclaim_after_recovery(&log, Ok(Some(p(3))), Some(p(1))), 1);
+    assert_eq!(
+        log.first_position(),
+        p(1),
+        "never past the restored checkpoint"
+    );
+    log.fail_next_sync(std::io::ErrorKind::StorageFull);
+    assert!(log.sync().is_err());
+    assert_eq!(reclaim_after_recovery(&log, Ok(Some(p(3))), Some(p(3))), 0);
+    assert_eq!(log.first_position(), p(1));
+}
