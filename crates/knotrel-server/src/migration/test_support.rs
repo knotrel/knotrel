@@ -292,6 +292,21 @@ pub(crate) async fn try_link(
     )
 }
 
+/// Renews the lease of `node`, which runs without background tasks, every
+/// second until the test ends, as its background tasks would. A test that
+/// keeps such a node for long needs it: an unrenewed lease runs out after
+/// about nine seconds (10 s, less the drift margin), and the node then
+/// serves none of its graphs, which a slow machine reaches.
+pub(crate) fn keep_lease(node: &Node) {
+    let cluster = node.cluster().clone();
+    tokio::spawn(async move {
+        loop {
+            let _ = cluster.renew().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
 /// Waits, up to five seconds, until `condition` holds.
 pub(crate) async fn eventually(mut condition: impl AsyncFnMut() -> bool) {
     for _ in 0..500 {

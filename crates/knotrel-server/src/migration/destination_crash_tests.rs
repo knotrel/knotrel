@@ -137,6 +137,8 @@ async fn connected(node: &Node, id: &str) -> bool {
 async fn a_destination_crash_at_any_step_ends_with_one_owner() {
     let plane = MemoryControlPlane::new();
     let n0 = listening(&plane, "n0").await;
+    // The steps, each with a crash and a restart, may outlast n0's lease.
+    keep_lease(&n0);
     let mut n1 = Process::start(&plane, "n1", Build::default).await;
     for stop in STEPS {
         let id = create(&n0, json!({"mode": "durable"})).await;
