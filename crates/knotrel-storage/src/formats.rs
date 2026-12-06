@@ -13,22 +13,26 @@
 //! | snapshot | `snapshot-<sequence>.knrs` of a snapshot store | 1 | 1 |
 //! | checkpoint | `snapshot-<sequence>.knrs` of a durable graph | 2 | 2 |
 //! | log segment | `wal/segment-<base>.knrw` | 1 | 1 |
-//! | catalog | `catalog-<sequence>.knrc` | 1 | 1 |
+//! | catalog | `catalog-<sequence>.knrc` | 1; 2 in cluster mode (new in 1.5) | 1, 2 |
 //! | backup manifest | `<backup_id>/MANIFEST` | 1 | 1 |
 //! | migration mark | `MIGRATION` of a migration copy (new in 1.5) | 1 | 1 |
 //! | upgrade marker | `format-upgrade.knru`, only during an upgrade | 1 | 1 |
 //!
 //! No release writes a newer version of a format into an existing directory
 //! without an explicit opt-in ([`crate::upgrade::prepare_data_dir`]). 1.4
-//! wrote no newer version of any format 1.3 wrote, and 1.5 writes the
-//! versions 1.4 wrote, so neither has anything to upgrade.
+//! wrote no newer version of any format 1.3 wrote. 1.5 writes the versions
+//! 1.4 wrote, except in cluster mode, which records ownership stamps in
+//! catalog version 2 ([`crate::catalog::CLUSTER_CATALOG_FORMAT_VERSION`])
+//! after the operator's opt-in upgrade. A 1.4 release cannot open a
+//! directory whose catalog is in version 2.
 //!
 //! ```
 //! use knotrel_storage::formats::Format;
 //!
 //! assert_eq!(Format::Checkpoint.written(), 2);
-//! assert!(Format::Catalog.reads(1));
-//! assert!(!Format::Catalog.reads(2));
+//! assert_eq!(Format::Catalog.written(), 1);
+//! assert!(Format::Catalog.reads(2));
+//! assert!(!Format::Catalog.reads(3));
 //! assert_eq!(Format::Snapshot.describe_readable(), "version 1");
 //! ```
 //!
@@ -37,7 +41,7 @@
 use std::fmt;
 
 use crate::backup::MANIFEST_FORMAT_VERSION;
-use crate::catalog::CATALOG_FORMAT_VERSION;
+use crate::catalog::{CATALOG_FORMAT_VERSION, CLUSTER_CATALOG_FORMAT_VERSION};
 use crate::checkpoint::CHECKPOINT_FORMAT_VERSION;
 use crate::format::FORMAT_VERSION;
 use crate::transfer::MIGRATION_MARK_FORMAT_VERSION;
@@ -90,7 +94,9 @@ impl Format {
         }
     }
 
-    /// The version this build writes.
+    /// The version this build writes by default. The catalog is written in
+    /// version 2 instead when it holds cluster data
+    /// ([`crate::catalog::Catalog::required_version`]).
     #[must_use]
     pub const fn written(self) -> u16 {
         match self {
@@ -111,7 +117,7 @@ impl Format {
             Self::Snapshot => &[FORMAT_VERSION],
             Self::Checkpoint => &[CHECKPOINT_FORMAT_VERSION],
             Self::LogSegment => &[SEGMENT_FORMAT_VERSION],
-            Self::Catalog => &[CATALOG_FORMAT_VERSION],
+            Self::Catalog => &[CATALOG_FORMAT_VERSION, CLUSTER_CATALOG_FORMAT_VERSION],
             Self::BackupManifest => &[MANIFEST_FORMAT_VERSION],
             Self::MigrationMark => &[MIGRATION_MARK_FORMAT_VERSION],
             Self::UpgradeMarker => &[MARKER_FORMAT_VERSION],
@@ -187,9 +193,15 @@ mod tests {
     #[test]
     fn every_format_reads_what_it_writes() {
         for format in Format::ALL {
+            let newest = *format.readable().last().unwrap();
             assert!(format.reads(format.written()), "{format}");
-            assert!(!format.reads(format.written() + 1), "{format}");
-            assert!(format.describe_readable().starts_with("version "));
+            assert!(!format.reads(newest + 1), "{format}");
+            let words = if format == Format::Catalog {
+                "versions 1 and 2"
+            } else {
+                "version "
+            };
+            assert!(format.describe_readable().starts_with(words), "{format}");
         }
     }
 
