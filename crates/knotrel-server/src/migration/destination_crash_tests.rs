@@ -1,7 +1,10 @@
 //! A crash of the destination after each step of a move, then its restart
 //! and recovery ([`super::super::recovery`]): a move that did not commit is
 //! aborted and the source serves again; a committed move ends on the
-//! destination; no step leaves two nodes serving the graph.
+//! destination; no step leaves two nodes serving the graph. A
+//! `source_managed` graph, which moves as one snapshot, is installed after
+//! a crash between the commit and the installation without losing its
+//! feeder's position.
 
 use axum::http::StatusCode;
 use knotrel_cluster::{ClusterNodeId, ControlPlane, MemoryControlPlane, MigrationState};
@@ -430,4 +433,73 @@ async fn an_installation_starts_over_after_an_earlier_attempt() {
         .unwrap();
     assert_eq!(this.take_over(&mut mv).await.unwrap(), Epoch::new(2));
     assert!(connected(&n1, &id).await);
+}
+
+/// Moves `source_managed` graph `id` from n0 to the node of `n1` until it
+/// is committed; with `linked`, also links the copy's snapshot into the
+/// graph's directory, as the installation does before it publishes the
+/// graph.
+async fn commit_image(n1: &Node, id: &str, linked: bool) {
+    let (graphs, root) = (Graphs::new(&n1.config), root(n1));
+    let this = prepared(n1, &graphs, id, &root).await;
+    assert_eq!(this.kind, Kind::Image);
+    this.record_intent().unwrap();
+    let (mut mv, request) = begin(n1, id).await;
+    let peer = Arc::new(HttpPeer::new(&internal_url(n1).await, request).unwrap());
+    this.copy_image(&mut mv, peer).await.unwrap();
+    if linked {
+        let snapshots = this
+            .copy_dir()
+            .join(knotrel_storage::transfer::SNAPSHOTS_DIR);
+        link_files(&snapshots, &data_layout(n1).graph(&this.id).snapshots).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_committed_image_move_is_installed_after_a_destination_crash() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let mut n1 = Process::start(&plane, "n1", Build::default).await;
+    for linked in [false, true] {
+        let id = fed(&n0, 1).await;
+        let before = stats(&n0, &id).await;
+        commit_image(n1.node(), &id, linked).await;
+        n1.crash().await;
+        n1.restart().await;
+        recover(&n1).await;
+
+        let n1 = n1.node();
+        let root = root(n1);
+        assert!(!copy_dir(&root, &id).exists(), "linked: {linked}");
+        assert!(!intent_file(&root, &id).exists(), "linked: {linked}");
+        assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+        let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+        assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap());
+        assert_eq!(entry.epoch, Epoch::new(2));
+        // The graph continues from the snapshot taken at the cutover.
+        let after = stats(n1, &id).await;
+        for field in [
+            "generation",
+            "source_position",
+            "applied_delivery_sequence",
+            "edge_count",
+        ] {
+            assert_eq!(
+                after.body[field], before.body[field],
+                "{field}: {}",
+                after.body
+            );
+        }
+        assert_eq!(after.version, before.version);
+        assert_ne!(after.body["sync_status"], "ready", "{}", after.body);
+        // Its feeder resumes on the new owner, and the barrier makes it
+        // ready.
+        let feeder = Feeder::on(n1, &id).await;
+        assert_eq!(feeder.session().await.status, StatusCode::OK);
+        let resumed = feeder.event(2).await;
+        assert_eq!(resumed.status, StatusCode::OK, "{}", resumed.body);
+        let barrier = feeder.barrier(2).await;
+        assert_eq!(barrier.body["result"], "synchronized", "{}", barrier.body);
+        assert_eq!(stats(n1, &id).await.body["sync_status"], "ready");
+    }
 }
