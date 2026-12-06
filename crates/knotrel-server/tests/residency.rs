@@ -159,6 +159,12 @@ async fn loads(app: &Router) -> (u64, u64) {
 }
 
 /// Waits until graph `id`'s residency state is `state`.
+///
+/// Reading the resource pins the graph for the duration of the request,
+/// and the background eviction skips a pinned graph until its next round,
+/// about once a second. Polling often on a loaded machine can therefore
+/// keep the graph pinned at every round, so the poll interval is long
+/// compared with a request.
 async fn wait_for_state(app: &Router, id: &str, state: &str) {
     let start = Instant::now();
     loop {
@@ -166,10 +172,10 @@ async fn wait_for_state(app: &Router, id: &str, state: &str) {
             return;
         }
         assert!(
-            start.elapsed() < Duration::from_secs(10),
+            start.elapsed() < Duration::from_secs(30),
             "graph {id} never became {state}"
         );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 

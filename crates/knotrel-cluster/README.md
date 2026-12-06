@@ -1,0 +1,53 @@
+# knotrel-cluster
+
+The cluster control plane of Knotrel.
+
+[![License: ELv2](https://img.shields.io/badge/License-Elastic%202.0-blue.svg)](LICENSE.md)
+
+**Experimental and unreleased.** This crate is part of cluster mode, which
+is designed and not yet available in a release. Its whole public API is
+classified Experimental and may change in a minor release
+([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
+
+Cluster mode distributes whole created graphs over several Knotrel nodes,
+each graph owned by one node at a time
+([ADR 0024](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md)).
+It is off by default: a server without it never uses this crate, opens no
+connection and reads no cluster setting. The facts the nodes must agree on
+live in one external authority, an etcd v3 cluster
+([ADR 0025](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0025-etcd-control-plane.md)).
+
+## What the control plane holds
+
+- **Catalog entries** of created graphs: tenant, record, owner, ownership
+  epoch and state (`loading`, `active`, `deleting`).
+- **Node registrations**, each bound to the node's single lease.
+- **Ownership claims**, one per graph, bound to the owner's lease: a claim
+  disappears when its owner releases it or its lease expires, and every
+  claim takes a new epoch
+  ([ADR 0026](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md)).
+- **Migration records**, with a commit and an abort that exclude each other
+  ([ADR 0028](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md)).
+- **Creation idempotency entries**, with the window of a single server made
+  cluster-wide
+  ([ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md)).
+- **Transfer tokens** of migrations
+  ([ADR 0029](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md)).
+
+## Pieces
+
+- `ControlPlane`: every primitive as one atomic transaction, with its
+  preconditions documented. An error says whether the transaction may have
+  been applied, which the fencing rules depend on.
+- `MemoryControlPlane`: a deterministic in-memory implementation with a
+  controllable clock (`ManualClock`) and per-node fault injection (a cut-off
+  connection, a request that is not delivered, an answer that is lost), for
+  tests.
+- The etcd implementation follows in a later change.
+
+The crate depends on no other Knotrel crate: identifiers are validated text,
+and graph records are opaque to it.
+
+## License
+
+Elastic License 2.0 (ELv2). See [LICENSE.md](LICENSE.md).
