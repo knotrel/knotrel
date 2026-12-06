@@ -68,6 +68,9 @@ struct ReplaceRequest {
     /// Held until the replace ends: no backup or other replace of the
     /// graph runs meanwhile, so nothing else holds its stores.
     _mark: JobMark,
+    /// In cluster mode, held until the replace ends: a move's cutover waits
+    /// for it (ADR 0028).
+    _write: Option<crate::migration::source::WriteTicket>,
 }
 
 /// `POST /v1/graphs/{graph_id}/replace`.
@@ -110,7 +113,8 @@ pub(crate) async fn replace(
 
 /// Checks a replace request before the backup directory is used. In
 /// cluster mode only the graph's owner replaces it
-/// ([`crate::cluster::owned_graph`]).
+/// ([`crate::cluster::owned_graph`]), and not while a move of the graph is
+/// open ([`crate::migration::source::admit_replace`]).
 async fn prepare(
     service: &Service,
     backups: &Arc<Backups>,
@@ -125,6 +129,14 @@ async fn prepare(
     let handle = crate::cluster::owned_graph(service, &tenant, id)
         .await
         .map_err(|response| *response)?;
+    let write = match service.cluster() {
+        Some(cluster) => Some(
+            crate::migration::source::admit_replace(cluster, handle.id())
+                .await
+                .map_err(|response| *response)?,
+        ),
+        None => None,
+    };
     let root = backups.dir()?.to_path_buf();
     let body: ReplaceBody = serde_json::from_slice(body).map_err(body_invalid)?;
     let mark = backups.begin(handle.id())?;
@@ -134,6 +146,7 @@ async fn prepare(
         backup_id: body.backup_id,
         root,
         _mark: mark,
+        _write: write,
     })
 }
 

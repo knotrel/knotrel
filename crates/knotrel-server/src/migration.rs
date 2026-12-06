@@ -10,10 +10,11 @@
 //!   the caller;
 //! - [`listener`]: the source's internal listener, which serves the
 //!   transfer over HTTP;
-//! - [`peer`]: the destination's transport to that listener.
+//! - [`peer`]: the destination's transport to that listener;
+//! - [`source`]: the source's write cutover, which stops admitting writes,
+//!   lets admitted ones finish and records the final position.
 //!
-//! The write cutover of the request path and the destination's takeover are
-//! planned (#161).
+//! The destination's takeover is planned (#161).
 //!
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
@@ -29,4 +30,7 @@
 
 pub(crate) mod listener;
 pub(crate) mod peer;
+pub(crate) mod source;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) mod transfer;

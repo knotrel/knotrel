@@ -9,6 +9,7 @@
 //! | `POST /internal/v1/transfers/{graph_id}` | opens the transfer: `{"checkpoint_position": "<decimal>"}` |
 //! | `GET /internal/v1/transfers/{graph_id}/checkpoint` | the pinned checkpoint, `application/octet-stream` |
 //! | `GET /internal/v1/transfers/{graph_id}/records?after=<n>[&up_to=<n>][&max_bytes=<n>]` | one record chunk, `application/octet-stream` |
+//! | `POST /internal/v1/transfers/{graph_id}/cutover` | the write cutover: `{"cutover_position": "<decimal>"}` |
 //!
 //! Every request carries the migration's epoch, destination and transfer
 //! token in the [`EPOCH_HEADER`], [`DESTINATION_HEADER`] and
@@ -35,12 +36,22 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use knotrel_cluster::{ClusterNodeId, ControlPlaneError, Epoch, GraphId, TransferRequest};
+use knotrel_cluster::{
+    ClusterNodeId, ControlPlane, ControlPlaneError, Epoch, GraphId, MigrationRecord, SourceStatus,
+    TransferRequest, Versioned,
+};
+use knotrel_runtime::GraphHandle;
 use knotrel_storage::wal::CommitPosition;
 use serde::Deserialize;
 
 use super::transfer::{ExportError, Exports};
 use crate::service::{GraphState, ScopedGraph, Service, Target};
+
+/// A durable graph's log and checkpoint stores.
+type DurableStores = (
+    Arc<dyn knotrel_storage::wal::LogStore>,
+    Arc<dyn knotrel_storage::checkpoint::CheckpointStore + Send + Sync>,
+);
 
 /// The header with the migration's epoch, a decimal integer.
 pub(crate) const EPOCH_HEADER: &str = "x-knotrel-transfer-epoch";
@@ -55,9 +66,14 @@ pub(crate) const OPEN_ROUTE: &str = "/internal/v1/transfers/{graph_id}";
 pub(crate) const CHECKPOINT_ROUTE: &str = "/internal/v1/transfers/{graph_id}/checkpoint";
 /// The route of the record chunks.
 pub(crate) const RECORDS_ROUTE: &str = "/internal/v1/transfers/{graph_id}/records";
+/// The route of the source's write cutover.
+pub(crate) const CUTOVER_ROUTE: &str = "/internal/v1/transfers/{graph_id}/cutover";
 
 /// How long the listener waits before binding again after a failure.
 const BIND_RETRY: Duration = Duration::from_secs(5);
+
+/// How often an open export checks that its move is still open.
+const EXPORT_CHECK_EVERY: Duration = Duration::from_secs(1);
 
 /// The listener's shared state.
 #[derive(Clone)]
@@ -72,6 +88,7 @@ pub(crate) fn router(service: Service, exports: Arc<Exports>) -> Router {
         .route(OPEN_ROUTE, post(open))
         .route(CHECKPOINT_ROUTE, get(checkpoint))
         .route(RECORDS_ROUTE, get(records))
+        .route(CUTOVER_ROUTE, post(cutover))
         .with_state(Internal { service, exports })
 }
 
@@ -186,29 +203,33 @@ fn presented(graph_id: &str, headers: &HeaderMap) -> Result<TransferRequest, Ref
     })
 }
 
-/// `POST /internal/v1/transfers/{graph_id}`: checks the request against the
-/// control plane, then exports the graph this node serves. A graph without
-/// a checkpoint gets one first.
-async fn open(
-    State(internal): State<Internal>,
-    Path(graph_id): Path<String>,
-    headers: HeaderMap,
-) -> Result<Response, Refusal> {
-    let request = presented(&graph_id, &headers)?;
-    let Some(cluster) = internal.service.cluster() else {
-        return Err(Refusal::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "cluster mode is off",
-        ));
-    };
-    let plane = Arc::clone(cluster.plane());
-    // Nothing about the graph is read before the request is verified.
-    match plane.verify_transfer(request.clone()).await {
-        Ok(_) => {}
-        Err(ControlPlaneError::Conflict(_)) => return Err(ExportError::Refused.into()),
-        Err(error) => return Err(error.into()),
+/// The cluster node, or 404 `not_found` without cluster mode.
+fn cluster_of(internal: &Internal) -> Result<&crate::cluster::ClusterNode, Refusal> {
+    internal
+        .service
+        .cluster()
+        .ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "not_found", "cluster mode is off"))
+}
+
+/// Checks `request` against the control plane: the open move it names.
+async fn verified(
+    cluster: &crate::cluster::ClusterNode,
+    request: &TransferRequest,
+) -> Result<Versioned<MigrationRecord>, Refusal> {
+    match cluster.plane().verify_transfer(request.clone()).await {
+        Ok(record) => Ok(record),
+        Err(ControlPlaneError::Conflict(_)) => Err(ExportError::Refused.into()),
+        Err(error) => Err(error.into()),
     }
+}
+
+/// The durable graph of a verified `request` that this node serves, with
+/// its log and checkpoint stores.
+async fn served(
+    internal: &Internal,
+    cluster: &crate::cluster::ClusterNode,
+    request: &TransferRequest,
+) -> Result<(GraphHandle<GraphState>, DurableStores), Refusal> {
     let not_served = || {
         Refusal::new(
             StatusCode::CONFLICT,
@@ -221,7 +242,7 @@ async fn open(
         .await?
         .ok_or_else(not_served)?;
     let tenant = crate::cluster::runtime_tenant(&entry.value.tenant);
-    let handle = crate::graphs::graph_id(&graph_id)
+    let handle = crate::graphs::graph_id(request.graph.as_str())
         .and_then(|id| internal.service.runtime().get(&tenant, &id).ok())
         .filter(|handle| cluster.serves(handle.id()))
         .ok_or_else(not_served)?;
@@ -238,6 +259,23 @@ async fn open(
                 "only a durable graph's log is transferred",
             )
         })?;
+    Ok((handle, stores))
+}
+
+/// `POST /internal/v1/transfers/{graph_id}`: checks the request against the
+/// control plane, then exports the graph this node serves. A graph without
+/// a checkpoint gets one first.
+async fn open(
+    State(internal): State<Internal>,
+    Path(graph_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let request = presented(&graph_id, &headers)?;
+    let cluster = cluster_of(&internal)?;
+    let plane = Arc::clone(cluster.plane());
+    // Nothing about the graph is read before the request is verified.
+    verified(cluster, &request).await?;
+    let (handle, stores) = served(&internal, cluster, &request).await?;
     let export = |(log, checkpoints)| {
         internal.exports.open(
             plane.as_ref(),
@@ -259,8 +297,67 @@ async fn open(
         }
         other => other?,
     };
+    tokio::spawn(expire(plane, Arc::clone(&internal.exports), request));
     let body = serde_json::json!({"checkpoint_position": position.get().to_string()});
     Ok(axum::Json(body).into_response())
+}
+
+/// Closes the export of `request` once its move has ended, every
+/// [`EXPORT_CHECK_EVERY`], so a move aborted while copying (or a destination
+/// that never returned) does not keep holding the log. Ends with the
+/// export.
+async fn expire(plane: Arc<dyn ControlPlane>, exports: Arc<Exports>, request: TransferRequest) {
+    loop {
+        tokio::time::sleep(EXPORT_CHECK_EVERY).await;
+        if !exports.is_open(&request) {
+            return;
+        }
+        if let Err(ControlPlaneError::Conflict(_)) = plane.verify_transfer(request.clone()).await {
+            exports.close_matching(&request);
+            return;
+        }
+    }
+}
+
+/// `POST /internal/v1/transfers/{graph_id}/cutover`: the write cutover of
+/// the verified move, on its source ([`super::source::cut_over`]). Answers
+/// the final position P once it is recorded.
+async fn cutover(
+    State(internal): State<Internal>,
+    Path(graph_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let request = presented(&graph_id, &headers)?;
+    let cluster = cluster_of(&internal)?;
+    let record = verified(cluster, &request).await?;
+    let (handle, (log, _)) = served(&internal, cluster, &request).await?;
+    let status = super::source::cut_over(
+        cluster,
+        &internal.exports,
+        record,
+        handle.tenant().clone(),
+        log,
+    )
+    .await;
+    match status {
+        SourceStatus::Cutover { position } => {
+            let body = serde_json::json!({"cutover_position": position.0.to_string()});
+            Ok(axum::Json(body).into_response())
+        }
+        SourceStatus::Draining | SourceStatus::Uncertain => Err(Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transfer_unavailable",
+            "the cutover position is not recorded yet; retry",
+        )),
+        SourceStatus::Resumed
+        | SourceStatus::HandedOver
+        | SourceStatus::Released
+        | SourceStatus::Lost => Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "move_ended",
+            "the move was aborted or committed, or this node no longer owns the graph",
+        )),
+    }
 }
 
 /// `GET /internal/v1/transfers/{graph_id}/checkpoint`.

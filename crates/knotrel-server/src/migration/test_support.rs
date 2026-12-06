@@ -1,0 +1,257 @@
+//! Test support for the migration modules: cluster nodes of one process
+//! on the in-memory control plane, and requests to their routes.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use axum::Router;
+use axum::body::{Body, to_bytes};
+use axum::http::{Request, StatusCode};
+use knotrel_cluster::{
+    ClusterNodeId, ControlPlane, DestinationMove, GraphId, MemoryClient, MemoryControlPlane,
+    TransferRequest,
+};
+use knotrel_runtime::{LeaseClock, SystemClock};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::listener::{DESTINATION_HEADER, EPOCH_HEADER, TOKEN_HEADER, router};
+use super::transfer::Exports;
+use crate::service::Service;
+use crate::{ClusterSettings, Lifecycle, ServerConfig};
+
+/// A unique directory, removed on drop.
+pub(crate) struct TempDir(pub(crate) PathBuf);
+
+impl TempDir {
+    pub(crate) fn new(name: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-internal-{name}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// One cluster node: its service, client routes and internal routes.
+pub(crate) struct Node {
+    pub(crate) service: Service,
+    pub(crate) app: Router,
+    pub(crate) internal: Router,
+    pub(crate) client: MemoryClient,
+    pub(crate) exports: Arc<Exports>,
+    _dir: TempDir,
+}
+
+pub(crate) fn config(
+    plane: &MemoryControlPlane,
+    name: &str,
+    listen: &str,
+    background: bool,
+    dir: &TempDir,
+) -> (ServerConfig, MemoryClient) {
+    config_with(plane, name, listen, background, dir, |settings| settings)
+}
+
+fn config_with(
+    plane: &MemoryControlPlane,
+    name: &str,
+    listen: &str,
+    background: bool,
+    dir: &TempDir,
+    configure: impl FnOnce(ClusterSettings) -> ClusterSettings,
+) -> (ServerConfig, MemoryClient) {
+    let client = plane.connect();
+    let settings = ClusterSettings::new(
+        name,
+        &format!("https://{name}.example:8080"),
+        listen.parse().unwrap(),
+    )
+    .unwrap()
+    .with_control_plane_for_test(
+        Arc::new(client.clone()) as Arc<dyn ControlPlane>,
+        Arc::new(SystemClock) as Arc<dyn LeaseClock>,
+        background,
+    );
+    let config = ServerConfig::default()
+        .with_storage_format_upgrade(true)
+        .with_data_dir(&dir.0)
+        .unwrap()
+        .with_cluster(configure(settings))
+        .unwrap();
+    (config, client)
+}
+
+pub(crate) async fn node(plane: &MemoryControlPlane, name: &str) -> Node {
+    node_with(plane, name, |settings| settings).await
+}
+
+/// A node whose cluster settings `configure` changes.
+pub(crate) async fn node_with(
+    plane: &MemoryControlPlane,
+    name: &str,
+    configure: impl FnOnce(ClusterSettings) -> ClusterSettings,
+) -> Node {
+    let dir = TempDir::new(name);
+    let (config, client) = config_with(plane, name, "127.0.0.1:0", false, &dir, configure);
+    let lifecycle = Lifecycle::ready();
+    let service = Service::with_config(
+        crate::empty_graph(&config),
+        config.max_pending_jobs(),
+        lifecycle.clone(),
+        &config,
+    );
+    let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
+    service.cluster().unwrap().join().await.unwrap();
+    let exports = Arc::<Exports>::default();
+    let internal = router(service.clone(), Arc::clone(&exports));
+    Node {
+        service,
+        app,
+        internal,
+        client,
+        exports,
+        _dir: dir,
+    }
+}
+
+pub(crate) async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+pub(crate) async fn create(node: &Node, body: Value) -> String {
+    let (status, body) = post_json(&node.app, "/v1/graphs", body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+pub(crate) async fn link(node: &Node, id: &str, source: u64) {
+    let body =
+        json!({"op": "link", "source": source.to_string(), "target": (source + 1).to_string()});
+    let (status, body) = post_json(&node.app, &format!("/v1/graphs/{id}/operations"), body).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// Serves `router` on a local socket and returns its `http://` origin.
+pub(crate) async fn serve_locally(router: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    format!("http://{address}")
+}
+
+/// Opens a migration of `id` from n0 to n1 and returns its request.
+pub(crate) async fn migration(n1: &Node, id: &str) -> TransferRequest {
+    begin(n1, id).await.1
+}
+
+/// Opens a migration of `id` from n0 to n1: the destination's move and the
+/// request it presents.
+pub(crate) async fn begin(n1: &Node, id: &str) -> (DestinationMove, TransferRequest) {
+    let graph = GraphId::new(id).unwrap();
+    let source = ClusterNodeId::new("n0").unwrap();
+    let destination = ClusterNodeId::new("n1").unwrap();
+    let mv = DestinationMove::begin(&n1.client, graph.clone(), source, destination.clone())
+        .await
+        .unwrap();
+    let request = TransferRequest {
+        graph,
+        epoch: mv.epoch(),
+        destination,
+        token: mv.token().unwrap().expose_hex(),
+    };
+    (mv, request)
+}
+
+/// Sends a link operation to `id` on `node`: its status, `Retry-After`
+/// header and body.
+pub(crate) async fn try_link(
+    node: &Node,
+    id: &str,
+    source: u64,
+) -> (StatusCode, Option<String>, Value) {
+    let body =
+        json!({"op": "link", "source": source.to_string(), "target": (source + 1).to_string()});
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/graphs/{id}/operations"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .map(|value| value.to_str().unwrap().to_owned());
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        retry_after,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Waits, up to five seconds, until `condition` holds.
+pub(crate) async fn eventually(mut condition: impl AsyncFnMut() -> bool) {
+    for _ in 0..500 {
+        if condition().await {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the condition did not hold within five seconds");
+}
+
+pub(crate) fn presented_headers(request: &TransferRequest) -> [(&'static str, String); 3] {
+    [
+        (EPOCH_HEADER, request.epoch.get().to_string()),
+        (DESTINATION_HEADER, request.destination.as_str().to_owned()),
+        (TOKEN_HEADER, request.token.clone()),
+    ]
+}
+
+pub(crate) async fn internal(
+    router: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, value);
+    }
+    let response = router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
