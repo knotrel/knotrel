@@ -339,12 +339,20 @@ pub enum DedupLookup<'a> {
 /// (slot `sequence % capacity`) plus a map from event identifier to
 /// sequence. [`DedupWindow::check_sequence`] and
 /// [`DedupWindow::contains_event_id`] are O(1) expected (hash map) and
-/// [`DedupWindow::record`] is O(1) expected plus the event identifier's
-/// length; memory is O(capacity) entries.
+/// [`DedupWindow::record`] is O(1) amortized expected plus the event
+/// identifier's length.
 ///
-/// Invariant: the map holds exactly the event identifiers of the entries in
+/// The ring grows on demand, up to `capacity` slots, instead of being
+/// allocated whole at creation: an empty window allocates nothing, and a
+/// window holds O(min(capacity, highest slot used)) slots. Before #296 every
+/// graph allocated the full ring (88 bytes per slot, about 0.84 MiB at the
+/// default capacity of 10 000), which was almost all of the memory of an
+/// empty resident graph.
+///
+/// Invariants: the map holds exactly the event identifiers of the entries in
 /// the ring, because recording an entry removes the identifier of the entry
-/// it evicts or overwrites.
+/// it evicts or overwrites; the ring never holds more than `capacity`
+/// slots, and a slot beyond its length is empty.
 #[derive(Debug)]
 pub struct DedupWindow {
     capacity: usize,
@@ -356,10 +364,9 @@ impl DedupWindow {
     /// An empty window retaining `capacity` sequences; a capacity of zero
     /// is raised to one.
     pub fn new(capacity: usize) -> Self {
-        let capacity = capacity.max(1);
         Self {
-            capacity,
-            ring: (0..capacity).map(|_| None).collect(),
+            capacity: capacity.max(1),
+            ring: Vec::new(),
             event_ids: HashMap::new(),
         }
     }
@@ -381,7 +388,7 @@ impl DedupWindow {
 
     /// Forgets every entry.
     pub fn reset(&mut self) {
-        self.ring.fill(None);
+        self.ring.clear();
         self.event_ids.clear();
     }
 
@@ -403,8 +410,10 @@ impl DedupWindow {
         if sequence < oldest {
             return DedupLookup::Evicted;
         }
-        match &self.ring[self.slot(sequence)] {
-            Some(entry) if entry.delivery_sequence == sequence => DedupLookup::InWindow(entry),
+        match self.ring.get(self.slot(sequence)) {
+            Some(Some(entry)) if entry.delivery_sequence == sequence => {
+                DedupLookup::InWindow(entry)
+            }
             _ => DedupLookup::Evicted,
         }
     }
@@ -422,16 +431,42 @@ impl DedupWindow {
             && evicted >= 1
         {
             let slot = self.slot(evicted);
-            if let Some(old) = self.ring[slot].take_if(|old| old.delivery_sequence == evicted) {
+            if let Some(old) = self
+                .ring
+                .get_mut(slot)
+                .and_then(|old| old.take_if(|old| old.delivery_sequence == evicted))
+            {
                 self.event_ids.remove(&old.event_id);
             }
         }
         let slot = self.slot(sequence);
+        self.grow_to(slot);
         if let Some(old) = self.ring[slot].take() {
             self.event_ids.remove(&old.event_id);
         }
         self.event_ids.insert(entry.event_id.clone(), sequence);
         self.ring[slot] = Some(entry);
+    }
+
+    /// Extends the ring with empty slots so that `slot` exists.
+    ///
+    /// The buffer at least doubles when it must grow, so consecutive
+    /// sequences cost O(1) amortized per record, but it is never reserved
+    /// beyond `capacity` slots: a full window allocates exactly `capacity`
+    /// slots, as before #296.
+    fn grow_to(&mut self, slot: usize) {
+        let len = slot + 1;
+        if len <= self.ring.len() {
+            return;
+        }
+        if len > self.ring.capacity() {
+            let target = len
+                .max(self.ring.capacity().saturating_mul(2))
+                .max(4)
+                .min(self.capacity);
+            self.ring.reserve_exact(target - self.ring.len());
+        }
+        self.ring.resize_with(len, || None);
     }
 
     fn slot(&self, sequence: u64) -> usize {
@@ -941,5 +976,65 @@ mod tests {
         assert_eq!(StateVersion::parse("0042").unwrap().to_string(), "42");
         assert_eq!(StateVersion::parse(""), None);
         assert_eq!(StateVersion::parse("4a"), None);
+    }
+
+    fn entry(sequence: u64) -> DedupEntry {
+        DedupEntry {
+            delivery_sequence: sequence,
+            event_id: format!("e{sequence}"),
+            source_position: format!("p{sequence}"),
+            canonical_op: CanonicalOp::Progress,
+            changed: false,
+        }
+    }
+
+    #[test]
+    fn an_empty_dedup_window_allocates_no_ring() {
+        let window = DedupWindow::new(10_000);
+        assert_eq!(window.ring.capacity(), 0);
+        assert_eq!(window.check_sequence(0, 0), DedupLookup::Evicted);
+    }
+
+    #[test]
+    fn the_dedup_ring_grows_with_use_and_never_beyond_its_capacity() {
+        let mut window = DedupWindow::new(10);
+        for sequence in 1..=3 {
+            window.record(entry(sequence));
+        }
+        assert!(window.ring.capacity() < 10);
+        assert_eq!(
+            window.check_sequence(3, 3),
+            DedupLookup::InWindow(&entry(3))
+        );
+        // A sequence not retained, whose slot was never grown, is evicted.
+        assert_eq!(window.check_sequence(7, 8), DedupLookup::Evicted);
+        for sequence in 4..=25 {
+            window.record(entry(sequence));
+        }
+        assert_eq!(window.ring.capacity(), 10);
+        assert_eq!(window.len(), 10);
+        assert_eq!(window.check_sequence(15, 25), DedupLookup::Evicted);
+        assert_eq!(
+            window.check_sequence(16, 25),
+            DedupLookup::InWindow(&entry(16))
+        );
+        assert!(window.contains_event_id("e25"));
+        assert!(!window.contains_event_id("e15"));
+        window.reset();
+        assert!(window.is_empty());
+        assert_eq!(window.check_sequence(25, 25), DedupLookup::Evicted);
+    }
+
+    #[test]
+    fn a_dedup_window_records_a_first_sequence_beyond_the_grown_ring() {
+        // A generation whose first retained sequence lands in a high slot.
+        let mut window = DedupWindow::new(1_000);
+        window.record(entry(999));
+        assert_eq!(
+            window.check_sequence(999, 999),
+            DedupLookup::InWindow(&entry(999))
+        );
+        assert_eq!(window.check_sequence(998, 999), DedupLookup::Evicted);
+        assert!(window.ring.capacity() <= 1_000);
     }
 }
