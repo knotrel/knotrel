@@ -21,8 +21,8 @@ use crate::{
 use knotrel_core::ConnectivityGraph;
 use knotrel_core::{EngineConfig, GraphError};
 use knotrel_runtime::{
-    AdmissionLimits, AdmitError, Admitted, GraphHandle, GraphSync, GraphUnavailable, Growth,
-    Runtime, SessionError,
+    AdmissionLimits, AdmitError, Admitted, FencedError, GraphHandle, GraphSync, GraphUnavailable,
+    Growth, Runtime, SessionError,
 };
 use std::{
     sync::{
@@ -672,6 +672,31 @@ pub(crate) enum FeederError {
     /// The unloaded graph could not be loaded (HTTP 503
     /// `graph_load_failed`).
     GraphLoadFailed,
+    /// In cluster mode, this node did not serve the created graph
+    /// (ADR 0027): see [`ClusterRefusal`].
+    Cluster(ClusterRefusal),
+}
+
+/// Why a node in cluster mode answered a created graph's request without
+/// serving it (experimental, new in 1.5, ADR 0027). Never produced by the
+/// default graph, which is not fenced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClusterRefusal {
+    /// Fencing refused the job at admission or under the lock: nothing was
+    /// applied (HTTP 503 `graph_owner_unavailable`). Also a read whose lease
+    /// could not be confirmed afterwards: its value is not served.
+    OwnerUnavailable,
+    /// A write was applied (synced, for a durable graph) but the lease could
+    /// not be confirmed before the answer: the outcome is unknown (HTTP 503
+    /// `commit_unconfirmed`).
+    CommitUnconfirmed,
+}
+
+/// The cluster answer of a fencing refusal: nothing ran.
+fn fenced_refusal(_refusal: knotrel_runtime::Refusal) -> ClusterRefusal {
+    // `NotOwned` cannot be told apart from the other refusals without the
+    // catalog; the next request is routed from it (421 or 503).
+    ClusterRefusal::OwnerUnavailable
 }
 
 /// Feeder barrier declaration request payload.
@@ -735,6 +760,7 @@ impl FeederError {
             | ServiceError::IdempotencyKeyReused => Self::Unavailable,
             ServiceError::Memory(refusal) => Self::Memory(refusal),
             ServiceError::GraphLoadFailed => Self::GraphLoadFailed,
+            ServiceError::Cluster(refusal) => Self::Cluster(refusal),
         }
     }
 }
@@ -797,6 +823,9 @@ pub(crate) struct ServiceInner {
     /// Wakes the background eviction (ADR 0020 decision 6); set right after
     /// the service is built, with a loader only.
     evictor: std::sync::OnceLock<crate::residency::Evictor>,
+    /// This node's cluster membership, in cluster mode only (experimental,
+    /// new in 1.5).
+    cluster: Option<crate::cluster::ClusterNode>,
 }
 
 /// Graph and revision share one read-write lock: snapshots cannot split a batch
@@ -2264,6 +2293,9 @@ pub(crate) enum ServiceError {
     /// `graph_load_failed`); it stays unloaded and other graphs are not
     /// affected (ADR 0020 decision 7).
     GraphLoadFailed,
+    /// In cluster mode, this node did not serve the created graph
+    /// (ADR 0027): see [`ClusterRefusal`].
+    Cluster(ClusterRefusal),
 }
 
 /// The graph a job runs on: the default graph of the single-graph routes, or
@@ -2498,6 +2530,7 @@ fn import_refusal(error: AdmitError, is_default: bool) -> FeederError {
     match error {
         AdmitError::Deleting if !is_default => FeederError::GraphGone,
         AdmitError::Loading => FeederError::Loading,
+        AdmitError::Fenced(refusal) => FeederError::Cluster(fenced_refusal(refusal)),
         _ => FeederError::Unavailable,
     }
 }
@@ -2595,6 +2628,22 @@ impl Service {
         let default_graph = runtime
             .create_default(limits, state)
             .expect("a new runtime has no default graph yet");
+        // Cluster mode fences every created graph (ADR 0026), so fencing is
+        // on before the catalogued graphs are registered.
+        let cluster = config.cluster().map(|settings| {
+            let node = crate::cluster::ClusterNode::new(
+                settings,
+                settings
+                    .control_plane_link()
+                    .expect("with_cluster attaches a control plane")
+                    .clone(),
+                runtime.clone(),
+            );
+            runtime
+                .enable_fencing(node.fencing())
+                .expect("a new runtime has no created graph and no fencing yet");
+            node
+        });
         if let Some(persistence) = config.persistence() {
             persistence.reopen(
                 &runtime,
@@ -2631,6 +2680,7 @@ impl Service {
                     })
                 },
                 authority: durable.then_some(crate::durable::AUTHORITY),
+                cluster: config.cluster().map(crate::ClusterInfo::from),
             },
             runtime,
             graph: default_graph,
@@ -2650,7 +2700,11 @@ impl Service {
             evictor: std::sync::OnceLock::new(),
             loader,
             load_wait: config.request_timeout(),
+            cluster,
         }));
+        if let Some(cluster) = &service.cluster {
+            cluster.start();
+        }
         if mode == ServerMode::SourceManaged
             && let Some(dir) = service.snapshots.clone()
         {
@@ -2840,6 +2894,11 @@ impl Service {
     /// through the graph resource routes.
     pub(crate) fn runtime(&self) -> &Runtime<GraphState> {
         &self.runtime
+    }
+
+    /// This node's cluster membership, in cluster mode only.
+    pub(crate) fn cluster(&self) -> Option<&crate::cluster::ClusterNode> {
+        self.cluster.as_ref()
     }
 
     /// Rejection and uncertain-outcome counters, present when metrics are enabled.
@@ -3277,7 +3336,7 @@ impl Service {
 
             job.import.observe(ImportObservation::begin_publish);
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
-            let published = graph_job.write(&timer, |state| {
+            let published = graph_job.write_fenced(&timer, |state| {
                 state.validate_session_and_lease(&req.feeder_session_id, req.feeder_epoch)?;
 
                 match req.mode {
@@ -3374,7 +3433,16 @@ impl Service {
             });
             let (response, replaced) = match published {
                 Ok(published) => published?,
-                Err(GraphUnavailable) => {
+                Err(FencedError::Refused(refusal)) => {
+                    return Err(FeederError::Cluster(fenced_refusal(refusal)));
+                }
+                // Published (or refused by its own checks) without a
+                // confirmed lease: the outcome is unknown.
+                Err(FencedError::Unconfirmed(published)) => {
+                    drop(published);
+                    return Err(FeederError::Cluster(ClusterRefusal::CommitUnconfirmed));
+                }
+                Err(_) => {
                     if let Some(telemetry) = telemetry {
                         telemetry.reject(Rejection::Unavailable);
                     }
@@ -3604,7 +3672,7 @@ impl Service {
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let worker = service.clone();
             let gauges = worker_target.is_default();
-            let answer = job.write_group(
+            let answer = job.write_group_fenced(
                 &timer,
                 move |state| state.durable_growth(&ops, stamp_bytes, operation_count),
                 move |state| {
@@ -3619,10 +3687,19 @@ impl Service {
             panic_guard.success = true;
             match answer {
                 Ok(answer) => Ok(answer),
-                Err(knotrel_runtime::GroupWriteError::Memory(error)) => {
+                Err(FencedError::Refused(refusal)) => {
+                    Err(ServiceError::Cluster(fenced_refusal(refusal)))
+                }
+                // Committed (synced) or refused by its own checks, but not
+                // confirmed: the outcome is unknown, and a retry with the
+                // same key on the current owner finds it (ADR 0027).
+                Err(FencedError::Unconfirmed(_)) => {
+                    Err(ServiceError::Cluster(ClusterRefusal::CommitUnconfirmed))
+                }
+                Err(FencedError::Job(knotrel_runtime::GroupWriteError::Memory(error))) => {
                     Err(service.refuse_growth(error))
                 }
-                Err(knotrel_runtime::GroupWriteError::Commit(error)) => {
+                Err(FencedError::Job(knotrel_runtime::GroupWriteError::Commit(error))) => {
                     tracing::error!(%error, "durable graph failed: commit failed; serving nothing until recovered from disk");
                     Err(ServiceError::DurabilityFailed)
                 }
@@ -3963,7 +4040,7 @@ impl Service {
             // released, also when unwinding.
             let mut catchup = CatchupRecorder::new(telemetry.clone());
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
-            let outcome = job.write_reserving(&timer, growth, |state| {
+            let outcome = job.write_reserving_fenced(&timer, growth, |state| {
                 let before = state.sync_point();
                 let result = op(state, mode, &service.instance_id);
                 before.log_transition(
@@ -3987,7 +4064,13 @@ impl Service {
             });
             let result = match outcome {
                 Ok(result) => result,
-                Err(knotrel_runtime::WriteError::Memory(error)) => {
+                Err(FencedError::Refused(refusal)) => {
+                    return Err(FeederError::Cluster(fenced_refusal(refusal)));
+                }
+                Err(FencedError::Unconfirmed(_)) => {
+                    return Err(FeederError::Cluster(ClusterRefusal::CommitUnconfirmed));
+                }
+                Err(FencedError::Job(knotrel_runtime::WriteError::Memory(error))) => {
                     return Err(FeederError::from_service(
                         service.refuse_growth(error),
                         Lane::FeederData,
@@ -4173,6 +4256,10 @@ impl Service {
                     ServiceError::Loading
                 }
                 AdmitError::Deleting if !target.is_default() => ServiceError::GraphGone,
+                AdmitError::Fenced(refusal) => {
+                    self.count_rejection(Rejection::Unavailable);
+                    ServiceError::Cluster(fenced_refusal(refusal))
+                }
                 _ => {
                     self.count_rejection(Rejection::Unavailable);
                     ServiceError::Unavailable
@@ -4353,7 +4440,7 @@ impl Service {
             lifecycle.check_worker_hook();
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let result = job
-                .write_reserving(&timer, growth, |graph| {
+                .write_reserving_fenced(&timer, growth, |graph| {
                     let before = graph.sync_point();
                     let result = work(graph);
                     if effect == JobEffect::MayChangeState {
@@ -4367,8 +4454,19 @@ impl Service {
                     result
                 })
                 .map_err(|error| match error {
-                    knotrel_runtime::WriteError::Memory(error) => service.refuse_growth(error),
-                    _ => service.refuse_failed(),
+                    FencedError::Refused(refusal) => ServiceError::Cluster(fenced_refusal(refusal)),
+                    FencedError::Unconfirmed(_) if effect == JobEffect::ReadOnly => {
+                        ServiceError::Cluster(ClusterRefusal::OwnerUnavailable)
+                    }
+                    FencedError::Unconfirmed(_) => {
+                        ServiceError::Cluster(ClusterRefusal::CommitUnconfirmed)
+                    }
+                    FencedError::Job(knotrel_runtime::WriteError::Memory(error)) => {
+                        service.refuse_growth(error)
+                    }
+                    FencedError::Job(_) => service.refuse_failed(),
+                    // A future refusal kind: its outcome is not known here.
+                    _ => ServiceError::Cluster(ClusterRefusal::CommitUnconfirmed),
                 })?;
             lifecycle.check_worker_post_lock_hook();
             panic_guard.success = true;
@@ -4456,9 +4554,11 @@ impl Service {
             let lifecycle = &service.lifecycle;
             lifecycle.check_worker_hook();
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
-            let result = job
-                .read(&timer, work)
-                .map_err(|GraphUnavailable| service.refuse_failed())?;
+            let result = job.read_fenced(&timer, work).map_err(|error| match error {
+                // Not served: the value may come from a superseded owner.
+                FencedError::Job(GraphUnavailable) => service.refuse_failed(),
+                _ => ServiceError::Cluster(ClusterRefusal::OwnerUnavailable),
+            })?;
             lifecycle.check_worker_post_lock_hook();
             panic_guard.success = true;
             Ok(result)
@@ -6012,6 +6112,51 @@ mod tests {
                 service.feeder_control_permits().available_permits(),
                 FEEDER_CONTROL_PERMITS
             );
+        }
+
+        /// `GET /v1/info` names this node and its client URL only in cluster
+        /// mode, never the internal listener; without it no `cluster` member
+        /// appears.
+        #[tokio::test]
+        async fn info_reports_the_cluster_node_only_in_cluster_mode() {
+            let standalone = Service::new(ConnectivityGraph::default(), 2, Lifecycle::ready());
+            let info = serde_json::to_value(standalone.info()).unwrap();
+            assert!(info.get("cluster").is_none(), "{info}");
+
+            let dir = std::env::temp_dir().join(format!(
+                "knotrel-service-cluster-info-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let cluster = crate::ClusterSettings::new(
+                "n1",
+                "https://n1.example:8080/",
+                "10.0.0.1:7000".parse().unwrap(),
+            )
+            .unwrap()
+            .with_etcd(
+                vec!["https://etcd:2379".into()],
+                crate::configuration::tests::TEST_ETCD_CA,
+                crate::configuration::tests::TEST_ETCD_CERT,
+                crate::configuration::tests::TEST_ETCD_KEY,
+            )
+            .unwrap();
+            let config = crate::ServerConfig::default()
+                .with_storage_format_upgrade(true)
+                .with_data_dir(&dir)
+                .unwrap()
+                .with_cluster(cluster)
+                .unwrap();
+            let service =
+                Service::with_config(ConnectivityGraph::default(), 2, Lifecycle::ready(), &config);
+            let info = serde_json::to_value(service.info()).unwrap();
+            assert_eq!(
+                info["cluster"],
+                serde_json::json!({"node": "n1", "url": "https://n1.example:8080"})
+            );
+            assert!(!info.to_string().contains("7000"), "{info}");
+            drop((service, config));
+            std::fs::remove_dir_all(&dir).unwrap();
         }
 
         /// Queries holding every shared permit refuse neither feeder data nor

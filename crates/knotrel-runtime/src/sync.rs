@@ -1194,6 +1194,22 @@ mod tests {
     }
 
     #[test]
+    fn a_dedup_window_overwrites_an_older_entry_left_by_a_gap() {
+        // Sequence 7 skips 2..=6: slot 1 still holds sequence 1, which is not
+        // the entry sequence 7 evicts (4), so the overwrite drops it.
+        let mut window = DedupWindow::new(3);
+        window.record(entry(1));
+        window.record(entry(7));
+        assert_eq!(window.string_bytes, DedupWindow::strings_of(&entry(7)));
+        assert_eq!(window.event_ids.len(), 1);
+        assert_eq!(window.check_sequence(1, 7), DedupLookup::Evicted);
+        assert_eq!(
+            window.check_sequence(7, 7),
+            DedupLookup::InWindow(&entry(7))
+        );
+    }
+
+    #[test]
     fn a_dedup_window_records_a_first_sequence_beyond_the_grown_ring() {
         // A generation whose first retained sequence lands in a high slot.
         let mut window = DedupWindow::new(1_000);

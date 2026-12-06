@@ -5,7 +5,7 @@ Validates all findings from Astra's review:
 - HIGH 1: Fix false-success in server publishing dry-run
 - HIGH 2: Bind published crate content to candidate release bundle with clean checkout & locked packaging
 - HIGH 3: Idempotent draft release creation with size & digest verification and tag resolution
-- HIGH 4: Automatic release finalization with full 18-asset bundle verification and boolean isDraft check
+- HIGH 4: Automatic release finalization with full 20-asset bundle verification and boolean isDraft check
 - MEDIUM 5: Preflight both crate versions before any upload
 - MEDIUM 6: Verify actual registry and Cargo index readiness with true deadline & valid Cargo probe
 - MEDIUM 7: Dynamic versioning and stale archive rejection in source verify
@@ -87,6 +87,8 @@ def create_release_test_assets(assets_dir, version="0.1.0", dummy_content=b"test
         f"knotrel-core-{version}.crate.sha256",
         f"knotrel-storage-{version}.crate",
         f"knotrel-storage-{version}.crate.sha256",
+        f"knotrel-cluster-{version}.crate",
+        f"knotrel-cluster-{version}.crate.sha256",
         f"knotrel-runtime-{version}.crate",
         f"knotrel-runtime-{version}.crate.sha256",
         f"knotrel-server-{version}.crate",
@@ -101,7 +103,7 @@ def create_release_test_assets(assets_dir, version="0.1.0", dummy_content=b"test
     return expected_files
 
 
-def published_routes(assets_dir, version, crates=("knotrel-storage", "knotrel-runtime")):
+def published_routes(assets_dir, version, crates=("knotrel-storage", "knotrel-cluster", "knotrel-runtime")):
     """Mock crates.io routes reporting each crate as published with its bundle checksum."""
     routes = {}
     for crate in crates:
@@ -125,7 +127,7 @@ def setup_test_repo(path):
     with open(os.path.join(path, "crates", "knotrel-core", "Cargo.toml"), "w") as f:
         f.write('[package]\nname = "knotrel-core"\nversion = "0.1.0"\nedition = "2021"\n')
 
-    for name in ("knotrel-storage", "knotrel-runtime", "knotrel-server"):
+    for name in ("knotrel-storage", "knotrel-cluster", "knotrel-runtime", "knotrel-server"):
         os.makedirs(os.path.join(path, "crates", name, "src"), exist_ok=True)
         with open(os.path.join(path, "crates", name, "src", "lib.rs"), "w") as f:
             f.write("pub fn crate_fn() {}\n")
@@ -154,6 +156,7 @@ class TestHigh1ServerDryRun(unittest.TestCase):
         mock = MockServer({
             "/knotrel-core/0.1.0": (200, {"Content-Type": "application/json"}, '{"version": {"num": "0.1.0"}}'),
             "/knotrel-storage/0.1.0": (200, {"Content-Type": "application/json"}, '{"version": {"num": "0.1.0"}}'),
+            "/knotrel-cluster/0.1.0": (200, {"Content-Type": "application/json"}, '{"version": {"num": "0.1.0"}}'),
             "/knotrel-runtime/0.1.0": (200, {"Content-Type": "application/json"}, '{"version": {"num": "0.1.0"}}'),
         })
         try:
@@ -332,6 +335,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     echo "prospective-core-different-bytes" > target/package/knotrel-core-0.1.0.crate
     echo "prospective-storage-different-bytes" > target/package/knotrel-storage-0.1.0.crate
+    echo "prospective-cluster-different-bytes" > target/package/knotrel-cluster-0.1.0.crate
     echo "prospective-runtime-different-bytes" > target/package/knotrel-runtime-0.1.0.crate
     echo "prospective-server-different-bytes" > target/package/knotrel-server-0.1.0.crate
     exit 0
@@ -407,7 +411,7 @@ exit 0
         self.assertNotIn("--prerelease", args)
 
     def test_scenario_2_matching_draft_exists_reuses_draft_safely(self):
-        """Scenario 2: Matching draft with 18 assets, matching sizes and digests is safely reused."""
+        """Scenario 2: Matching draft with 20 assets, matching sizes and digests is safely reused."""
         assets_json = json.dumps([{"name": f, "size": os.path.getsize(os.path.join(self.assets_dir, f))} for f in self.expected_files])
         view_json = json.dumps({
             "isDraft": True,
@@ -443,7 +447,7 @@ fi
 """)
         res = self.run_script()
         self.assertEqual(res.returncode, 0, f"Failed: {res.stdout}\n{res.stderr}")
-        self.assertIn("All 18 release asset digests verified byte-for-byte", res.stdout)
+        self.assertIn("All 20 release asset digests verified byte-for-byte", res.stdout)
         self.assertIn("Safely reusing existing draft release", res.stdout)
 
     def _view_with_extra_assets(self, extra):
@@ -588,7 +592,7 @@ fi
 
 
 class TestHigh4ReleaseFinalization(unittest.TestCase):
-    """HIGH 4: Finalize the GitHub Release automatically with full 18-asset verification"""
+    """HIGH 4: Finalize the GitHub Release automatically with full 20-asset verification"""
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
@@ -608,7 +612,7 @@ class TestHigh4ReleaseFinalization(unittest.TestCase):
         shutil.rmtree(self.temp_dir)
 
     def test_finalize_draft_success(self):
-        """When crates and all 18 assets verified, runs gh release edit --draft=false."""
+        """When crates and all 20 assets verified, runs gh release edit --draft=false."""
         mock = MockServer({
             "/knotrel-core/0.1.0": (200, {"Content-Type": "application/json"}, json.dumps({"version": {"num": "0.1.0", "checksum": self.core_sha}})),
             **published_routes(self.assets_dir, "0.1.0"),
@@ -677,7 +681,7 @@ fi
             env["CRATES_IO_API_BASE"] = mock.url()
             res = subprocess.run([script, "0.1.0", self.head_sha, self.assets_dir], env=env, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Finalize failed: {res.stdout}\n{res.stderr}")
-            self.assertIn("All 18 release asset digests verified byte-for-byte", res.stdout)
+            self.assertIn("All 20 release asset digests verified byte-for-byte", res.stdout)
             self.assertIn("finalized and published successfully", res.stdout)
             self.assertTrue(os.path.exists(edit_called))
         finally:
@@ -800,6 +804,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" target/package/
+    cp "{self.assets_dir}/knotrel-cluster-0.1.0.crate" target/package/
     cp "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
     exit 0
@@ -993,7 +998,7 @@ class TestTagResolutionUnified(unittest.TestCase):
         with open(mock_cargo, "w") as f:
             f.write(f"""#!/usr/bin/env bash
 if [[ "$1" == "metadata" ]]; then
-    echo '{{"packages": [{{"name": "knotrel-core", "version": "0.1.0"}}, {{"name": "knotrel-storage", "version": "0.1.0"}}, {{"name": "knotrel-runtime", "version": "0.1.0"}}, {{"name": "knotrel-server", "version": "0.1.0"}}]}}'
+    echo '{{"packages": [{{"name": "knotrel-core", "version": "0.1.0"}}, {{"name": "knotrel-storage", "version": "0.1.0"}}, {{"name": "knotrel-cluster", "version": "0.1.0"}}, {{"name": "knotrel-runtime", "version": "0.1.0"}}, {{"name": "knotrel-server", "version": "0.1.0"}}]}}'
     exit 0
 fi
 if [[ "$1" == "fetch" ]]; then
@@ -1001,7 +1006,7 @@ if [[ "$1" == "fetch" ]]; then
 fi
 if [[ "$1" == "package" ]]; then
     mkdir -p target/package
-    for crate in knotrel-core knotrel-storage knotrel-runtime knotrel-server; do
+    for crate in knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server; do
         cp "{self.assets_dir}/$crate-0.1.0.crate" target/package/
     done
     exit 0
@@ -1292,7 +1297,7 @@ exit 0
             # mock keeps answering isDraft: true, so the post-check fails).
             self.write_mock_gh(self.view(isPrerelease=True))
             res = self.run_script("finalize-release.sh", self.RC, mock.url())
-            self.assertIn("All 18 release asset digests verified byte-for-byte", res.stdout)
+            self.assertIn("All 20 release asset digests verified byte-for-byte", res.stdout)
             self.assertIn(f"release edit v{self.RC} --draft=false", self.gh_args())
         finally:
             mock.shutdown()
@@ -1334,11 +1339,12 @@ exit 0
             self.assertEqual(res.returncode == 0, ok, res.stderr)
 
 
-class TestFourCratePublication(unittest.TestCase):
-    """#233: knotrel-core, knotrel-storage, knotrel-runtime and knotrel-server are published
-    in dependency order, each after its predecessors are ready; dry runs follow dependencies."""
+class TestFiveCratePublication(unittest.TestCase):
+    """#233: knotrel-core, knotrel-storage, knotrel-cluster, knotrel-runtime and knotrel-server
+    are published in dependency order, each after its predecessors are ready; dry runs follow
+    dependencies."""
 
-    CRATES = ["knotrel-core", "knotrel-storage", "knotrel-runtime", "knotrel-server"]
+    CRATES = ["knotrel-core", "knotrel-storage", "knotrel-cluster", "knotrel-runtime", "knotrel-server"]
 
     def setUp(self):
         self.temp_dir = tempfile.mkdtemp()
@@ -1376,29 +1382,39 @@ exit 0
         ran = open(calls).read().split() if os.path.exists(calls) else []
         return res, ran
 
-    def test_bootstrap_runs_core_and_storage_and_defers_runtime_and_server(self):
+    def test_bootstrap_runs_core_and_storage_and_defers_the_others(self):
         res, ran = self.dry_run(published=[])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(ran, ["knotrel-core", "knotrel-storage"])
-        self.assertIn("Registry dry-run deferred for: knotrel-runtime knotrel-server.", res.stdout)
+        self.assertIn("Registry dry-run deferred for: knotrel-cluster knotrel-runtime knotrel-server.",
+                      res.stdout)
 
-    def test_runtime_is_mandatory_once_core_and_storage_exist(self):
+    def test_cluster_and_runtime_are_mandatory_once_core_and_storage_exist(self):
         res, ran = self.dry_run(published=["knotrel-core", "knotrel-storage"])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual(ran, ["knotrel-core", "knotrel-storage", "knotrel-runtime"])
-        self.assertIn("DEFERRED: knotrel-runtime v0.1.0 not yet published", res.stdout)
+        self.assertEqual(ran, ["knotrel-core", "knotrel-storage", "knotrel-cluster", "knotrel-runtime"])
+        self.assertIn("DEFERRED: knotrel-cluster knotrel-runtime v0.1.0 not yet published", res.stdout)
 
-    def test_runtime_is_deferred_while_storage_is_missing(self):
+    def test_cluster_and_runtime_are_deferred_while_storage_is_missing(self):
         res, ran = self.dry_run(published=["knotrel-core"])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(ran, ["knotrel-core", "knotrel-storage"])
         self.assertIn("DEFERRED: knotrel-storage v0.1.0", res.stdout)
+        self.assertIn("Registry dry-run deferred for: knotrel-cluster knotrel-runtime knotrel-server.",
+                      res.stdout)
 
-    def test_all_dependencies_published_makes_every_dry_run_mandatory(self):
+    def test_server_is_deferred_while_cluster_is_missing(self):
         res, ran = self.dry_run(published=["knotrel-core", "knotrel-storage", "knotrel-runtime"])
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(ran, ["knotrel-core", "knotrel-storage", "knotrel-cluster", "knotrel-runtime"])
+        self.assertIn("DEFERRED: knotrel-cluster v0.1.0 not yet published", res.stdout)
+
+    def test_all_dependencies_published_makes_every_dry_run_mandatory(self):
+        res, ran = self.dry_run(published=["knotrel-core", "knotrel-storage", "knotrel-cluster",
+                                           "knotrel-runtime"])
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(ran, self.CRATES)
-        self.assertIn("All 4 crates passed the registry dry-run.", res.stdout)
+        self.assertIn("All 5 crates passed the registry dry-run.", res.stdout)
 
     def test_dependency_table_matches_workspace_metadata(self):
         """The dry run's dependency table and the publication order follow the manifests."""
@@ -1427,7 +1443,7 @@ exit 0
             self.assertIn("CRATES=(" + " ".join(self.CRATES) + ")", text, path)
 
     def test_publication_waits_for_each_crate_before_the_next(self):
-        """All four crates absent: each is uploaded only after its predecessor is ready."""
+        """All five crates absent: each is uploaded only after its predecessor is ready."""
         assets_dir = os.path.join(self.temp_dir, "assets")
         create_release_test_assets(assets_dir, "0.1.0")
         repo = os.path.join(self.temp_dir, "repo")
@@ -1465,7 +1481,7 @@ exit 0
             f.write(f"""#!/usr/bin/env bash
 case "$1" in
   metadata)
-    echo '{{"packages": [{{"name": "knotrel-core", "version": "0.1.0"}}, {{"name": "knotrel-storage", "version": "0.1.0"}}, {{"name": "knotrel-runtime", "version": "0.1.0"}}, {{"name": "knotrel-server", "version": "0.1.0"}}]}}'
+    echo '{{"packages": [{{"name": "knotrel-core", "version": "0.1.0"}}, {{"name": "knotrel-storage", "version": "0.1.0"}}, {{"name": "knotrel-cluster", "version": "0.1.0"}}, {{"name": "knotrel-runtime", "version": "0.1.0"}}, {{"name": "knotrel-server", "version": "0.1.0"}}]}}'
     ;;
   package)
     mkdir -p target/package
@@ -1473,7 +1489,7 @@ case "$1" in
     ;;
   publish)
     crate="$3"
-    for dep in knotrel-core knotrel-storage knotrel-runtime knotrel-server; do
+    for dep in knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server; do
       [[ "$dep" == "$crate" ]] && break
       [[ -e "{published_dir}/$dep" ]] || {{ echo "published $crate before $dep" >&2; exit 42; }}
     done
@@ -1515,7 +1531,7 @@ exit 0
         log = [line.strip() for line in open(events)]
         for prev, crate in zip(self.CRATES, self.CRATES[1:]):
             self.assertLess(log.index(f"ready-check {prev}"), log.index(f"publish {crate}"))
-        self.assertIn("All 4 crates successfully published and verified on crates.io.", res.stdout)
+        self.assertIn("All 5 crates successfully published and verified on crates.io.", res.stdout)
 
 
 if __name__ == "__main__":

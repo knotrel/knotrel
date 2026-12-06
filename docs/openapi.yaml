@@ -1833,6 +1833,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/GraphForbidden'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '429':
           $ref: '#/components/responses/RateLimited'
         '404':
@@ -2111,6 +2113,8 @@ paths:
           $ref: '#/components/responses/GraphMalformed'
         '415':
           $ref: '#/components/responses/GraphMalformed'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/GraphDataInvalid'
         '503':
@@ -2198,6 +2202,8 @@ paths:
           $ref: '#/components/responses/GraphMalformed'
         '415':
           $ref: '#/components/responses/GraphMalformed'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/GraphDataInvalid'
         '503':
@@ -2255,6 +2261,8 @@ paths:
           $ref: '#/components/responses/GraphForbidden'
         '404':
           $ref: '#/components/responses/GraphNotFound'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/GraphInvalid'
         '429':
@@ -2346,6 +2354,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/GraphInvalid'
         '429':
@@ -2425,6 +2435,8 @@ paths:
           $ref: '#/components/responses/GraphNotFound'
         '409':
           $ref: '#/components/responses/GraphUnavailable'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/GraphInvalid'
         '503':
@@ -2504,6 +2516,8 @@ paths:
           $ref: '#/components/responses/GraphNotFound'
         '409':
           $ref: '#/components/responses/GraphInspectionConflict'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/InspectionInvalid'
         '503':
@@ -2576,6 +2590,8 @@ paths:
           $ref: '#/components/responses/GraphInspectionNotFound'
         '409':
           $ref: '#/components/responses/GraphInspectionConflict'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/InspectionInvalid'
         '503':
@@ -2649,6 +2665,8 @@ paths:
           $ref: '#/components/responses/GraphInspectionNotFound'
         '409':
           $ref: '#/components/responses/GraphInspectionConflict'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/InspectionInvalid'
         '503':
@@ -2732,6 +2750,8 @@ paths:
           $ref: '#/components/responses/GraphNotFound'
         '409':
           $ref: '#/components/responses/GraphInspectionConflict'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           $ref: '#/components/responses/InspectionInvalid'
         '503':
@@ -2824,6 +2844,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           description: Invalid payload shape (`invalid_request`).
           content:
@@ -2924,6 +2946,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           description: Invalid payload shape (`invalid_request`).
           content:
@@ -3053,6 +3077,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           description: Invalid payload shape, IDs or bounds (`invalid_request`), or a topology the graph refuses
             (`self_loop`, `node_limit_exceeded`, `edge_limit_exceeded`, `invalid_node`, `invalid_edge`).
@@ -3201,6 +3227,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           description: >-
             Invalid payload shape, operands or bounds (`invalid_request`); a single-event domain error
@@ -3343,6 +3371,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           description: Invalid payload shape or bounds (`invalid_request`).
           content:
@@ -3469,6 +3499,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           description: Invalid payload shape or bounds (`invalid_request`), including a `barrier_source_position`
             outside 1 to 256 bytes.
@@ -3643,6 +3675,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '422':
           description: >-
             `backup_corrupt` (a file is missing, truncated, altered or undecodable, the
@@ -4002,6 +4036,27 @@ components:
       schema:
         type: string
   responses:
+    GraphNotOwned:
+      description: >-
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`): another node owns
+        the graph (`graph_not_owned`), and nothing was applied by this attempt. Send the same
+        request to `owner.url`. Given only after authentication, the role check and the lookup in
+        the tenant's scope; a graph outside the scope answers 404 `graph_not_found`. Never given
+        without cluster mode, and never for the default graph.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GraphNotOwnedOutcome'
+          example:
+            result: error
+            code: graph_not_owned
+            message: >-
+              another node owns the graph and nothing was applied here; send the same request to
+              owner.url
+            owner:
+              node: n2
+              url: https://n2.example:8080
+              epoch: '7'
     Unauthenticated:
       description: >-
         Only with `KNOTREL_AUTH=gateway-identity`: the identity is missing or invalid, or the peer is
@@ -4819,6 +4874,19 @@ components:
         | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
         | `unknown_node` | 404, 422 | operations: unknown query vertex or lifecycle node (404); the same as a batch item; inspection `GET /v1/nodes/{node}` and `/edges` (404); lifecycle events (422) |
         | `unverifiable_duplicate` | 409 | events: a retry of a sequence older than the deduplication window |
+
+        Codes produced only in cluster mode (`KNOTREL_CLUSTER=true`; experimental, new in 1.5). Each
+        one guarantees that nothing was applied, except `commit_unconfirmed`, whose outcome is
+        unknown:
+
+        - `graph_not_owned` (421): another node owns the graph; the body carries `owner`
+          (`node`, `url`, `epoch`), the address to send the request to.
+        - `graph_moving` (503): the graph is in the write cutover of a planned move; sent with
+          `Retry-After`.
+        - `graph_owner_unavailable` (503): no node can serve the graph now (its owner lost its
+          lease, is not registered, or the control plane cannot be reached); nothing was applied.
+        - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
+          outcome is unknown, so retry with the same `Idempotency-Key`.
       enum:
         - authority_mismatch
         - backup_corrupt
@@ -4832,6 +4900,7 @@ components:
         - barrier_not_reached
         - barrier_position_mismatch
         - busy
+        - commit_unconfirmed
         - conflicting_duplicate
         - desynchronized
         - direct_mutation_disabled
@@ -4845,7 +4914,10 @@ components:
         - graph_desynchronized
         - graph_id_taken
         - graph_load_failed
+        - graph_moving
         - graph_not_found
+        - graph_not_owned
+        - graph_owner_unavailable
         - graph_quota_exceeded
         - graph_too_large
         - graph_unavailable
@@ -4916,6 +4988,49 @@ components:
           type: string
           description: Human-readable error description.
           example: "unknown node: 3"
+
+    GraphNotOwnedOutcome:
+      description: >-
+        Experimental, new in 1.5, only in cluster mode: the error body of a 421 `graph_not_owned`,
+        with the owner to send the same request to.
+      allOf:
+        - $ref: '#/components/schemas/ErrorOutcome'
+        - type: object
+          required:
+            - owner
+          properties:
+            code:
+              type: string
+              const: graph_not_owned
+            owner:
+              $ref: '#/components/schemas/OwnerHint'
+
+    OwnerHint:
+      type: object
+      description: >-
+        Experimental, new in 1.5: the node that owns a graph, as the cluster catalog read by the
+        answering node names it.
+      required:
+        - node
+        - url
+        - epoch
+      properties:
+        node:
+          type: string
+          description: The owner's node identifier (`KNOTREL_CLUSTER_NODE_ID`).
+          pattern: '^[A-Za-z0-9._-]{1,64}$'
+        url:
+          type: string
+          description: >-
+            The owner's client URL (`KNOTREL_CLUSTER_ADVERTISE_URL`), configured by the owner's
+            operator and never taken from a request.
+          maxLength: 2048
+        epoch:
+          type: string
+          description: >-
+            The ownership epoch, a decimal string: it grows with every claim of the graph. A hint
+            may repeat it when it names the destination of a move that has not yet taken over.
+          pattern: '^[1-9][0-9]{0,19}$'
 
     Outcome:
       oneOf:
@@ -5117,6 +5232,27 @@ components:
             (`KNOTREL_MODE=durable`): it is its own authority, takes direct mutations through its
             log and accepts no feeder. Absent otherwise, where `mode` implies the authority
             (`direct` without `mode`, `external` for `source_managed`).
+        cluster:
+          type: object
+          additionalProperties: false
+          required: [node, url]
+          description: |
+            Experimental, new in 1.5 (ADR 0024). Present only in cluster mode (`KNOTREL_CLUSTER=true`):
+            this node's identifier and the client URL that owner hints name. The internal listener
+            for migration traffic is never shown. Absent otherwise.
+          properties:
+            node:
+              type: string
+              minLength: 1
+              maxLength: 64
+              pattern: '^[A-Za-z0-9._-]+$'
+              description: This node's identifier (`KNOTREL_CLUSTER_NODE_ID`).
+            url:
+              type: string
+              maxLength: 2048
+              description: |
+                The `http://` or `https://` origin where clients reach this node
+                (`KNOTREL_CLUSTER_ADVERTISE_URL`), without a trailing `/`.
 
     GraphSnapshot:
       type: object

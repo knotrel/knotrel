@@ -3,7 +3,8 @@
 set -euo pipefail
 
 # publish-crates.sh
-# Publishes knotrel-core, knotrel-storage, knotrel-runtime and knotrel-server, in that order,
+# Publishes knotrel-core, knotrel-storage, knotrel-cluster, knotrel-runtime and knotrel-server,
+# in that order,
 # to crates.io using CARGO_REGISTRY_TOKEN. Each crate depends only on crates before it.
 # - Validates candidate commit SHA, clean working tree, manifests, and pre-built bundle checksums.
 # - Generates prospective packages and asserts byte-for-byte checksum identity before publication.
@@ -23,7 +24,7 @@ CANDIDATE_SHA="${2:-}"
 ASSETS_DIR="${3:-final-release-assets}"
 
 # Publication order: every crate depends only on crates listed before it.
-CRATES=(knotrel-core knotrel-storage knotrel-runtime knotrel-server)
+CRATES=(knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server)
 
 if [[ -z "$VERSION" || -z "$CANDIDATE_SHA" ]]; then
     echo "Usage: $0 <version> <candidate-commit-sha> [assets-dir]" >&2
