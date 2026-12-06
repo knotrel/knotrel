@@ -350,6 +350,39 @@ experimental impl core::marker::Unpin for knotrel_cluster::Epoch
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Epoch
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Epoch
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Epoch
+experimental knotrel_cluster::EtcdConfig
+experimental knotrel_cluster::EtcdConfig::DEFAULT_PREFIX
+experimental knotrel_cluster::EtcdConfig::DEFAULT_REQUEST_TIMEOUT
+experimental knotrel_cluster::EtcdConfig::ca_file
+experimental knotrel_cluster::EtcdConfig::cert_file
+experimental knotrel_cluster::EtcdConfig::endpoints
+experimental knotrel_cluster::EtcdConfig::key_file
+experimental knotrel_cluster::EtcdConfig::new
+experimental knotrel_cluster::EtcdConfig::prefix
+experimental knotrel_cluster::EtcdConfig::request_timeout
+experimental impl core::clone::Clone for knotrel_cluster::EtcdConfig
+experimental impl core::cmp::Eq for knotrel_cluster::EtcdConfig
+experimental impl core::cmp::PartialEq for knotrel_cluster::EtcdConfig
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdConfig
+internal     impl core::marker::Freeze for knotrel_cluster::EtcdConfig
+experimental impl core::marker::Send for knotrel_cluster::EtcdConfig
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdConfig
+experimental impl core::marker::Sync for knotrel_cluster::EtcdConfig
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdConfig
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdConfig
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdConfig
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdConfig
+experimental knotrel_cluster::EtcdControlPlane
+experimental knotrel_cluster::EtcdControlPlane::connect
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdControlPlane
+internal     impl !core::marker::Freeze for knotrel_cluster::EtcdControlPlane
+experimental impl core::marker::Send for knotrel_cluster::EtcdControlPlane
+experimental impl core::marker::Sync for knotrel_cluster::EtcdControlPlane
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdControlPlane
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdControlPlane
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdControlPlane
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
+experimental impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
 experimental knotrel_cluster::Fault
 experimental knotrel_cluster::Fault::LostAnswer
 experimental knotrel_cluster::Fault::Unavailable

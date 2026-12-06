@@ -18,12 +18,12 @@ use std::time::Duration;
 use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
 use crate::model::{
-    CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CreationEntry, CutoverPosition,
-    GraphPage, GraphState, LeaseGrant, MAX_CREATION_ENTRIES_PER_TENANT, MAX_RECORD_BYTES,
-    MigrationRecord, MigrationState, NewGraph, NewMigration, NodeRegistration, TransferRequest,
+    CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage,
+    LeaseGrant, MigrationRecord, NewGraph, NewMigration, NodeRegistration, TransferRequest,
     Versioned, WatchEvent, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
+use crate::rules::{self, TenantState, View, Write};
 use crate::token::TransferToken;
 
 #[cfg(test)]
@@ -65,17 +65,13 @@ impl ManualClock {
     /// Moves the clock forward by `by`, saturating at `u64::MAX` ms.
     pub fn advance(&self, by: Duration) {
         let by = u64::try_from(by.as_millis()).unwrap_or(u64::MAX);
-        let mut current = self.0.load(Ordering::SeqCst);
-        loop {
-            let next = current.saturating_add(by);
-            match self
-                .0
-                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return,
-                Err(actual) => current = actual,
-            }
-        }
+        // `try_update` retries if another thread moved the clock meanwhile;
+        // the closure never refuses, so the result is always `Ok`.
+        let _ = self
+            .0
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                Some(current.saturating_add(by))
+            });
     }
 }
 
@@ -326,12 +322,6 @@ struct LeaseEntry {
     expires_at_ms: u64,
 }
 
-#[derive(Debug, Default)]
-struct TenantState {
-    graphs: u64,
-    creations: Vec<CreationEntry>,
-}
-
 #[derive(Debug)]
 struct MigrationSlot {
     record: Versioned<MigrationRecord>,
@@ -362,29 +352,6 @@ struct State {
     /// Watch history: (sequence number, event).
     events: Vec<(u64, WatchEvent)>,
     wakers: Vec<Waker>,
-}
-
-fn conflict<T>(conflict: Conflict) -> ControlPlaneResult<T> {
-    Err(ControlPlaneError::Conflict(conflict))
-}
-
-fn check_revision(current: Revision, expected: Revision) -> ControlPlaneResult<()> {
-    if current == expected {
-        Ok(())
-    } else {
-        conflict(Conflict::RevisionMismatch {
-            current: Some(current),
-        })
-    }
-}
-
-fn check_record(record: &str) -> ControlPlaneResult<()> {
-    if record.len() > MAX_RECORD_BYTES {
-        return Err(ControlPlaneError::Invalid(
-            "graph record is too long".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 impl State {
@@ -451,48 +418,6 @@ impl State {
         }
     }
 
-    fn entry(&self, graph: &GraphId) -> ControlPlaneResult<&Versioned<CatalogEntry>> {
-        self.graphs
-            .get(graph)
-            .ok_or(ControlPlaneError::Conflict(Conflict::GraphNotFound))
-    }
-
-    fn open_migration(&self, graph: &GraphId) -> Option<&Versioned<MigrationRecord>> {
-        self.migrations
-            .get(graph)
-            .map(|slot| &slot.record)
-            .filter(|record| !record.value.state.is_terminal())
-    }
-
-    fn put_entry(&mut self, revision: Revision, entry: CatalogEntry) -> Versioned<CatalogEntry> {
-        let versioned = Versioned {
-            value: entry,
-            revision,
-        };
-        self.graphs
-            .insert(versioned.value.graph.clone(), versioned.clone());
-        self.emit(revision, Change::Graph(versioned.clone()));
-        versioned
-    }
-
-    fn put_migration(
-        &mut self,
-        revision: Revision,
-        record: MigrationRecord,
-    ) -> Versioned<MigrationRecord> {
-        let versioned = Versioned {
-            value: record,
-            revision,
-        };
-        // Every caller changes a record it has just read.
-        self.migrations
-            .get_mut(&versioned.value.graph)
-            .expect("the migration record exists")
-            .record = versioned.clone();
-        self.emit(revision, Change::Migration(versioned.clone()));
-        versioned
-    }
-
     // ----- Leases and membership ----------------------------------------
 
     fn grant_lease(&mut self, ttl: LeaseTtl, now: u64) -> LeaseGrant {
@@ -510,215 +435,12 @@ impl State {
 
     fn keep_alive(&mut self, lease: LeaseId, now: u64) -> ControlPlaneResult<LeaseTtl> {
         let Some(entry) = self.leases.get_mut(&lease) else {
-            return conflict(Conflict::LeaseNotFound { lease });
+            return Err(ControlPlaneError::Conflict(Conflict::LeaseNotFound {
+                lease,
+            }));
         };
         entry.expires_at_ms = now.saturating_add(entry.ttl.as_secs().saturating_mul(1000));
         Ok(entry.ttl)
-    }
-
-    fn register_node(
-        &mut self,
-        registration: NodeRegistration,
-    ) -> ControlPlaneResult<Versioned<NodeRegistration>> {
-        registration.validate()?;
-        if !self.leases.contains_key(&registration.lease) {
-            return conflict(Conflict::LeaseNotFound {
-                lease: registration.lease,
-            });
-        }
-        if let Some(existing) = self.nodes.get(&registration.node)
-            && existing.value.lease != registration.lease
-        {
-            return conflict(Conflict::NodeRegistered {
-                lease: existing.value.lease,
-            });
-        }
-        let revision = self.bump();
-        let versioned = Versioned {
-            value: registration,
-            revision,
-        };
-        self.nodes
-            .insert(versioned.value.node.clone(), versioned.clone());
-        self.emit(revision, Change::Node(versioned.clone()));
-        Ok(versioned)
-    }
-
-    // ----- Catalog -------------------------------------------------------
-
-    fn create_graph(&mut self, request: NewGraph) -> ControlPlaneResult<CreateOutcome> {
-        check_record(&request.record)?;
-        let now = request.now_ms;
-        let tenant = self.tenants.entry(request.tenant.clone()).or_default();
-        if let Some(creation) = &request.creation {
-            let existing = tenant
-                .creations
-                .iter()
-                .find(|entry| entry.key == creation.key && entry.is_live(now));
-            if let Some(existing) = existing {
-                let graph = existing.graph.clone();
-                if existing.digest != creation.digest {
-                    return conflict(Conflict::CreationKeyReused { graph });
-                }
-                return Ok(match self.graphs.get(&graph) {
-                    Some(entry) if entry.value.state != GraphState::Deleting => {
-                        CreateOutcome::Replay(entry.clone())
-                    }
-                    _ => CreateOutcome::Deleted { graph },
-                });
-            }
-            let live = tenant
-                .creations
-                .iter()
-                .filter(|entry| entry.is_live(now))
-                .count();
-            if live >= MAX_CREATION_ENTRIES_PER_TENANT {
-                return conflict(Conflict::CreationWindowFull);
-            }
-        }
-        if self.graphs.contains_key(&request.graph) {
-            return conflict(Conflict::GraphExists);
-        }
-        if let Some(limit) = request.tenant_max_graphs
-            && tenant.graphs >= limit
-        {
-            return conflict(Conflict::TenantQuotaExceeded { limit });
-        }
-        tenant.graphs += 1;
-        tenant.creations.retain(|entry| entry.is_live(now));
-        if let Some(creation) = request.creation {
-            tenant.creations.push(CreationEntry {
-                tenant: request.tenant.clone(),
-                key: creation.key,
-                digest: creation.digest,
-                graph: request.graph.clone(),
-                created_at_ms: now,
-            });
-        }
-        let revision = self.bump();
-        let entry = self.put_entry(
-            revision,
-            CatalogEntry {
-                graph: request.graph,
-                tenant: request.tenant,
-                record: request.record,
-                owner: request.owner,
-                epoch: Epoch::ZERO,
-                state: GraphState::Loading,
-                created_at_ms: now,
-            },
-        );
-        Ok(CreateOutcome::Created(entry))
-    }
-
-    fn activate_graph(
-        &mut self,
-        graph: &GraphId,
-        owner: &ClusterNodeId,
-        epoch: Epoch,
-    ) -> ControlPlaneResult<Versioned<CatalogEntry>> {
-        let entry = self.entry(graph)?;
-        if entry.value.state != GraphState::Loading {
-            return conflict(Conflict::GraphState {
-                state: entry.value.state,
-            });
-        }
-        if entry.value.owner != *owner {
-            return conflict(Conflict::NotOwner {
-                owner: entry.value.owner.clone(),
-            });
-        }
-        if entry.value.epoch != epoch {
-            return conflict(Conflict::EpochMismatch {
-                current: entry.value.epoch,
-            });
-        }
-        if !self
-            .claims
-            .get(graph)
-            .is_some_and(|claim| claim.value.owner == *owner && claim.value.epoch == epoch)
-        {
-            return conflict(Conflict::ClaimNotHeld);
-        }
-        let mut value = entry.value.clone();
-        value.state = GraphState::Active;
-        let revision = self.bump();
-        Ok(self.put_entry(revision, value))
-    }
-
-    fn update_record(
-        &mut self,
-        graph: &GraphId,
-        expected: Revision,
-        record: String,
-    ) -> ControlPlaneResult<Versioned<CatalogEntry>> {
-        check_record(&record)?;
-        let entry = self.entry(graph)?;
-        check_revision(entry.revision, expected)?;
-        if entry.value.state == GraphState::Deleting {
-            return conflict(Conflict::GraphState {
-                state: GraphState::Deleting,
-            });
-        }
-        let mut value = entry.value.clone();
-        value.record = record;
-        let revision = self.bump();
-        Ok(self.put_entry(revision, value))
-    }
-
-    fn mark_deleting(
-        &mut self,
-        graph: &GraphId,
-        expected: Revision,
-    ) -> ControlPlaneResult<Versioned<CatalogEntry>> {
-        let entry = self.entry(graph)?;
-        if entry.value.state == GraphState::Deleting {
-            return Ok(entry.clone());
-        }
-        check_revision(entry.revision, expected)?;
-        if self.open_migration(graph).is_some() {
-            return conflict(Conflict::MigrationOpen);
-        }
-        let mut value = entry.value.clone();
-        value.state = GraphState::Deleting;
-        let revision = self.bump();
-        Ok(self.put_entry(revision, value))
-    }
-
-    fn remove_graph(
-        &mut self,
-        graph: &GraphId,
-        expected: Revision,
-        by: &ClusterNodeId,
-    ) -> ControlPlaneResult<()> {
-        let entry = self.entry(graph)?;
-        check_revision(entry.revision, expected)?;
-        if entry.value.state != GraphState::Deleting {
-            return conflict(Conflict::GraphState {
-                state: entry.value.state,
-            });
-        }
-        if let Some(claim) = self.claims.get(graph)
-            && claim.value.owner != *by
-        {
-            return conflict(Conflict::ClaimHeld {
-                owner: claim.value.owner.clone(),
-                epoch: claim.value.epoch,
-            });
-        }
-        let tenant = entry.value.tenant.clone();
-        let revision = self.bump();
-        if self.claims.remove(graph).is_some() {
-            self.emit(revision, Change::ClaimRemoved(graph.clone()));
-        }
-        if self.migrations.remove(graph).is_some() {
-            self.emit(revision, Change::MigrationRemoved(graph.clone()));
-        }
-        self.graphs.remove(graph);
-        let state = self.tenants.entry(tenant).or_default();
-        state.graphs = state.graphs.saturating_sub(1);
-        self.emit(revision, Change::GraphRemoved(graph.clone()));
-        Ok(())
     }
 
     fn list_graphs(&self, tenant: &TenantId, after: Option<&GraphId>, limit: usize) -> GraphPage {
@@ -743,271 +465,119 @@ impl State {
         }
     }
 
-    // ----- Ownership claims ----------------------------------------------
-
-    /// [`ControlPlane::claim`], or [`ControlPlane::adopt`] when
-    /// `previous_owner` is given.
-    fn claim(
+    /// Runs `rule` against the store and applies its plan at a new revision.
+    fn transact<T>(
         &mut self,
-        request: ClaimRequest,
-        previous_owner: Option<&ClusterNodeId>,
-    ) -> ControlPlaneResult<Versioned<Claim>> {
-        let entry = self.entry(&request.graph)?;
-        if entry.value.state == GraphState::Deleting {
-            return conflict(Conflict::GraphState {
-                state: GraphState::Deleting,
-            });
-        }
-        let expected_owner = previous_owner.unwrap_or(&request.node);
-        if entry.value.owner != *expected_owner {
-            return conflict(Conflict::NotOwner {
-                owner: entry.value.owner.clone(),
-            });
-        }
-        if entry.value.epoch != request.expected_epoch {
-            return conflict(Conflict::EpochMismatch {
-                current: entry.value.epoch,
-            });
-        }
-        if let Some(claim) = self.claims.get(&request.graph) {
-            return conflict(Conflict::ClaimHeld {
-                owner: claim.value.owner.clone(),
-                epoch: claim.value.epoch,
-            });
-        }
-        if self
-            .open_migration(&request.graph)
-            .is_some_and(|record| matches!(record.value.state, MigrationState::Cutover { .. }))
-        {
-            return conflict(Conflict::MigrationInCutover);
-        }
-        if !self.leases.contains_key(&request.lease) {
-            return conflict(Conflict::LeaseNotFound {
-                lease: request.lease,
-            });
-        }
-        if !self
-            .nodes
-            .get(&request.node)
-            .is_some_and(|registration| registration.value.lease == request.lease)
-        {
-            return conflict(Conflict::NodeNotRegistered);
-        }
-        let Some(epoch) = entry.value.epoch.next() else {
-            return conflict(Conflict::EpochExhausted);
-        };
-        let mut value = entry.value.clone();
-        value.owner = request.node.clone();
-        value.epoch = epoch;
-        let revision = self.bump();
-        self.put_entry(revision, value);
-        let claim = Versioned {
-            value: Claim {
-                graph: request.graph.clone(),
-                owner: request.node,
-                epoch,
-                lease: request.lease,
-            },
-            revision,
-        };
-        self.claims.insert(request.graph, claim.clone());
-        self.emit(revision, Change::Claim(claim.clone()));
-        Ok(claim)
-    }
-
-    fn release(
-        &mut self,
-        graph: &GraphId,
-        owner: &ClusterNodeId,
-        epoch: Epoch,
-    ) -> ControlPlaneResult<()> {
-        if !self
-            .claims
-            .get(graph)
-            .is_some_and(|claim| claim.value.owner == *owner && claim.value.epoch == epoch)
-        {
-            return conflict(Conflict::ClaimNotHeld);
+        rule: impl FnOnce(&Self) -> ControlPlaneResult<rules::Plan<T>>,
+    ) -> ControlPlaneResult<T> {
+        let plan = rule(self)?;
+        if plan.writes.is_empty() {
+            return Ok(plan.finish(Revision::new(self.revision)));
         }
         let revision = self.bump();
-        self.claims.remove(graph);
-        self.emit(revision, Change::ClaimRemoved(graph.clone()));
-        Ok(())
+        for write in plan.writes.clone() {
+            self.apply(revision, write);
+        }
+        Ok(plan.finish(revision))
     }
 
-    // ----- Migrations ------------------------------------------------------
+    fn apply(&mut self, revision: Revision, write: Write) {
+        match write {
+            Write::PutEntry(entry) => {
+                let versioned = Versioned {
+                    value: entry,
+                    revision,
+                };
+                self.graphs
+                    .insert(versioned.value.graph.clone(), versioned.clone());
+                self.emit(revision, Change::Graph(versioned));
+            }
+            Write::DeleteEntry(graph) => {
+                self.graphs.remove(&graph);
+                self.emit(revision, Change::GraphRemoved(graph));
+            }
+            Write::PutClaim(claim) => {
+                let versioned = Versioned {
+                    value: claim,
+                    revision,
+                };
+                self.claims
+                    .insert(versioned.value.graph.clone(), versioned.clone());
+                self.emit(revision, Change::Claim(versioned));
+            }
+            Write::DeleteClaim(graph) => {
+                self.claims.remove(&graph);
+                self.emit(revision, Change::ClaimRemoved(graph));
+            }
+            Write::PutMigration(record, token) => {
+                let versioned = Versioned {
+                    value: record,
+                    revision,
+                };
+                let graph = versioned.value.graph.clone();
+                // A new record comes with its token; a changed one keeps it.
+                match token {
+                    Some(token) => {
+                        let record = versioned.clone();
+                        self.migrations
+                            .insert(graph, MigrationSlot { record, token });
+                    }
+                    None => {
+                        self.migrations
+                            .get_mut(&graph)
+                            .expect("a changed migration record exists")
+                            .record = versioned.clone();
+                    }
+                }
+                self.emit(revision, Change::Migration(versioned));
+            }
+            Write::DeleteMigration(graph) => {
+                self.migrations.remove(&graph);
+                self.emit(revision, Change::MigrationRemoved(graph));
+            }
+            Write::PutTenant(tenant, state) => {
+                self.tenants.insert(tenant, state);
+            }
+            Write::PutNode(registration) => {
+                let versioned = Versioned {
+                    value: registration,
+                    revision,
+                };
+                self.nodes
+                    .insert(versioned.value.node.clone(), versioned.clone());
+                self.emit(revision, Change::Node(versioned));
+            }
+        }
+    }
+}
 
-    fn migration_record(&self, graph: &GraphId) -> ControlPlaneResult<&Versioned<MigrationRecord>> {
-        self.migrations
-            .get(graph)
-            .map(|slot| &slot.record)
-            .ok_or(ControlPlaneError::Conflict(Conflict::MigrationNotFound))
+impl View for State {
+    fn entry(&self, graph: &GraphId) -> Option<&Versioned<CatalogEntry>> {
+        self.graphs.get(graph)
     }
 
-    /// The catalog still names the record's source at the record's epoch.
-    /// Every change of owner takes a new epoch, so a changed owner always
-    /// shows as a changed epoch.
-    fn check_source_current(&self, record: &MigrationRecord) -> ControlPlaneResult<()> {
-        let entry = self.entry(&record.graph)?;
-        if entry.value.epoch != record.epoch || entry.value.owner != record.source {
-            return conflict(Conflict::EpochMismatch {
-                current: entry.value.epoch,
-            });
-        }
-        Ok(())
+    fn claim(&self, graph: &GraphId) -> Option<&Versioned<Claim>> {
+        self.claims.get(graph)
     }
 
-    fn begin_migration(
-        &mut self,
-        request: NewMigration,
-    ) -> ControlPlaneResult<Versioned<MigrationRecord>> {
-        if request.source == request.destination {
-            return Err(ControlPlaneError::Invalid(
-                "a migration needs two different nodes".to_owned(),
-            ));
-        }
-        let entry = self.entry(&request.graph)?;
-        if entry.value.state != GraphState::Active {
-            return conflict(Conflict::GraphState {
-                state: entry.value.state,
-            });
-        }
-        if entry.value.owner != request.source {
-            return conflict(Conflict::NotOwner {
-                owner: entry.value.owner.clone(),
-            });
-        }
-        let epoch = entry.value.epoch;
-        if !self
-            .claims
-            .get(&request.graph)
-            .is_some_and(|claim| claim.value.owner == request.source && claim.value.epoch == epoch)
-        {
-            return conflict(Conflict::ClaimNotHeld);
-        }
-        if self.open_migration(&request.graph).is_some() {
-            return conflict(Conflict::MigrationOpen);
-        }
-        let revision = self.bump();
-        let record = Versioned {
-            value: MigrationRecord {
-                graph: request.graph.clone(),
-                source: request.source,
-                destination: request.destination,
-                epoch,
-                state: MigrationState::Copying,
-            },
-            revision,
-        };
-        self.migrations.insert(
-            request.graph,
-            MigrationSlot {
-                record: record.clone(),
-                token: request.token,
-            },
-        );
-        self.emit(revision, Change::Migration(record.clone()));
-        Ok(record)
+    fn migration(&self, graph: &GraphId) -> Option<&Versioned<MigrationRecord>> {
+        self.migrations.get(graph).map(|slot| &slot.record)
     }
 
-    fn enter_cutover(
-        &mut self,
-        graph: &GraphId,
-        expected: Revision,
-        position: CutoverPosition,
-    ) -> ControlPlaneResult<Versioned<MigrationRecord>> {
-        let record = self.migration_record(graph)?;
-        check_revision(record.revision, expected)?;
-        if record.value.state != MigrationState::Copying {
-            return conflict(Conflict::MigrationState {
-                state: record.value.state,
-            });
-        }
-        let mut value = record.value.clone();
-        self.check_source_current(&value)?;
-        if !self.claims.get(graph).is_some_and(|claim| {
-            claim.value.owner == value.source && claim.value.epoch == value.epoch
-        }) {
-            return conflict(Conflict::ClaimNotHeld);
-        }
-        value.state = MigrationState::Cutover { position };
-        let revision = self.bump();
-        Ok(self.put_migration(revision, value))
+    fn token(&self, graph: &GraphId) -> Option<&TransferToken> {
+        self.migrations.get(graph).map(|slot| &slot.token)
     }
 
-    fn commit_migration(
-        &mut self,
-        graph: &GraphId,
-        expected: Revision,
-    ) -> ControlPlaneResult<Versioned<MigrationRecord>> {
-        let record = self.migration_record(graph)?;
-        match record.value.state {
-            MigrationState::Committed { .. } => return Ok(record.clone()),
-            MigrationState::Aborted => return conflict(Conflict::MigrationAborted),
-            MigrationState::Copying | MigrationState::Cutover { .. } => {}
-        }
-        check_revision(record.revision, expected)?;
-        let MigrationState::Cutover { position } = record.value.state else {
-            return conflict(Conflict::MigrationState {
-                state: record.value.state,
-            });
-        };
-        let mut value = record.value.clone();
-        self.check_source_current(&value)?;
-        let mut entry = self.entry(graph)?.value.clone();
-        entry.owner = value.destination.clone();
-        value.state = MigrationState::Committed { position };
-        let revision = self.bump();
-        self.put_entry(revision, entry);
-        Ok(self.put_migration(revision, value))
+    fn node(&self, node: &ClusterNodeId) -> Option<&Versioned<NodeRegistration>> {
+        self.nodes.get(node)
     }
 
-    fn abort_migration(
-        &mut self,
-        graph: &GraphId,
-        expected: Revision,
-    ) -> ControlPlaneResult<Versioned<MigrationRecord>> {
-        let record = self.migration_record(graph)?;
-        match record.value.state {
-            MigrationState::Aborted => return Ok(record.clone()),
-            MigrationState::Committed { .. } => return conflict(Conflict::MigrationCommitted),
-            MigrationState::Copying | MigrationState::Cutover { .. } => {}
-        }
-        check_revision(record.revision, expected)?;
-        let mut value = record.value.clone();
-        value.state = MigrationState::Aborted;
-        let revision = self.bump();
-        Ok(self.put_migration(revision, value))
+    fn tenant(&self, tenant: &TenantId) -> Option<&TenantState> {
+        self.tenants.get(tenant)
     }
 
-    fn clear_migration(&mut self, graph: &GraphId, expected: Revision) -> ControlPlaneResult<()> {
-        let record = self.migration_record(graph)?;
-        check_revision(record.revision, expected)?;
-        if !record.value.state.is_terminal() {
-            return conflict(Conflict::MigrationOpen);
-        }
-        let revision = self.bump();
-        self.migrations.remove(graph);
-        self.emit(revision, Change::MigrationRemoved(graph.clone()));
-        Ok(())
-    }
-
-    fn verify_transfer(
-        &self,
-        request: &TransferRequest,
-    ) -> ControlPlaneResult<Versioned<MigrationRecord>> {
-        let accepted = self.migrations.get(&request.graph).filter(|slot| {
-            let record = &slot.record.value;
-            // Evaluate the token check whatever the other fields say.
-            let token = slot.token.matches(&request.token);
-            token
-                && !record.state.is_terminal()
-                && record.epoch == request.epoch
-                && record.destination == request.destination
-        });
-        match accepted {
-            Some(slot) => Ok(slot.record.clone()),
-            None => conflict(Conflict::TransferRefused),
-        }
+    fn lease_alive(&self, lease: LeaseId) -> bool {
+        self.leases.contains_key(&lease)
     }
 }
 
@@ -1035,7 +605,7 @@ impl ControlPlane for MemoryClient {
         &self,
         registration: NodeRegistration,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<NodeRegistration>>> {
-        self.run(move |state, _| state.register_node(registration))
+        self.run(move |state, _| state.transact(|view| rules::register_node(view, registration)))
     }
 
     fn node(
@@ -1050,7 +620,7 @@ impl ControlPlane for MemoryClient {
     }
 
     fn create_graph(&self, request: NewGraph) -> BoxFuture<'_, ControlPlaneResult<CreateOutcome>> {
-        self.run(move |state, _| state.create_graph(request))
+        self.run(move |state, _| state.transact(|view| rules::create_graph(view, request)))
     }
 
     fn activate_graph(
@@ -1059,7 +629,9 @@ impl ControlPlane for MemoryClient {
         owner: ClusterNodeId,
         epoch: Epoch,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
-        self.run(move |state, _| state.activate_graph(&graph, &owner, epoch))
+        self.run(move |state, _| {
+            state.transact(|view| rules::activate_graph(view, &graph, &owner, epoch))
+        })
     }
 
     fn update_record(
@@ -1068,7 +640,9 @@ impl ControlPlane for MemoryClient {
         expected: Revision,
         record: String,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
-        self.run(move |state, _| state.update_record(&graph, expected, record))
+        self.run(move |state, _| {
+            state.transact(|view| rules::update_record(view, &graph, expected, record))
+        })
     }
 
     fn mark_deleting(
@@ -1076,7 +650,9 @@ impl ControlPlane for MemoryClient {
         graph: GraphId,
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
-        self.run(move |state, _| state.mark_deleting(&graph, expected))
+        self.run(move |state, _| {
+            state.transact(|view| rules::mark_deleting(view, &graph, expected))
+        })
     }
 
     fn remove_graph(
@@ -1085,7 +661,9 @@ impl ControlPlane for MemoryClient {
         expected: Revision,
         by: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
-        self.run(move |state, _| state.remove_graph(&graph, expected, &by))
+        self.run(move |state, _| {
+            state.transact(|view| rules::remove_graph(view, &graph, expected, &by))
+        })
     }
 
     fn graph(
@@ -1105,7 +683,7 @@ impl ControlPlane for MemoryClient {
     }
 
     fn claim(&self, request: ClaimRequest) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
-        self.run(move |state, _| state.claim(request, None))
+        self.run(move |state, _| state.transact(|view| rules::claim(view, request, None)))
     }
 
     fn adopt(
@@ -1113,7 +691,9 @@ impl ControlPlane for MemoryClient {
         request: ClaimRequest,
         previous_owner: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
-        self.run(move |state, _| state.claim(request, Some(&previous_owner)))
+        self.run(move |state, _| {
+            state.transact(|view| rules::claim(view, request, Some(&previous_owner)))
+        })
     }
 
     fn release(
@@ -1122,7 +702,7 @@ impl ControlPlane for MemoryClient {
         owner: ClusterNodeId,
         epoch: Epoch,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
-        self.run(move |state, _| state.release(&graph, &owner, epoch))
+        self.run(move |state, _| state.transact(|view| rules::release(view, &graph, &owner, epoch)))
     }
 
     fn claim_of(
@@ -1136,7 +716,7 @@ impl ControlPlane for MemoryClient {
         &self,
         request: NewMigration,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
-        self.run(move |state, _| state.begin_migration(request))
+        self.run(move |state, _| state.transact(|view| rules::begin_migration(view, request)))
     }
 
     fn enter_cutover(
@@ -1145,7 +725,9 @@ impl ControlPlane for MemoryClient {
         expected: Revision,
         position: CutoverPosition,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
-        self.run(move |state, _| state.enter_cutover(&graph, expected, position))
+        self.run(move |state, _| {
+            state.transact(|view| rules::enter_cutover(view, &graph, expected, position))
+        })
     }
 
     fn commit_migration(
@@ -1153,7 +735,9 @@ impl ControlPlane for MemoryClient {
         graph: GraphId,
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
-        self.run(move |state, _| state.commit_migration(&graph, expected))
+        self.run(move |state, _| {
+            state.transact(|view| rules::commit_migration(view, &graph, expected))
+        })
     }
 
     fn abort_migration(
@@ -1161,7 +745,9 @@ impl ControlPlane for MemoryClient {
         graph: GraphId,
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
-        self.run(move |state, _| state.abort_migration(&graph, expected))
+        self.run(move |state, _| {
+            state.transact(|view| rules::abort_migration(view, &graph, expected))
+        })
     }
 
     fn clear_migration(
@@ -1169,7 +755,9 @@ impl ControlPlane for MemoryClient {
         graph: GraphId,
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
-        self.run(move |state, _| state.clear_migration(&graph, expected))
+        self.run(move |state, _| {
+            state.transact(|view| rules::clear_migration(view, &graph, expected))
+        })
     }
 
     fn migration(
@@ -1183,7 +771,7 @@ impl ControlPlane for MemoryClient {
         &self,
         request: TransferRequest,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
-        self.run(move |state, _| state.verify_transfer(&request))
+        self.run(move |state, _| rules::verify_transfer(&*state, &request))
     }
 
     fn watch(

@@ -13,6 +13,28 @@ allow = [
 confidence-threshold = 0.8
 private = { ignore = true }
 
+# Knotrel's own crates are published under the Elastic License 2.0; the
+# allow list above is for dependencies.
+[[licenses.exceptions]]
+allow = ["Elastic-2.0"]
+crate = "knotrel-cluster"
+
+[[licenses.exceptions]]
+allow = ["Elastic-2.0"]
+crate = "knotrel-core"
+
+[[licenses.exceptions]]
+allow = ["Elastic-2.0"]
+crate = "knotrel-runtime"
+
+[[licenses.exceptions]]
+allow = ["Elastic-2.0"]
+crate = "knotrel-server"
+
+[[licenses.exceptions]]
+allow = ["Elastic-2.0"]
+crate = "knotrel-storage"
+
 [advisories]
 ignore = []
 version = 2

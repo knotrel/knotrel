@@ -1,0 +1,1012 @@
+//! The etcd v3 implementation of [`ControlPlane`].
+
+mod codec;
+#[cfg(test)]
+mod fake;
+mod transport;
+mod watch;
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{Value as Json, json};
+
+use crate::error::{Conflict, ControlPlaneError};
+use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
+use crate::model::{
+    CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
+    MigrationRecord, NewGraph, NewMigration, NodeRegistration, TransferRequest, Versioned,
+    WatchScope,
+};
+use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
+use crate::rules::{self, Plan, TenantState, View, Write};
+use crate::token::TransferToken;
+
+use codec::{Key, Layout, base64_decode, base64_encode, prefix_end};
+use transport::{Failure, Transport};
+
+/// How often a transaction is retried when a value it read changed before
+/// it was applied. Each retry re-reads and re-checks every precondition.
+const MAX_ATTEMPTS: usize = 32;
+
+/// Settings of [`EtcdControlPlane`].
+///
+/// ```
+/// use knotrel_cluster::EtcdConfig;
+///
+/// let config = EtcdConfig::new(
+///     vec!["https://etcd-0.internal:2379".into(), "https://etcd-1.internal:2379".into()],
+///     "/etc/knotrel/etcd-ca.pem",
+///     "/etc/knotrel/n1.pem",
+///     "/etc/knotrel/n1-key.pem",
+/// );
+/// assert_eq!(config.prefix, EtcdConfig::DEFAULT_PREFIX);
+/// assert_eq!(config.request_timeout, EtcdConfig::DEFAULT_REQUEST_TIMEOUT);
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EtcdConfig {
+    /// etcd client URLs, each `https://host:port`. Requests go to the last
+    /// endpoint that answered, and to the next one when it cannot be reached.
+    pub endpoints: Vec<String>,
+    /// PEM file of the certificate authorities that sign etcd's server
+    /// certificates.
+    pub ca_file: PathBuf,
+    /// PEM file of this node's client certificate chain.
+    pub cert_file: PathBuf,
+    /// PEM file of this node's private key (PKCS #8, PKCS #1 or SEC 1).
+    pub key_file: PathBuf,
+    /// Prefix of every key, ending with `/`. Several clusters can share one
+    /// etcd with different prefixes.
+    pub prefix: String,
+    /// Bound of one request, from sending it to its complete answer. A write
+    /// that reaches it fails with [`ControlPlaneError::OutcomeUnknown`].
+    pub request_timeout: Duration,
+}
+
+impl EtcdConfig {
+    /// The default key prefix.
+    pub const DEFAULT_PREFIX: &'static str = "/knotrel/";
+    /// The default request timeout: 5 seconds.
+    pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Settings with the default prefix and request timeout.
+    #[must_use]
+    pub fn new(
+        endpoints: Vec<String>,
+        ca_file: impl Into<PathBuf>,
+        cert_file: impl Into<PathBuf>,
+        key_file: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            endpoints,
+            ca_file: ca_file.into(),
+            cert_file: cert_file.into(),
+            key_file: key_file.into(),
+            prefix: Self::DEFAULT_PREFIX.to_owned(),
+            request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
+        }
+    }
+}
+
+/// A [`ControlPlane`] backed by an etcd v3 cluster
+/// ([ADR 0025](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0025-etcd-control-plane.md)).
+///
+/// It talks to etcd's JSON gateway (the `/v3/...` HTTP API that every etcd
+/// v3 server serves on its client port) over HTTP/1.1 with TLS and a client
+/// certificate, so etcd's access rules can identify each node. Operations
+/// need a Tokio runtime.
+///
+/// When etcd requires client certificates (`--client-cert-auth`), its gateway
+/// calls etcd's gRPC service with etcd's own server certificate, so that
+/// certificate must also allow client authentication (extended key usage
+/// `clientAuth` as well as `serverAuth`). Otherwise every request fails with
+/// "tls: bad certificate".
+///
+/// # Transactions
+///
+/// Each write reads the values its preconditions depend on at one revision,
+/// checks the preconditions, and applies its changes in one etcd transaction
+/// that compares the modification revision of every value it read. If one
+/// changed meanwhile, nothing is applied and the operation starts again
+/// (at most 32 times, then it fails with
+/// [`ControlPlaneError::Unavailable`]). So the preconditions hold at the
+/// revision of the change, as the [`ControlPlane`] contract requires. The
+/// preconditions are the same code as [`MemoryControlPlane`](crate::MemoryControlPlane)'s.
+///
+/// Claims and registrations are etcd keys attached to the node's lease, so
+/// etcd removes them when the lease expires. The key layout is described on
+/// the [repository](https://github.com/knotrel/knotrel/blob/main/crates/knotrel-cluster/src/etcd/codec.rs).
+///
+/// # Errors
+///
+/// A request that may have reached etcd without a complete answer (a
+/// timeout, a broken connection, or an etcd error such as "request timed
+/// out") fails with [`ControlPlaneError::OutcomeUnknown`] for a write; any
+/// other failure is [`ControlPlaneError::Unavailable`].
+#[derive(Debug)]
+pub struct EtcdControlPlane {
+    transport: Transport,
+    layout: Layout,
+}
+
+impl EtcdControlPlane {
+    /// Prepares a client: checks the settings and loads the TLS files. It
+    /// opens no connection; the first operation does.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Invalid`] if there is no endpoint, an endpoint is
+    /// not `https://host:port`, the prefix does not start and end with `/`,
+    /// the timeout is zero, or a TLS file cannot be read or parsed.
+    pub fn connect(config: EtcdConfig) -> Result<Self, ControlPlaneError> {
+        if !config.prefix.starts_with('/') || !config.prefix.ends_with('/') {
+            return Err(ControlPlaneError::Invalid(
+                "the etcd key prefix must start and end with '/'".to_owned(),
+            ));
+        }
+        if config.request_timeout.is_zero() {
+            return Err(ControlPlaneError::Invalid(
+                "the etcd request timeout must not be zero".to_owned(),
+            ));
+        }
+        let transport = Transport::new(
+            &config.endpoints,
+            &config.ca_file,
+            &config.cert_file,
+            &config.key_file,
+            config.request_timeout,
+        )?;
+        Ok(Self {
+            transport,
+            layout: Layout::new(&config.prefix),
+        })
+    }
+
+    // ----- Gateway calls ------------------------------------------------------
+
+    async fn call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
+        let body = serde_json::to_vec(body).expect("a JSON value always encodes");
+        self.transport.post(path, body).await
+    }
+
+    async fn range(&self, body: Json) -> ControlPlaneResult<(u64, Vec<Kv>)> {
+        let answer = self
+            .call("/v3/kv/range", &body)
+            .await
+            .map_err(Failure::for_read)?;
+        Ok((header_revision(&answer)?, kvs(&answer)?))
+    }
+
+    /// Reads `keys` at one revision into a [`Snapshot`].
+    async fn snapshot(
+        &self,
+        keys: &[Key],
+        alive: &HashMap<LeaseId, bool>,
+    ) -> ControlPlaneResult<Snapshot> {
+        let success: Vec<Json> = keys
+            .iter()
+            .map(|key| json!({"request_range": {"key": b64_key(&self.layout, key)}}))
+            .collect();
+        let answer = self
+            .call("/v3/kv/txn", &json!({ "success": success }))
+            .await
+            .map_err(Failure::for_read)?;
+        Snapshot::from_answer(&self.layout, keys, &answer, alive.clone())
+    }
+
+    async fn lease_alive(&self, lease: LeaseId) -> ControlPlaneResult<bool> {
+        let answer = self
+            .call(
+                "/v3/lease/timetolive",
+                &json!({"ID": lease.get().to_string()}),
+            )
+            .await
+            .map_err(Failure::for_read)?;
+        Ok(int(answer.get("TTL")).is_some_and(|ttl| ttl >= 0))
+    }
+
+    // ----- Transactions ------------------------------------------------------
+
+    /// Reads `keys` (and whatever `more` asks for after reading them) into a
+    /// [`Snapshot`], runs `rule`, and applies its plan guarded on every
+    /// value read. See [`EtcdControlPlane`].
+    ///
+    /// Each attempt costs one read and at most one write round trip, plus one
+    /// more read when `more` adds keys; there are at most [`MAX_ATTEMPTS`]
+    /// attempts.
+    async fn transact<T>(
+        &self,
+        keys: Vec<Key>,
+        leases: &[LeaseId],
+        more: impl Fn(&Snapshot) -> Vec<Key>,
+        rule: impl Fn(&Snapshot) -> ControlPlaneResult<Plan<T>>,
+    ) -> ControlPlaneResult<T> {
+        let mut alive = HashMap::new();
+        for lease in leases {
+            alive.insert(*lease, self.lease_alive(*lease).await?);
+        }
+        let mut keys = keys;
+        for _ in 0..MAX_ATTEMPTS {
+            let snapshot = self.snapshot(&keys, &alive).await?;
+            let extra: Vec<Key> = more(&snapshot)
+                .into_iter()
+                .filter(|key| !keys.contains(key))
+                .collect();
+            if !extra.is_empty() {
+                keys.extend(extra);
+                continue;
+            }
+            let plan = rule(&snapshot)?;
+            if plan.writes.is_empty() {
+                return Ok(plan.finish(Revision::new(snapshot.revision)));
+            }
+            let request = json!({
+                "compare": compares(&self.layout, &snapshot),
+                "success": operations(&self.layout, &snapshot, &plan.writes),
+            });
+            let answer = self
+                .call("/v3/kv/txn", &request)
+                .await
+                .map_err(|failure| write_failure(failure, &plan.writes))?;
+            if let Some(revision) = committed(&answer)? {
+                return Ok(plan.finish(revision));
+            }
+        }
+        Err(ControlPlaneError::Unavailable(format!(
+            "the values kept changing; giving up after {MAX_ATTEMPTS} attempts"
+        )))
+    }
+}
+
+fn b64_key(layout: &Layout, key: &Key) -> String {
+    base64_encode(layout.key(key).as_bytes())
+}
+
+/// The compares of a guarded write: every key read still has the
+/// modification revision it was read at (0 for a key that was absent).
+fn compares(layout: &Layout, snapshot: &Snapshot) -> Vec<Json> {
+    snapshot
+        .read
+        .iter()
+        .map(|(key, mod_revision)| {
+            json!({
+                "key": b64_key(layout, key),
+                "target": "MOD",
+                "result": "EQUAL",
+                "mod_revision": mod_revision.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The etcd operations of a plan's writes. Besides the values the rules
+/// name, they keep the tenant index (one key per catalog entry) and the
+/// transfer token (stored apart from its record, so that watches and
+/// listings never carry it) in step.
+fn operations(layout: &Layout, snapshot: &Snapshot, writes: &[Write]) -> Vec<Json> {
+    let put = |key: &Key, value: &[u8], lease: Option<LeaseId>| {
+        let mut request = json!({"key": b64_key(layout, key), "value": base64_encode(value)});
+        if let Some(lease) = lease {
+            request["lease"] = json!(lease.get().to_string());
+        }
+        json!({ "request_put": request })
+    };
+    let delete = |key: &Key| json!({"request_delete_range": {"key": b64_key(layout, key)}});
+    let mut operations = Vec::new();
+    for write in writes {
+        match write {
+            Write::PutEntry(entry) => {
+                let key = Key::Entry(entry.graph.clone());
+                operations.push(put(&key, &codec::encode_entry(entry), None));
+                if snapshot.entry(&entry.graph).is_none() {
+                    let index = Key::Index(entry.tenant.clone(), entry.graph.clone());
+                    operations.push(put(&index, b"", None));
+                }
+            }
+            Write::DeleteEntry(graph) => {
+                operations.push(delete(&Key::Entry(graph.clone())));
+                if let Some(entry) = snapshot.entry(graph) {
+                    let index = Key::Index(entry.value.tenant.clone(), graph.clone());
+                    operations.push(delete(&index));
+                }
+            }
+            Write::PutClaim(claim) => {
+                let key = Key::Claim(claim.graph.clone());
+                operations.push(put(&key, &codec::encode_claim(claim), Some(claim.lease)));
+            }
+            Write::DeleteClaim(graph) => operations.push(delete(&Key::Claim(graph.clone()))),
+            Write::PutMigration(record, token) => {
+                let key = Key::Migration(record.graph.clone());
+                operations.push(put(&key, &codec::encode_migration(record), None));
+                if let Some(token) = token {
+                    let key = Key::Token(record.graph.clone());
+                    operations.push(put(&key, token.expose_hex().as_bytes(), None));
+                }
+            }
+            Write::DeleteMigration(graph) => {
+                operations.push(delete(&Key::Migration(graph.clone())));
+                operations.push(delete(&Key::Token(graph.clone())));
+            }
+            Write::PutTenant(tenant, state) => {
+                let key = Key::Tenant(tenant.clone());
+                operations.push(put(&key, &codec::encode_tenant(state), None));
+            }
+            Write::PutNode(registration) => {
+                let key = Key::Node(registration.node.clone());
+                let value = codec::encode_node(registration);
+                operations.push(put(&key, &value, Some(registration.lease)));
+            }
+        }
+    }
+    operations
+}
+
+/// The error of a guarded write that etcd did not answer with a result.
+/// etcd refuses a put attached to a lease that no longer exists; the plan
+/// attaches at most one lease.
+fn write_failure(failure: Failure, writes: &[Write]) -> ControlPlaneError {
+    if !failure.is_lease_not_found() {
+        return failure.for_write();
+    }
+    let lease = writes
+        .iter()
+        .find_map(|write| match write {
+            Write::PutClaim(claim) => Some(claim.lease),
+            Write::PutNode(registration) => Some(registration.lease),
+            _ => None,
+        })
+        .unwrap_or(LeaseId::new(0));
+    ControlPlaneError::Conflict(Conflict::LeaseNotFound { lease })
+}
+
+/// The revision of a guarded write, or `None` when a compare failed.
+fn committed(answer: &Json) -> ControlPlaneResult<Option<Revision>> {
+    let succeeded = answer.get("succeeded").and_then(Json::as_bool) == Some(true);
+    Ok(succeeded.then_some(Revision::new(header_revision(answer)?)))
+}
+
+/// A key-value pair as the gateway returns it.
+#[derive(Debug, Default)]
+struct Kv {
+    key: Vec<u8>,
+    value: Vec<u8>,
+    mod_revision: u64,
+    lease: u64,
+}
+
+fn gateway_error(detail: &str) -> ControlPlaneError {
+    ControlPlaneError::Unavailable(format!("unexpected answer from etcd: {detail}"))
+}
+
+/// An int64 field, which the gateway writes as a decimal string.
+fn int(value: Option<&Json>) -> Option<i64> {
+    match value? {
+        Json::String(text) => text.parse().ok(),
+        other => other.as_i64(),
+    }
+}
+
+/// A non-negative int64 field; absent means 0, as in proto3 JSON.
+fn uint(value: Option<&Json>) -> ControlPlaneResult<u64> {
+    value.map_or(Ok(0), |value| {
+        int(Some(value))
+            .and_then(|value| u64::try_from(value).ok())
+            .ok_or_else(|| gateway_error("invalid integer"))
+    })
+}
+
+fn header_revision(answer: &Json) -> ControlPlaneResult<u64> {
+    uint(
+        answer
+            .get("header")
+            .and_then(|header| header.get("revision")),
+    )
+}
+
+/// A bytes field (base64); absent means empty.
+fn bytes_field(value: Option<&Json>) -> ControlPlaneResult<Vec<u8>> {
+    value.map_or(Ok(Vec::new()), |value| {
+        value
+            .as_str()
+            .and_then(base64_decode)
+            .ok_or_else(|| gateway_error("invalid bytes field"))
+    })
+}
+
+fn kv(value: &Json) -> ControlPlaneResult<Kv> {
+    Ok(Kv {
+        key: bytes_field(value.get("key"))?,
+        value: bytes_field(value.get("value"))?,
+        mod_revision: uint(value.get("mod_revision"))?,
+        lease: uint(value.get("lease"))?,
+    })
+}
+
+fn kvs(answer: &Json) -> ControlPlaneResult<Vec<Kv>> {
+    answer
+        .get("kvs")
+        .and_then(Json::as_array)
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .map(kv)
+        .collect()
+}
+
+/// The lease and time-to-live of a lease grant answer.
+fn granted(answer: &Json, asked: LeaseTtl) -> ControlPlaneResult<LeaseGrant> {
+    let lease = uint(answer.get("ID"))?;
+    if lease == 0 {
+        return Err(gateway_error("lease grant without an ID"));
+    }
+    let ttl = uint(answer.get("TTL"))?;
+    Ok(LeaseGrant {
+        lease: LeaseId::new(lease),
+        ttl: LeaseTtl::from_secs(ttl).unwrap_or(asked),
+    })
+}
+
+/// The remaining time-to-live of a keep-alive answer. etcd answers a lease
+/// that no longer exists with a time-to-live of 0 (or none at all).
+fn kept_alive(answer: &Json, lease: LeaseId) -> ControlPlaneResult<LeaseTtl> {
+    let result = answer.get("result").unwrap_or(answer);
+    let ttl = int(result.get("TTL")).unwrap_or(0);
+    let ttl = u64::try_from(ttl).unwrap_or(0);
+    if ttl == 0 {
+        return Err(ControlPlaneError::Conflict(Conflict::LeaseNotFound {
+            lease,
+        }));
+    }
+    LeaseTtl::from_secs(ttl.min(LeaseTtl::MAX_SECS))
+}
+
+/// The values a transaction read, all at `revision`, decoded by kind.
+#[derive(Debug, Default)]
+struct Snapshot {
+    revision: u64,
+    /// Every key read with its modification revision, 0 when absent.
+    read: Vec<(Key, u64)>,
+    entries: HashMap<GraphId, Versioned<CatalogEntry>>,
+    claims: HashMap<GraphId, Versioned<Claim>>,
+    migrations: HashMap<GraphId, Versioned<MigrationRecord>>,
+    tokens: HashMap<GraphId, TransferToken>,
+    nodes: HashMap<ClusterNodeId, Versioned<NodeRegistration>>,
+    tenants: HashMap<TenantId, TenantState>,
+    /// Lease liveness checked before the read.
+    alive: HashMap<LeaseId, bool>,
+}
+
+impl Snapshot {
+    /// Decodes the answer of a read transaction of one range per key.
+    fn from_answer(
+        layout: &Layout,
+        keys: &[Key],
+        answer: &Json,
+        alive: HashMap<LeaseId, bool>,
+    ) -> ControlPlaneResult<Self> {
+        let responses = answer
+            .get("responses")
+            .and_then(Json::as_array)
+            .map_or(&[][..], Vec::as_slice);
+        if responses.len() != keys.len() {
+            return Err(gateway_error("a read answered the wrong number of ranges"));
+        }
+        let mut snapshot = Self {
+            revision: header_revision(answer)?,
+            alive,
+            ..Self::default()
+        };
+        for (key, response) in keys.iter().zip(responses) {
+            let range = response.get("response_range").unwrap_or(&Json::Null);
+            let found = kvs(range)?.into_iter().next();
+            let mod_revision = found.as_ref().map_or(0, |kv| kv.mod_revision);
+            snapshot.read.push((key.clone(), mod_revision));
+            if let Some(kv) = found {
+                snapshot.insert(layout, key, &kv)?;
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn insert(&mut self, layout: &Layout, key: &Key, kv: &Kv) -> ControlPlaneResult<()> {
+        let name = layout.key(key);
+        let revision = Revision::new(kv.mod_revision);
+        let lease = LeaseId::new(kv.lease);
+        let versioned = |value| Versioned { value, revision };
+        match key {
+            Key::Entry(graph) => {
+                let value = codec::decode_entry(&name, &kv.value)?;
+                self.entries.insert(graph.clone(), versioned(value));
+            }
+            Key::Claim(graph) => {
+                let value = codec::decode_claim(&name, &kv.value, lease)?;
+                self.claims
+                    .insert(graph.clone(), Versioned { value, revision });
+            }
+            Key::Migration(graph) => {
+                let value = codec::decode_migration(&name, &kv.value)?;
+                self.migrations
+                    .insert(graph.clone(), Versioned { value, revision });
+            }
+            Key::Token(graph) => {
+                self.tokens
+                    .insert(graph.clone(), codec::decode_token(&name, &kv.value)?);
+            }
+            Key::Node(node) => {
+                let value = codec::decode_node(&name, &kv.value, lease)?;
+                self.nodes
+                    .insert(node.clone(), Versioned { value, revision });
+            }
+            Key::Tenant(tenant) => {
+                let state = codec::decode_tenant(&name, &kv.value, tenant)?;
+                self.tenants.insert(tenant.clone(), state);
+            }
+            // Index keys hold no value; only their existence matters.
+            Key::Index(..) => {}
+        }
+        Ok(())
+    }
+}
+
+impl View for Snapshot {
+    fn entry(&self, graph: &GraphId) -> Option<&Versioned<CatalogEntry>> {
+        self.entries.get(graph)
+    }
+
+    fn claim(&self, graph: &GraphId) -> Option<&Versioned<Claim>> {
+        self.claims.get(graph)
+    }
+
+    fn migration(&self, graph: &GraphId) -> Option<&Versioned<MigrationRecord>> {
+        self.migrations.get(graph)
+    }
+
+    fn token(&self, graph: &GraphId) -> Option<&TransferToken> {
+        self.tokens.get(graph)
+    }
+
+    fn node(&self, node: &ClusterNodeId) -> Option<&Versioned<NodeRegistration>> {
+        self.nodes.get(node)
+    }
+
+    fn tenant(&self, tenant: &TenantId) -> Option<&TenantState> {
+        self.tenants.get(tenant)
+    }
+
+    /// A lease checked before the read answers as checked. Any other lease
+    /// is taken as alive: a write attached to a lease that does not exist is
+    /// refused by etcd, and that refusal becomes
+    /// [`Conflict::LeaseNotFound`].
+    fn lease_alive(&self, lease: LeaseId) -> bool {
+        self.alive.get(&lease).copied().unwrap_or(true)
+    }
+}
+
+fn graph_keys(graph: &GraphId) -> Vec<Key> {
+    vec![
+        Key::Entry(graph.clone()),
+        Key::Claim(graph.clone()),
+        Key::Migration(graph.clone()),
+    ]
+}
+
+fn none(_: &Snapshot) -> Vec<Key> {
+    Vec::new()
+}
+
+/// Every value of a range answer, decoded with `decode` (given the key).
+fn decode_all<T>(
+    kvs: &[Kv],
+    decode: impl Fn(&str, &Kv) -> ControlPlaneResult<T>,
+) -> ControlPlaneResult<Vec<T>> {
+    kvs.iter()
+        .map(|kv| decode(&String::from_utf8_lossy(&kv.key), kv))
+        .collect()
+}
+
+/// The graphs named by index keys under `prefix`, and whether more follow.
+fn index_page(layout: &Layout, prefix: &str, kvs: &[Kv], limit: usize) -> (Vec<GraphId>, bool) {
+    let mut graphs: Vec<GraphId> = kvs
+        .iter()
+        .filter_map(|kv| layout.index_graph(prefix, &String::from_utf8_lossy(&kv.key)))
+        .collect();
+    let more = graphs.len() > limit;
+    graphs.truncate(limit);
+    (graphs, more)
+}
+
+impl ControlPlane for EtcdControlPlane {
+    fn current_revision(&self) -> BoxFuture<'_, ControlPlaneResult<Revision>> {
+        Box::pin(async move {
+            let key = base64_encode(self.layout.prefix().as_bytes());
+            let (revision, _) = self
+                .range(json!({"key": key, "limit": "1", "keys_only": true}))
+                .await?;
+            Ok(Revision::new(revision))
+        })
+    }
+
+    fn grant_lease(&self, ttl: LeaseTtl) -> BoxFuture<'_, ControlPlaneResult<LeaseGrant>> {
+        Box::pin(async move {
+            let request = json!({"TTL": ttl.as_secs().to_string(), "ID": "0"});
+            let answer = self
+                .call("/v3/lease/grant", &request)
+                .await
+                .map_err(Failure::for_write)?;
+            granted(&answer, ttl)
+        })
+    }
+
+    fn keep_alive(&self, lease: LeaseId) -> BoxFuture<'_, ControlPlaneResult<LeaseTtl>> {
+        Box::pin(async move {
+            let request = json!({"ID": lease.get().to_string()});
+            let answer = self
+                .call("/v3/lease/keepalive", &request)
+                .await
+                .map_err(Failure::for_read)?;
+            kept_alive(&answer, lease)
+        })
+    }
+
+    fn revoke_lease(&self, lease: LeaseId) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        Box::pin(async move {
+            let request = json!({"ID": lease.get().to_string()});
+            match self.call("/v3/lease/revoke", &request).await {
+                Err(failure) if !failure.is_lease_not_found() => Err(failure.for_write()),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    fn register_node(
+        &self,
+        registration: NodeRegistration,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<NodeRegistration>>> {
+        Box::pin(async move {
+            registration.validate()?;
+            let keys = vec![Key::Node(registration.node.clone())];
+            self.transact(keys, &[], none, |view| {
+                rules::register_node(view, registration.clone())
+            })
+            .await
+        })
+    }
+
+    fn node(
+        &self,
+        node: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<NodeRegistration>>>> {
+        Box::pin(async move {
+            let keys = [Key::Node(node.clone())];
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            Ok(snapshot.nodes.remove(&node))
+        })
+    }
+
+    fn nodes(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<NodeRegistration>>>> {
+        Box::pin(async move {
+            let prefix = self.layout.kind_prefix("nodes");
+            let (_, kvs) = self
+                .range(json!({
+                    "key": base64_encode(prefix.as_bytes()),
+                    "range_end": base64_encode(&prefix_end(&prefix)),
+                }))
+                .await?;
+            decode_all(&kvs, |name, kv| {
+                Ok(Versioned {
+                    value: codec::decode_node(name, &kv.value, LeaseId::new(kv.lease))?,
+                    revision: Revision::new(kv.mod_revision),
+                })
+            })
+        })
+    }
+
+    fn create_graph(&self, request: NewGraph) -> BoxFuture<'_, ControlPlaneResult<CreateOutcome>> {
+        Box::pin(async move {
+            rules::check_record(&request.record)?;
+            let keys = vec![
+                Key::Entry(request.graph.clone()),
+                Key::Tenant(request.tenant.clone()),
+            ];
+            // A live creation entry of the key names a graph whose entry
+            // decides between a replay and a deletion: read it too.
+            let more = |snapshot: &Snapshot| {
+                rules::replayed_graph(snapshot.tenant(&request.tenant), &request)
+                    .map(Key::Entry)
+                    .into_iter()
+                    .collect()
+            };
+            self.transact(keys, &[], more, |view| {
+                rules::create_graph(view, request.clone())
+            })
+            .await
+        })
+    }
+
+    fn activate_graph(
+        &self,
+        graph: GraphId,
+        owner: ClusterNodeId,
+        epoch: Epoch,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
+        Box::pin(async move {
+            self.transact(graph_keys(&graph), &[], none, |view| {
+                rules::activate_graph(view, &graph, &owner, epoch)
+            })
+            .await
+        })
+    }
+
+    fn update_record(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+        record: String,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
+        Box::pin(async move {
+            rules::check_record(&record)?;
+            self.transact(graph_keys(&graph), &[], none, |view| {
+                rules::update_record(view, &graph, expected, record.clone())
+            })
+            .await
+        })
+    }
+
+    fn mark_deleting(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
+        Box::pin(async move {
+            self.transact(graph_keys(&graph), &[], none, |view| {
+                rules::mark_deleting(view, &graph, expected)
+            })
+            .await
+        })
+    }
+
+    fn remove_graph(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+        by: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        Box::pin(async move {
+            // The tenant's count goes down with the entry.
+            let more = |snapshot: &Snapshot| {
+                snapshot
+                    .entry(&graph)
+                    .map(|entry| Key::Tenant(entry.value.tenant.clone()))
+                    .into_iter()
+                    .collect()
+            };
+            self.transact(graph_keys(&graph), &[], more, |view| {
+                rules::remove_graph(view, &graph, expected, &by)
+            })
+            .await
+        })
+    }
+
+    fn graph(
+        &self,
+        graph: GraphId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<CatalogEntry>>>> {
+        Box::pin(async move {
+            let keys = [Key::Entry(graph.clone())];
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            Ok(snapshot.entries.remove(&graph))
+        })
+    }
+
+    fn list_graphs(
+        &self,
+        tenant: TenantId,
+        after: Option<GraphId>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
+        Box::pin(async move {
+            let limit = limit.clamp(1, 1000);
+            let prefix = self.layout.index_prefix(&tenant);
+            // The first key after `after`'s index key, or the prefix itself.
+            let start = after.as_ref().map_or_else(
+                || prefix.clone().into_bytes(),
+                |after| {
+                    let mut start = self
+                        .layout
+                        .key(&Key::Index(tenant.clone(), after.clone()))
+                        .into_bytes();
+                    start.push(0);
+                    start
+                },
+            );
+            let (_, kvs) = self
+                .range(json!({
+                    "key": base64_encode(&start),
+                    "range_end": base64_encode(&prefix_end(&prefix)),
+                    "limit": (limit + 1).to_string(),
+                    "keys_only": true,
+                }))
+                .await?;
+            let (graphs, more) = index_page(&self.layout, &prefix, &kvs, limit);
+            let keys: Vec<Key> = graphs.iter().cloned().map(Key::Entry).collect();
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            // An entry removed between the two reads is left out.
+            let entries = graphs
+                .iter()
+                .filter_map(|graph| snapshot.entries.remove(graph))
+                .collect();
+            Ok(GraphPage {
+                entries,
+                next_after: more.then(|| graphs.last().cloned()).flatten(),
+            })
+        })
+    }
+
+    fn claim(&self, request: ClaimRequest) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
+        Box::pin(async move {
+            let mut keys = graph_keys(&request.graph);
+            keys.push(Key::Node(request.node.clone()));
+            self.transact(keys, &[request.lease], none, |view| {
+                rules::claim(view, request.clone(), None)
+            })
+            .await
+        })
+    }
+
+    fn adopt(
+        &self,
+        request: ClaimRequest,
+        previous_owner: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
+        Box::pin(async move {
+            let mut keys = graph_keys(&request.graph);
+            keys.push(Key::Node(request.node.clone()));
+            self.transact(keys, &[request.lease], none, |view| {
+                rules::claim(view, request.clone(), Some(&previous_owner))
+            })
+            .await
+        })
+    }
+
+    fn release(
+        &self,
+        graph: GraphId,
+        owner: ClusterNodeId,
+        epoch: Epoch,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        Box::pin(async move {
+            self.transact(vec![Key::Claim(graph.clone())], &[], none, |view| {
+                rules::release(view, &graph, &owner, epoch)
+            })
+            .await
+        })
+    }
+
+    fn claim_of(
+        &self,
+        graph: GraphId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<Claim>>>> {
+        Box::pin(async move {
+            let keys = [Key::Claim(graph.clone())];
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            Ok(snapshot.claims.remove(&graph))
+        })
+    }
+
+    fn begin_migration(
+        &self,
+        request: NewMigration,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
+        Box::pin(async move {
+            self.transact(graph_keys(&request.graph), &[], none, |view| {
+                rules::begin_migration(view, request.clone())
+            })
+            .await
+        })
+    }
+
+    fn enter_cutover(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+        position: CutoverPosition,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
+        Box::pin(async move {
+            self.transact(graph_keys(&graph), &[], none, |view| {
+                rules::enter_cutover(view, &graph, expected, position)
+            })
+            .await
+        })
+    }
+
+    fn commit_migration(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
+        Box::pin(async move {
+            self.transact(graph_keys(&graph), &[], none, |view| {
+                rules::commit_migration(view, &graph, expected)
+            })
+            .await
+        })
+    }
+
+    fn abort_migration(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
+        Box::pin(async move {
+            self.transact(graph_keys(&graph), &[], none, |view| {
+                rules::abort_migration(view, &graph, expected)
+            })
+            .await
+        })
+    }
+
+    fn clear_migration(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        Box::pin(async move {
+            self.transact(graph_keys(&graph), &[], none, |view| {
+                rules::clear_migration(view, &graph, expected)
+            })
+            .await
+        })
+    }
+
+    fn migration(
+        &self,
+        graph: GraphId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<MigrationRecord>>>> {
+        Box::pin(async move {
+            let keys = [Key::Migration(graph.clone())];
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            Ok(snapshot.migrations.remove(&graph))
+        })
+    }
+
+    fn verify_transfer(
+        &self,
+        request: TransferRequest,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
+        Box::pin(async move {
+            let keys = [
+                Key::Migration(request.graph.clone()),
+                Key::Token(request.graph.clone()),
+            ];
+            let snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            rules::verify_transfer(&snapshot, &request)
+        })
+    }
+
+    fn watch(
+        &self,
+        scope: WatchScope,
+        after: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<Box<dyn Watcher>>> {
+        Box::pin(async move {
+            let prefix = watch::prefix(&self.layout, &scope);
+            let request = json!({"create_request": {
+                "key": base64_encode(prefix.as_bytes()),
+                "range_end": base64_encode(&prefix_end(&prefix)),
+                "start_revision": (after.get() + 1).to_string(),
+            }});
+            let body = serde_json::to_vec(&request).expect("a JSON value always encodes");
+            let stream = self
+                .transport
+                .stream("/v3/watch", body)
+                .await
+                .map_err(Failure::for_read)?;
+            let watcher: Box<dyn Watcher> =
+                Box::new(watch::EtcdWatcher::new(stream, self.layout.clone(), scope));
+            Ok(watcher)
+        })
+    }
+}
