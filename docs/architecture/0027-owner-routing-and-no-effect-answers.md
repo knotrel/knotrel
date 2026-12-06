@@ -73,7 +73,7 @@ for each answer, whether resending the request is safe.
    previous hint with an epoch not higher than that hint's.
 
 Codes, bodies and headers are in the
-[API contract](../http-api.md#cluster-mode-planned-for-15), marked planned.
+[API contract](../http-api.md#cluster-mode-experimental-new-in-15), marked planned.
 They are Experimental and enter `docs/openapi.yaml` with their
 implementation.
 
