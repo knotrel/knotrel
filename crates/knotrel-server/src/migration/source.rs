@@ -247,7 +247,8 @@ struct Cutover {
     tenant: knotrel_runtime::TenantId,
     graph: knotrel_cluster::GraphId,
     epoch: Epoch,
-    log: Arc<dyn LogStore>,
+    /// The graph's log; `None` after a restart, when no P is recorded.
+    log: Option<Arc<dyn LogStore>>,
 }
 
 /// Cuts the writes of `record`'s graph over to its destination, on this
@@ -267,17 +268,14 @@ pub(crate) async fn cut_over(
 ) -> SourceStatus {
     let gates = cluster.gates();
     let plane = Arc::clone(cluster.plane());
-    let bound = CutoverBound::from_millis(
-        u64::try_from(cluster.cutover().as_millis()).unwrap_or(CutoverBound::MAX_MS),
-    )
-    .unwrap_or_default();
+    let bound = bound(cluster);
     let cutover = Cutover {
         cluster: cluster.clone(),
         exports: Arc::clone(exports),
         tenant,
         graph: record.value.graph.clone(),
         epoch: record.value.epoch,
-        log,
+        log: Some(log),
     };
     let key = cutover.graph.as_str();
     let now = cluster.now();
@@ -296,8 +294,9 @@ pub(crate) async fn cut_over(
     let wait = source.deadline().saturating_duration_since(cluster.now());
     let drained = tokio::time::timeout(wait, gates.drained(key)).await.is_ok();
     let result = if drained {
+        let position = cutover.position().expect("a cutover has the log");
         source
-            .enter_cutover(plane.as_ref(), cutover.position(), cluster.now())
+            .enter_cutover(plane.as_ref(), position, cluster.now())
             .await
     } else {
         // The bound passed first: P is not recorded, so the move aborts.
@@ -315,6 +314,42 @@ pub(crate) async fn cut_over(
     status
 }
 
+/// The cluster's cutover bound (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`).
+pub(super) fn bound(cluster: &ClusterNode) -> CutoverBound {
+    CutoverBound::from_millis(
+        u64::try_from(cluster.cutover().as_millis()).unwrap_or(CutoverBound::MAX_MS),
+    )
+    .unwrap_or_default()
+}
+
+/// Follows, on this node, its source, a move that [`SourceMove::recover`]
+/// resolved after a restart, to its end, as [`cut_over`] does: a cutover
+/// left by the previous process aborts once the bound passes again, and a
+/// commit quarantines the local copy. Returns the move's status.
+///
+/// A restarted node holds no claim, so it admits no write meanwhile, and
+/// never records P: [`SourceMove::recover`] answers no draining move.
+pub(crate) async fn follow_recovered(
+    cluster: &ClusterNode,
+    tenant: knotrel_runtime::TenantId,
+    mut source: SourceMove,
+) -> SourceStatus {
+    let record = &source.record().value;
+    let cutover = Cutover {
+        cluster: cluster.clone(),
+        exports: Arc::default(),
+        tenant,
+        graph: record.graph.clone(),
+        epoch: record.epoch,
+        log: None,
+    };
+    let status = source.status();
+    if !cutover.settle(&mut source).await {
+        tokio::spawn(cutover.follow(source));
+    }
+    status
+}
+
 /// Logs the failure of a step of a move on `graph`; the next step retries.
 pub(super) fn warn_failed<T, E: std::fmt::Display>(graph: &str, step: &str, result: Result<T, E>) {
     if let Err(error) = result {
@@ -323,9 +358,11 @@ pub(super) fn warn_failed<T, E: std::fmt::Display>(graph: &str, step: &str, resu
 }
 
 impl Cutover {
-    /// P: the durable position of the log, once every admitted write ended.
-    fn position(&self) -> CutoverPosition {
-        CutoverPosition(self.log.durable_position().get())
+    /// P: the durable position of the log, once every admitted write ended;
+    /// `None` without the log.
+    fn position(&self) -> Option<CutoverPosition> {
+        let log = self.log.as_ref()?;
+        Some(CutoverPosition(log.durable_position().get()))
     }
 
     /// Follows the move until it is settled, every [`FOLLOW_EVERY`]: records
@@ -346,10 +383,9 @@ impl Cutover {
         let plane = Arc::clone(self.cluster.plane());
         let now = self.cluster.now();
         let drained = self.cluster.gates().in_flight(self.graph.as_str()) == 0;
-        let result = if source.status() == SourceStatus::Draining && drained {
-            source
-                .enter_cutover(plane.as_ref(), self.position(), now)
-                .await
+        let position = self.position().filter(|_| drained);
+        let result = if let (SourceStatus::Draining, Some(position)) = (source.status(), position) {
+            source.enter_cutover(plane.as_ref(), position, now).await
         } else {
             source.reconcile(plane.as_ref(), now).await
         };

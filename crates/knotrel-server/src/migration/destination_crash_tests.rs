@@ -1,0 +1,433 @@
+//! A crash of the destination after each step of a move, then its restart
+//! and recovery ([`super::super::recovery`]): a move that did not commit is
+//! aborted and the source serves again; a committed move ends on the
+//! destination; no step leaves two nodes serving the graph.
+
+use axum::http::StatusCode;
+use knotrel_cluster::{ClusterNodeId, ControlPlane, MemoryControlPlane, MigrationState};
+use serde_json::json;
+
+use super::tests::{graph, internal_url, prepared, root};
+use super::*;
+use crate::migration::recovery::Recovery;
+use crate::migration::test_support::*;
+
+/// The steps of a move on the destination, in order. A test crashes the
+/// destination right after one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    /// The intent file is written.
+    Intent,
+    /// The migration record is open.
+    Begun,
+    /// The checkpoint and the records are copied.
+    Copied,
+    /// The source cut its writes over and recorded P.
+    CutOver,
+    /// The copy is published at P.
+    Published,
+    /// The move is committed.
+    Committed,
+    /// Committed, and the copy's files are linked into the graph's
+    /// directories, but the graph is not published: a crash inside the
+    /// installation.
+    Installing,
+    /// The copy is installed as a graph of this node.
+    Installed,
+    /// The destination claimed e + 1.
+    Claimed,
+}
+
+const STEPS: [Step; 9] = [
+    Step::Intent,
+    Step::Begun,
+    Step::Copied,
+    Step::CutOver,
+    Step::Published,
+    Step::Committed,
+    Step::Installing,
+    Step::Installed,
+    Step::Claimed,
+];
+
+/// Runs the move of `id` from n0 to the node of `n1` until `stop`.
+async fn run_until(n1: &Node, id: &str, stop: Step) {
+    let (graphs, root) = (Graphs::new(&n1.config), root(n1));
+    let this = prepared(n1, &graphs, id, &root).await;
+    this.record_intent().unwrap();
+    if stop == Step::Intent {
+        return;
+    }
+    let (mut mv, request) = begin(n1, id).await;
+    if stop == Step::Begun {
+        return;
+    }
+    let peer = Arc::new(HttpPeer::new(&internal_url(n1).await, request).unwrap());
+    let mut copy = this
+        .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
+        .await
+        .unwrap();
+    if stop == Step::Copied {
+        return;
+    }
+    let position = this.cut_over(&mut mv, &peer).await.unwrap();
+    if stop == Step::CutOver {
+        return;
+    }
+    copy.finish(CommitPosition::new(position.0)).await.unwrap();
+    drop(copy);
+    if stop == Step::Published {
+        return;
+    }
+    this.commit(&mut mv, position).await.unwrap();
+    if stop == Step::Installing {
+        // What the installation links before a crash.
+        let dirs = data_layout(n1).graph(&this.id);
+        let copy = this.copy_dir();
+        link_files(&copy.join(knotrel_storage::transfer::WAL_DIR), &dirs.wal).unwrap();
+        let snapshots = copy.join(knotrel_storage::transfer::SNAPSHOTS_DIR);
+        link_files(&snapshots, &dirs.snapshots).unwrap();
+    }
+    if stop <= Step::Installing {
+        return;
+    }
+    this.install().await.unwrap();
+    if stop == Step::Installed {
+        return;
+    }
+    this.claim(&mut mv).await.unwrap();
+}
+
+/// The data directory's layout of `node`.
+fn data_layout(node: &Node) -> knotrel_runtime::DataLayout {
+    node.config
+        .persistence()
+        .unwrap()
+        .catalog()
+        .layout()
+        .clone()
+}
+
+/// Recovers the moves of the restarted node of `process`, in rounds.
+async fn recover(process: &Process) {
+    let node = process.node();
+    let graphs = Graphs::new(&node.config);
+    let mut recovery = Recovery::scan(&graphs);
+    for _ in 0..50 {
+        if recovery.round(&node.service, &graphs).await {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the moves were not recovered: {recovery:?}");
+}
+
+/// Whether `node` answers that nodes 0 and 1 of `id` are connected.
+async fn connected(node: &Node, id: &str) -> bool {
+    let query = json!({"op": "connected", "source": "0", "target": "1"});
+    let path = format!("/v1/graphs/{id}/operations");
+    let (status, body) = post_json(&node.app, &path, query).await;
+    status == StatusCode::OK && body["connected"] == true
+}
+
+#[tokio::test]
+async fn a_destination_crash_at_any_step_ends_with_one_owner() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let mut n1 = Process::start(&plane, "n1", Build::default).await;
+    for stop in STEPS {
+        let id = create(&n0, json!({"mode": "durable"})).await;
+        link(&n0, &id, 0).await;
+        run_until(n1.node(), &id, stop).await;
+        n1.crash().await;
+        n1.restart().await;
+        recover(&n1).await;
+
+        let n1 = n1.node();
+        let root = root(n1);
+        assert!(!copy_dir(&root, &id).exists(), "{stop:?}");
+        assert!(!intent_file(&root, &id).exists(), "{stop:?}");
+        let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+        if stop <= Step::Published {
+            // Aborted: the source serves again, its graph unchanged.
+            assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+            assert_eq!(entry.owner, ClusterNodeId::new("n0").unwrap(), "{stop:?}");
+            assert_eq!(entry.epoch, Epoch::new(1), "{stop:?}");
+            eventually(async || try_link(&n0, &id, 10).await.0 == StatusCode::OK).await;
+            assert!(connected(&n0, &id).await, "{stop:?}");
+            continue;
+        }
+        assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap(), "{stop:?}");
+        assert_eq!(entry.epoch, Epoch::new(2), "{stop:?}");
+        assert_eq!(
+            try_link(&n0, &id, 10).await.0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+        if stop == Step::Claimed {
+            // Its claim went with the crash: claiming again after a restart
+            // is the planned join (#161), so nobody serves the graph.
+            assert_eq!(
+                try_link(n1, &id, 10).await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            continue;
+        }
+        // Committed: the destination installed the copy and serves it.
+        assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+        assert!(connected(n1, &id).await, "{stop:?}");
+        link(n1, &id, 10).await;
+    }
+}
+
+/// A source whose cutover bound is short, serving its internal routes.
+fn source() -> Build {
+    Build {
+        settings: Some(Box::new(|settings: crate::ClusterSettings| {
+            settings
+                .with_cutover_timeout(Duration::from_millis(300))
+                .unwrap()
+        })),
+        listening: true,
+        ..Build::default()
+    }
+}
+
+/// Whether the restarted source quarantined its copy of `id`.
+fn quarantined(node: &Node, id: &str) -> bool {
+    let quarantined = node.service.runtime().quarantined();
+    quarantined.iter().any(|(_, graph)| graph.as_str() == id)
+}
+
+/// A move of `id` to n1 that stands after the source recorded P, and its
+/// parts.
+struct CutOver<'a> {
+    this: Move<'a>,
+    mv: DestinationMove,
+    /// The copy, until it is published.
+    copy: Option<CopyDriver>,
+    position: CutoverPosition,
+}
+
+async fn cut_over<'a>(n1: &'a Node, graphs: &'a Graphs, id: &str, root: &'a Path) -> CutOver<'a> {
+    let this = prepared(n1, graphs, id, root).await;
+    let (mut mv, request) = begin(n1, id).await;
+    let peer = Arc::new(HttpPeer::new(&internal_url(n1).await, request).unwrap());
+    let copy = this
+        .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
+        .await
+        .unwrap();
+    let position = this.cut_over(&mut mv, &peer).await.unwrap();
+    CutOver {
+        this,
+        mv,
+        copy: Some(copy),
+        position,
+    }
+}
+
+/// The destination publishes its copy at P.
+async fn publish(move_: &mut CutOver<'_>) {
+    let mut copy = move_.copy.take().expect("not published yet");
+    let position = CommitPosition::new(move_.position.0);
+    copy.finish(position).await.unwrap();
+}
+
+/// The destination publishes its copy at P and commits.
+async fn publish_and_commit(move_: &mut CutOver<'_>) -> Result<(), MoveError> {
+    publish(move_).await;
+    move_.this.commit(&mut move_.mv, move_.position).await
+}
+
+/// Recovers the restarted source of `process` in one round: a cutover is
+/// then followed in the background.
+async fn recover_source(process: &Process) {
+    let node = process.node();
+    let graphs = Graphs::new(&node.config);
+    assert!(Recovery::scan(&graphs).round(&node.service, &graphs).await);
+}
+
+#[tokio::test]
+async fn a_source_crash_while_copying_aborts_the_move() {
+    let plane = MemoryControlPlane::new();
+    let mut n0 = Process::start(&plane, "n0", source).await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
+    let id = create(n0.node(), json!({"mode": "durable"})).await;
+    link(n0.node(), &id, 0).await;
+    let this = prepared(&n1, &graphs, &id, &root).await;
+    let (mut mv, request) = begin(&n1, &id).await;
+    let peer = Arc::new(HttpPeer::new(&internal_url(&n1).await, request).unwrap());
+    let copy = this
+        .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
+        .await
+        .unwrap();
+    drop(copy);
+    n0.crash().await;
+    n0.restart().await;
+    // The restarted source aborts the move it cannot stream any more.
+    recover_source(&n0).await;
+    let error = this.cut_over(&mut mv, &peer).await.unwrap_err();
+    assert!(matches!(error, MoveError::Ended), "{error}");
+    assert!(matches!(
+        this.give_up(&mut mv, error).await,
+        MoveError::Ended
+    ));
+    assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+    assert!(!copy_dir(&root, &id).exists());
+    let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+    assert_eq!(entry.owner, ClusterNodeId::new("n0").unwrap());
+    assert_eq!(entry.epoch, Epoch::new(1));
+    // The source's claim went with the crash: nobody serves the graph until
+    // the planned join (#161) claims it again.
+    assert_eq!(
+        try_link(n0.node(), &id, 10).await.0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+#[tokio::test]
+async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
+    let plane = MemoryControlPlane::new();
+    let mut n0 = Process::start(&plane, "n0", source).await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
+    for commit_first in [false, true] {
+        let id = create(n0.node(), json!({"mode": "durable"})).await;
+        link(n0.node(), &id, 0).await;
+        let mut move_ = cut_over(&n1, &graphs, &id, &root).await;
+        n0.crash().await;
+        n0.restart().await;
+        if commit_first {
+            // The destination commits before the bound passes again: the
+            // restarted source hands the graph over.
+            publish_and_commit(&mut move_).await.unwrap();
+            recover_source(&n0).await;
+            assert!(quarantined(n0.node(), &id));
+            move_.this.take_over(&mut move_.mv).await.unwrap();
+            assert!(connected(&n1, &id).await);
+            assert_eq!(
+                try_link(n0.node(), &id, 10).await.0,
+                StatusCode::MISDIRECTED_REQUEST
+            );
+            continue;
+        }
+        // The restarted source aborts once the bound passed again, before
+        // the destination commits.
+        recover_source(&n0).await;
+        eventually(async || {
+            let record = n1.client.migration(graph(&id)).await.unwrap();
+            record.is_some_and(|record| record.value.state == MigrationState::Aborted)
+        })
+        .await;
+        let error = publish_and_commit(&mut move_).await.unwrap_err();
+        assert!(matches!(error, MoveError::Ended), "{error}");
+        move_.this.give_up(&mut move_.mv, error).await;
+        assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
+        assert!(!copy_dir(&root, &id).exists());
+        assert!(!quarantined(n0.node(), &id));
+        let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+        assert_eq!(entry.owner, ClusterNodeId::new("n0").unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
+    let plane = MemoryControlPlane::new();
+    let mut n0 = Process::start(&plane, "n0", source).await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
+    for released in [false, true] {
+        let id = create(n0.node(), json!({"mode": "durable"})).await;
+        link(n0.node(), &id, 0).await;
+        let mut move_ = cut_over(&n1, &graphs, &id, &root).await;
+        publish_and_commit(&mut move_).await.unwrap();
+        if released {
+            move_.this.take_over(&mut move_.mv).await.unwrap();
+        }
+        n0.crash().await;
+        n0.restart().await;
+        recover_source(&n0).await;
+        // A record still committed tells the restarted source to quarantine
+        // its copy; once cleared, the catalog sends clients to the owner.
+        assert_eq!(quarantined(n0.node(), &id), !released);
+        if !released {
+            move_.this.take_over(&mut move_.mv).await.unwrap();
+        }
+        assert!(connected(&n1, &id).await);
+        assert_eq!(
+            try_link(n0.node(), &id, 10).await.0,
+            StatusCode::MISDIRECTED_REQUEST
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_abort_racing_a_commit_whose_answer_was_lost_finds_the_commit() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node_built(&plane, "n0", source()).await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let mut move_ = cut_over(&n1, &graphs, &id, &root).await;
+    publish(&mut move_).await;
+    move_.mv.observe(&n1.client).await.unwrap();
+    // The commit is applied, but its answer is lost; the source's bound
+    // passes meanwhile, and its abort finds the commit.
+    n1.client.inject(knotrel_cluster::Fault::LostAnswer);
+    let status = move_.mv.commit(&n1.client, move_.position).await;
+    assert!(status.is_err() || status == Ok(DestinationStatus::Uncertain));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    eventually(async || n0.client.claim_of(graph(&id)).await.unwrap().is_none()).await;
+    assert!(quarantined(&n0, &id));
+    // The destination reads the commit, and takes the graph over.
+    move_
+        .this
+        .commit(&mut move_.mv, move_.position)
+        .await
+        .unwrap();
+    assert_eq!(
+        move_.this.take_over(&mut move_.mv).await.unwrap(),
+        Epoch::new(2)
+    );
+    assert!(connected(&n1, &id).await);
+}
+
+#[tokio::test]
+async fn a_restarted_node_recovers_its_moves_by_itself() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let background = || Build {
+        background: true,
+        ..Build::default()
+    };
+    let mut n1 = Process::start(&plane, "n1", background).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    run_until(n1.node(), &id, Step::Committed).await;
+    n1.crash().await;
+    n1.restart().await;
+    // The background task installs the committed copy and claims it.
+    eventually(async || connected(n1.node(), &id).await).await;
+    assert!(!intent_file(&root(n1.node()), &id).exists());
+}
+
+#[tokio::test]
+async fn an_installation_starts_over_after_an_earlier_attempt() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    // An earlier attempt linked the copy's files, and failed to publish.
+    run_until(&n1, &id, Step::Installing).await;
+    let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
+    let this = prepared(&n1, &graphs, &id, &root).await;
+    let n1_id = ClusterNodeId::new("n1").unwrap();
+    let mut mv = DestinationMove::recover(&n1.client, graph(&id), &n1_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(this.take_over(&mut mv).await.unwrap(), Epoch::new(2));
+    assert!(connected(&n1, &id).await);
+}
