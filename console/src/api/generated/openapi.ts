@@ -424,6 +424,12 @@ export interface paths {
      *     is a graph being deleted. Ordered by identifier text (identifiers carry no order of
      *     their own); a page reflects the registry at one instant. Reads graph records only,
      *     never graph content or the graph lock. Records live in memory and are lost on restart.
+     *
+     *     In cluster mode (experimental, new in 1.5) the listing is cluster-wide within the tenant,
+     *     read from the cluster catalog by any node; `status`, `residency_state` and `accounted_bytes`
+     *     are the owner's values only on the owner (elsewhere `status` is `loading` or `active`,
+     *     `residency_state` is `resident` and `accounted_bytes` is absent). 503
+     *     `graph_owner_unavailable` when the catalog cannot be read.
      */
     get: operations['list_graphs'];
     put?: never;
@@ -465,6 +471,11 @@ export interface paths {
      *       expires.
      *     - For any other graph, keys are kept in memory: at most 256 per tenant (oldest evicted
      *       first), lost on restart.
+     *
+     *     In cluster mode (experimental, new in 1.5) the receiving node creates and owns the graph,
+     *     and the `Idempotency-Key` window is cluster-wide: a retry with the same key and body answers
+     *     201 on the owner and 421 `graph_not_owned` elsewhere. 503 `graph_owner_unavailable` when
+     *     this node has no lease or cannot reach the cluster catalog; nothing is created.
      */
     post: operations['create_graph'];
     delete?: never;
@@ -487,6 +498,9 @@ export interface paths {
      * Read one graph resource
      * @description Reads the graph's record and status. Another tenant's graph, a graph being deleted,
      *     an unknown and a malformed identifier all answer the same 404 `graph_not_found`.
+     *
+     *     In cluster mode (experimental, new in 1.5) any node answers from the cluster catalog, as
+     *     for the listing.
      */
     get: operations['get_graph'];
     put?: never;
@@ -505,6 +519,11 @@ export interface paths {
      *     graph never comes back after a restart. Its files are removed once it is drained (before
      *     a 204, after a 202, or at the next startup). A failed publication answers 503
      *     `unavailable` and deletes nothing.
+     *
+     *     In cluster mode (experimental, new in 1.5) any node marks the graph deleted in the cluster
+     *     catalog, after which no node serves it. On the owner the deletion then proceeds as above;
+     *     elsewhere the answer is 202 and the owner completes it, or 204 when no node holds the
+     *     graph and the answering node removes it. 503 `graph_moving` while the graph is moving.
      */
     delete: operations['delete_graph'];
     options?: never;
@@ -520,6 +539,9 @@ export interface paths {
      *     of its strong tags equals the current `ETag` (`*` matches any existing graph), compared
      *     atomically with the change; otherwise 412 `precondition_failed` and nothing changes.
      *     Weak tags never match.
+     *
+     *     In cluster mode (experimental, new in 1.5) any node applies the patch as a transaction on
+     *     the cluster catalog, guarded by the record's revision, so `If-Match` works on any node.
      */
     patch: operations['update_graph'];
     trace?: never;

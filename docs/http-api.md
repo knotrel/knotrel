@@ -1959,12 +1959,12 @@ tracked on [#161](https://github.com/knotrel/knotrel/issues/161). Everything
 in this section is Experimental, and names may change before the release.
 Implemented: the [settings](#startup-configuration-and-engine-selection),
 the `cluster` object of `GET /v1/info`, the creation of a graph on the node
-that receives `POST /v1/graphs`, and the owner-only routes with the answers
+that receives `POST /v1/graphs`, the resource routes served from the cluster
+catalog by any node, and the owner-only routes with the answers
 `graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`.
-Planned: the resource routes served from the cluster catalog by any node
-(today each node serves its own graphs' resources), the moves of graphs and
-`graph_moving`, placement on another node, and a cluster-wide tenant
-quota. Routes, headers and errors enter
+Planned: the moves of graphs and `graph_moving` (except for a deletion
+during a move), placement on another node, and a cluster-wide tenant quota.
+Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
 
 **Creating a graph.** In cluster mode the node that receives
@@ -1990,6 +1990,21 @@ without persistence stay on their node.
 - Any node serves the resource routes (`GET /v1/graphs`, and `GET`, `PATCH`
   and `DELETE /v1/graphs/{graph_id}`) from the cluster catalog. Listing is
   cluster-wide within the tenant.
+  The record (`revision`, `name`, `description`, `environment`,
+  `metadata`) is the catalog's, so every node returns the same one and
+  `If-Match` works on any node. `status`, `residency_state` and
+  `accounted_bytes` are the owner's own values only on the owner. On another
+  node `status` is `loading` until the creation is confirmed and `active`
+  afterwards (a failed graph shows `failed` only on its owner),
+  `residency_state` is `resident`, and `accounted_bytes` is absent.
+- `DELETE` marks the graph deleted in the catalog, after which no node
+  serves it (404). On the owner the graph is then deleted at once (204, or
+  202 while admitted work drains). Elsewhere the answer is 202 and the owner
+  completes the deletion, unless no node holds the graph, in which case the
+  answering node removes it (204). A deletion while the graph is moving
+  answers 503 `graph_moving`.
+- When the cluster catalog cannot be read, the resource routes answer 503
+  `graph_owner_unavailable` and change nothing.
 - Only the owner serves a created graph's data, feeder, snapshot and backup
   routes.
 - Authentication, the role check and the lookup in the tenant's scope come
