@@ -80,7 +80,7 @@ pub(crate) async fn replace(
     query: Result<Query<ScopeQuery>, axum::extract::rejection::QueryRejection>,
     body: Bytes,
 ) -> Response {
-    let request = match prepare(&service, &backups, grant.as_deref(), &id, query, &body) {
+    let request = match prepare(&service, &backups, grant.as_deref(), &id, query, &body).await {
         Ok(request) => request,
         Err(response) => return response,
     };
@@ -108,8 +108,10 @@ pub(crate) async fn replace(
     }
 }
 
-/// Checks a replace request before the backup directory is used.
-fn prepare(
+/// Checks a replace request before the backup directory is used. In
+/// cluster mode only the graph's owner replaces it
+/// ([`crate::cluster::owned_graph`]).
+async fn prepare(
     service: &Service,
     backups: &Arc<Backups>,
     grant: Option<&Grant>,
@@ -120,9 +122,9 @@ fn prepare(
     let Query(query) = query.map_err(scope_only)?;
     let tenant =
         graph_scope(grant, query.tenant.as_deref(), Action::GraphAdmin).map_err(scope_error)?;
-    let handle = graph_id(id)
-        .and_then(|id| service.runtime().get(&tenant, &id).ok())
-        .ok_or_else(not_found)?;
+    let handle = crate::cluster::owned_graph(service, &tenant, id)
+        .await
+        .map_err(|response| *response)?;
     let root = backups.dir()?.to_path_buf();
     let body: ReplaceBody = serde_json::from_slice(body).map_err(body_invalid)?;
     let mark = backups.begin(handle.id())?;

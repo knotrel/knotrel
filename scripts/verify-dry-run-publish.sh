@@ -4,7 +4,7 @@ set -euo pipefail
 
 # verify-dry-run-publish.sh
 # Executes crates.io package publish dry-runs for knotrel-core, knotrel-storage,
-# knotrel-runtime and knotrel-server (publication order).
+# knotrel-cluster, knotrel-runtime and knotrel-server (publication order).
 # - A crate's dry-run publish is mandatory when every knotrel crate it depends on
 #   (normal or dev dependency) is published on crates.io at the same version.
 #   knotrel-core and knotrel-storage have none, so their dry runs are always mandatory.
@@ -36,13 +36,14 @@ API_BASE="${CRATES_IO_API_BASE:-https://crates.io/api/v1/crates}"
 
 # Publication order and knotrel dependencies (normal and dev) of each crate.
 # tests/test_release_publishing.py checks this table against `cargo metadata`.
-CRATES=(knotrel-core knotrel-storage knotrel-runtime knotrel-server)
+CRATES=(knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server)
 knotrel_deps() {
     case "$1" in
         knotrel-core) echo "" ;;
         knotrel-storage) echo "" ;;
+        knotrel-cluster) echo "knotrel-storage" ;;
         knotrel-runtime) echo "knotrel-core knotrel-storage" ;;
-        knotrel-server) echo "knotrel-core knotrel-storage knotrel-runtime" ;;
+        knotrel-server) echo "knotrel-core knotrel-storage knotrel-cluster knotrel-runtime" ;;
         *) echo "ERROR: unknown crate $1" >&2; exit 1 ;;
     esac
 }

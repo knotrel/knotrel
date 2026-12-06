@@ -27,6 +27,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   barrier_not_reached: 'The feeder barrier was ahead of the applied stream.',
   barrier_position_mismatch: 'The feeder barrier source position did not match.',
   busy: 'The server admission queue was full. The request was not admitted; retry later.',
+  commit_unconfirmed:
+    'The cluster node lost ownership of the graph while committing: the change may or may not be applied. For a durable graph, retry with the same idempotency key.',
   conflicting_duplicate: 'A redelivered feeder event conflicted with history.',
   desynchronized: 'The graph is desynchronized from its source; a full rebuild is required.',
   direct_mutation_disabled:
@@ -45,7 +47,12 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
     "A graph already holds the backup's identifier; restore under a new identifier or delete that graph first.",
   graph_load_failed:
     'The graph could not be loaded from disk. It stays unloaded and the next request tries again; check the data directory and the server log.',
+  graph_moving: 'The graph is moving to another cluster node. Nothing was changed; retry shortly.',
   graph_not_found: 'No such graph is visible to this identity.',
+  graph_not_owned:
+    'Another cluster node owns this graph. Nothing was changed here; send the request to the owner named in the answer.',
+  graph_owner_unavailable:
+    'No cluster node can answer for this graph right now. Nothing was changed by this node; retry later.',
   graph_quota_exceeded: "The tenant's graph quota is reached; delete a graph first.",
   graph_too_large:
     'The graph alone would exceed a memory budget (KNOTREL_MEMORY_BUDGET and its tenant and graph budgets). Nothing was changed; raise the budget or use a smaller graph.',

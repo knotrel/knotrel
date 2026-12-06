@@ -167,6 +167,32 @@ export interface ServerInfo {
    * is configured.
    */
   rateLimit: RateLimitInfo | undefined;
+  /**
+   * This node in cluster mode (experimental, new in 1.5); `undefined` when
+   * cluster mode is off.
+   */
+  cluster: ClusterInfo | undefined;
+}
+
+/** The `cluster` member of `GET /v1/info`. */
+export interface ClusterInfo {
+  /** This node's identifier. */
+  node: string;
+  /** The client URL that owner hints name. */
+  url: string;
+}
+
+function decodeCluster(value: JsonValue, path: string): ClusterInfo {
+  const body = object(value, path);
+  const node = string(body.node, `${path}.node`);
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(node)) {
+    fail(`${path}.node`, 'must be 1 to 64 letters, digits, ".", "_" or "-"');
+  }
+  const url = string(body.url, `${path}.url`);
+  if (!/^https?:\/\//.test(url)) {
+    fail(`${path}.url`, 'must be an http:// or https:// URL');
+  }
+  return { node, url };
 }
 
 /** The `rate_limit` member of `GET /v1/info`. */
@@ -225,6 +251,7 @@ export function decodeInfo(value: JsonValue): ServerInfo {
       oneOf(['gateway-identity', 'custom'] as const, v, p),
     ),
     rateLimit: optional(body, 'rate_limit', 'info', decodeRateLimit),
+    cluster: optional(body, 'cluster', 'info', decodeCluster),
   };
 }
 

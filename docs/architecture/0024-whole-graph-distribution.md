@@ -97,5 +97,5 @@ change any Stable contract of the
   operator forces the drain and accepts their loss.
 - Placement of graphs, cluster-wide tenant quotas, anti-affinity and
   capacity reservations are scoped on #161. Routes and settings are in the
-  [API contract](../http-api.md#cluster-mode-planned-for-15), marked
+  [API contract](../http-api.md#cluster-mode-experimental-new-in-15), marked
   planned.

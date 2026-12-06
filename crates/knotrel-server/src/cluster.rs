@@ -1,0 +1,1811 @@
+//! This node's membership in a cluster (experimental, new in 1.5,
+//! [ADR 0024] to [ADR 0027]).
+//!
+//! In cluster mode ([`crate::ServerConfig::with_cluster`]) a [`ClusterNode`]
+//! connects the server to the control plane:
+//!
+//! - **Lease and registration.** It holds one node lease, registered with
+//!   this node's identifier and advertised client URL, and renews it. Its
+//!   local lease deadline is the instant the last successful renewal was
+//!   *sent*, plus the time-to-live, minus a drift margin ([ADR 0026]
+//!   decision 4), on the monotonic [`LeaseClock`].
+//! - **Claims.** It remembers the ownership claims it holds, all bound to its
+//!   lease, and the newest epoch it claimed for each graph (the in-memory
+//!   record of decision 3, valid for the life of the process).
+//! - **Fencing.** It is the runtime's [`OwnershipProvider`]: a created graph
+//!   is [`Ownership::Owned`] only while this node holds its claim and the
+//!   lease deadline has not passed. The answer comes from memory, under a
+//!   short mutex, as the runtime requires.
+//! - **Creation.** A graph created through this node is placed on it
+//!   ([`ClusterNode::place`]): its catalog entry is created naming this
+//!   node, the node claims it at epoch 1, creates it locally and activates
+//!   the entry ([ADR 0030] decisions 1 and 2, without placement on another
+//!   node, which is planned).
+//! - **Routing.** [`ClusterNode::locate`] reads a graph's catalog entry and
+//!   its owner's registration, so the HTTP layer can answer a request for a
+//!   graph this node does not serve ([ADR 0027]).
+//!
+//! # Lease maintenance
+//!
+//! A background task (started when the node is built inside a Tokio
+//! runtime) joins the cluster, then renews the lease every
+//! [`LeaseTiming::renew_every`]. When a renewal fails with
+//! [`Conflict::LeaseNotFound`] the lease expired: every claim bound to it is
+//! gone, so the node forgets them at once (it already stopped serving, since
+//! the local deadline ends before the control plane's expiry by the drift
+//! margin), joins again with a new lease and claims again each graph whose
+//! catalog entry still names it at the epoch it recorded ([ADR 0026]
+//! decision 5). A graph whose entry names another owner or an unexpected
+//! epoch is quarantined. Any other failure leaves the lease as it is: the
+//! deadline passes by itself if renewals keep failing.
+//!
+//! Restarting a node is not covered here: a restarted node holds no claim,
+//! so its created graphs answer 503 `graph_owner_unavailable` until claims
+//! are recovered from the data directory (planned with the catalog epoch
+//! record of #161).
+//!
+//! [ADR 0024]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md
+//! [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
+//! [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
+//! [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use knotrel_cluster::{
+    CatalogEntry, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch,
+    GraphState as CatalogState, LeaseId, LeaseTtl, MigrationState, NodeRegistration, TenantId,
+};
+use knotrel_runtime::{
+    LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Runtime, SystemClock,
+};
+use parking_lot::Mutex;
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+
+use crate::ClusterSettings;
+use crate::api::{ErrorCode, error_response};
+use crate::service::GraphState;
+
+/// The lease time-to-live and renewal pacing of a node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LeaseTiming {
+    /// Time-to-live requested for the node lease.
+    pub(crate) ttl: LeaseTtl,
+    /// Interval between renewals: a third of the time-to-live, so two
+    /// renewals can fail before the deadline passes.
+    pub(crate) renew_every: Duration,
+    /// Margin subtracted from each deadline for clock-rate drift between
+    /// this node and the control plane ([ADR 0029] condition 5).
+    ///
+    /// [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
+    pub(crate) drift: Duration,
+}
+
+impl LeaseTiming {
+    /// The production timing: a 10 s lease renewed every 3 s, with a 1 s
+    /// drift margin (a clock-rate error of up to 10 % is tolerated).
+    pub(crate) fn standard() -> Self {
+        Self {
+            ttl: LeaseTtl::from_secs(10).expect("10 s is a valid lease time-to-live"),
+            renew_every: Duration::from_secs(3),
+            drift: Duration::from_secs(1),
+        }
+    }
+}
+
+/// How a node reaches the control plane: the etcd implementation in
+/// production, any [`ControlPlane`] for embedded callers' tests.
+#[derive(Clone)]
+pub(crate) struct ControlPlaneLink {
+    pub(crate) plane: Arc<dyn ControlPlane>,
+    pub(crate) clock: Arc<dyn LeaseClock>,
+    pub(crate) timing: LeaseTiming,
+    /// Whether the background task renews the lease; tests that drive the
+    /// lease by hand turn it off.
+    pub(crate) background: bool,
+}
+
+impl std::fmt::Debug for ControlPlaneLink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlPlaneLink")
+            .field("plane", &self.plane)
+            .field("timing", &self.timing)
+            .field("background", &self.background)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ControlPlaneLink {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.plane, &other.plane)
+            && Arc::ptr_eq(&self.clock, &other.clock)
+            && self.timing == other.timing
+            && self.background == other.background
+    }
+}
+
+impl Eq for ControlPlaneLink {}
+
+// `ServerConfig` and `ClusterSettings` hold a link and must stay unwind
+// safe, as they were in 1.4. The control plane and the clock are shared
+// trait objects used through `&self`; their implementations keep their own
+// state consistent under their locks, so observing them after a caught
+// panic breaks no invariant of the link itself.
+impl std::panic::UnwindSafe for ControlPlaneLink {}
+impl std::panic::RefUnwindSafe for ControlPlaneLink {}
+
+impl ControlPlaneLink {
+    /// The etcd control plane of `settings`, on the system clock.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error when the TLS files cannot be loaded.
+    pub(crate) fn etcd(settings: &ClusterSettings) -> Result<Self, ControlPlaneError> {
+        let etcd = settings
+            .etcd()
+            .expect("with_cluster refuses settings without a control plane");
+        let config = knotrel_cluster::EtcdConfig::new(
+            etcd.endpoints.clone(),
+            &etcd.ca_file,
+            &etcd.cert_file,
+            &etcd.key_file,
+        );
+        Ok(Self {
+            plane: Arc::new(knotrel_cluster::EtcdControlPlane::connect(config)?),
+            clock: Arc::new(SystemClock),
+            timing: LeaseTiming::standard(),
+            background: true,
+        })
+    }
+}
+
+/// Where a new graph goes ([`ClusterNode::placement`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// On this node, which creates the catalog entry naming itself, claims
+    /// the graph and creates it locally.
+    Here,
+}
+
+/// The node lease, as this node knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaseState {
+    /// No lease: before joining, or after the lease expired.
+    None,
+    /// A registered lease and its local deadline.
+    Held { lease: LeaseId, deadline: Instant },
+}
+
+/// What a node knows about its own claims.
+#[derive(Debug, Default)]
+struct Claims {
+    /// Claims held under the current lease, by graph identifier.
+    held: HashMap<Arc<str>, Epoch>,
+    /// The newest epoch this process recorded before claiming each graph
+    /// ([ADR 0026] decision 3), with the graph's tenant; kept across lease
+    /// losses.
+    recorded: HashMap<Arc<str>, (knotrel_runtime::TenantId, Epoch)>,
+}
+
+/// Where a graph lives, as this node reads the catalog.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Located {
+    /// The catalog has no entry, or the entry is being deleted (answered
+    /// like an unknown graph).
+    Missing,
+    /// The catalog names another node, registered with a client URL.
+    Elsewhere { tenant: TenantId, hint: OwnerHint },
+    /// The graph is moving to this node: the move committed, and this node
+    /// has not claimed it yet (503 `graph_moving`).
+    Arriving { tenant: TenantId },
+    /// Nobody can answer for the graph now: its owner is not registered, or
+    /// this node is the owner but holds no claim (503
+    /// `graph_owner_unavailable`).
+    Unavailable { tenant: TenantId },
+    /// The catalog could not be read (503 `graph_owner_unavailable`; the
+    /// tenant is unknown, so nothing is revealed).
+    Unreachable,
+}
+
+/// The `owner` object of a 421 `graph_not_owned` answer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct OwnerHint {
+    /// The owner's node identifier.
+    pub(crate) node: String,
+    /// The client URL the owner registered under its own identity.
+    pub(crate) url: String,
+    /// The catalog epoch, as a decimal string.
+    pub(crate) epoch: String,
+}
+
+/// This node's view of its cluster membership; cheap to clone.
+#[derive(Clone)]
+pub(crate) struct ClusterNode {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    node: ClusterNodeId,
+    client_url: String,
+    internal_url: String,
+    link: ControlPlaneLink,
+    cutover: Duration,
+    runtime: Runtime<GraphState>,
+    /// The lease and claims, shared with the runtime's fencing. Kept apart
+    /// from the node so the runtime never holds the node (and through it
+    /// itself).
+    state: Arc<Ownerships>,
+    /// Serializes joining and renewing, so a renewal never races a rejoin.
+    membership: tokio::sync::Mutex<()>,
+}
+
+/// The lease and claims of a node: its [`OwnershipProvider`].
+#[derive(Debug)]
+pub(crate) struct Ownerships {
+    lease: Mutex<LeaseState>,
+    claims: Mutex<Claims>,
+}
+
+impl OwnershipProvider for Ownerships {
+    fn ownership(&self, graph: &knotrel_runtime::GraphId) -> Ownership {
+        let LeaseState::Held { deadline, .. } = *self.lease.lock() else {
+            return Ownership::Unavailable;
+        };
+        match self.claims.lock().held.get(graph.as_str()) {
+            Some(epoch) => Ownership::Owned(OwnershipLease::new(epoch.get(), deadline)),
+            None => Ownership::Unavailable,
+        }
+    }
+}
+
+impl std::fmt::Debug for ClusterNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClusterNode")
+            .field("node", &self.inner.node)
+            .field("lease", &*self.inner.state.lease.lock())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ClusterNode {
+    /// A node of `settings` on `runtime`, reaching the control plane through
+    /// `link`. It has no lease yet: [`Self::join`] (or the background task
+    /// started by [`Self::start`]) registers it.
+    pub(crate) fn new(
+        settings: &ClusterSettings,
+        link: ControlPlaneLink,
+        runtime: Runtime<GraphState>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                node: settings.cluster_node_id().clone(),
+                client_url: settings.advertise_url().to_owned(),
+                internal_url: internal_url(settings),
+                link,
+                cutover: settings.cutover_timeout(),
+                runtime,
+                state: Arc::new(Ownerships {
+                    lease: Mutex::new(LeaseState::None),
+                    claims: Mutex::new(Claims::default()),
+                }),
+                membership: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    /// Starts the background lease maintenance when the node was built
+    /// inside a Tokio runtime and its link asks for it. The task holds a
+    /// weak reference and ends with the node.
+    pub(crate) fn start(&self) {
+        if !self.inner.link.background {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let weak = Arc::downgrade(&self.inner);
+        let every = self.inner.link.timing.renew_every;
+        handle.spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { return };
+                let node = ClusterNode { inner };
+                let pause = match node.maintain().await {
+                    Ok(()) => every,
+                    // Retry sooner after a failure, while the deadline lasts.
+                    Err(_) => every / 3,
+                };
+                drop(node);
+                tokio::time::sleep(pause).await;
+            }
+        });
+    }
+
+    /// One maintenance step: join when there is no lease, else renew.
+    pub(crate) async fn maintain(&self) -> Result<(), ControlPlaneError> {
+        let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
+        if held {
+            self.renew().await
+        } else {
+            self.join().await
+        }
+    }
+
+    /// The runtime fencing of this node: its claims and lease, on its
+    /// lease clock.
+    pub(crate) fn fencing(&self) -> knotrel_runtime::Fencing {
+        knotrel_runtime::Fencing::new(
+            Arc::clone(&self.inner.state) as Arc<dyn OwnershipProvider>,
+            Arc::clone(&self.inner.link.clock),
+        )
+    }
+
+    /// Whether this node may serve `graph` now: it holds the graph's claim
+    /// and its lease deadline has not passed.
+    pub(crate) fn serves(&self, graph: &knotrel_runtime::GraphId) -> bool {
+        match self.inner.state.ownership(graph) {
+            Ownership::Owned(lease) => self.inner.link.clock.now() < lease.deadline,
+            _ => false,
+        }
+    }
+
+    /// The bound of a planned move's write cutover
+    /// (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`).
+    pub(crate) fn cutover(&self) -> Duration {
+        self.inner.cutover
+    }
+
+    /// Grants a lease, registers this node under it and claims again the
+    /// graphs this process recorded. Does nothing while a lease is held.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error; nothing is held then, and a lease granted
+    /// before a failed registration is revoked (best effort).
+    pub(crate) async fn join(&self) -> Result<(), ControlPlaneError> {
+        let _membership = self.inner.membership.lock().await;
+        if matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. }) {
+            return Ok(());
+        }
+        let plane = &self.inner.link.plane;
+        let sent = self.inner.link.clock.now();
+        let grant = plane.grant_lease(self.inner.link.timing.ttl).await?;
+        let registration = NodeRegistration {
+            node: self.inner.node.clone(),
+            lease: grant.lease,
+            client_url: self.inner.client_url.clone(),
+            internal_url: self.inner.internal_url.clone(),
+            // Capacity advertisement is planned with placement (#161).
+            advertised: "{}".to_owned(),
+        };
+        if let Err(error) = plane.register_node(registration).await {
+            let _ = plane.revoke_lease(grant.lease).await;
+            return Err(error);
+        }
+        *self.inner.state.lease.lock() = LeaseState::Held {
+            lease: grant.lease,
+            deadline: self.deadline_from(sent, grant.ttl),
+        };
+        tracing::info!(node = %self.inner.node, lease = grant.lease.get(), "joined the cluster");
+        self.reclaim().await;
+        Ok(())
+    }
+
+    /// Renews the lease. On [`Conflict::LeaseNotFound`] the lease and every
+    /// claim are dropped, and the next [`Self::maintain`] joins again.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn renew(&self) -> Result<(), ControlPlaneError> {
+        let _membership = self.inner.membership.lock().await;
+        let LeaseState::Held { lease, .. } = *self.inner.state.lease.lock() else {
+            return Ok(());
+        };
+        let sent = self.inner.link.clock.now();
+        match self.inner.link.plane.keep_alive(lease).await {
+            Ok(ttl) => {
+                let deadline = self.deadline_from(sent, ttl);
+                let mut state = self.inner.state.lease.lock();
+                if let LeaseState::Held {
+                    lease: current,
+                    deadline: previous,
+                } = *state
+                    && current == lease
+                {
+                    // Deadlines only move forward while the lease is held.
+                    *state = LeaseState::Held {
+                        lease,
+                        deadline: deadline.max(previous),
+                    };
+                }
+                Ok(())
+            }
+            Err(ControlPlaneError::Conflict(Conflict::LeaseNotFound { .. })) => {
+                self.lose_lease(lease);
+                Ok(())
+            }
+            Err(error) => {
+                tracing::warn!(node = %self.inner.node, %error, "lease renewal failed");
+                Err(error)
+            }
+        }
+    }
+
+    /// Forgets `lease` and the claims bound to it.
+    fn lose_lease(&self, lease: LeaseId) {
+        let mut state = self.inner.state.lease.lock();
+        if matches!(*state, LeaseState::Held { lease: current, .. } if current == lease) {
+            *state = LeaseState::None;
+            drop(state);
+            self.inner.state.claims.lock().held.clear();
+            tracing::warn!(node = %self.inner.node, "node lease expired; claims dropped");
+        }
+    }
+
+    /// The local deadline of a renewal sent at `sent` that granted `ttl`.
+    fn deadline_from(&self, sent: Instant, ttl: LeaseTtl) -> Instant {
+        (sent + ttl.as_duration())
+            .checked_sub(self.inner.link.timing.drift)
+            .unwrap_or(sent)
+    }
+
+    /// The current lease and its deadline, if one is held.
+    fn lease(&self) -> Option<(LeaseId, Instant)> {
+        match *self.inner.state.lease.lock() {
+            LeaseState::Held { lease, deadline } => Some((lease, deadline)),
+            LeaseState::None => None,
+        }
+    }
+
+    /// The lease, if its deadline is valid now.
+    fn valid_lease(&self) -> Result<LeaseId, ControlPlaneError> {
+        self.lease()
+            .filter(|_| self.has_valid_lease())
+            .map(|(lease, _)| lease)
+            .ok_or_else(|| ControlPlaneError::Unavailable("this node holds no valid lease".into()))
+    }
+
+    /// Whether this node's lease deadline is valid now.
+    pub(crate) fn has_valid_lease(&self) -> bool {
+        self.lease()
+            .is_some_and(|(_, deadline)| self.inner.link.clock.now() < deadline)
+    }
+
+    /// Claims `graph` at the epoch after `expected`, recording the epoch
+    /// first ([ADR 0026] decision 3).
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Unavailable`] without a valid lease; otherwise
+    /// the control plane's error. After [`ControlPlaneError::OutcomeUnknown`]
+    /// the epoch stays recorded, so a later claim accepts the catalog at
+    /// either epoch.
+    pub(crate) async fn claim(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        graph: &knotrel_cluster::GraphId,
+        expected: Epoch,
+    ) -> Result<Epoch, ControlPlaneError> {
+        let lease = self.valid_lease()?;
+        let next = expected
+            .next()
+            .ok_or(ControlPlaneError::Conflict(Conflict::EpochExhausted))?;
+        let key: Arc<str> = graph.as_str().into();
+        self.inner
+            .state
+            .claims
+            .lock()
+            .recorded
+            .insert(Arc::clone(&key), (tenant.clone(), next));
+        let claimed = self
+            .inner
+            .link
+            .plane
+            .claim(ClaimRequest {
+                graph: graph.clone(),
+                node: self.inner.node.clone(),
+                lease,
+                expected_epoch: expected,
+            })
+            .await?;
+        let epoch = claimed.value.epoch;
+        let mut claims = self.inner.state.claims.lock();
+        // A lease lost while the claim was in flight dropped every claim.
+        if matches!(*self.inner.state.lease.lock(), LeaseState::Held { lease: current, .. } if current == lease)
+        {
+            claims.held.insert(key, epoch);
+        }
+        Ok(epoch)
+    }
+
+    /// Forgets the claim of `graph` (after a release or a deletion).
+    pub(crate) fn forget(&self, graph: &str) {
+        let mut claims = self.inner.state.claims.lock();
+        claims.held.remove(graph);
+        claims.recorded.remove(graph);
+    }
+
+    /// Claims again, under the current lease, every graph whose catalog entry
+    /// still names this node at the epoch it recorded, or one less (a claim
+    /// recorded whose transaction failed). A graph catalogued under another
+    /// owner or epoch is quarantined; one the catalog no longer has is
+    /// forgotten; one whose entry cannot be read is retried at the next
+    /// join.
+    async fn reclaim(&self) {
+        let recorded: Vec<(Arc<str>, knotrel_runtime::TenantId, Epoch)> = self
+            .inner
+            .state
+            .claims
+            .lock()
+            .recorded
+            .iter()
+            .map(|(graph, (tenant, epoch))| (Arc::clone(graph), tenant.clone(), *epoch))
+            .collect();
+        for (key, tenant, epoch) in recorded {
+            let graph = knotrel_cluster::GraphId::new(&*key)
+                .expect("claims are recorded under valid graph identifiers");
+            let entry = match self.inner.link.plane.graph(graph.clone()).await {
+                Ok(Some(entry)) => entry.value,
+                Ok(None) => {
+                    self.forget(&key);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let accepted = epoch.get().checked_sub(1).map(Epoch::new);
+            if entry.owner != self.inner.node
+                || (entry.epoch != epoch && Some(entry.epoch) != accepted)
+            {
+                tracing::error!(
+                    graph = %key,
+                    owner = %entry.owner,
+                    epoch = entry.epoch.get(),
+                    recorded = epoch.get(),
+                    "the catalog names another owner or epoch; quarantining this copy"
+                );
+                self.quarantine(&tenant, &key);
+                self.forget(&key);
+                continue;
+            }
+            // A claim binds to the lease held when it is sent: if `lease`
+            // was lost meanwhile, it fails, and the next join retries.
+            if let Err(error) = self.claim(&tenant, &graph, entry.epoch).await {
+                tracing::warn!(graph = %key, %error, "claiming the graph again failed");
+            }
+        }
+    }
+
+    /// Quarantines the local copy of `graph`, if this node has one.
+    fn quarantine(&self, tenant: &knotrel_runtime::TenantId, graph: &str) {
+        let local = knotrel_runtime::GraphId::parse(graph)
+            .ok()
+            .and_then(|id| self.inner.runtime.get(tenant, &id).ok());
+        if let Some(handle) = local {
+            handle.quarantine();
+        }
+    }
+
+    /// Chooses the node a new graph is placed on ([ADR 0030] decision 1).
+    ///
+    /// The single seam of placement: today every graph is placed on the
+    /// node that receives the creation. Placement on another node, by
+    /// capacity, replaces this function (planned).
+    ///
+    /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+    pub(crate) fn placement(
+        &self,
+        _tenant: &TenantId,
+        _record: &knotrel_runtime::GraphRecord,
+    ) -> Placement {
+        Placement::Here
+    }
+
+    /// Creates `graph`'s catalog entry, in state `Loading` and naming this
+    /// node as its owner, with its creation key checked in the same
+    /// transaction ([ADR 0030] decision 1). No cluster-wide tenant quota is
+    /// applied yet (a separate cluster setting, planned):
+    /// `KNOTREL_TENANT_MAX_GRAPHS` keeps counting this node's graphs.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error; only
+    /// [`ControlPlaneError::OutcomeUnknown`] may have created the entry.
+    ///
+    /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+    pub(crate) async fn place(
+        &self,
+        tenant: TenantId,
+        graph: knotrel_cluster::GraphId,
+        record: &knotrel_runtime::GraphRecord,
+        creation: Option<knotrel_cluster::CreationRequest>,
+    ) -> Result<knotrel_cluster::CreateOutcome, ControlPlaneError> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+            });
+        self.inner
+            .link
+            .plane
+            .create_graph(knotrel_cluster::NewGraph {
+                graph,
+                tenant,
+                record: encode_record(record),
+                owner: self.inner.node.clone(),
+                creation,
+                tenant_max_graphs: None,
+                now_ms,
+            })
+            .await
+    }
+
+    /// Marks `graph` `Active` once this node holds it at `epoch`: the
+    /// owner's confirmation of a creation ([ADR 0030] decision 2). A node
+    /// whose lease deadline passed confirms nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Unavailable`] without a valid lease; otherwise
+    /// the control plane's error.
+    ///
+    /// [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
+    pub(crate) async fn activate(
+        &self,
+        graph: knotrel_cluster::GraphId,
+        epoch: Epoch,
+    ) -> Result<(), ControlPlaneError> {
+        self.valid_lease()?;
+        self.inner
+            .link
+            .plane
+            .activate_graph(graph, self.inner.node.clone(), epoch)
+            .await
+            .map(drop)
+    }
+
+    /// Whether the catalog entry `entry` names this node as the owner.
+    pub(crate) fn owns_entry(&self, entry: &CatalogEntry) -> bool {
+        entry.owner == self.inner.node
+    }
+
+    /// Reads where `graph` lives, for a request this node does not serve.
+    ///
+    /// Two linearizable reads at most: the catalog entry, then the owner's
+    /// registration when another node owns it.
+    pub(crate) async fn locate(&self, graph: &knotrel_cluster::GraphId) -> Located {
+        self.read_location(graph)
+            .await
+            .unwrap_or(Located::Unreachable)
+    }
+
+    /// The reads of [`Self::locate`]; an error means the catalog cannot be
+    /// read.
+    async fn read_location(
+        &self,
+        graph: &knotrel_cluster::GraphId,
+    ) -> Result<Located, ControlPlaneError> {
+        let plane = &self.inner.link.plane;
+        let Some(entry) = plane.graph(graph.clone()).await? else {
+            return Ok(Located::Missing);
+        };
+        let entry: CatalogEntry = entry.value;
+        let tenant = entry.tenant.clone();
+        if entry.state == CatalogState::Deleting {
+            return Ok(Located::Missing);
+        }
+        if entry.owner == self.inner.node {
+            // Owned here, yet not served: a committed move awaiting this
+            // node's claim, or no claim (lease lost, or not yet claimed).
+            let arriving = plane.migration(graph.clone()).await?.is_some_and(|record| {
+                record.value.destination == self.inner.node
+                    && matches!(record.value.state, MigrationState::Committed { .. })
+            });
+            return Ok(if arriving {
+                Located::Arriving { tenant }
+            } else {
+                Located::Unavailable { tenant }
+            });
+        }
+        Ok(match plane.node(entry.owner.clone()).await? {
+            Some(registration) => Located::Elsewhere {
+                tenant,
+                hint: OwnerHint {
+                    node: entry.owner.as_str().to_owned(),
+                    url: registration.value.client_url,
+                    epoch: entry.epoch.get().to_string(),
+                },
+            },
+            None => Located::Unavailable { tenant },
+        })
+    }
+}
+
+/// How long a client waits before retrying a graph that is moving: the
+/// cutover bound, rounded up to whole seconds (`Retry-After`).
+fn retry_after(cutover: Duration) -> axum::http::HeaderValue {
+    let secs = cutover.as_millis().div_ceil(1000).max(1);
+    axum::http::HeaderValue::from_str(&secs.to_string()).expect("digits are a valid header value")
+}
+
+/// 503 `graph_owner_unavailable`: this node cannot answer for the graph and
+/// applied nothing ([ADR 0027] decision 4).
+///
+/// [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
+pub(crate) fn owner_unavailable() -> Response {
+    error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::GraphOwnerUnavailable,
+        "this node cannot answer for the graph now and applied nothing; retry later, on this or \
+         another node"
+            .into(),
+    )
+}
+
+/// 503 `graph_moving` with `Retry-After`: the graph is moving and nothing
+/// was applied ([ADR 0027] decision 4, [ADR 0028] decision 5).
+///
+/// [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
+/// [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
+pub(crate) fn moving(cutover: Duration) -> Response {
+    let mut response = error_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::GraphMoving,
+        "the graph is moving to another node and nothing was applied; retry after Retry-After"
+            .into(),
+    );
+    response
+        .headers_mut()
+        .insert(axum::http::header::RETRY_AFTER, retry_after(cutover));
+    response
+}
+
+/// The body of a 421 `graph_not_owned` answer: the usual error body and the
+/// owner hint.
+#[derive(serde::Serialize)]
+struct NotOwnedBody {
+    result: &'static str,
+    code: ErrorCode,
+    message: &'static str,
+    owner: OwnerHint,
+}
+
+/// 421 `graph_not_owned`: another node owns the graph, named by `hint`, and
+/// nothing was applied here ([ADR 0027] decision 4).
+///
+/// [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
+pub(crate) fn not_owned(hint: OwnerHint) -> Response {
+    (
+        StatusCode::MISDIRECTED_REQUEST,
+        axum::Json(NotOwnedBody {
+            result: "error",
+            code: ErrorCode::GraphNotOwned,
+            message: "another node owns the graph and nothing was applied here; send the same \
+                      request to owner.url",
+            owner: hint,
+        }),
+    )
+        .into_response()
+}
+
+/// The answer to a request for a created graph that this node does not
+/// serve, once the catalog says where it lives: `None` when the graph is
+/// unknown in `tenant`'s scope (the caller answers 404 `graph_not_found`).
+pub(crate) fn answer(located: Located, tenant: &TenantId, cutover: Duration) -> Option<Response> {
+    let in_scope = |owner_tenant: &TenantId| owner_tenant == tenant;
+    match located {
+        Located::Missing => None,
+        Located::Unreachable => Some(owner_unavailable()),
+        Located::Elsewhere {
+            tenant: owner,
+            hint,
+        } => in_scope(&owner).then(|| not_owned(hint)),
+        Located::Arriving { tenant: owner } => in_scope(&owner).then(|| moving(cutover)),
+        Located::Unavailable { tenant: owner } => in_scope(&owner).then(owner_unavailable),
+    }
+}
+
+/// Looks up a created graph for a route that only its owner serves (data,
+/// feeder, snapshot, backup and replace routes), after the caller resolved
+/// and authorized `tenant` ([ADR 0027] decision 2).
+///
+/// Without cluster mode this is the registry lookup of 1.4: the handle, or
+/// 404 `graph_not_found`. In cluster mode a graph is served only while this
+/// node holds its claim and a valid lease; otherwise the catalog decides the
+/// answer ([`answer`]): 421 with the owner hint, 503 `graph_moving`, 503
+/// `graph_owner_unavailable`, or 404 when the graph is not in the tenant's
+/// scope. A local copy the catalog does not know is never served (503).
+///
+/// [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
+pub(crate) async fn owned_graph(
+    service: &crate::service::Service,
+    tenant: &knotrel_runtime::TenantId,
+    id: &str,
+) -> Result<knotrel_runtime::GraphHandle<GraphState>, Box<Response>> {
+    let parsed = crate::graphs::graph_id(id);
+    let local = parsed
+        .as_ref()
+        .and_then(|id| service.runtime().get(tenant, id).ok());
+    let Some(cluster) = service.cluster() else {
+        return local.ok_or_else(|| Box::new(crate::graphs::not_found()));
+    };
+    if let Some(handle) = &local
+        && cluster.serves(handle.id())
+    {
+        return Ok(handle.clone());
+    }
+    let Some(graph) = parsed.as_ref().map(cluster_graph) else {
+        return Err(Box::new(crate::graphs::not_found()));
+    };
+    match answer(
+        cluster.locate(&graph).await,
+        &cluster_tenant(tenant),
+        cluster.cutover(),
+    ) {
+        Some(response) => Err(Box::new(response)),
+        // A local copy the catalog does not know (or no longer knows in this
+        // tenant) is not served, and not hidden either.
+        None if local.is_some() => Err(Box::new(owner_unavailable())),
+        None => Err(Box::new(crate::graphs::not_found())),
+    }
+}
+
+/// The record of a graph as its catalog entry stores it: a JSON object with
+/// the record's fields (`created_at`, `revision`, and `engine`, `mode`,
+/// `persistence`, `name`, `description`, `environment` when set, and
+/// `metadata`). The control plane treats it as opaque text; any node serves
+/// the graph's resource from it.
+pub(crate) fn encode_record(record: &knotrel_runtime::GraphRecord) -> String {
+    let mut object = serde_json::Map::new();
+    object.insert("created_at".into(), record.created_at().into());
+    object.insert("revision".into(), record.revision().into());
+    for (name, value) in [
+        ("engine", record.engine()),
+        ("mode", record.mode()),
+        ("persistence", record.persistence()),
+        ("name", record.name()),
+        ("description", record.description()),
+        ("environment", record.environment()),
+    ] {
+        if let Some(value) = value {
+            object.insert(name.into(), value.into());
+        }
+    }
+    object.insert(
+        "metadata".into(),
+        serde_json::Value::Object(
+            record
+                .metadata()
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone().into()))
+                .collect(),
+        ),
+    );
+    serde_json::Value::Object(object).to_string()
+}
+
+/// The runtime's tenant as the control plane's. Both accept the same names
+/// (1 to 256 bytes without control characters), so every runtime tenant
+/// maps.
+pub(crate) fn cluster_tenant(tenant: &knotrel_runtime::TenantId) -> TenantId {
+    tenant.name().map_or_else(TenantId::local_default, |name| {
+        TenantId::named(name).expect("runtime and cluster tenant names follow the same rules")
+    })
+}
+
+/// A runtime graph identifier as the control plane's: created graphs'
+/// identifiers (`g_` and 32 hexadecimal digits) are valid in both.
+pub(crate) fn cluster_graph(id: &knotrel_runtime::GraphId) -> knotrel_cluster::GraphId {
+    knotrel_cluster::GraphId::new(id.as_str())
+        .expect("created graph identifiers are valid cluster graph identifiers")
+}
+
+/// The URL other nodes use to reach this node's internal listener: the
+/// configured `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, else the
+/// listener's address, or, when it listens on every interface, the
+/// advertised host with the listener's port, over plain HTTP (the internal
+/// network is trusted by deployment, [ADR 0029]).
+///
+/// [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
+fn internal_url(settings: &ClusterSettings) -> String {
+    if let Some(url) = settings.internal_advertise_url() {
+        return url.to_owned();
+    }
+    let listen = settings.internal_listen();
+    if !listen.ip().is_unspecified() {
+        return format!("http://{listen}");
+    }
+    let origin = settings.advertise_url();
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    let host = match authority.strip_prefix('[') {
+        Some(bracketed) => bracketed
+            .split_once(']')
+            .map_or(authority, |(host, _)| host),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    match host.parse::<IpAddr>() {
+        Ok(ip) => format!("http://{}", SocketAddr::new(ip, listen.port())),
+        Err(_) => format!("http://{host}:{}", listen.port()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(advertise: &str, listen: &str) -> ClusterSettings {
+        ClusterSettings::new("n1", advertise, listen.parse().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_internal_url_reaches_the_internal_listener() {
+        assert_eq!(
+            internal_url(&settings("https://n1.example:8080", "10.0.0.1:7000")),
+            "http://10.0.0.1:7000"
+        );
+        assert_eq!(
+            internal_url(&settings("https://n1.example:8080", "0.0.0.0:7000")),
+            "http://n1.example:7000"
+        );
+        assert_eq!(
+            internal_url(&settings("https://10.0.0.2", "0.0.0.0:7000")),
+            "http://10.0.0.2:7000"
+        );
+        assert_eq!(
+            internal_url(&settings("https://[fd00::2]:8080", "[::]:7000")),
+            "http://[fd00::2]:7000"
+        );
+        let explicit = settings("https://n1.example:8080", "0.0.0.0:7000")
+            .with_internal_advertise_url("https://n1.internal:7443")
+            .unwrap();
+        assert_eq!(internal_url(&explicit), "https://n1.internal:7443");
+    }
+
+    #[test]
+    fn tenants_map_to_the_control_planes() {
+        assert!(cluster_tenant(&knotrel_runtime::TenantId::local_default()).is_local_default());
+        let named = knotrel_runtime::TenantId::new("acme").unwrap();
+        assert_eq!(cluster_tenant(&named).name(), Some("acme"));
+    }
+}
+
+/// In-process nodes on one in-memory control plane.
+#[cfg(test)]
+mod node_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{HeaderMap, Request};
+    use knotrel_cluster::{
+        ClusterNodeId, CutoverPosition, Fault, MemoryClient, MemoryControlPlane, NewMigration,
+        TransferToken,
+    };
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::service::Service;
+    use crate::{Lifecycle, ServerConfig};
+
+    /// A lease clock that jumps an hour ahead at its `n`-th reading after
+    /// [`TripClock::arm`], so a test can let the lease deadline pass at any
+    /// point of a request. It never goes backwards.
+    #[derive(Debug)]
+    struct TripClock {
+        calls: AtomicU64,
+        trip_at: AtomicU64,
+        hours: AtomicU64,
+    }
+
+    impl TripClock {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicU64::new(0),
+                trip_at: AtomicU64::new(u64::MAX),
+                hours: AtomicU64::new(0),
+            })
+        }
+
+        fn arm(&self, n: u64) {
+            self.calls.store(0, SeqCst);
+            self.trip_at.store(n, SeqCst);
+        }
+
+        /// Disarms the clock; whether it jumped since [`Self::arm`].
+        fn disarm(&self) -> bool {
+            self.trip_at.swap(u64::MAX, SeqCst) == u64::MAX
+        }
+    }
+
+    impl LeaseClock for TripClock {
+        fn now(&self) -> Instant {
+            let call = self.calls.fetch_add(1, SeqCst);
+            if call >= self.trip_at.load(SeqCst) {
+                self.trip_at.store(u64::MAX, SeqCst);
+                self.hours.fetch_add(1, SeqCst);
+            }
+            Instant::now() + Duration::from_secs(3600 * self.hours.load(SeqCst))
+        }
+    }
+
+    struct Node {
+        service: Service,
+        app: axum::Router,
+        client: MemoryClient,
+        clock: Arc<TripClock>,
+        dir: std::path::PathBuf,
+    }
+
+    impl Drop for Node {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Node {
+        fn cluster(&self) -> &ClusterNode {
+            self.service.cluster().unwrap()
+        }
+    }
+
+    /// How a test node is built.
+    struct Build<'a> {
+        name: &'a str,
+        test: &'a str,
+        timing: Option<LeaseTiming>,
+        configure: fn(ServerConfig) -> ServerConfig,
+    }
+
+    fn build<'a>(name: &'a str, test: &'a str) -> Build<'a> {
+        Build {
+            name,
+            test,
+            timing: None,
+            configure: |config| config,
+        }
+    }
+
+    impl Build<'_> {
+        /// The node, without a lease (its background task, if any, joins).
+        fn service(self, plane: &MemoryControlPlane) -> Node {
+            let dir = std::env::temp_dir().join(format!(
+                "knotrel-cluster-{}-{}-{}",
+                self.test,
+                self.name,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let client = plane.connect();
+            let clock = TripClock::new();
+            let mut settings = ClusterSettings::new(
+                self.name,
+                &format!("https://{}.example:8080", self.name),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .unwrap()
+            .with_control_plane_for_test(
+                Arc::new(client.clone()),
+                Arc::clone(&clock) as Arc<dyn LeaseClock>,
+                self.timing.is_some(),
+            );
+            if let Some(timing) = self.timing {
+                settings = settings.with_lease_timing_for_test(timing);
+            }
+            let config = (self.configure)(ServerConfig::default())
+                .with_storage_format_upgrade(true)
+                .with_data_dir(&dir)
+                .unwrap()
+                .with_cluster(settings)
+                .unwrap();
+            let lifecycle = Lifecycle::ready();
+            let service = Service::with_config(
+                crate::empty_graph(&config),
+                config.max_pending_jobs(),
+                lifecycle.clone(),
+                &config,
+            );
+            let app = crate::build_router_from_service(service.clone(), config, lifecycle);
+            Node {
+                service,
+                app,
+                client,
+                clock,
+                dir,
+            }
+        }
+
+        /// The node, joined.
+        async fn join(self, plane: &MemoryControlPlane) -> Node {
+            let node = self.service(plane);
+            node.cluster().join().await.unwrap();
+            node
+        }
+    }
+
+    async fn node(plane: &MemoryControlPlane, name: &str, test: &str) -> Node {
+        build(name, test).join(plane).await
+    }
+
+    /// Logs every event to nowhere for the current thread, so the fields of
+    /// log statements are evaluated.
+    fn quiet_logs() -> tracing::subscriber::DefaultGuard {
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .with_max_level(tracing::Level::TRACE)
+                .finish(),
+        )
+    }
+
+    async fn parts(response: Response) -> (StatusCode, HeaderMap, Value) {
+        let (status, headers) = (response.status(), response.headers().clone());
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, headers, value)
+    }
+
+    async fn send(
+        node: &Node,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> (StatusCode, HeaderMap, Value) {
+        let mut request = Request::builder().method(method).uri(path);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let body = match body {
+            Some(body) => {
+                request = request.header("content-type", "application/json");
+                Body::from(body.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = node
+            .app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        parts(response).await
+    }
+
+    async fn create(node: &Node, body: Value) -> String {
+        let (status, _, body) = send(node, "POST", "/v1/graphs", &[], Some(body)).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        body["id"].as_str().unwrap().to_owned()
+    }
+
+    fn graph(id: &str) -> knotrel_cluster::GraphId {
+        knotrel_cluster::GraphId::new(id).unwrap()
+    }
+
+    fn node_id(name: &str) -> ClusterNodeId {
+        ClusterNodeId::new(name).unwrap()
+    }
+
+    /// The graphs a node has locally, without the default graph.
+    fn local_graphs(node: &Node) -> usize {
+        node.service
+            .runtime()
+            .list(&knotrel_runtime::TenantId::local_default())
+            .into_iter()
+            .filter(|id| id.as_str() != "default")
+            .count()
+    }
+
+    /// Marks `id` deleting and removes its catalog entry, as `by`.
+    async fn uncatalog(plane: &MemoryControlPlane, id: &str, by: &str) {
+        let client = plane.connect();
+        let entry = client.graph(graph(id)).await.unwrap().unwrap();
+        let entry = client
+            .mark_deleting(graph(id), entry.revision)
+            .await
+            .unwrap();
+        client
+            .remove_graph(graph(id), entry.revision, node_id(by))
+            .await
+            .unwrap();
+    }
+
+    fn link() -> Value {
+        json!({"op": "link", "source": "1", "target": "2"})
+    }
+
+    /// Repeats a request with the node's clock jumping past the lease
+    /// deadline at each of the request's clock readings in turn, until the
+    /// request reads the clock no more than that. Every answer is a success
+    /// or a no-effect (or unconfirmed) 503; the node renews after each jump.
+    /// Returns the error codes seen.
+    macro_rules! each_trip {
+        ($node:expr, $setup:block, $request:expr) => {{
+            let mut codes = std::collections::BTreeSet::new();
+            for n in 0..64 {
+                $setup;
+                $node.clock.arm(n);
+                let (status, _, body): (StatusCode, HeaderMap, Value) = $request;
+                let tripped = $node.clock.disarm();
+                if !tripped {
+                    assert!(status.is_success(), "{status} {body}");
+                    break;
+                }
+                if !status.is_success() {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+                    let code = body["code"].as_str().unwrap().to_owned();
+                    assert!(
+                        [
+                            "graph_owner_unavailable",
+                            "commit_unconfirmed",
+                            "unavailable"
+                        ]
+                        .contains(&code.as_str()),
+                        "{body}"
+                    );
+                    codes.insert(code);
+                }
+                $node.cluster().renew().await.unwrap();
+                assert!(n < 63, "the request kept reading the clock");
+            }
+            codes
+        }};
+    }
+
+    #[tokio::test]
+    async fn links_nodes_and_answers_describe_themselves() {
+        let plane = MemoryControlPlane::new();
+        let settings = |plane: &MemoryControlPlane| {
+            ClusterSettings::new("n1", "https://n1.example", "127.0.0.1:0".parse().unwrap())
+                .unwrap()
+                .with_control_plane_for_test(
+                    Arc::new(plane.connect()),
+                    Arc::new(SystemClock),
+                    false,
+                )
+        };
+        let first = settings(&plane);
+        assert_eq!(first.clone(), first);
+        assert_ne!(first, settings(&plane));
+        assert!(format!("{first:?}").contains("ControlPlaneLink"));
+        let n1 = node(&plane, "n1", "describe").await;
+        assert!(format!("{:?}", n1.cluster()).contains("n1"));
+
+        for (refusal, code) in [
+            (
+                crate::service::ClusterRefusal::OwnerUnavailable,
+                "graph_owner_unavailable",
+            ),
+            (
+                crate::service::ClusterRefusal::CommitUnconfirmed,
+                "commit_unconfirmed",
+            ),
+        ] {
+            let (status, _, body) = parts(crate::api::cluster_refusal(refusal)).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body["code"], code);
+        }
+
+        let tenant = TenantId::named("t1").unwrap();
+        let other = TenantId::named("t2").unwrap();
+        let hint = OwnerHint {
+            node: "n2".into(),
+            url: "https://n2.example".into(),
+            epoch: "3".into(),
+        };
+        let cutover = Duration::from_millis(1500);
+        assert!(answer(Located::Missing, &tenant, cutover).is_none());
+        let (status, _, body) =
+            parts(answer(Located::Unreachable, &tenant, cutover).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "graph_owner_unavailable");
+        let elsewhere = Located::Elsewhere {
+            tenant: tenant.clone(),
+            hint,
+        };
+        assert!(answer(elsewhere.clone(), &other, cutover).is_none());
+        let (status, _, body) = parts(answer(elsewhere, &tenant, cutover).unwrap()).await;
+        assert_eq!(status, StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(body["owner"]["epoch"], "3");
+        let arriving = Located::Arriving {
+            tenant: tenant.clone(),
+        };
+        assert!(answer(arriving.clone(), &other, cutover).is_none());
+        let (status, headers, body) = parts(answer(arriving, &tenant, cutover).unwrap()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["code"], "graph_moving");
+        assert_eq!(headers["retry-after"], "2");
+        let unavailable = Located::Unavailable {
+            tenant: tenant.clone(),
+        };
+        assert!(answer(unavailable.clone(), &other, cutover).is_none());
+        let (_, _, body) = parts(answer(unavailable, &tenant, cutover).unwrap()).await;
+        assert_eq!(body["code"], "graph_owner_unavailable");
+        assert_eq!(retry_after(Duration::ZERO), "1");
+    }
+
+    #[test]
+    fn a_node_built_outside_a_runtime_starts_no_maintenance() {
+        let plane = MemoryControlPlane::new();
+        let mut node = build("n1", "outside");
+        node.timing = Some(LeaseTiming::standard());
+        let node = node.service(&plane);
+        assert!(node.cluster().lease().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_background_task_joins_renews_and_ends_with_the_node() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let mut node = build("n1", "background");
+        node.timing = Some(LeaseTiming {
+            renew_every: Duration::from_millis(15),
+            ..LeaseTiming::standard()
+        });
+        let node = node.service(&plane);
+        // The first attempt fails: the task retries sooner.
+        node.client.set_reachable(false);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!node.cluster().has_valid_lease());
+        node.client.set_reachable(true);
+        for _ in 0..400 {
+            if node.cluster().has_valid_lease() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (lease, first) = node.cluster().lease().unwrap();
+        // Renewals move the deadline forward under the same lease.
+        for _ in 0..400 {
+            if node.cluster().lease().unwrap().1 > first {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let (renewed, later) = node.cluster().lease().unwrap();
+        assert_eq!(renewed, lease);
+        assert!(later > first);
+        let client = node.client.clone();
+        drop(node);
+        // With the node gone, the task stops renewing: the lease expires.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        plane.advance(Duration::from_secs(11));
+        assert!(client.keep_alive(lease).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn membership_steps_without_a_lease_change_nothing() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = build("n1", "membership").service(&plane);
+        let cluster = n1.cluster();
+        cluster.renew().await.unwrap();
+        assert!(cluster.lease().is_none());
+        let tenant = knotrel_runtime::TenantId::local_default();
+        let id = graph("g_0123456789abcdef0123456789abcdef");
+        assert!(cluster.claim(&tenant, &id, Epoch::ZERO).await.is_err());
+        assert!(cluster.activate(id, Epoch::new(1)).await.is_err());
+
+        cluster.maintain().await.unwrap();
+        assert!(cluster.has_valid_lease());
+        let (lease, _) = cluster.lease().unwrap();
+        // Joining again, or losing another lease, keeps the lease.
+        cluster.join().await.unwrap();
+        cluster.lose_lease(LeaseId::new(lease.get() + 1));
+        assert_eq!(cluster.lease().unwrap().0, lease);
+        // Quarantining a graph this node has no copy of does nothing.
+        cluster.quarantine(&tenant, "g_0123456789abcdef0123456789abcdef");
+        cluster.maintain().await.unwrap();
+        n1.client.inject(Fault::Unavailable);
+        assert!(cluster.renew().await.is_err());
+        assert!(cluster.has_valid_lease());
+
+        // A second node with the same identifier cannot register.
+        let twin = build("n1", "membership-twin").service(&plane);
+        assert!(twin.cluster().join().await.is_err());
+        assert!(twin.cluster().lease().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_rejoined_node_claims_its_graphs_again_or_quarantines_them() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "rejoin").await;
+        let n2 = node(&plane, "n2", "rejoin").await;
+        let kept = create(&n1, json!({})).await;
+        let removed = create(&n1, json!({})).await;
+        let adopted = create(&n1, json!({})).await;
+
+        plane.advance(Duration::from_secs(11));
+        for node in [&n1, &n2] {
+            node.cluster().renew().await.unwrap();
+        }
+        n2.cluster().join().await.unwrap();
+        uncatalog(&plane, &removed, "n2").await;
+        plane
+            .connect()
+            .adopt(
+                ClaimRequest {
+                    graph: graph(&adopted),
+                    node: node_id("n2"),
+                    lease: n2.cluster().lease().unwrap().0,
+                    expected_epoch: Epoch::new(1),
+                },
+                node_id("n1"),
+            )
+            .await
+            .unwrap();
+        n1.cluster().join().await.unwrap();
+
+        let ops = |id: &str| format!("/v1/graphs/{id}/operations");
+        let (status, _, body) = send(&n1, "POST", &ops(&kept), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entry = plane.connect().graph(graph(&kept)).await.unwrap().unwrap();
+        assert_eq!(entry.value.epoch.get(), 2);
+        // A local copy the catalog no longer knows is not served.
+        let (status, _, body) = send(&n1, "POST", &ops(&removed), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "graph_owner_unavailable");
+        // The adopted graph is n2's now; n1's copy is quarantined.
+        let (status, _, body) = send(&n1, "POST", &ops(&adopted), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{body}");
+        assert_eq!(body["owner"]["node"], "n2");
+
+        // An unreadable catalog, then a claim refused for a passed
+        // deadline, keep the claim held.
+        n1.client.inject(Fault::Unavailable);
+        n1.cluster().reclaim().await;
+        n1.clock.arm(0);
+        n1.cluster().reclaim().await;
+        assert!(n1.clock.disarm());
+        n1.cluster().renew().await.unwrap();
+        let (status, _, body) = send(&n1, "POST", &ops(&kept), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    #[tokio::test]
+    async fn requests_for_graphs_not_served_here_are_answered_from_the_catalog() {
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "locate").await;
+        let n2 = node(&plane, "n2", "locate").await;
+        let ops = |id: &str| format!("/v1/graphs/{id}/operations");
+
+        let (status, _, body) = send(&n2, "POST", &ops("nope"), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // A graph being deleted is not found elsewhere.
+        let deleting = create(&n1, json!({"metadata": {"team": "a"}})).await;
+        let client = plane.connect();
+        let entry = client.graph(graph(&deleting)).await.unwrap().unwrap();
+        assert!(entry.value.record.contains("\"team\":\"a\""));
+        client
+            .mark_deleting(graph(&deleting), entry.revision)
+            .await
+            .unwrap();
+        let (status, _, body) = send(&n2, "POST", &ops(&deleting), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // Without the catalog nothing is revealed.
+        let moved = create(&n1, json!({})).await;
+        n2.client.set_reachable(false);
+        let (status, _, body) = send(&n2, "POST", &ops(&moved), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "graph_owner_unavailable");
+        n2.client.set_reachable(true);
+
+        // A committed move to n2 that n2 has not claimed yet.
+        let record = client
+            .begin_migration(NewMigration {
+                graph: graph(&moved),
+                source: node_id("n1"),
+                destination: node_id("n2"),
+                token: TransferToken::generate().unwrap(),
+            })
+            .await
+            .unwrap();
+        let record = client
+            .enter_cutover(graph(&moved), record.revision, CutoverPosition(0))
+            .await
+            .unwrap();
+        client
+            .commit_migration(graph(&moved), record.revision)
+            .await
+            .unwrap();
+        let (status, headers, body) = send(&n2, "POST", &ops(&moved), &[], Some(link())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "graph_moving");
+        assert_eq!(headers["retry-after"], "5");
+    }
+
+    #[tokio::test]
+    async fn a_failed_creation_answers_without_a_graph() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "failures").await;
+
+        // The catalog is not reached: nothing was applied.
+        n1.client.inject(Fault::Unavailable);
+        let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "graph_owner_unavailable");
+        // The answer is lost: the entry may exist.
+        n1.client.inject(Fault::LostAnswer);
+        let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "unavailable");
+        assert_eq!(local_graphs(&n1), 0);
+
+        // A retry after the graph was deleted is not found.
+        let key = [("idempotency-key", "create-deleted")];
+        let (status, _, body) = send(&n1, "POST", "/v1/graphs", &key, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        uncatalog(&plane, body["id"].as_str().unwrap(), "n1").await;
+        let (status, _, body) = send(&n1, "POST", "/v1/graphs", &key, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // The lease deadline passes at each step of a creation.
+        for request in [json!({}), json!({"mode": "durable"})] {
+            each_trip!(
+                n1,
+                {},
+                send(&n1, "POST", "/v1/graphs", &[], Some(request.clone())).await
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn local_limits_refuse_a_cluster_creation() {
+        let plane = MemoryControlPlane::new();
+        let mut quota = build("n1", "quota");
+        quota.configure = |config| config.with_tenant_quotas(1, 64, 4).unwrap();
+        let quota = quota.join(&plane).await;
+        let mut budget = build("n2", "budget");
+        budget.configure = |config| config.with_memory_budget(1).unwrap();
+        let budget = budget.join(&plane).await;
+        let mut room = build("n3", "room");
+        room.configure = |config| config.with_max_graphs(1).unwrap();
+        let room = room.join(&plane).await;
+
+        create(&quota, json!({})).await;
+        let (status, _, body) = send(&quota, "POST", "/v1/graphs", &[], Some(json!({}))).await;
+        assert_ne!(status, StatusCode::CREATED, "{body}");
+        let (status, _, body) = send(&budget, "POST", "/v1/graphs", &[], Some(json!({}))).await;
+        assert_ne!(status, StatusCode::CREATED, "{body}");
+        create(&room, json!({"mode": "durable"})).await;
+        let (status, _, body) = send(
+            &room,
+            "POST",
+            "/v1/graphs",
+            &[],
+            Some(json!({"mode": "durable"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "graph_quota_exceeded");
+    }
+
+    #[tokio::test]
+    async fn a_deadline_passing_during_a_request_has_no_confirmed_effect() {
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "fenced").await;
+        let memory = create(&n1, json!({})).await;
+        let durable = create(&n1, json!({"mode": "durable"})).await;
+        let ops = format!("/v1/graphs/{memory}/operations");
+        let query = json!({"op": "connected", "source": "1", "target": "2"});
+
+        let mut codes = each_trip!(n1, {}, send(&n1, "POST", &ops, &[], Some(link())).await);
+        codes.extend(each_trip!(
+            n1,
+            {},
+            send(&n1, "POST", &ops, &[], Some(query.clone())).await
+        ));
+        let path = format!("/v1/graphs/{memory}/stats");
+        codes.extend(each_trip!(n1, {}, send(&n1, "GET", &path, &[], None).await));
+        let path = format!("/v1/graphs/{durable}/operations");
+        let mut key = 0;
+        codes.extend(each_trip!(
+            n1,
+            {
+                key += 1;
+            },
+            send(
+                &n1,
+                "POST",
+                &path,
+                &[("idempotency-key", &format!("key-{key}"))],
+                Some(link())
+            )
+            .await
+        ));
+        assert!(codes.contains("graph_owner_unavailable"), "{codes:?}");
+        assert!(codes.contains("commit_unconfirmed"), "{codes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_deadline_passing_during_a_feed_has_no_confirmed_effect() {
+        let plane = MemoryControlPlane::new();
+        let mut n1 = build("n1", "feeder");
+        n1.configure = |config| config.with_mode(crate::ServerMode::SourceManaged);
+        let n1 = n1.join(&plane).await;
+        let (_, headers, _) = send(&n1, "GET", "/v1/stats", &[], None).await;
+        let instance = headers["x-knotrel-instance-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let feeder = |id: &str, route: &str, body: Value| {
+            let path = format!("/v1/graphs/{id}/feeder/{route}");
+            let mut body = body;
+            body["instance_id"] = json!(instance);
+            if route != "session" {
+                body["graph_id"] = json!(id);
+            }
+            body["feeder_session_id"] = json!("feeder-1");
+            body["feeder_epoch"] = json!(1);
+            (path, body)
+        };
+        let session = json!({"lease_duration_ms": 30_000});
+        let import = json!({"mode": "create_only", "source_id": "source-1",
+                            "source_epoch": "epoch-1", "source_position": "pos-10",
+                            "nodes": ["1", "2", "3"], "edges": [{"source": "1", "target": "2"}]});
+        let events = json!({"generation": 1, "source_id": "source-1", "source_epoch": "epoch-1",
+                            "events": [{"event_id": "e-1", "delivery_sequence": 1,
+                                        "prev_delivery_sequence": 0, "source_position": "pos-11",
+                                        "prev_source_position": "pos-10", "op": "link",
+                                        "source": "2", "target": "3"}]});
+        let header = [("x-knotrel-instance-id", instance.as_str())];
+        let mut id: String;
+        let mut codes = each_trip!(
+            n1,
+            {
+                id = create(&n1, json!({"mode": "source_managed"})).await;
+                let (path, body) = feeder(&id, "session", session.clone());
+                let (status, _, body) = send(&n1, "POST", &path, &header, Some(body)).await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            },
+            {
+                let (path, body) = feeder(&id, "import", import.clone());
+                send(&n1, "POST", &path, &header, Some(body)).await
+            }
+        );
+        codes.extend(each_trip!(
+            n1,
+            {
+                id = create(&n1, json!({"mode": "source_managed"})).await;
+                for (route, body) in [("session", &session), ("import", &import)] {
+                    let (path, body) = feeder(&id, route, body.clone());
+                    let (status, _, body) = send(&n1, "POST", &path, &header, Some(body)).await;
+                    assert!(status.is_success(), "{body}");
+                }
+            },
+            {
+                let (path, body) = feeder(&id, "events", events.clone());
+                send(&n1, "POST", &path, &header, Some(body)).await
+            }
+        ));
+        assert!(codes.contains("graph_owner_unavailable"), "{codes:?}");
+        assert!(codes.contains("commit_unconfirmed"), "{codes:?}");
+    }
+    #[tokio::test]
+    async fn a_graph_is_created_on_its_node_and_found_from_the_others() {
+        let plane = knotrel_cluster::MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "create").await;
+        let n2 = node(&plane, "n2", "create").await;
+
+        // An in-memory graph and a catalogued (durable) one.
+        for request in [
+            serde_json::json!({}),
+            serde_json::json!({"mode": "durable"}),
+        ] {
+            let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(request)).await;
+            assert_eq!(status, StatusCode::CREATED, "{body}");
+            let id = body["id"].as_str().unwrap().to_owned();
+            let entry = plane
+                .connect()
+                .graph(knotrel_cluster::GraphId::new(&id).unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .value;
+            assert_eq!(entry.owner.as_str(), "n1");
+            assert_eq!(entry.epoch.get(), 1);
+            assert_eq!(entry.state, CatalogState::Active);
+
+            let path = format!("/v1/graphs/{id}/operations");
+            let (status, _, body) = send(&n1, "POST", &path, &[], Some(link())).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+
+            let (status, _, body) = send(&n2, "POST", &path, &[], Some(link())).await;
+            assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{body}");
+            assert_eq!(body["code"], "graph_not_owned");
+            assert_eq!(
+                body["owner"],
+                serde_json::json!({"node": "n1", "url": "https://n1.example:8080", "epoch": "1"})
+            );
+            // Nothing was applied on n2, which has no copy of the graph.
+            let local = knotrel_runtime::GraphId::parse(&id).unwrap();
+            let tenant = knotrel_runtime::TenantId::local_default();
+            assert!(n2.service.runtime().get(&tenant, &local).is_err());
+        }
+
+        // An unknown graph is not found anywhere.
+        let (status, _, body) = send(
+            &n2,
+            "POST",
+            "/v1/graphs/g_0123456789abcdef0123456789abcdef/operations",
+            &[],
+            Some(link()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "graph_not_found");
+    }
+
+    #[tokio::test]
+    async fn a_creation_key_is_decided_cluster_wide() {
+        let plane = knotrel_cluster::MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "key").await;
+        let n2 = node(&plane, "n2", "key").await;
+        let key = [("idempotency-key", "create-1")];
+        let body = Some(serde_json::json!({"name": "orders"}));
+
+        let (status, _, first) = send(&n1, "POST", "/v1/graphs", &key, body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let (status, _, again) = send(&n1, "POST", "/v1/graphs", &key, body.clone()).await;
+        assert_eq!(status, StatusCode::CREATED, "{again}");
+        assert_eq!(again["id"], first["id"]);
+        let created: Vec<_> = n1
+            .service
+            .runtime()
+            .list(&knotrel_runtime::TenantId::local_default())
+            .into_iter()
+            .filter(|id| id.as_str() != "default")
+            .collect();
+        assert_eq!(created.len(), 1, "{created:?}");
+
+        // Elsewhere the retry is sent to the owner, and creates nothing.
+        let (status, _, elsewhere) = send(&n2, "POST", "/v1/graphs", &key, body).await;
+        assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{elsewhere}");
+        assert_eq!(elsewhere["owner"]["node"], "n1");
+        let (status, _, reused) = send(
+            &n2,
+            "POST",
+            "/v1/graphs",
+            &key,
+            Some(serde_json::json!({"name": "other"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{reused}");
+        assert_eq!(reused["code"], "idempotency_key_reused");
+    }
+
+    #[tokio::test]
+    async fn a_lost_lease_stops_serving_with_no_effect() {
+        let plane = knotrel_cluster::MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "lease").await;
+        let n2 = node(&plane, "n2", "lease").await;
+        let (_, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(serde_json::json!({}))).await;
+        let id = body["id"].as_str().unwrap().to_owned();
+        let path = format!("/v1/graphs/{id}/operations");
+
+        // The control plane expires n1's lease; n1 learns it on renewal.
+        plane.advance(Duration::from_secs(11));
+        for node in [&n1, &n2] {
+            node.service.cluster().unwrap().renew().await.unwrap();
+            assert!(!node.service.cluster().unwrap().has_valid_lease());
+        }
+        // n2 joins again; n1 stays out, so its graph has no live owner.
+        n2.service.cluster().unwrap().join().await.unwrap();
+
+        for node in [&n1, &n2] {
+            let (status, _, body) = send(node, "POST", &path, &[], Some(link())).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["code"], "graph_owner_unavailable");
+        }
+        let (status, _, body) =
+            send(&n1, "POST", "/v1/graphs", &[], Some(serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "graph_owner_unavailable");
+    }
+}

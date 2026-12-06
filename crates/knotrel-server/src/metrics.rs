@@ -519,8 +519,8 @@ impl FeederRejection {
     /// the request-rejection counter); mode and request-identity refusals,
     /// which the HTTP adapter checks first and which some service entry
     /// points (`Service::register_session`, `Service::heartbeat`,
-    /// `Service::import`) also return; import-only errors; and malformed
-    /// input.
+    /// `Service::import`) also return; import-only errors; cluster-mode
+    /// ownership refusals; and malformed input.
     pub(crate) fn of(error: &FeederError) -> Option<Self> {
         Some(match error {
             FeederError::SessionRequired => Self::SessionRequired,
@@ -544,6 +544,7 @@ impl FeederRejection {
             FeederError::BarrierNotReached { .. } => Self::BarrierNotReached,
             FeederError::SupersededBarrier { .. } => Self::SupersededBarrier,
             FeederError::ImportInProgress
+            | FeederError::Cluster(_)
             | FeederError::LaneBusy(_)
             | FeederError::Unavailable
             | FeederError::Loading
