@@ -1832,7 +1832,7 @@ async fn cluster_list(
 const CATALOG_ATTEMPTS: usize = 3;
 
 /// The answer to a failed catalog transaction of a resource route.
-fn catalog_failure(error: &knotrel_cluster::ControlPlaneError, what: &str) -> Response {
+pub(crate) fn catalog_failure(error: &knotrel_cluster::ControlPlaneError, what: &str) -> Response {
     use knotrel_cluster::{Conflict, ControlPlaneError};
     match error {
         ControlPlaneError::Conflict(Conflict::GraphNotFound | Conflict::GraphState { .. }) => {
@@ -1971,9 +1971,9 @@ pub(crate) async fn complete_cluster_deletion(
     graphs: &Graphs,
     entry: &knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>,
 ) {
-    let Some(cluster) = service.cluster() else {
-        return;
-    };
+    let cluster = service
+        .cluster()
+        .expect("only a node in cluster mode completes catalog deletions");
     let id = entry.value.graph.as_str();
     let tenant = crate::cluster::runtime_tenant(&entry.value.tenant);
     if let Ok(local) = GraphId::parse(id)

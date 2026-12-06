@@ -104,8 +104,8 @@ pub(crate) struct ControlPlaneLink {
     pub(crate) plane: Arc<dyn ControlPlane>,
     pub(crate) clock: Arc<dyn LeaseClock>,
     pub(crate) timing: LeaseTiming,
-    /// Whether the background task renews the lease; tests that drive the
-    /// lease by hand turn it off.
+    /// Whether background tasks run (lease renewal, completion of marked
+    /// deletions); tests that drive them by hand turn them off.
     pub(crate) background: bool,
 }
 
@@ -773,10 +773,11 @@ impl ClusterNode {
 
     /// Starts the task that completes the deletions other nodes mark on
     /// this node's graphs ([ADR 0027] decision 6), when built inside a
-    /// Tokio runtime. It watches the catalog from the current revision; on
-    /// start and after each broken watch it first checks the entries of the
-    /// graphs this node holds, so a marking made meanwhile is not missed.
-    /// It holds the service weakly and ends with it.
+    /// Tokio runtime and its link runs background tasks. Each round
+    /// ([`deletion_round`]) watches the catalog from the current revision;
+    /// it first checks the entries of the graphs this node holds, so a
+    /// marking made before the watch is not missed. The task holds the
+    /// service weakly and ends with it.
     ///
     /// [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
     pub(crate) fn start_deletions(
@@ -784,67 +785,24 @@ impl ClusterNode {
         service: crate::service::WeakService,
         graphs: Arc<crate::graphs::Graphs>,
     ) {
+        if !self.inner.link.background {
+            return;
+        }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let plane = Arc::clone(&self.inner.link.plane);
-        let node = self.inner.node.clone();
-        let state = Arc::downgrade(&self.inner.state);
+        let watch = DeletionWatch {
+            plane: Arc::clone(&self.inner.link.plane),
+            node: self.inner.node.clone(),
+            state: Arc::downgrade(&self.inner.state),
+            service,
+            graphs,
+        };
         handle.spawn(async move {
-            loop {
-                let Ok(revision) = plane.current_revision().await else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                };
-                // The graphs held now: a marking made before the watch
-                // starts is found here.
-                let Some(held) = state.upgrade().map(|state| state.held()) else {
-                    return;
-                };
-                for graph in held {
-                    let Ok(graph) = knotrel_cluster::GraphId::new(&*graph) else {
-                        continue;
-                    };
-                    if let Ok(Some(entry)) = plane.graph(graph).await
-                        && entry.value.state == CatalogState::Deleting
-                        && entry.value.owner == node
-                        && !complete(&service, &graphs, &entry).await
-                    {
-                        return;
-                    }
-                }
-                let Ok(mut watcher) = plane
-                    .watch(knotrel_cluster::WatchScope::Catalog, revision)
-                    .await
-                else {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                };
-                while let Ok(event) = watcher.next().await {
-                    if let knotrel_cluster::Change::Graph(entry) = event.change
-                        && entry.value.state == CatalogState::Deleting
-                        && entry.value.owner == node
-                        && !complete(&service, &graphs, &entry).await
-                    {
-                        return;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+            while let Some(pause) = deletion_round(&watch).await {
+                tokio::time::sleep(pause).await;
             }
         });
-
-        /// Completes one marked deletion; `false` once the service is gone.
-        async fn complete(
-            service: &crate::service::WeakService,
-            graphs: &crate::graphs::Graphs,
-            entry: &knotrel_cluster::Versioned<CatalogEntry>,
-        ) -> bool {
-            let Some(service) = service.upgrade() else {
-                return false;
-            };
-            crate::graphs::complete_cluster_deletion(&service, graphs, entry).await;
-            true
-        }
     }
 
     /// Whether the catalog entry `entry` names this node as the owner.
@@ -902,6 +860,78 @@ impl ClusterNode {
             None => Located::Unavailable { tenant },
         })
     }
+}
+
+/// What the deletion task of [`ClusterNode::start_deletions`] works with.
+pub(crate) struct DeletionWatch {
+    plane: Arc<dyn ControlPlane>,
+    node: ClusterNodeId,
+    /// The node's claims, held weakly: the task ends with the node.
+    state: std::sync::Weak<Ownerships>,
+    service: crate::service::WeakService,
+    graphs: Arc<crate::graphs::Graphs>,
+}
+
+/// One round of the deletion task: `None` once the node or the service is
+/// gone, else the pause before the next round (longer after a control
+/// plane error).
+async fn deletion_round(watch: &DeletionWatch) -> Option<Duration> {
+    match follow_deletions(watch).await {
+        Ok(live) => live.then_some(Duration::from_millis(200)),
+        Err(_) => Some(Duration::from_secs(1)),
+    }
+}
+
+/// Completes the deletions marked on this node's graphs: those already
+/// marked, then those the catalog watch reports, until the watch breaks
+/// (`Ok(true)`) or the node or service is gone (`Ok(false)`).
+///
+/// # Errors
+///
+/// The control plane's error before the watch starts.
+async fn follow_deletions(watch: &DeletionWatch) -> Result<bool, ControlPlaneError> {
+    let marked_here = |entry: &knotrel_cluster::Versioned<CatalogEntry>| {
+        entry.value.state == CatalogState::Deleting && entry.value.owner == watch.node
+    };
+    let revision = watch.plane.current_revision().await?;
+    let Some(held) = watch.state.upgrade().map(|state| state.held()) else {
+        return Ok(false);
+    };
+    for graph in held {
+        let graph = knotrel_cluster::GraphId::new(&*graph)
+            .expect("claims are held under valid graph identifiers");
+        if let Some(entry) = watch.plane.graph(graph).await?
+            && marked_here(&entry)
+            && !complete_deletion(watch, &entry).await
+        {
+            return Ok(false);
+        }
+    }
+    let mut watcher = watch
+        .plane
+        .watch(knotrel_cluster::WatchScope::Catalog, revision)
+        .await?;
+    while let Ok(event) = watcher.next().await {
+        if let knotrel_cluster::Change::Graph(entry) = event.change
+            && marked_here(&entry)
+            && !complete_deletion(watch, &entry).await
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Completes one marked deletion; `false` once the service is gone.
+async fn complete_deletion(
+    watch: &DeletionWatch,
+    entry: &knotrel_cluster::Versioned<CatalogEntry>,
+) -> bool {
+    let Some(service) = watch.service.upgrade() else {
+        return false;
+    };
+    crate::graphs::complete_cluster_deletion(&service, &watch.graphs, entry).await;
+    true
 }
 
 /// How long a client waits before retrying a graph that is moving: the
@@ -1287,8 +1317,8 @@ mod node_tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{HeaderMap, Request};
     use knotrel_cluster::{
-        ClusterNodeId, CutoverPosition, Fault, MemoryClient, MemoryControlPlane, NewMigration,
-        TransferToken,
+        self as kc, ClusterNodeId, CutoverPosition, Fault, MemoryClient, MemoryControlPlane,
+        NewMigration, TransferToken,
     };
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -1337,10 +1367,81 @@ mod node_tests {
         }
     }
 
+    /// A control plane that answers scripted errors, per method, and
+    /// passes every other call on to the in-memory client.
+    #[derive(Debug)]
+    struct ScriptedPlane {
+        inner: MemoryClient,
+        script: Mutex<Vec<(&'static str, ControlPlaneError)>>,
+    }
+
+    impl ScriptedPlane {
+        /// Fails the next `times` calls of `method` with `error`.
+        fn fail(&self, method: &'static str, error: ControlPlaneError, times: usize) {
+            let mut script = self.script.lock();
+            script.extend(std::iter::repeat_n((method, error), times));
+        }
+
+        fn scripted(&self, method: &str) -> Option<ControlPlaneError> {
+            let mut script = self.script.lock();
+            let at = script.iter().position(|(name, _)| *name == method)?;
+            Some(script.remove(at).1)
+        }
+    }
+
+    macro_rules! scripted {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
+            impl ControlPlane for ScriptedPlane {
+                $(fn $name(&self, $($arg: $ty),*) -> kc::BoxFuture<'_, kc::ControlPlaneResult<$out>> {
+                    match self.scripted(stringify!($name)) {
+                        Some(error) => Box::pin(std::future::ready(Err(error))),
+                        None => self.inner.$name($($arg),*),
+                    }
+                })*
+            }
+        };
+    }
+
+    scripted! {
+        current_revision() -> kc::Revision;
+        grant_lease(ttl: LeaseTtl) -> kc::LeaseGrant;
+        keep_alive(lease: LeaseId) -> LeaseTtl;
+        revoke_lease(lease: LeaseId) -> ();
+        register_node(registration: NodeRegistration) -> kc::Versioned<NodeRegistration>;
+        node(node: ClusterNodeId) -> Option<kc::Versioned<NodeRegistration>>;
+        nodes() -> Vec<kc::Versioned<NodeRegistration>>;
+        create_graph(request: kc::NewGraph) -> kc::CreateOutcome;
+        activate_graph(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch)
+            -> kc::Versioned<CatalogEntry>;
+        update_record(graph: kc::GraphId, expected: kc::Revision, record: String)
+            -> kc::Versioned<CatalogEntry>;
+        mark_deleting(graph: kc::GraphId, expected: kc::Revision) -> kc::Versioned<CatalogEntry>;
+        remove_graph(graph: kc::GraphId, expected: kc::Revision, by: ClusterNodeId) -> ();
+        graph(graph: kc::GraphId) -> Option<kc::Versioned<CatalogEntry>>;
+        list_graphs(tenant: TenantId, after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
+        claim(request: ClaimRequest) -> kc::Versioned<kc::Claim>;
+        adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> kc::Versioned<kc::Claim>;
+        release(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();
+        claim_of(graph: kc::GraphId) -> Option<kc::Versioned<kc::Claim>>;
+        begin_migration(request: NewMigration) -> kc::Versioned<kc::MigrationRecord>;
+        enter_cutover(graph: kc::GraphId, expected: kc::Revision, position: CutoverPosition)
+            -> kc::Versioned<kc::MigrationRecord>;
+        commit_migration(graph: kc::GraphId, expected: kc::Revision)
+            -> kc::Versioned<kc::MigrationRecord>;
+        abort_migration(graph: kc::GraphId, expected: kc::Revision)
+            -> kc::Versioned<kc::MigrationRecord>;
+        clear_migration(graph: kc::GraphId, expected: kc::Revision) -> ();
+        migration(graph: kc::GraphId) -> Option<kc::Versioned<kc::MigrationRecord>>;
+        verify_transfer(request: kc::TransferRequest) -> kc::Versioned<kc::MigrationRecord>;
+        watch(scope: kc::WatchScope, after: kc::Revision) -> Box<dyn kc::Watcher>;
+    }
+
     struct Node {
         service: Service,
         app: axum::Router,
         client: MemoryClient,
+        script: Arc<ScriptedPlane>,
+        config: ServerConfig,
         clock: Arc<TripClock>,
         dir: std::path::PathBuf,
     }
@@ -1385,6 +1486,10 @@ mod node_tests {
             ));
             let _ = std::fs::remove_dir_all(&dir);
             let client = plane.connect();
+            let script = Arc::new(ScriptedPlane {
+                inner: client.clone(),
+                script: Mutex::new(Vec::new()),
+            });
             let clock = TripClock::new();
             let mut settings = ClusterSettings::new(
                 self.name,
@@ -1393,7 +1498,7 @@ mod node_tests {
             )
             .unwrap()
             .with_control_plane_for_test(
-                Arc::new(client.clone()),
+                Arc::clone(&script) as Arc<dyn ControlPlane>,
                 Arc::clone(&clock) as Arc<dyn LeaseClock>,
                 self.timing.is_some(),
             );
@@ -1413,11 +1518,13 @@ mod node_tests {
                 lifecycle.clone(),
                 &config,
             );
-            let app = crate::build_router_from_service(service.clone(), config, lifecycle);
+            let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
             Node {
                 service,
                 app,
                 client,
+                script,
+                config,
                 clock,
                 dir,
             }
@@ -2088,13 +2195,352 @@ mod node_tests {
 
     /// Waits up to two seconds for `done`.
     async fn eventually(mut done: impl AsyncFnMut() -> bool) -> bool {
-        for _ in 0..200 {
-            if done().await {
-                return true;
+        let mut attempts = 0;
+        loop {
+            let finished = done().await;
+            if finished || attempts == 200 {
+                return finished;
             }
+            attempts += 1;
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        false
+    }
+
+    /// The deletion task's inputs for `node`.
+    fn watch_of(node: &Node) -> DeletionWatch {
+        DeletionWatch {
+            plane: Arc::clone(&node.cluster().inner.link.plane),
+            node: node.cluster().inner.node.clone(),
+            state: Arc::downgrade(&node.cluster().inner.state),
+            service: node.service.downgrade(),
+            graphs: Arc::new(crate::graphs::Graphs::new(&node.config)),
+        }
+    }
+
+    /// Runs one deletion round in the background, and lets it reach its
+    /// watch.
+    async fn spawn_round(watch: DeletionWatch) -> tokio::task::JoinHandle<Option<Duration>> {
+        let round = tokio::spawn(async move { deletion_round(&watch).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        round
+    }
+
+    /// Breaks the round's watch and returns its pause.
+    async fn end_round(node: &Node, round: tokio::task::JoinHandle<Option<Duration>>) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        node.client.set_reachable(false);
+        assert_eq!(round.await.unwrap(), Some(Duration::from_millis(200)));
+        node.client.set_reachable(true);
+    }
+
+    fn unavailable() -> ControlPlaneError {
+        ControlPlaneError::Unavailable("scripted".into())
+    }
+
+    fn mismatch() -> ControlPlaneError {
+        ControlPlaneError::Conflict(Conflict::RevisionMismatch { current: None })
+    }
+
+    #[test]
+    fn records_and_tenants_decode_or_are_refused() {
+        let record = knotrel_runtime::GraphRecord::new(7);
+        let text = encode_record(&record, knotrel_runtime::Residency::Bounded);
+        let decoded = decode_record(&text).unwrap();
+        assert!(decoded.bounded);
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        for (field, refused) in [
+            ("metadata", json!(["a"])),
+            ("metadata", json!({"team": 1})),
+            ("residency", json!("elsewhere")),
+        ] {
+            let mut changed = value.clone();
+            changed[field] = refused;
+            assert!(decode_record(&changed.to_string()).is_none(), "{changed}");
+        }
+        value.as_object_mut().unwrap().remove("metadata");
+        assert!(
+            decode_record(&value.to_string())
+                .unwrap()
+                .record
+                .metadata()
+                .is_empty()
+        );
+        for text in ["[]", "not json", "{}"] {
+            assert!(decode_record(text).is_none());
+        }
+
+        let named = TenantId::named("acme").unwrap();
+        assert_eq!(runtime_tenant(&named).name(), Some("acme"));
+        assert!(runtime_tenant(&TenantId::local_default()).name().is_none());
+    }
+
+    #[tokio::test]
+    async fn resource_routes_answer_from_a_failing_catalog_with_no_effect() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "catalog-failures").await;
+        let n2 = node(&plane, "n2", "catalog-failures").await;
+        let client = plane.connect();
+        let a = create(&n1, json!({"name": "a"})).await;
+        let path = format!("/v1/graphs/{a}");
+
+        // Without the catalog nothing is revealed.
+        n2.client.set_reachable(false);
+        for (method, route, body) in [
+            ("GET", path.as_str(), None),
+            ("GET", "/v1/graphs", None),
+            ("PATCH", path.as_str(), Some(json!({"name": "b"}))),
+            ("DELETE", path.as_str(), None),
+        ] {
+            let (status, _, body) = send(&n2, method, route, &[], body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["code"], "graph_owner_unavailable");
+        }
+        n2.client.set_reachable(true);
+
+        let (status, _, body) = send(&n2, "PATCH", "/v1/graphs/nope", &[], Some(json!({}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+        // A bounded graph's record keeps its residency.
+        let bounded = create(&n1, json!({})).await;
+        let entry = client.graph(graph(&bounded)).await.unwrap().unwrap();
+        let record = knotrel_runtime::GraphRecord::new(1);
+        client
+            .update_record(
+                graph(&bounded),
+                entry.revision,
+                encode_record(&record, knotrel_runtime::Residency::Bounded),
+            )
+            .await
+            .unwrap();
+        let bounded_path = format!("/v1/graphs/{bounded}");
+        let (status, _, body) =
+            send(&n2, "PATCH", &bounded_path, &[], Some(json!({"name": "b"}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let entry = client.graph(graph(&bounded)).await.unwrap().unwrap();
+        assert!(decode_record(&entry.value.record).unwrap().bounded);
+
+        // A record this release cannot read is reported, never guessed.
+        let unread = create(&n1, json!({})).await;
+        let entry = client.graph(graph(&unread)).await.unwrap().unwrap();
+        client
+            .update_record(graph(&unread), entry.revision, "garbage".into())
+            .await
+            .unwrap();
+        let unread_path = format!("/v1/graphs/{unread}");
+        for (method, body) in [
+            ("GET", None),
+            ("PATCH", Some(json!({"name": "x"}))),
+            ("DELETE", None),
+        ] {
+            let (status, _, body) = send(&n2, method, &unread_path, &[], body).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+            assert_eq!(body["code"], "unavailable");
+        }
+        let (_, _, list) = send(&n2, "GET", "/v1/graphs", &[], None).await;
+        // The unreadable record is left out of the listing.
+        assert_eq!(list["graphs"].as_array().unwrap().len(), 2, "{list}");
+
+        // A creation its owner has not confirmed is loading.
+        let loading = "g_00000000-0000-4000-8000-000000000001";
+        client
+            .create_graph(kc::NewGraph {
+                graph: graph(loading),
+                tenant: TenantId::local_default(),
+                record: encode_record(
+                    &knotrel_runtime::GraphRecord::new(1),
+                    knotrel_runtime::Residency::Resident,
+                ),
+                owner: node_id("n1"),
+                creation: None,
+                tenant_max_graphs: None,
+                now_ms: 0,
+            })
+            .await
+            .unwrap();
+        let (status, _, body) = send(&n2, "GET", &format!("/v1/graphs/{loading}"), &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "loading");
+
+        // Updates: stale, unchanged, invalid, contended, unreachable.
+        let stale = [("if-match", "\"9\"")];
+        let (status, _, _) = send(&n2, "PATCH", &path, &stale, Some(json!({"name": "b"}))).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        let (status, _, body) = send(&n2, "PATCH", &path, &[], Some(json!({"name": "a"}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["revision"], "1");
+        let full: serde_json::Map<String, Value> =
+            (0..16).map(|i| (format!("k{i}"), json!("v"))).collect();
+        let crowded = create(&n1, json!({"metadata": full})).await;
+        let (status, _, body) = send(
+            &n2,
+            "PATCH",
+            &format!("/v1/graphs/{crowded}"),
+            &[],
+            Some(json!({"metadata": {"k16": "v"}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        n2.script.fail("update_record", mismatch(), 3);
+        let (status, _, body) = send(&n2, "PATCH", &path, &[], Some(json!({"name": "c"}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["code"], "unavailable");
+        n2.script.fail("update_record", unavailable(), 1);
+        let (status, _, body) = send(&n2, "PATCH", &path, &[], Some(json!({"name": "c"}))).await;
+        assert_eq!(body["code"], "graph_owner_unavailable", "{status} {body}");
+
+        // Deletions: stale, contended, unreachable, during a move.
+        let (status, _, _) = send(&n2, "DELETE", &path, &stale, None).await;
+        assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+        n2.script.fail("mark_deleting", mismatch(), 3);
+        let (status, _, body) = send(&n2, "DELETE", &path, &[], None).await;
+        assert_eq!(body["code"], "unavailable", "{status} {body}");
+        n2.script.fail("mark_deleting", unavailable(), 1);
+        let (status, _, body) = send(&n2, "DELETE", &path, &[], None).await;
+        assert_eq!(body["code"], "graph_owner_unavailable", "{status} {body}");
+        client
+            .begin_migration(NewMigration {
+                graph: graph(&a),
+                source: node_id("n1"),
+                destination: node_id("n2"),
+                token: TransferToken::generate().unwrap(),
+            })
+            .await
+            .unwrap();
+        let (status, headers, body) = send(&n2, "DELETE", &path, &[], None).await;
+        assert_eq!(body["code"], "graph_moving", "{status} {body}");
+        assert_eq!(headers["retry-after"], "5");
+        let (status, _, body) = send(&n2, "GET", &path, &[], None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["name"], "a");
+    }
+
+    #[test]
+    fn catalog_failures_keep_the_single_node_answers() {
+        for (error, status) in [
+            (
+                ControlPlaneError::Conflict(Conflict::GraphNotFound),
+                StatusCode::NOT_FOUND,
+            ),
+            (
+                ControlPlaneError::Conflict(Conflict::GraphState {
+                    state: CatalogState::Deleting,
+                }),
+                StatusCode::NOT_FOUND,
+            ),
+            (unavailable(), StatusCode::SERVICE_UNAVAILABLE),
+            (
+                ControlPlaneError::OutcomeUnknown("lost".into()),
+                StatusCode::SERVICE_UNAVAILABLE,
+            ),
+        ] {
+            assert_eq!(
+                crate::graphs::catalog_failure(&error, "update").status(),
+                status,
+                "{error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deletion_ends_on_the_owner_or_where_no_node_holds_the_graph() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "deletion-ends").await;
+        let n2 = node(&plane, "n2", "deletion-ends").await;
+        let client = plane.connect();
+
+        // On the owner the graph is deleted even if the entry stays.
+        let owned = create(&n1, json!({})).await;
+        n1.script.fail("remove_graph", unavailable(), 1);
+        let (status, _, body) =
+            send(&n1, "DELETE", &format!("/v1/graphs/{owned}"), &[], None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        let entry = client.graph(graph(&owned)).await.unwrap().unwrap();
+        assert_eq!(entry.value.state, CatalogState::Deleting);
+
+        // Without an owner any node removes the entry.
+        let orphan = create(&n1, json!({})).await;
+        let kept = create(&n1, json!({})).await;
+        plane.advance(Duration::from_secs(11));
+        for node in [&n1, &n2] {
+            node.cluster().renew().await.unwrap();
+        }
+        n2.cluster().join().await.unwrap();
+        let (status, _, body) =
+            send(&n2, "DELETE", &format!("/v1/graphs/{orphan}"), &[], None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        assert!(client.graph(graph(&orphan)).await.unwrap().is_none());
+        n2.script.fail("remove_graph", unavailable(), 1);
+        let (status, _, body) = send(&n2, "DELETE", &format!("/v1/graphs/{kept}"), &[], None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_owner_completes_marked_deletions_round_by_round() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "rounds").await;
+        let n2 = node(&plane, "n2", "rounds").await;
+        let client = plane.connect();
+        let delete = async |id: &str| {
+            let (status, _, body) =
+                send(&n2, "DELETE", &format!("/v1/graphs/{id}"), &[], None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        };
+        let gone = async |id: &str| client.graph(graph(id)).await.unwrap().is_none();
+        let first = create(&n1, json!({})).await;
+
+        // A failing control plane pauses the task for a second.
+        for method in ["current_revision", "graph", "watch"] {
+            n1.script.fail(method, unavailable(), 1);
+            assert_eq!(
+                deletion_round(&watch_of(&n1)).await,
+                Some(Duration::from_secs(1)),
+                "{method}"
+            );
+        }
+        // The task ends with the node.
+        let mut ended = watch_of(&n1);
+        ended.state = std::sync::Weak::new();
+        assert_eq!(deletion_round(&ended).await, None);
+
+        // ... and with the service, whether the marking is found first or
+        // watched.
+        let dead = {
+            let other = node(&plane, "n3", "rounds").await;
+            other.service.downgrade()
+        };
+        assert!(dead.upgrade().is_none(), "the service is gone");
+        delete(&first).await;
+        let mut ended = watch_of(&n1);
+        ended.service = dead;
+        assert_eq!(deletion_round(&ended).await, None);
+        let mut watched = watch_of(&n1);
+        watched.service = ended.service;
+        let empty = Arc::new(Ownerships {
+            lease: Mutex::new(LeaseState::None),
+            claims: Mutex::new(Claims::default()),
+        });
+        watched.state = Arc::downgrade(&empty);
+        let round = spawn_round(watched).await;
+        let second = create(&n1, json!({})).await;
+        delete(&second).await;
+        assert_eq!(round.await.unwrap(), None);
+        assert!(!gone(&first).await && !gone(&second).await);
+
+        // A marking made before the round is found first (even if its
+        // entry cannot be removed); one made during the round is watched.
+        let third = create(&n1, json!({})).await;
+        n1.script.fail("remove_graph", unavailable(), 1);
+        let round = spawn_round(watch_of(&n1)).await;
+        assert!(eventually(async || gone(&first).await || gone(&second).await).await);
+        end_round(&n1, round).await;
+        let round = spawn_round(watch_of(&n1)).await;
+        delete(&third).await;
+        assert!(eventually(async || gone(&third).await).await);
+        end_round(&n1, round).await;
+        assert!(eventually(async || gone(&first).await && gone(&second).await).await);
     }
 
     #[tokio::test]
@@ -2168,6 +2614,7 @@ mod node_tests {
         }
 
         // A deletion on n2 of n1's graph is completed by n1.
+        let round = spawn_round(watch_of(&n1)).await;
         let (status, _, body) = send(&n2, "DELETE", &path, &[], None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let local = knotrel_runtime::GraphId::parse(a).unwrap();
@@ -2185,6 +2632,7 @@ mod node_tests {
             .await,
             "n1 completes the deletion"
         );
+        end_round(&n1, round).await;
         for node in [&n1, &n2] {
             let (status, _, _) = send(node, "GET", &path, &[], None).await;
             assert_eq!(status, StatusCode::NOT_FOUND);
