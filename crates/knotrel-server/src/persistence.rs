@@ -204,6 +204,12 @@ impl Persistence {
         for graph_id in &report.finished_deletions {
             tracing::info!(graph_id, "finished a deletion published before the restart");
         }
+        for graph in &report.quarantined {
+            tracing::warn!(
+                graph_id = graph.id.as_str(),
+                "kept a quarantined copy, not loaded"
+            );
+        }
         for path in &report.removed_orphans {
             tracing::info!(path = %path.display(), "removed a graph directory without a catalog entry");
         }

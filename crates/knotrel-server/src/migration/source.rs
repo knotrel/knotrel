@@ -472,7 +472,7 @@ impl Cutover {
         if source.status() == SourceStatus::HandedOver {
             // Stop serving the graph, reads included, before the claim goes.
             self.cluster.forget(key);
-            self.cluster.quarantine(&self.tenant, key);
+            self.cluster.quarantine_durably(&self.tenant, key).await;
             self.exports.close(&self.graph);
             let plane = Arc::clone(self.cluster.plane());
             let released = source.release(plane.as_ref()).await;

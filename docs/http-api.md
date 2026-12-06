@@ -2045,6 +2045,12 @@ is desynchronized cannot move either, with the same answer.
   `graph_owner_unavailable` and change nothing.
 - Only the owner serves a created graph's data, feeder, snapshot and backup
   routes.
+- A restarted node serves its graphs again once it has rejoined the cluster;
+  until then their owner-only routes answer 503 `graph_owner_unavailable`.
+  A graph deleted while its owner was down is removed from that node when it
+  restarts. A copy that the cluster catalog has given to another node in the
+  meantime is kept on disk but never served again by the old node, which
+  answers 421 `graph_not_owned` for it.
 - Authentication, the role check and the lookup in the tenant's scope come
   first, as today. A graph outside the tenant's scope answers 404
   `graph_not_found` on every node.
