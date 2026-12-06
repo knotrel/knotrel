@@ -87,6 +87,16 @@ pub knotrel_cluster::ClaimRequest::expected_epoch: knotrel_cluster::Epoch
 pub knotrel_cluster::ClaimRequest::graph: knotrel_cluster::GraphId
 pub knotrel_cluster::ClaimRequest::lease: knotrel_cluster::LeaseId
 pub knotrel_cluster::ClaimRequest::node: knotrel_cluster::ClusterNodeId
+pub struct knotrel_cluster::ClaimTicket { /* private fields */ }
+impl core::fmt::Debug for knotrel_cluster::ClaimTicket
+impl core::marker::Freeze for knotrel_cluster::ClaimTicket
+impl core::marker::Send for knotrel_cluster::ClaimTicket
+impl core::marker::Sync for knotrel_cluster::ClaimTicket
+impl core::marker::Unpin for knotrel_cluster::ClaimTicket
+impl core::marker::UnsafeUnpin for knotrel_cluster::ClaimTicket
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ClaimTicket
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ClaimTicket
+pub fn knotrel_cluster::ClaimTicket::epoch(&self) -> knotrel_cluster::Epoch
 pub struct knotrel_cluster::ClusterNodeId(_);
 impl core::clone::Clone for knotrel_cluster::ClusterNodeId
 impl core::cmp::Eq for knotrel_cluster::ClusterNodeId
@@ -285,6 +295,30 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CreationReques
 impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CreationRequest
 pub knotrel_cluster::CreationRequest::digest: knotrel_cluster::RequestDigest
 pub knotrel_cluster::CreationRequest::key: knotrel_cluster::CreationKey
+pub struct knotrel_cluster::CutoverBound(_);
+impl core::clone::Clone for knotrel_cluster::CutoverBound
+impl core::clone::TrivialClone for knotrel_cluster::CutoverBound
+impl core::cmp::Eq for knotrel_cluster::CutoverBound
+impl core::cmp::Ord for knotrel_cluster::CutoverBound
+impl core::cmp::PartialEq for knotrel_cluster::CutoverBound
+impl core::cmp::PartialOrd for knotrel_cluster::CutoverBound
+impl core::default::Default for knotrel_cluster::CutoverBound
+impl core::fmt::Debug for knotrel_cluster::CutoverBound
+impl core::hash::Hash for knotrel_cluster::CutoverBound
+impl core::marker::Copy for knotrel_cluster::CutoverBound
+impl core::marker::Freeze for knotrel_cluster::CutoverBound
+impl core::marker::Send for knotrel_cluster::CutoverBound
+impl core::marker::StructuralPartialEq for knotrel_cluster::CutoverBound
+impl core::marker::Sync for knotrel_cluster::CutoverBound
+impl core::marker::Unpin for knotrel_cluster::CutoverBound
+impl core::marker::UnsafeUnpin for knotrel_cluster::CutoverBound
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CutoverBound
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CutoverBound
+pub const knotrel_cluster::CutoverBound::DEFAULT_MS: u64 = 5_000
+pub const knotrel_cluster::CutoverBound::MAX_MS: u64 = 600_000
+pub const fn knotrel_cluster::CutoverBound::as_duration(self) -> core::time::Duration
+pub const fn knotrel_cluster::CutoverBound::as_millis(self) -> u64
+pub fn knotrel_cluster::CutoverBound::from_millis(millis: u64) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
 pub struct knotrel_cluster::CutoverPosition(pub u64);
 impl core::clone::Clone for knotrel_cluster::CutoverPosition
 impl core::clone::TrivialClone for knotrel_cluster::CutoverPosition
@@ -304,6 +338,52 @@ impl core::marker::UnsafeUnpin for knotrel_cluster::CutoverPosition
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CutoverPosition
 impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CutoverPosition
 pub knotrel_cluster::CutoverPosition::0: u64
+pub struct knotrel_cluster::DestinationMove { /* private fields */ }
+impl core::fmt::Debug for knotrel_cluster::DestinationMove
+impl core::marker::Freeze for knotrel_cluster::DestinationMove
+impl core::marker::Send for knotrel_cluster::DestinationMove
+impl core::marker::Sync for knotrel_cluster::DestinationMove
+impl core::marker::Unpin for knotrel_cluster::DestinationMove
+impl core::marker::UnsafeUnpin for knotrel_cluster::DestinationMove
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::DestinationMove
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::DestinationMove
+pub async fn knotrel_cluster::DestinationMove::abort(&mut self, cp: &dyn knotrel_cluster::ControlPlane) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::DestinationStatus>
+pub async fn knotrel_cluster::DestinationMove::begin(cp: &dyn knotrel_cluster::ControlPlane, graph: knotrel_cluster::GraphId, source: knotrel_cluster::ClusterNodeId, destination: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::ControlPlaneResult<Self>
+pub async fn knotrel_cluster::DestinationMove::claim(&mut self, cp: &dyn knotrel_cluster::ControlPlane, ticket: knotrel_cluster::ClaimTicket) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::DestinationStatus>
+pub async fn knotrel_cluster::DestinationMove::clear(&mut self, cp: &dyn knotrel_cluster::ControlPlane) -> knotrel_cluster::ControlPlaneResult<()>
+pub async fn knotrel_cluster::DestinationMove::commit(&mut self, cp: &dyn knotrel_cluster::ControlPlane, published: knotrel_cluster::CutoverPosition) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::DestinationStatus>
+pub fn knotrel_cluster::DestinationMove::epoch(&self) -> knotrel_cluster::Epoch
+pub fn knotrel_cluster::DestinationMove::gate(&self) -> knotrel_cluster::WriteGate
+pub async fn knotrel_cluster::DestinationMove::observe(&mut self, cp: &dyn knotrel_cluster::ControlPlane) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::DestinationStatus>
+pub async fn knotrel_cluster::DestinationMove::prepare_claim(&mut self, cp: &dyn knotrel_cluster::ControlPlane, lease: knotrel_cluster::LeaseId) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::TakeOver>
+pub fn knotrel_cluster::DestinationMove::record(&self) -> &knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>
+pub async fn knotrel_cluster::DestinationMove::recover(cp: &dyn knotrel_cluster::ControlPlane, graph: knotrel_cluster::GraphId, destination: &knotrel_cluster::ClusterNodeId) -> knotrel_cluster::ControlPlaneResult<core::option::Option<Self>>
+pub fn knotrel_cluster::DestinationMove::status(&self) -> knotrel_cluster::DestinationStatus
+pub fn knotrel_cluster::DestinationMove::token(&self) -> core::option::Option<&knotrel_cluster::TransferToken>
+pub enum knotrel_cluster::DestinationStatus
+impl core::clone::Clone for knotrel_cluster::DestinationStatus
+impl core::clone::TrivialClone for knotrel_cluster::DestinationStatus
+impl core::cmp::Eq for knotrel_cluster::DestinationStatus
+impl core::cmp::PartialEq for knotrel_cluster::DestinationStatus
+impl core::fmt::Debug for knotrel_cluster::DestinationStatus
+impl core::marker::Copy for knotrel_cluster::DestinationStatus
+impl core::marker::Freeze for knotrel_cluster::DestinationStatus
+impl core::marker::Send for knotrel_cluster::DestinationStatus
+impl core::marker::StructuralPartialEq for knotrel_cluster::DestinationStatus
+impl core::marker::Sync for knotrel_cluster::DestinationStatus
+impl core::marker::Unpin for knotrel_cluster::DestinationStatus
+impl core::marker::UnsafeUnpin for knotrel_cluster::DestinationStatus
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::DestinationStatus
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::DestinationStatus
+pub knotrel_cluster::DestinationStatus::Aborted
+pub knotrel_cluster::DestinationStatus::Committed
+pub knotrel_cluster::DestinationStatus::Copying
+pub knotrel_cluster::DestinationStatus::Cutover { position }
+pub knotrel_cluster::DestinationStatus::Cutover::position: knotrel_cluster::CutoverPosition
+pub knotrel_cluster::DestinationStatus::Lost
+pub knotrel_cluster::DestinationStatus::Owner { epoch }
+pub knotrel_cluster::DestinationStatus::Owner::epoch: knotrel_cluster::Epoch
+pub knotrel_cluster::DestinationStatus::Uncertain
 pub struct knotrel_cluster::Epoch(_);
 impl core::clone::Clone for knotrel_cluster::Epoch
 impl core::clone::TrivialClone for knotrel_cluster::Epoch
@@ -543,6 +623,17 @@ pub fn knotrel_cluster::MemoryControlPlane::connect(&self) -> knotrel_cluster::M
 pub fn knotrel_cluster::MemoryControlPlane::expire_leases(&self) -> usize
 pub fn knotrel_cluster::MemoryControlPlane::new() -> Self
 pub fn knotrel_cluster::MemoryControlPlane::with_clock(clock: knotrel_cluster::ManualClock) -> Self
+pub struct knotrel_cluster::MigrationObserver { /* private fields */ }
+impl core::fmt::Debug for knotrel_cluster::MigrationObserver
+impl core::marker::Freeze for knotrel_cluster::MigrationObserver
+impl core::marker::Send for knotrel_cluster::MigrationObserver
+impl core::marker::Sync for knotrel_cluster::MigrationObserver
+impl core::marker::Unpin for knotrel_cluster::MigrationObserver
+impl core::marker::UnsafeUnpin for knotrel_cluster::MigrationObserver
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MigrationObserver
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MigrationObserver
+pub fn knotrel_cluster::MigrationObserver::new(node: knotrel_cluster::ClusterNodeId, bound: knotrel_cluster::CutoverBound) -> Self
+pub async fn knotrel_cluster::MigrationObserver::reconcile(&mut self, cp: &dyn knotrel_cluster::ControlPlane, graph: &knotrel_cluster::GraphId, now: std::time::Instant) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::Observed>
 pub struct knotrel_cluster::MigrationRecord
 impl core::clone::Clone for knotrel_cluster::MigrationRecord
 impl core::cmp::Eq for knotrel_cluster::MigrationRecord
@@ -641,6 +732,30 @@ pub knotrel_cluster::NodeRegistration::internal_url: alloc::string::String
 pub knotrel_cluster::NodeRegistration::lease: knotrel_cluster::LeaseId
 pub knotrel_cluster::NodeRegistration::node: knotrel_cluster::ClusterNodeId
 pub fn knotrel_cluster::NodeRegistration::validate(&self) -> core::result::Result<(), knotrel_cluster::ControlPlaneError>
+pub enum knotrel_cluster::Observed
+impl core::clone::Clone for knotrel_cluster::Observed
+impl core::cmp::Eq for knotrel_cluster::Observed
+impl core::cmp::PartialEq for knotrel_cluster::Observed
+impl core::fmt::Debug for knotrel_cluster::Observed
+impl core::marker::Freeze for knotrel_cluster::Observed
+impl core::marker::Send for knotrel_cluster::Observed
+impl core::marker::StructuralPartialEq for knotrel_cluster::Observed
+impl core::marker::Sync for knotrel_cluster::Observed
+impl core::marker::Unpin for knotrel_cluster::Observed
+impl core::marker::UnsafeUnpin for knotrel_cluster::Observed
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Observed
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Observed
+pub knotrel_cluster::Observed::Aborted(knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>)
+pub knotrel_cluster::Observed::Aborted::0: knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>
+pub knotrel_cluster::Observed::Committed(knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>)
+pub knotrel_cluster::Observed::Committed::0: knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>
+pub knotrel_cluster::Observed::Copying(knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>)
+pub knotrel_cluster::Observed::Copying::0: knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>
+pub knotrel_cluster::Observed::Cutover { record, abort_after }
+pub knotrel_cluster::Observed::Cutover::abort_after: std::time::Instant
+pub knotrel_cluster::Observed::Cutover::record: knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>
+pub knotrel_cluster::Observed::NoMigration
+pub knotrel_cluster::Observed::Uncertain
 pub struct knotrel_cluster::RequestDigest(_);
 impl core::clone::Clone for knotrel_cluster::RequestDigest
 impl core::cmp::Eq for knotrel_cluster::RequestDigest
@@ -681,6 +796,63 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Revision
 pub const knotrel_cluster::Revision::ZERO: Self
 pub const fn knotrel_cluster::Revision::get(self) -> u64
 pub const fn knotrel_cluster::Revision::new(value: u64) -> Self
+pub struct knotrel_cluster::SourceMove { /* private fields */ }
+impl core::fmt::Debug for knotrel_cluster::SourceMove
+impl core::marker::Freeze for knotrel_cluster::SourceMove
+impl core::marker::Send for knotrel_cluster::SourceMove
+impl core::marker::Sync for knotrel_cluster::SourceMove
+impl core::marker::Unpin for knotrel_cluster::SourceMove
+impl core::marker::UnsafeUnpin for knotrel_cluster::SourceMove
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::SourceMove
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::SourceMove
+pub fn knotrel_cluster::SourceMove::deadline(&self) -> std::time::Instant
+pub async fn knotrel_cluster::SourceMove::enter_cutover(&mut self, cp: &dyn knotrel_cluster::ControlPlane, position: knotrel_cluster::CutoverPosition, now: std::time::Instant) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::SourceStatus>
+pub fn knotrel_cluster::SourceMove::gate(&self, now: std::time::Instant) -> knotrel_cluster::WriteGate
+pub async fn knotrel_cluster::SourceMove::reconcile(&mut self, cp: &dyn knotrel_cluster::ControlPlane, now: std::time::Instant) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::SourceStatus>
+pub fn knotrel_cluster::SourceMove::record(&self) -> &knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>
+pub async fn knotrel_cluster::SourceMove::recover(cp: &dyn knotrel_cluster::ControlPlane, graph: knotrel_cluster::GraphId, source: &knotrel_cluster::ClusterNodeId, bound: knotrel_cluster::CutoverBound, now: std::time::Instant) -> knotrel_cluster::ControlPlaneResult<core::option::Option<Self>>
+pub async fn knotrel_cluster::SourceMove::release(&mut self, cp: &dyn knotrel_cluster::ControlPlane) -> knotrel_cluster::ControlPlaneResult<knotrel_cluster::SourceStatus>
+pub fn knotrel_cluster::SourceMove::status(&self) -> knotrel_cluster::SourceStatus
+pub fn knotrel_cluster::SourceMove::suspend(record: knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>, source: &knotrel_cluster::ClusterNodeId, bound: knotrel_cluster::CutoverBound, now: std::time::Instant) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
+pub enum knotrel_cluster::SourceStatus
+impl core::clone::Clone for knotrel_cluster::SourceStatus
+impl core::clone::TrivialClone for knotrel_cluster::SourceStatus
+impl core::cmp::Eq for knotrel_cluster::SourceStatus
+impl core::cmp::PartialEq for knotrel_cluster::SourceStatus
+impl core::fmt::Debug for knotrel_cluster::SourceStatus
+impl core::marker::Copy for knotrel_cluster::SourceStatus
+impl core::marker::Freeze for knotrel_cluster::SourceStatus
+impl core::marker::Send for knotrel_cluster::SourceStatus
+impl core::marker::StructuralPartialEq for knotrel_cluster::SourceStatus
+impl core::marker::Sync for knotrel_cluster::SourceStatus
+impl core::marker::Unpin for knotrel_cluster::SourceStatus
+impl core::marker::UnsafeUnpin for knotrel_cluster::SourceStatus
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::SourceStatus
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::SourceStatus
+pub knotrel_cluster::SourceStatus::Cutover { position }
+pub knotrel_cluster::SourceStatus::Cutover::position: knotrel_cluster::CutoverPosition
+pub knotrel_cluster::SourceStatus::Draining
+pub knotrel_cluster::SourceStatus::HandedOver
+pub knotrel_cluster::SourceStatus::Lost
+pub knotrel_cluster::SourceStatus::Released
+pub knotrel_cluster::SourceStatus::Resumed
+pub knotrel_cluster::SourceStatus::Uncertain
+pub enum knotrel_cluster::TakeOver
+impl core::fmt::Debug for knotrel_cluster::TakeOver
+impl core::marker::Freeze for knotrel_cluster::TakeOver
+impl core::marker::Send for knotrel_cluster::TakeOver
+impl core::marker::Sync for knotrel_cluster::TakeOver
+impl core::marker::Unpin for knotrel_cluster::TakeOver
+impl core::marker::UnsafeUnpin for knotrel_cluster::TakeOver
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TakeOver
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TakeOver
+pub knotrel_cluster::TakeOver::AlreadyOwner { epoch }
+pub knotrel_cluster::TakeOver::AlreadyOwner::epoch: knotrel_cluster::Epoch
+pub knotrel_cluster::TakeOver::Ready(knotrel_cluster::ClaimTicket)
+pub knotrel_cluster::TakeOver::Ready::0: knotrel_cluster::ClaimTicket
+pub knotrel_cluster::TakeOver::WaitingForRelease { holder, epoch }
+pub knotrel_cluster::TakeOver::WaitingForRelease::epoch: knotrel_cluster::Epoch
+pub knotrel_cluster::TakeOver::WaitingForRelease::holder: knotrel_cluster::ClusterNodeId
 pub struct knotrel_cluster::TenantId(_);
 impl core::clone::Clone for knotrel_cluster::TenantId
 impl core::cmp::Eq for knotrel_cluster::TenantId
@@ -791,3 +963,23 @@ pub knotrel_cluster::WatchScope::Nodes
 pub fn knotrel_cluster::WatchScope::matches(&self, change: &knotrel_cluster::Change) -> bool
 pub trait knotrel_cluster::Watcher: core::marker::Send + core::fmt::Debug
 pub fn knotrel_cluster::Watcher::next(&mut self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::WatchEvent>>
+pub enum knotrel_cluster::WriteGate
+impl core::clone::Clone for knotrel_cluster::WriteGate
+impl core::clone::TrivialClone for knotrel_cluster::WriteGate
+impl core::cmp::Eq for knotrel_cluster::WriteGate
+impl core::cmp::PartialEq for knotrel_cluster::WriteGate
+impl core::fmt::Debug for knotrel_cluster::WriteGate
+impl core::marker::Copy for knotrel_cluster::WriteGate
+impl core::marker::Freeze for knotrel_cluster::WriteGate
+impl core::marker::Send for knotrel_cluster::WriteGate
+impl core::marker::StructuralPartialEq for knotrel_cluster::WriteGate
+impl core::marker::Sync for knotrel_cluster::WriteGate
+impl core::marker::Unpin for knotrel_cluster::WriteGate
+impl core::marker::UnsafeUnpin for knotrel_cluster::WriteGate
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::WriteGate
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::WriteGate
+pub knotrel_cluster::WriteGate::Moving { retry_after, reads }
+pub knotrel_cluster::WriteGate::Moving::reads: bool
+pub knotrel_cluster::WriteGate::Moving::retry_after: core::time::Duration
+pub knotrel_cluster::WriteGate::NotOwner
+pub knotrel_cluster::WriteGate::Open
