@@ -12,10 +12,25 @@ publish.workspace = true
 [dependencies]
 # Transfer tokens (ADR 0029) from the operating system's random source.
 getrandom.workspace = true
+# The etcd implementation talks to etcd's JSON gateway (the /v3 HTTP API of
+# every etcd v3 server) over HTTP/1.1 with TLS client certificates. It uses
+# the HTTP stack the server already ships instead of a gRPC client, whose
+# build script would require `protoc` for every build of the server.
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["net", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
 # Checks that the cluster-wide creation window keeps the 1.4 rule (ADR 0022).
 knotrel-storage.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "io-util"] }
 
 [lints]
 workspace = true

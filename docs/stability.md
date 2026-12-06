@@ -267,6 +267,7 @@ because the class is Experimental.
 | `TransferToken` | Experimental | Random token of a migration ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); `Debug` redacts it |
 | `CREATION_WINDOW_MS`, `MAX_CREATION_ENTRIES_PER_TENANT`, `MAX_CREATION_KEY_BYTES`, `MAX_RECORD_BYTES`, `MAX_URL_BYTES`, `MAX_ADVERTISED_BYTES` | Experimental | Bounds; the creation window keeps the 1.4 rule of [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md) |
 | `MemoryControlPlane`, `MemoryClient`, `ManualClock`, `Fault` | Experimental | Deterministic in-memory implementation with a controllable clock and fault injection, for tests |
+| `EtcdControlPlane`, `EtcdConfig` | Experimental | Implementation on an etcd v3 cluster over TLS with a client certificate per node; the key layout under the prefix is internal and may change |
 
 ## Reclassified from Stable to Experimental
 

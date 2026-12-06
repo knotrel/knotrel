@@ -32,10 +32,29 @@
 //! [`ControlPlane`] states these primitives as atomic transactions with
 //! their preconditions. [`MemoryControlPlane`] implements it in memory,
 //! deterministically, with a [`ManualClock`] and fault injection, for tests.
-//! The etcd implementation follows in a later change.
+//! [`EtcdControlPlane`] implements it on an etcd v3 cluster, over TLS with a
+//! client certificate per node ([`EtcdConfig`]); its operations need a Tokio
+//! runtime. Both check the preconditions with the same code.
 //!
 //! The crate depends on no other Knotrel crate: identifiers are plain
 //! validated text, and graph records are opaque to it.
+//!
+//! ```no_run
+//! use knotrel_cluster::{ControlPlane, EtcdConfig, EtcdControlPlane, LeaseTtl};
+//!
+//! # async fn run() -> Result<(), knotrel_cluster::ControlPlaneError> {
+//! let config = EtcdConfig::new(
+//!     vec!["https://etcd-0.internal:2379".into()],
+//!     "/etc/knotrel/etcd-ca.pem",
+//!     "/etc/knotrel/n1.pem",
+//!     "/etc/knotrel/n1-key.pem",
+//! );
+//! let cp = EtcdControlPlane::connect(config)?;
+//! let lease = cp.grant_lease(LeaseTtl::from_secs(10)?).await?;
+//! # let _ = lease;
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # Example
 //!
@@ -100,16 +119,19 @@
 //! ```
 
 mod error;
+mod etcd;
 mod ids;
 mod memory;
 mod model;
 mod plane;
+mod rules;
 mod token;
 
 #[cfg(test)]
 mod tests;
 
 pub use error::{Conflict, ControlPlaneError};
+pub use etcd::{EtcdConfig, EtcdControlPlane};
 pub use ids::{
     ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, LeaseTtl, RequestDigest, Revision,
     TenantId,
