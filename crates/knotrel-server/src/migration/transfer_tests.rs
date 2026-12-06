@@ -154,6 +154,7 @@ impl Plane {
             leases.push(lease);
         }
         let graph = GraphId::new(GRAPH).unwrap();
+        let registration = cp.node(node("n0")).await.unwrap().unwrap();
         cp.create_graph(NewGraph {
             graph: graph.clone(),
             tenant: TenantId::named("acme").unwrap(),
@@ -161,6 +162,11 @@ impl Plane {
             owner: node("n0"),
             creation: None,
             tenant_max_graphs: None,
+            reservation: knotrel_cluster::ReservationRequest {
+                bytes: 0,
+                registration: registration.revision,
+                room: knotrel_cluster::Room::UNBOUNDED,
+            },
             now_ms: 0,
         })
         .await

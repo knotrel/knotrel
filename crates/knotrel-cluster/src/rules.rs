@@ -17,8 +17,9 @@ use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, Revision, TenantId};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CreationEntry, CutoverPosition, GraphState,
-    MAX_CREATION_ENTRIES_PER_TENANT, MAX_RECORD_BYTES, MigrationRecord, MigrationState, NewGraph,
-    NewMigration, NodeRegistration, TransferRequest, Versioned,
+    MAX_CREATION_ENTRIES_PER_TENANT, MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MigrationRecord,
+    MigrationState, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
+    Versioned,
 };
 use crate::plane::ControlPlaneResult;
 use crate::token::TransferToken;
@@ -41,6 +42,9 @@ pub(crate) trait View {
     fn token(&self, graph: &GraphId) -> Option<&TransferToken>;
     fn node(&self, node: &ClusterNodeId) -> Option<&Versioned<NodeRegistration>>;
     fn tenant(&self, tenant: &TenantId) -> Option<&TenantState>;
+    /// The reservations held on `node`, in graph identifier order; empty
+    /// when it holds none.
+    fn reservations(&self, node: &ClusterNodeId) -> &[Reservation];
     fn lease_alive(&self, lease: LeaseId) -> bool;
 }
 
@@ -59,6 +63,9 @@ pub(crate) enum Write {
     PutTenant(TenantId, TenantState),
     /// A registration, bound to its lease.
     PutNode(NodeRegistration),
+    /// The reservations held on a node, in graph identifier order; an empty
+    /// list removes the value.
+    PutReservations(ClusterNodeId, Vec<Reservation>),
 }
 
 /// The writes of a transaction and how to build its result.
@@ -135,6 +142,66 @@ fn open_migration<'a>(
 fn holds_claim(view: &impl View, graph: &GraphId, owner: &ClusterNodeId, epoch: Epoch) -> bool {
     view.claim(graph)
         .is_some_and(|claim| claim.value.owner == *owner && claim.value.epoch == epoch)
+}
+
+/// The reservation `node` holds for `graph`, if any.
+fn held_reservation<'a>(
+    view: &'a impl View,
+    node: &ClusterNodeId,
+    graph: &GraphId,
+) -> Option<&'a Reservation> {
+    view.reservations(node)
+        .iter()
+        .find(|reservation| reservation.graph == *graph)
+}
+
+/// The write that takes `graph`'s reservation off `node`, if it holds one.
+fn release_reservation(view: &impl View, node: &ClusterNodeId, graph: &GraphId) -> Option<Write> {
+    held_reservation(view, node, graph)?;
+    let kept = view
+        .reservations(node)
+        .iter()
+        .filter(|reservation| reservation.graph != *graph)
+        .cloned()
+        .collect();
+    Some(Write::PutReservations(node.clone(), kept))
+}
+
+/// `held` with `reservation` inserted in graph identifier order.
+fn with_reservation(held: &[Reservation], reservation: Reservation) -> Vec<Reservation> {
+    let mut reservations = held.to_vec();
+    let at = reservations.partition_point(|held| held.graph < reservation.graph);
+    reservations.insert(at, reservation);
+    reservations
+}
+
+/// The reservations of `node` with `reservation` added, if the room the
+/// creation read is still the owner's and the reservation fits in it.
+fn reserve(
+    view: &impl View,
+    node: &ClusterNodeId,
+    request: &crate::model::ReservationRequest,
+    reservation: Reservation,
+) -> ControlPlaneResult<Vec<Reservation>> {
+    let Some(registration) = view.node(node) else {
+        return conflict(Conflict::NodeNotRegistered);
+    };
+    if registration.revision != request.registration {
+        return conflict(Conflict::RevisionMismatch {
+            current: Some(registration.revision),
+        });
+    }
+    let held = view.reservations(node);
+    let count = held.len() as u64;
+    let bytes = held.iter().fold(reservation.bytes, |sum, held| {
+        sum.saturating_add(held.bytes)
+    });
+    if held.len() >= MAX_RESERVATIONS_PER_NODE || !request.room.fits(count + 1, bytes) {
+        return conflict(Conflict::CapacityExceeded {
+            reservations: count,
+        });
+    }
+    Ok(with_reservation(held, reservation))
 }
 
 fn versioned<T>(value: T) -> impl FnOnce(Revision) -> Versioned<T> {
@@ -221,6 +288,17 @@ pub(crate) fn create_graph(
     {
         return conflict(Conflict::TenantQuotaExceeded { limit });
     }
+    let reservations = reserve(
+        view,
+        &request.owner,
+        &request.reservation,
+        Reservation {
+            graph: request.graph.clone(),
+            tenant: request.tenant.clone(),
+            bytes: request.reservation.bytes,
+            created_at_ms: now,
+        },
+    )?;
     tenant.graphs += 1;
     tenant.creations.retain(|entry| entry.is_live(now));
     if let Some(creation) = request.creation {
@@ -236,7 +314,7 @@ pub(crate) fn create_graph(
         graph: request.graph,
         tenant: request.tenant.clone(),
         record: request.record,
-        owner: request.owner,
+        owner: request.owner.clone(),
         epoch: Epoch::ZERO,
         state: GraphState::Loading,
         created_at_ms: now,
@@ -245,6 +323,7 @@ pub(crate) fn create_graph(
         vec![
             Write::PutTenant(request.tenant, tenant),
             Write::PutEntry(entry.clone()),
+            Write::PutReservations(request.owner, reservations),
         ],
         move |revision| {
             CreateOutcome::Created(Versioned {
@@ -282,10 +361,9 @@ pub(crate) fn activate_graph(
     }
     let mut value = entry.value.clone();
     value.state = GraphState::Active;
-    Ok(Plan::apply(
-        vec![Write::PutEntry(value.clone())],
-        versioned(value),
-    ))
+    let mut writes = vec![Write::PutEntry(value.clone())];
+    writes.extend(release_reservation(view, owner, graph));
+    Ok(Plan::apply(writes, versioned(value)))
 }
 
 pub(crate) fn update_record(
@@ -360,6 +438,7 @@ pub(crate) fn remove_graph(
         writes.push(Write::DeleteMigration(graph.clone()));
     }
     writes.push(Write::DeleteEntry(graph.clone()));
+    writes.extend(release_reservation(view, &entry.value.owner, graph));
     let tenant = entry.value.tenant.clone();
     let mut state = view.tenant(&tenant).cloned().unwrap_or_default();
     state.graphs = state.graphs.saturating_sub(1);
@@ -422,16 +501,27 @@ pub(crate) fn claim(
     let mut value = entry.value.clone();
     value.owner = request.node.clone();
     value.epoch = epoch;
+    let mut writes = Vec::new();
+    // An adopted creation that its lost owner never confirmed keeps its
+    // reservation, now on the adopting node.
+    if let Some(previous) = previous_owner.filter(|previous| **previous != request.node)
+        && let Some(reservation) = held_reservation(view, previous, &request.graph)
+    {
+        writes.extend(release_reservation(view, previous, &request.graph));
+        writes.push(Write::PutReservations(
+            request.node.clone(),
+            with_reservation(view.reservations(&request.node), reservation.clone()),
+        ));
+    }
     let claim = Claim {
         graph: request.graph,
         owner: request.node,
         epoch,
         lease: request.lease,
     };
-    Ok(Plan::apply(
-        vec![Write::PutEntry(value), Write::PutClaim(claim.clone())],
-        versioned(claim),
-    ))
+    writes.push(Write::PutEntry(value));
+    writes.push(Write::PutClaim(claim.clone()));
+    Ok(Plan::apply(writes, versioned(claim)))
 }
 
 pub(crate) fn release(

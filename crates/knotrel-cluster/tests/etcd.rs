@@ -18,7 +18,8 @@ use knotrel_cluster::{
     Change, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, CreateOutcome,
     CreationKey, CreationRequest, CutoverPosition, EtcdConfig, EtcdControlPlane, GraphId,
     GraphState, LeaseId, LeaseTtl, MigrationState, NewGraph, NewMigration, NodeRegistration,
-    RequestDigest, Revision, TenantId, TransferRequest, TransferToken, WatchScope,
+    RequestDigest, ReservationRequest, Revision, Room, TenantId, TransferRequest, TransferToken,
+    WatchScope,
 };
 
 const NOW: u64 = 1_700_000_000_000;
@@ -93,7 +94,14 @@ async fn join(cp: &EtcdControlPlane, id: &str, ttl: u64) -> (ClusterNodeId, Leas
     (id, lease)
 }
 
-fn new_graph(id: &GraphId, owner: &ClusterNodeId) -> NewGraph {
+/// A creation on `owner`, reserving room without a bound at the owner's
+/// current registration.
+async fn new_graph(cp: &EtcdControlPlane, id: &GraphId, owner: &ClusterNodeId) -> NewGraph {
+    let registration = cp
+        .node(owner.clone())
+        .await
+        .unwrap()
+        .expect("the owner is registered");
     NewGraph {
         graph: id.clone(),
         tenant: acme(),
@@ -101,6 +109,11 @@ fn new_graph(id: &GraphId, owner: &ClusterNodeId) -> NewGraph {
         owner: owner.clone(),
         creation: None,
         tenant_max_graphs: None,
+        reservation: ReservationRequest {
+            bytes: 1,
+            registration: registration.revision,
+            room: Room::UNBOUNDED,
+        },
         now_ms: NOW,
     }
 }
@@ -155,7 +168,7 @@ async fn graph_lifecycle_and_claims() {
     let (n2, l2) = join(&cp, "n2", 30).await;
     let id = graph("orders");
 
-    let mut request = new_graph(&id, &n1);
+    let mut request = new_graph(&cp, &id, &n1).await;
     request.creation = Some(CreationRequest {
         key: CreationKey::new("key-1").unwrap(),
         digest: RequestDigest::new("d1").unwrap(),
@@ -169,7 +182,7 @@ async fn graph_lifecycle_and_claims() {
         CreateOutcome::Replay(replayed) if replayed.value.graph == id
     ));
     assert_eq!(
-        conflict_of(cp.create_graph(new_graph(&id, &n1)).await),
+        conflict_of(cp.create_graph(new_graph(&cp, &id, &n1).await).await),
         Conflict::GraphExists
     );
 
@@ -238,7 +251,7 @@ async fn graph_lifecycle_and_claims() {
     assert!(cp.claim_of(id.clone()).await.unwrap().is_none());
 
     // The creation key now reports the deletion.
-    let mut again = new_graph(&graph("orders-2"), &n2);
+    let mut again = new_graph(&cp, &graph("orders-2"), &n2).await;
     again.creation = Some(CreationRequest {
         key: CreationKey::new("key-1").unwrap(),
         digest: RequestDigest::new("d1").unwrap(),
@@ -259,7 +272,9 @@ async fn concurrent_claims_have_one_winner() {
     for index in 0..6 {
         nodes.push(join(&cp, &format!("n{index}"), 30).await);
     }
-    cp.create_graph(new_graph(&id, &nodes[0].0)).await.unwrap();
+    cp.create_graph(new_graph(&cp, &id, &nodes[0].0).await)
+        .await
+        .unwrap();
     let tasks: Vec<_> = nodes
         .iter()
         .map(|(node, lease)| {
@@ -287,18 +302,92 @@ async fn concurrent_claims_have_one_winner() {
 }
 
 #[tokio::test]
+async fn reservations_follow_creations_until_confirmed_or_removed() {
+    let Some(cp) = plane("reservations") else {
+        return;
+    };
+    let (n1, l1) = join(&cp, "n1", 30).await;
+    let (n2, l2) = join(&cp, "n2", 30).await;
+    let held = |node: &ClusterNodeId| {
+        let cp = &cp;
+        let node = node.clone();
+        async move {
+            cp.reservations(node)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|reservation| reservation.graph.as_str().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    let mut bounded = new_graph(&cp, &graph("g_b"), &n1).await;
+    bounded.reservation.room = Room {
+        graphs: Some(2),
+        bytes: None,
+    };
+    cp.create_graph(bounded.clone()).await.unwrap();
+    let mut second = bounded.clone();
+    second.graph = graph("g_a");
+    cp.create_graph(second).await.unwrap();
+    assert_eq!(held(&n1).await, ["g_a", "g_b"]);
+    let mut third = bounded.clone();
+    third.graph = graph("g_c");
+    assert_eq!(
+        conflict_of(cp.create_graph(third.clone()).await),
+        Conflict::CapacityExceeded { reservations: 2 }
+    );
+    // A stale registration revision, then an unregistered owner.
+    third.reservation.registration = Revision::new(1);
+    assert!(matches!(
+        conflict_of(cp.create_graph(third.clone()).await),
+        Conflict::RevisionMismatch { current: Some(_) }
+    ));
+    third.owner = node("n9");
+    assert_eq!(
+        conflict_of(cp.create_graph(third).await),
+        Conflict::NodeNotRegistered
+    );
+
+    // The owner confirms g_a: its reservation ends.
+    let claim = cp
+        .claim(claim_request(&graph("g_a"), &n1, l1, 0))
+        .await
+        .unwrap();
+    cp.activate_graph(graph("g_a"), n1.clone(), claim.value.epoch)
+        .await
+        .unwrap();
+    assert_eq!(held(&n1).await, ["g_b"]);
+    // n1 is lost before confirming g_b; n2 adopts it with its reservation.
+    cp.revoke_lease(l1).await.unwrap();
+    cp.adopt(claim_request(&graph("g_b"), &n2, l2, 0), n1.clone())
+        .await
+        .unwrap();
+    assert!(held(&n1).await.is_empty());
+    assert_eq!(held(&n2).await, ["g_b"]);
+    // Removing the unconfirmed creation ends the reservation.
+    let entry = cp.graph(graph("g_b")).await.unwrap().unwrap();
+    let deleting = cp
+        .mark_deleting(graph("g_b"), entry.revision)
+        .await
+        .unwrap();
+    cp.remove_graph(graph("g_b"), deleting.revision, n2.clone())
+        .await
+        .unwrap();
+    assert!(held(&n2).await.is_empty());
+}
+
+#[tokio::test]
 async fn concurrent_creations_share_the_tenant_count() {
     let Some(cp) = plane("tenant") else { return };
     let cp = Arc::new(cp);
-    let owner = node("n1");
-    let tasks: Vec<_> = (0..8)
-        .map(|index| {
-            let cp = Arc::clone(&cp);
-            let mut request = new_graph(&graph(&format!("g{index}")), &owner);
-            request.tenant_max_graphs = Some(5);
-            tokio::spawn(async move { cp.create_graph(request).await })
-        })
-        .collect();
+    let (owner, _) = join(&cp, "n1", 30).await;
+    let mut tasks = Vec::new();
+    for index in 0..8 {
+        let mut request = new_graph(&cp, &graph(&format!("g{index}")), &owner).await;
+        request.tenant_max_graphs = Some(5);
+        let cp = Arc::clone(&cp);
+        tasks.push(tokio::spawn(async move { cp.create_graph(request).await }));
+    }
     let mut created = 0;
     for task in tasks {
         match task.await.unwrap() {
@@ -345,7 +434,9 @@ async fn migration_commit_and_abort_exclude_each_other() {
     let (source, l1) = join(&cp, "source", 30).await;
     let (destination, l2) = join(&cp, "destination", 30).await;
     let id = graph("moving");
-    cp.create_graph(new_graph(&id, &source)).await.unwrap();
+    cp.create_graph(new_graph(&cp, &id, &source).await)
+        .await
+        .unwrap();
     let claim = cp.claim(claim_request(&id, &source, l1, 0)).await.unwrap();
     cp.activate_graph(id.clone(), source.clone(), claim.value.epoch)
         .await
@@ -418,7 +509,9 @@ async fn watches_deliver_changes_in_order() {
     let mut claims = cp.watch(WatchScope::Claims, start).await.unwrap();
     let (n1, lease) = join(&cp, "n1", 30).await;
     let id = graph("watched");
-    cp.create_graph(new_graph(&id, &n1)).await.unwrap();
+    cp.create_graph(new_graph(&cp, &id, &n1).await)
+        .await
+        .unwrap();
     let claim = cp.claim(claim_request(&id, &n1, lease, 0)).await.unwrap();
 
     let created = next(&mut catalog).await;

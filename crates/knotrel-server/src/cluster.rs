@@ -254,6 +254,9 @@ struct Inner {
     state: Arc<Ownerships>,
     /// Serializes joining and renewing, so a renewal never races a rejoin.
     membership: tokio::sync::Mutex<()>,
+    /// The revision of this node's latest registration, which the room a
+    /// creation reserves on this node is read from.
+    registration: Mutex<knotrel_cluster::Revision>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
     /// The data directory, whose catalog records the epochs and the
@@ -339,6 +342,7 @@ impl ClusterNode {
                     claims: Mutex::new(Claims::default()),
                 }),
                 membership: tokio::sync::Mutex::new(()),
+                registration: Mutex::new(knotrel_cluster::Revision::ZERO),
                 gates: Arc::default(),
                 persistence,
             }),
@@ -455,9 +459,12 @@ impl ClusterNode {
             // Capacity advertisement is planned with placement (#161).
             advertised: "{}".to_owned(),
         };
-        if let Err(error) = plane.register_node(registration).await {
-            let _ = plane.revoke_lease(grant.lease).await;
-            return Err(error);
+        match plane.register_node(registration).await {
+            Ok(registered) => *self.inner.registration.lock() = registered.revision,
+            Err(error) => {
+                let _ = plane.revoke_lease(grant.lease).await;
+                return Err(error);
+            }
         }
         *self.inner.state.lease.lock() = LeaseState::Held {
             lease: grant.lease,
@@ -890,10 +897,13 @@ impl ClusterNode {
     }
 
     /// Creates `graph`'s catalog entry, in state `Loading` and naming this
-    /// node as its owner, with its creation key checked in the same
-    /// transaction ([ADR 0030] decision 1). No cluster-wide tenant quota is
-    /// applied yet (a separate cluster setting, planned):
-    /// `KNOTREL_TENANT_MAX_GRAPHS` keeps counting this node's graphs.
+    /// node as its owner, with its creation key checked and `bytes`
+    /// reserved on this node in the same transaction ([ADR 0030] decision
+    /// 1). No cluster-wide tenant quota is applied yet (a separate cluster
+    /// setting, planned): `KNOTREL_TENANT_MAX_GRAPHS` keeps counting this
+    /// node's graphs. The reservation's room is not bounded yet (capacity
+    /// advertisement is planned): this node's own limits apply when it
+    /// creates the graph.
     ///
     /// # Errors
     ///
@@ -908,12 +918,16 @@ impl ClusterNode {
         record: &knotrel_runtime::GraphRecord,
         residency: knotrel_runtime::Residency,
         creation: Option<knotrel_cluster::CreationRequest>,
+        bytes: u64,
     ) -> Result<knotrel_cluster::CreateOutcome, ControlPlaneError> {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
                 u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
             });
+        // Without a registration since this node joined, the control plane
+        // refuses the stale revision: no effect.
+        let registration = *self.inner.registration.lock();
         self.inner
             .link
             .plane
@@ -924,6 +938,11 @@ impl ClusterNode {
                 owner: self.inner.node.clone(),
                 creation,
                 tenant_max_graphs: None,
+                reservation: knotrel_cluster::ReservationRequest {
+                    bytes,
+                    registration,
+                    room: knotrel_cluster::Room::UNBOUNDED,
+                },
                 now_ms,
             })
             .await
@@ -2563,6 +2582,11 @@ mod node_tests {
                 owner: node_id("n1"),
                 creation: None,
                 tenant_max_graphs: None,
+                reservation: kc::ReservationRequest {
+                    bytes: 0,
+                    registration: client.node(node_id("n1")).await.unwrap().unwrap().revision,
+                    room: kc::Room::UNBOUNDED,
+                },
                 now_ms: 0,
             })
             .await

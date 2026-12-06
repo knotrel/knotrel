@@ -892,12 +892,8 @@ async fn create_in_cluster(
     match cluster.placement(&scope, &record) {
         crate::cluster::Placement::Here => {}
     }
-    let reservation = match crate::residency::reserve(
-        &service,
-        &tenant,
-        None,
-        crate::residency::creation_bytes(&graphs.config, engine),
-    ) {
+    let bytes = crate::residency::creation_bytes(&graphs.config, engine);
+    let reservation = match crate::residency::reserve(&service, &tenant, None, bytes) {
         Ok(reservation) => reservation,
         Err(refusal) => return refusal.response(),
     };
@@ -913,7 +909,14 @@ async fn create_in_cluster(
     let id = loading.id().clone();
     let graph = crate::cluster::cluster_graph(&id);
     match cluster
-        .place(scope.clone(), graph.clone(), &record, residency, creation)
+        .place(
+            scope.clone(),
+            graph.clone(),
+            &record,
+            residency,
+            creation,
+            bytes,
+        )
         .await
     {
         Ok(CreateOutcome::Created(_)) => {}

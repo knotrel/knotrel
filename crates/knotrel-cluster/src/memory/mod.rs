@@ -19,8 +19,8 @@ use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
 use crate::model::{
     CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage,
-    LeaseGrant, MigrationRecord, NewGraph, NewMigration, NodeRegistration, TransferRequest,
-    Versioned, WatchEvent, WatchScope,
+    LeaseGrant, MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation,
+    TransferRequest, Versioned, WatchEvent, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, TenantState, View, Write};
@@ -335,6 +335,7 @@ struct MigrationSlot {
 ///   exists, because only a claim changes the epoch and a claim requires
 ///   none to remain);
 /// - `tenants[t].graphs` is the number of entries of tenant `t`;
+/// - every reservation names a `Loading` entry, and no list is empty;
 /// - `events` is in revision order, and holds every event after
 ///   `compacted`.
 #[derive(Debug, Default)]
@@ -347,6 +348,7 @@ struct State {
     nodes: BTreeMap<ClusterNodeId, Versioned<NodeRegistration>>,
     graphs: BTreeMap<GraphId, Versioned<CatalogEntry>>,
     tenants: HashMap<TenantId, TenantState>,
+    reservations: BTreeMap<ClusterNodeId, Vec<Reservation>>,
     claims: BTreeMap<GraphId, Versioned<Claim>>,
     migrations: BTreeMap<GraphId, MigrationSlot>,
     /// Watch history: (sequence number, event).
@@ -538,6 +540,13 @@ impl State {
             Write::PutTenant(tenant, state) => {
                 self.tenants.insert(tenant, state);
             }
+            Write::PutReservations(node, reservations) => {
+                if reservations.is_empty() {
+                    self.reservations.remove(&node);
+                } else {
+                    self.reservations.insert(node, reservations);
+                }
+            }
             Write::PutNode(registration) => {
                 let versioned = Versioned {
                     value: registration,
@@ -574,6 +583,10 @@ impl View for State {
 
     fn tenant(&self, tenant: &TenantId) -> Option<&TenantState> {
         self.tenants.get(tenant)
+    }
+
+    fn reservations(&self, node: &ClusterNodeId) -> &[Reservation] {
+        self.reservations.get(node).map_or(&[], Vec::as_slice)
     }
 
     fn lease_alive(&self, lease: LeaseId) -> bool {
@@ -680,6 +693,13 @@ impl ControlPlane for MemoryClient {
         limit: usize,
     ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
         self.run(move |state, _| Ok(state.list_graphs(&tenant, after.as_ref(), limit)))
+    }
+
+    fn reservations(
+        &self,
+        node: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<Reservation>>> {
+        self.run(move |state, _| Ok(View::reservations(state, &node).to_vec()))
     }
 
     fn claim(&self, request: ClaimRequest) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {

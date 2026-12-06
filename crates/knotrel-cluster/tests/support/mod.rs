@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use knotrel_cluster::{
     CatalogEntry, Claim, ClaimRequest, ClusterNodeId, ControlPlane, Epoch, GraphId, LeaseId,
     LeaseTtl, MemoryClient, MemoryControlPlane, MigrationRecord, NewGraph, NodeRegistration,
-    TenantId, Versioned,
+    ReservationRequest, Room, TenantId, Versioned,
 };
 
 /// Lease time-to-live of every simulated node.
@@ -93,15 +93,25 @@ impl Harness {
             elapsed: Duration::ZERO,
         };
         let owner = &this.nodes[0];
-        ready(owner.cp.create_graph(NewGraph {
-            graph: this.graph.clone(),
-            tenant: TenantId::named("acme").unwrap(),
-            record: "{}".into(),
-            owner: owner.id.clone(),
-            creation: None,
-            tenant_max_graphs: None,
-            now_ms: 0,
-        }))
+        ready(
+            owner.cp.create_graph(NewGraph {
+                graph: this.graph.clone(),
+                tenant: TenantId::named("acme").unwrap(),
+                record: "{}".into(),
+                owner: owner.id.clone(),
+                creation: None,
+                tenant_max_graphs: None,
+                reservation: ReservationRequest {
+                    bytes: 1,
+                    registration: ready(owner.cp.node(owner.id.clone()))
+                        .unwrap()
+                        .expect("node 0 is registered")
+                        .revision,
+                    room: Room::UNBOUNDED,
+                },
+                now_ms: 0,
+            }),
+        )
         .unwrap();
         let claim = ready(owner.cp.claim(ClaimRequest {
             graph: this.graph.clone(),
