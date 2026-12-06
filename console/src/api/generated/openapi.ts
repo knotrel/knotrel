@@ -1708,6 +1708,19 @@ export interface components {
      *     | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
      *     | `unknown_node` | 404, 422 | operations: unknown query vertex or lifecycle node (404); the same as a batch item; inspection `GET /v1/nodes/{node}` and `/edges` (404); lifecycle events (422) |
      *     | `unverifiable_duplicate` | 409 | events: a retry of a sequence older than the deduplication window |
+     *
+     *     Codes produced only in cluster mode (`KNOTREL_CLUSTER=true`; experimental, new in 1.5). Each
+     *     one guarantees that nothing was applied, except `commit_unconfirmed`, whose outcome is
+     *     unknown:
+     *
+     *     - `graph_not_owned` (421): another node owns the graph; the body carries `owner`
+     *       (`node`, `url`, `epoch`), the address to send the request to.
+     *     - `graph_moving` (503): the graph is in the write cutover of a planned move; sent with
+     *       `Retry-After`.
+     *     - `graph_owner_unavailable` (503): no node can serve the graph now (its owner lost its
+     *       lease, is not registered, or the control plane cannot be reached); nothing was applied.
+     *     - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
+     *       outcome is unknown, so retry with the same `Idempotency-Key`.
      * @enum {string}
      */
     ErrorCode:
@@ -1723,6 +1736,7 @@ export interface components {
       | 'barrier_not_reached'
       | 'barrier_position_mismatch'
       | 'busy'
+      | 'commit_unconfirmed'
       | 'conflicting_duplicate'
       | 'desynchronized'
       | 'direct_mutation_disabled'
@@ -1736,7 +1750,10 @@ export interface components {
       | 'graph_desynchronized'
       | 'graph_id_taken'
       | 'graph_load_failed'
+      | 'graph_moving'
       | 'graph_not_found'
+      | 'graph_not_owned'
+      | 'graph_owner_unavailable'
       | 'graph_quota_exceeded'
       | 'graph_too_large'
       | 'graph_unavailable'
@@ -1801,6 +1818,21 @@ export interface components {
        * @example unknown node: 3
        */
       message: string;
+    };
+    /** @description Experimental, new in 1.5, only in cluster mode: the error body of a 421 `graph_not_owned`, with the owner to send the same request to. */
+    GraphNotOwnedOutcome: components['schemas']['ErrorOutcome'] & {
+      /** @constant */
+      code?: 'graph_not_owned';
+      owner: components['schemas']['OwnerHint'];
+    };
+    /** @description Experimental, new in 1.5: the node that owns a graph, as the cluster catalog read by the answering node names it. */
+    OwnerHint: {
+      /** @description The owner's node identifier (`KNOTREL_CLUSTER_NODE_ID`). */
+      node: string;
+      /** @description The owner's client URL (`KNOTREL_CLUSTER_ADVERTISE_URL`), configured by the owner's operator and never taken from a request. */
+      url: string;
+      /** @description The ownership epoch, a decimal string: it grows with every claim of the graph. A hint may repeat it when it names the destination of a move that has not yet taken over. */
+      epoch: string;
     };
     Outcome:
       | components['schemas']['ChangedOutcome']
@@ -2494,6 +2526,27 @@ export interface components {
     };
   };
   responses: {
+    /** @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`): another node owns the graph (`graph_not_owned`), and nothing was applied by this attempt. Send the same request to `owner.url`. Given only after authentication, the role check and the lookup in the tenant's scope; a graph outside the scope answers 404 `graph_not_found`. Never given without cluster mode, and never for the default graph. */
+    GraphNotOwned: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "graph_not_owned",
+         *       "message": "another node owns the graph and nothing was applied here; send the same request to owner.url",
+         *       "owner": {
+         *         "node": "n2",
+         *         "url": "https://n2.example:8080",
+         *         "epoch": "7"
+         *       }
+         *     }
+         */
+        'application/json': components['schemas']['GraphNotOwnedOutcome'];
+      };
+    };
     /** @description Only with `KNOTREL_AUTH=gateway-identity`: the identity is missing or invalid, or the peer is not trusted (`unauthenticated`). The message is fixed and never echoes a header value. */
     Unauthenticated: {
       headers: {
@@ -4177,6 +4230,7 @@ export interface operations {
       };
       413: components['responses']['GraphMalformed'];
       415: components['responses']['GraphMalformed'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
       /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or no identifier could be generated or the catalog could not be published (`unavailable`; nothing created). With `KNOTREL_MEMORY_BUDGET` (experimental, new in 1.4) also `memory_busy`, only the global memory budget has no room now; nothing is applied, sent with `Retry-After`. */
@@ -4402,6 +4456,7 @@ export interface operations {
       409: components['responses']['GraphDataConflict'];
       413: components['responses']['GraphMalformed'];
       415: components['responses']['GraphMalformed'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphDataInvalid'];
       503: components['responses']['GraphDataUnavailable'];
     };
@@ -4457,6 +4512,7 @@ export interface operations {
       409: components['responses']['GraphDataConflict'];
       413: components['responses']['GraphMalformed'];
       415: components['responses']['GraphMalformed'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphDataInvalid'];
       503: components['responses']['GraphDataUnavailable'];
     };
@@ -4509,6 +4565,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
       /**
@@ -4582,6 +4639,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
       /**
@@ -4641,6 +4699,7 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
       409: components['responses']['GraphUnavailable'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphInvalid'];
       503: components['responses']['GraphDataUnavailable'];
     };
@@ -4693,6 +4752,7 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
       409: components['responses']['GraphInspectionConflict'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['GraphDataUnavailable'];
     };
@@ -4741,6 +4801,7 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphInspectionNotFound'];
       409: components['responses']['GraphInspectionConflict'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['GraphDataUnavailable'];
     };
@@ -4795,6 +4856,7 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphInspectionNotFound'];
       409: components['responses']['GraphInspectionConflict'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['GraphDataUnavailable'];
     };
@@ -4849,6 +4911,7 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
       409: components['responses']['GraphInspectionConflict'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['InspectionInvalid'];
       503: components['responses']['GraphDataUnavailable'];
     };
@@ -4929,6 +4992,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       /** @description Invalid payload shape (`invalid_request`). */
       422: {
         headers: {
@@ -5025,6 +5089,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       /** @description Invalid payload shape (`invalid_request`). */
       422: {
         headers: {
@@ -5139,6 +5204,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       /** @description Invalid payload shape, IDs or bounds (`invalid_request`), or a topology the graph refuses (`self_loop`, `node_limit_exceeded`, `edge_limit_exceeded`, `invalid_node`, `invalid_edge`). */
       422: {
         headers: {
@@ -5252,6 +5318,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       /** @description Invalid payload shape, operands or bounds (`invalid_request`); a single-event domain error carries its own code (`self_loop`, `node_limit_exceeded`, `edge_limit_exceeded`, `invalid_node`, `invalid_edge`, and with lifecycle support `unknown_node`, `unknown_edge`); a multi-event partial failure has `code: event_failed` and the domain code in `error.code`. Partial failures include coherent version headers; pre-execution rejections do not necessarily include them. */
       422: {
         headers: {
@@ -5363,6 +5430,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       /** @description Invalid payload shape or bounds (`invalid_request`). */
       422: {
         headers: {
@@ -5466,6 +5534,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       /** @description Invalid payload shape or bounds (`invalid_request`), including a `barrier_source_position` outside 1 to 256 bytes. */
       422: {
         headers: {
@@ -5603,6 +5672,7 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+      421: components['responses']['GraphNotOwned'];
       /** @description `backup_corrupt` (a file is missing, truncated, altered or undecodable, the records do not replay, or the snapshot has no source position to resume from; the graph is unchanged), `invalid_request` (the body is not `{"backup_id": ...}`). */
       422: {
         headers: {

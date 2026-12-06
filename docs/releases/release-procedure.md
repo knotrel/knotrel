@@ -18,9 +18,10 @@ This document specifies the reproducible verification, packaging, and publicatio
 - **Crates.io distribution**:
   - `knotrel-core`: Synchronous dynamic graph connectivity engine.
   - `knotrel-storage`: Durable storage (snapshots and source progress) used by the runtime and the server. Published from v1.3.0.
+  - `knotrel-cluster`: Cluster control-plane client used by the server's cluster mode (experimental, off by default). Published from v1.5.0.
   - `knotrel-runtime`: Graph runtime between the engine and the HTTP layer. Published from v1.3.0.
   - `knotrel-server`: HTTP API and standalone server for Knotrel.
-  - Publication order: `knotrel-core`, `knotrel-storage`, `knotrel-runtime`, `knotrel-server`. Each crate depends only on crates before it (`knotrel-runtime` has `knotrel-core` as a dev dependency).
+  - Publication order: `knotrel-core`, `knotrel-storage`, `knotrel-cluster`, `knotrel-runtime`, `knotrel-server`. Each crate depends only on crates before it (`knotrel-cluster` has `knotrel-storage` and `knotrel-runtime` has `knotrel-core` as a dev dependency).
 - **Lineage Constraint**: Candidate commits for release must belong to the authorized release lineage (`origin/main`).
 
 ---
@@ -62,6 +63,7 @@ Once both `knotrel-core` and `knotrel-server` v0.1.0 are published on crates.io,
    - **Crate restrictions**: Restrict access strictly to:
      - `knotrel-core`
      - `knotrel-storage`
+     - `knotrel-cluster`
      - `knotrel-runtime`
      - `knotrel-server`
 3. Copy the newly generated token.
@@ -70,16 +72,16 @@ Once both `knotrel-core` and `knotrel-server` v0.1.0 are published on crates.io,
 5. On [crates.io](https://crates.io/), immediately **Revoke** the old `knotrel-release-bootstrap` token.
 6. Verify that the workflow file `.github/workflows/release.yml` requires **zero code changes** for token rotation.
 
-### 2.3 First Publication of a New Crate (v1.3.0: `knotrel-storage`, `knotrel-runtime`)
+### 2.3 First Publication of a New Crate (v1.3.0: `knotrel-storage`, `knotrel-runtime`; v1.5.0: `knotrel-cluster`)
 
 A restricted `publish-update` token cannot create a crate. Before the first release that
 publishes a new crate (v1.3.0 publishes `knotrel-storage` and `knotrel-runtime` for the
-first time):
+first time; v1.5.0 publishes `knotrel-cluster` for the first time, with the same steps):
 
 1. Create a short-lived token with the `publish-new` and `publish-update` scopes, restricted
-   to the four crates of section 1 (crate restrictions accept names that do not exist yet).
+   to the five crates of section 1 (crate restrictions accept names that do not exist yet).
 2. Put it in `CRATES_IO_TOKEN` of the `crates-io` environment before the publishing run.
-3. After the run, rotate back to a `publish-update` token restricted to the four crates
+3. After the run, rotate back to a `publish-update` token restricted to the five crates
    (section 2.2) and revoke the temporary token.
 
 ---
@@ -132,7 +134,7 @@ release workflow must verify the committed RC.
 This verifies:
 - Dependencies are pre-fetched (`cargo fetch --locked`).
 - `cargo package --workspace --offline` packages and verifies all publishable crates natively without repository-local Cargo patches.
-- `knotrel-core`, `knotrel-storage`, `knotrel-runtime` and `knotrel-server` `.crate` archives are created for this candidate.
+- `knotrel-core`, `knotrel-storage`, `knotrel-cluster`, `knotrel-runtime` and `knotrel-server` `.crate` archives are created for this candidate.
 - `LICENSE.md` exists in both archives and matches the Elastic License 2.0 text.
 - Packages are extracted into an isolated sandbox outside the repository checkout.
 - `cargo metadata` proves `knotrel-core` resolves exclusively from the isolated archive.
@@ -226,8 +228,8 @@ do not treat a run against an earlier commit as the final RC validation.
    - `validate-inputs-and-metadata`: Validates version format (anchored `^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[1-9][0-9]*)?$`: a release or a release candidate, see below), verifies commit SHA lineage against `origin/main`, verifies version against `Cargo.toml`. Then runs `./scripts/check-release-notes.sh <version>`: the notes `docs/releases/v<version>-release-notes.md` must exist and their status paragraph must start with `**Status: released` and not mention draft or unreleased, because the GitHub Release body is taken from the notes at the tagged commit and the tag cannot be changed.
    - `candidate-quality-gates`: Executes fmt, Clippy, Rustdoc, workspace tests, test-support tests, all 3 examples, and the release-publishing and recovery simulation test suites on the candidate commit SHA before build jobs run.
    - `build-binaries`: Compiles release binaries, records build provenance receipts, validates executable architecture (ELF, Mach-O, PE32+), runs native smoke tests on Linux, macOS, and Windows, and packages release archives.
-   - `build-source`: Runs `./scripts/verify-source-packages.sh`, executes the publish dry runs (`./scripts/verify-dry-run-publish.sh`, below), and generates `.crate.sha256` files for the four crates.
-   - `assemble-release-bundle`: Verifies individual `.sha256` files, generates `SHA256SUMS`, asserts exact 18-asset inventory, and uploads the release bundle.
+   - `build-source`: Runs `./scripts/verify-source-packages.sh`, executes the publish dry runs (`./scripts/verify-dry-run-publish.sh`, below), and generates `.crate.sha256` files for the five crates.
+   - `assemble-release-bundle`: Verifies individual `.sha256` files, generates `SHA256SUMS`, asserts exact 20-asset inventory, and uploads the release bundle.
 4. Security guarantee:
    - In dry-run mode (`dry_run: true`), `publish-release`, `publish-crates` and `finalize-release` jobs are **completely skipped**.
    - The `crates-io` environment and `CRATES_IO_TOKEN` secret are **never accessed**.
@@ -238,10 +240,10 @@ do not treat a run against an earlier commit as the final RC validation.
 
 `verify-dry-run-publish.sh` runs the registry publish dry run of each crate in
 publication order. The dry runs of `knotrel-core` and `knotrel-storage` are always
-mandatory. The dry run of `knotrel-runtime` (which needs `knotrel-storage`, and
-`knotrel-core` as a dev dependency) and of `knotrel-server` (which needs the other
-three) is mandatory once every knotrel crate it depends on exists on crates.io at the
-candidate version, and is deferred only when the crates.io API confirms that one of
+mandatory. The dry run of `knotrel-cluster` (which needs `knotrel-storage` as a dev
+dependency), of `knotrel-runtime` (which needs `knotrel-storage`, and `knotrel-core` as
+a dev dependency) and of `knotrel-server` (which needs the other four) is mandatory
+once every knotrel crate it depends on exists on crates.io at the candidate version, and is deferred only when the crates.io API confirms that one of
 them is absent (HTTP 404). Any other registry answer fails the check. The offline
 source-package check still runs, but a deferred dry run does not prove that the crate
 can be published to the registry. A successful dry run does not guarantee
@@ -387,13 +389,13 @@ Once explicitly approved:
    - `candidate-quality-gates`: Validates fmt, Clippy, doc, tests, and examples.
    - `build-binaries` and `build-source`: Build and verify binary and source packages, including crates.io publish dry-run validation.
    - `assemble-release-bundle`: Verifies bundle checksums and asset inventory.
-   - `publish-release`: Idempotently creates or verifies the draft GitHub Release with all 18 verified assets (`./scripts/create-or-verify-draft-release.sh`).
+   - `publish-release`: Idempotently creates or verifies the draft GitHub Release with all 20 verified assets (`./scripts/create-or-verify-draft-release.sh`).
    - `publish-crates`: Runs inside the approval-protected `crates-io` environment:
      1. Prompts environment reviewer for approval.
      2. Validates `CARGO_REGISTRY_TOKEN` presence and verifies prospective packages match bundle checksums byte-for-byte.
-     3. Preflights `knotrel-core`, `knotrel-storage`, `knotrel-runtime` and `knotrel-server` on crates.io before attempting any upload.
+     3. Preflights `knotrel-core`, `knotrel-storage`, `knotrel-cluster`, `knotrel-runtime` and `knotrel-server` on crates.io before attempting any upload.
      4. Publishes each crate in that order (if absent) with full verification against the crates already published, and polls until it is verified on the REST API, the sparse index, and resolvable via a Cargo probe before publishing the next one.
-   - `finalize-release`: Automatically finalizes the GitHub Release (`gh release edit --draft=false`) after confirming the four crates are published and all 18 assets are verified on the draft.
+   - `finalize-release`: Automatically finalizes the GitHub Release (`gh release edit --draft=false`) after confirming the five crates are published and all 20 assets are verified on the draft.
 
 4. For the initial v0.1.0 bootstrap only, perform the mandatory token rotation
    described in Section 2.2. Subsequent releases use the restricted token.

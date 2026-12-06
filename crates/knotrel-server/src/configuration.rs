@@ -1,6 +1,7 @@
 //! Startup-only configuration loading and validation.
 
 use crate::auth::{AuditLevel, Authentication, GatewayIdentity, PeerRange, RateLimit};
+use knotrel_cluster::{ClusterNodeId, MAX_URL_BYTES};
 use knotrel_core::{EngineConfig, GraphLimits};
 use knotrel_runtime::TenantQuotas;
 use std::{
@@ -78,6 +79,7 @@ enum Setting {
     ClusterNodeId,
     ClusterAdvertiseUrl,
     ClusterInternalListen,
+    ClusterInternalAdvertiseUrl,
     ClusterEtcdEndpoints,
     ClusterEtcdCaFile,
     ClusterEtcdCertFile,
@@ -86,7 +88,7 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Self; 49] = [
+    const ALL: [Self; 50] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -131,6 +133,7 @@ impl Setting {
         Self::ClusterNodeId,
         Self::ClusterAdvertiseUrl,
         Self::ClusterInternalListen,
+        Self::ClusterInternalAdvertiseUrl,
         Self::ClusterEtcdEndpoints,
         Self::ClusterEtcdCaFile,
         Self::ClusterEtcdCertFile,
@@ -184,6 +187,7 @@ impl Setting {
             Self::ClusterNodeId => "KNOTREL_CLUSTER_NODE_ID",
             Self::ClusterAdvertiseUrl => "KNOTREL_CLUSTER_ADVERTISE_URL",
             Self::ClusterInternalListen => "KNOTREL_CLUSTER_INTERNAL_LISTEN",
+            Self::ClusterInternalAdvertiseUrl => "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
             Self::ClusterEtcdEndpoints => "KNOTREL_CLUSTER_ETCD_ENDPOINTS",
             Self::ClusterEtcdCaFile => "KNOTREL_CLUSTER_ETCD_CA_FILE",
             Self::ClusterEtcdCertFile => "KNOTREL_CLUSTER_ETCD_CERT_FILE",
@@ -1246,7 +1250,10 @@ impl ServerConfig {
     /// when `settings` has no etcd control plane
     /// ([`ClusterSettings::with_etcd`]), or naming
     /// `KNOTREL_CLUSTER_INTERNAL_LISTEN` when the internal listener is the
-    /// client listener's address.
+    /// client listener's address. A [`ConfigError`] naming
+    /// `KNOTREL_CLUSTER_ETCD_ENDPOINTS` when the etcd TLS files cannot be
+    /// read or parsed: they are loaded here, so a misconfigured node fails
+    /// at startup rather than on its first request. No connection is opened.
     ///
     /// ```no_run
     /// use knotrel_server::{ClusterSettings, ServerConfig};
@@ -1270,14 +1277,24 @@ impl ServerConfig {
     /// [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
     /// [ADR 0032]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0032-cluster-code-in-the-published-binary.md
     pub fn with_cluster(mut self, settings: ClusterSettings) -> Result<Self, ConfigError> {
+        let mut settings = settings;
         if let Some(reason) = cluster_prerequisite(
             self.data_dir().is_some(),
             self.storage_format_upgrade,
-            settings.etcd.is_some(),
+            settings.etcd.is_some() || settings.link.is_some(),
         ) {
             return Err(reason);
         }
         check_internal_listen(settings.internal_listen, self.address)?;
+        if settings.link.is_none() {
+            let link = crate::cluster::ControlPlaneLink::etcd(&settings).map_err(|error| {
+                ConfigError(format!(
+                    "{}: the etcd TLS credentials cannot be loaded: {error}",
+                    Setting::ClusterEtcdEndpoints
+                ))
+            })?;
+            settings.link = Some(link);
+        }
         self.cluster = Some(settings);
         Ok(self)
     }
@@ -2029,11 +2046,15 @@ fn check_timeout(key: Setting, timeout: Duration) -> Result<Duration, ConfigErro
 /// [ADR 0024]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterSettings {
-    node_id: String,
+    node_id: ClusterNodeId,
     advertise_url: String,
     internal_listen: SocketAddr,
+    internal_advertise_url: Option<String>,
     etcd: Option<EtcdSettings>,
     cutover_timeout: Duration,
+    /// The connection to the control plane: built from `etcd` by
+    /// [`ServerConfig::with_cluster`], or injected by a test.
+    link: Option<crate::cluster::ControlPlaneLink>,
 }
 
 /// The etcd control plane of [`ClusterSettings::with_etcd`]: validated
@@ -2045,11 +2066,6 @@ pub(crate) struct EtcdSettings {
     pub(crate) cert_file: std::path::PathBuf,
     pub(crate) key_file: std::path::PathBuf,
 }
-
-/// Longest node identifier, in bytes (the control plane's limit).
-const MAX_NODE_ID_BYTES: usize = 64;
-/// Longest advertised or etcd URL, in bytes (the control plane's limit).
-const MAX_URL_BYTES: usize = 2048;
 
 impl ClusterSettings {
     /// Default bound of the write cutover of a planned move
@@ -2089,25 +2105,22 @@ impl ClusterSettings {
         advertise_url: &str,
         internal_listen: SocketAddr,
     ) -> Result<Self, ConfigError> {
-        if node_id.is_empty()
-            || node_id.len() > MAX_NODE_ID_BYTES
-            || !node_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err(ConfigError(format!(
-                "{} must be 1 to {MAX_NODE_ID_BYTES} ASCII letters, digits, '.', '_' or '-'",
+        let node_id = ClusterNodeId::new(node_id).map_err(|_| {
+            ConfigError(format!(
+                "{} must be 1 to {} ASCII letters, digits, '.', '_' or '-'",
                 Setting::ClusterNodeId,
-            )));
-        }
-        let node_id = node_id.to_owned();
+                ClusterNodeId::MAX_LEN,
+            ))
+        })?;
         let advertise_url = parse_origin(Setting::ClusterAdvertiseUrl, advertise_url, false)?;
         Ok(Self {
             node_id,
             advertise_url,
             internal_listen,
+            internal_advertise_url: None,
             etcd: None,
             cutover_timeout: Self::DEFAULT_CUTOVER_TIMEOUT,
+            link: None,
         })
     }
 
@@ -2116,8 +2129,8 @@ impl ClusterSettings {
     /// `ca_file` holds the certificate authorities that sign etcd's server
     /// certificates, `cert_file` this node's client certificate chain and
     /// `key_file` its private key, all PEM (`KNOTREL_CLUSTER_ETCD_ENDPOINTS`,
-    /// `_CA_FILE`, `_CERT_FILE`, `_KEY_FILE`). The files are read when the
-    /// server starts, not here.
+    /// `_CA_FILE`, `_CERT_FILE`, `_KEY_FILE`). The files are read by
+    /// [`ServerConfig::with_cluster`], not here.
     ///
     /// # Errors
     ///
@@ -2188,8 +2201,47 @@ impl ClusterSettings {
         Ok(self)
     }
 
+    /// Sets the URL other nodes use to reach this node's internal listener
+    /// (`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`): an `http://` or
+    /// `https://` origin such as `http://10.0.0.1:7000`, with the same rules
+    /// as the advertised client URL. Needed when the internal listener binds
+    /// every interface (`0.0.0.0` or `[::]`) and other nodes reach it at an
+    /// address other than the client URL's host, or through a proxy.
+    ///
+    /// Without it, other nodes use `http://` and the internal listener's
+    /// address, or, when the listener binds every interface, the advertised
+    /// client URL's host with the internal listener's port.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` when
+    /// the value is not such an origin.
+    ///
+    /// ```
+    /// use knotrel_server::ClusterSettings;
+    ///
+    /// let cluster = ClusterSettings::new("n1", "https://n1.example:8080", "0.0.0.0:7000".parse()?)?
+    ///     .with_internal_advertise_url("http://10.0.0.1:7000/")?;
+    /// assert_eq!(cluster.internal_advertise_url(), Some("http://10.0.0.1:7000"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_internal_advertise_url(mut self, url: &str) -> Result<Self, ConfigError> {
+        self.internal_advertise_url = Some(parse_origin(
+            Setting::ClusterInternalAdvertiseUrl,
+            url,
+            false,
+        )?);
+        Ok(self)
+    }
+
     /// This node's identifier (`KNOTREL_CLUSTER_NODE_ID`).
     pub fn node_id(&self) -> &str {
+        self.node_id.as_str()
+    }
+
+    /// This node's identifier as the control plane's validated
+    /// [`ClusterNodeId`], for registration and ownership claims.
+    pub(crate) fn cluster_node_id(&self) -> &ClusterNodeId {
         &self.node_id
     }
 
@@ -2205,6 +2257,12 @@ impl ClusterSettings {
         self.internal_listen
     }
 
+    /// The URL other nodes use to reach this node's internal listener, if
+    /// set ([`Self::with_internal_advertise_url`]).
+    pub fn internal_advertise_url(&self) -> Option<&str> {
+        self.internal_advertise_url.as_deref()
+    }
+
     /// The bound of the write cutover of a planned move
     /// (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`).
     pub fn cutover_timeout(&self) -> Duration {
@@ -2212,9 +2270,51 @@ impl ClusterSettings {
     }
 
     /// The etcd control plane's settings ([`Self::with_etcd`]).
-    #[allow(dead_code)] // Consumed by the control-plane wiring.
     pub(crate) fn etcd(&self) -> Option<&EtcdSettings> {
         self.etcd.as_ref()
+    }
+
+    /// Sets the lease timing of the test control plane
+    /// ([`Self::with_control_plane_for_test`]), so a test can renew fast.
+    #[cfg(test)]
+    pub(crate) fn with_lease_timing_for_test(
+        mut self,
+        timing: crate::cluster::LeaseTiming,
+    ) -> Self {
+        self.link
+            .as_mut()
+            .expect("set after with_control_plane_for_test")
+            .timing = timing;
+        self
+    }
+
+    /// The connection to the control plane, set once
+    /// [`ServerConfig::with_cluster`] accepted these settings.
+    pub(crate) fn control_plane_link(&self) -> Option<&crate::cluster::ControlPlaneLink> {
+        self.link.as_ref()
+    }
+
+    /// Uses `plane` as the control plane instead of etcd, with `clock` for
+    /// lease deadlines. With `background` false no task joins the cluster
+    /// or renews the lease: the test drives them. Test instrumentation:
+    /// cluster contract tests run several in-process nodes on one in-memory
+    /// control plane.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_control_plane_for_test(
+        mut self,
+        plane: std::sync::Arc<dyn knotrel_cluster::ControlPlane>,
+        clock: std::sync::Arc<dyn knotrel_runtime::LeaseClock>,
+        background: bool,
+    ) -> Self {
+        self.link = Some(crate::cluster::ControlPlaneLink {
+            plane,
+            clock,
+            timing: crate::cluster::LeaseTiming::standard(),
+            background,
+        });
+        self
     }
 }
 
@@ -2228,10 +2328,11 @@ fn cluster_settings(
     settings: &BTreeMap<Setting, String>,
     address: SocketAddr,
 ) -> Result<Option<ClusterSettings>, ConfigError> {
-    const DEPENDENT: [Setting; 8] = [
+    const DEPENDENT: [Setting; 9] = [
         Setting::ClusterNodeId,
         Setting::ClusterAdvertiseUrl,
         Setting::ClusterInternalListen,
+        Setting::ClusterInternalAdvertiseUrl,
         Setting::ClusterEtcdEndpoints,
         Setting::ClusterEtcdCaFile,
         Setting::ClusterEtcdCertFile,
@@ -2296,6 +2397,10 @@ fn cluster_settings(
         required(Setting::ClusterEtcdCertFile)?,
         required(Setting::ClusterEtcdKeyFile)?,
     )?;
+    let cluster = match settings.get(&Setting::ClusterInternalAdvertiseUrl) {
+        Some(value) => cluster.with_internal_advertise_url(value)?,
+        None => cluster,
+    };
     let cluster = match settings.get(&Setting::ClusterCutoverTimeoutMs) {
         Some(value) => {
             let millis = parse_decimal(Setting::ClusterCutoverTimeoutMs, value)?;
@@ -2420,7 +2525,7 @@ fn parse_origin(key: Setting, value: &str, https_only: bool) -> Result<String, C
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2473,6 +2578,7 @@ mod tests {
                 "KNOTREL_CLUSTER_NODE_ID",
                 "KNOTREL_CLUSTER_ADVERTISE_URL",
                 "KNOTREL_CLUSTER_INTERNAL_LISTEN",
+                "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
                 "KNOTREL_CLUSTER_ETCD_ENDPOINTS",
                 "KNOTREL_CLUSTER_ETCD_CA_FILE",
                 "KNOTREL_CLUSTER_ETCD_CERT_FILE",
@@ -3731,6 +3837,23 @@ mod tests {
     }
 
     /// The variables of a valid cluster node, without the data directory.
+    /// Test TLS credentials of the etcd client (`knotrel-cluster` fixtures):
+    /// `with_cluster` loads them.
+    pub(crate) const TEST_ETCD_CA: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../knotrel-cluster/tests/fixtures/tls/ca.pem"
+    );
+    /// See [`TEST_ETCD_CA`].
+    pub(crate) const TEST_ETCD_CERT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../knotrel-cluster/tests/fixtures/tls/client.pem"
+    );
+    /// See [`TEST_ETCD_CA`].
+    pub(crate) const TEST_ETCD_KEY: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../knotrel-cluster/tests/fixtures/tls/client-key.pem"
+    );
+
     fn cluster_variables() -> Vec<(&'static str, &'static str)> {
         vec![
             ("KNOTREL_CLUSTER", "true"),
@@ -3742,9 +3865,9 @@ mod tests {
                 "KNOTREL_CLUSTER_ETCD_ENDPOINTS",
                 "https://etcd-0.internal:2379, https://etcd-1.internal:2379",
             ),
-            ("KNOTREL_CLUSTER_ETCD_CA_FILE", "/etc/knotrel/ca.pem"),
-            ("KNOTREL_CLUSTER_ETCD_CERT_FILE", "/etc/knotrel/n1.pem"),
-            ("KNOTREL_CLUSTER_ETCD_KEY_FILE", "/etc/knotrel/n1-key.pem"),
+            ("KNOTREL_CLUSTER_ETCD_CA_FILE", TEST_ETCD_CA),
+            ("KNOTREL_CLUSTER_ETCD_CERT_FILE", TEST_ETCD_CERT),
+            ("KNOTREL_CLUSTER_ETCD_KEY_FILE", TEST_ETCD_KEY),
         ]
     }
 
@@ -3796,18 +3919,30 @@ mod tests {
                 "https://etcd-1.internal:2379"
             ]
         );
-        assert_eq!(etcd.ca_file, std::path::Path::new("/etc/knotrel/ca.pem"));
-        assert_eq!(etcd.cert_file, std::path::Path::new("/etc/knotrel/n1.pem"));
-        assert_eq!(
-            etcd.key_file,
-            std::path::Path::new("/etc/knotrel/n1-key.pem")
-        );
+        assert_eq!(etcd.ca_file, std::path::Path::new(TEST_ETCD_CA));
+        assert_eq!(etcd.cert_file, std::path::Path::new(TEST_ETCD_CERT));
+        assert_eq!(etcd.key_file, std::path::Path::new(TEST_ETCD_KEY));
+        assert!(cluster.control_plane_link().is_some());
+        assert_eq!(cluster.internal_advertise_url(), None);
         drop(config);
         std::fs::remove_dir_all(&dir).unwrap();
 
         let mut pairs = cluster_variables();
         pairs.push(("KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS", "250"));
+        pairs.push((
+            "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
+            "http://10.0.0.9:7000/",
+        ));
         let (config, dir) = load_cluster("cluster-cutover", &pairs);
+        assert_eq!(
+            config
+                .as_ref()
+                .unwrap()
+                .cluster()
+                .unwrap()
+                .internal_advertise_url(),
+            Some("http://10.0.0.9:7000")
+        );
         assert_eq!(
             config.unwrap().cluster().unwrap().cutover_timeout(),
             Duration::from_millis(250)
@@ -3920,6 +4055,11 @@ mod tests {
                 "KNOTREL_CLUSTER_INTERNAL_LISTEN",
                 "127.0.0.1:8080",
                 "KNOTREL_CLUSTER_INTERNAL_LISTEN must differ from KNOTREL_ADDR",
+            ),
+            (
+                "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
+                "10.0.0.1:7000",
+                "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL must be",
             ),
             (
                 "KNOTREL_CLUSTER_ETCD_ENDPOINTS",
@@ -4100,8 +4240,28 @@ mod tests {
             error.starts_with("KNOTREL_CLUSTER requires an etcd control plane"),
             "{error}"
         );
-        let with_etcd = settings
+        let unreadable = settings
+            .clone()
             .with_etcd(vec!["https://etcd:2379".into()], "ca", "cert", "key")
+            .unwrap();
+        let error = config
+            .clone()
+            .with_cluster(unreadable)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(
+                "KNOTREL_CLUSTER_ETCD_ENDPOINTS: the etcd TLS credentials cannot be loaded"
+            ),
+            "{error}"
+        );
+        let with_etcd = settings
+            .with_etcd(
+                vec!["https://etcd:2379".into()],
+                TEST_ETCD_CA,
+                TEST_ETCD_CERT,
+                TEST_ETCD_KEY,
+            )
             .unwrap();
         let same_address = ClusterSettings::new("n1", "http://n1:8080", config.address())
             .unwrap()
