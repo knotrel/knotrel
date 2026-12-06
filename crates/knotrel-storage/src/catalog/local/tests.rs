@@ -25,6 +25,7 @@ fn graph(id: &str, tenant: Option<&str>) -> CatalogGraph {
         environment: Some("prod".into()),
         metadata,
         lifecycle: GraphLifecycle::Active,
+        ownership: None,
     }
 }
 
@@ -87,12 +88,12 @@ fn every_damage_is_detected() {
         assert!(decode_catalog(&damaged, 10).is_err(), "byte {index}");
     }
     let mut newer = bytes.clone();
-    newer[8] = 2;
+    newer[8] = 3;
     let crc = crc32c(&newer[..12]);
     newer[12..16].copy_from_slice(&crc.to_le_bytes());
     assert_eq!(
         decode_catalog(&newer, 10),
-        Err(CatalogError::UnsupportedVersion { found: 2 })
+        Err(CatalogError::UnsupportedVersion { found: 3 })
     );
 }
 
@@ -622,4 +623,136 @@ fn a_catalog_over_the_size_bound_is_not_published() {
         Err(CatalogError::Invalid(TOO_LARGE.into()))
     );
     assert_eq!(store.load().unwrap(), Catalog::new());
+}
+
+/// A catalog with cluster data: stamps on two graphs, one quarantined.
+fn cluster_sample() -> Catalog {
+    let mut catalog = sample();
+    let stamp = |node: &str, epoch| OwnershipStamp {
+        node: node.into(),
+        epoch,
+    };
+    catalog.set_ownership("default", stamp("n1", 1)).unwrap();
+    catalog
+        .set_ownership("g_b", stamp("node-2", u64::MAX))
+        .unwrap();
+    catalog.create_graph(graph("g_c", None), None, 10).unwrap();
+    catalog.quarantine("g_c").unwrap();
+    catalog
+}
+
+#[test]
+fn cluster_data_is_written_in_version_2() {
+    // Without cluster data: version 1, as 1.4 wrote it.
+    assert_eq!(encode_catalog(&sample())[8], 1);
+    let catalog = cluster_sample();
+    let bytes = encode_catalog(&catalog);
+    assert_eq!(u16::from_le_bytes([bytes[8], bytes[9]]), 2);
+    assert_eq!(decode_catalog(&bytes, 10), Ok(catalog.clone()));
+    assert_eq!(encode_catalog(&decode_catalog(&bytes, 10).unwrap()), bytes);
+    // A catalog without cluster data in version 2 round-trips too.
+    let plain = encode_catalog_as(&sample(), 2);
+    assert_eq!(decode_catalog(&plain, 10), Ok(sample()));
+    for cut in 0..bytes.len() {
+        assert!(decode_catalog(&bytes[..cut], 10).is_err(), "cut at {cut}");
+    }
+    for index in 0..bytes.len() {
+        let mut damaged = bytes.clone();
+        damaged[index] ^= 0x04;
+        assert!(decode_catalog(&damaged, 10).is_err(), "byte {index}");
+    }
+}
+
+#[test]
+fn every_version_2_rule_is_checked() {
+    let mut catalog = Catalog::new();
+    catalog.create_graph(graph("ga", None), None, 0).unwrap();
+    catalog
+        .set_ownership(
+            "ga",
+            OwnershipStamp {
+                node: "n1".into(),
+                epoch: 1,
+            },
+        )
+        .unwrap();
+    // The body ends with the stamp (presence, "n1", epoch: 13 bytes) and
+    // the creation count (4 bytes).
+    let ownership = |body: &[u8]| body.len() - 4 - 13;
+    // The lifecycle byte before the stamp: quarantined is 2, 3 is unknown.
+    let bytes = edited(&catalog, |body| {
+        let at = ownership(body) - 1;
+        body[at] = 3;
+    });
+    assert_eq!(
+        decode_catalog(&bytes, 10),
+        Err(CatalogError::Corrupt(CorruptKind::InvalidValue))
+    );
+    // An unknown presence byte of the stamp.
+    let bytes = edited(&catalog, |body| {
+        let at = ownership(body);
+        body[at] = 2;
+    });
+    assert_eq!(
+        decode_catalog(&bytes, 10),
+        Err(CatalogError::Corrupt(CorruptKind::InvalidValue))
+    );
+    // Epoch 0 breaks the stamp's rule.
+    let bytes = edited(&catalog, |body| {
+        let len = body.len();
+        body[len - 4 - 8..len - 4].copy_from_slice(&0u64.to_le_bytes());
+    });
+    assert_eq!(
+        decode_catalog(&bytes, 10),
+        Err(CatalogError::Corrupt(CorruptKind::InvalidValue))
+    );
+    // Quarantined is not a lifecycle of version 1.
+    let mut quarantined = Catalog::new();
+    quarantined
+        .create_graph(graph("ga", None), None, 0)
+        .unwrap();
+    let mut bytes = encode_catalog(&quarantined);
+    let lifecycle = bytes.len() - TRAILER_LEN - 4 - 1;
+    bytes[lifecycle] = 2;
+    let end = bytes.len() - 4;
+    let crc = crc32c(&bytes[..end]);
+    bytes[end..].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(
+        decode_catalog(&bytes, 10),
+        Err(CatalogError::Corrupt(CorruptKind::InvalidValue))
+    );
+}
+
+#[test]
+fn the_store_never_writes_an_older_version_than_it_found() {
+    let dir = TestDir::new();
+    let versions = |dir: &std::path::Path| {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "knrc"))
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|path| std::fs::read(path).unwrap()[8])
+            .collect::<Vec<_>>()
+    };
+    {
+        let store = LocalCatalogStore::open(&dir.0, LocalCatalogOptions::default()).unwrap();
+        assert_eq!(store.format_version(), 1);
+        store.publish(&sample()).unwrap();
+        assert_eq!(versions(&dir.0), [1]);
+        store.publish(&cluster_sample()).unwrap();
+        assert_eq!(store.format_version(), 2);
+        // Even without cluster data, this directory stays in version 2.
+        store.publish(&sample()).unwrap();
+        assert_eq!(versions(&dir.0), [2]);
+    }
+    let store = LocalCatalogStore::open(&dir.0, LocalCatalogOptions::default()).unwrap();
+    assert_eq!(store.format_version(), 1);
+    assert_eq!(store.load(), Ok(sample()));
+    assert_eq!(store.format_version(), 2);
+    store.publish(&sample()).unwrap();
+    assert_eq!(versions(&dir.0), [2]);
 }

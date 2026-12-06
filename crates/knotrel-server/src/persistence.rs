@@ -170,9 +170,12 @@ impl Persistence {
         }
         // The storage format is checked, and upgraded only with the opt-in
         // (ADR 0021 decision 7, #294), before the catalog is opened.
+        // Cluster mode records ownership stamps in catalog version 2
+        // (ADR 0026); `with_cluster` requires the opt-in.
         let upgrade = UpgradeOptions {
             allow_upgrade: config.storage_format_upgrade(),
             max_graphs: config.max_graphs(),
+            cluster: config.cluster().is_some(),
         };
         let upgraded =
             prepare_data_dir(&dir, upgrade).map_err(|error| upgrade_refusal(&error, &dir))?;
@@ -200,6 +203,12 @@ impl Persistence {
         }
         for graph_id in &report.finished_deletions {
             tracing::info!(graph_id, "finished a deletion published before the restart");
+        }
+        for graph in &report.quarantined {
+            tracing::warn!(
+                graph_id = graph.id.as_str(),
+                "kept a quarantined copy, not loaded"
+            );
         }
         for path in &report.removed_orphans {
             tracing::info!(path = %path.display(), "removed a graph directory without a catalog entry");

@@ -184,9 +184,9 @@ pub(crate) async fn migrate(
         .value;
     let this = Move::of(service, graphs, cluster, id, &entry)
         .ok_or_else(|| refused("only durable and external/snapshot graphs move"))?;
-    if this.installed() {
-        // A copy this node handed over earlier: the catalog cleanup of
-        // ADR 0031 removes it first.
+    if this.kept() {
+        // A copy this node handed over earlier, quarantined: the catalog
+        // cleanup of ADR 0031 removes it first.
         return Err(refused("this node keeps an earlier copy of the graph"));
     }
     this.record_intent().map_err(|error| {
@@ -333,6 +333,16 @@ impl Move<'_> {
     /// Whether the local catalog has the graph: [`Self::install`] ran.
     fn installed(&self) -> bool {
         self.data_dir().catalog().contains(&self.id)
+    }
+
+    /// Whether the local catalog has the graph in any state, a quarantined
+    /// copy included.
+    fn kept(&self) -> bool {
+        self.data_dir()
+            .catalog()
+            .transaction()
+            .graph(&self.id)
+            .is_some()
     }
 
     /// Writes the move's intent file durably ([`intent_file`]).

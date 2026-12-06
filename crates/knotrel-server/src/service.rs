@@ -2701,6 +2701,11 @@ impl Service {
                     .expect("with_cluster attaches a control plane")
                     .clone(),
                 runtime.clone(),
+                Arc::clone(
+                    config
+                        .persistence()
+                        .expect("cluster mode requires a data directory"),
+                ),
             );
             runtime
                 .enable_fencing(node.fencing())

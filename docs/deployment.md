@@ -348,8 +348,10 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
      without a decision.
 
   To roll back, restore the backups with the previous release into a fresh
-  data directory; what was written after them is lost. No format of 1.5
-  needs an upgrade: a 1.4 data directory opens as it is
+  data directory; what was written after them is lost. Outside cluster mode
+  no format of 1.5 needs an upgrade: a 1.4 data directory opens as it is.
+  Cluster mode (experimental) upgrades the catalog at its first start, which
+  is why it requires `KNOTREL_STORAGE_FORMAT_UPGRADE=true`
   ([compatibility.md](compatibility.md#71-storage-format-versions)).
 
 ## Backup and restore

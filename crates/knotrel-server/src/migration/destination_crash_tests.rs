@@ -163,22 +163,20 @@ async fn a_destination_crash_at_any_step_ends_with_one_owner() {
             continue;
         }
         assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap(), "{stop:?}");
-        assert_eq!(entry.epoch, Epoch::new(2), "{stop:?}");
+        // Its claim at epoch 2 went with the crash after Claimed: the
+        // restarted node claims epoch 3.
+        let epoch = if stop == Step::Claimed { 3 } else { 2 };
+        assert_eq!(entry.epoch, Epoch::new(epoch), "{stop:?}");
         assert_eq!(
             try_link(&n0, &id, 10).await.0,
             StatusCode::MISDIRECTED_REQUEST
         );
-        if stop == Step::Claimed {
-            // Its claim went with the crash: claiming again after a restart
-            // is the planned join (#161), so nobody serves the graph.
-            assert_eq!(
-                try_link(n1, &id, 10).await.0,
-                StatusCode::SERVICE_UNAVAILABLE
-            );
-            continue;
+        // Committed: the destination installed the copy and serves it. A
+        // record left committed after the claim stays until a later move
+        // replaces it.
+        if stop != Step::Claimed {
+            assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
         }
-        // Committed: the destination installed the copy and serves it.
-        assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
         assert!(connected(n1, &id).await, "{stop:?}");
         link(n1, &id, 10).await;
     }
@@ -244,11 +242,15 @@ async fn publish_and_commit(move_: &mut CutOver<'_>) -> Result<(), MoveError> {
 }
 
 /// Recovers the restarted source of `process` in one round: a cutover is
-/// then followed in the background.
-async fn recover_source(process: &Process) {
+/// then followed in the background. Returns what is left, the adoption of
+/// a graph whose move is still in cutover.
+async fn recover_source(process: &Process) -> Recovery {
     let node = process.node();
     let graphs = Graphs::new(&node.config);
-    assert!(Recovery::scan(&graphs).round(&node.service, &graphs).await);
+    let mut recovery = Recovery::scan(&graphs);
+    recovery.round(&node.service, &graphs).await;
+    assert!(recovery.moves_resolved());
+    recovery
 }
 
 #[tokio::test]
@@ -283,13 +285,11 @@ async fn a_source_crash_while_copying_aborts_the_move() {
     assert!(!copy_dir(&root, &id).exists());
     let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
     assert_eq!(entry.owner, ClusterNodeId::new("n0").unwrap());
-    assert_eq!(entry.epoch, Epoch::new(1));
-    // The source's claim went with the crash: nobody serves the graph until
-    // the planned join (#161) claims it again.
-    assert_eq!(
-        try_link(n0.node(), &id, 10).await.0,
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    // The source's claim went with the crash: the restarted source claims
+    // the graph again, at the next epoch, and serves it.
+    assert_eq!(entry.epoch, Epoch::new(2));
+    assert!(connected(n0.node(), &id).await);
+    link(n0.node(), &id, 10).await;
 }
 
 #[tokio::test]
@@ -321,8 +321,9 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
             continue;
         }
         // The restarted source aborts once the bound passed again, before
-        // the destination commits.
-        recover_source(&n0).await;
+        // the destination commits; it cannot claim the graph meanwhile.
+        let mut recovery = recover_source(&n0).await;
+        assert!(!recovery.is_done());
         eventually(async || {
             let record = n1.client.migration(graph(&id)).await.unwrap();
             record.is_some_and(|record| record.value.state == MigrationState::Aborted)
@@ -336,6 +337,11 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
         assert!(!quarantined(n0.node(), &id));
         let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
         assert_eq!(entry.owner, ClusterNodeId::new("n0").unwrap());
+        // After the abort the source adopts the graph again.
+        let graphs0 = Graphs::new(&n0.node().config);
+        assert!(recovery.round(&n0.node().service, &graphs0).await);
+        assert!(connected(n0.node(), &id).await);
+        link(n0.node(), &id, 10).await;
     }
 }
 

@@ -22,6 +22,14 @@
 //! The catalog stores engine, authority, persistence and residency as tokens
 //! that the runtime maps to its own types, as snapshots do.
 //!
+//! In cluster mode (new in 1.5.0, Experimental) a graph also carries the
+//! [`OwnershipStamp`] its node recorded before claiming it, and a copy the
+//! cluster gave to another node is kept [`GraphLifecycle::Quarantined`]
+//! ([ADR 0026](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md)
+//! decisions 3 and 5). Both need catalog format version
+//! [`CLUSTER_CATALOG_FORMAT_VERSION`]; a catalog without them is written in
+//! version [`CATALOG_FORMAT_VERSION`], as in 1.4.
+//!
 //! [`LocalCatalogStore`] keeps the catalog in the data directory, in the
 //! format of [`encode_catalog`]; [`MemoryCatalogStore`] is an in-memory
 //! implementation with fault injection.
@@ -43,8 +51,12 @@ pub use local::{
 };
 pub use memory::MemoryCatalogStore;
 
-/// The catalog format version written by this build.
+/// The catalog format version written for a catalog without cluster data,
+/// as by 1.4.
 pub const CATALOG_FORMAT_VERSION: u16 = 1;
+/// The catalog format version that records ownership stamps and quarantined
+/// copies, written only in cluster mode (new in 1.5.0, Experimental).
+pub const CLUSTER_CATALOG_FORMAT_VERSION: u16 = 2;
 /// How long a creation entry lasts from its creation time: 24 hours, in
 /// milliseconds (ADR 0022, decision 4).
 pub const CREATION_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
@@ -63,6 +75,38 @@ pub enum GraphLifecycle {
     /// The graph's deletion is durable; its files may still exist. At startup
     /// the deletion is finished and the graph is never loaded.
     Deleting,
+    /// The cluster gave the graph to another node, or recorded an epoch
+    /// this copy does not know: the copy is kept for the operator, never
+    /// loaded, served or adopted (ADR 0026 decision 5, ADR 0031). Only a
+    /// deletion leaves this state. Cluster mode only (new in 1.5.0,
+    /// Experimental; catalog format version 2).
+    Quarantined,
+}
+
+/// The claim a node recorded before claiming a graph in cluster mode
+/// (ADR 0026 decision 3): its node identifier and the ownership epoch it
+/// was about to claim. New in 1.5.0, Experimental; catalog format version 2.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct OwnershipStamp {
+    /// The cluster node identifier, 1 to [`MAX_TEXT_BYTES`] bytes.
+    pub node: String,
+    /// The epoch, at least 1.
+    pub epoch: u64,
+}
+
+impl OwnershipStamp {
+    /// Checks the node identifier's length and that the epoch is at least 1.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Invalid`] naming the field.
+    pub fn validate(&self) -> Result<(), CatalogError> {
+        check_id("ownership node", &self.node)?;
+        if self.epoch == 0 {
+            return Err(invalid("ownership epoch"));
+        }
+        Ok(())
+    }
 }
 
 /// The record of one persisted graph.
@@ -98,9 +142,20 @@ pub struct CatalogGraph {
     pub metadata: BTreeMap<String, String>,
     /// Lifecycle state.
     pub lifecycle: GraphLifecycle,
+    /// The newest claim recorded by the node that keeps this copy, in
+    /// cluster mode (new in 1.5.0, Experimental); `None` otherwise.
+    pub ownership: Option<OwnershipStamp>,
 }
 
 impl CatalogGraph {
+    /// Whether the graph needs catalog format version
+    /// [`CLUSTER_CATALOG_FORMAT_VERSION`]: it has an ownership stamp or is
+    /// quarantined.
+    #[must_use]
+    pub fn needs_cluster_format(&self) -> bool {
+        self.ownership.is_some() || self.lifecycle == GraphLifecycle::Quarantined
+    }
+
     /// Checks every field against its bound and syntax.
     ///
     /// # Errors
@@ -137,6 +192,9 @@ impl CatalogGraph {
             })
         {
             return Err(invalid("metadata"));
+        }
+        if let Some(stamp) = &self.ownership {
+            stamp.validate()?;
         }
         Ok(())
     }
@@ -330,6 +388,18 @@ impl Catalog {
         &self.creations
     }
 
+    /// The oldest catalog format version that can hold this catalog:
+    /// [`CLUSTER_CATALOG_FORMAT_VERSION`] if a graph has an ownership stamp
+    /// or is quarantined, else [`CATALOG_FORMAT_VERSION`].
+    #[must_use]
+    pub fn required_version(&self) -> u16 {
+        if self.graphs.values().any(CatalogGraph::needs_cluster_format) {
+            CLUSTER_CATALOG_FORMAT_VERSION
+        } else {
+            CATALOG_FORMAT_VERSION
+        }
+    }
+
     fn find_creation(&self, tenant_id: Option<&str>, key: &str) -> Option<&CreationEntry> {
         self.creations
             .iter()
@@ -435,23 +505,72 @@ impl Catalog {
     /// [`CatalogError::Invalid`]; [`CatalogError::UnknownGraph`] if it is not
     /// catalogued; [`CatalogError::GraphDeleting`] if it is being deleted or
     /// `graph` itself is marked `deleting` (use
-    /// [`mark_deleting`](Self::mark_deleting)).
+    /// [`mark_deleting`](Self::mark_deleting));
+    /// [`CatalogError::GraphQuarantined`] if it or `graph` is quarantined (use
+    /// [`quarantine`](Self::quarantine)).
     pub fn update_graph(&mut self, graph: CatalogGraph) -> Result<(), CatalogError> {
         graph.validate()?;
         let Some(current) = self.graphs.get_mut(&graph.graph_id) else {
             return Err(CatalogError::UnknownGraph(graph.graph_id));
         };
-        if current.lifecycle == GraphLifecycle::Deleting
-            || graph.lifecycle == GraphLifecycle::Deleting
-        {
-            return Err(CatalogError::GraphDeleting(graph.graph_id));
+        for lifecycle in [current.lifecycle, graph.lifecycle] {
+            match lifecycle {
+                GraphLifecycle::Active => {}
+                GraphLifecycle::Deleting => {
+                    return Err(CatalogError::GraphDeleting(graph.graph_id));
+                }
+                GraphLifecycle::Quarantined => {
+                    return Err(CatalogError::GraphQuarantined(graph.graph_id));
+                }
+            }
         }
         *current = graph;
         Ok(())
     }
 
-    /// Marks a graph `deleting`: the first step of a deletion. Marking a
-    /// graph already `deleting` changes nothing.
+    /// Records `stamp` as the newest claim of the active graph `graph_id`
+    /// (cluster mode, ADR 0026 decision 3).
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Invalid`] if the stamp is invalid; as
+    /// [`update_graph`](Self::update_graph) otherwise.
+    pub fn set_ownership(
+        &mut self,
+        graph_id: &str,
+        stamp: OwnershipStamp,
+    ) -> Result<(), CatalogError> {
+        let mut graph = self
+            .graphs
+            .get(graph_id)
+            .ok_or_else(|| CatalogError::UnknownGraph(graph_id.to_owned()))?
+            .clone();
+        graph.ownership = Some(stamp);
+        self.update_graph(graph)
+    }
+
+    /// Quarantines the graph `graph_id` (cluster mode, ADR 0026 decision 5):
+    /// from then on it is never loaded again. Quarantining a graph already
+    /// quarantined changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::UnknownGraph`] if it is not catalogued;
+    /// [`CatalogError::GraphDeleting`] if it is being deleted.
+    pub fn quarantine(&mut self, graph_id: &str) -> Result<(), CatalogError> {
+        let graph = self
+            .graphs
+            .get_mut(graph_id)
+            .ok_or_else(|| CatalogError::UnknownGraph(graph_id.to_owned()))?;
+        if graph.lifecycle == GraphLifecycle::Deleting {
+            return Err(CatalogError::GraphDeleting(graph_id.to_owned()));
+        }
+        graph.lifecycle = GraphLifecycle::Quarantined;
+        Ok(())
+    }
+
+    /// Marks a graph `deleting`: the first step of a deletion, quarantined
+    /// graphs included. Marking a graph already `deleting` changes nothing.
     ///
     /// # Errors
     ///
@@ -546,6 +665,8 @@ pub enum CatalogError {
     UnknownGraph(String),
     /// The graph is being deleted.
     GraphDeleting(String),
+    /// The graph's copy is quarantined (cluster mode, new in 1.5.0).
+    GraphQuarantined(String),
     /// A creation with an idempotency key was refused; carries the decision.
     CreationRefused(CreationDecision),
     /// The data directory holds an interrupted storage format upgrade, which
@@ -572,6 +693,7 @@ impl fmt::Display for CatalogError {
             Self::DuplicateGraph(id) => write!(f, "graph {id:?} is already catalogued"),
             Self::UnknownGraph(id) => write!(f, "graph {id:?} is not catalogued"),
             Self::GraphDeleting(id) => write!(f, "graph {id:?} is being deleted"),
+            Self::GraphQuarantined(id) => write!(f, "graph {id:?} is quarantined"),
             Self::CreationRefused(decision) => write!(f, "creation refused: {decision:?}"),
             Self::UpgradeUnfinished => f.write_str(
                 "an interrupted storage format upgrade of the data directory is unfinished; \
