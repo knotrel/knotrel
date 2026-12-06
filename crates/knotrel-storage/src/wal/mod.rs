@@ -21,7 +21,11 @@
 //!   not the active segment.
 //! - A truncation hold ([`LogStore::place_hold`]) keeps every segment needed
 //!   to read the records after a position, for example while a backup copies
-//!   them (ADR 0021).
+//!   them (ADR 0021) or a migration streams them (ADR 0028).
+//! - Segments are removed by [`LogStore::remove_segments`], which the commit
+//!   path calls after each published checkpoint with the [`retained_floor`],
+//!   and by [`LogStore::release_hold`], which removes at once, for the last
+//!   floor passed, the segments that only the released hold kept.
 //! - After an append or sync error the store is failed: every later call
 //!   returns [`WalError::Failed`], and the graph comes back only by reopening
 //!   the log from disk. A failed `fsync` is never retried on the same file.
@@ -383,7 +387,13 @@ pub trait LogStore: Send + Sync + fmt::Debug {
     /// position; [`WalError::Failed`].
     fn place_hold(&self, position: CommitPosition) -> Result<HoldId, WalError>;
 
-    /// Releases a hold.
+    /// Releases a hold, then removes the segments that only this hold kept:
+    /// those [`segment_deletable`] allows for the floor of the last
+    /// [`remove_segments`](Self::remove_segments) call and the remaining
+    /// holds. Before any such call, nothing is removed. A removal error is
+    /// not reported here: the hold is released all the same, and the
+    /// segments stay until the next `remove_segments` call. Blocking: it may
+    /// remove files, so call it off an asynchronous runtime's worker threads.
     ///
     /// # Errors
     ///
@@ -398,6 +408,10 @@ pub trait LogStore: Send + Sync + fmt::Debug {
     /// The caller passes the [`retained_floor`] of the checkpoints published
     /// durably, so a segment is removed only after the checkpoint covering it
     /// is durable.
+    ///
+    /// The store remembers `floor` (in memory only), so that
+    /// [`release_hold`](Self::release_hold) can remove the segments a
+    /// released hold kept without waiting for the next call.
     ///
     /// # Errors
     ///
