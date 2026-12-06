@@ -51,16 +51,18 @@ fn release_directory(dir: &Path) -> Catalog {
     catalog
 }
 
-/// Every file of `dir` with its bytes, sorted by name.
+/// Every file of `dir` with its bytes, sorted by name, except the store's
+/// lock file: a store may hold it, and Windows refuses to read a locked
+/// file.
 fn snapshot(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
         .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_name() != "store.lock")
         .map(|entry| {
-            let entry = entry.unwrap();
             let name = entry.file_name().into_string().unwrap();
             (name, std::fs::read(entry.path()).unwrap())
         })
-        .filter(|(name, _)| name != "store.lock")
         .collect();
     files.sort();
     files
@@ -183,6 +185,7 @@ fn the_opt_in_upgrades_the_directory() {
     assert_eq!(store.load(), Ok(catalog.clone()));
     assert_eq!(store.format_version(), 2);
     store.publish(&catalog).unwrap();
+    drop(store);
     assert_eq!(catalog_versions(&dir.0), [2]);
 }
 
