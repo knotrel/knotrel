@@ -768,6 +768,7 @@ pub fn knotrel_storage::backup::verify_backup(dir: &std::path::Path, limits: &kn
 pub fn knotrel_storage::backup::verify_backup_set(dir: &std::path::Path) -> core::result::Result<knotrel_storage::backup::VerifiedBackup, knotrel_storage::backup::BackupError>
 pub mod knotrel_storage::catalog
 pub const knotrel_storage::catalog::CATALOG_FORMAT_VERSION: u16 = 1u16
+pub const knotrel_storage::catalog::CLUSTER_CATALOG_FORMAT_VERSION: u16 = 2u16
 pub const knotrel_storage::catalog::CREATION_WINDOW_MS: u64 = 86_400_000u64
 pub struct knotrel_storage::catalog::Catalog { /* private fields */ }
 impl core::clone::Clone for knotrel_storage::catalog::Catalog
@@ -794,7 +795,10 @@ pub fn knotrel_storage::catalog::Catalog::is_empty(&self) -> bool
 pub fn knotrel_storage::catalog::Catalog::len(&self) -> usize
 pub fn knotrel_storage::catalog::Catalog::mark_deleting(&mut self, graph_id: &str) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::new() -> Self
+pub fn knotrel_storage::catalog::Catalog::quarantine(&mut self, graph_id: &str) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::remove_graph(&mut self, graph_id: &str) -> core::result::Result<knotrel_storage::catalog::CatalogGraph, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::Catalog::required_version(&self) -> u16
+pub fn knotrel_storage::catalog::Catalog::set_ownership(&mut self, graph_id: &str, stamp: knotrel_storage::catalog::OwnershipStamp) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::update_graph(&mut self, graph: knotrel_storage::catalog::CatalogGraph) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub enum knotrel_storage::catalog::CatalogError
 impl core::clone::Clone for knotrel_storage::catalog::CatalogError
@@ -820,6 +824,8 @@ pub knotrel_storage::catalog::CatalogError::DuplicateGraph(alloc::string::String
 pub knotrel_storage::catalog::CatalogError::DuplicateGraph::0: alloc::string::String
 pub knotrel_storage::catalog::CatalogError::GraphDeleting(alloc::string::String)
 pub knotrel_storage::catalog::CatalogError::GraphDeleting::0: alloc::string::String
+pub knotrel_storage::catalog::CatalogError::GraphQuarantined(alloc::string::String)
+pub knotrel_storage::catalog::CatalogError::GraphQuarantined::0: alloc::string::String
 pub knotrel_storage::catalog::CatalogError::Invalid(alloc::string::String)
 pub knotrel_storage::catalog::CatalogError::Invalid::0: alloc::string::String
 pub knotrel_storage::catalog::CatalogError::Io { op, kind }
@@ -859,6 +865,8 @@ pub knotrel_storage::catalog::CatalogGraph::graph_id: alloc::string::String
 pub knotrel_storage::catalog::CatalogGraph::lifecycle: knotrel_storage::catalog::GraphLifecycle
 pub knotrel_storage::catalog::CatalogGraph::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
 pub knotrel_storage::catalog::CatalogGraph::name: core::option::Option<alloc::string::String>
+pub fn knotrel_storage::catalog::CatalogGraph::needs_cluster_format(&self) -> bool
+pub knotrel_storage::catalog::CatalogGraph::ownership: core::option::Option<knotrel_storage::catalog::OwnershipStamp>
 pub knotrel_storage::catalog::CatalogGraph::persistence: alloc::string::String
 pub knotrel_storage::catalog::CatalogGraph::residency: alloc::string::String
 pub knotrel_storage::catalog::CatalogGraph::revision: u64
@@ -930,6 +938,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::Graph
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::GraphLifecycle
 pub knotrel_storage::catalog::GraphLifecycle::Active
 pub knotrel_storage::catalog::GraphLifecycle::Deleting
+pub knotrel_storage::catalog::GraphLifecycle::Quarantined
 pub struct knotrel_storage::catalog::LocalCatalogOptions
 impl core::clone::Clone for knotrel_storage::catalog::LocalCatalogOptions
 impl core::clone::TrivialClone for knotrel_storage::catalog::LocalCatalogOptions
@@ -958,6 +967,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::Local
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogStore
 impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::LocalCatalogStore
 pub fn knotrel_storage::catalog::LocalCatalogStore::dir(&self) -> &std::path::Path
+pub fn knotrel_storage::catalog::LocalCatalogStore::format_version(&self) -> u16
 pub fn knotrel_storage::catalog::LocalCatalogStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::catalog::LocalCatalogOptions) -> core::result::Result<Self, knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::LocalCatalogStore::options(&self) -> &knotrel_storage::catalog::LocalCatalogOptions
 pub const knotrel_storage::catalog::MAX_CATALOG_BYTES: u64 = 67_108_864u64
@@ -977,6 +987,24 @@ impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::Memory
 pub fn knotrel_storage::catalog::MemoryCatalogStore::fail_next_publish(&self, kind: core::io::error::ErrorKind)
 pub fn knotrel_storage::catalog::MemoryCatalogStore::new() -> Self
 pub fn knotrel_storage::catalog::MemoryCatalogStore::publications(&self) -> u64
+pub struct knotrel_storage::catalog::OwnershipStamp
+impl core::clone::Clone for knotrel_storage::catalog::OwnershipStamp
+impl core::cmp::Eq for knotrel_storage::catalog::OwnershipStamp
+impl core::cmp::PartialEq for knotrel_storage::catalog::OwnershipStamp
+impl core::default::Default for knotrel_storage::catalog::OwnershipStamp
+impl core::fmt::Debug for knotrel_storage::catalog::OwnershipStamp
+impl core::hash::Hash for knotrel_storage::catalog::OwnershipStamp
+impl core::marker::Freeze for knotrel_storage::catalog::OwnershipStamp
+impl core::marker::Send for knotrel_storage::catalog::OwnershipStamp
+impl core::marker::StructuralPartialEq for knotrel_storage::catalog::OwnershipStamp
+impl core::marker::Sync for knotrel_storage::catalog::OwnershipStamp
+impl core::marker::Unpin for knotrel_storage::catalog::OwnershipStamp
+impl core::marker::UnsafeUnpin for knotrel_storage::catalog::OwnershipStamp
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::OwnershipStamp
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::OwnershipStamp
+pub knotrel_storage::catalog::OwnershipStamp::epoch: u64
+pub knotrel_storage::catalog::OwnershipStamp::node: alloc::string::String
+pub fn knotrel_storage::catalog::OwnershipStamp::validate(&self) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::decode_catalog(bytes: &[u8], max_graphs: u64) -> core::result::Result<knotrel_storage::catalog::Catalog, knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::encode_catalog(catalog: &knotrel_storage::catalog::Catalog) -> alloc::vec::Vec<u8>
 pub mod knotrel_storage::checkpoint
@@ -1313,6 +1341,7 @@ impl core::marker::UnsafeUnpin for knotrel_storage::upgrade::UpgradeOptions
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::upgrade::UpgradeOptions
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::upgrade::UpgradeOptions
 pub knotrel_storage::upgrade::UpgradeOptions::allow_upgrade: bool
+pub knotrel_storage::upgrade::UpgradeOptions::cluster: bool
 pub knotrel_storage::upgrade::UpgradeOptions::max_graphs: u64
 pub struct knotrel_storage::upgrade::UpgradeReport
 impl core::clone::Clone for knotrel_storage::upgrade::UpgradeReport
