@@ -211,6 +211,8 @@ pub fn knotrel_runtime::CatalogTxn::has_room(&self) -> bool
 pub fn knotrel_runtime::CatalogTxn::now_ms(&self) -> u64
 pub fn knotrel_runtime::CatalogTxn::publish_creation(&mut self, graph: &knotrel_runtime::CataloguedGraph, creation: core::option::Option<knotrel_runtime::CreationKey<'_>>, prepare: impl core::ops::function::FnOnce(&knotrel_runtime::GraphDirs) -> core::result::Result<(), alloc::string::String>) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_deleting(&mut self, id: &knotrel_runtime::GraphId) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
+pub fn knotrel_runtime::CatalogTxn::publish_ownership(&mut self, id: &knotrel_runtime::GraphId, stamp: knotrel_storage::catalog::OwnershipStamp) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
+pub fn knotrel_runtime::CatalogTxn::publish_quarantine(&mut self, id: &knotrel_runtime::GraphId) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_record(&mut self, id: &knotrel_runtime::GraphId, record: &knotrel_runtime::GraphRecord) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 #[non_exhaustive] pub enum knotrel_runtime::CatalogWriteError
 impl core::clone::Clone for knotrel_runtime::CatalogWriteError
@@ -257,9 +259,11 @@ pub knotrel_runtime::CataloguedGraph::dirs: knotrel_runtime::GraphDirs
 pub knotrel_runtime::CataloguedGraph::id: knotrel_runtime::GraphId
 pub knotrel_runtime::CataloguedGraph::kind: knotrel_runtime::GraphKind
 pub fn knotrel_runtime::CataloguedGraph::new(layout: &knotrel_runtime::DataLayout, id: knotrel_runtime::GraphId, tenant: knotrel_runtime::TenantId, kind: knotrel_runtime::GraphKind, residency: knotrel_runtime::Residency, record: knotrel_runtime::GraphRecord) -> core::result::Result<Self, knotrel_runtime::KindError>
+pub knotrel_runtime::CataloguedGraph::ownership: core::option::Option<knotrel_storage::catalog::OwnershipStamp>
 pub knotrel_runtime::CataloguedGraph::record: knotrel_runtime::GraphRecord
 pub knotrel_runtime::CataloguedGraph::residency: knotrel_runtime::Residency
 pub knotrel_runtime::CataloguedGraph::tenant: knotrel_runtime::TenantId
+pub fn knotrel_runtime::CataloguedGraph::with_ownership(self, stamp: knotrel_storage::catalog::OwnershipStamp) -> Self
 #[non_exhaustive] pub enum knotrel_runtime::CheckpointError
 impl core::clone::Clone for knotrel_runtime::CheckpointError
 impl core::cmp::Eq for knotrel_runtime::CheckpointError
@@ -1677,6 +1681,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::StartupReport
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::StartupReport
 pub knotrel_runtime::StartupReport::finished_deletions: alloc::vec::Vec<alloc::string::String>
 pub knotrel_runtime::StartupReport::graphs: alloc::vec::Vec<knotrel_runtime::CataloguedGraph>
+pub knotrel_runtime::StartupReport::quarantined: alloc::vec::Vec<knotrel_runtime::CataloguedGraph>
 pub knotrel_runtime::StartupReport::removed_orphans: alloc::vec::Vec<std::path::PathBuf>
 pub knotrel_runtime::StartupReport::removed_replace_leftovers: alloc::vec::Vec<std::path::PathBuf>
 pub knotrel_runtime::StartupReport::rolled_back_replacements: alloc::vec::Vec<alloc::string::String>

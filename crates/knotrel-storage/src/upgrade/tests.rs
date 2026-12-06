@@ -1,6 +1,5 @@
-//! Tests of the storage format upgrade, with a test-only catalog version 2
-//! (the body of version 1 under a newer version number) and fault injection
-//! at every publication step.
+//! Tests of the storage format upgrade: the catalog upgrade of cluster mode
+//! (version 1 to 2), with fault injection at every publication step.
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -10,11 +9,8 @@ use crate::catalog::local::decode_catalog_accepting;
 use crate::catalog::{Catalog, CatalogGraph, CatalogStore};
 use crate::testfs::{FaultFs, Op, TestDir};
 
-/// A release that reads catalog versions 1 and 2 and writes 2.
-const NEWER: CatalogVersions = CatalogVersions {
-    readable: &[1, 2],
-    target: 2,
-};
+/// This release in cluster mode: reads catalog versions 1 and 2, writes 2.
+const NEWER: CatalogVersions = CatalogVersions::CLUSTER;
 
 fn allowed() -> UpgradeOptions {
     UpgradeOptions {
@@ -175,12 +171,19 @@ fn the_opt_in_upgrades_the_directory() {
     }
     assert_eq!(snapshot(&dir.0), after);
 
-    // A release that reads version 1 only can no longer open it.
-    let store = LocalCatalogStore::open(&dir.0, LocalCatalogOptions::default()).unwrap();
+    // A release that reads version 1 only (1.4) can no longer open it.
+    let (_, bytes) = snapshot(&dir.0).pop().unwrap();
     assert_eq!(
-        store.load(),
+        decode_catalog_accepting(&bytes, 100, &[1]),
         Err(CatalogError::UnsupportedVersion { found: 2 })
     );
+    // This release outside cluster mode reads it, and keeps writing
+    // version 2 there.
+    let store = LocalCatalogStore::open(&dir.0, LocalCatalogOptions::default()).unwrap();
+    assert_eq!(store.load(), Ok(catalog.clone()));
+    assert_eq!(store.format_version(), 2);
+    store.publish(&catalog).unwrap();
+    assert_eq!(catalog_versions(&dir.0), [2]);
 }
 
 #[test]
@@ -188,10 +191,23 @@ fn an_empty_directory_needs_no_upgrade() {
     let dir = TestDir::new();
     LocalCatalogStore::open(&dir.0, LocalCatalogOptions::default()).unwrap();
     assert_eq!(
-        prepare_with(&dir.0, UpgradeOptions::default(), NEWER, Box::new(RealFs)),
+        prepare_data_dir(&dir.0, UpgradeOptions::default()),
         Ok(UpgradeReport::default())
     );
     assert!(snapshot(&dir.0).is_empty());
+    // In cluster mode it starts with an empty catalog in version 2, once.
+    let cluster = UpgradeOptions {
+        cluster: true,
+        ..UpgradeOptions::default()
+    };
+    for _ in 0..2 {
+        assert_eq!(
+            prepare_data_dir(&dir.0, cluster),
+            Ok(UpgradeReport::default())
+        );
+        assert_eq!(catalog_versions(&dir.0), [2]);
+        assert_eq!(newest(&dir.0, NEWER), (Catalog::new(), 2));
+    }
 }
 
 /// What a crash or a fault left.
@@ -338,19 +354,25 @@ fn a_marker_this_release_cannot_finish_is_refused() {
         assert_eq!(error, expected);
         assert!(error.to_string().contains("finish it with the release"));
     }
-    // The release's own versions: the marker was not written by it either.
+    // A cluster mode upgrade is finished outside cluster mode too, even
+    // without the opt-in, since this release writes version 2.
     std::fs::write(
         dir.0.join(MARKER_FILE),
         encode_marker(&[(Format::Catalog, 2)]),
     )
     .unwrap();
     assert_eq!(
-        prepare_data_dir(&dir.0, allowed()),
-        Err(UpgradeError::UnknownTarget {
-            format: Format::Catalog,
-            target: 2
+        prepare_data_dir(&dir.0, UpgradeOptions::default()),
+        Ok(UpgradeReport {
+            upgraded: vec![FormatChange {
+                format: Format::Catalog,
+                from: 1,
+                to: 2
+            }],
+            resumed: true,
         })
     );
+    assert_eq!(catalog_versions(&dir.0), [2]);
 }
 
 #[test]

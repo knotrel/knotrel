@@ -1080,6 +1080,7 @@ fn catalog_records_convert_to_backup_records() {
         environment: Some("prod".into()),
         metadata: [("team".to_owned(), "graph".to_owned())].into(),
         lifecycle: crate::catalog::GraphLifecycle::Active,
+        ownership: None,
     };
     let record = BackupGraphRecord::from(&graph);
     assert_eq!(record.graph_id, GRAPH);
