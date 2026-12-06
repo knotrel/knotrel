@@ -46,11 +46,19 @@ impl Drop for TempDir {
 /// One cluster node: its service, client routes and internal routes.
 pub(crate) struct Node {
     pub(crate) service: Service,
+    pub(crate) config: ServerConfig,
     pub(crate) app: Router,
     pub(crate) internal: Router,
     pub(crate) client: MemoryClient,
     pub(crate) exports: Arc<Exports>,
     _dir: TempDir,
+}
+
+impl Node {
+    /// The node's cluster membership.
+    pub(crate) fn cluster(&self) -> &crate::cluster::ClusterNode {
+        self.service.cluster().unwrap()
+    }
 }
 
 pub(crate) fn config(
@@ -60,7 +68,18 @@ pub(crate) fn config(
     background: bool,
     dir: &TempDir,
 ) -> (ServerConfig, MemoryClient) {
-    config_with(plane, name, listen, background, dir, |settings| settings)
+    config_with(plane, name, listen, background, dir, Build::default())
+}
+
+/// How a test node differs from the default one.
+#[derive(Default)]
+pub(crate) struct Build {
+    /// Changes the cluster settings.
+    pub(crate) settings: Option<Box<dyn FnOnce(ClusterSettings) -> ClusterSettings>>,
+    /// Changes the server configuration (cluster mode is added after).
+    pub(crate) server: Option<Box<dyn FnOnce(ServerConfig) -> ServerConfig>>,
+    /// Serves the internal routes at the registered internal URL.
+    pub(crate) listening: bool,
 }
 
 fn config_with(
@@ -69,7 +88,7 @@ fn config_with(
     listen: &str,
     background: bool,
     dir: &TempDir,
-    configure: impl FnOnce(ClusterSettings) -> ClusterSettings,
+    build: Build,
 ) -> (ServerConfig, MemoryClient) {
     let client = plane.connect();
     let settings = ClusterSettings::new(
@@ -83,27 +102,58 @@ fn config_with(
         Arc::new(SystemClock) as Arc<dyn LeaseClock>,
         background,
     );
+    let settings = match build.settings {
+        Some(configure) => configure(settings),
+        None => settings,
+    };
     let config = ServerConfig::default()
         .with_storage_format_upgrade(true)
         .with_data_dir(&dir.0)
-        .unwrap()
-        .with_cluster(configure(settings))
         .unwrap();
-    (config, client)
+    let config = match build.server {
+        Some(configure) => configure(config),
+        None => config,
+    };
+    (config.with_cluster(settings).unwrap(), client)
 }
 
 pub(crate) async fn node(plane: &MemoryControlPlane, name: &str) -> Node {
-    node_with(plane, name, |settings| settings).await
+    node_built(plane, name, Build::default()).await
 }
 
 /// A node whose cluster settings `configure` changes.
 pub(crate) async fn node_with(
     plane: &MemoryControlPlane,
     name: &str,
-    configure: impl FnOnce(ClusterSettings) -> ClusterSettings,
+    configure: impl FnOnce(ClusterSettings) -> ClusterSettings + 'static,
 ) -> Node {
+    let build = Build {
+        settings: Some(Box::new(configure)),
+        ..Build::default()
+    };
+    node_built(plane, name, build).await
+}
+
+/// A node that serves its internal routes at its registered internal URL.
+pub(crate) async fn listening(plane: &MemoryControlPlane, name: &str) -> Node {
+    let build = Build {
+        listening: true,
+        ..Build::default()
+    };
+    node_built(plane, name, build).await
+}
+
+/// A node built as `build` says.
+pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, build: Build) -> Node {
     let dir = TempDir::new(name);
-    let (config, client) = config_with(plane, name, "127.0.0.1:0", false, &dir, configure);
+    let socket = build
+        .listening
+        .then(|| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let listen = socket.as_ref().map_or_else(
+        || "127.0.0.1:0".to_owned(),
+        |socket| socket.local_addr().unwrap().to_string(),
+    );
+    let (config, client) = config_with(plane, name, &listen, false, &dir, build);
     let lifecycle = Lifecycle::ready();
     let service = Service::with_config(
         crate::empty_graph(&config),
@@ -115,8 +165,15 @@ pub(crate) async fn node_with(
     service.cluster().unwrap().join().await.unwrap();
     let exports = Arc::<Exports>::default();
     let internal = router(service.clone(), Arc::clone(&exports));
+    if let Some(socket) = socket {
+        socket.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(socket).unwrap();
+        let routes = internal.clone();
+        tokio::spawn(async move { axum::serve(listener, routes).await });
+    }
     Node {
         service,
+        config,
         app,
         internal,
         client,

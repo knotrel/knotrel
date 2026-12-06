@@ -303,7 +303,11 @@ pub(crate) async fn cut_over(
         // The bound passed first: P is not recorded, so the move aborts.
         source.reconcile(plane.as_ref(), cluster.now()).await
     };
-    warn_failed(&cutover.graph, "recording the cutover position", result);
+    warn_failed(
+        cutover.graph.as_str(),
+        "recording the cutover position",
+        result,
+    );
     let status = source.status();
     if !cutover.settle(&mut source).await {
         tokio::spawn(cutover.follow(source));
@@ -311,12 +315,8 @@ pub(crate) async fn cut_over(
     status
 }
 
-/// Logs the failure of a step of the move; the next step retries.
-fn warn_failed<T>(
-    graph: &knotrel_cluster::GraphId,
-    step: &str,
-    result: knotrel_cluster::ControlPlaneResult<T>,
-) {
+/// Logs the failure of a step of a move on `graph`; the next step retries.
+pub(super) fn warn_failed<T, E: std::fmt::Display>(graph: &str, step: &str, result: Result<T, E>) {
     if let Err(error) = result {
         tracing::warn!(%graph, %error, step, "a step of the move failed; retrying");
     }
@@ -353,7 +353,7 @@ impl Cutover {
         } else {
             source.reconcile(plane.as_ref(), now).await
         };
-        warn_failed(&self.graph, "following the move", result);
+        warn_failed(self.graph.as_str(), "following the move", result);
     }
 
     /// Applies the move's status to the gate and, once it ended, to the
@@ -368,7 +368,7 @@ impl Cutover {
             self.exports.close(&self.graph);
             let plane = Arc::clone(self.cluster.plane());
             let released = source.release(plane.as_ref()).await;
-            warn_failed(&self.graph, "releasing the claim", released);
+            warn_failed(self.graph.as_str(), "releasing the claim", released);
         }
         let status = source.status();
         gates.record(key, self.epoch, status, source.deadline());

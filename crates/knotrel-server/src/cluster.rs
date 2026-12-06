@@ -558,6 +558,51 @@ impl ClusterNode {
         Ok(epoch)
     }
 
+    /// Claims the graph a committed move hands to this node, its
+    /// destination, at epoch e + 1 ([ADR 0028] decision 4), recording the
+    /// epoch first ([ADR 0026] decision 3). Returns the claimed epoch, or
+    /// `None` while the source still holds its claim (try again later).
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Unavailable`] without a valid lease; the errors
+    /// of [`knotrel_cluster::DestinationMove::prepare_claim`] and
+    /// [`knotrel_cluster::DestinationMove::claim`]. A move that is no
+    /// longer committed (the graph went elsewhere) answers `None`.
+    ///
+    /// [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
+    pub(crate) async fn take_over(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        mv: &mut knotrel_cluster::DestinationMove,
+    ) -> Result<Option<Epoch>, ControlPlaneError> {
+        use knotrel_cluster::{DestinationStatus, TakeOver};
+        let lease = self.valid_lease()?;
+        let plane = self.inner.link.plane.as_ref();
+        let key: Arc<str> = mv.record().value.graph.as_str().into();
+        let epoch = match mv.prepare_claim(plane, lease).await? {
+            TakeOver::WaitingForRelease { .. } => return Ok(None),
+            TakeOver::AlreadyOwner { epoch } => epoch,
+            TakeOver::Ready(ticket) => {
+                self.inner
+                    .state
+                    .claims
+                    .lock()
+                    .recorded
+                    .insert(Arc::clone(&key), (tenant.clone(), ticket.epoch()));
+                let DestinationStatus::Owner { epoch } = mv.claim(plane, ticket).await? else {
+                    return Ok(None);
+                };
+                epoch
+            }
+        };
+        let mut claims = self.inner.state.claims.lock();
+        // A lease lost while the claim was in flight dropped every claim.
+        let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { lease: current, .. } if current == lease);
+        claims.held.extend(held.then_some((key, epoch)));
+        Ok(Some(epoch))
+    }
+
     /// Forgets the claim of `graph` (after a release or a deletion).
     pub(crate) fn forget(&self, graph: &str) {
         let mut claims = self.inner.state.claims.lock();
