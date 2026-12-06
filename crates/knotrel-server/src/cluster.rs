@@ -1247,9 +1247,9 @@ mod tests {
             "http://[fd00::2]:7000"
         );
         let explicit = settings("https://n1.example:8080", "0.0.0.0:7000")
-            .with_internal_advertise_url("https://n1.internal:7443")
+            .with_internal_advertise_url("http://n1.internal:7443")
             .unwrap();
-        assert_eq!(internal_url(&explicit), "https://n1.internal:7443");
+        assert_eq!(internal_url(&explicit), "http://n1.internal:7443");
     }
 
     #[test]
