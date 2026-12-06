@@ -860,6 +860,31 @@ impl GraphSync {
         Ok(generation)
     }
 
+    /// Sets the generation, version, source coordinates and applied
+    /// sequence of a graph moved here from another node, with status
+    /// `CatchingUp` and an empty deduplication window and expiry fence
+    /// ([`Self::resume_moved_generation`]). The feeder session and lease
+    /// are kept.
+    pub(crate) fn resume(
+        &mut self,
+        generation: u64,
+        version: StateVersion,
+        source: (String, String, String),
+        applied_delivery_sequence: u64,
+    ) {
+        let fields = &mut self.fields;
+        let (source_id, source_epoch, source_position) = source;
+        fields.generation = generation;
+        fields.version = version;
+        fields.source_id = Some(source_id);
+        fields.source_epoch = Some(source_epoch);
+        fields.source_position = Some(source_position);
+        fields.applied_delivery_sequence = applied_delivery_sequence;
+        fields.status = SyncStatus::CatchingUp;
+        fields.dedup.reset();
+        fields.last_expired_epoch = None;
+    }
+
     /// Adds one effective mutation to the state version.
     pub fn increment_version(&mut self) {
         self.fields.version.increment();

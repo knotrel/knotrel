@@ -121,14 +121,16 @@ impl HttpPeer {
         if status.is_success() {
             return Ok(body);
         }
-        let code = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|value| value["error"]["code"].as_str().map(str::to_owned))
+        let error = serde_json::from_slice::<serde_json::Value>(&body)
+            .map(|value| value["error"].clone())
             .unwrap_or_default();
+        let text = |name: &str| error[name].as_str().unwrap_or_default().to_owned();
+        let code = text("code");
         Err(match code.as_str() {
             "transfer_refused" | "move_ended" => PeerError::Refused,
             "no_checkpoint" => PeerError::NoCheckpoint,
             "transfer_gap" => PeerError::Gap,
+            "graph_not_movable" => PeerError::NotMovable(text("message")),
             _ => PeerError::Unavailable(format!(
                 "{}: status {status}, error code {code:?}",
                 self.authority
@@ -151,6 +153,19 @@ impl HttpPeer {
             .send("POST", self.path("/cutover"), MAX_SMALL_BODY)
             .await?;
         self.position(&body, "cutover_position")
+    }
+
+    /// The image of snapshot P of a `source_managed` graph, once P is
+    /// recorded ([`super::image`]).
+    ///
+    /// # Errors
+    ///
+    /// [`PeerError::Refused`] if no open move matches, or P is not recorded;
+    /// [`PeerError::Unavailable`] if the transport or the source failed.
+    pub(crate) async fn image(&self) -> Result<Vec<u8>, PeerError> {
+        // An image is the whole graph: its size is the graph's.
+        let body = self.send("GET", self.path("/image"), usize::MAX).await?;
+        Ok(body.to_vec())
     }
 
     /// The decimal position named `field` in a JSON answer.

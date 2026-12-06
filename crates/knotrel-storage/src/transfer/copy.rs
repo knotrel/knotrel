@@ -14,10 +14,11 @@ use super::mark::{
 use super::source::RecordChunk;
 use crate::checkpoint::{CheckpointStore, decode_checkpoint};
 use crate::error::{CorruptKind, IoOp, StoreError};
-use crate::format::ImageLimits;
+use crate::format::{ImageLimits, decode};
 use crate::fsio::{Fs, RealFs};
 use crate::image::ImageCollector;
 use crate::local::{LocalStore, LocalStoreOptions};
+use crate::store::{SnapshotId, SnapshotStore};
 use crate::wal::segment::{Next, SegmentReader};
 use crate::wal::{
     CommitPosition, LocalLogOptions, LocalLogStore, LogStore, RETAINED_CHECKPOINTS, WalError,
@@ -69,6 +70,11 @@ pub struct CopyReport {
 /// [`claim_migration_copy`], [`verify_migration_copy`] or
 /// [`delete_migration_copy`].
 ///
+/// The copy of a graph without a log (a `source_managed` graph) receives one
+/// snapshot image instead: [`create`](Self::create),
+/// [`receive_image`](Self::receive_image), then
+/// [`publish_image`](Self::publish_image) at P.
+///
 /// After any error the caller either retries the step where the error says
 /// so ([`TransferError::Overlap`]), or gives the copy up and deletes it
 /// ([`delete`](Self::delete)).
@@ -83,6 +89,8 @@ pub struct MigrationCopy {
     log: Option<LocalLogStore>,
     /// The copied checkpoint's position and window size.
     checkpoint: Option<(CommitPosition, usize)>,
+    /// The received image's identifier in the checkpoint store.
+    image: Option<SnapshotId>,
 }
 
 impl fmt::Debug for MigrationCopy {
@@ -164,6 +172,7 @@ impl MigrationCopy {
                 checkpoints,
                 log: None,
                 checkpoint: None,
+                image: None,
             }),
             Err(error) => {
                 // The directory is new and ours; a leftover is removed by
@@ -222,7 +231,7 @@ impl MigrationCopy {
         reader: R,
         len: u64,
     ) -> Result<CommitPosition, TransferError> {
-        if self.checkpoint.is_some() || self.log.is_some() {
+        if self.checkpoint.is_some() || self.log.is_some() || self.image.is_some() {
             return Err(TransferError::InvalidState(
                 "the checkpoint was already received",
             ));
@@ -419,8 +428,79 @@ impl MigrationCopy {
         delete_migration_copy(dir).map(drop)
     }
 
+    /// Verifies the snapshot image of `len` bytes read from `reader` (in the
+    /// image format of [`encode`](crate::encode)) and publishes it, durably,
+    /// in the copy's checkpoint store: the copy of a graph without a log, a
+    /// `source_managed` graph (ADR 0028 decision 3). Returns the image's
+    /// identifier in that store.
+    ///
+    /// The image is verified completely (checksums, structure, limits,
+    /// graph) before it is published; it is held in memory once while it is
+    /// published again.
+    ///
+    /// # Errors
+    ///
+    /// - [`TransferError::InvalidState`] if a checkpoint or an image was
+    ///   already received;
+    /// - [`TransferError::Store`] if it is invalid ([`StoreError::Corrupt`],
+    ///   [`StoreError::LimitExceeded`]...) or cannot be published;
+    /// - [`TransferError::GraphMismatch`] if it belongs to another graph.
+    pub fn receive_image<R: Read>(
+        &mut self,
+        reader: R,
+        len: u64,
+    ) -> Result<SnapshotId, TransferError> {
+        if self.checkpoint.is_some() || self.image.is_some() {
+            return Err(TransferError::InvalidState(
+                "the copy already holds a graph",
+            ));
+        }
+        let mut collector = ImageCollector::new();
+        let header = decode(reader, len, &self.options.limits, &mut collector)?;
+        if header.identity.graph_id != self.mark.graph_id {
+            return Err(TransferError::GraphMismatch {
+                expected: self.mark.graph_id.clone(),
+                found: header.identity.graph_id,
+            });
+        }
+        let image = collector.into_image()?;
+        let id = self.checkpoints.publish(&mut image.source())?.snapshot.id;
+        self.image = Some(id);
+        Ok(id)
+    }
+
+    /// Publishes the mark of a copy holding a received image in the
+    /// [`CopyState::Image`] state with P, durably: from then on the copy is
+    /// complete, and the caller resolves the move.
+    ///
+    /// # Errors
+    ///
+    /// - [`TransferError::InvalidState`] before the image, or if the copy is
+    ///   already published;
+    /// - [`TransferError::Io`] if the mark cannot be published; the copy
+    ///   stays [`CopyState::Receiving`] (or, if only the final directory sync
+    ///   failed, may be found published after a crash: the image is durable
+    ///   either way).
+    pub fn publish_image(&mut self, position: u64) -> Result<(), TransferError> {
+        if self.is_published() {
+            return Err(TransferError::InvalidState("the copy is already published"));
+        }
+        if self.image.is_none() {
+            return Err(TransferError::InvalidState(
+                "the copy cannot be published before the image",
+            ));
+        }
+        let published = CopyMark {
+            state: CopyState::Image { position },
+            ..self.mark.clone()
+        };
+        publish_mark(self.fs.as_ref(), &self.dir, &published)?;
+        self.mark = published;
+        Ok(())
+    }
+
     fn is_published(&self) -> bool {
-        matches!(self.mark.state, CopyState::Published { .. })
+        !matches!(self.mark.state, CopyState::Receiving)
     }
 }
 
@@ -493,6 +573,9 @@ fn published_mark(
             final_position,
         } => Ok((mark, checkpoint, final_position)),
         CopyState::Receiving => Err(TransferError::InvalidState("the copy is not published")),
+        CopyState::Image { .. } => Err(TransferError::InvalidState(
+            "the copy holds an image, not a log",
+        )),
     }
 }
 

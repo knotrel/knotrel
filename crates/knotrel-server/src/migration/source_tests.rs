@@ -114,7 +114,14 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
     let (tenant, _, log) = parts(&n0, &id);
     let (mut dest, request) = begin(&n1, &id).await;
     n0.client.inject(Fault::Unavailable);
-    let status = cut_over(cluster, &n0.exports, dest.record().clone(), tenant, log).await;
+    let status = cut_over(
+        cluster,
+        &n0.exports,
+        dest.record().clone(),
+        tenant,
+        Final::Log(log),
+    )
+    .await;
     assert_eq!(status, SourceStatus::Draining);
     // The route answers the cutover's status meanwhile.
     let (code, body) = internal(
@@ -138,7 +145,14 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
     let (tenant, _, log) = parts(&n0, &id);
     let (mut dest, _) = begin(&n1, &id).await;
     n0.client.inject(Fault::LostAnswer);
-    let status = cut_over(cluster, &n0.exports, dest.record().clone(), tenant, log).await;
+    let status = cut_over(
+        cluster,
+        &n0.exports,
+        dest.record().clone(),
+        tenant,
+        Final::Log(log),
+    )
+    .await;
     assert_eq!(status, SourceStatus::Uncertain);
     let (code, retry_after, _) = try_link(&n0, &id, 0).await;
     assert_eq!(code, axum::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -166,7 +180,7 @@ async fn only_the_source_of_a_copying_move_cuts_over() {
         &n1.exports,
         dest.record().clone(),
         tenant,
-        log,
+        Final::Log(log),
     )
     .await;
     assert_eq!(status, SourceStatus::Lost);
@@ -202,7 +216,7 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
         tenant,
         graph: graph.clone(),
         epoch: source.record().value.epoch,
-        log: Some(log),
+        last: Some(Final::Log(log)),
     };
     n0.client.set_reachable(false);
     assert!(!cutover.settle(&mut source).await);

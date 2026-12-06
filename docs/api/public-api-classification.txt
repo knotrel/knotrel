@@ -1837,6 +1837,7 @@ experimental knotrel_runtime::GraphSync::generation
 experimental knotrel_runtime::GraphSync::heartbeat
 experimental knotrel_runtime::GraphSync::increment_version
 experimental knotrel_runtime::GraphSync::restore_version
+experimental knotrel_runtime::GraphSync::resume_moved_generation
 experimental knotrel_runtime::GraphSync::is_fenced_epoch
 experimental knotrel_runtime::GraphSync::last_expired_epoch
 experimental knotrel_runtime::GraphSync::lease_deadline
@@ -4076,6 +4077,8 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::tran
 experimental knotrel_storage::transfer::CopyState::Published
 experimental knotrel_storage::transfer::CopyState::Published::checkpoint
 experimental knotrel_storage::transfer::CopyState::Published::final_position
+experimental knotrel_storage::transfer::CopyState::Image
+experimental knotrel_storage::transfer::CopyState::Image::position
 experimental knotrel_storage::transfer::CopyState::Receiving
 experimental knotrel_storage::transfer::MAX_MIGRATION_ID_BYTES
 experimental knotrel_storage::transfer::MIGRATION_MARK_FILE
@@ -4095,7 +4098,9 @@ experimental knotrel_storage::transfer::MigrationCopy::delete
 experimental knotrel_storage::transfer::MigrationCopy::dir
 experimental knotrel_storage::transfer::MigrationCopy::mark
 experimental knotrel_storage::transfer::MigrationCopy::publish
+experimental knotrel_storage::transfer::MigrationCopy::publish_image
 experimental knotrel_storage::transfer::MigrationCopy::receive_checkpoint
+experimental knotrel_storage::transfer::MigrationCopy::receive_image
 experimental knotrel_storage::transfer::MigrationCopy::receive_records
 experimental knotrel_storage::transfer::MigrationCopy::received_position
 experimental knotrel_storage::transfer::RecordChunk

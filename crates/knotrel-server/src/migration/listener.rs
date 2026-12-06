@@ -10,6 +10,12 @@
 //! | `GET /internal/v1/transfers/{graph_id}/checkpoint` | the pinned checkpoint, `application/octet-stream` |
 //! | `GET /internal/v1/transfers/{graph_id}/records?after=<n>[&up_to=<n>][&max_bytes=<n>]` | one record chunk, `application/octet-stream` |
 //! | `POST /internal/v1/transfers/{graph_id}/cutover` | the write cutover: `{"cutover_position": "<decimal>"}` |
+//! | `GET /internal/v1/transfers/{graph_id}/image` | the image of snapshot P of a `source_managed` graph, `application/octet-stream` |
+//!
+//! A durable graph moves as its checkpoint and log records: the first three
+//! routes, then the cutover. A `source_managed` graph persisted as snapshots
+//! moves as one image ([`super::image`]): the cutover takes the snapshot
+//! and answers its identifier as P, then the image route serves it.
 //!
 //! Every request carries the migration's epoch, destination and transfer
 //! token in the [`EPOCH_HEADER`], [`DESTINATION_HEADER`] and
@@ -37,13 +43,15 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use knotrel_cluster::{
-    ClusterNodeId, ControlPlane, ControlPlaneError, Epoch, GraphId, MigrationRecord, SourceStatus,
-    TransferRequest, Versioned,
+    ClusterNodeId, ControlPlane, ControlPlaneError, Epoch, GraphId, MigrationRecord,
+    MigrationState, SourceStatus, TransferRequest, Versioned,
 };
 use knotrel_runtime::GraphHandle;
 use knotrel_storage::wal::CommitPosition;
 use serde::Deserialize;
 
+use super::image::Kind;
+use super::source::{Final, Snapshotter};
 use super::transfer::{ExportError, Exports};
 use crate::service::{GraphState, ScopedGraph, Service, Target};
 
@@ -69,6 +77,9 @@ pub(crate) const RECORDS_ROUTE: &str = "/internal/v1/transfers/{graph_id}/record
 /// The route of the source's write cutover.
 pub(crate) const CUTOVER_ROUTE: &str = "/internal/v1/transfers/{graph_id}/cutover";
 
+/// The route of a `source_managed` graph's image.
+pub(crate) const IMAGE_ROUTE: &str = "/internal/v1/transfers/{graph_id}/image";
+
 /// How long the listener waits before binding again after a failure.
 const BIND_RETRY: Duration = Duration::from_secs(5);
 
@@ -80,16 +91,29 @@ const EXPORT_CHECK_EVERY: Duration = Duration::from_secs(1);
 struct Internal {
     service: Service,
     exports: Arc<Exports>,
+    /// The data directory, where a `source_managed` graph keeps the
+    /// snapshots it moves as.
+    data_dir: Option<Arc<crate::persistence::Persistence>>,
 }
 
-/// The routes of the internal listener.
-pub(crate) fn router(service: Service, exports: Arc<Exports>) -> Router {
+/// The routes of the internal listener, for a node with data directory
+/// `data_dir`.
+pub(crate) fn router(
+    service: Service,
+    exports: Arc<Exports>,
+    data_dir: Option<Arc<crate::persistence::Persistence>>,
+) -> Router {
     Router::new()
         .route(OPEN_ROUTE, post(open))
         .route(CHECKPOINT_ROUTE, get(checkpoint))
         .route(RECORDS_ROUTE, get(records))
         .route(CUTOVER_ROUTE, post(cutover))
-        .with_state(Internal { service, exports })
+        .route(IMAGE_ROUTE, get(image))
+        .with_state(Internal {
+            service,
+            exports,
+            data_dir,
+        })
 }
 
 /// Binds the internal listener and serves [`router`] on it, in cluster mode
@@ -107,7 +131,7 @@ pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::Se
         return;
     };
     let address = settings.internal_listen();
-    let app = router(service.clone(), exports);
+    let app = router(service.clone(), exports, config.persistence().cloned());
     // Serves until the runtime stops: accept errors are retried inside.
     handle.spawn(async move { axum::serve(bind(address).await, app).await });
 }
@@ -223,20 +247,22 @@ async fn verified(
     }
 }
 
-/// The durable graph of a verified `request` that this node serves, with
-/// its log and checkpoint stores.
-async fn served(
+/// 409 `graph_not_served`.
+fn not_served() -> Refusal {
+    Refusal::new(
+        StatusCode::CONFLICT,
+        "graph_not_served",
+        "this node does not serve the graph",
+    )
+}
+
+/// The graph of a verified `request` that this node serves, with its kind
+/// of move: `None` for a graph that does not move.
+async fn owned(
     internal: &Internal,
     cluster: &crate::cluster::ClusterNode,
     request: &TransferRequest,
-) -> Result<(GraphHandle<GraphState>, DurableStores), Refusal> {
-    let not_served = || {
-        Refusal::new(
-            StatusCode::CONFLICT,
-            "graph_not_served",
-            "this node does not serve the graph",
-        )
-    };
+) -> Result<(GraphHandle<GraphState>, Option<Kind>), Refusal> {
     let entry = cluster
         .entry(request.graph.clone())
         .await?
@@ -246,6 +272,19 @@ async fn served(
         .and_then(|id| internal.service.runtime().get(&tenant, &id).ok())
         .filter(|handle| cluster.serves(handle.id()))
         .ok_or_else(not_served)?;
+    let kind = crate::cluster::decode_record(&entry.value.record)
+        .and_then(|record| super::image::kind(&record.record));
+    Ok((handle, kind))
+}
+
+/// The durable graph of a verified `request` that this node serves, with
+/// its log and checkpoint stores.
+async fn served(
+    internal: &Internal,
+    cluster: &crate::cluster::ClusterNode,
+    request: &TransferRequest,
+) -> Result<(GraphHandle<GraphState>, DurableStores), Refusal> {
+    let (handle, _) = owned(internal, cluster, request).await?;
     // A graph that cannot be read (it failed or is being removed) is not
     // served either.
     let stores = handle
@@ -321,7 +360,10 @@ async fn expire(plane: Arc<dyn ControlPlane>, exports: Arc<Exports>, request: Tr
 
 /// `POST /internal/v1/transfers/{graph_id}/cutover`: the write cutover of
 /// the verified move, on its source ([`super::source::cut_over`]). Answers
-/// the final position P once it is recorded.
+/// the final position P once it is recorded: a durable graph's log
+/// position, or the identifier of the snapshot a `source_managed` graph
+/// moves as. A graph that cannot move is refused before its writes stop,
+/// with 409 `graph_not_movable`.
 async fn cutover(
     State(internal): State<Internal>,
     Path(graph_id): Path<String>,
@@ -330,15 +372,27 @@ async fn cutover(
     let request = presented(&graph_id, &headers)?;
     let cluster = cluster_of(&internal)?;
     let record = verified(cluster, &request).await?;
-    let (handle, (log, _)) = served(&internal, cluster, &request).await?;
-    let status = super::source::cut_over(
-        cluster,
-        &internal.exports,
-        record,
-        handle.tenant().clone(),
-        log,
-    )
-    .await;
+    let (handle, kind) = owned(&internal, cluster, &request).await?;
+    let last = match kind {
+        Some(Kind::Image) => {
+            if let Some(reason) = super::image::unmovable(&handle) {
+                return Err(not_movable(reason));
+            }
+            Final::Snapshot(Snapshotter::new(
+                internal.service.clone(),
+                handle.clone(),
+                snapshots(&internal, &handle),
+            ))
+        }
+        Some(Kind::Log) => Final::Log(served(&internal, cluster, &request).await?.1.0),
+        None => {
+            return Err(not_movable(
+                "only durable and external/snapshot graphs move",
+            ));
+        }
+    };
+    let tenant = handle.tenant().clone();
+    let status = super::source::cut_over(cluster, &internal.exports, record, tenant, last).await;
     match status {
         SourceStatus::Cutover { position } => {
             let body = serde_json::json!({"cutover_position": position.0.to_string()});
@@ -358,6 +412,54 @@ async fn cutover(
             "the move was aborted or committed, or this node no longer owns the graph",
         )),
     }
+}
+
+/// 409 `graph_not_movable`, for `reason`.
+fn not_movable(reason: &str) -> Refusal {
+    Refusal::new(StatusCode::CONFLICT, "graph_not_movable", reason)
+}
+
+/// The snapshot directory of the graph of `handle`.
+fn snapshots(internal: &Internal, handle: &GraphHandle<GraphState>) -> std::path::PathBuf {
+    let data_dir = internal
+        .data_dir
+        .as_ref()
+        .expect("cluster mode requires a data directory");
+    data_dir.catalog().layout().graph(handle.id()).snapshots
+}
+
+/// `GET /internal/v1/transfers/{graph_id}/image`: the image of snapshot P of
+/// the verified move of a `source_managed` graph ([`super::image`]). The
+/// move must be in cutover, with P recorded; 409 `move_ended` otherwise.
+async fn image(
+    State(internal): State<Internal>,
+    Path(graph_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let request = presented(&graph_id, &headers)?;
+    let cluster = cluster_of(&internal)?;
+    let record = verified(cluster, &request).await?;
+    let MigrationState::Cutover { position } = record.value.state else {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "move_ended",
+            "the move has no recorded cutover position",
+        ));
+    };
+    let (handle, kind) = owned(&internal, cluster, &request).await?;
+    if kind != Some(Kind::Image) {
+        return Err(not_movable("only a source_managed graph moves as an image"));
+    }
+    let bytes = super::image::encoded(&handle, &snapshots(&internal, &handle), position.0)
+        .await
+        .map_err(|error| {
+            Refusal::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "transfer_unavailable",
+                error,
+            )
+        })?;
+    Ok(octets(bytes))
 }
 
 /// `GET /internal/v1/transfers/{graph_id}/checkpoint`.

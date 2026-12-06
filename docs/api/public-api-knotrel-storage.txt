@@ -1125,6 +1125,8 @@ impl core::marker::Unpin for knotrel_storage::transfer::CopyState
 impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyState
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyState
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyState
+pub knotrel_storage::transfer::CopyState::Image { position }
+pub knotrel_storage::transfer::CopyState::Image::position: u64
 pub knotrel_storage::transfer::CopyState::Published { checkpoint, final_position }
 pub knotrel_storage::transfer::CopyState::Published::checkpoint: knotrel_storage::wal::CommitPosition
 pub knotrel_storage::transfer::CopyState::Published::final_position: knotrel_storage::wal::CommitPosition
@@ -1147,7 +1149,9 @@ pub fn knotrel_storage::transfer::MigrationCopy::delete(self) -> core::result::R
 pub fn knotrel_storage::transfer::MigrationCopy::dir(&self) -> &std::path::Path
 pub fn knotrel_storage::transfer::MigrationCopy::mark(&self) -> &knotrel_storage::transfer::CopyMark
 pub fn knotrel_storage::transfer::MigrationCopy::publish(&mut self, final_position: knotrel_storage::wal::CommitPosition) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::MigrationCopy::publish_image(&mut self, position: u64) -> core::result::Result<(), knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::MigrationCopy::receive_checkpoint<R: alloc::io::read::Read>(&mut self, reader: R, len: u64) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::MigrationCopy::receive_image<R: alloc::io::read::Read>(&mut self, reader: R, len: u64) -> core::result::Result<knotrel_storage::SnapshotId, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::MigrationCopy::receive_records<R: alloc::io::read::Read>(&mut self, reader: R, len: u64) -> core::result::Result<knotrel_storage::transfer::RecordChunk, knotrel_storage::transfer::TransferError>
 pub fn knotrel_storage::transfer::MigrationCopy::received_position(&self) -> core::option::Option<knotrel_storage::wal::CommitPosition>
 pub struct knotrel_storage::transfer::RecordChunk

@@ -9,8 +9,15 @@
 //!    while reads keep being served;
 //! 2. waits for the writes admitted before, which hold a [`WriteTicket`]
 //!    until their job ends;
-//! 3. records the final position P, the log's durable position once every
-//!    admitted write ended, with [`SourceMove::enter_cutover`].
+//! 3. records the final position P with [`SourceMove::enter_cutover`] once
+//!    every admitted write ended ([`Final`]): a durable graph's log position,
+//!    or, for a `source_managed` graph, a snapshot it takes then, whose
+//!    identifier is P.
+//!
+//! The writes gated are a durable graph's mutations, and a `source_managed`
+//! graph's imports, events and gaps; feeder sessions, heartbeats and
+//! barriers are served, so a feeder's lease does not expire during the
+//! cutover.
 //!
 //! A task then follows the move to its end with [`SourceMove::reconcile`]:
 //! after an abort (or a move that never recorded P) the gate opens and
@@ -247,14 +254,68 @@ struct Cutover {
     tenant: knotrel_runtime::TenantId,
     graph: knotrel_cluster::GraphId,
     epoch: Epoch,
-    /// The graph's log; `None` after a restart, when no P is recorded.
-    log: Option<Arc<dyn LogStore>>,
+    /// How P is recorded; `None` after a restart, when no P is recorded.
+    last: Option<Final>,
+}
+
+/// How the source records the final position P once every admitted write
+/// ended (ADR 0028 decision 3).
+pub(crate) enum Final {
+    /// A durable graph: P is its log's durable position.
+    Log(Arc<dyn LogStore>),
+    /// A `source_managed` graph: P is the identifier of a snapshot taken
+    /// then, which carries its generation, state version, source position
+    /// and delivery state.
+    Snapshot(Snapshotter),
+}
+
+/// Takes the snapshot of a `source_managed` graph whose identifier is P,
+/// once: a later attempt to record P answers the same snapshot.
+pub(crate) struct Snapshotter {
+    service: crate::service::Service,
+    handle: knotrel_runtime::GraphHandle<crate::service::GraphState>,
+    /// The graph's snapshot directory.
+    path: std::path::PathBuf,
+    taken: tokio::sync::Mutex<Option<CutoverPosition>>,
+}
+
+impl Snapshotter {
+    /// The snapshots of `handle`'s graph, in directory `path`, on `service`.
+    pub(crate) fn new(
+        service: crate::service::Service,
+        handle: knotrel_runtime::GraphHandle<crate::service::GraphState>,
+        path: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            service,
+            handle,
+            path,
+            taken: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// The snapshot's identifier, taking it on the first call; `None` if it
+    /// cannot be taken (logged), for example while another snapshot is in
+    /// progress: P is then not recorded, and the move aborts once the bound
+    /// passes.
+    pub(super) async fn take(&self) -> Option<CutoverPosition> {
+        let mut taken = self.taken.lock().await;
+        if taken.is_none() {
+            let created = super::image::snapshot(&self.service, &self.handle, &self.path).await;
+            warn_failed(
+                self.handle.id().as_str(),
+                "taking the cutover snapshot",
+                created.as_ref(),
+            );
+            *taken = created.ok().map(CutoverPosition);
+        }
+        *taken
+    }
 }
 
 /// Cuts the writes of `record`'s graph over to its destination, on this
 /// node, its source: closes the gate, waits for the admitted writes and
-/// records P, the durable position of `log` (see the module
-/// documentation). Returns the source's status; unless the move is settled,
+/// records P as `last` says (see the module documentation). Returns the source's status; unless the move is settled,
 /// a task follows it to its end.
 ///
 /// A second call for the same move answers the current status of the first
@@ -264,7 +325,7 @@ pub(crate) async fn cut_over(
     exports: &Arc<Exports>,
     record: Versioned<MigrationRecord>,
     tenant: knotrel_runtime::TenantId,
-    log: Arc<dyn LogStore>,
+    last: Final,
 ) -> SourceStatus {
     let gates = cluster.gates();
     let plane = Arc::clone(cluster.plane());
@@ -275,7 +336,7 @@ pub(crate) async fn cut_over(
         tenant,
         graph: record.value.graph.clone(),
         epoch: record.value.epoch,
-        log: Some(log),
+        last: Some(last),
     };
     let key = cutover.graph.as_str();
     let now = cluster.now();
@@ -293,14 +354,20 @@ pub(crate) async fn cut_over(
     };
     let wait = source.deadline().saturating_duration_since(cluster.now());
     let drained = tokio::time::timeout(wait, gates.drained(key)).await.is_ok();
-    let result = if drained {
-        let position = cutover.position().expect("a cutover has the log");
-        source
-            .enter_cutover(plane.as_ref(), position, cluster.now())
-            .await
+    let position = if drained {
+        cutover.position().await
     } else {
-        // The bound passed first: P is not recorded, so the move aborts.
-        source.reconcile(plane.as_ref(), cluster.now()).await
+        None
+    };
+    let result = match position {
+        Some(position) => {
+            source
+                .enter_cutover(plane.as_ref(), position, cluster.now())
+                .await
+        }
+        // The bound passed first, or the snapshot failed: P is not
+        // recorded, so the move aborts once the bound passes.
+        None => source.reconcile(plane.as_ref(), cluster.now()).await,
     };
     warn_failed(
         cutover.graph.as_str(),
@@ -341,7 +408,7 @@ pub(crate) async fn follow_recovered(
         tenant,
         graph: record.graph.clone(),
         epoch: record.epoch,
-        log: None,
+        last: None,
     };
     let status = source.status();
     if !cutover.settle(&mut source).await {
@@ -358,11 +425,13 @@ pub(super) fn warn_failed<T, E: std::fmt::Display>(graph: &str, step: &str, resu
 }
 
 impl Cutover {
-    /// P: the durable position of the log, once every admitted write ended;
-    /// `None` without the log.
-    fn position(&self) -> Option<CutoverPosition> {
-        let log = self.log.as_ref()?;
-        Some(CutoverPosition(log.durable_position().get()))
+    /// P, once every admitted write ended ([`Final`]); `None` after a
+    /// restart, or if the snapshot cannot be taken.
+    async fn position(&self) -> Option<CutoverPosition> {
+        match self.last.as_ref()? {
+            Final::Log(log) => Some(CutoverPosition(log.durable_position().get())),
+            Final::Snapshot(snapshotter) => snapshotter.take().await,
+        }
     }
 
     /// Follows the move until it is settled, every [`FOLLOW_EVERY`]: records
@@ -383,11 +452,14 @@ impl Cutover {
         let plane = Arc::clone(self.cluster.plane());
         let now = self.cluster.now();
         let drained = self.cluster.gates().in_flight(self.graph.as_str()) == 0;
-        let position = self.position().filter(|_| drained);
-        let result = if let (SourceStatus::Draining, Some(position)) = (source.status(), position) {
-            source.enter_cutover(plane.as_ref(), position, now).await
+        let position = if drained && source.status() == SourceStatus::Draining {
+            self.position().await
         } else {
-            source.reconcile(plane.as_ref(), now).await
+            None
+        };
+        let result = match position {
+            Some(position) => source.enter_cutover(plane.as_ref(), position, now).await,
+            None => source.reconcile(plane.as_ref(), now).await,
         };
         warn_failed(self.graph.as_str(), "following the move", result);
     }

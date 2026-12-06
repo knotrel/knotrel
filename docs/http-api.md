@@ -1992,7 +1992,7 @@ without persistence stay on their node.
 | Code | Status | When | Applied? | What the client does |
 | --- | --- | --- | --- | --- |
 | `graph_not_owned` | 421 | The cluster catalog, as this node reads it, names another owner | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Send the same request, writes included, to `owner.url`. Follow at most three hints, and stop on a hint that names the node that gave it, or the same node as the previous hint with an epoch not higher than that hint's |
-| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and imports, events and gaps of a `source_managed` graph (feeder sessions and heartbeats are still served). Also `replace` while a move is open, and the new owner's answer until it takes over | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Retry after `Retry-After`. The next answer may be 421 with the new owner |
+| `graph_moving` | 503, with `Retry-After` | The graph is in the write cutover of a planned move: writes, and imports, events and gaps of a `source_managed` graph (feeder sessions, heartbeats and barriers are still served). Also `replace` while a move is open, and the new owner's answer until it takes over | **No**, for this attempt (an earlier attempt with the same `Idempotency-Key` may have applied) | Retry after `Retry-After`. The next answer may be 421 with the new owner |
 | `graph_owner_unavailable` | 503 | This node cannot answer for the graph: its owner is lost, or this node has lost its lease or cannot reach the cluster catalog | **No**, not by this node. An earlier attempt sent to another node keeps an unknown outcome | Retry later, on this or another node |
 | `commit_unconfirmed` | 503 | The owner lost its lease after applying the change (after the log sync, for a durable graph) and before the answer | **Unknown**: the write may be committed | As after a timeout. For a durable graph, retry with the same `Idempotency-Key` on the current owner: the original outcome is returned, and the write applies at most once |
 
@@ -2093,9 +2093,23 @@ before it reads anything about the graph.
 | `GET /internal/v1/transfers/{graph_id}/checkpoint` | The checkpoint, `application/octet-stream` |
 | `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
 | `POST /internal/v1/transfers/{graph_id}/cutover` | The write cutover: `{"cutover_position": "<decimal>"}` |
+| `GET /internal/v1/transfers/{graph_id}/image` | The snapshot a `source_managed` graph moves as, `application/octet-stream` |
+
+A durable graph moves as its newest checkpoint and the later log records:
+the first three routes, then the cutover. A `source_managed` graph with
+persistence `snapshot` has no log and moves as one snapshot: the cutover
+takes it once the feeder's admitted writes have ended and answers its
+identifier as P, then the image route serves it. The snapshot carries the
+graph's generation, `state_version`, `applied_source_position` and applied
+delivery sequence, so they continue on the new owner. A graph that is not
+initialized or is desynchronized has no snapshot to move: its cutover is
+refused with 409 `graph_not_movable` before its writes stop.
 
 The cutover route stops the source's writes to the graph: later writes get
-503 `graph_moving` with `Retry-After`, while reads are still served. The
+503 `graph_moving` with `Retry-After`, while reads are still served. For a
+`source_managed` graph the writes are the feeder's imports, events and gaps;
+feeder sessions, heartbeats and barriers are still served, so the feeder's
+lease does not run out during the cutover. The
 source waits for the writes it already admitted, up to the cutover bound
 (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`), then records the final position P in
 the catalog and answers it. Asking again answers the same position. If the
@@ -2106,11 +2120,13 @@ writes resume. While the catalog cannot be read, writes stay suspended.
 
 A refusal uses the error object of the client API: 400
 `invalid_transfer_request`, 403 `transfer_refused` (no recorded move
-matches), 409 `graph_not_served`, `graph_not_durable`, `no_checkpoint`,
+matches), 409 `graph_not_served`, `graph_not_durable`, `graph_not_movable`,
+`no_checkpoint`,
 `transfer_gap` (the records asked for are no longer kept: the destination
 copies again) or `move_ended` (the move was aborted or committed, or the
-source no longer owns the graph), and 503 `transfer_unavailable` (also while
-the cutover position is not recorded yet). Moving graphs between nodes is
+source no longer owns the graph; from the image route, also while the move
+is still copying), and 503 `transfer_unavailable` (also while the cutover
+position is not recorded yet, or the snapshot cannot be read now). Moving graphs between nodes is
 not available yet; these routes are its first parts.
 
 ## Inspection (opt-in)

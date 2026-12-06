@@ -1,8 +1,9 @@
 //! The destination's side of a planned move: it coordinates the move and
 //! takes the graph over ([ADR 0028] decisions 1 to 4).
 //!
-//! [`migrate`] moves a durable graph from its owner, the source, to this
-//! node:
+//! [`migrate`] moves a durable graph, or a `source_managed` graph persisted
+//! as snapshots, from its owner, the source, to this node. A durable graph
+//! moves as its log:
 //!
 //! 1. opens the migration record ([`DestinationMove::begin`]) with a new
 //!    transfer token;
@@ -18,6 +19,13 @@
 //!    recovery restores the checkpoint and replays the records), claims
 //!    epoch e + 1 once the source released its claim
 //!    ([`crate::cluster::ClusterNode::take_over`]), and clears the record.
+//!
+//! A `source_managed` graph moves as one snapshot ([`super::image`]): the
+//! source takes it at the cutover and answers its identifier as P; this
+//! node receives its image into the copy, publishes the copy at P, commits,
+//! and installs the graph restored from that snapshot, which carries its
+//! generation, state version, source position and delivery state. The
+//! graph is `catching_up` until the feeder's next barrier.
 //!
 //! Until step 4 any failure aborts the move: the source resumes its writes,
 //! and the copy is deleted. After the commit the move only goes forward:
@@ -43,12 +51,15 @@ use knotrel_cluster::{
     TransferRequest,
 };
 use knotrel_runtime::{Authority, CataloguedGraph, GraphKind, Persistence, Residency};
-use knotrel_storage::transfer::{CopyOptions, delete_migration_copy, verify_migration_copy};
+use knotrel_storage::transfer::{
+    CopyOptions, CopyState, delete_migration_copy, read_copy_mark, verify_migration_copy,
+};
 use knotrel_storage::wal::CommitPosition;
 
+use super::image::Kind;
 use super::peer::HttpPeer;
 use super::source::warn_failed;
-use super::transfer::{CopyDriver, CopyError, TransferPeer, copy_dir, intent_file};
+use super::transfer::{CopyDriver, CopyError, PeerError, TransferPeer, copy_dir, intent_file};
 use crate::graphs::Graphs;
 use crate::service::Service;
 
@@ -67,7 +78,9 @@ const SETTLE_ROUNDS: usize = 100;
 pub(crate) struct Moved {
     /// The epoch this node claimed, e + 1.
     pub(crate) epoch: Epoch,
-    /// The final position P: the graph's log continues after it here.
+    /// The final position P: the graph's log continues after it here, or,
+    /// for a `source_managed` graph, the identifier of the snapshot it
+    /// moved as, on the source.
     pub(crate) position: CommitPosition,
 }
 
@@ -75,7 +88,9 @@ pub(crate) struct Moved {
 #[derive(Debug)]
 pub(crate) enum MoveError {
     /// The move cannot start: cluster mode is off, the graph is unknown,
-    /// not durable or already here, or its owner is not registered.
+    /// does not move (see [`super::image::kind`]) or is already here, or its
+    /// owner is not registered; or, at the cutover, the source found that
+    /// the graph cannot move now (the move was aborted then).
     Refused(String),
     /// The control plane failed. Before the commit the move was aborted (or
     /// will be, once the bound passes); after it, the move goes on.
@@ -126,13 +141,15 @@ struct Move<'a> {
     id: knotrel_runtime::GraphId,
     tenant: knotrel_runtime::TenantId,
     record: crate::cluster::CatalogRecord,
+    /// How the graph moves.
+    kind: Kind,
     /// The data directory's root: copies live under it.
     root: &'a Path,
     /// How many reads a cutover or a commit waits for: [`SETTLE_ROUNDS`].
     rounds: usize,
 }
 
-/// Moves durable graph `graph_id` from its owner to this node (see the
+/// Moves graph `graph_id` from its owner to this node (see the
 /// module documentation) and returns the claimed epoch and P.
 ///
 /// # Errors
@@ -166,7 +183,7 @@ pub(crate) async fn migrate(
         .ok_or_else(|| refused("the owner is not registered"))?
         .value;
     let this = Move::of(service, graphs, cluster, id, &entry)
-        .ok_or_else(|| refused("only a durable graph moves"))?;
+        .ok_or_else(|| refused("only durable and external/snapshot graphs move"))?;
     if this.installed() {
         // A copy this node handed over earlier: the catalog cleanup of
         // ADR 0031 removes it first.
@@ -275,7 +292,8 @@ pub(super) async fn recover(
 
 impl<'a> Move<'a> {
     /// The move of the graph `id`, catalogued in the control plane as
-    /// `entry`, to this node; `None` unless the graph is durable.
+    /// `entry`, to this node; `None` unless the graph moves
+    /// ([`super::image::kind`]).
     fn of(
         service: &'a Service,
         graphs: &'a Graphs,
@@ -283,8 +301,8 @@ impl<'a> Move<'a> {
         id: knotrel_runtime::GraphId,
         entry: &knotrel_cluster::CatalogEntry,
     ) -> Option<Self> {
-        let record = crate::cluster::decode_record(&entry.record)
-            .filter(|record| record.record.mode() == Some(crate::durable::MODE))?;
+        let record = crate::cluster::decode_record(&entry.record)?;
+        let kind = super::image::kind(&record.record)?;
         let data_dir = graphs
             .data_dir
             .as_ref()
@@ -296,6 +314,7 @@ impl<'a> Move<'a> {
             id,
             tenant: crate::cluster::runtime_tenant(&entry.tenant),
             record,
+            kind,
             root: data_dir.catalog().layout().root(),
             rounds: SETTLE_ROUNDS,
         })
@@ -365,11 +384,32 @@ impl Move<'_> {
         internal_url: &str,
     ) -> Result<CommitPosition, MoveError> {
         let peer = Arc::new(HttpPeer::new(internal_url, request).map_err(CopyError::Peer)?);
+        if self.kind == Kind::Image {
+            return self.copy_image(mv, peer).await;
+        }
         let mut copy = self
             .catch_up(mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
             .await?;
         let position = self.cut_over(mv, &peer).await?;
         copy.finish(CommitPosition::new(position.0)).await?;
+        drop(copy);
+        self.commit(mv, position).await?;
+        Ok(CommitPosition::new(position.0))
+    }
+
+    /// Steps 2 to 4 for a `source_managed` graph: cuts over, receives the
+    /// image of snapshot P, publishes the copy at P and commits. Returns P.
+    async fn copy_image(
+        &self,
+        mv: &mut DestinationMove,
+        peer: Arc<HttpPeer>,
+    ) -> Result<CommitPosition, MoveError> {
+        let position = self.cut_over(mv, &peer).await?;
+        let bytes = peer.image().await.map_err(CopyError::Peer)?;
+        let migration = format!("{}-{}", self.id.as_str(), mv.epoch().get());
+        let mut copy =
+            CopyDriver::create(self.copy_dir(), self.id.as_str(), &migration, peer).await?;
+        copy.image(bytes, position.0).await?;
         drop(copy);
         self.commit(mv, position).await?;
         Ok(CommitPosition::new(position.0))
@@ -405,6 +445,8 @@ impl Move<'_> {
     /// A source that keeps failing, while the record shows no P, fails the
     /// copy: [`Self::give_up`] then aborts the move, which the commit
     /// excludes, or keeps it if the control plane cannot be reached either.
+    /// A graph the source cannot move fails at once, with
+    /// [`MoveError::Refused`]: its writes never stopped.
     async fn cut_over(
         &self,
         mv: &mut DestinationMove,
@@ -415,6 +457,7 @@ impl Move<'_> {
             attempt += 1;
             let error = match peer.cutover().await {
                 Ok(position) => return Ok(CutoverPosition(position.get())),
+                Err(PeerError::NotMovable(reason)) => return Err(MoveError::Refused(reason)),
                 Err(error) => error,
             };
             // P may be recorded although the answer failed.
@@ -476,8 +519,9 @@ impl Move<'_> {
         discard(self.root, self.id.as_str()).await
     }
 
-    /// Step 5, first half: claims the published copy and installs it as a
-    /// durable graph of this node, which does not serve it before the claim.
+    /// Step 5, first half: installs the published copy as a graph of this
+    /// node, durable or `external/snapshot`, which does not serve it before
+    /// the claim.
     async fn install(&self) -> Result<(), MoveError> {
         let service = self.service.clone();
         let config = self.graphs.config.clone();
@@ -498,14 +542,19 @@ impl Move<'_> {
             data_dir.catalog().layout(),
             self.id.clone(),
             self.tenant.clone(),
-            GraphKind::new(Authority::Knotrel, Persistence::Wal).expect("a durable kind"),
+            match self.kind {
+                Kind::Log => GraphKind::new(Authority::Knotrel, Persistence::Wal),
+                Kind::Image => GraphKind::new(Authority::External, Persistence::Snapshot),
+            }
+            .expect("a catalogued kind"),
             residency,
             self.record.record.clone(),
         )
         .expect("a catalogued kind");
         let copy = copy_dir(&catalog_root, self.id.as_str());
+        let kind = self.kind;
         let installed = tokio::task::spawn_blocking(move || {
-            install_blocking(&service, &config, limits, &data_dir, &graph, &copy)
+            install_blocking(&service, &config, limits, &data_dir, &graph, &copy, kind)
         })
         .await;
         installed
@@ -560,10 +609,12 @@ async fn discard(root: &Path, id: &str) -> bool {
     done
 }
 
-/// Installs the published copy in `copy` as catalogued durable graph
-/// `graph`: verifies the copy, links its log and checkpoint files into the
-/// graph's directories, recovers the graph from them, publishes it in the
-/// local catalog and deletes the copy. Blocking.
+/// Installs the published copy in `copy` as catalogued graph `graph`, which
+/// moves as `kind`: verifies the copy, links its files into the graph's
+/// directories (a durable graph's log and checkpoints, a `source_managed`
+/// graph's snapshot), opens the graph from them (recovery, or a restore
+/// from the snapshot), publishes it in the local catalog and deletes the
+/// copy. Blocking.
 ///
 /// # Crash safety
 ///
@@ -586,23 +637,36 @@ fn install_blocking(
     data_dir: &crate::persistence::Persistence,
     graph: &CataloguedGraph,
     copy: &Path,
+    kind: Kind,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let settings = crate::persistence::settings(config, graph)?;
-    verify_migration_copy(copy, graph.id.as_str(), CopyOptions::default())?;
+    match kind {
+        Kind::Log => drop(verify_migration_copy(
+            copy,
+            graph.id.as_str(),
+            CopyOptions::default(),
+        )?),
+        Kind::Image => verify_image(copy, graph.id.as_str())?,
+    }
     let loading = service.runtime().register_catalogued(graph, limits)?;
     // What an earlier attempt of this process linked: never published.
     if graph.dirs.dir.exists() {
         std::fs::remove_dir_all(&graph.dirs.dir)?;
     }
-    link_files(
-        &copy.join(knotrel_storage::transfer::WAL_DIR),
-        &graph.dirs.wal,
-    )?;
+    if kind == Kind::Log {
+        link_files(
+            &copy.join(knotrel_storage::transfer::WAL_DIR),
+            &graph.dirs.wal,
+        )?;
+    }
     link_files(
         &copy.join(knotrel_storage::transfer::SNAPSHOTS_DIR),
         &graph.dirs.snapshots,
     )?;
-    let state = crate::durable::open(graph, &settings, config)?;
+    let state = match kind {
+        Kind::Log => crate::durable::open(graph, &settings, config)?,
+        Kind::Image => restore(graph, settings, config.dedup_window_size())?,
+    };
     data_dir
         .catalog()
         .transaction()
@@ -619,6 +683,41 @@ fn install_blocking(
     let deleted = delete_migration_copy(copy);
     warn_failed(graph.id.as_str(), "deleting the installed copy", deleted);
     Ok(())
+}
+
+/// Checks that `copy` is the published image copy of graph `graph_id`
+/// ([`CopyState::Image`]); the image itself was verified when received, and
+/// is again when restored.
+fn verify_image(copy: &Path, graph_id: &str) -> Result<(), String> {
+    match read_copy_mark(copy).map_err(|error| error.to_string())? {
+        Some(mark)
+            if mark.graph_id == graph_id && matches!(mark.state, CopyState::Image { .. }) =>
+        {
+            Ok(())
+        }
+        _ => Err("the copy is not a published image of the graph".to_owned()),
+    }
+}
+
+/// The state of `source_managed` graph `graph` restored from the snapshot
+/// linked into its snapshot directory. Unlike a restart, a snapshot that
+/// cannot be used fails the installation: the copy is kept.
+fn restore(
+    graph: &CataloguedGraph,
+    settings: crate::snapshot::GraphSettings,
+    dedup_capacity: usize,
+) -> Result<crate::service::GraphState, String> {
+    let id = graph.id.as_str();
+    let dir = crate::snapshot::SnapshotDir::open_graph(
+        graph.dirs.snapshots.clone(),
+        id,
+        graph.tenant.name(),
+    )
+    .map_err(crate::snapshot::because(
+        "cannot open the snapshot directory",
+    ))?;
+    let restored = dir.load(settings)?.ok_or("the copy holds no snapshot")?;
+    crate::service::GraphState::moved(restored, dedup_capacity, id)
 }
 
 /// Creates directory `to` and hard-links every file of directory `from`

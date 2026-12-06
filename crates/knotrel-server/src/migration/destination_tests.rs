@@ -334,13 +334,15 @@ pub(super) async fn prepared<'a>(
 ) -> Move<'a> {
     let cluster = n1.cluster();
     let entry = cluster.entry(graph(id)).await.unwrap().unwrap().value;
+    let record = crate::cluster::decode_record(&entry.record).unwrap();
     Move {
         service: &n1.service,
         graphs,
         cluster,
         id: crate::graphs::graph_id(id).unwrap(),
         tenant: crate::cluster::runtime_tenant(&entry.tenant),
-        record: crate::cluster::decode_record(&entry.record).unwrap(),
+        kind: super::super::image::kind(&record.record).unwrap(),
+        record,
         root,
         rounds: 2,
     }
@@ -528,4 +530,31 @@ fn move_errors_explain_themselves() {
     ] {
         assert!(!error.to_string().is_empty());
     }
+}
+
+#[test]
+fn an_image_copy_is_checked_and_restored_before_it_is_installed() {
+    let dir = TempDir::new("image-install");
+    let copy = dir.0.join("copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    // No mark: not a published image.
+    let error = verify_image(&copy, "g_1").unwrap_err();
+    assert!(error.contains("not a published image"), "{error}");
+    // An empty snapshot directory restores nothing.
+    let config = crate::ServerConfig::default();
+    let layout = knotrel_runtime::DataLayout::new(dir.0.join("data"));
+    let graph = CataloguedGraph::new(
+        &layout,
+        crate::graphs::graph_id("g_01234567-89ab-4def-8123-456789abcdef").unwrap(),
+        knotrel_runtime::TenantId::local_default(),
+        GraphKind::new(Authority::External, Persistence::Snapshot).unwrap(),
+        Residency::Resident,
+        knotrel_runtime::GraphRecord::new(0)
+            .with_engine("compact-bfs")
+            .unwrap(),
+    )
+    .unwrap();
+    let settings = crate::persistence::settings(&config, &graph).unwrap();
+    let error = restore(&graph, settings, 16).err().unwrap();
+    assert!(error.contains("no snapshot"), "{error}");
 }

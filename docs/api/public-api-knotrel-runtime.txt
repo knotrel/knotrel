@@ -915,6 +915,7 @@ pub fn knotrel_runtime::GraphSync::new(dedup_capacity: usize) -> Self
 pub fn knotrel_runtime::GraphSync::next_readiness_word(&mut self, origin: std::time::Instant) -> u64
 pub fn knotrel_runtime::GraphSync::register_session(&mut self, session_id: &str, epoch: u64, lease_duration: core::time::Duration, now: std::time::Instant) -> core::result::Result<(), knotrel_runtime::SessionError>
 pub fn knotrel_runtime::GraphSync::restore_version(&mut self, version: knotrel_runtime::StateVersion)
+pub fn knotrel_runtime::GraphSync::resume_moved_generation(&mut self, progress: &knotrel_storage::image::SourceProgress) -> core::result::Result<u64, knotrel_runtime::RestoreError>
 pub fn knotrel_runtime::GraphSync::set_status(&mut self, status: knotrel_runtime::SyncStatus)
 pub fn knotrel_runtime::GraphSync::source_epoch(&self) -> core::option::Option<&str>
 pub fn knotrel_runtime::GraphSync::source_id(&self) -> core::option::Option<&str>
