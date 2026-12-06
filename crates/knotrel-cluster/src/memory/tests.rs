@@ -10,7 +10,8 @@ use std::time::Duration;
 use super::*;
 use crate::{
     CREATION_WINDOW_MS, CreationKey, CreationRequest, GraphState, MAX_CREATION_ENTRIES_PER_TENANT,
-    MAX_RECORD_BYTES, MigrationState, RequestDigest,
+    MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MigrationState, RequestDigest, ReservationRequest,
+    Room,
 };
 
 /// Completes an in-memory operation, which is ready at once.
@@ -104,14 +105,27 @@ fn registration(id: &ClusterNodeId, lease: LeaseId) -> NodeRegistration {
     }
 }
 
-fn new_graph(id: &GraphId, owner: &ClusterNodeId) -> NewGraph {
+/// Reserves room without a bound on `owner`, at its current registration.
+fn unbounded(owner: &Node) -> ReservationRequest {
+    ReservationRequest {
+        bytes: 1,
+        registration: ready(owner.cp.node(owner.id.clone()))
+            .unwrap()
+            .expect("the owner is registered")
+            .revision,
+        room: Room::UNBOUNDED,
+    }
+}
+
+fn new_graph(id: &GraphId, owner: &Node) -> NewGraph {
     NewGraph {
         graph: id.clone(),
         tenant: acme(),
         record: "{\"name\":\"g\"}".into(),
-        owner: owner.clone(),
+        owner: owner.id.clone(),
         creation: None,
         tenant_max_graphs: None,
+        reservation: unbounded(owner),
         now_ms: NOW,
     }
 }
@@ -126,7 +140,7 @@ fn created(outcome: CreateOutcome) -> Versioned<CatalogEntry> {
 /// A graph created on `owner`, claimed at epoch 1 and active.
 fn active_graph(owner: &Node, id: &str) -> GraphId {
     let id = graph(id);
-    created(ready(owner.cp.create_graph(new_graph(&id, &owner.id))).unwrap());
+    created(ready(owner.cp.create_graph(new_graph(&id, owner))).unwrap());
     owner.claim(&id, 0).unwrap();
     ready(
         owner
@@ -267,16 +281,16 @@ fn creation_starts_loading_at_epoch_zero_and_refuses_a_taken_id() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
     let id = graph("g_1");
-    let entry = created(ready(n1.cp.create_graph(new_graph(&id, &n1.id))).unwrap());
+    let entry = created(ready(n1.cp.create_graph(new_graph(&id, &n1))).unwrap());
     assert_eq!(entry.value.state, GraphState::Loading);
     assert_eq!(entry.value.epoch, Epoch::ZERO);
     assert_eq!(entry.value.owner, n1.id);
     assert_eq!(entry.value.created_at_ms, NOW);
     assert_eq!(
-        conflict_of(ready(n1.cp.create_graph(new_graph(&id, &n1.id)))),
+        conflict_of(ready(n1.cp.create_graph(new_graph(&id, &n1)))),
         Conflict::GraphExists
     );
-    let mut too_long = new_graph(&graph("g_2"), &n1.id);
+    let mut too_long = new_graph(&graph("g_2"), &n1);
     too_long.record = "x".repeat(MAX_RECORD_BYTES + 1);
     assert!(matches!(
         ready(n1.cp.create_graph(too_long)),
@@ -284,7 +298,7 @@ fn creation_starts_loading_at_epoch_zero_and_refuses_a_taken_id() {
     ));
 }
 
-fn keyed(id: &str, key: &str, digest: u8, now_ms: u64, owner: &ClusterNodeId) -> NewGraph {
+fn keyed(id: &str, key: &str, digest: u8, now_ms: u64, owner: &Node) -> NewGraph {
     NewGraph {
         creation: Some(CreationRequest {
             key: CreationKey::new(key).unwrap(),
@@ -300,9 +314,9 @@ fn a_retried_creation_returns_the_same_graph_on_any_node() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
     let n2 = Node::join(&plane, "n2");
-    let first = created(ready(n1.cp.create_graph(keyed("g_1", "k", 7, NOW, &n1.id))).unwrap());
+    let first = created(ready(n1.cp.create_graph(keyed("g_1", "k", 7, NOW, &n1))).unwrap());
     // The retry reaches another node, which generated another identifier.
-    match ready(n2.cp.create_graph(keyed("g_2", "k", 7, NOW + 1, &n2.id))).unwrap() {
+    match ready(n2.cp.create_graph(keyed("g_2", "k", 7, NOW + 1, &n2))).unwrap() {
         CreateOutcome::Replay(entry) => assert_eq!(entry, first),
         other => panic!("expected Replay, got {other:?}"),
     }
@@ -313,13 +327,13 @@ fn a_retried_creation_returns_the_same_graph_on_any_node() {
     );
     // The same key with another request is refused.
     assert_eq!(
-        conflict_of(ready(n2.cp.create_graph(keyed("g_3", "k", 8, NOW, &n2.id)))),
+        conflict_of(ready(n2.cp.create_graph(keyed("g_3", "k", 8, NOW, &n2)))),
         Conflict::CreationKeyReused {
             graph: graph("g_1")
         }
     );
     // Keys are per tenant.
-    let mut other_tenant = keyed("g_4", "k", 8, NOW, &n2.id);
+    let mut other_tenant = keyed("g_4", "k", 8, NOW, &n2);
     other_tenant.tenant = TenantId::local_default();
     created(ready(n2.cp.create_graph(other_tenant)).unwrap());
 }
@@ -328,9 +342,9 @@ fn a_retried_creation_returns_the_same_graph_on_any_node() {
 fn a_retry_after_deletion_reports_the_deletion_and_creates_nothing() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
-    let first = created(ready(n1.cp.create_graph(keyed("g_1", "k", 7, NOW, &n1.id))).unwrap());
+    let first = created(ready(n1.cp.create_graph(keyed("g_1", "k", 7, NOW, &n1))).unwrap());
     let deleting = ready(n1.cp.mark_deleting(graph("g_1"), first.revision)).unwrap();
-    let retry = || ready(n1.cp.create_graph(keyed("g_2", "k", 7, NOW, &n1.id)));
+    let retry = || ready(n1.cp.create_graph(keyed("g_2", "k", 7, NOW, &n1)));
     assert_eq!(
         retry().unwrap(),
         CreateOutcome::Deleted {
@@ -355,24 +369,24 @@ fn the_creation_window_lasts_24_hours_and_holds_256_keys_per_tenant() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
     for index in 0..MAX_CREATION_ENTRIES_PER_TENANT {
-        let request = keyed(&format!("g_{index}"), &format!("k{index}"), 1, NOW, &n1.id);
+        let request = keyed(&format!("g_{index}"), &format!("k{index}"), 1, NOW, &n1);
         created(ready(n1.cp.create_graph(request)).unwrap());
     }
-    let full = keyed("g_full", "k_full", 1, NOW, &n1.id);
+    let full = keyed("g_full", "k_full", 1, NOW, &n1);
     assert_eq!(
         conflict_of(ready(n1.cp.create_graph(full))),
         Conflict::CreationWindowFull
     );
     // A known key is still answered while the window is full.
     assert!(matches!(
-        ready(n1.cp.create_graph(keyed("g_x", "k0", 1, NOW, &n1.id))).unwrap(),
+        ready(n1.cp.create_graph(keyed("g_x", "k0", 1, NOW, &n1))).unwrap(),
         CreateOutcome::Replay(_)
     ));
     // Without a key, creation does not use the window.
-    created(ready(n1.cp.create_graph(new_graph(&graph("g_unkeyed"), &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&graph("g_unkeyed"), &n1))).unwrap());
     // After the window, the entries are gone: the key is new again.
     let later = NOW + CREATION_WINDOW_MS;
-    created(ready(n1.cp.create_graph(keyed("g_new", "k0", 2, later, &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(keyed("g_new", "k0", 2, later, &n1))).unwrap());
 }
 
 #[test]
@@ -401,7 +415,7 @@ fn the_cluster_wide_tenant_quota_counts_catalogued_graphs() {
     let n1 = Node::join(&plane, "n1");
     let quota = |id: &str| NewGraph {
         tenant_max_graphs: Some(2),
-        ..new_graph(&graph(id), &n1.id)
+        ..new_graph(&graph(id), &n1)
     };
     let first = created(ready(n1.cp.create_graph(quota("g_1"))).unwrap());
     created(ready(n1.cp.create_graph(quota("g_2"))).unwrap());
@@ -429,7 +443,7 @@ fn activation_needs_a_loading_entry_and_the_owners_claim() {
     let n1 = Node::join(&plane, "n1");
     let n2 = Node::join(&plane, "n2");
     let id = graph("g_1");
-    created(ready(n1.cp.create_graph(new_graph(&id, &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&id, &n1))).unwrap());
     let activate = |by: &Node, epoch| {
         ready(
             by.cp
@@ -474,7 +488,7 @@ fn a_creation_deleted_before_its_owner_confirms_is_never_finished() {
     let n1 = Node::join(&plane, "n1");
     let n2 = Node::join(&plane, "n2");
     let id = graph("g_1");
-    created(ready(n2.cp.create_graph(new_graph(&id, &n1.id))).unwrap());
+    created(ready(n2.cp.create_graph(new_graph(&id, &n1))).unwrap());
     let claim = n1.claim(&id, 0).unwrap();
     // Another node deletes the creation before the owner confirms it.
     ready(n2.cp.mark_deleting(id.clone(), claim.revision)).unwrap();
@@ -487,6 +501,217 @@ fn a_creation_deleted_before_its_owner_confirms_is_never_finished() {
         Conflict::GraphState {
             state: GraphState::Deleting
         }
+    );
+}
+
+// ----- Capacity reservations ----------------------------------------------------
+
+fn reservations(cp: &MemoryClient, node: &Node) -> Vec<(String, u64)> {
+    ready(cp.reservations(node.id.clone()))
+        .unwrap()
+        .into_iter()
+        .map(|reservation| (reservation.graph.as_str().to_owned(), reservation.bytes))
+        .collect()
+}
+
+/// A creation on `owner` reserving `bytes` in `room`.
+fn reserving(id: &str, owner: &Node, bytes: u64, room: Room) -> NewGraph {
+    NewGraph {
+        reservation: ReservationRequest {
+            bytes,
+            room,
+            ..unbounded(owner)
+        },
+        ..new_graph(&graph(id), owner)
+    }
+}
+
+#[test]
+fn a_creation_reserves_room_on_its_owner_until_the_owner_confirms_it() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    let room = Room {
+        graphs: Some(2),
+        bytes: Some(100),
+    };
+    // Another node places two graphs on n1; their reservations are n1's.
+    let b = created(ready(n2.cp.create_graph(reserving("g_b", &n1, 60, room))).unwrap());
+    assert_eq!(b.value.owner, n1.id);
+    assert_eq!(b.value.state, GraphState::Loading);
+    created(ready(n2.cp.create_graph(reserving("g_a", &n1, 40, room))).unwrap());
+    assert_eq!(
+        reservations(&n2.cp, &n1),
+        [("g_a".to_owned(), 40), ("g_b".to_owned(), 60)]
+    );
+    let held = ready(n2.cp.reservations(n1.id.clone())).unwrap();
+    assert_eq!(held[0].tenant, acme());
+    assert_eq!(held[0].created_at_ms, NOW);
+    assert!(reservations(&n2.cp, &n2).is_empty());
+    // The room is full in graphs, then in bytes.
+    for (id, bytes, room) in [
+        ("g_c", 0, room),
+        (
+            "g_d",
+            1,
+            Room {
+                graphs: None,
+                bytes: Some(100),
+            },
+        ),
+    ] {
+        assert_eq!(
+            conflict_of(ready(n2.cp.create_graph(reserving(id, &n1, bytes, room)))),
+            Conflict::CapacityExceeded { reservations: 2 }
+        );
+        assert!(ready(n2.cp.graph(graph(id))).unwrap().is_none());
+    }
+    // n1 confirms g_a: its reservation ends, and the room has space again.
+    n1.claim(&graph("g_a"), 0).unwrap();
+    ready(
+        n1.cp
+            .activate_graph(graph("g_a"), n1.id.clone(), Epoch::new(1)),
+    )
+    .unwrap();
+    assert_eq!(reservations(&n1.cp, &n1), [("g_b".to_owned(), 60)]);
+    created(ready(n2.cp.create_graph(reserving("g_c", &n1, 40, room))).unwrap());
+    // Confirming the last ones removes the node's reservations altogether.
+    for id in ["g_b", "g_c"] {
+        n1.claim(&graph(id), 0).unwrap();
+        ready(
+            n1.cp
+                .activate_graph(graph(id), n1.id.clone(), Epoch::new(1)),
+        )
+        .unwrap();
+    }
+    assert!(reservations(&n1.cp, &n1).is_empty());
+}
+
+#[test]
+fn a_reservation_needs_the_room_of_the_owners_current_registration() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    let stale = new_graph(&graph("g_1"), &n1);
+    // The owner advertised a new capacity: the room read before is stale.
+    let current = ready(n1.cp.register_node(NodeRegistration {
+        advertised: "{\"graphs\":1}".into(),
+        ..registration(&n1.id, n1.lease)
+    }))
+    .unwrap()
+    .revision;
+    assert_eq!(
+        conflict_of(ready(n2.cp.create_graph(stale.clone()))),
+        Conflict::RevisionMismatch {
+            current: Some(current)
+        }
+    );
+    // An owner that is not registered takes no graph.
+    assert_eq!(
+        conflict_of(ready(n2.cp.create_graph(NewGraph {
+            owner: node("n9"),
+            ..stale
+        }))),
+        Conflict::NodeNotRegistered
+    );
+    assert!(ready(n2.cp.graph(graph("g_1"))).unwrap().is_none());
+    assert!(reservations(&n2.cp, &n1).is_empty());
+    // Nothing was counted for the tenant either.
+    let quota = |id: &str| NewGraph {
+        tenant_max_graphs: Some(1),
+        ..new_graph(&graph(id), &n1)
+    };
+    created(ready(n2.cp.create_graph(quota("g_2"))).unwrap());
+}
+
+#[test]
+fn a_node_holds_a_bounded_number_of_reservations() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    for index in 0..MAX_RESERVATIONS_PER_NODE {
+        let id = format!("g_{index:04}");
+        created(ready(n1.cp.create_graph(new_graph(&graph(&id), &n1))).unwrap());
+    }
+    assert_eq!(
+        conflict_of(ready(n1.cp.create_graph(new_graph(&graph("g_x"), &n1)))),
+        Conflict::CapacityExceeded {
+            reservations: MAX_RESERVATIONS_PER_NODE as u64
+        }
+    );
+}
+
+#[test]
+fn removing_a_graph_ends_its_owners_reservation() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    // An unconfirmed creation, removed by another node (no claim exists).
+    created(ready(n2.cp.create_graph(new_graph(&graph("g_1"), &n1))).unwrap());
+    created(ready(n2.cp.create_graph(new_graph(&graph("g_2"), &n1))).unwrap());
+    let deleting = ready(
+        n2.cp
+            .mark_deleting(graph("g_1"), entry(&n2.cp, &graph("g_1")).revision),
+    )
+    .unwrap();
+    ready(
+        n2.cp
+            .remove_graph(graph("g_1"), deleting.revision, n2.id.clone()),
+    )
+    .unwrap();
+    assert_eq!(reservations(&n2.cp, &n1), [("g_2".to_owned(), 1)]);
+    // A confirmed graph holds no reservation; removing it changes none.
+    let active = active_graph(&n1, "g_3");
+    let deleting = ready(
+        n1.cp
+            .mark_deleting(active.clone(), entry(&n1.cp, &active).revision),
+    )
+    .unwrap();
+    ready(n1.cp.remove_graph(active, deleting.revision, n1.id.clone())).unwrap();
+    assert_eq!(reservations(&n2.cp, &n1), [("g_2".to_owned(), 1)]);
+}
+
+#[test]
+fn an_adopted_creation_keeps_its_reservation_on_the_adopter() {
+    let plane = MemoryControlPlane::new();
+    let mut n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    created(ready(n1.cp.create_graph(new_graph(&graph("g_b"), &n1))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&graph("g_self"), &n1))).unwrap());
+    created(ready(n2.cp.create_graph(new_graph(&graph("g_a"), &n2))).unwrap());
+    created(ready(n2.cp.create_graph(new_graph(&graph("g_c"), &n2))).unwrap());
+    // n1 is lost before confirming g_b; n2 adopts it.
+    ready(n1.cp.revoke_lease(n1.lease)).unwrap();
+    ready(
+        n2.cp
+            .adopt(n2.claim_request(&graph("g_b"), 0), n1.id.clone()),
+    )
+    .unwrap();
+    assert_eq!(
+        reservations(&n2.cp, &n2),
+        [
+            ("g_a".to_owned(), 1),
+            ("g_b".to_owned(), 1),
+            ("g_c".to_owned(), 1)
+        ]
+    );
+    assert_eq!(reservations(&n2.cp, &n1), [("g_self".to_owned(), 1)]);
+    // A node adopting its own creation keeps the reservation where it is.
+    n1.rejoin();
+    ready(
+        n1.cp
+            .adopt(n1.claim_request(&graph("g_self"), 0), n1.id.clone()),
+    )
+    .unwrap();
+    assert_eq!(reservations(&n1.cp, &n1), [("g_self".to_owned(), 1)]);
+    // The adopter confirms the creation, which ends the reservation.
+    ready(
+        n2.cp
+            .activate_graph(graph("g_b"), n2.id.clone(), Epoch::new(1)),
+    )
+    .unwrap();
+    assert_eq!(
+        reservations(&n2.cp, &n2),
+        [("g_a".to_owned(), 1), ("g_c".to_owned(), 1)]
     );
 }
 
@@ -650,9 +875,9 @@ fn listing_is_per_tenant_and_paged_in_identifier_order() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
     for id in ["g_c", "g_a", "g_b", "g_d"] {
-        created(ready(n1.cp.create_graph(new_graph(&graph(id), &n1.id))).unwrap());
+        created(ready(n1.cp.create_graph(new_graph(&graph(id), &n1))).unwrap());
     }
-    let mut other = new_graph(&graph("g_aa"), &n1.id);
+    let mut other = new_graph(&graph("g_aa"), &n1);
     other.tenant = TenantId::named("other").unwrap();
     created(ready(n1.cp.create_graph(other)).unwrap());
     let ids = |page: &GraphPage| {
@@ -691,7 +916,7 @@ fn a_claim_requires_ownership_epoch_registration_and_a_live_lease() {
     let n1 = Node::join(&plane, "n1");
     let n2 = Node::join(&plane, "n2");
     let id = graph("g_1");
-    created(ready(n1.cp.create_graph(new_graph(&id, &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&id, &n1))).unwrap());
     assert_eq!(
         conflict_of(n2.claim(&id, 0)),
         Conflict::NotOwner {
@@ -829,7 +1054,7 @@ fn a_claim_whose_answer_was_lost_is_visible_and_not_repeated() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
     let id = graph("g_1");
-    created(ready(n1.cp.create_graph(new_graph(&id, &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&id, &n1))).unwrap());
     n1.cp.inject(Fault::LostAnswer);
     let lost = n1.claim(&id, 0);
     assert!(
@@ -850,7 +1075,7 @@ fn an_undelivered_claim_changes_nothing() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
     let id = graph("g_1");
-    created(ready(n1.cp.create_graph(new_graph(&id, &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&id, &n1))).unwrap());
     n1.cp.inject(Fault::Unavailable);
     let refused = n1.claim(&id, 0);
     assert!(matches!(refused, Err(ControlPlaneError::Unavailable(_))));
@@ -953,7 +1178,7 @@ fn a_migration_begins_only_from_the_claiming_owner_of_an_active_graph() {
     );
     // A loading graph does not move.
     let loading = graph("g_2");
-    created(ready(n1.cp.create_graph(new_graph(&loading, &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&loading, &n1))).unwrap());
     assert_eq!(
         conflict_of(ready(n2.cp.begin_migration(request(&n1, &n2, &loading)))),
         Conflict::GraphState {
@@ -1487,7 +1712,7 @@ fn a_pending_watch_is_woken_by_a_change() {
                 .is_pending()
         );
     }
-    created(ready(n1.cp.create_graph(new_graph(&graph("g_1"), &n1.id))).unwrap());
+    created(ready(n1.cp.create_graph(new_graph(&graph("g_1"), &n1))).unwrap());
     assert_eq!(count.0.load(Ordering::SeqCst), 1);
     assert!(poll_once(watch.next()).is_some());
 }

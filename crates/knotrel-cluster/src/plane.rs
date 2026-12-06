@@ -8,8 +8,8 @@ use crate::error::ControlPlaneError;
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
-    MigrationRecord, NewGraph, NewMigration, NodeRegistration, TransferRequest, Versioned,
-    WatchEvent, WatchScope,
+    MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
+    Versioned, WatchEvent, WatchScope,
 };
 
 /// A boxed, sendable future: the return type of every [`ControlPlane`]
@@ -101,9 +101,12 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
 
     /// Creates a graph's catalog entry, in state
     /// [`Loading`](crate::GraphState::Loading) at epoch 0, together with its
-    /// creation entry and the tenant quota check, in one transaction
+    /// creation entry, the tenant quota check and a capacity
+    /// [`Reservation`] on the chosen owner, in one transaction
     /// ([ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md)
-    /// decision 1).
+    /// decision 1). The reservation lasts until the owner confirms the
+    /// creation ([`activate_graph`](Self::activate_graph)) or the entry is
+    /// removed ([`remove_graph`](Self::remove_graph)).
     ///
     /// With a creation key, the window rule of 1.4 applies cluster-wide at
     /// `request.now_ms`: entries outside their window are treated as absent
@@ -120,11 +123,21 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// - [`Conflict::GraphExists`](crate::Conflict::GraphExists) if the
     ///   identifier is catalogued;
     /// - [`Conflict::TenantQuotaExceeded`](crate::Conflict::TenantQuotaExceeded)
-    ///   if the tenant already has `tenant_max_graphs` graphs.
+    ///   if the tenant already has `tenant_max_graphs` graphs;
+    /// - [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered)
+    ///   if the owner is not registered;
+    /// - [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch)
+    ///   if the owner's registration is no longer at
+    ///   `reservation.registration` (its room may have changed: read it
+    ///   again);
+    /// - [`Conflict::CapacityExceeded`](crate::Conflict::CapacityExceeded)
+    ///   if the reservation does not fit in `reservation.room` with the
+    ///   reservations the owner holds.
     fn create_graph(&self, request: NewGraph) -> BoxFuture<'_, ControlPlaneResult<CreateOutcome>>;
 
     /// Marks a graph [`Active`](crate::GraphState::Active): the owner's
-    /// confirmation of a creation (ADR 0030 decision 2).
+    /// confirmation of a creation (ADR 0030 decision 2). The owner's
+    /// reservation for the graph ends in the same transaction.
     ///
     /// # Errors
     ///
@@ -178,8 +191,9 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>>;
 
-    /// Removes a `Deleting` graph's entry, its terminal migration record and
-    /// its transfer token, and, if `by` holds the claim, the claim. The
+    /// Removes a `Deleting` graph's entry, its terminal migration record,
+    /// its transfer token and its owner's reservation, and, if `by` holds
+    /// the claim, the claim. The
     /// creation entry stays until it expires, so a retry learns that the
     /// graph was deleted.
     ///
@@ -218,6 +232,13 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
         limit: usize,
     ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>>;
 
+    /// The capacity reservations held on `node`, in graph identifier order:
+    /// the creations placed on it that it has not confirmed yet.
+    fn reservations(
+        &self,
+        node: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<Reservation>>>;
+
     // ----- Ownership claims ----------------------------------------------
 
     /// Claims a graph at the next epoch, setting the catalog epoch to it
@@ -252,6 +273,9 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// node the owner and claims the next epoch
     /// ([ADR 0031](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0031-owner-loss-and-catalog-cleanup.md)
     /// decision 2). The checks on the adopted data are the caller's.
+    ///
+    /// A creation `previous_owner` never confirmed keeps its reservation,
+    /// moved to the adopting node.
     ///
     /// # Errors
     ///

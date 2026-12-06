@@ -19,8 +19,8 @@ use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
-    MigrationRecord, NewGraph, NewMigration, NodeRegistration, TransferRequest, Versioned,
-    WatchScope,
+    MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
+    Versioned, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
@@ -340,6 +340,15 @@ fn operations(layout: &Layout, snapshot: &Snapshot, writes: &[Write]) -> Vec<Jso
                 let value = codec::encode_node(registration);
                 operations.push(put(&key, &value, Some(registration.lease)));
             }
+            Write::PutReservations(node, reservations) => {
+                let key = Key::Reservations(node.clone());
+                if reservations.is_empty() {
+                    operations.push(delete(&key));
+                } else {
+                    let value = codec::encode_reservations(reservations);
+                    operations.push(put(&key, &value, None));
+                }
+            }
         }
     }
     operations
@@ -475,6 +484,7 @@ struct Snapshot {
     tokens: HashMap<GraphId, TransferToken>,
     nodes: HashMap<ClusterNodeId, Versioned<NodeRegistration>>,
     tenants: HashMap<TenantId, TenantState>,
+    reservations: HashMap<ClusterNodeId, Vec<Reservation>>,
     /// Lease liveness checked before the read.
     alive: HashMap<LeaseId, bool>,
 }
@@ -544,6 +554,10 @@ impl Snapshot {
                 let state = codec::decode_tenant(&name, &kv.value, tenant)?;
                 self.tenants.insert(tenant.clone(), state);
             }
+            Key::Reservations(node) => {
+                let reservations = codec::decode_reservations(&name, &kv.value)?;
+                self.reservations.insert(node.clone(), reservations);
+            }
             // Index keys hold no value; only their existence matters.
             Key::Index(..) => {}
         }
@@ -574,6 +588,10 @@ impl View for Snapshot {
 
     fn tenant(&self, tenant: &TenantId) -> Option<&TenantState> {
         self.tenants.get(tenant)
+    }
+
+    fn reservations(&self, node: &ClusterNodeId) -> &[Reservation] {
+        self.reservations.get(node).map_or(&[], Vec::as_slice)
     }
 
     /// A lease checked before the read answers as checked. Any other lease
@@ -710,6 +728,8 @@ impl ControlPlane for EtcdControlPlane {
             let keys = vec![
                 Key::Entry(request.graph.clone()),
                 Key::Tenant(request.tenant.clone()),
+                Key::Node(request.owner.clone()),
+                Key::Reservations(request.owner.clone()),
             ];
             // A live creation entry of the key names a graph whose entry
             // decides between a replay and a deletion: read it too.
@@ -733,7 +753,9 @@ impl ControlPlane for EtcdControlPlane {
         epoch: Epoch,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
         Box::pin(async move {
-            self.transact(graph_keys(&graph), &[], none, |view| {
+            let mut keys = graph_keys(&graph);
+            keys.push(Key::Reservations(owner.clone()));
+            self.transact(keys, &[], none, |view| {
                 rules::activate_graph(view, &graph, &owner, epoch)
             })
             .await
@@ -775,13 +797,18 @@ impl ControlPlane for EtcdControlPlane {
         by: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
         Box::pin(async move {
-            // The tenant's count goes down with the entry.
+            // The tenant's count goes down with the entry, and the owner's
+            // reservation for it ends.
             let more = |snapshot: &Snapshot| {
                 snapshot
                     .entry(&graph)
-                    .map(|entry| Key::Tenant(entry.value.tenant.clone()))
-                    .into_iter()
-                    .collect()
+                    .map(|entry| {
+                        vec![
+                            Key::Tenant(entry.value.tenant.clone()),
+                            Key::Reservations(entry.value.owner.clone()),
+                        ]
+                    })
+                    .unwrap_or_default()
             };
             self.transact(graph_keys(&graph), &[], more, |view| {
                 rules::remove_graph(view, &graph, expected, &by)
@@ -845,6 +872,17 @@ impl ControlPlane for EtcdControlPlane {
         })
     }
 
+    fn reservations(
+        &self,
+        node: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<Reservation>>> {
+        Box::pin(async move {
+            let keys = [Key::Reservations(node.clone())];
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            Ok(snapshot.reservations.remove(&node).unwrap_or_default())
+        })
+    }
+
     fn claim(&self, request: ClaimRequest) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
         Box::pin(async move {
             let mut keys = graph_keys(&request.graph);
@@ -864,6 +902,10 @@ impl ControlPlane for EtcdControlPlane {
         Box::pin(async move {
             let mut keys = graph_keys(&request.graph);
             keys.push(Key::Node(request.node.clone()));
+            keys.push(Key::Reservations(previous_owner.clone()));
+            if previous_owner != request.node {
+                keys.push(Key::Reservations(request.node.clone()));
+            }
             self.transact(keys, &[request.lease], none, |view| {
                 rules::claim(view, request.clone(), Some(&previous_owner))
             })

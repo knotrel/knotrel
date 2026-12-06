@@ -26,6 +26,8 @@
 //! - **creation idempotency entries**, with the 1.4 window made cluster-wide
 //!   ([`CreationEntry`],
 //!   [ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md));
+//! - **capacity reservations**, per node, of the creations placed on it that
+//!   it has not confirmed yet ([`Reservation`], ADR 0030);
 //! - the **transfer token** of each migration ([`TransferToken`],
 //!   [ADR 0029](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md)).
 //!
@@ -69,7 +71,7 @@
 //! use knotrel_cluster::{
 //!     ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, CreateOutcome,
 //!     Epoch, GraphId, GraphState, LeaseTtl, MemoryControlPlane, NewGraph, NodeRegistration,
-//!     TenantId,
+//!     ReservationRequest, Room, TenantId,
 //! };
 //! # fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
 //! #     let mut future = std::pin::pin!(future);
@@ -83,7 +85,7 @@
 //! let cp = plane.connect();
 //! let n1 = ClusterNodeId::new("n1")?;
 //! let lease = ready(cp.grant_lease(LeaseTtl::from_secs(10)?))?.lease;
-//! ready(cp.register_node(NodeRegistration {
+//! let registration = ready(cp.register_node(NodeRegistration {
 //!     node: n1.clone(),
 //!     lease,
 //!     client_url: "https://n1.example:8080".into(),
@@ -99,15 +101,24 @@
 //!     owner: n1.clone(),
 //!     creation: None,
 //!     tenant_max_graphs: None,
+//!     // Room for one more graph on n1, as read from its registration.
+//!     reservation: ReservationRequest {
+//!         bytes: 4096,
+//!         registration: registration.revision,
+//!         room: Room { graphs: Some(1), bytes: None },
+//!     },
 //!     now_ms: 1_700_000_000_000,
 //! }))?;
 //! assert!(matches!(created, CreateOutcome::Created(_)));
+//! assert_eq!(ready(cp.reservations(n1.clone()))?.len(), 1);
 //!
 //! let request = ClaimRequest { graph: graph.clone(), node: n1.clone(), lease, expected_epoch: Epoch::ZERO };
 //! let claim = ready(cp.claim(request.clone()))?;
 //! assert_eq!(claim.value.epoch, Epoch::new(1));
 //! let entry = ready(cp.activate_graph(graph.clone(), n1.clone(), claim.value.epoch))?;
 //! assert_eq!(entry.value.state, GraphState::Active);
+//! // The confirmation ends the reservation.
+//! assert!(ready(cp.reservations(n1.clone()))?.is_empty());
 //!
 //! // A re-claim while the claim lives is refused...
 //! let again = ClaimRequest { expected_epoch: Epoch::new(1), ..request };
@@ -148,8 +159,9 @@ pub use migration::{
 pub use model::{
     CREATION_WINDOW_MS, CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CreationEntry,
     CreationRequest, CutoverPosition, GraphPage, GraphState, LeaseGrant, MAX_ADVERTISED_BYTES,
-    MAX_CREATION_ENTRIES_PER_TENANT, MAX_CREATION_KEY_BYTES, MAX_RECORD_BYTES, MAX_URL_BYTES,
-    MigrationRecord, MigrationState, NewGraph, NewMigration, NodeRegistration, TransferRequest,
+    MAX_CREATION_ENTRIES_PER_TENANT, MAX_CREATION_KEY_BYTES, MAX_RECORD_BYTES,
+    MAX_RESERVATIONS_PER_NODE, MAX_URL_BYTES, MigrationRecord, MigrationState, NewGraph,
+    NewMigration, NodeRegistration, Reservation, ReservationRequest, Room, TransferRequest,
     Versioned, WatchEvent, WatchScope,
 };
 pub use plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};

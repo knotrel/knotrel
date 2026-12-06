@@ -54,7 +54,8 @@
 //! use knotrel_cluster::{
 //!     ClaimRequest, ClusterNodeId, ControlPlane, CutoverBound, CutoverPosition, DestinationMove,
 //!     DestinationStatus, Epoch, GraphId, LeaseTtl, MemoryControlPlane, NewGraph,
-//!     NodeRegistration, SourceMove, SourceStatus, TakeOver, TenantId, WriteGate,
+//!     NodeRegistration, ReservationRequest, Room, SourceMove, SourceStatus, TakeOver, TenantId,
+//!     WriteGate,
 //! };
 //! # fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
 //! #     let mut future = std::pin::pin!(future);
@@ -66,10 +67,10 @@
 //! let plane = MemoryControlPlane::new();
 //! let (n1, n2) = (ClusterNodeId::new("n1")?, ClusterNodeId::new("n2")?);
 //! let (c1, c2) = (plane.connect(), plane.connect());
-//! let mut leases = Vec::new();
+//! let (mut leases, mut revisions) = (Vec::new(), Vec::new());
 //! for (cp, node) in [(&c1, &n1), (&c2, &n2)] {
 //!     let lease = ready(cp.grant_lease(LeaseTtl::from_secs(10)?))?.lease;
-//!     ready(cp.register_node(NodeRegistration {
+//!     let registration = ready(cp.register_node(NodeRegistration {
 //!         node: node.clone(),
 //!         lease,
 //!         client_url: format!("https://{node}.example"),
@@ -77,6 +78,7 @@
 //!         advertised: String::new(),
 //!     }))?;
 //!     leases.push(lease);
+//!     revisions.push(registration.revision);
 //! }
 //! let graph = GraphId::new("g_1")?;
 //! ready(c1.create_graph(NewGraph {
@@ -86,6 +88,7 @@
 //!     owner: n1.clone(),
 //!     creation: None,
 //!     tenant_max_graphs: None,
+//!     reservation: ReservationRequest { bytes: 1, registration: revisions[0], room: Room::UNBOUNDED },
 //!     now_ms: 0,
 //! }))?;
 //! let request = ClaimRequest { graph: graph.clone(), node: n1.clone(), lease: leases[0], expected_epoch: Epoch::ZERO };

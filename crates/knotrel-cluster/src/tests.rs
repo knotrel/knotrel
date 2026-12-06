@@ -214,6 +214,10 @@ fn every_conflict_has_a_message() {
             Conflict::TenantQuotaExceeded { limit: 3 },
             "tenant graph quota of 3 reached",
         ),
+        (
+            Conflict::CapacityExceeded { reservations: 2 },
+            "no room on the owner (2 reservations held)",
+        ),
         (Conflict::TransferRefused, "transfer refused"),
     ];
     for (conflict, text) in cases {

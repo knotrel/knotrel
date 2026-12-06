@@ -1005,6 +1005,66 @@ experimental impl core::marker::Unpin for knotrel_cluster::WriteGate
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::WriteGate
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::WriteGate
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::WriteGate
+experimental knotrel_cluster::Conflict::CapacityExceeded
+experimental knotrel_cluster::Conflict::CapacityExceeded::reservations
+experimental knotrel_cluster::ControlPlane::reservations
+experimental knotrel_cluster::MAX_RESERVATIONS_PER_NODE
+experimental knotrel_cluster::NewGraph::reservation
+experimental knotrel_cluster::Reservation
+experimental knotrel_cluster::Reservation::bytes
+experimental knotrel_cluster::Reservation::created_at_ms
+experimental knotrel_cluster::Reservation::graph
+experimental knotrel_cluster::Reservation::tenant
+experimental knotrel_cluster::ReservationRequest
+experimental knotrel_cluster::ReservationRequest::bytes
+experimental knotrel_cluster::ReservationRequest::registration
+experimental knotrel_cluster::ReservationRequest::room
+experimental knotrel_cluster::Room
+experimental knotrel_cluster::Room::UNBOUNDED
+experimental knotrel_cluster::Room::bytes
+experimental knotrel_cluster::Room::fits
+experimental knotrel_cluster::Room::graphs
+experimental impl core::clone::Clone for knotrel_cluster::Reservation
+experimental impl core::clone::Clone for knotrel_cluster::ReservationRequest
+experimental impl core::clone::Clone for knotrel_cluster::Room
+internal impl core::clone::TrivialClone for knotrel_cluster::ReservationRequest
+internal impl core::clone::TrivialClone for knotrel_cluster::Room
+experimental impl core::cmp::Eq for knotrel_cluster::Reservation
+experimental impl core::cmp::Eq for knotrel_cluster::ReservationRequest
+experimental impl core::cmp::Eq for knotrel_cluster::Room
+experimental impl core::cmp::PartialEq for knotrel_cluster::Reservation
+experimental impl core::cmp::PartialEq for knotrel_cluster::ReservationRequest
+experimental impl core::cmp::PartialEq for knotrel_cluster::Room
+experimental impl core::default::Default for knotrel_cluster::Room
+experimental impl core::fmt::Debug for knotrel_cluster::Reservation
+experimental impl core::fmt::Debug for knotrel_cluster::ReservationRequest
+experimental impl core::fmt::Debug for knotrel_cluster::Room
+experimental impl core::marker::Copy for knotrel_cluster::ReservationRequest
+experimental impl core::marker::Copy for knotrel_cluster::Room
+internal impl core::marker::Freeze for knotrel_cluster::Reservation
+internal impl core::marker::Freeze for knotrel_cluster::ReservationRequest
+internal impl core::marker::Freeze for knotrel_cluster::Room
+experimental impl core::marker::Send for knotrel_cluster::Reservation
+experimental impl core::marker::Send for knotrel_cluster::ReservationRequest
+experimental impl core::marker::Send for knotrel_cluster::Room
+internal impl core::marker::StructuralPartialEq for knotrel_cluster::Reservation
+internal impl core::marker::StructuralPartialEq for knotrel_cluster::ReservationRequest
+internal impl core::marker::StructuralPartialEq for knotrel_cluster::Room
+experimental impl core::marker::Sync for knotrel_cluster::Reservation
+experimental impl core::marker::Sync for knotrel_cluster::ReservationRequest
+experimental impl core::marker::Sync for knotrel_cluster::Room
+experimental impl core::marker::Unpin for knotrel_cluster::Reservation
+experimental impl core::marker::Unpin for knotrel_cluster::ReservationRequest
+experimental impl core::marker::Unpin for knotrel_cluster::Room
+internal impl core::marker::UnsafeUnpin for knotrel_cluster::Reservation
+internal impl core::marker::UnsafeUnpin for knotrel_cluster::ReservationRequest
+internal impl core::marker::UnsafeUnpin for knotrel_cluster::Room
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Reservation
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReservationRequest
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Room
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Reservation
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReservationRequest
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Room
 
 # knotrel-core
 stable       knotrel_core::BfsWorkspace

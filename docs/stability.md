@@ -253,7 +253,7 @@ decision recorded on this page.
 [#161](https://github.com/knotrel/knotrel/issues/161)). The control plane of
 cluster mode: the catalog of created graphs, node registrations and
 ownership claims bound to node leases, migration records, cluster-wide
-creation idempotency entries and transfer tokens. Every cluster surface
+creation idempotency entries, capacity reservations and transfer tokens. Every cluster surface
 starts Experimental (maintainer decision of 2026-12-05,
 [ADR 0024](architecture/0024-whole-graph-distribution.md)), so the whole
 public API of this crate is **Experimental**: it may change in a minor
@@ -268,8 +268,9 @@ because the class is Experimental.
 | `ClusterNodeId`, `GraphId`, `TenantId`, `Epoch`, `Revision`, `LeaseId`, `LeaseTtl`, `CreationKey`, `RequestDigest` | Experimental | Identifiers and counters: ownership epochs ([ADR 0026](architecture/0026-ownership-epochs-and-fencing.md)), store revisions and leases |
 | `CatalogEntry`, `GraphState`, `NodeRegistration`, `Claim`, `MigrationRecord`, `MigrationState`, `CutoverPosition`, `CreationEntry`, `Versioned` | Experimental | Stored values, with public fields ([ADR 0026](architecture/0026-ownership-epochs-and-fencing.md), [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md), [ADR 0030](architecture/0030-graph-creation-in-cluster-mode.md), [ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)) |
 | `NewGraph`, `CreationRequest`, `CreateOutcome`, `ClaimRequest`, `NewMigration`, `TransferRequest`, `LeaseGrant`, `GraphPage`, `WatchScope`, `WatchEvent`, `Change` | Experimental | Arguments and results of the transactions and watches |
+| `Reservation`, `ReservationRequest`, `Room` | Experimental | Capacity reserved on a new graph's owner until it confirms the creation ([ADR 0030](architecture/0030-graph-creation-in-cluster-mode.md) decision 1) |
 | `TransferToken` | Experimental | Random token of a migration ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); `Debug` redacts it |
-| `CREATION_WINDOW_MS`, `MAX_CREATION_ENTRIES_PER_TENANT`, `MAX_CREATION_KEY_BYTES`, `MAX_RECORD_BYTES`, `MAX_URL_BYTES`, `MAX_ADVERTISED_BYTES` | Experimental | Bounds; the creation window keeps the 1.4 rule of [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md) |
+| `CREATION_WINDOW_MS`, `MAX_CREATION_ENTRIES_PER_TENANT`, `MAX_CREATION_KEY_BYTES`, `MAX_RECORD_BYTES`, `MAX_URL_BYTES`, `MAX_ADVERTISED_BYTES`, `MAX_RESERVATIONS_PER_NODE` | Experimental | Bounds; the creation window keeps the 1.4 rule of [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md) |
 | `DestinationMove`, `SourceMove`, `MigrationObserver`, `CutoverBound`, `WriteGate`, `DestinationStatus`, `SourceStatus`, `Observed`, `TakeOver`, `ClaimTicket` | Experimental | Coordinator of a planned migration with the bounded write cutover of [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md): each party's next transaction, and the answer its node gives for the graph during the move |
 | `MemoryControlPlane`, `MemoryClient`, `ManualClock`, `Fault` | Experimental | Deterministic in-memory implementation with a controllable clock and fault injection, for tests |
 | `EtcdControlPlane`, `EtcdConfig` | Experimental | Implementation on an etcd v3 cluster over TLS with a client certificate per node; the key layout under the prefix is internal and may change |

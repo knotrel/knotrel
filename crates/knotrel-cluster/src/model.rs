@@ -23,6 +23,9 @@ pub const MAX_RECORD_BYTES: usize = 64 * 1024;
 pub const MAX_URL_BYTES: usize = 2048;
 /// Maximum length of a node's advertised capacity, in bytes.
 pub const MAX_ADVERTISED_BYTES: usize = 4096;
+/// Maximum number of capacity reservations held on one node at a time:
+/// creations placed on it that it has not confirmed yet.
+pub const MAX_RESERVATIONS_PER_NODE: usize = 1024;
 
 fn invalid(detail: &str) -> ControlPlaneError {
     ControlPlaneError::Invalid(detail.to_owned())
@@ -279,10 +282,89 @@ pub struct NewGraph {
     /// The cluster-wide graph quota of the tenant, if any: the creation is
     /// refused when the tenant already has this many catalogued graphs.
     pub tenant_max_graphs: Option<u64>,
+    /// The capacity the creation reserves on `owner` until the owner
+    /// confirms it.
+    pub reservation: ReservationRequest,
     /// The creating node's wall-clock time, in milliseconds since the Unix
     /// epoch: the entry's creation time and the time the creation window is
     /// evaluated at.
     pub now_ms: u64,
+}
+
+/// The room a node has for new graphs, as the creating node computed it from
+/// the node's advertised capacity
+/// ([`NodeRegistration::advertised`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Room {
+    /// How many more graphs the node takes, or `None` without a bound.
+    pub graphs: Option<u64>,
+    /// How many more accounted bytes the node takes, or `None` without a
+    /// bound.
+    pub bytes: Option<u64>,
+}
+
+impl Room {
+    /// Room without a bound.
+    pub const UNBOUNDED: Self = Self {
+        graphs: None,
+        bytes: None,
+    };
+
+    /// Whether reservations of `graphs` graphs and `bytes` bytes in all fit.
+    ///
+    /// ```
+    /// use knotrel_cluster::Room;
+    ///
+    /// let room = Room { graphs: Some(2), bytes: Some(100) };
+    /// assert!(room.fits(2, 100));
+    /// assert!(!room.fits(3, 100));
+    /// assert!(!room.fits(1, 101));
+    /// assert!(Room::UNBOUNDED.fits(u64::MAX, u64::MAX));
+    /// ```
+    #[must_use]
+    pub fn fits(self, graphs: u64, bytes: u64) -> bool {
+        self.graphs.is_none_or(|room| graphs <= room) && self.bytes.is_none_or(|room| bytes <= room)
+    }
+}
+
+/// What a creation reserves on its chosen owner
+/// ([ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md)
+/// decision 1).
+///
+/// The room was computed from the owner's registration at `registration`;
+/// the creation is refused if the registration changed since, so two
+/// creations never both count on room the owner has already given away.
+/// The reservations held on the owner count against the room: the new one
+/// must fit with them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReservationRequest {
+    /// The accounted bytes the graph takes on its owner when it is created.
+    pub bytes: u64,
+    /// The revision of the owner's registration the room was read from.
+    pub registration: Revision,
+    /// The owner's room at that revision.
+    pub room: Room,
+}
+
+/// Capacity reserved on a node for a graph placed on it, from the graph's
+/// creation until the node confirms the creation
+/// ([`ControlPlane::activate_graph`](crate::ControlPlane::activate_graph))
+/// or the graph's entry is removed.
+///
+/// A node reads its reservations
+/// ([`ControlPlane::reservations`](crate::ControlPlane::reservations)) to
+/// find the creations it has to finish, after a restart included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    /// The graph.
+    pub graph: GraphId,
+    /// The graph's tenant.
+    pub tenant: TenantId,
+    /// The accounted bytes reserved.
+    pub bytes: u64,
+    /// Creation time, in milliseconds since the Unix epoch, by the wall clock
+    /// of the node that created the graph.
+    pub created_at_ms: u64,
 }
 
 /// The outcome of [`ControlPlane::create_graph`](crate::ControlPlane::create_graph)

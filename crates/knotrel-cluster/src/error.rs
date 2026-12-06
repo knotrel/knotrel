@@ -181,6 +181,13 @@ pub enum Conflict {
         /// The quota.
         limit: u64,
     },
+    /// The chosen owner has no room for the graph: with the reservations it
+    /// already holds, the new one would exceed the room the creation read,
+    /// or [`MAX_RESERVATIONS_PER_NODE`](crate::MAX_RESERVATIONS_PER_NODE).
+    CapacityExceeded {
+        /// The reservations the owner already holds.
+        reservations: u64,
+    },
     /// The transfer request does not match an open migration of the graph to
     /// this destination, at this epoch, with this token. The cause is not
     /// told apart, so a refused caller learns nothing about the token.
@@ -223,6 +230,9 @@ impl fmt::Display for Conflict {
             Self::CreationWindowFull => f.write_str("creation window full"),
             Self::TenantQuotaExceeded { limit } => {
                 write!(f, "tenant graph quota of {limit} reached")
+            }
+            Self::CapacityExceeded { reservations } => {
+                write!(f, "no room on the owner ({reservations} reservations held)")
             }
             Self::TransferRefused => f.write_str("transfer refused"),
         }

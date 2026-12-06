@@ -11,6 +11,7 @@
 //! | `migrations/<graph>` | migration record | none |
 //! | `tokens/<graph>` | transfer token, 64 hex digits | none |
 //! | `nodes/<node>` | node registration | the node's lease |
+//! | `reservations/<node>` | capacity reservations held on the node | none |
 //!
 //! `<graph>` is the graph identifier percent-encoded (bytes outside
 //! `A-Z a-z 0-9 . _ ~ -` become `%XX`), so keys stay readable with
@@ -27,7 +28,7 @@ use crate::error::ControlPlaneError;
 use crate::ids::{ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, RequestDigest, TenantId};
 use crate::model::{
     CatalogEntry, Claim, CreationEntry, CutoverPosition, GraphState, MigrationRecord,
-    MigrationState, NodeRegistration,
+    MigrationState, NodeRegistration, Reservation,
 };
 use crate::rules::TenantState;
 use crate::token::TransferToken;
@@ -147,6 +148,7 @@ pub(crate) enum Key {
     Node(ClusterNodeId),
     Tenant(TenantId),
     Index(TenantId, GraphId),
+    Reservations(ClusterNodeId),
 }
 
 /// The key layout under one prefix.
@@ -190,6 +192,7 @@ impl Layout {
             Key::Token(graph) => format!("{p}tokens/{}", percent_encode(graph.as_str())),
             Key::Node(node) => format!("{p}nodes/{node}"),
             Key::Tenant(tenant) => format!("{p}tenants/{}", tenant_segment(tenant)),
+            Key::Reservations(node) => format!("{p}reservations/{node}"),
             Key::Index(tenant, graph) => format!(
                 "{p}index/{}/{}",
                 tenant_hex(tenant),
@@ -216,7 +219,7 @@ impl Layout {
     }
 
     /// Parses a watched key into the kind of value it holds. Keys of other
-    /// kinds (tenants, index, tokens) give `None`.
+    /// kinds (tenants, index, tokens, reservations) give `None`.
     pub(crate) fn parse(&self, key: &str) -> Option<Key> {
         let rest = key.strip_prefix(&self.prefix)?;
         let (kind, name) = rest.split_once('/')?;
@@ -523,6 +526,55 @@ pub(crate) fn decode_tenant(
     })
 }
 
+#[derive(Serialize, Deserialize)]
+struct ReservationDoc {
+    graph: String,
+    tenant: Option<String>,
+    bytes: u64,
+    created_at_ms: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReservationsDoc {
+    v: u32,
+    reservations: Vec<ReservationDoc>,
+}
+
+pub(crate) fn encode_reservations(reservations: &[Reservation]) -> Vec<u8> {
+    let doc = ReservationsDoc {
+        v: VERSION,
+        reservations: reservations
+            .iter()
+            .map(|reservation| ReservationDoc {
+                graph: reservation.graph.as_str().to_owned(),
+                tenant: reservation.tenant.name().map(str::to_owned),
+                bytes: reservation.bytes,
+                created_at_ms: reservation.created_at_ms,
+            })
+            .collect(),
+    };
+    serde_json::to_vec(&doc).expect("reservations always encode")
+}
+
+pub(crate) fn decode_reservations(
+    key: &str,
+    value: &[u8],
+) -> Result<Vec<Reservation>, ControlPlaneError> {
+    let doc: ReservationsDoc = parse(key, value)?;
+    check_version(key, doc.v)?;
+    doc.reservations
+        .into_iter()
+        .map(|reservation| {
+            Ok(Reservation {
+                graph: field(key, GraphId::new(reservation.graph))?,
+                tenant: tenant_of(key, reservation.tenant)?,
+                bytes: reservation.bytes,
+                created_at_ms: reservation.created_at_ms,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -571,6 +623,9 @@ mod tests {
             Some(Key::Node(node))
         );
         assert_eq!(layout.parse("/knotrel/tenants/l"), None);
+        let reservations = layout.key(&Key::Reservations(ClusterNodeId::new("n-1").unwrap()));
+        assert_eq!(reservations, "/knotrel/reservations/n-1");
+        assert_eq!(layout.parse(&reservations), None);
         assert_eq!(layout.parse("/other/graphs/g"), None);
         assert_eq!(
             layout.key(&Key::Tenant(TenantId::local_default())),
@@ -690,6 +745,24 @@ mod tests {
             decode_tenant("k", &encode_tenant(&state), &tenant).unwrap(),
             state
         );
+        let reservations = vec![
+            Reservation {
+                graph: GraphId::new("g_1").unwrap(),
+                tenant: TenantId::local_default(),
+                bytes: 0,
+                created_at_ms: 3,
+            },
+            Reservation {
+                graph: GraphId::new("g_2").unwrap(),
+                tenant: TenantId::named("acme").unwrap(),
+                bytes: u64::MAX,
+                created_at_ms: 4,
+            },
+        ];
+        assert_eq!(
+            decode_reservations("k", &encode_reservations(&reservations)).unwrap(),
+            reservations
+        );
     }
 
     #[test]
@@ -736,6 +809,17 @@ mod tests {
             let value = format!(r#"{{"v":1,"graphs":1,"creations":[{creation}]}}"#);
             assert!(matches!(
                 decode_tenant("k", value.as_bytes(), &tenant),
+                Err(ControlPlaneError::Corrupt { .. })
+            ));
+        }
+        for value in [
+            r#"{"v":2,"reservations":[]}"#,
+            r#"{"v":1,"reservations":[{"graph":"","tenant":null,"bytes":0,"created_at_ms":0}]}"#,
+            r#"{"v":1,"reservations":[{"graph":"g","tenant":"","bytes":0,"created_at_ms":0}]}"#,
+            r#"{"v":1}"#,
+        ] {
+            assert!(matches!(
+                decode_reservations("k", value.as_bytes()),
                 Err(ControlPlaneError::Corrupt { .. })
             ));
         }

@@ -64,6 +64,15 @@ fn registration(id: &str) -> NodeRegistration {
     }
 }
 
+fn reservation(id: &str) -> Reservation {
+    Reservation {
+        graph: graph(id),
+        tenant: acme(),
+        bytes: 4096,
+        created_at_ms: 1,
+    }
+}
+
 fn b64(text: &str) -> String {
     base64_encode(text.as_bytes())
 }
@@ -229,9 +238,10 @@ fn reads_decode_every_kind_and_remember_revisions() {
         Key::Node(node("n1")),
         Key::Tenant(acme()),
         Key::Index(acme(), graph("g")),
+        Key::Reservations(node("n1")),
         Key::Entry(graph("absent")),
     ];
-    let values: [Vec<u8>; 7] = [
+    let values: [Vec<u8>; 8] = [
         codec::encode_entry(&entry("g")),
         codec::encode_claim(&claim("g")),
         codec::encode_migration(&record("g")),
@@ -239,6 +249,7 @@ fn reads_decode_every_kind_and_remember_revisions() {
         codec::encode_node(&registration("n1")),
         codec::encode_tenant(&tenant),
         Vec::new(),
+        codec::encode_reservations(&[reservation("g")]),
     ];
     let mut responses: Vec<Json> = keys
         .iter()
@@ -259,7 +270,7 @@ fn reads_decode_every_kind_and_remember_revisions() {
         .iter()
         .map(|(_, revision)| *revision)
         .collect();
-    assert_eq!(revisions, [1, 2, 3, 4, 5, 6, 7, 0]);
+    assert_eq!(revisions, [1, 2, 3, 4, 5, 6, 7, 8, 0]);
     let g = graph("g");
     assert_eq!(snapshot.entry(&g).unwrap().value, entry("g"));
     assert_eq!(snapshot.entry(&g).unwrap().revision, Revision::new(1));
@@ -271,6 +282,8 @@ fn reads_decode_every_kind_and_remember_revisions() {
         registration("n1")
     );
     assert_eq!(snapshot.tenant(&acme()).unwrap().graphs, 3);
+    assert_eq!(snapshot.reservations(&node("n1")), [reservation("g")]);
+    assert!(snapshot.reservations(&node("n2")).is_empty());
     assert!(snapshot.entry(&graph("absent")).is_none());
     assert!(!snapshot.lease_alive(LeaseId::new(9)));
     assert!(snapshot.lease_alive(LeaseId::new(10)));
@@ -279,8 +292,8 @@ fn reads_decode_every_kind_and_remember_revisions() {
     assert_eq!(compare.len(), keys.len());
     assert_eq!(decoded_key(&compare[0]["key"]), "/k/graphs/g");
     assert_eq!(compare[0]["mod_revision"], "1");
-    assert_eq!(compare[7]["mod_revision"], "0");
-    assert_eq!(compare[7]["target"], "MOD");
+    assert_eq!(compare[8]["mod_revision"], "0");
+    assert_eq!(compare[8]["target"], "MOD");
 
     let short = json!({"responses": [{"response_range": {}}]});
     assert!(Snapshot::from_answer(&layout(), &keys, &short, HashMap::new()).is_err());
@@ -306,6 +319,8 @@ fn writes_keep_the_index_and_tokens_in_step() {
         Write::DeleteEntry(graph("g")),
         Write::PutTenant(acme(), TenantState::default()),
         Write::PutNode(registration("n1")),
+        Write::PutReservations(node("n1"), vec![reservation("g")]),
+        Write::PutReservations(node("n1"), Vec::new()),
     ];
     let ops = operations(&layout(), &empty, &writes);
     let described: Vec<(String, String, Option<String>)> = ops
@@ -338,6 +353,12 @@ fn writes_keep_the_index_and_tokens_in_step() {
             "/k/nodes/n1".to_owned(),
             Some("7".to_owned()),
         ),
+        ("request_put", "/k/reservations/n1".to_owned(), None),
+        (
+            "request_delete_range",
+            "/k/reservations/n1".to_owned(),
+            None,
+        ),
     ];
     let expected: Vec<(String, String, Option<String>)> = expected
         .into_iter()
@@ -348,6 +369,15 @@ fn writes_keep_the_index_and_tokens_in_step() {
     assert_eq!(
         base64_decode(token_value.as_str().unwrap()).unwrap(),
         token.expose_hex().into_bytes()
+    );
+    let reservations = &ops[12]["request_put"]["value"];
+    assert_eq!(
+        codec::decode_reservations(
+            "/k/reservations/n1",
+            &base64_decode(reservations.as_str().unwrap()).unwrap()
+        )
+        .unwrap(),
+        [reservation("g")]
     );
 
     // With the entry already stored, a put keeps its index key and a
