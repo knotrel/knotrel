@@ -44,6 +44,12 @@ deduplication window or readiness: a restored graph is never ready by itself.
   snapshots stay readable) and the persistent catalog of graphs with creation
   idempotency (`catalog`: atomic publication in the data directory). The log
   and the catalog also come with in-memory implementations for tests.
+- **Moving a durable graph (planned, unreleased):** the storage side of
+  moving a durable graph to another node (`transfer`): the newest checkpoint
+  and the later log records are copied under a truncation hold, received as
+  a migration copy that is never adopted as a graph, checked for gaps and
+  corruption, and published at the final position once every record
+  verifies. Transport-neutral: readers and writers, no network code.
 - **No dependencies**, synchronous, no `unsafe`.
 
 ## Example

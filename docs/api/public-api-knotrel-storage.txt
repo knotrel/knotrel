@@ -387,6 +387,7 @@ impl core::cmp::Eq for knotrel_storage::StoreError
 impl core::cmp::PartialEq for knotrel_storage::StoreError
 impl core::convert::From<knotrel_storage::ImageError> for knotrel_storage::StoreError
 impl core::convert::From<knotrel_storage::StoreError> for knotrel_storage::backup::BackupError
+impl core::convert::From<knotrel_storage::StoreError> for knotrel_storage::transfer::TransferError
 impl core::error::Error for knotrel_storage::StoreError
 impl core::fmt::Debug for knotrel_storage::StoreError
 impl core::fmt::Display for knotrel_storage::StoreError
@@ -1037,11 +1038,12 @@ impl core::marker::Unpin for knotrel_storage::formats::Format
 impl core::marker::UnsafeUnpin for knotrel_storage::formats::Format
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::formats::Format
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::formats::Format
-pub const knotrel_storage::formats::Format::ALL: [Self; 5]
+pub const knotrel_storage::formats::Format::ALL: [Self; 6]
 pub knotrel_storage::formats::Format::BackupManifest
 pub knotrel_storage::formats::Format::Catalog
 pub knotrel_storage::formats::Format::Checkpoint
 pub knotrel_storage::formats::Format::LogSegment
+pub knotrel_storage::formats::Format::MigrationMark
 pub knotrel_storage::formats::Format::Snapshot
 pub fn knotrel_storage::formats::Format::describe_readable(self) -> alloc::string::String
 pub const fn knotrel_storage::formats::Format::name(self) -> &'static str
@@ -1050,6 +1052,190 @@ pub fn knotrel_storage::formats::Format::reads(self, version: u16) -> bool
 pub const fn knotrel_storage::formats::Format::written(self) -> u16
 pub fn knotrel_storage::formats::restores_backups_of(writer: &str) -> bool
 pub fn knotrel_storage::sha256(bytes: &[u8]) -> [u8; 32]
+pub mod knotrel_storage::transfer
+pub struct knotrel_storage::transfer::CopyMark
+impl core::clone::Clone for knotrel_storage::transfer::CopyMark
+impl core::cmp::Eq for knotrel_storage::transfer::CopyMark
+impl core::cmp::PartialEq for knotrel_storage::transfer::CopyMark
+impl core::fmt::Debug for knotrel_storage::transfer::CopyMark
+impl core::hash::Hash for knotrel_storage::transfer::CopyMark
+impl core::marker::Freeze for knotrel_storage::transfer::CopyMark
+impl core::marker::Send for knotrel_storage::transfer::CopyMark
+impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyMark
+impl core::marker::Sync for knotrel_storage::transfer::CopyMark
+impl core::marker::Unpin for knotrel_storage::transfer::CopyMark
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyMark
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyMark
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyMark
+pub knotrel_storage::transfer::CopyMark::graph_id: alloc::string::String
+pub knotrel_storage::transfer::CopyMark::migration_id: alloc::string::String
+pub knotrel_storage::transfer::CopyMark::state: knotrel_storage::transfer::CopyState
+pub struct knotrel_storage::transfer::CopyOptions
+impl core::clone::Clone for knotrel_storage::transfer::CopyOptions
+impl core::clone::TrivialClone for knotrel_storage::transfer::CopyOptions
+impl core::cmp::Eq for knotrel_storage::transfer::CopyOptions
+impl core::cmp::PartialEq for knotrel_storage::transfer::CopyOptions
+impl core::default::Default for knotrel_storage::transfer::CopyOptions
+impl core::fmt::Debug for knotrel_storage::transfer::CopyOptions
+impl core::marker::Copy for knotrel_storage::transfer::CopyOptions
+impl core::marker::Freeze for knotrel_storage::transfer::CopyOptions
+impl core::marker::Send for knotrel_storage::transfer::CopyOptions
+impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyOptions
+impl core::marker::Sync for knotrel_storage::transfer::CopyOptions
+impl core::marker::Unpin for knotrel_storage::transfer::CopyOptions
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyOptions
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyOptions
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyOptions
+pub knotrel_storage::transfer::CopyOptions::limits: knotrel_storage::ImageLimits
+pub knotrel_storage::transfer::CopyOptions::log: knotrel_storage::wal::LocalLogOptions
+pub struct knotrel_storage::transfer::CopyReport
+impl core::clone::Clone for knotrel_storage::transfer::CopyReport
+impl core::cmp::Eq for knotrel_storage::transfer::CopyReport
+impl core::cmp::PartialEq for knotrel_storage::transfer::CopyReport
+impl core::fmt::Debug for knotrel_storage::transfer::CopyReport
+impl core::marker::Freeze for knotrel_storage::transfer::CopyReport
+impl core::marker::Send for knotrel_storage::transfer::CopyReport
+impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyReport
+impl core::marker::Sync for knotrel_storage::transfer::CopyReport
+impl core::marker::Unpin for knotrel_storage::transfer::CopyReport
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyReport
+pub knotrel_storage::transfer::CopyReport::checkpoint_position: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::CopyReport::final_position: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::CopyReport::graph_id: alloc::string::String
+pub knotrel_storage::transfer::CopyReport::records: u64
+pub knotrel_storage::transfer::CopyReport::window_keys: usize
+pub enum knotrel_storage::transfer::CopyState
+impl core::clone::Clone for knotrel_storage::transfer::CopyState
+impl core::clone::TrivialClone for knotrel_storage::transfer::CopyState
+impl core::cmp::Eq for knotrel_storage::transfer::CopyState
+impl core::cmp::PartialEq for knotrel_storage::transfer::CopyState
+impl core::fmt::Debug for knotrel_storage::transfer::CopyState
+impl core::hash::Hash for knotrel_storage::transfer::CopyState
+impl core::marker::Copy for knotrel_storage::transfer::CopyState
+impl core::marker::Freeze for knotrel_storage::transfer::CopyState
+impl core::marker::Send for knotrel_storage::transfer::CopyState
+impl core::marker::StructuralPartialEq for knotrel_storage::transfer::CopyState
+impl core::marker::Sync for knotrel_storage::transfer::CopyState
+impl core::marker::Unpin for knotrel_storage::transfer::CopyState
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::CopyState
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::CopyState
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::CopyState
+pub knotrel_storage::transfer::CopyState::Published { checkpoint, final_position }
+pub knotrel_storage::transfer::CopyState::Published::checkpoint: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::CopyState::Published::final_position: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::CopyState::Receiving
+pub const knotrel_storage::transfer::MAX_MIGRATION_ID_BYTES: usize = 256usize
+pub const knotrel_storage::transfer::MIGRATION_MARK_FILE: &str = "MIGRATION"
+pub const knotrel_storage::transfer::MIGRATION_MARK_FORMAT_VERSION: u16 = 1u16
+pub struct knotrel_storage::transfer::MigrationCopy { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::transfer::MigrationCopy
+impl !core::marker::Freeze for knotrel_storage::transfer::MigrationCopy
+impl core::marker::Send for knotrel_storage::transfer::MigrationCopy
+impl core::marker::Sync for knotrel_storage::transfer::MigrationCopy
+impl core::marker::Unpin for knotrel_storage::transfer::MigrationCopy
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::MigrationCopy
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::MigrationCopy
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::MigrationCopy
+pub fn knotrel_storage::transfer::MigrationCopy::checkpoint_position(&self) -> core::option::Option<knotrel_storage::wal::CommitPosition>
+pub fn knotrel_storage::transfer::MigrationCopy::create(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, migration_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<Self, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::MigrationCopy::delete(self) -> core::result::Result<(), knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::MigrationCopy::dir(&self) -> &std::path::Path
+pub fn knotrel_storage::transfer::MigrationCopy::mark(&self) -> &knotrel_storage::transfer::CopyMark
+pub fn knotrel_storage::transfer::MigrationCopy::publish(&mut self, final_position: knotrel_storage::wal::CommitPosition) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::MigrationCopy::receive_checkpoint<R: alloc::io::read::Read>(&mut self, reader: R, len: u64) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::MigrationCopy::receive_records<R: alloc::io::read::Read>(&mut self, reader: R, len: u64) -> core::result::Result<knotrel_storage::transfer::RecordChunk, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::MigrationCopy::received_position(&self) -> core::option::Option<knotrel_storage::wal::CommitPosition>
+pub struct knotrel_storage::transfer::RecordChunk
+impl core::clone::Clone for knotrel_storage::transfer::RecordChunk
+impl core::clone::TrivialClone for knotrel_storage::transfer::RecordChunk
+impl core::cmp::Eq for knotrel_storage::transfer::RecordChunk
+impl core::cmp::PartialEq for knotrel_storage::transfer::RecordChunk
+impl core::fmt::Debug for knotrel_storage::transfer::RecordChunk
+impl core::marker::Copy for knotrel_storage::transfer::RecordChunk
+impl core::marker::Freeze for knotrel_storage::transfer::RecordChunk
+impl core::marker::Send for knotrel_storage::transfer::RecordChunk
+impl core::marker::StructuralPartialEq for knotrel_storage::transfer::RecordChunk
+impl core::marker::Sync for knotrel_storage::transfer::RecordChunk
+impl core::marker::Unpin for knotrel_storage::transfer::RecordChunk
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::RecordChunk
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::RecordChunk
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::RecordChunk
+pub knotrel_storage::transfer::RecordChunk::bytes: u64
+pub knotrel_storage::transfer::RecordChunk::from: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::RecordChunk::records: u64
+pub knotrel_storage::transfer::RecordChunk::to: knotrel_storage::wal::CommitPosition
+pub const knotrel_storage::transfer::SNAPSHOTS_DIR: &str = "snapshots"
+pub enum knotrel_storage::transfer::TransferError
+impl core::clone::Clone for knotrel_storage::transfer::TransferError
+impl core::cmp::Eq for knotrel_storage::transfer::TransferError
+impl core::cmp::PartialEq for knotrel_storage::transfer::TransferError
+impl core::convert::From<knotrel_storage::StoreError> for knotrel_storage::transfer::TransferError
+impl core::convert::From<knotrel_storage::wal::WalError> for knotrel_storage::transfer::TransferError
+impl core::error::Error for knotrel_storage::transfer::TransferError
+impl core::fmt::Debug for knotrel_storage::transfer::TransferError
+impl core::fmt::Display for knotrel_storage::transfer::TransferError
+impl core::marker::Freeze for knotrel_storage::transfer::TransferError
+impl core::marker::Send for knotrel_storage::transfer::TransferError
+impl core::marker::StructuralPartialEq for knotrel_storage::transfer::TransferError
+impl core::marker::Sync for knotrel_storage::transfer::TransferError
+impl core::marker::Unpin for knotrel_storage::transfer::TransferError
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::TransferError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::TransferError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::TransferError
+pub knotrel_storage::transfer::TransferError::AlreadyExists
+pub knotrel_storage::transfer::TransferError::CorruptMark(knotrel_storage::CorruptKind)
+pub knotrel_storage::transfer::TransferError::CorruptMark::0: knotrel_storage::CorruptKind
+pub knotrel_storage::transfer::TransferError::FinalPosition { expected, reached }
+pub knotrel_storage::transfer::TransferError::FinalPosition::expected: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::TransferError::FinalPosition::reached: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::TransferError::Gap { requested, available }
+pub knotrel_storage::transfer::TransferError::Gap::available: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::TransferError::Gap::requested: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::TransferError::GraphMismatch { expected, found }
+pub knotrel_storage::transfer::TransferError::GraphMismatch::expected: alloc::string::String
+pub knotrel_storage::transfer::TransferError::GraphMismatch::found: alloc::string::String
+pub knotrel_storage::transfer::TransferError::InvalidId
+pub knotrel_storage::transfer::TransferError::InvalidState(&'static str)
+pub knotrel_storage::transfer::TransferError::InvalidState::0: &'static str
+pub knotrel_storage::transfer::TransferError::Io { op, kind }
+pub knotrel_storage::transfer::TransferError::Io::kind: core::io::error::ErrorKind
+pub knotrel_storage::transfer::TransferError::Io::op: knotrel_storage::IoOp
+pub knotrel_storage::transfer::TransferError::Log(knotrel_storage::wal::WalError)
+pub knotrel_storage::transfer::TransferError::Log::0: knotrel_storage::wal::WalError
+pub knotrel_storage::transfer::TransferError::NoCheckpoint
+pub knotrel_storage::transfer::TransferError::NotAMigrationCopy
+pub knotrel_storage::transfer::TransferError::Overlap { expected, found }
+pub knotrel_storage::transfer::TransferError::Overlap::expected: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::TransferError::Overlap::found: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::transfer::TransferError::Store(knotrel_storage::StoreError)
+pub knotrel_storage::transfer::TransferError::Store::0: knotrel_storage::StoreError
+pub knotrel_storage::transfer::TransferError::UnsupportedMarkVersion { found }
+pub knotrel_storage::transfer::TransferError::UnsupportedMarkVersion::found: u16
+pub struct knotrel_storage::transfer::TransferSource { /* private fields */ }
+impl core::fmt::Debug for knotrel_storage::transfer::TransferSource
+impl core::marker::Freeze for knotrel_storage::transfer::TransferSource
+impl core::marker::Send for knotrel_storage::transfer::TransferSource
+impl core::marker::Sync for knotrel_storage::transfer::TransferSource
+impl core::marker::Unpin for knotrel_storage::transfer::TransferSource
+impl core::marker::UnsafeUnpin for knotrel_storage::transfer::TransferSource
+impl core::ops::drop::Drop for knotrel_storage::transfer::TransferSource
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::transfer::TransferSource
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_storage::transfer::TransferSource
+pub fn knotrel_storage::transfer::TransferSource::advance_hold(&mut self, to: knotrel_storage::wal::CommitPosition) -> core::result::Result<(), knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::TransferSource::checkpoint(&self) -> &knotrel_storage::checkpoint::CheckpointInfo
+pub fn knotrel_storage::transfer::TransferSource::durable_position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_storage::transfer::TransferSource::graph_id(&self) -> &str
+pub fn knotrel_storage::transfer::TransferSource::held_from(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_storage::transfer::TransferSource::open(graph_id: &str, checkpoints: alloc::sync::Arc<dyn knotrel_storage::checkpoint::CheckpointStore + core::marker::Send + core::marker::Sync>, log: alloc::sync::Arc<dyn knotrel_storage::wal::LogStore>) -> core::result::Result<Self, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::TransferSource::write_checkpoint<W: core::io::write::Write>(&mut self, writer: W) -> core::result::Result<u64, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::TransferSource::write_records<W: core::io::write::Write>(&self, after: knotrel_storage::wal::CommitPosition, up_to: core::option::Option<knotrel_storage::wal::CommitPosition>, max_bytes: u64, writer: W) -> core::result::Result<knotrel_storage::transfer::RecordChunk, knotrel_storage::transfer::TransferError>
+pub const knotrel_storage::transfer::WAL_DIR: &str = "wal"
+pub fn knotrel_storage::transfer::claim_migration_copy(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::delete_migration_copy(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<bool, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::read_copy_mark(dir: impl core::convert::AsRef<std::path::Path>) -> core::result::Result<core::option::Option<knotrel_storage::transfer::CopyMark>, knotrel_storage::transfer::TransferError>
+pub fn knotrel_storage::transfer::verify_migration_copy(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::transfer::CopyOptions) -> core::result::Result<knotrel_storage::transfer::CopyReport, knotrel_storage::transfer::TransferError>
 pub mod knotrel_storage::wal
 pub struct knotrel_storage::wal::CommitPosition(_);
 impl core::clone::Clone for knotrel_storage::wal::CommitPosition
@@ -1291,6 +1477,7 @@ impl core::clone::Clone for knotrel_storage::wal::WalError
 impl core::cmp::Eq for knotrel_storage::wal::WalError
 impl core::cmp::PartialEq for knotrel_storage::wal::WalError
 impl core::convert::From<knotrel_storage::wal::WalError> for knotrel_storage::backup::BackupError
+impl core::convert::From<knotrel_storage::wal::WalError> for knotrel_storage::transfer::TransferError
 impl core::error::Error for knotrel_storage::wal::WalError
 impl core::fmt::Debug for knotrel_storage::wal::WalError
 impl core::fmt::Display for knotrel_storage::wal::WalError
