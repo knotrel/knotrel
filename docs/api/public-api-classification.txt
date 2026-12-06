@@ -2323,6 +2323,32 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Upda
 experimental knotrel_runtime::UpdateError::Invalid::0
 
 # knotrel-server
+experimental knotrel_server::ClusterSettings
+experimental impl core::clone::Clone for knotrel_server::ClusterSettings
+experimental impl core::cmp::Eq for knotrel_server::ClusterSettings
+experimental impl core::cmp::PartialEq for knotrel_server::ClusterSettings
+experimental impl core::fmt::Debug for knotrel_server::ClusterSettings
+internal     impl core::marker::Freeze for knotrel_server::ClusterSettings
+experimental impl core::marker::Send for knotrel_server::ClusterSettings
+internal     impl core::marker::StructuralPartialEq for knotrel_server::ClusterSettings
+experimental impl core::marker::Sync for knotrel_server::ClusterSettings
+experimental impl core::marker::Unpin for knotrel_server::ClusterSettings
+internal     impl core::marker::UnsafeUnpin for knotrel_server::ClusterSettings
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::ClusterSettings
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::ClusterSettings
+experimental knotrel_server::ClusterSettings::DEFAULT_CUTOVER_TIMEOUT
+experimental knotrel_server::ClusterSettings::MAX_CUTOVER_TIMEOUT
+experimental knotrel_server::ClusterSettings::MAX_ETCD_ENDPOINTS
+experimental knotrel_server::ClusterSettings::advertise_url
+experimental knotrel_server::ClusterSettings::cutover_timeout
+experimental knotrel_server::ClusterSettings::internal_advertise_url
+experimental knotrel_server::ClusterSettings::internal_listen
+experimental knotrel_server::ClusterSettings::new
+experimental knotrel_server::ClusterSettings::node_id
+internal     knotrel_server::ClusterSettings::with_control_plane_for_test
+experimental knotrel_server::ClusterSettings::with_cutover_timeout
+experimental knotrel_server::ClusterSettings::with_etcd
+experimental knotrel_server::ClusterSettings::with_internal_advertise_url
 stable       knotrel_server::ConfigError
 stable       impl core::clone::Clone for knotrel_server::ConfigError
 stable       impl core::cmp::Eq for knotrel_server::ConfigError
@@ -2481,6 +2507,8 @@ experimental knotrel_server::ServerConfig::backup_dir
 experimental knotrel_server::ServerConfig::with_backup_dir
 experimental knotrel_server::ServerConfig::storage_format_upgrade
 experimental knotrel_server::ServerConfig::with_storage_format_upgrade
+experimental knotrel_server::ServerConfig::cluster
+experimental knotrel_server::ServerConfig::with_cluster
 experimental knotrel_server::ServerConfig::wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::with_wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::durable_default_graph
