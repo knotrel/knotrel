@@ -45,13 +45,13 @@
 //! its node identifier, in the local catalog of the graph's data directory
 //! (an ownership stamp, catalog format version 2; [ADR 0026] decision 3). A
 //! graph created here gets the stamp of its first claim with its creation
-//! ([`Self::stamp_of`]). A copy the cluster gave to another node is
-//! quarantined in the catalog too ([`Self::quarantine_durably`]), so no
+//! ([`ClusterNode::stamp_of`]). A copy the cluster gave to another node is
+//! quarantined in the catalog too ([`ClusterNode::quarantine_durably`]), so no
 //! later startup loads it.
 //!
 //! A restarted node holds no claim. [`crate::migration::recovery`] first
 //! resolves the planned moves it took part in, then adopts each local graph
-//! with [`Self::adopt`]: the node claims it again when the catalog names
+//! with [`ClusterNode::adopt`]: the node claims it again when the catalog names
 //! this node at the stamped epoch, or one less, and quarantines its copy
 //! when the catalog names another owner or epoch ([ADR 0026] decision 5,
 //! [ADR 0031]).
