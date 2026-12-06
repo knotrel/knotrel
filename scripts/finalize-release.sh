@@ -5,8 +5,8 @@ set -euo pipefail
 # finalize-release.sh
 # Finalizes a draft GitHub Release after crates.io publishing and validation succeed.
 # - Revalidates release tag and candidate commit SHA.
-# - Revalidates that knotrel-core, knotrel-storage, knotrel-runtime and knotrel-server are indexed and verified on crates.io.
-# - Revalidates draft release identity, exact 18-asset bundle, sizes, and downloaded digests.
+# - Revalidates that knotrel-core, knotrel-storage, knotrel-cluster, knotrel-runtime and knotrel-server are indexed and verified on crates.io.
+# - Revalidates draft release identity, exact 20-asset bundle, sizes, and downloaded digests.
 # - Explicitly publishes the release using `gh release edit --draft=false`.
 # - A release candidate (X.Y.Z-rc.N) must already be a GitHub prerelease, so
 #   publishing it never makes it the "Latest" release.
@@ -126,7 +126,7 @@ echo "=== 1. Revalidating candidate tag and commit SHA ==="
 resolve_and_verify_tag "$TAG_NAME" "$CANDIDATE_SHA"
 
 echo "=== 2. Revalidating crates.io publication status ==="
-CRATES=(knotrel-core knotrel-storage knotrel-runtime knotrel-server)
+CRATES=(knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server)
 CRATE_CHECKS=()
 for crate in "${CRATES[@]}"; do
     bundle="${ASSETS_DIR}/${crate}-${VERSION}.crate"
@@ -196,6 +196,8 @@ EXPECTED_FILES=(
     "knotrel-core-${VERSION}.crate.sha256"
     "knotrel-storage-${VERSION}.crate"
     "knotrel-storage-${VERSION}.crate.sha256"
+    "knotrel-cluster-${VERSION}.crate"
+    "knotrel-cluster-${VERSION}.crate.sha256"
     "knotrel-runtime-${VERSION}.crate"
     "knotrel-runtime-${VERSION}.crate.sha256"
     "knotrel-server-${VERSION}.crate"
@@ -308,10 +310,10 @@ for f in "${EXPECTED_FILES[@]}"; do
         exit 1
     fi
 done
-echo "Confirmed: All 18 release asset digests verified byte-for-byte against candidate release bundle."
+echo "Confirmed: All 20 release asset digests verified byte-for-byte against candidate release bundle."
 
 if [[ "$VALIDATION_RESULT" == "VALID_PUBLIC" ]]; then
-    echo "INFO: GitHub Release $TAG_NAME is already public and fully verified with matching commit, tag, and 18-asset bundle."
+    echo "INFO: GitHub Release $TAG_NAME is already public and fully verified with matching commit, tag, and 20-asset bundle."
     echo "Finalization already complete."
     exit 0
 fi

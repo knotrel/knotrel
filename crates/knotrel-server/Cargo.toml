@@ -16,6 +16,8 @@ default = []
 test-support = ["knotrel-runtime/test-support"]
 
 [dependencies]
+# Cluster mode (experimental, new in 1.5), off by default; a single-node server opens no connection (ADR 0032).
+knotrel-cluster.workspace = true
 knotrel-core.workspace = true
 knotrel-runtime.workspace = true
 knotrel-storage.workspace = true

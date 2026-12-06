@@ -3,13 +3,13 @@
 set -euo pipefail
 
 # verify-source-packages.sh
-# Packages knotrel-core, knotrel-runtime, knotrel-server and knotrel-storage
-# into .crate archives, extracts them into an isolated temporary directory
-# outside the workspace, verifies license integrity, patches the server's
-# dependencies to the extracted core, runtime and storage, and validates
-# offline buildability (knotrel-storage has no dependencies and also builds on
-# its own). knotrel-cluster (cluster mode, unreleased) is packaged and
-# checked by `cargo package` too; no other crate depends on it yet.
+# Packages knotrel-cluster, knotrel-core, knotrel-runtime, knotrel-server and
+# knotrel-storage into .crate archives, extracts them into an isolated
+# temporary directory outside the workspace, verifies license integrity,
+# patches the server's dependencies to the extracted cluster, core, runtime and
+# storage, and validates offline buildability (knotrel-storage has no
+# dependencies and also builds on its own). knotrel-server depends on
+# knotrel-cluster (cluster mode, experimental, off by default).
 # Supports dynamic version detection from Cargo metadata or an explicit version argument.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -98,19 +98,21 @@ tar -xzf "$CORE_CRATE" -C "$TMP_DIR"
 tar -xzf "$RUNTIME_CRATE" -C "$TMP_DIR"
 tar -xzf "$SERVER_CRATE" -C "$TMP_DIR"
 tar -xzf "$STORAGE_CRATE" -C "$TMP_DIR"
+tar -xzf "$CLUSTER_CRATE" -C "$TMP_DIR"
 
 EXTRACTED_CORE="$TMP_DIR/knotrel-core-${VERSION}"
 EXTRACTED_RUNTIME="$TMP_DIR/knotrel-runtime-${VERSION}"
 EXTRACTED_SERVER="$TMP_DIR/knotrel-server-${VERSION}"
 EXTRACTED_STORAGE="$TMP_DIR/knotrel-storage-${VERSION}"
+EXTRACTED_CLUSTER="$TMP_DIR/knotrel-cluster-${VERSION}"
 
-if [[ ! -d "$EXTRACTED_CORE" || ! -d "$EXTRACTED_RUNTIME" || ! -d "$EXTRACTED_SERVER" || ! -d "$EXTRACTED_STORAGE" ]]; then
+if [[ ! -d "$EXTRACTED_CORE" || ! -d "$EXTRACTED_RUNTIME" || ! -d "$EXTRACTED_SERVER" || ! -d "$EXTRACTED_STORAGE" || ! -d "$EXTRACTED_CLUSTER" ]]; then
     echo "ERROR: Failed to find extracted directories in $TMP_DIR." >&2
     exit 1
 fi
 
 echo "=== 7. Verifying licenses in extracted packages ==="
-for extracted in "$EXTRACTED_CORE" "$EXTRACTED_RUNTIME" "$EXTRACTED_SERVER" "$EXTRACTED_STORAGE"; do
+for extracted in "$EXTRACTED_CORE" "$EXTRACTED_RUNTIME" "$EXTRACTED_SERVER" "$EXTRACTED_STORAGE" "$EXTRACTED_CLUSTER"; do
     name="$(basename "$extracted")"
     if [[ ! -f "$extracted/LICENSE.md" ]]; then
         echo "ERROR: LICENSE.md missing from $name archive." >&2
@@ -131,6 +133,7 @@ echo "=== 8. Configuring isolated Cargo resolution override ==="
 mkdir -p "$EXTRACTED_SERVER/.cargo"
 cat << EOF > "$EXTRACTED_SERVER/.cargo/config.toml"
 [patch.crates-io]
+knotrel-cluster = { path = "../knotrel-cluster-${VERSION}" }
 knotrel-core = { path = "../knotrel-core-${VERSION}" }
 knotrel-runtime = { path = "../knotrel-runtime-${VERSION}" }
 knotrel-storage = { path = "../knotrel-storage-${VERSION}" }
@@ -196,9 +199,22 @@ if resolved_storage != expected_storage_manifest or resolved_storage.startswith(
     print(f'ERROR: knotrel-storage not resolved from the extracted archive: {resolved_storage}', file=sys.stderr)
     sys.exit(1)
 print('Confirmed: knotrel-storage resolved exactly and exclusively from the isolated extracted source archive.')
-" "$EXTRACTED_SERVER" "$EXTRACTED_CORE/Cargo.toml" "$REPO_ROOT" "$EXTRACTED_RUNTIME/Cargo.toml" "$EXTRACTED_STORAGE/Cargo.toml"
 
-echo "=== 10. Building extracted knotrel-server against extracted core, runtime and storage ==="
+expected_cluster_manifest = os.path.realpath(sys.argv[6])
+cluster_packages = [p for p in meta.get('packages', []) if p.get('name') == 'knotrel-cluster']
+if not cluster_packages:
+    print('ERROR: knotrel-cluster not found in cargo metadata packages list', file=sys.stderr)
+    sys.exit(1)
+resolved_cluster = os.path.realpath(cluster_packages[0]['manifest_path'])
+print(f'Expected cluster manifest: {expected_cluster_manifest}')
+print(f'Resolved cluster manifest: {resolved_cluster}')
+if resolved_cluster != expected_cluster_manifest or resolved_cluster.startswith(repo_root):
+    print(f'ERROR: knotrel-cluster not resolved from the extracted archive: {resolved_cluster}', file=sys.stderr)
+    sys.exit(1)
+print('Confirmed: knotrel-cluster resolved exactly and exclusively from the isolated extracted source archive.')
+" "$EXTRACTED_SERVER" "$EXTRACTED_CORE/Cargo.toml" "$REPO_ROOT" "$EXTRACTED_RUNTIME/Cargo.toml" "$EXTRACTED_STORAGE/Cargo.toml" "$EXTRACTED_CLUSTER/Cargo.toml"
+
+echo "=== 10. Building extracted knotrel-server against extracted cluster, core, runtime and storage ==="
 (
     cd "$EXTRACTED_SERVER"
     cargo check --offline --locked

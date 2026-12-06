@@ -1,6 +1,7 @@
 //! Startup-only configuration loading and validation.
 
 use crate::auth::{AuditLevel, Authentication, GatewayIdentity, PeerRange, RateLimit};
+use knotrel_cluster::{ClusterNodeId, MAX_URL_BYTES};
 use knotrel_core::{EngineConfig, GraphLimits};
 use knotrel_runtime::TenantQuotas;
 use std::{
@@ -2029,7 +2030,7 @@ fn check_timeout(key: Setting, timeout: Duration) -> Result<Duration, ConfigErro
 /// [ADR 0024]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterSettings {
-    node_id: String,
+    node_id: ClusterNodeId,
     advertise_url: String,
     internal_listen: SocketAddr,
     etcd: Option<EtcdSettings>,
@@ -2045,11 +2046,6 @@ pub(crate) struct EtcdSettings {
     pub(crate) cert_file: std::path::PathBuf,
     pub(crate) key_file: std::path::PathBuf,
 }
-
-/// Longest node identifier, in bytes (the control plane's limit).
-const MAX_NODE_ID_BYTES: usize = 64;
-/// Longest advertised or etcd URL, in bytes (the control plane's limit).
-const MAX_URL_BYTES: usize = 2048;
 
 impl ClusterSettings {
     /// Default bound of the write cutover of a planned move
@@ -2089,18 +2085,13 @@ impl ClusterSettings {
         advertise_url: &str,
         internal_listen: SocketAddr,
     ) -> Result<Self, ConfigError> {
-        if node_id.is_empty()
-            || node_id.len() > MAX_NODE_ID_BYTES
-            || !node_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-        {
-            return Err(ConfigError(format!(
-                "{} must be 1 to {MAX_NODE_ID_BYTES} ASCII letters, digits, '.', '_' or '-'",
+        let node_id = ClusterNodeId::new(node_id).map_err(|_| {
+            ConfigError(format!(
+                "{} must be 1 to {} ASCII letters, digits, '.', '_' or '-'",
                 Setting::ClusterNodeId,
-            )));
-        }
-        let node_id = node_id.to_owned();
+                ClusterNodeId::MAX_LEN,
+            ))
+        })?;
         let advertise_url = parse_origin(Setting::ClusterAdvertiseUrl, advertise_url, false)?;
         Ok(Self {
             node_id,
@@ -2190,6 +2181,13 @@ impl ClusterSettings {
 
     /// This node's identifier (`KNOTREL_CLUSTER_NODE_ID`).
     pub fn node_id(&self) -> &str {
+        self.node_id.as_str()
+    }
+
+    /// This node's identifier as the control plane's validated
+    /// [`ClusterNodeId`], for registration and ownership claims.
+    #[allow(dead_code)]
+    pub(crate) fn cluster_node_id(&self) -> &ClusterNodeId {
         &self.node_id
     }
 

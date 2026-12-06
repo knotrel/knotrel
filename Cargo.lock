@@ -424,6 +424,7 @@ dependencies = [
  "axum",
  "hyper",
  "hyper-util",
+ "knotrel-cluster",
  "knotrel-core",
  "knotrel-runtime",
  "knotrel-storage",
