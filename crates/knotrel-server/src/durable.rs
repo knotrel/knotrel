@@ -36,7 +36,8 @@ use knotrel_runtime::{
     CataloguedGraph, DurableOptions, DurableStores, GraphSync, Persistence, Recovered, StateVersion,
 };
 use knotrel_storage::wal::{
-    CommitPosition, LocalLogOptions, LocalLogStore, LogRecord, LogStore, WalError,
+    CommitPosition, DEFAULT_SEGMENT_BYTES, LocalLogOptions, LocalLogStore, LogRecord, LogStore,
+    WalError,
 };
 use knotrel_storage::{
     EdgeRecord, GraphConfig, GraphIdentity, LocalStore, LocalStoreOptions, LogicalImage,
@@ -753,12 +754,11 @@ pub(crate) fn open_dirs(
     options: DurableOptions,
     dedup_capacity: usize,
 ) -> Result<OpenedGraph, String> {
-    let (log, _report) = LocalLogStore::open(wal, graph_id, LocalLogOptions::default()).map_err(
-        |error| match error {
+    let (log, _report) =
+        LocalLogStore::open(wal, graph_id, log_options(options)).map_err(|error| match error {
             WalError::NotFound => format!("the log of graph {graph_id} is missing"),
             other => format!("cannot open the log of graph {graph_id}: {other}"),
-        },
-    )?;
+        })?;
     let log: Arc<dyn LogStore> = Arc::new(log);
     open_stores(
         DurableStores {
@@ -772,7 +772,45 @@ pub(crate) fn open_dirs(
     )
 }
 
+/// Smallest log segment the server starts: 256 KiB.
+pub(crate) const MIN_SEGMENT_BYTES: u64 = 256 * 1024;
+
+/// The log options of a durable graph whose automatic checkpoints follow
+/// `options`: segments of a quarter of
+/// [`DurableOptions::checkpoint_bytes`], from [`MIN_SEGMENT_BYTES`] to
+/// [`DEFAULT_SEGMENT_BYTES`] (the latter also when automatic checkpoints are
+/// off).
+///
+/// Only a closed segment wholly below the retained floor (the older of the
+/// two newest checkpoints) can be removed, so the segment size bounds how
+/// late space comes back: with segments of a quarter of the checkpoint
+/// interval, a log in steady state keeps roughly two intervals and one
+/// segment. With segments larger than the interval, nothing is removed
+/// until a whole segment has been written, and the log-size estimate that
+/// triggers checkpoints counts the whole active segment, so it also bounds
+/// that estimate's overshoot to a quarter of the threshold. The segment
+/// size does not change the segment format: a log written with another size
+/// opens unchanged, and its active segment closes at the next append past
+/// the new size.
+pub(crate) fn log_options(options: DurableOptions) -> LocalLogOptions {
+    let segment_bytes = match options.checkpoint_bytes {
+        0 => DEFAULT_SEGMENT_BYTES,
+        bytes => (bytes / 4).clamp(MIN_SEGMENT_BYTES, DEFAULT_SEGMENT_BYTES),
+    };
+    LocalLogOptions {
+        segment_bytes,
+        ..LocalLogOptions::default()
+    }
+}
+
 /// [`open_dirs`] on already-opened stores (tests use in-memory logs).
+///
+/// After recovery, removes the log segments that retention allows, so space
+/// a truncation hold kept before a restart comes back without waiting for
+/// the next checkpoint (ADR 0019 decision 7). The floor is the retained floor
+/// of the checkpoints, and never above the checkpoint recovery restored,
+/// whose later records the log must keep. A failed removal is logged and
+/// leaves the graph serving; the next checkpoint tries again.
 pub(crate) fn open_stores(
     stores: DurableStores,
     settings: GraphSettings,
@@ -809,12 +847,54 @@ pub(crate) fn open_stores(
         state, log, report, ..
     } = recovered;
     let (graph, sync, _) = state;
+    reclaim_after_recovery(
+        log.log().as_ref(),
+        log.checkpoints().retained_floor(),
+        report.checkpoint,
+    );
     Ok(OpenedGraph {
         graph,
         sync,
         log,
         report,
     })
+}
+
+/// Removes the segments retention allows once `log` is recovered from the
+/// checkpoint at `restored` (`None`: replayed from the graph's creation, so
+/// nothing is removed), given the checkpoint store's `retained` floor; returns
+/// how many. Errors are logged, never returned: the segments then stay until
+/// the next checkpoint. See [`open_stores`].
+pub(crate) fn reclaim_after_recovery(
+    log: &dyn LogStore,
+    retained: Result<Option<CommitPosition>, knotrel_storage::StoreError>,
+    restored: Option<CommitPosition>,
+) -> usize {
+    let floor = match retained {
+        Ok(Some(floor)) => restored.map(|restored| floor.min(restored)),
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(graph_id = log.graph_id(), %error, "cannot list checkpoints; log segments kept until the next checkpoint");
+            None
+        }
+    };
+    let Some(floor) = floor else { return 0 };
+    match log.remove_segments(floor) {
+        Ok(removed) => {
+            if removed > 0 {
+                tracing::info!(
+                    graph_id = log.graph_id(),
+                    removed_segments = removed,
+                    "log segments removed after recovery"
+                );
+            }
+            removed
+        }
+        Err(error) => {
+            tracing::warn!(graph_id = log.graph_id(), %error, "log segment removal failed; segments kept until the next checkpoint");
+            0
+        }
+    }
 }
 
 /// Checks that a checkpoint image can become this durable graph under

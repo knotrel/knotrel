@@ -388,17 +388,24 @@ fn the_hold_keeps_streamed_segments_until_it_moves_or_ends() {
     source.advance_hold(p(7)).unwrap();
     assert_eq!(source.held_from(), p(7));
     assert_eq!(src.log.holds(), vec![p(7)]);
-    src.log.remove_segments(newest).unwrap();
+    // Moving the hold removes at once the segments behind it, for the floor
+    // of the last removal; no checkpoint is needed.
     assert_eq!(src.log.first_position(), p(7));
+    assert_eq!(src.log.remove_segments(newest), Ok(0));
     assert!(matches!(
         source.advance_hold(p(99)),
         Err(TransferError::Log(WalError::PositionUnavailable { .. }))
     ));
     assert_eq!(src.log.holds(), vec![p(7)]);
 
-    // Dropping the source releases the hold.
+    // Dropping the source releases the hold and removes what it kept, up to
+    // the floor and never the active segment (9,10].
     drop(source);
     assert!(src.log.holds().is_empty());
+    assert_eq!(src.log.first_position(), p(9));
+    // The newest checkpoint and the records after it still recover.
+    let reopened = src.open().unwrap();
+    assert_eq!(reopened.held_from(), newest);
 }
 
 #[test]

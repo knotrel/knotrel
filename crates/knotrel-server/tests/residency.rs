@@ -518,10 +518,12 @@ async fn a_durable_graph_reloads_from_its_checkpoint_and_log() {
     let id = create(&app, json!({"mode": "durable", "residency": "bounded"})).await;
     let reply = batch(&app, &id, vec![link(1, 2)]).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
-    // Cutting and relinking one edge grows the log, not the graph.
-    let graph_dir = dir.path().join("graphs").join(&id);
+    // Cutting and relinking one edge grows the log, not the graph, until the
+    // write path takes a checkpoint. Covered segments are then removed, so
+    // the directory size alone does not show that one was taken.
+    let snapshots = dir.path().join("graphs").join(&id).join("snapshots");
     let mut batches = 0;
-    while tree_bytes(&graph_dir) < 2 * ServerConfig::MIN_WAL_CHECKPOINT_BYTES {
+    while tree_bytes(&snapshots) == 0 {
         let operations = (0..512)
             .flat_map(|_| {
                 [
@@ -533,8 +535,19 @@ async fn a_durable_graph_reloads_from_its_checkpoint_and_log() {
         let reply = batch(&app, &id, operations).await;
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
         batches += 1;
-        assert!(batches < 400, "the log never grew");
+        assert!(batches < 400, "no checkpoint was taken");
     }
+    // Records after the checkpoint, for the load to replay.
+    let reply = batch(
+        &app,
+        &id,
+        vec![
+            json!({"op": "cut", "source": "1", "target": "2"}),
+            link(1, 2),
+        ],
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     cross_the_high_watermark(&app).await;
     // A batch on another graph wakes the background eviction at once.
     let other = create(&app, json!({})).await;
