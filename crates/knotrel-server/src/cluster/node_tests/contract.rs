@@ -90,10 +90,7 @@ async fn observe(plane: &MemoryControlPlane, nodes: &[Node], id: &str) -> Value 
 /// The node counts `owner` serves for `id`.
 async fn node_count(owner: &Node, id: &str) -> u64 {
     let (_, _, body) = send(owner, "GET", &format!("/v1/graphs/{id}/stats"), &[], None).await;
-    body["node_count"]
-        .as_u64()
-        .or_else(|| body["node_count"].as_str().and_then(|n| n.parse().ok()))
-        .unwrap()
+    body["node_count"].as_u64().unwrap()
 }
 
 /// `key` was never committed: on the owner it applies afresh (two new
