@@ -426,8 +426,8 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         drop(self.node.take());
-        if let Some(runtime) = self.runtime.take() {
-            runtime.shutdown_background();
-        }
+        // A crashed process has no runtime left to stop.
+        let runtime = self.runtime.take().into_iter();
+        runtime.for_each(tokio::runtime::Runtime::shutdown_background);
     }
 }
