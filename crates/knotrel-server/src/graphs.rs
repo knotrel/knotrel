@@ -256,6 +256,17 @@ impl Residence {
         state: "resident",
         accounted_bytes: None,
     };
+
+    /// A graph of another node, from its catalog record: its residency,
+    /// with the residency state reported as `resident` and no accounted
+    /// bytes (only the owner knows its memory).
+    fn remote(bounded: bool) -> Self {
+        Self {
+            residency: if bounded { "bounded" } else { "resident" },
+            state: "resident",
+            accounted_bytes: None,
+        }
+    }
 }
 
 impl GraphResource {
@@ -902,7 +913,7 @@ async fn create_in_cluster(
     let id = loading.id().clone();
     let graph = crate::cluster::cluster_graph(&id);
     match cluster
-        .place(scope.clone(), graph.clone(), &record, creation)
+        .place(scope.clone(), graph.clone(), &record, residency, creation)
         .await
     {
         Ok(CreateOutcome::Created(_)) => {}
@@ -1355,6 +1366,9 @@ pub(crate) async fn list(
             }
         },
     };
+    if let Some(cluster) = service.cluster() {
+        return cluster_list(&service, cluster, &tenant, after, limit).await;
+    }
     let page = service.runtime().list_page(&tenant, after.as_ref(), limit);
     let body = GraphList {
         graphs: page
@@ -1395,6 +1409,12 @@ pub(crate) async fn get(
         Ok(tenant) => tenant,
         Err(error) => return scope_error(error),
     };
+    if let Some(cluster) = service.cluster() {
+        return match catalogued(cluster, &tenant, &id).await {
+            Ok((_, entry)) => catalog_resource(&service, &tenant, &entry, StatusCode::OK),
+            Err(response) => *response,
+        };
+    }
     let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
         return not_found();
     };
@@ -1562,8 +1582,13 @@ pub(crate) async fn update(
         Ok(tenant) => tenant,
         Err(error) => return scope_error(error),
     };
-    let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
-        return not_found();
+    let handle = match service.cluster() {
+        // The record is the catalog's: the graph may be on another node.
+        Some(_) => None,
+        None => match graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) {
+            Some(handle) => Some(handle),
+            None => return not_found(),
+        },
     };
     let SimdJson(document) = match body {
         Ok(body) => body,
@@ -1574,6 +1599,12 @@ pub(crate) async fn update(
         Err(message) => return invalid(message),
     };
     let precondition = Precondition::parse(&headers);
+    let Some(handle) = handle else {
+        let cluster = service
+            .cluster()
+            .expect("no handle is looked up in cluster mode only");
+        return cluster_update(&service, cluster, &tenant, &id, &precondition, &patch).await;
+    };
     if let Some(data_dir) = graphs.data_dir.clone() {
         return joined(
             tokio::task::spawn_blocking(move || {
@@ -1675,6 +1706,289 @@ fn update_catalogued(
     }
 }
 
+// ----- Resource routes in cluster mode (ADR 0027 decision 6) -----------
+
+/// The catalog entry of `id` visible in `tenant`'s scope: 404 when it is
+/// unknown, of another tenant or being deleted (as in 1.4), 503
+/// `graph_owner_unavailable` when the catalog cannot be read.
+async fn catalogued(
+    cluster: &crate::cluster::ClusterNode,
+    tenant: &TenantId,
+    id: &str,
+) -> Result<
+    (
+        knotrel_cluster::GraphId,
+        knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>,
+    ),
+    Box<Response>,
+> {
+    let Some(graph) = graph_id(id).map(|id| crate::cluster::cluster_graph(&id)) else {
+        return Err(Box::new(not_found()));
+    };
+    let scope = crate::cluster::cluster_tenant(tenant);
+    match cluster.entry(graph.clone()).await {
+        Ok(Some(entry))
+            if entry.value.tenant == scope
+                && entry.value.state != knotrel_cluster::GraphState::Deleting =>
+        {
+            Ok((graph, entry))
+        }
+        Ok(_) => Err(Box::new(not_found())),
+        Err(error) => {
+            tracing::warn!(%error, "the cluster catalog cannot be read");
+            Err(Box::new(crate::cluster::owner_unavailable()))
+        }
+    }
+}
+
+/// A catalog entry as a resource: the catalog's record, and the status and
+/// residence this node knows (its own when it serves the graph, else from
+/// the entry). `None` for a record this release cannot read (logged).
+fn catalog_parts(
+    service: &Service,
+    tenant: &TenantId,
+    entry: &knotrel_cluster::CatalogEntry,
+) -> Option<(GraphId, GraphStatus, GraphRecord, Residence)> {
+    let Some(decoded) = crate::cluster::decode_record(&entry.record) else {
+        tracing::error!(
+            graph_id = entry.graph.as_str(),
+            "a cluster catalog record cannot be read"
+        );
+        return None;
+    };
+    let id = GraphId::parse(entry.graph.as_str()).ok()?;
+    let served = service.runtime().get(tenant, &id).ok().filter(|handle| {
+        service
+            .cluster()
+            .is_some_and(|node| node.serves(handle.id()))
+    });
+    let (status, residence) = match served {
+        Some(handle) => (handle.status(), Residence::of(&handle)),
+        None => (
+            match entry.state {
+                knotrel_cluster::GraphState::Loading => GraphStatus::Loading,
+                _ => GraphStatus::Active,
+            },
+            Residence::remote(decoded.bounded),
+        ),
+    };
+    Some((id, status, decoded.record, residence))
+}
+
+/// The response with a catalog entry's resource.
+fn catalog_resource(
+    service: &Service,
+    tenant: &TenantId,
+    entry: &knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>,
+    status: StatusCode,
+) -> Response {
+    match catalog_parts(service, tenant, &entry.value) {
+        Some((id, graph_status, record, residence)) => {
+            resource_response(status, &id, tenant, graph_status, record, residence)
+        }
+        None => unavailable("the graph's catalog record cannot be read"),
+    }
+}
+
+/// `GET /v1/graphs` in cluster mode: the tenant's graphs on every node,
+/// from the catalog, in identifier order.
+async fn cluster_list(
+    service: &Service,
+    cluster: &crate::cluster::ClusterNode,
+    tenant: &TenantId,
+    after: Option<GraphId>,
+    limit: usize,
+) -> Response {
+    let scope = crate::cluster::cluster_tenant(tenant);
+    let after = after.map(|id| crate::cluster::cluster_graph(&id));
+    let page = match cluster.list(scope, after, limit).await {
+        Ok(page) => page,
+        Err(error) => {
+            tracing::warn!(%error, "the cluster catalog cannot be listed");
+            return crate::cluster::owner_unavailable();
+        }
+    };
+    let body = GraphList {
+        graphs: page
+            .entries
+            .iter()
+            .filter(|entry| entry.value.state != knotrel_cluster::GraphState::Deleting)
+            .filter_map(|entry| catalog_parts(service, tenant, &entry.value))
+            .map(|(id, status, record, residence)| {
+                GraphResource::new(&id, tenant, status, record, residence)
+            })
+            .collect(),
+        next_after: page.next_after.map(|id| id.as_str().to_owned()),
+    };
+    let mut response = Json(body).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// How often a cluster record update or deletion is retried when the
+/// catalog entry changed between its read and its transaction.
+const CATALOG_ATTEMPTS: usize = 3;
+
+/// The answer to a failed catalog transaction of a resource route.
+pub(crate) fn catalog_failure(error: &knotrel_cluster::ControlPlaneError, what: &str) -> Response {
+    use knotrel_cluster::{Conflict, ControlPlaneError};
+    match error {
+        ControlPlaneError::Conflict(Conflict::GraphNotFound | Conflict::GraphState { .. }) => {
+            not_found()
+        }
+        error if !error.may_have_applied() => {
+            tracing::warn!(%error, "graph {what} refused: the cluster catalog cannot be reached");
+            crate::cluster::owner_unavailable()
+        }
+        error => {
+            tracing::error!(%error, "graph {what}: the outcome is unknown");
+            unavailable(&format!("graph {what} failed"))
+        }
+    }
+}
+
+/// `PATCH /v1/graphs/{graph_id}` in cluster mode: a transaction on the
+/// catalog entry, guarded by its revision, served by any node.
+async fn cluster_update(
+    service: &Service,
+    cluster: &crate::cluster::ClusterNode,
+    tenant: &TenantId,
+    id: &str,
+    precondition: &Precondition,
+    patch: &RecordPatch,
+) -> Response {
+    for _ in 0..CATALOG_ATTEMPTS {
+        let (graph, entry) = match catalogued(cluster, tenant, id).await {
+            Ok(found) => found,
+            Err(response) => return *response,
+        };
+        let Some(decoded) = crate::cluster::decode_record(&entry.value.record) else {
+            return catalog_resource(service, tenant, &entry, StatusCode::OK);
+        };
+        if precondition.expected(decoded.record.revision()).is_err() {
+            return precondition_failed();
+        }
+        let mut next = decoded.record.clone();
+        match next.apply(patch) {
+            Ok(true) => {}
+            Ok(false) => return catalog_resource(service, tenant, &entry, StatusCode::OK),
+            Err(error) => return record_error(error),
+        }
+        let residency = if decoded.bounded {
+            Residency::Bounded
+        } else {
+            Residency::Resident
+        };
+        let encoded = crate::cluster::encode_record(&next, residency);
+        match cluster.update_record(graph, entry.revision, encoded).await {
+            Ok(updated) => {
+                tracing::info!(
+                    event = "graph_updated",
+                    graph_id = id,
+                    revision = next.revision(),
+                    "graph resource changed"
+                );
+                return catalog_resource(service, tenant, &updated, StatusCode::OK);
+            }
+            Err(knotrel_cluster::ControlPlaneError::Conflict(
+                knotrel_cluster::Conflict::RevisionMismatch { .. },
+            )) => {}
+            Err(error) => return catalog_failure(&error, "update"),
+        }
+    }
+    unavailable("graph update failed: the record kept changing; retry")
+}
+
+/// `DELETE /v1/graphs/{graph_id}` in cluster mode: the catalog entry is
+/// marked `Deleting` by any node, and the owner completes the deletion
+/// (ADR 0027 decision 6). On the owner the graph is deleted here (204, or
+/// 202 while it drains); elsewhere the answer is 202, unless no node holds
+/// the graph, in which case the entry is removed here (ADR 0031 decision
+/// 4) and the answer is 204.
+async fn cluster_delete(
+    service: &Service,
+    graphs: &Graphs,
+    cluster: &crate::cluster::ClusterNode,
+    tenant: &TenantId,
+    id: &str,
+    precondition: &Precondition,
+) -> Response {
+    use knotrel_cluster::{Conflict, ControlPlaneError};
+    for _ in 0..CATALOG_ATTEMPTS {
+        let (graph, entry) = match catalogued(cluster, tenant, id).await {
+            Ok(found) => found,
+            Err(response) => return *response,
+        };
+        let Some(decoded) = crate::cluster::decode_record(&entry.value.record) else {
+            return catalog_resource(service, tenant, &entry, StatusCode::OK);
+        };
+        if precondition.expected(decoded.record.revision()).is_err() {
+            return precondition_failed();
+        }
+        let marked = match cluster.mark_deleting(graph.clone(), entry.revision).await {
+            Ok(marked) => marked,
+            Err(ControlPlaneError::Conflict(Conflict::RevisionMismatch { .. })) => continue,
+            // A deletion during a move waits for the move to end (aborting
+            // it first is planned with the moves).
+            Err(ControlPlaneError::Conflict(Conflict::MigrationOpen)) => {
+                return crate::cluster::moving(cluster.cutover());
+            }
+            Err(error) => return catalog_failure(&error, "deletion"),
+        };
+        let local = GraphId::parse(id)
+            .ok()
+            .and_then(|local| service.runtime().get(tenant, &local).ok());
+        if let Some(handle) = local {
+            let response =
+                delete_local(service, graphs, tenant.clone(), handle, Precondition::None).await;
+            if let Err(error) = cluster.remove(graph, marked.revision).await {
+                tracing::warn!(%error, graph_id = id, "the deleted graph's catalog entry was not removed");
+            }
+            return response;
+        }
+        tracing::info!(
+            event = "graph_deleted",
+            graph_id = id,
+            "graph resource changed"
+        );
+        if matches!(cluster.is_claimed(graph.clone()).await, Ok(false))
+            && cluster.remove(graph, marked.revision).await.is_ok()
+        {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        return (StatusCode::ACCEPTED, Json(Deleting { status: "deleting" })).into_response();
+    }
+    unavailable("graph deletion failed: the record kept changing; retry")
+}
+
+/// Completes, on this node, a deletion another node marked in the catalog:
+/// deletes the local graph (draining in the background) and removes the
+/// catalog entry with this node's claim.
+pub(crate) async fn complete_cluster_deletion(
+    service: &Service,
+    graphs: &Graphs,
+    entry: &knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>,
+) {
+    let cluster = service
+        .cluster()
+        .expect("only a node in cluster mode completes catalog deletions");
+    let id = entry.value.graph.as_str();
+    let tenant = crate::cluster::runtime_tenant(&entry.value.tenant);
+    if let Ok(local) = GraphId::parse(id)
+        && let Ok(handle) = service.runtime().get(&tenant, &local)
+    {
+        let _ = delete_local(service, graphs, tenant, handle, Precondition::None).await;
+    }
+    if let Err(error) = cluster
+        .remove(entry.value.graph.clone(), entry.revision)
+        .await
+    {
+        tracing::warn!(%error, graph_id = id, "the deleted graph's catalog entry was not removed");
+    }
+}
+
 /// The response to a refused creation: the tenant's quota (409), or no
 /// identifier could be generated (503, logged).
 pub(crate) fn creation_failure(error: CreateError) -> Response {
@@ -1746,11 +2060,26 @@ pub(crate) async fn delete(
         Ok(tenant) => tenant,
         Err(error) => return scope_error(error),
     };
+    let precondition = Precondition::parse(&headers);
+    if let Some(cluster) = service.cluster() {
+        return cluster_delete(&service, &graphs, cluster, &tenant, &id, &precondition).await;
+    }
     let Some(handle) = graph_id(&id).and_then(|id| service.runtime().get(&tenant, &id).ok()) else {
         return not_found();
     };
+    delete_local(&service, &graphs, tenant, handle, precondition).await
+}
+
+/// Deletes a graph of this node: refuses new work at once, then waits a
+/// bounded time for admitted work (204 when removed, 202 while draining).
+async fn delete_local(
+    service: &Service,
+    graphs: &Graphs,
+    tenant: TenantId,
+    handle: knotrel_runtime::GraphHandle<GraphState>,
+    precondition: Precondition,
+) -> Response {
     let id = handle.id().clone();
-    let precondition = Precondition::parse(&headers);
     let (deletion, catalogued) = match graphs.data_dir.clone() {
         None => {
             let current = handle.record().revision();
@@ -1779,7 +2108,7 @@ pub(crate) async fn delete(
         }
     };
     match deletion {
-        Ok(deletion) => drain(&graphs, &id, deletion, catalogued).await,
+        Ok(deletion) => drain(graphs, &id, deletion, catalogued).await,
         // Only a concurrent deletion or record change gets here.
         Err(error) => delete_failure(error),
     }
