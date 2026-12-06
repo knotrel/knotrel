@@ -129,6 +129,7 @@ mod graphs;
 mod lifecycle;
 mod logging;
 mod metrics;
+mod migration;
 mod persistence;
 mod residency;
 mod serve;
