@@ -22,7 +22,11 @@ knotrel-core.workspace = true
 knotrel-runtime.workspace = true
 knotrel-storage.workspace = true
 axum.workspace = true
-hyper.workspace = true
+# The client side of the migration transfer to another node's internal
+# listener (ADR 0029), on the HTTP stack the server already ships.
+bytes = "1"
+http-body-util = "0.1"
+hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
 serde.workspace = true
 tokio.workspace = true

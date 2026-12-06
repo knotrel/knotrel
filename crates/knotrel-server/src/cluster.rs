@@ -359,6 +359,17 @@ impl ClusterNode {
         }
     }
 
+    /// The control plane, for the migration transfer's checks (ADR 0029).
+    pub(crate) fn plane(&self) -> &Arc<dyn ControlPlane> {
+        &self.inner.link.plane
+    }
+
+    /// Whether this node runs background tasks (off in tests that drive
+    /// them by hand).
+    pub(crate) fn runs_background(&self) -> bool {
+        self.inner.link.background
+    }
+
     /// The bound of a planned move's write cutover
     /// (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`).
     pub(crate) fn cutover(&self) -> Duration {

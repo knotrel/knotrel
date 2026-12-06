@@ -2048,6 +2048,58 @@ Without cluster mode the `cluster` object is absent.
 Administration routes (drain, move, node status, placement) will live under
 `/v1/cluster/` with a new role, `cluster-admin`.
 
+### Internal listener (cluster mode, Experimental)
+
+In cluster mode each node also listens on `KNOTREL_CLUSTER_INTERNAL_LISTEN`
+for the data of planned moves between nodes
+([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)). Its
+routes are for cluster nodes only, are described in a separate
+specification, [openapi-internal.yaml](openapi-internal.yaml), and may change
+between releases. The listener serves no client route, clients never need
+it, and it is never named in a hint or in `GET /v1/info`. Other nodes reach
+it at `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, over plain `http://`.
+
+The listener does not authenticate its peers. A supported deployment
+guarantees, through its infrastructure:
+
+- **Reachability.** Only cluster nodes can reach the internal listener,
+  through a network policy, a private network with no other tenants, or an
+  interface only the nodes share.
+- **Peer authentication.** Each end of a connection to the internal listener
+  is an authorized cluster node, for example through the mutual TLS
+  identities of a service mesh.
+- **Confidentiality and integrity in transit.** Graph data is encrypted and
+  protected against modification between nodes, by mesh mutual TLS or an
+  encrypted overlay such as WireGuard or IPsec.
+- **A protected control plane.** etcd is reachable only with client
+  certificates, and its access rules let nodes write only their own keys and
+  read the transfer tokens.
+- **Bounded clock rate.** Node clocks may differ, but their rates stay within
+  the drift margin the leases assume.
+
+A deployment that does not meet them is unsupported.
+
+The source of a move serves a durable graph's newest checkpoint, then the
+later log records. A copy is served only for a move recorded in the cluster
+catalog: every request carries the move's epoch, its destination and its
+transfer token, a random secret only cluster nodes can read, in the
+`X-Knotrel-Transfer-Epoch`, `X-Knotrel-Transfer-Destination` and
+`X-Knotrel-Transfer-Token` headers. The source checks them with the catalog
+before it reads anything about the graph.
+
+| Route | Answer |
+|---|---|
+| `POST /internal/v1/transfers/{graph_id}` | Opens the copy: `{"checkpoint_position": "<decimal>"}` |
+| `GET /internal/v1/transfers/{graph_id}/checkpoint` | The checkpoint, `application/octet-stream` |
+| `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
+
+A refusal uses the error object of the client API: 400
+`invalid_transfer_request`, 403 `transfer_refused` (no recorded move
+matches), 409 `graph_not_served`, `graph_not_durable`, `no_checkpoint` or
+`transfer_gap` (the records asked for are no longer kept: the destination
+copies again), and 503 `transfer_unavailable`. Moving graphs between nodes
+is not available yet; these routes are its first part.
+
 ## Inspection (opt-in)
 
 Four read-only routes let a client discover nodes and edges without knowing

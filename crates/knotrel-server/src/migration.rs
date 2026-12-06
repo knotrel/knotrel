@@ -7,21 +7,26 @@
 //!
 //! - [`transfer`]: the copy of a durable graph's checkpoint and log records,
 //!   from a source export to a destination copy, over a transport given by
-//!   the caller.
+//!   the caller;
+//! - [`listener`]: the source's internal listener, which serves the
+//!   transfer over HTTP;
+//! - [`peer`]: the destination's transport to that listener.
 //!
-//! The internal listener that carries the transfer between nodes, and the
-//! write cutover of the request path, are planned (#161).
+//! The write cutover of the request path and the destination's takeover are
+//! planned (#161).
 //!
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 
-// The internal listener (the next change of #161) is the first caller.
+// The destination's side is driven by the move, in the next change of #161.
 #![cfg_attr(
     not(test),
     expect(
         dead_code,
-        reason = "the internal listener calls it in the next change"
+        reason = "the destination side is driven by the move in the next change"
     )
 )]
 
+pub(crate) mod listener;
+pub(crate) mod peer;
 pub(crate) mod transfer;
