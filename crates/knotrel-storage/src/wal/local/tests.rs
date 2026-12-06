@@ -768,8 +768,10 @@ fn releasing_a_hold_on_a_failed_store_removes_nothing() {
     let hold = log.place_hold(p(0)).unwrap();
     assert_eq!(log.remove_segments(first_end).unwrap(), 0);
     faults.arm(Op::Sync, 0, ErrorKind::StorageFull, false);
-    log.append(&record(12)).unwrap();
-    assert!(log.sync().is_err());
+    // The append may sync a new segment's header itself.
+    let failed = log.append(&record(12)).and_then(|_| log.sync());
+    assert!(failed.is_err());
+    assert_eq!(log.sync(), Err(WalError::Failed));
     log.release_hold(hold).unwrap();
     assert!(log.holds().is_empty(), "the hold is released all the same");
     drop(log);
