@@ -256,6 +256,8 @@ async fn a_source_crash_while_copying_aborts_the_move() {
     let plane = MemoryControlPlane::new();
     let mut n0 = Process::start(&plane, "n0", source).await;
     let n1 = node(&plane, "n1").await;
+    // n1 outlives the source's crashes and restarts: keep its lease.
+    keep_lease(&n1);
     let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
     let id = create(n0.node(), json!({"mode": "durable"})).await;
     link(n0.node(), &id, 0).await;
@@ -295,6 +297,8 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
     let plane = MemoryControlPlane::new();
     let mut n0 = Process::start(&plane, "n0", source).await;
     let n1 = node(&plane, "n1").await;
+    // n1 outlives the source's crashes and restarts: keep its lease.
+    keep_lease(&n1);
     let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
     for commit_first in [false, true] {
         let id = create(n0.node(), json!({"mode": "durable"})).await;
@@ -340,6 +344,8 @@ async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
     let plane = MemoryControlPlane::new();
     let mut n0 = Process::start(&plane, "n0", source).await;
     let n1 = node(&plane, "n1").await;
+    // n1 outlives the source's crashes and restarts: keep its lease.
+    keep_lease(&n1);
     let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
     for released in [false, true] {
         let id = create(n0.node(), json!({"mode": "durable"})).await;
@@ -412,9 +418,13 @@ async fn a_restarted_node_recovers_its_moves_by_itself() {
     run_until(n1.node(), &id, Step::Committed).await;
     n1.crash().await;
     n1.restart().await;
-    // The background task installs the committed copy and claims it.
-    eventually(async || connected(n1.node(), &id).await).await;
-    assert!(!intent_file(&root(n1.node()), &id).exists());
+    // The background task installs the committed copy and claims it, then
+    // clears the record and forgets the intent: the graph is served before
+    // the intent file goes, so wait for both.
+    eventually(async || {
+        connected(n1.node(), &id).await && !intent_file(&root(n1.node()), &id).exists()
+    })
+    .await;
 }
 
 #[tokio::test]
