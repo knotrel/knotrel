@@ -450,3 +450,161 @@ impl Drop for Process {
         runtime.for_each(tokio::runtime::Runtime::shutdown_background);
     }
 }
+
+// ----- Feeders of source_managed graphs ---------------------------------------
+
+/// An answer: its status, two headers and its body.
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
+    pub(crate) instance: Option<String>,
+    pub(crate) version: Option<String>,
+    pub(crate) body: Value,
+}
+
+impl Reply {
+    pub(crate) fn code(&self) -> &str {
+        self.body["error"]["code"]
+            .as_str()
+            .or(self.body["code"].as_str())
+            .unwrap_or_default()
+    }
+}
+
+/// Sends `method path` with an optional JSON body and instance header.
+pub(crate) async fn send(
+    node: &Node,
+    method: &str,
+    path: &str,
+    instance: Option<&str>,
+    body: Option<Value>,
+) -> Reply {
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(instance) = instance {
+        request = request.header("x-knotrel-instance-id", instance);
+    }
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let header = |name: &str| {
+        response
+            .headers()
+            .get(name)
+            .map(|value| value.to_str().unwrap().to_owned())
+    };
+    let (instance, version) = (
+        header("x-knotrel-instance-id"),
+        header("x-knotrel-state-version"),
+    );
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    Reply {
+        status,
+        instance,
+        version,
+        body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    }
+}
+
+/// The feeder of graph `id` on one node, of server instance `instance`.
+pub(crate) struct Feeder<'a> {
+    pub(crate) node: &'a Node,
+    pub(crate) id: &'a str,
+    pub(crate) instance: String,
+}
+
+impl<'a> Feeder<'a> {
+    /// The feeder of `id` on `node`, with the node's instance.
+    pub(crate) async fn on(node: &'a Node, id: &'a str) -> Self {
+        let stats = send(node, "GET", &format!("/v1/graphs/{id}/stats"), None, None).await;
+        let instance = stats.instance.expect("an instance header");
+        Self { node, id, instance }
+    }
+
+    async fn post(&self, route: &str, mut body: Value) -> Reply {
+        body["instance_id"] = self.instance.as_str().into();
+        body["feeder_session_id"] = "feeder-1".into();
+        body["feeder_epoch"] = 1.into();
+        let path = format!("/v1/graphs/{}/feeder/{route}", self.id);
+        send(self.node, "POST", &path, Some(&self.instance), Some(body)).await
+    }
+
+    pub(crate) async fn session(&self) -> Reply {
+        self.post("session", json!({"lease_duration_ms": 30_000}))
+            .await
+    }
+
+    pub(crate) async fn heartbeat(&self) -> Reply {
+        self.post("heartbeat", json!({})).await
+    }
+
+    pub(crate) async fn import(&self) -> Reply {
+        self.post(
+            "import",
+            json!({"graph_id": self.id, "mode": "create_only", "source_id": "source-1",
+                   "source_epoch": "epoch-1", "source_position": "pos-10",
+                   "nodes": ["1", "2", "3", "4"], "edges": [{"source": "1", "target": "2"}]}),
+        )
+        .await
+    }
+
+    /// Event `n` (from 1): links `n + 1` to `n + 2`, at `pos-{10 + n}`.
+    pub(crate) async fn event(&self, n: u64) -> Reply {
+        let (source, target) = ((n + 1).to_string(), (n + 2).to_string());
+        self.post(
+            "events",
+            json!({"graph_id": self.id, "generation": 1, "source_id": "source-1",
+                   "source_epoch": "epoch-1",
+                   "events": [{"event_id": format!("e-{n}"), "delivery_sequence": n,
+                               "prev_delivery_sequence": n - 1,
+                               "source_position": format!("pos-{}", 10 + n),
+                               "prev_source_position": format!("pos-{}", 9 + n),
+                               "op": "link", "source": source, "target": target}]}),
+        )
+        .await
+    }
+
+    /// A barrier after event `n`.
+    pub(crate) async fn barrier(&self, n: u64) -> Reply {
+        self.post(
+            "barrier",
+            json!({"graph_id": self.id, "generation": 1, "barrier_delivery_sequence": n,
+                   "barrier_source_position": format!("pos-{}", 10 + n)}),
+        )
+        .await
+    }
+
+    pub(crate) async fn gap(&self) -> Reply {
+        self.post(
+            "gap",
+            json!({"graph_id": self.id, "generation": 1, "failed_delivery_sequence": 9,
+                   "reason": "unrecoverable gap"}),
+        )
+        .await
+    }
+}
+
+/// `GET /v1/graphs/{id}/stats` on `node`.
+pub(crate) async fn stats(node: &Node, id: &str) -> Reply {
+    send(node, "GET", &format!("/v1/graphs/{id}/stats"), None, None).await
+}
+
+/// A `source_managed` graph on `node`, fed up to event `events` and
+/// synchronized.
+pub(crate) async fn fed(node: &Node, events: u64) -> String {
+    let id = create(node, json!({"mode": "source_managed"})).await;
+    let feeder = Feeder::on(node, &id).await;
+    assert_eq!(feeder.session().await.status, StatusCode::OK);
+    assert_eq!(feeder.import().await.status, StatusCode::CREATED);
+    for n in 1..=events {
+        let reply = feeder.event(n).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    let barrier = feeder.barrier(events).await;
+    assert_eq!(barrier.body["result"], "synchronized", "{}", barrier.body);
+    id
+}
