@@ -1,0 +1,68 @@
+name: cluster-etcd
+
+# The etcd control plane of crates/knotrel-cluster against real etcd servers
+# that require TLS client certificates (ADR 0025), and the crate's
+# dependency policy.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/knotrel-cluster/**'
+      - 'Cargo.lock'
+      - 'deny.toml'
+      - 'scripts/start-test-etcd.sh'
+      - '.github/workflows/cluster-etcd.yml'
+  pull_request:
+    paths:
+      - 'crates/knotrel-cluster/**'
+      - 'Cargo.lock'
+      - 'deny.toml'
+      - 'scripts/start-test-etcd.sh'
+      - '.github/workflows/cluster-etcd.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.100.0
+
+jobs:
+  dependencies:
+    name: dependencies (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny@0.19.0
+      - name: Licenses, advisories, bans and sources of knotrel-cluster
+        run: cargo deny --locked --manifest-path crates/knotrel-cluster/Cargo.toml check licenses advisories bans sources
+
+  etcd:
+    name: etcd ${{ matrix.etcd }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        etcd: ['v3.5.21', 'v3.6.5']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Start etcd (TLS, client certificates required)
+        run: bash scripts/start-test-etcd.sh "$RUNNER_TEMP/etcd-tls" "${{ matrix.etcd }}"
+      - name: Tests against etcd
+        env:
+          KNOTREL_TEST_ETCD_REQUIRED: '1'
+        run: cargo test -p knotrel-cluster --locked --test etcd
+      - name: etcd log
+        if: failure()
+        run: docker logs knotrel-test-etcd

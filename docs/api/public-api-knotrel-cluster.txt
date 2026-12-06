@@ -328,6 +328,39 @@ pub const knotrel_cluster::Epoch::ZERO: Self
 pub const fn knotrel_cluster::Epoch::get(self) -> u64
 pub const fn knotrel_cluster::Epoch::new(value: u64) -> Self
 pub const fn knotrel_cluster::Epoch::next(self) -> core::option::Option<Self>
+pub struct knotrel_cluster::EtcdConfig
+impl core::clone::Clone for knotrel_cluster::EtcdConfig
+impl core::cmp::Eq for knotrel_cluster::EtcdConfig
+impl core::cmp::PartialEq for knotrel_cluster::EtcdConfig
+impl core::fmt::Debug for knotrel_cluster::EtcdConfig
+impl core::marker::Freeze for knotrel_cluster::EtcdConfig
+impl core::marker::Send for knotrel_cluster::EtcdConfig
+impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdConfig
+impl core::marker::Sync for knotrel_cluster::EtcdConfig
+impl core::marker::Unpin for knotrel_cluster::EtcdConfig
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdConfig
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdConfig
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdConfig
+pub const knotrel_cluster::EtcdConfig::DEFAULT_PREFIX: &'static str = "/knotrel/"
+pub const knotrel_cluster::EtcdConfig::DEFAULT_REQUEST_TIMEOUT: core::time::Duration
+pub knotrel_cluster::EtcdConfig::ca_file: std::path::PathBuf
+pub knotrel_cluster::EtcdConfig::cert_file: std::path::PathBuf
+pub knotrel_cluster::EtcdConfig::endpoints: alloc::vec::Vec<alloc::string::String>
+pub knotrel_cluster::EtcdConfig::key_file: std::path::PathBuf
+pub fn knotrel_cluster::EtcdConfig::new(endpoints: alloc::vec::Vec<alloc::string::String>, ca_file: impl core::convert::Into<std::path::PathBuf>, cert_file: impl core::convert::Into<std::path::PathBuf>, key_file: impl core::convert::Into<std::path::PathBuf>) -> Self
+pub knotrel_cluster::EtcdConfig::prefix: alloc::string::String
+pub knotrel_cluster::EtcdConfig::request_timeout: core::time::Duration
+pub struct knotrel_cluster::EtcdControlPlane { /* private fields */ }
+impl core::fmt::Debug for knotrel_cluster::EtcdControlPlane
+impl !core::marker::Freeze for knotrel_cluster::EtcdControlPlane
+impl core::marker::Send for knotrel_cluster::EtcdControlPlane
+impl core::marker::Sync for knotrel_cluster::EtcdControlPlane
+impl core::marker::Unpin for knotrel_cluster::EtcdControlPlane
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdControlPlane
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdControlPlane
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
+impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
+pub fn knotrel_cluster::EtcdControlPlane::connect(config: knotrel_cluster::EtcdConfig) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
 pub enum knotrel_cluster::Fault
 impl core::clone::Clone for knotrel_cluster::Fault
 impl core::clone::TrivialClone for knotrel_cluster::Fault
