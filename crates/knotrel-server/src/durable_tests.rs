@@ -1054,3 +1054,176 @@ async fn a_durable_write_refused_at_admission_has_no_effect_and_its_retry_applie
     );
     close(service).await;
 }
+
+#[test]
+fn log_segments_are_a_quarter_of_the_checkpoint_interval() {
+    use crate::durable::{MIN_SEGMENT_BYTES, log_options};
+    use knotrel_storage::wal::DEFAULT_SEGMENT_BYTES;
+    let segment = |bytes| log_options(options(bytes)).segment_bytes;
+    assert_eq!(
+        segment(0),
+        DEFAULT_SEGMENT_BYTES,
+        "automatic checkpoints off"
+    );
+    assert_eq!(
+        segment(crate::ServerConfig::MIN_WAL_CHECKPOINT_BYTES),
+        MIN_SEGMENT_BYTES
+    );
+    assert_eq!(segment(8 * 1024 * 1024), 2 * 1024 * 1024);
+    assert_eq!(
+        segment(crate::ServerConfig::DEFAULT_WAL_CHECKPOINT_BYTES),
+        16 * 1024 * 1024
+    );
+    assert_eq!(
+        segment(crate::ServerConfig::MAX_WAL_CHECKPOINT_BYTES),
+        DEFAULT_SEGMENT_BYTES
+    );
+    assert_eq!(
+        log_options(options(1)).max_record_bytes,
+        LocalLogOptions::default().max_record_bytes
+    );
+}
+
+/// The segment files of a log directory and their total size.
+fn wal_files(dir: &Path) -> (Vec<PathBuf>, u64) {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "knrw"))
+        .collect();
+    files.sort();
+    let bytes = files
+        .iter()
+        .map(|path| std::fs::metadata(path).unwrap().len())
+        .sum();
+    (files, bytes)
+}
+
+/// A manual checkpoint, once no automatic one is in progress.
+async fn checkpoint_when_idle(service: &Service) -> crate::snapshot::SnapshotCreated {
+    loop {
+        match service.checkpoint(&Target::Default).await.unwrap() {
+            Err(crate::snapshot::SnapshotRefusal::InProgress) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            other => break other.unwrap(),
+        }
+    }
+}
+
+/// #297: through the server's own log options (`open_dirs`), with the
+/// smallest checkpoint interval, checkpoints remove the covered segments as
+/// the log grows: the log stays a few segments long instead of growing until
+/// a 64 MiB segment fills. Recovery works after the removals.
+#[tokio::test]
+async fn checkpoints_reclaim_segments_with_the_server_log_options() {
+    let dir = GraphDir::new("reclaim");
+    let engine = EngineConfig::CompactBfs;
+    let threshold = crate::ServerConfig::MIN_WAL_CHECKPOINT_BYTES;
+    let service = open(&dir, engine, threshold);
+    let batch =
+        |start: u64| -> Vec<Operation> { (start..start + 1024).map(|n| link(n, n + 1)).collect() };
+    // Rounds of a few batches, a checkpoint after each, until about four
+    // checkpoint intervals were written (the first round measures one).
+    let mut next = 0u64;
+    let mut round = async || {
+        for _ in 0..24 {
+            service
+                .execute(&Target::Default, batch(next))
+                .await
+                .unwrap();
+            next += 1024;
+        }
+        checkpoint_when_idle(&service).await;
+    };
+    round().await;
+    let per_round = wal_files(&dir.wal()).1;
+    for _ in 0..(4 * threshold).div_ceil(per_round) {
+        round().await;
+    }
+    checkpoint_when_idle(&service).await;
+    let (files, bytes) = wal_files(&dir.wal());
+    assert_ne!(
+        files[0].file_name().unwrap(),
+        "segment-00000000000000000000.knrw",
+        "the oldest segment was removed"
+    );
+    assert!(
+        bytes < 3 * threshold + crate::durable::MIN_SEGMENT_BYTES * 2,
+        "the log keeps about two intervals: {bytes} bytes in {} files",
+        files.len()
+    );
+    close(service).await;
+    let service = open(&dir, engine, threshold);
+    assert_eq!(version(&service).await, next.to_string());
+    assert!(is_connected(&service, 0, next).await);
+    close(service).await;
+}
+
+/// Opens the durable default graph in `dir` with 512-byte segments and
+/// manual checkpoints only.
+fn open_small(dir: &GraphDir, engine: EngineConfig) -> OpenedGraph {
+    let small = LocalLogOptions {
+        segment_bytes: 512,
+        ..LocalLogOptions::default()
+    };
+    let (log, _) = LocalLogStore::open(dir.wal(), DEFAULT_GRAPH_ID, small).unwrap();
+    open_stores(
+        DurableStores {
+            graph_id: DEFAULT_GRAPH_ID.into(),
+            log: Arc::new(log),
+            checkpoints: Arc::new(crate::durable::checkpoint_store(&dir.snapshots()).unwrap()),
+            options: options(0),
+        },
+        settings(engine),
+        16,
+    )
+    .unwrap()
+}
+
+/// #297: a truncation hold keeps every segment after its position through
+/// checkpoints; holds end with the process, and the segments they kept are
+/// removed when the graph is recovered, without waiting for a checkpoint.
+#[tokio::test]
+async fn a_hold_keeps_segments_and_recovery_removes_them_after_a_restart() {
+    let dir = GraphDir::new("hold-restart");
+    let engine = EngineConfig::CompactBfs;
+    let opened = open_small(&dir, engine);
+    let log = Arc::clone(opened.log.log());
+    // Never released: the process "ends" with the hold placed.
+    let _hold = log.place_hold(CommitPosition::ZERO).unwrap();
+    let service = service_of(opened, engine);
+    let mut next = 0u64;
+    for _ in 0..3 {
+        for _ in 0..40 {
+            service
+                .execute_operation(&Target::Default, link(next, next + 1))
+                .await
+                .unwrap();
+            next += 1;
+        }
+        service.checkpoint(&Target::Default).await.unwrap().unwrap();
+    }
+    assert_eq!(
+        log.first_position(),
+        CommitPosition::ZERO,
+        "the hold keeps all"
+    );
+    assert_eq!(log.holds(), vec![CommitPosition::ZERO]);
+    drop(log);
+    close(service).await;
+    let (before, _) = wal_files(&dir.wal());
+
+    let opened = open_small(&dir, engine);
+    let first = opened.log.log().first_position();
+    // The retained floor is the older of the two newest checkpoints, 80.
+    assert!(
+        first > CommitPosition::ZERO && first <= CommitPosition::new(80),
+        "removed up to the retained floor: {first}"
+    );
+    assert!(wal_files(&dir.wal()).0.len() < before.len());
+    let service = service_of(opened, engine);
+    assert_eq!(version(&service).await, "120");
+    assert!(is_connected(&service, 0, 120).await);
+    close(service).await;
+}
