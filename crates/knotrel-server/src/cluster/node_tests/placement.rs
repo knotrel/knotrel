@@ -394,3 +394,100 @@ async fn the_creation_task_ends_with_the_service() {
     assert_eq!(round.await.unwrap(), None);
     assert_eq!(state_of(&plane, G2).await, Some(kc::GraphState::Loading));
 }
+
+/// The owner of `id` in the catalog.
+async fn owner_of(plane: &MemoryControlPlane, id: &str) -> String {
+    let entry = plane.connect().graph(graph(id)).await.unwrap().unwrap();
+    entry.value.owner.as_str().to_owned()
+}
+
+#[tokio::test]
+async fn a_cluster_wide_tenant_quota_counts_the_graphs_of_every_node() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    // n1 holds one persisted graph at most: the second goes to n2.
+    let mut full = build("n1", "tenant-quota");
+    full.configure = |config| config.with_max_graphs(1).unwrap();
+    full.settings = |settings| settings.with_tenant_max_graphs(2).unwrap();
+    let n1 = full.join(&plane).await;
+    let mut roomy = build("n2", "tenant-quota");
+    roomy.settings = |settings| settings.with_tenant_max_graphs(2).unwrap();
+    let n2 = roomy.join(&plane).await;
+    let round = spawn_round(watch_of(&n2)).await;
+
+    create(&n1, durable()).await;
+    let second = create(&n1, durable()).await;
+    assert_eq!(owner_of(&plane, &second).await, "n2");
+    // The third is refused wherever it would go.
+    for node in [&n1, &n2] {
+        let (status, _, body) = send(node, "POST", "/v1/graphs", &[], Some(durable())).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "graph_quota_exceeded");
+        let (status, _, body) = send(node, "POST", "/v1/graphs", &[], Some(json!({}))).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    }
+    assert_eq!(reservations(&plane, "n2").await, 0);
+    end_round(&n2, round).await;
+}
+
+#[tokio::test]
+async fn anti_affinity_spreads_a_tenants_graphs_over_the_nodes() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let spread = |name| {
+        let mut node = build(name, "spread");
+        node.settings = |settings| settings.with_anti_affinity(crate::AntiAffinity::Tenant);
+        node
+    };
+    let n1 = spread("n1").join(&plane).await;
+    let n2 = spread("n2").join(&plane).await;
+    let n3 = spread("n3").join(&plane).await;
+    let rounds = [
+        spawn_round(watch_of(&n2)).await,
+        spawn_round(watch_of(&n3)).await,
+    ];
+
+    let mut owners = Vec::new();
+    for _ in 0..4 {
+        let id = create(&n1, durable()).await;
+        owners.push(owner_of(&plane, &id).await);
+    }
+    // This node first, then the nodes holding fewer of the tenant's graphs,
+    // then this node again on a tie.
+    assert_eq!(owners, ["n1", "n2", "n3", "n1"]);
+
+    // The tenant's graphs cannot be counted: nothing is created.
+    n1.script.fail("list_graphs", unavailable(), 1);
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "graph_owner_unavailable");
+    let [second, third] = rounds;
+    end_round(&n2, second).await;
+    end_round(&n3, third).await;
+}
+
+#[tokio::test]
+async fn anti_affinity_counts_a_tenants_graphs_over_several_pages() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let mut spread = build("n1", "spread-pages");
+    spread.settings = |settings| settings.with_anti_affinity(crate::AntiAffinity::Tenant);
+    let n1 = spread.join(&plane).await;
+    let n2 = node(&plane, "n2", "spread-pages").await;
+    // In identifier order: a first page of the catalog's 1000 entries, all
+    // on n2, then 1001 on n1, which only later pages show.
+    for index in 0..2001_u32 {
+        let owner = if index < 1000 { &n2 } else { &n1 };
+        let id = format!("g_00000000-0000-4000-8000-{index:012x}");
+        placed(&plane, owner, &id, "{}".into()).await;
+    }
+    let choice = n1
+        .cluster()
+        .placement(&TenantId::local_default(), &[], 1)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&choice, crate::cluster::placement::Choice::On { node, .. } if node.as_str() == "n2"),
+        "{choice:?}"
+    );
+}

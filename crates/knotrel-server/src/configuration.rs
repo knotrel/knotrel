@@ -85,10 +85,12 @@ enum Setting {
     ClusterEtcdCertFile,
     ClusterEtcdKeyFile,
     ClusterCutoverTimeoutMs,
+    ClusterTenantMaxGraphs,
+    ClusterAntiAffinity,
 }
 
 impl Setting {
-    const ALL: [Self; 50] = [
+    const ALL: [Self; 52] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -139,6 +141,8 @@ impl Setting {
         Self::ClusterEtcdCertFile,
         Self::ClusterEtcdKeyFile,
         Self::ClusterCutoverTimeoutMs,
+        Self::ClusterTenantMaxGraphs,
+        Self::ClusterAntiAffinity,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -193,6 +197,8 @@ impl Setting {
             Self::ClusterEtcdCertFile => "KNOTREL_CLUSTER_ETCD_CERT_FILE",
             Self::ClusterEtcdKeyFile => "KNOTREL_CLUSTER_ETCD_KEY_FILE",
             Self::ClusterCutoverTimeoutMs => "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
+            Self::ClusterTenantMaxGraphs => "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
+            Self::ClusterAntiAffinity => "KNOTREL_CLUSTER_ANTI_AFFINITY",
         }
     }
 
@@ -2023,10 +2029,55 @@ fn check_timeout(key: Setting, timeout: Duration) -> Result<Duration, ConfigErro
     Ok(timeout)
 }
 
+/// How the placement of new graphs spreads them over the nodes of a cluster
+/// (`KNOTREL_CLUSTER_ANTI_AFFINITY`, experimental, new in 1.5). In every
+/// case a graph goes only to a node with room for it.
+///
+/// ```
+/// use knotrel_server::{AntiAffinity, ClusterSettings};
+///
+/// let cluster = ClusterSettings::new("n1", "https://n1.example", "10.0.0.1:7000".parse()?)?
+///     .with_anti_affinity(AntiAffinity::Tenant)
+///     .with_tenant_max_graphs(500)?;
+/// assert_eq!(cluster.anti_affinity(), AntiAffinity::Tenant);
+/// assert_eq!(cluster.tenant_max_graphs(), Some(500));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AntiAffinity {
+    /// `none`: the receiving node keeps a new graph when it has room, else
+    /// the node with the most room takes it.
+    #[default]
+    None,
+    /// `tenant`: a new graph goes to the node with room that holds the
+    /// fewest of its tenant's graphs (the receiving node, then the node with
+    /// the most room, on a tie), so one node's loss takes as few of a
+    /// tenant's graphs as possible.
+    Tenant,
+}
+
+impl AntiAffinity {
+    /// The setting's value: `none` or `tenant`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Tenant => "tenant",
+        }
+    }
+
+    /// Parses a value of `KNOTREL_CLUSTER_ANTI_AFFINITY`.
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::None, Self::Tenant]
+            .into_iter()
+            .find(|anti_affinity| anti_affinity.as_str() == value)
+    }
+}
+
 /// Cluster mode settings (experimental, new in 1.5, [ADR 0024]): this
 /// node's identity, the client URL returned in owner hints, the internal
-/// listener for migration traffic, the etcd control plane and the bound of
-/// a planned move's write cutover. Attach them with
+/// listener for migration traffic, the etcd control plane, the bound of
+/// a planned move's write cutover, and the placement of new graphs (a
+/// cluster-wide tenant quota, anti-affinity). Attach them with
 /// [`ServerConfig::with_cluster`]; [`ServerConfig::from_env`] reads them
 /// from the `KNOTREL_CLUSTER_*` variables.
 ///
@@ -2052,6 +2103,8 @@ pub struct ClusterSettings {
     internal_advertise_url: Option<String>,
     etcd: Option<EtcdSettings>,
     cutover_timeout: Duration,
+    tenant_max_graphs: Option<u64>,
+    anti_affinity: AntiAffinity,
     /// The connection to the control plane: built from `etcd` by
     /// [`ServerConfig::with_cluster`], or injected by a test.
     link: Option<crate::cluster::ControlPlaneLink>,
@@ -2120,6 +2173,8 @@ impl ClusterSettings {
             internal_advertise_url: None,
             etcd: None,
             cutover_timeout: Self::DEFAULT_CUTOVER_TIMEOUT,
+            tenant_max_graphs: None,
+            anti_affinity: AntiAffinity::None,
             link: None,
         })
     }
@@ -2277,6 +2332,47 @@ impl ClusterSettings {
         self.cutover_timeout
     }
 
+    /// Sets the cluster-wide limit of each tenant's created graphs
+    /// (`KNOTREL_CLUSTER_TENANT_MAX_GRAPHS`, no limit by default). A creation
+    /// over it answers 409 `graph_quota_exceeded`, as the tenant's quota of
+    /// a single node does. `KNOTREL_TENANT_MAX_GRAPHS` keeps counting each
+    /// node's graphs.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` when
+    /// `limit` is zero.
+    pub fn with_tenant_max_graphs(mut self, limit: u64) -> Result<Self, ConfigError> {
+        if limit == 0 {
+            return Err(ConfigError(format!(
+                "{} must be at least 1",
+                Setting::ClusterTenantMaxGraphs
+            )));
+        }
+        self.tenant_max_graphs = Some(limit);
+        Ok(self)
+    }
+
+    /// The cluster-wide limit of each tenant's created graphs
+    /// (`KNOTREL_CLUSTER_TENANT_MAX_GRAPHS`), if any.
+    pub fn tenant_max_graphs(&self) -> Option<u64> {
+        self.tenant_max_graphs
+    }
+
+    /// Sets how new graphs are spread over the nodes
+    /// (`KNOTREL_CLUSTER_ANTI_AFFINITY`, default [`AntiAffinity::None`]).
+    #[must_use]
+    pub fn with_anti_affinity(mut self, anti_affinity: AntiAffinity) -> Self {
+        self.anti_affinity = anti_affinity;
+        self
+    }
+
+    /// How new graphs are spread over the nodes
+    /// (`KNOTREL_CLUSTER_ANTI_AFFINITY`).
+    pub fn anti_affinity(&self) -> AntiAffinity {
+        self.anti_affinity
+    }
+
     /// The etcd control plane's settings ([`Self::with_etcd`]).
     pub(crate) fn etcd(&self) -> Option<&EtcdSettings> {
         self.etcd.as_ref()
@@ -2336,7 +2432,7 @@ fn cluster_settings(
     settings: &BTreeMap<Setting, String>,
     address: SocketAddr,
 ) -> Result<Option<ClusterSettings>, ConfigError> {
-    const DEPENDENT: [Setting; 9] = [
+    const DEPENDENT: [Setting; 11] = [
         Setting::ClusterNodeId,
         Setting::ClusterAdvertiseUrl,
         Setting::ClusterInternalListen,
@@ -2346,6 +2442,8 @@ fn cluster_settings(
         Setting::ClusterEtcdCertFile,
         Setting::ClusterEtcdKeyFile,
         Setting::ClusterCutoverTimeoutMs,
+        Setting::ClusterTenantMaxGraphs,
+        Setting::ClusterAntiAffinity,
     ];
     match settings.get(&Setting::Cluster).map(String::as_str) {
         Some("true") => {}
@@ -2416,6 +2514,23 @@ fn cluster_settings(
             let millis = u64::try_from(millis).unwrap_or(u64::MAX);
             cluster.with_cutover_timeout(Duration::from_millis(millis))?
         }
+        None => cluster,
+    };
+    let cluster = match settings.get(&Setting::ClusterTenantMaxGraphs) {
+        Some(value) => {
+            let limit = parse_decimal(Setting::ClusterTenantMaxGraphs, value)?;
+            // Saturated: anything over the limit is refused the same way.
+            cluster.with_tenant_max_graphs(u64::try_from(limit).unwrap_or(u64::MAX))?
+        }
+        None => cluster,
+    };
+    let cluster = match settings.get(&Setting::ClusterAntiAffinity) {
+        Some(value) => cluster.with_anti_affinity(AntiAffinity::parse(value).ok_or_else(|| {
+            ConfigError(format!(
+                "{} must be none or tenant",
+                Setting::ClusterAntiAffinity
+            ))
+        })?),
         None => cluster,
     };
     Ok(Some(cluster))
@@ -2592,6 +2707,8 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_ETCD_CERT_FILE",
                 "KNOTREL_CLUSTER_ETCD_KEY_FILE",
                 "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
+                "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
+                "KNOTREL_CLUSTER_ANTI_AFFINITY",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -3932,11 +4049,15 @@ pub(crate) mod tests {
         assert_eq!(etcd.key_file, std::path::Path::new(TEST_ETCD_KEY));
         assert!(cluster.control_plane_link().is_some());
         assert_eq!(cluster.internal_advertise_url(), None);
+        assert_eq!(cluster.tenant_max_graphs(), None);
+        assert_eq!(cluster.anti_affinity(), AntiAffinity::None);
         drop(config);
         std::fs::remove_dir_all(&dir).unwrap();
 
         let mut pairs = cluster_variables();
         pairs.push(("KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS", "250"));
+        pairs.push(("KNOTREL_CLUSTER_TENANT_MAX_GRAPHS", "500"));
+        pairs.push(("KNOTREL_CLUSTER_ANTI_AFFINITY", "tenant"));
         pairs.push((
             "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
             "http://10.0.0.9:7000/",
@@ -3965,10 +4086,12 @@ pub(crate) mod tests {
                 .internal_advertise_url(),
             Some("http://10.0.0.9:7000")
         );
-        assert_eq!(
-            config.unwrap().cluster().unwrap().cutover_timeout(),
-            Duration::from_millis(250)
-        );
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(cluster.cutover_timeout(), Duration::from_millis(250));
+        assert_eq!(cluster.tenant_max_graphs(), Some(500));
+        assert_eq!(cluster.anti_affinity(), AntiAffinity::Tenant);
+        assert_eq!(cluster.anti_affinity().as_str(), "tenant");
+        assert_eq!(AntiAffinity::None.as_str(), "none");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3976,7 +4099,11 @@ pub(crate) mod tests {
     fn cluster_settings_are_refused_without_cluster_mode() {
         for (key, value) in cluster_variables()
             .into_iter()
-            .chain([("KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS", "5000")])
+            .chain([
+                ("KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS", "5000"),
+                ("KNOTREL_CLUSTER_TENANT_MAX_GRAPHS", "10"),
+                ("KNOTREL_CLUSTER_ANTI_AFFINITY", "tenant"),
+            ])
             .filter(|(key, _)| key.starts_with("KNOTREL_CLUSTER_"))
         {
             for cluster in [None, Some("false")] {
@@ -4132,6 +4259,21 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
                 "5s",
                 "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
+            ),
+            (
+                "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
+                "0",
+                "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS must be at least 1",
+            ),
+            (
+                "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
+                "ten",
+                "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
+            ),
+            (
+                "KNOTREL_CLUSTER_ANTI_AFFINITY",
+                "spread",
+                "KNOTREL_CLUSTER_ANTI_AFFINITY must be none or tenant",
             ),
         ];
         for (key, value, expected) in refused {

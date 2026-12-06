@@ -905,9 +905,10 @@ async fn placed_creation(
 
     let bytes = crate::residency::creation_bytes(&graphs.config, request.engine);
     if request.kind.is_catalogued() {
+        let scope = crate::cluster::cluster_tenant(&request.tenant);
         let mut full = Vec::new();
         for _ in 0..PLACEMENT_ATTEMPTS {
-            let owner = match cluster.placement(&full, bytes).await {
+            let owner = match cluster.placement(&scope, &full, bytes).await {
                 Ok(Choice::Here) => break,
                 Ok(Choice::On {
                     node,
