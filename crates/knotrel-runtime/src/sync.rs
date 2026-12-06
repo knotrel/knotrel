@@ -358,6 +358,9 @@ pub struct DedupWindow {
     capacity: usize,
     ring: Vec<Option<DedupEntry>>,
     event_ids: HashMap<String, u64>,
+    /// Bytes of the retained entries' strings: each event identifier twice
+    /// (entry and map key) and each source position once (#295).
+    string_bytes: u64,
 }
 
 impl DedupWindow {
@@ -368,6 +371,7 @@ impl DedupWindow {
             capacity: capacity.max(1),
             ring: Vec::new(),
             event_ids: HashMap::new(),
+            string_bytes: 0,
         }
     }
 
@@ -390,6 +394,91 @@ impl DedupWindow {
     pub fn reset(&mut self) {
         self.ring.clear();
         self.event_ids.clear();
+        self.string_bytes = 0;
+    }
+
+    /// The window's accounted bytes (#295, measured bytes): the ring's
+    /// buffer, the identifier map's table and the retained strings, counted
+    /// like the engines' reports (buffer capacities and string lengths).
+    /// O(1): the string bytes are kept as entries enter and leave.
+    ///
+    /// ```
+    /// use knotrel_runtime::{CanonicalOp, DedupEntry, DedupWindow};
+    ///
+    /// let mut window = DedupWindow::new(10_000);
+    /// assert_eq!(window.allocated_bytes(), 0); // nothing until it is used
+    /// window.record(DedupEntry {
+    ///     delivery_sequence: 1,
+    ///     event_id: "e1".into(),
+    ///     source_position: "p1".into(),
+    ///     canonical_op: CanonicalOp::Progress,
+    ///     changed: false,
+    /// });
+    /// assert!(window.allocated_bytes() > 0);
+    /// ```
+    pub fn allocated_bytes(&self) -> u64 {
+        bytes_of(self.ring.capacity(), size_of::<Option<DedupEntry>>())
+            .saturating_add(table_bytes(
+                self.event_ids.capacity(),
+                size_of::<(String, u64)>(),
+            ))
+            .saturating_add(self.string_bytes)
+    }
+
+    /// An upper bound of the bytes that recording `entries` consecutive
+    /// sequences from `first_sequence` can add to
+    /// [`allocated_bytes`](Self::allocated_bytes), at their peak, when
+    /// their event identifiers and source positions total
+    /// `event_id_bytes` and `position_bytes`. Entries they evict are not
+    /// subtracted, so the bound may exceed the real growth; a write reserves
+    /// it before it runs (ADR 0023 decision 2). O(1).
+    pub fn record_bound(
+        &self,
+        first_sequence: u64,
+        entries: usize,
+        event_id_bytes: u64,
+        position_bytes: u64,
+    ) -> u64 {
+        if entries == 0 {
+            return 0;
+        }
+        // The highest slot the sequences reach decides the ring's growth.
+        let capacity = self.capacity as u64;
+        let highest = if entries as u64 >= capacity {
+            capacity - 1
+        } else {
+            let first = first_sequence % capacity;
+            let last = first_sequence.saturating_add(entries as u64 - 1) % capacity;
+            if last >= first { last } else { capacity - 1 }
+        };
+        // `highest < capacity`, which is a `usize`.
+        let needed = highest as usize + 1;
+        let ring = if needed <= self.ring.len() {
+            0
+        } else {
+            // Each growth reserves at most twice the larger of the slots
+            // needed and the current buffer (`grow_to`), and never beyond
+            // the capacity. The new buffer is allocated while the old one is
+            // still counted.
+            let slots = needed
+                .max(self.ring.capacity())
+                .saturating_mul(2)
+                .max(4)
+                .min(self.capacity);
+            bytes_of(slots, size_of::<Option<DedupEntry>>())
+        };
+        let items = self.event_ids.len().saturating_add(entries);
+        let map = if items <= self.event_ids.capacity() {
+            0
+        } else {
+            table_bytes(
+                items.max(self.event_ids.capacity().saturating_mul(2)),
+                size_of::<(String, u64)>(),
+            )
+        };
+        ring.saturating_add(map)
+            .saturating_add(event_id_bytes.saturating_mul(2))
+            .saturating_add(position_bytes)
     }
 
     /// Classifies `sequence` against the window and the graph's applied
@@ -436,16 +525,31 @@ impl DedupWindow {
                 .get_mut(slot)
                 .and_then(|old| old.take_if(|old| old.delivery_sequence == evicted))
             {
-                self.event_ids.remove(&old.event_id);
+                self.forget(&old);
             }
         }
         let slot = self.slot(sequence);
         self.grow_to(slot);
         if let Some(old) = self.ring[slot].take() {
-            self.event_ids.remove(&old.event_id);
+            self.forget(&old);
         }
+        self.string_bytes = self.string_bytes.saturating_add(Self::strings_of(&entry));
         self.event_ids.insert(entry.event_id.clone(), sequence);
         self.ring[slot] = Some(entry);
+    }
+
+    /// Removes a dropped entry's identifier and string bytes.
+    fn forget(&mut self, old: &DedupEntry) {
+        self.event_ids.remove(&old.event_id);
+        self.string_bytes = self.string_bytes.saturating_sub(Self::strings_of(old));
+    }
+
+    /// The string bytes an entry adds: its identifier twice (the entry and
+    /// the map key) and its source position.
+    fn strings_of(entry: &DedupEntry) -> u64 {
+        (entry.event_id.len() as u64)
+            .saturating_mul(2)
+            .saturating_add(entry.source_position.len() as u64)
     }
 
     /// Extends the ring with empty slots so that `slot` exists.
@@ -473,6 +577,27 @@ impl DedupWindow {
         // The remainder is below `capacity`, which is a `usize`.
         (sequence % self.capacity as u64) as usize
     }
+}
+
+/// `count × size` as `u64`, saturating.
+fn bytes_of(count: usize, size: usize) -> u64 {
+    (count as u64).saturating_mul(size as u64)
+}
+
+/// Estimated bytes of a standard `HashMap` table that can hold `items`
+/// entries of `entry` bytes: its buckets (a power of two, at most 7/8 full
+/// from 8 buckets on, as in hashbrown) times the entry size plus one
+/// control byte each, and one 16-byte control group. Zero for an
+/// unallocated table. An estimate of the allocator request, like the
+/// engines' reports, not of RSS.
+fn table_bytes(items: usize, entry: usize) -> u64 {
+    let buckets = match items {
+        0 => return 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        _ => items.saturating_mul(8).div_ceil(7).next_power_of_two(),
+    };
+    bytes_of(buckets, entry.saturating_add(1)).saturating_add(16)
 }
 
 /// A feeder session or lease check that failed.
@@ -1048,6 +1173,65 @@ mod tests {
         window.reset();
         assert!(window.is_empty());
         assert_eq!(window.check_sequence(25, 25), DedupLookup::Evicted);
+    }
+
+    #[test]
+    fn dedup_window_bytes_follow_its_entries_and_the_record_bound_holds() {
+        for capacity in [1, 3, 10, 100] {
+            let mut window = DedupWindow::new(capacity);
+            let mut next = 1;
+            for batch in [1usize, 2, 5, 17, 64, 3, 250] {
+                let (ids, positions) = (next..next + batch as u64).map(entry).fold(
+                    (0, 0),
+                    |(ids, positions), entry| {
+                        (
+                            ids + entry.event_id.len() as u64,
+                            positions + entry.source_position.len() as u64,
+                        )
+                    },
+                );
+                let before = window.allocated_bytes();
+                let bound = window.record_bound(next, batch, ids, positions);
+                for sequence in next..next + batch as u64 {
+                    window.record(entry(sequence));
+                }
+                next += batch as u64;
+                let after = window.allocated_bytes();
+                assert!(
+                    after.saturating_sub(before) <= bound,
+                    "capacity {capacity}, batch {batch}: {before} -> {after}, bound {bound}"
+                );
+            }
+            // The string bytes are exactly those of the retained entries.
+            let retained: u64 = window
+                .ring
+                .iter()
+                .flatten()
+                .map(DedupWindow::strings_of)
+                .sum();
+            assert_eq!(window.string_bytes, retained);
+        }
+        let mut window = DedupWindow::new(10);
+        window.record(entry(1));
+        window.reset();
+        assert_eq!(window.string_bytes, 0);
+        assert_eq!(window.record_bound(1, 0, 0, 0), 0);
+    }
+
+    #[test]
+    fn a_dedup_window_overwrites_an_older_entry_left_by_a_gap() {
+        // Sequence 7 skips 2..=6: slot 1 still holds sequence 1, which is not
+        // the entry sequence 7 evicts (4), so the overwrite drops it.
+        let mut window = DedupWindow::new(3);
+        window.record(entry(1));
+        window.record(entry(7));
+        assert_eq!(window.string_bytes, DedupWindow::strings_of(&entry(7)));
+        assert_eq!(window.event_ids.len(), 1);
+        assert_eq!(window.check_sequence(1, 7), DedupLookup::Evicted);
+        assert_eq!(
+            window.check_sequence(7, 7),
+            DedupLookup::InWindow(&entry(7))
+        );
     }
 
     #[test]
