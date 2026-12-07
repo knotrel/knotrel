@@ -53,9 +53,10 @@ client listener to untrusted clients.
 3. **Confidentiality and integrity in transit.** Graph data between nodes is
    encrypted and protected against modification, by mesh mutual TLS or an
    encrypted overlay such as WireGuard or IPsec.
-4. **A protected control plane.** etcd is reachable only over TLS with a
-   client certificate, and only Knotrel nodes hold certificates it accepts
-   ([etcd](#etcd)).
+4. **A protected control plane.** etcd is a dedicated cluster, reachable
+   only over TLS with a client certificate, and its client CA signs only
+   Knotrel node certificates. Any node holding such a certificate can write
+   any Knotrel key ([etcd](#etcd)).
 5. **Bounded clock rate.** Node clocks may show different times, but their
    rates stay within 10 % of etcd's. Any machine that keeps its clock with NTP
    or a similar service meets this; a paused or migrated virtual machine is
@@ -178,13 +179,16 @@ treat it as critical state.
   `--client-cert-auth` and `--trusted-ca-file`, and with HTTPS client URLs
   only. Give each Knotrel node its own client certificate (extended key usage
   `clientAuth`), so a single node's certificate can be revoked.
-- **Only Knotrel nodes may hold an accepted certificate.** Knotrel 1.5 does
-  not use etcd's user authentication: with `etcdctl auth enable`, etcd refuses
-  every request from Knotrel nodes. Any certificate signed by a CA in etcd's
-  `--trusted-ca-file` therefore has full read and write access to the
-  catalog. Use a client CA that signs only Knotrel node certificates (and
-  etcd's own peer and operator certificates), and keep operator access to
-  etcd to administration and recovery.
+- **A client CA for Knotrel nodes only.** The CA in etcd's
+  `--trusted-ca-file` must sign only Knotrel node certificates; etcd's peer
+  connections use their own CA (`--peer-trusted-ca-file`). Any node holding
+  an accepted certificate can read and write every Knotrel key, the claims
+  and transfer tokens of other nodes' graphs included: etcd does not isolate
+  one node's keys from another's. Do not turn on etcd's user authentication
+  (`etcdctl auth enable`): Knotrel 1.5 does not support it, and etcd then
+  refuses every request from Knotrel nodes. Per-node key isolation is planned
+  together with native mutual TLS
+  ([#223](https://github.com/knotrel/knotrel/issues/223)).
 - **Network.** Only the Knotrel nodes and etcd's own members need to reach
   etcd's client port.
 - **Maintenance.** Turn on etcd's automatic compaction (for example
@@ -207,6 +211,10 @@ longer matches are quarantined (kept on disk, never served). If etcd must be
 restored, stop every Knotrel node first, take a backup of each node's data
 directory (and its graphs' backups), and plan the recovery before starting any
 node again.
+
+This behavior changes before the 1.5.0 release: such a copy will be
+quarantined instead of deleted, and a node will refuse to start against an
+etcd cluster other than the one it recorded.
 
 **What happens when etcd is unavailable.** Each node holds a 10 second lease in
 etcd, renewed every 3 seconds. A node that cannot renew stops serving its
@@ -307,7 +315,7 @@ A 421 body adds the owner to the usual error body:
  "owner":{"node":"n2","url":"https://n2.graphs.example.com","epoch":"7"}}
 ```
 
-A client, SDK or gateway that follows hints:
+A client or gateway that follows hints:
 
 - sends the **same request**, method, path, query, body, `Idempotency-Key`
   and its own credentials, to `owner.url` with the original path and query;
