@@ -131,6 +131,26 @@ fn integers_and_bytes_follow_proto3_json() {
         9
     );
     assert_eq!(header_revision(&json!({})).unwrap(), 0);
+    // etcd's cluster IDs use the whole uint64 range.
+    assert_eq!(
+        header_cluster_id(&json!({"header": {"cluster_id": "14841639068965178418"}}))
+            .unwrap()
+            .get(),
+        14_841_639_068_965_178_418
+    );
+    assert_eq!(
+        header_cluster_id(&json!({"header": {"cluster_id": 7}}))
+            .unwrap()
+            .get(),
+        7
+    );
+    for answer in [
+        json!({}),
+        json!({"header": {"cluster_id": "0"}}),
+        json!({"header": {"cluster_id": "x"}}),
+    ] {
+        assert!(header_cluster_id(&answer).is_err(), "{answer}");
+    }
 
     assert_eq!(bytes_field(None).unwrap(), Vec::<u8>::new());
     assert_eq!(bytes_field(Some(&json!(b64("ab")))).unwrap(), b"ab");
@@ -675,4 +695,21 @@ async fn broken_watch_streams_are_reported() {
         cut.next().await,
         Err(ControlPlaneError::Unavailable(_))
     ));
+}
+
+#[tokio::test]
+async fn the_cluster_id_is_read_from_a_response_header() {
+    use super::fake::Reply;
+    let cp = fake_plane(|path, _| {
+        assert_eq!(path, "/v3/kv/range");
+        Reply::Json(
+            200,
+            r#"{"header":{"cluster_id":"14841639068965178418","revision":"3"}}"#.into(),
+        )
+    })
+    .await;
+    assert_eq!(
+        cp.cluster_id().await.unwrap().to_string(),
+        "cdf818194e3a8c32"
+    );
 }

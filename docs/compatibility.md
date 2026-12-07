@@ -374,7 +374,8 @@ The same table, for the running build, is
   mode: 1.5 writes the versions 1.4 wrote, so a 1.4 data directory opens as
   it is, without the opt-in, and 1.4 can still open it afterwards.
 - **Cluster mode** (experimental, new in 1.5) records, for each graph, which
-  node last claimed it and under which ownership epoch, in catalog version 2.
+  node last claimed it and under which ownership epoch, and the ID of the
+  etcd cluster the node joined, in catalog version 2.
   Cluster mode requires `KNOTREL_STORAGE_FORMAT_UPGRADE=true`, and its first
   start upgrades the catalog from version 1 to 2; a new data directory starts
   in version 2. Afterwards 1.4 can no longer open the directory. 1.5 still

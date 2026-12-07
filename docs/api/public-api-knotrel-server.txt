@@ -204,6 +204,7 @@ pub fn knotrel_server::ServerConfig::tenant_max_graphs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_pending_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_memory_budget(&self) -> core::option::Option<u64>
 pub fn knotrel_server::ServerConfig::topology_lifecycle(&self) -> bool
+pub async fn knotrel_server::ServerConfig::verify_etcd_cluster(&self) -> core::result::Result<(), knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::wal_checkpoint_bytes(&self) -> u64
 pub fn knotrel_server::ServerConfig::with_authentication(self, authentication: knotrel_server::auth::Authentication) -> Self
 pub fn knotrel_server::ServerConfig::with_backup_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>

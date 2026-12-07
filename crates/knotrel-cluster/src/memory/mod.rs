@@ -16,7 +16,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::error::{Conflict, ControlPlaneError};
-use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
+use crate::ids::{
+    ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
+};
 use crate::model::{
     CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage,
     LeaseGrant, MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation,
@@ -151,8 +153,13 @@ pub struct MemoryControlPlane {
 #[derive(Debug)]
 struct Shared {
     clock: ManualClock,
+    cluster: EtcdClusterId,
     state: Mutex<State>,
 }
+
+/// The identifier of the next in-memory control plane: each plane is
+/// another cluster, as a rebuilt etcd is.
+static NEXT_CLUSTER: AtomicU64 = AtomicU64::new(1);
 
 impl Default for MemoryControlPlane {
     fn default() -> Self {
@@ -173,6 +180,8 @@ impl MemoryControlPlane {
         Self {
             shared: Arc::new(Shared {
                 clock,
+                cluster: EtcdClusterId::new(NEXT_CLUSTER.fetch_add(1, Ordering::Relaxed))
+                    .expect("the counter starts at 1"),
                 state: Mutex::new(State::default()),
             }),
         }
@@ -597,6 +606,11 @@ impl View for State {
 impl ControlPlane for MemoryClient {
     fn current_revision(&self) -> BoxFuture<'_, ControlPlaneResult<Revision>> {
         self.run(|state, _| Ok(Revision::new(state.revision)))
+    }
+
+    fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>> {
+        let cluster = self.shared.cluster;
+        self.run(move |_, _| Ok(cluster))
     }
 
     fn grant_lease(&self, ttl: LeaseTtl) -> BoxFuture<'_, ControlPlaneResult<LeaseGrant>> {
