@@ -3950,6 +3950,175 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
 
+  /v1/cluster/nodes:
+    get:
+      x-knotrel-stability: experimental
+      operationId: list_cluster_nodes
+      x-knotrel-role: cluster-admin
+      summary: List the cluster's registered nodes
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4. Any node answers from the cluster
+        catalog.
+
+        Lists the nodes registered now, in identifier order, with the capacity each advertises
+        for placement. A node whose lease ran out (stopped, crashed or cut off from the control
+        plane) is not listed until it joins again.
+      responses:
+        '200':
+          description: The registered nodes
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterNodeList'
+              example:
+                nodes:
+                  - node: n1
+                    url: https://n1.example:8080
+                    capacity:
+                      graphs: 3
+                      max_graphs: 16
+                      memory_budget: null
+                      memory_used: 0
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ClusterUnavailable'
+
+  /v1/cluster/graphs:
+    get:
+      x-knotrel-stability: experimental
+      operationId: list_cluster_graphs
+      x-knotrel-role: cluster-admin
+      summary: List every tenant's graphs with their owners
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4. Any node answers from the cluster
+        catalog.
+
+        One page of the cluster catalog: every tenant's created graphs, graphs being created or
+        deleted included, in identifier order, with their owner and ownership epoch. The default
+        graph of each node is not in the catalog. Records (`name`, `metadata`...) are not shown.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Page size, 1 to 1000 (default 100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: after
+          in: query
+          required: false
+          description: The `next_after` of the previous page.
+          schema:
+            $ref: '#/components/schemas/GraphId'
+      responses:
+        '200':
+          description: One page of the cluster catalog
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterGraphList'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          description: >-
+            `invalid_request`: an unknown or repeated query parameter, or `limit` outside 1-1000;
+            `invalid_cursor`: a malformed `after`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ClusterUnavailable'
+
+  /v1/cluster/graphs/{graph_id}:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    get:
+      x-knotrel-stability: experimental
+      operationId: get_cluster_graph
+      x-knotrel-role: cluster-admin
+      summary: Read one graph's ownership, claim and planned move
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4. Any node answers from the cluster
+        catalog, whatever the graph's tenant.
+
+        The graph's catalog entry, as in the listing, with its ownership claim and its planned
+        move, if any. The values are read one after another, not at one instant.
+      responses:
+        '200':
+          description: The graph's ownership
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterGraphDetail'
+              example:
+                id: g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90
+                tenant: acme
+                owner: n1
+                owner_registered: true
+                epoch: '3'
+                state: active
+                movable: true
+                claim:
+                  node: n1
+                  epoch: '3'
+                move:
+                  source: n1
+                  destination: n2
+                  epoch: '3'
+                  state: copying
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: >-
+            The cluster catalog has no such graph, or the identifier is malformed
+            (`graph_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ClusterUnavailable'
+
 components:
   securitySchemes:
     GatewayIdentity:
@@ -3967,9 +4136,11 @@ components:
         - `X-Knotrel-Auth-Tenant` (optional): `^[a-z0-9][a-z0-9_-]{0,62}$`.
         - `X-Knotrel-Auth-Roles` (optional, absent = no roles): comma-separated, at most 16, from
           `probe`, `metrics`, `read`, `inspect`, `mutate`, `feeder-control`, `feeder-data`,
-          `import`, `graph-admin`, `tenant-admin`. Each role grants only the action of the same
-          name; `tenant-admin` also lets the graph resource routes act on another tenant
-          (`tenant` parameter), still with each operation's own role.
+          `import`, `graph-admin`, `tenant-admin`, `cluster-admin` (experimental, new in 1.5).
+          Each role grants only the action of the same name; `tenant-admin` also lets the graph
+          resource routes act on another tenant (`tenant` parameter), still with each operation's
+          own role; `cluster-admin` grants the cluster administration routes (`/v1/cluster/`),
+          which see every node and every tenant's graphs.
 
         The tenant header is the only source of the tenant that owns graph resources
         (`/v1/graphs`); a principal without one cannot use those routes (403).
@@ -4065,6 +4236,19 @@ components:
       schema:
         type: string
   responses:
+    ClusterUnavailable:
+      description: >-
+        This node cannot read the cluster catalog now (`cluster_unavailable`): the control plane
+        is unreachable or answered an error. Nothing was changed; retry later, on this or another
+        node. Also draining (`shutting_down`) or `request_timeout`.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+          example:
+            result: error
+            code: cluster_unavailable
+            message: this node cannot read the cluster catalog now
     GraphNotOwned:
       description: >-
         Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`): another node owns
@@ -4545,6 +4729,147 @@ components:
           additionalProperties:
             type: [string, 'null']
             maxLength: 256
+    ClusterNodeList:
+      type: object
+      required: [nodes]
+      properties:
+        nodes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClusterNode'
+    ClusterNode:
+      type: object
+      required: [node, url, capacity]
+      properties:
+        node:
+          type: string
+          description: The node identifier (`KNOTREL_CLUSTER_NODE_ID`).
+        url:
+          type: string
+          description: The client URL the node's operator configured (`KNOTREL_CLUSTER_ADVERTISE_URL`).
+        capacity:
+          description: >-
+            The capacity the node advertises for placement, or `null` when it advertises none this
+            node can read (a node of another release, or one still joining).
+          oneOf:
+            - $ref: '#/components/schemas/ClusterCapacity'
+            - type: 'null'
+    ClusterCapacity:
+      type: object
+      required: [graphs, max_graphs, memory_budget, memory_used]
+      properties:
+        graphs:
+          type: integer
+          minimum: 0
+          description: Persisted graphs on the node.
+        max_graphs:
+          type: integer
+          minimum: 0
+          description: The node's `KNOTREL_MAX_GRAPHS`.
+        memory_budget:
+          type: [integer, 'null']
+          minimum: 0
+          description: The node's `KNOTREL_MEMORY_BUDGET` in bytes, or `null` without one.
+        memory_used:
+          type: integer
+          minimum: 0
+          description: >-
+            Accounted bytes, reservations included, rounded up to a mebibyte; 0 without a memory
+            budget.
+    ClusterGraphList:
+      type: object
+      required: [graphs, next_after]
+      properties:
+        graphs:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: '#/components/schemas/ClusterGraph'
+        next_after:
+          description: Cursor of the next page, or `null` when this page is the last.
+          oneOf:
+            - $ref: '#/components/schemas/GraphId'
+            - type: 'null'
+    ClusterGraph:
+      type: object
+      required: [id, tenant, owner, owner_registered, epoch, state, movable]
+      properties:
+        id:
+          $ref: '#/components/schemas/GraphId'
+        tenant:
+          type: [string, 'null']
+          description: The owning tenant, or `null` for the local tenant of a server without authentication.
+        owner:
+          type: string
+          description: The node that owns the graph, or is about to claim it.
+        owner_registered:
+          type: boolean
+          description: >-
+            Whether the owner is registered now. A graph whose owner is not is unavailable until
+            the owner returns, or until the operator adopts or deletes it.
+        epoch:
+          type: string
+          pattern: '^[0-9]+$'
+          description: >-
+            The ownership epoch, as a decimal string: it grows with every claim, and is `0` before
+            the first.
+        state:
+          type: string
+          enum: [loading, active, deleting]
+          description: >-
+            `loading` until the owner confirms the creation, `active` afterwards, `deleting` once
+            a deletion is marked.
+        movable:
+          type: boolean
+          description: >-
+            Whether the graph can move to another node: `durable` graphs and `source_managed`
+            graphs with persistence `snapshot`.
+    ClusterGraphDetail:
+      allOf:
+        - $ref: '#/components/schemas/ClusterGraph'
+        - type: object
+          required: [claim, move]
+          properties:
+            claim:
+              description: >-
+                The live ownership claim, or `null` when no node holds one (the owner is lost or
+                restarting, has not claimed the graph yet, or released it during a move).
+              oneOf:
+                - $ref: '#/components/schemas/ClusterClaim'
+                - type: 'null'
+            move:
+              description: The graph's planned move, or `null` when none is recorded.
+              oneOf:
+                - $ref: '#/components/schemas/ClusterMove'
+                - type: 'null'
+    ClusterClaim:
+      type: object
+      required: [node, epoch]
+      properties:
+        node:
+          type: string
+        epoch:
+          type: string
+          pattern: '^[0-9]+$'
+    ClusterMove:
+      type: object
+      required: [source, destination, epoch, state]
+      properties:
+        source:
+          type: string
+        destination:
+          type: string
+        epoch:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The ownership epoch the move started at.
+        state:
+          type: string
+          enum: [copying, cutover, committed, aborted]
+          description: >-
+            `copying` while the destination copies the graph, `cutover` while the source's writes
+            are stopped, then `committed` (the destination owns the graph) or `aborted` (the
+            source keeps it).
     GraphList:
       type: object
       required: [graphs, next_after]
@@ -4917,6 +5242,8 @@ components:
           lease, is not registered, or the control plane cannot be reached); nothing was applied.
         - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
           outcome is unknown, so retry with the same `Idempotency-Key`.
+        - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
+          read the cluster catalog; nothing was changed.
       enum:
         - authority_mismatch
         - backup_corrupt
@@ -4930,6 +5257,7 @@ components:
         - barrier_not_reached
         - barrier_position_mismatch
         - busy
+        - cluster_unavailable
         - commit_unconfirmed
         - conflicting_duplicate
         - desynchronized

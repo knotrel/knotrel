@@ -84,6 +84,7 @@ use crate::ClusterSettings;
 use crate::api::{ErrorCode, error_response};
 use crate::service::GraphState;
 
+pub(crate) mod admin;
 pub(crate) mod placement;
 
 /// The lease time-to-live and renewal pacing of a node.

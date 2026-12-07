@@ -116,6 +116,7 @@ impl ControlPlane for Scripted {
         remove_graph(graph: GraphId, expected: Revision, by: ClusterNodeId) -> ();
         graph(graph: GraphId) -> Option<Versioned<CatalogEntry>>;
         list_graphs(tenant: TenantId, after: Option<GraphId>, limit: usize) -> GraphPage;
+        all_graphs(after: Option<GraphId>, limit: usize) -> GraphPage;
         reservations(node: ClusterNodeId) -> Vec<Reservation>;
         claim(request: ClaimRequest) -> Versioned<Claim>;
         adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> Versioned<Claim>;

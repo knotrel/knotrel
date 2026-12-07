@@ -232,6 +232,15 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
         limit: usize,
     ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>>;
 
+    /// One page of the whole catalog, every tenant's entries, in ascending
+    /// graph identifier order, starting after `after`. `limit` is clamped to
+    /// 1..=1000. For the cluster administration, which sees every graph.
+    fn all_graphs(
+        &self,
+        after: Option<GraphId>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>>;
+
     /// The capacity reservations held on `node`, in graph identifier order:
     /// the creations placed on it that it has not confirmed yet.
     fn reservations(

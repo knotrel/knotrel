@@ -69,6 +69,7 @@ scripted! {
     remove_graph(graph: kc::GraphId, expected: kc::Revision, by: ClusterNodeId) -> ();
     graph(graph: kc::GraphId) -> Option<kc::Versioned<CatalogEntry>>;
     list_graphs(tenant: TenantId, after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
+    all_graphs(after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
     reservations(node: ClusterNodeId) -> Vec<kc::Reservation>;
     claim(request: ClaimRequest) -> kc::Versioned<kc::Claim>;
     adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> kc::Versioned<kc::Claim>;

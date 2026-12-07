@@ -636,6 +636,20 @@ fn index_page(layout: &Layout, prefix: &str, kvs: &[Kv], limit: usize) -> (Vec<G
     (graphs, more)
 }
 
+/// A page of at most `limit` entries out of `entries`, read with one more
+/// than `limit` to learn whether more follow.
+fn entry_page(mut entries: Vec<Versioned<CatalogEntry>>, limit: usize) -> GraphPage {
+    let more = entries.len() > limit;
+    entries.truncate(limit);
+    let next_after = more
+        .then(|| entries.last().map(|entry| entry.value.graph.clone()))
+        .flatten();
+    GraphPage {
+        entries,
+        next_after,
+    }
+}
+
 impl ControlPlane for EtcdControlPlane {
     fn current_revision(&self) -> BoxFuture<'_, ControlPlaneResult<Revision>> {
         Box::pin(async move {
@@ -869,6 +883,42 @@ impl ControlPlane for EtcdControlPlane {
                 entries,
                 next_after: more.then(|| graphs.last().cloned()).flatten(),
             })
+        })
+    }
+
+    fn all_graphs(
+        &self,
+        after: Option<GraphId>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
+        Box::pin(async move {
+            let limit = limit.clamp(1, 1000);
+            let prefix = self.layout.kind_prefix("graphs");
+            // The first key after `after`'s entry key, or the prefix itself.
+            let start = after.as_ref().map_or_else(
+                || prefix.clone().into_bytes(),
+                |after| {
+                    let mut start = self.layout.key(&Key::Entry(after.clone())).into_bytes();
+                    start.push(0);
+                    start
+                },
+            );
+            let (_, kvs) = self
+                .range(json!({
+                    "key": base64_encode(&start),
+                    "range_end": base64_encode(&prefix_end(&prefix)),
+                    "limit": (limit + 1).to_string(),
+                }))
+                .await?;
+            Ok(entry_page(
+                decode_all(&kvs, |key, kv| {
+                    Ok(Versioned {
+                        value: codec::decode_entry(key, &kv.value)?,
+                        revision: Revision::new(kv.mod_revision),
+                    })
+                })?,
+                limit,
+            ))
         })
     }
 
