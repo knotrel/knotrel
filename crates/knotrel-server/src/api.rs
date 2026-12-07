@@ -41,10 +41,11 @@ pub(crate) enum Route {
     ClusterNodes,
     ClusterGraphs,
     ClusterGraph,
+    ClusterGraphMove,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 26] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::Health,
         Self::Ready,
         Self::Metrics,
@@ -71,6 +72,7 @@ impl Route {
         Self::ClusterNodes,
         Self::ClusterGraphs,
         Self::ClusterGraph,
+        Self::ClusterGraphMove,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -101,6 +103,7 @@ impl Route {
             Self::ClusterNodes => "/v1/cluster/nodes",
             Self::ClusterGraphs => "/v1/cluster/graphs",
             Self::ClusterGraph => "/v1/cluster/graphs/{graph_id}",
+            Self::ClusterGraphMove => "/v1/cluster/graphs/{graph_id}/move",
         }
     }
 }
@@ -256,6 +259,9 @@ pub(crate) enum ErrorCode {
     MemoryBudgetExceeded,
     MemoryBusy,
     ModeConflict,
+    /// A requested move or its withdrawal is refused (cluster mode,
+    /// experimental, new in 1.5).
+    MoveRefused,
     NodeLimitExceeded,
     NothingToBackUp,
     OutOfOrderSequence,
@@ -289,7 +295,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 82] = [
+    pub(crate) const ALL: [Self; 83] = [
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
         Self::BackupExists,
@@ -343,6 +349,7 @@ impl ErrorCode {
         Self::MemoryBudgetExceeded,
         Self::MemoryBusy,
         Self::ModeConflict,
+        Self::MoveRefused,
         Self::NodeLimitExceeded,
         Self::NothingToBackUp,
         Self::OutOfOrderSequence,
@@ -429,6 +436,7 @@ impl ErrorCode {
             Self::MemoryBudgetExceeded => "memory_budget_exceeded",
             Self::MemoryBusy => "memory_busy",
             Self::ModeConflict => "mode_conflict",
+            Self::MoveRefused => "move_refused",
             Self::NodeLimitExceeded => "node_limit_exceeded",
             Self::NothingToBackUp => "nothing_to_back_up",
             Self::OutOfOrderSequence => "out_of_order_sequence",
@@ -3300,6 +3308,7 @@ mod tests {
                 "/v1/cluster/nodes",
                 "/v1/cluster/graphs",
                 "/v1/cluster/graphs/{graph_id}",
+                "/v1/cluster/graphs/{graph_id}/move",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -3409,6 +3418,7 @@ mod tests {
                 "memory_budget_exceeded",
                 "memory_busy",
                 "mode_conflict",
+                "move_refused",
                 "node_limit_exceeded",
                 "nothing_to_back_up",
                 "out_of_order_sequence",

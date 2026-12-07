@@ -326,11 +326,7 @@ impl ClusterNode {
         bytes: u64,
         owner: Option<Owner>,
     ) -> Result<CreateOutcome, ControlPlaneError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
+        let now_ms = wall_clock_ms();
         // Without a registration since this node joined, the control plane
         // refuses the stale revision here: no effect.
         let owner = owner.unwrap_or_else(|| Owner {
@@ -443,6 +439,16 @@ impl ClusterNode {
             tracing::warn!(%error, graph_id = graph.as_str(), "an abandoned creation was not removed");
         }
     }
+}
+
+/// The wall clock, in milliseconds since the Unix epoch: the time a
+/// creation or a move request records.
+pub(crate) fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Whether `entry` is a creation placed on `node` that it has not claimed

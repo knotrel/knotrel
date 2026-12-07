@@ -12,6 +12,7 @@
 //! | `tokens/<graph>` | transfer token, 64 hex digits | none |
 //! | `nodes/<node>` | node registration | the node's lease |
 //! | `reservations/<node>` | capacity reservations held on the node | none |
+//! | `moves/<graph>` | move request | none |
 //!
 //! `<graph>` is the graph identifier percent-encoded (bytes outside
 //! `A-Z a-z 0-9 . _ ~ -` become `%XX`), so keys stay readable with
@@ -28,7 +29,7 @@ use crate::error::ControlPlaneError;
 use crate::ids::{ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, RequestDigest, TenantId};
 use crate::model::{
     CatalogEntry, Claim, CreationEntry, CutoverPosition, GraphState, MigrationRecord,
-    MigrationState, NodeRegistration, Reservation,
+    MigrationState, MoveRequest, MoveRequestState, NodeRegistration, Reservation,
 };
 use crate::rules::TenantState;
 use crate::token::TransferToken;
@@ -149,6 +150,7 @@ pub(crate) enum Key {
     Tenant(TenantId),
     Index(TenantId, GraphId),
     Reservations(ClusterNodeId),
+    Move(GraphId),
 }
 
 /// The key layout under one prefix.
@@ -193,6 +195,7 @@ impl Layout {
             Key::Node(node) => format!("{p}nodes/{node}"),
             Key::Tenant(tenant) => format!("{p}tenants/{}", tenant_segment(tenant)),
             Key::Reservations(node) => format!("{p}reservations/{node}"),
+            Key::Move(graph) => format!("{p}moves/{}", percent_encode(graph.as_str())),
             Key::Index(tenant, graph) => format!(
                 "{p}index/{}/{}",
                 tenant_hex(tenant),
@@ -219,7 +222,7 @@ impl Layout {
     }
 
     /// Parses a watched key into the kind of value it holds. Keys of other
-    /// kinds (tenants, index, tokens, reservations) give `None`.
+    /// kinds (tenants, index, tokens, reservations, moves) give `None`.
     pub(crate) fn parse(&self, key: &str) -> Option<Key> {
         let rest = key.strip_prefix(&self.prefix)?;
         let (kind, name) = rest.split_once('/')?;
@@ -575,6 +578,56 @@ pub(crate) fn decode_reservations(
         .collect()
 }
 
+#[derive(Serialize, Deserialize)]
+struct MoveDoc {
+    v: u32,
+    graph: String,
+    source: String,
+    destination: String,
+    requested_at_ms: u64,
+    state: String,
+    reason: Option<String>,
+}
+
+pub(crate) fn encode_move(request: &MoveRequest) -> Vec<u8> {
+    let reason = match &request.state {
+        MoveRequestState::Pending => None,
+        MoveRequestState::Failed { reason } => Some(reason.clone()),
+    };
+    let doc = MoveDoc {
+        v: VERSION,
+        graph: request.graph.as_str().to_owned(),
+        source: request.source.as_str().to_owned(),
+        destination: request.destination.as_str().to_owned(),
+        requested_at_ms: request.requested_at_ms,
+        state: request.state.name().to_owned(),
+        reason,
+    };
+    serde_json::to_vec(&doc).expect("a move request always encodes")
+}
+
+pub(crate) fn decode_move(key: &str, value: &[u8]) -> Result<MoveRequest, ControlPlaneError> {
+    let doc: MoveDoc = parse(key, value)?;
+    check_version(key, doc.v)?;
+    let state = match (doc.state.as_str(), doc.reason) {
+        ("pending", None) => MoveRequestState::Pending,
+        ("failed", Some(reason)) => MoveRequestState::Failed { reason },
+        (other, _) => {
+            return Err(corrupt(
+                key,
+                format!("invalid move request state {other:?}"),
+            ));
+        }
+    };
+    Ok(MoveRequest {
+        graph: field(key, GraphId::new(doc.graph))?,
+        source: field(key, ClusterNodeId::new(doc.source))?,
+        destination: field(key, ClusterNodeId::new(doc.destination))?,
+        requested_at_ms: doc.requested_at_ms,
+        state,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,6 +679,9 @@ mod tests {
         let reservations = layout.key(&Key::Reservations(ClusterNodeId::new("n-1").unwrap()));
         assert_eq!(reservations, "/knotrel/reservations/n-1");
         assert_eq!(layout.parse(&reservations), None);
+        let moves = layout.key(&Key::Move(GraphId::new("g/1").unwrap()));
+        assert_eq!(moves, "/knotrel/moves/g%2F1");
+        assert_eq!(layout.parse(&moves), None);
         assert_eq!(layout.parse("/other/graphs/g"), None);
         assert_eq!(
             layout.key(&Key::Tenant(TenantId::local_default())),
@@ -763,6 +819,18 @@ mod tests {
             decode_reservations("k", &encode_reservations(&reservations)).unwrap(),
             reservations
         );
+        let mut request = MoveRequest {
+            graph: GraphId::new("g_1").unwrap(),
+            source: node.clone(),
+            destination: ClusterNodeId::new("n2").unwrap(),
+            requested_at_ms: 5,
+            state: MoveRequestState::Pending,
+        };
+        assert_eq!(decode_move("k", &encode_move(&request)).unwrap(), request);
+        request.state = MoveRequestState::Failed {
+            reason: "no room".into(),
+        };
+        assert_eq!(decode_move("k", &encode_move(&request)).unwrap(), request);
     }
 
     #[test]
@@ -820,6 +888,17 @@ mod tests {
         ] {
             assert!(matches!(
                 decode_reservations("k", value.as_bytes()),
+                Err(ControlPlaneError::Corrupt { .. })
+            ));
+        }
+        for value in [
+            r#"{"v":1,"graph":"g","source":"a","destination":"b","requested_at_ms":0,"state":"failed","reason":null}"#,
+            r#"{"v":1,"graph":"g","source":"a","destination":"b","requested_at_ms":0,"state":"pending","reason":"x"}"#,
+            r#"{"v":1,"graph":"g","source":"a/","destination":"b","requested_at_ms":0,"state":"pending","reason":null}"#,
+            r#"{"v":2,"graph":"g","source":"a","destination":"b","requested_at_ms":0,"state":"pending","reason":null}"#,
+        ] {
+            assert!(matches!(
+                decode_move("k", value.as_bytes()),
                 Err(ControlPlaneError::Corrupt { .. })
             ));
         }

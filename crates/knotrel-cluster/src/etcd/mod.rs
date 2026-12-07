@@ -21,8 +21,8 @@ use crate::ids::{
 };
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
-    MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
-    Versioned, WatchScope,
+    MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest, NodeRegistration,
+    Reservation, TransferRequest, Versioned, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
@@ -351,6 +351,11 @@ fn operations(layout: &Layout, snapshot: &Snapshot, writes: &[Write]) -> Vec<Jso
                     operations.push(put(&key, &value, None));
                 }
             }
+            Write::PutMove(request) => {
+                let key = Key::Move(request.graph.clone());
+                operations.push(put(&key, &codec::encode_move(request), None));
+            }
+            Write::DeleteMove(graph) => operations.push(delete(&Key::Move(graph.clone()))),
         }
     }
     operations
@@ -501,6 +506,7 @@ struct Snapshot {
     nodes: HashMap<ClusterNodeId, Versioned<NodeRegistration>>,
     tenants: HashMap<TenantId, TenantState>,
     reservations: HashMap<ClusterNodeId, Vec<Reservation>>,
+    moves: HashMap<GraphId, Versioned<MoveRequest>>,
     /// Lease liveness checked before the read.
     alive: HashMap<LeaseId, bool>,
 }
@@ -574,6 +580,11 @@ impl Snapshot {
                 let reservations = codec::decode_reservations(&name, &kv.value)?;
                 self.reservations.insert(node.clone(), reservations);
             }
+            Key::Move(graph) => {
+                let value = codec::decode_move(&name, &kv.value)?;
+                self.moves
+                    .insert(graph.clone(), Versioned { value, revision });
+            }
             // Index keys hold no value; only their existence matters.
             Key::Index(..) => {}
         }
@@ -610,6 +621,10 @@ impl View for Snapshot {
         self.reservations.get(node).map_or(&[], Vec::as_slice)
     }
 
+    fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>> {
+        self.moves.get(graph)
+    }
+
     /// A lease checked before the read answers as checked. Any other lease
     /// is taken as alive: a write attached to a lease that does not exist is
     /// refused by etcd, and that refusal becomes
@@ -629,6 +644,20 @@ fn graph_keys(graph: &GraphId) -> Vec<Key> {
 
 fn none(_: &Snapshot) -> Vec<Key> {
     Vec::new()
+}
+
+fn move_keys(graph: &GraphId) -> Vec<Key> {
+    vec![Key::Move(graph.clone())]
+}
+
+/// The reservations of a move request's destination, which its end
+/// releases.
+fn move_more(snapshot: &Snapshot) -> Vec<Key> {
+    snapshot
+        .moves
+        .values()
+        .map(|request| Key::Reservations(request.value.destination.clone()))
+        .collect()
 }
 
 /// Every value of a range answer, decoded with `decode` (given the key).
@@ -840,9 +869,9 @@ impl ControlPlane for EtcdControlPlane {
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
         Box::pin(async move {
             // The tenant's count goes down with the entry, and the owner's
-            // reservation for it ends.
+            // reservation for it ends, as does a move request's.
             let more = |snapshot: &Snapshot| {
-                snapshot
+                let mut keys: Vec<Key> = snapshot
                     .entry(&graph)
                     .map(|entry| {
                         vec![
@@ -850,9 +879,17 @@ impl ControlPlane for EtcdControlPlane {
                             Key::Reservations(entry.value.owner.clone()),
                         ]
                     })
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                keys.extend(
+                    snapshot
+                        .move_request(&graph)
+                        .map(|request| Key::Reservations(request.value.destination.clone())),
+                );
+                keys
             };
-            self.transact(graph_keys(&graph), &[], more, |view| {
+            let mut keys = graph_keys(&graph);
+            keys.push(Key::Move(graph.clone()));
+            self.transact(keys, &[], more, |view| {
                 rules::remove_graph(view, &graph, expected, &by)
             })
             .await
@@ -958,6 +995,87 @@ impl ControlPlane for EtcdControlPlane {
             let keys = [Key::Reservations(node.clone())];
             let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
             Ok(snapshot.reservations.remove(&node).unwrap_or_default())
+        })
+    }
+
+    fn request_move(
+        &self,
+        request: NewMoveRequest,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>> {
+        Box::pin(async move {
+            let mut keys = graph_keys(&request.graph);
+            keys.extend([
+                Key::Move(request.graph.clone()),
+                Key::Node(request.destination.clone()),
+                Key::Reservations(request.destination.clone()),
+            ]);
+            self.transact(keys, &[], none, |view| {
+                rules::request_move(view, request.clone())
+            })
+            .await
+        })
+    }
+
+    fn move_request(
+        &self,
+        graph: GraphId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<MoveRequest>>>> {
+        Box::pin(async move {
+            let keys = [Key::Move(graph.clone())];
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            Ok(snapshot.moves.remove(&graph))
+        })
+    }
+
+    fn move_requests(
+        &self,
+        destination: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<MoveRequest>>>> {
+        Box::pin(async move {
+            let prefix = self.layout.kind_prefix("moves");
+            let (_, kvs) = self
+                .range(json!({
+                    "key": base64_encode(prefix.as_bytes()),
+                    "range_end": base64_encode(&prefix_end(&prefix)),
+                }))
+                .await?;
+            let requests = decode_all(&kvs, |key, kv| {
+                Ok(Versioned {
+                    value: codec::decode_move(key, &kv.value)?,
+                    revision: Revision::new(kv.mod_revision),
+                })
+            })?;
+            Ok(requests
+                .into_iter()
+                .filter(|request| request.value.destination == destination)
+                .collect())
+        })
+    }
+
+    fn fail_move(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+        reason: String,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>> {
+        Box::pin(async move {
+            self.transact(move_keys(&graph), &[], move_more, |view| {
+                rules::fail_move(view, &graph, expected, reason.clone())
+            })
+            .await
+        })
+    }
+
+    fn remove_move(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        Box::pin(async move {
+            self.transact(move_keys(&graph), &[], move_more, |view| {
+                rules::remove_move(view, &graph, expected)
+            })
+            .await
         })
     }
 

@@ -214,6 +214,71 @@ pub struct MigrationRecord {
     pub state: MigrationState,
 }
 
+/// The longest failure reason a [`MoveRequestState::Failed`] keeps, in
+/// bytes.
+pub const MAX_MOVE_REASON_BYTES: usize = 1024;
+
+/// The state of a [`MoveRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MoveRequestState {
+    /// The destination has yet to carry the move out, or is carrying it
+    /// out. Its reservation is held.
+    Pending,
+    /// The destination tried the move and it failed; the graph stayed where
+    /// it was and the reservation was released. Terminal: a new request
+    /// replaces it.
+    Failed {
+        /// Why, at most [`MAX_MOVE_REASON_BYTES`] bytes.
+        reason: String,
+    },
+}
+
+impl MoveRequestState {
+    /// The state's name: `pending` or `failed`.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Failed { .. } => "failed",
+        }
+    }
+}
+
+/// An operator's request to move a graph to another node. The control plane
+/// records it, with capacity reserved on the destination; the destination
+/// carries it out as a planned move
+/// ([ADR 0028](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md)
+/// decision 1) and removes it once the graph is there. A graph has at most
+/// one request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveRequest {
+    /// The graph.
+    pub graph: GraphId,
+    /// The owner when the move was requested.
+    pub source: ClusterNodeId,
+    /// The node the graph moves to.
+    pub destination: ClusterNodeId,
+    /// Request time, in milliseconds since the Unix epoch, by the wall clock
+    /// of the node that recorded it.
+    pub requested_at_ms: u64,
+    /// The state.
+    pub state: MoveRequestState,
+}
+
+/// Arguments of [`ControlPlane::request_move`](crate::ControlPlane::request_move).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewMoveRequest {
+    /// The graph.
+    pub graph: GraphId,
+    /// The node the graph moves to.
+    pub destination: ClusterNodeId,
+    /// What the move reserves on the destination, and the room it read from
+    /// the destination's registration.
+    pub reservation: ReservationRequest,
+    /// The request time, in milliseconds since the Unix epoch.
+    pub now_ms: u64,
+}
+
 /// A creation idempotency entry, cluster-wide
 /// ([ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md)
 /// decision 1).
@@ -349,7 +414,8 @@ pub struct ReservationRequest {
 /// Capacity reserved on a node for a graph placed on it, from the graph's
 /// creation until the node confirms the creation
 /// ([`ControlPlane::activate_graph`](crate::ControlPlane::activate_graph))
-/// or the graph's entry is removed.
+/// or the graph's entry is removed; or for a graph moving to it, while its
+/// [`MoveRequest`] is pending.
 ///
 /// A node reads its reservations
 /// ([`ControlPlane::reservations`](crate::ControlPlane::reservations)) to
