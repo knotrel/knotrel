@@ -212,9 +212,13 @@ catalog it reads, with two safeguards:
 - **It never deletes data because a catalog entry is missing.** When a node
   restarts, it quarantines the local copy of each graph it had claimed whose
   catalog entry is gone: the copy is kept on disk and never served or loaded
-  again. Removing a quarantined copy is an operator action. A node deletes a
-  local copy only when the catalog records the deletion for it: a deletion
-  marked while it still held the graph, which it completes when it returns.
+  again. Removing a quarantined copy is an operator action: on that node,
+  `GET /v1/cluster/copies` lists the copies it keeps without serving them and
+  `DELETE /v1/cluster/copies/{graph_id}` removes one
+  ([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)).
+  A node deletes a local copy only when the catalog records the deletion
+  for it: a deletion marked while it still held the graph, which it
+  completes when it returns.
   A graph deleted through another node once no node held it loses its entry
   at once, so its old owner quarantines its copy.
 
@@ -410,4 +414,7 @@ A copy that a node finds the catalog has given to another node, recorded
 under an older epoch, or no longer listed at all is **quarantined**: kept on
 disk for the operator, never served and never adopted. Remove it once you
 have confirmed that the data is no longer needed or that the current owner
-has it.
+has it: send `GET /v1/cluster/copies` to that node to list the copies it
+keeps, then `DELETE /v1/cluster/copies/{graph_id}` to remove one. The
+deletion cannot be undone
+([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)).
