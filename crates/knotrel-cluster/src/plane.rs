@@ -10,8 +10,8 @@ use crate::ids::{
 };
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
-    MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
-    Versioned, WatchEvent, WatchScope,
+    MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest, NodeRegistration,
+    Reservation, TransferRequest, Versioned, WatchEvent, WatchScope,
 };
 
 /// A boxed, sendable future: the return type of every [`ControlPlane`]
@@ -249,11 +249,85 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>>;
 
     /// The capacity reservations held on `node`, in graph identifier order:
-    /// the creations placed on it that it has not confirmed yet.
+    /// the creations placed on it that it has not confirmed yet, and the
+    /// graphs whose pending [`MoveRequest`] names it.
     fn reservations(
         &self,
         node: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<Vec<Reservation>>>;
+
+    // ----- Move requests -------------------------------------------------
+
+    /// Records a request to move `request.graph` to `request.destination`,
+    /// in state [`Pending`](crate::MoveRequestState::Pending), and reserves
+    /// `request.reservation.bytes` and one graph on the destination in the
+    /// same transaction, as a creation does. A failed request of the graph
+    /// is replaced.
+    ///
+    /// # Errors
+    ///
+    /// - [`Conflict::GraphNotFound`](crate::Conflict::GraphNotFound);
+    /// - [`Conflict::GraphState`](crate::Conflict::GraphState) unless the
+    ///   graph is `Active`;
+    /// - [`ControlPlaneError::Invalid`] if the catalog names the destination
+    ///   as owner already;
+    /// - [`Conflict::MigrationOpen`](crate::Conflict::MigrationOpen) if a
+    ///   migration of the graph is open;
+    /// - [`Conflict::MoveRequested`](crate::Conflict::MoveRequested) if a
+    ///   pending request of the graph exists;
+    /// - [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered),
+    ///   [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch) or
+    ///   [`Conflict::CapacityExceeded`](crate::Conflict::CapacityExceeded)
+    ///   as for the reservation of [`create_graph`](Self::create_graph).
+    fn request_move(
+        &self,
+        request: NewMoveRequest,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>>;
+
+    /// The move request of a graph, if any.
+    fn move_request(
+        &self,
+        graph: GraphId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<MoveRequest>>>>;
+
+    /// The move requests naming `destination`, in graph identifier order.
+    fn move_requests(
+        &self,
+        destination: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<MoveRequest>>>>;
+
+    /// Marks a pending move request
+    /// [`Failed`](crate::MoveRequestState::Failed) with `reason`, and
+    /// releases its reservation.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Invalid`] if `reason` is longer than
+    /// [`MAX_MOVE_REASON_BYTES`](crate::MAX_MOVE_REASON_BYTES);
+    /// [`Conflict::MoveRequestNotFound`](crate::Conflict::MoveRequestNotFound);
+    /// [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch).
+    /// A request already failed is returned unchanged.
+    fn fail_move(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+        reason: String,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>>;
+
+    /// Removes a move request, pending or failed, and releases its
+    /// reservation if it holds one. The destination removes a request once
+    /// the graph is there; an operator withdraws one. Removing a request
+    /// does not stop a migration its destination already began.
+    ///
+    /// # Errors
+    ///
+    /// [`Conflict::MoveRequestNotFound`](crate::Conflict::MoveRequestNotFound);
+    /// [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch).
+    fn remove_move(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>>;
 
     // ----- Ownership claims ----------------------------------------------
 

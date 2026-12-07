@@ -164,6 +164,9 @@ experimental knotrel_cluster::Conflict::MigrationNotFound
 experimental knotrel_cluster::Conflict::MigrationOpen
 experimental knotrel_cluster::Conflict::MigrationState
 experimental knotrel_cluster::Conflict::MigrationState::state
+experimental knotrel_cluster::Conflict::MoveRequestNotFound
+experimental knotrel_cluster::Conflict::MoveRequested
+experimental knotrel_cluster::Conflict::MoveRequested::destination
 experimental knotrel_cluster::Conflict::NodeNotRegistered
 experimental knotrel_cluster::Conflict::NodeRegistered
 experimental knotrel_cluster::Conflict::NodeRegistered::lease
@@ -202,17 +205,22 @@ experimental knotrel_cluster::ControlPlane::create_graph
 experimental knotrel_cluster::ControlPlane::current_revision
 experimental knotrel_cluster::ControlPlane::cluster_id
 experimental knotrel_cluster::ControlPlane::enter_cutover
+experimental knotrel_cluster::ControlPlane::fail_move
 experimental knotrel_cluster::ControlPlane::grant_lease
 experimental knotrel_cluster::ControlPlane::graph
 experimental knotrel_cluster::ControlPlane::keep_alive
 experimental knotrel_cluster::ControlPlane::list_graphs
 experimental knotrel_cluster::ControlPlane::mark_deleting
 experimental knotrel_cluster::ControlPlane::migration
+experimental knotrel_cluster::ControlPlane::move_request
+experimental knotrel_cluster::ControlPlane::move_requests
 experimental knotrel_cluster::ControlPlane::node
 experimental knotrel_cluster::ControlPlane::nodes
 experimental knotrel_cluster::ControlPlane::register_node
 experimental knotrel_cluster::ControlPlane::release
 experimental knotrel_cluster::ControlPlane::remove_graph
+experimental knotrel_cluster::ControlPlane::remove_move
+experimental knotrel_cluster::ControlPlane::request_move
 experimental knotrel_cluster::ControlPlane::revoke_lease
 experimental knotrel_cluster::ControlPlane::update_record
 experimental knotrel_cluster::ControlPlane::verify_transfer
@@ -599,6 +607,7 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Leas
 experimental knotrel_cluster::MAX_ADVERTISED_BYTES
 experimental knotrel_cluster::MAX_CREATION_ENTRIES_PER_TENANT
 experimental knotrel_cluster::MAX_CREATION_KEY_BYTES
+experimental knotrel_cluster::MAX_MOVE_REASON_BYTES
 experimental knotrel_cluster::MAX_RECORD_BYTES
 experimental knotrel_cluster::MAX_URL_BYTES
 experimental knotrel_cluster::ManualClock
@@ -700,6 +709,41 @@ experimental impl core::marker::Unpin for knotrel_cluster::MigrationState
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::MigrationState
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MigrationState
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MigrationState
+experimental knotrel_cluster::MoveRequest
+experimental knotrel_cluster::MoveRequest::destination
+experimental knotrel_cluster::MoveRequest::graph
+experimental knotrel_cluster::MoveRequest::requested_at_ms
+experimental knotrel_cluster::MoveRequest::source
+experimental knotrel_cluster::MoveRequest::state
+experimental impl core::clone::Clone for knotrel_cluster::MoveRequest
+experimental impl core::cmp::Eq for knotrel_cluster::MoveRequest
+experimental impl core::cmp::PartialEq for knotrel_cluster::MoveRequest
+experimental impl core::fmt::Debug for knotrel_cluster::MoveRequest
+internal     impl core::marker::Freeze for knotrel_cluster::MoveRequest
+experimental impl core::marker::Send for knotrel_cluster::MoveRequest
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::MoveRequest
+experimental impl core::marker::Sync for knotrel_cluster::MoveRequest
+experimental impl core::marker::Unpin for knotrel_cluster::MoveRequest
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::MoveRequest
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MoveRequest
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MoveRequest
+experimental knotrel_cluster::MoveRequestState
+experimental knotrel_cluster::MoveRequestState::Failed
+experimental knotrel_cluster::MoveRequestState::Failed::reason
+experimental knotrel_cluster::MoveRequestState::Pending
+experimental knotrel_cluster::MoveRequestState::name
+experimental impl core::clone::Clone for knotrel_cluster::MoveRequestState
+experimental impl core::cmp::Eq for knotrel_cluster::MoveRequestState
+experimental impl core::cmp::PartialEq for knotrel_cluster::MoveRequestState
+experimental impl core::fmt::Debug for knotrel_cluster::MoveRequestState
+internal     impl core::marker::Freeze for knotrel_cluster::MoveRequestState
+experimental impl core::marker::Send for knotrel_cluster::MoveRequestState
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::MoveRequestState
+experimental impl core::marker::Sync for knotrel_cluster::MoveRequestState
+experimental impl core::marker::Unpin for knotrel_cluster::MoveRequestState
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::MoveRequestState
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MoveRequestState
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MoveRequestState
 experimental knotrel_cluster::NewGraph
 experimental knotrel_cluster::NewGraph::creation
 experimental knotrel_cluster::NewGraph::graph
@@ -737,6 +781,23 @@ experimental impl core::marker::Unpin for knotrel_cluster::NewMigration
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::NewMigration
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NewMigration
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NewMigration
+experimental knotrel_cluster::NewMoveRequest
+experimental knotrel_cluster::NewMoveRequest::destination
+experimental knotrel_cluster::NewMoveRequest::graph
+experimental knotrel_cluster::NewMoveRequest::now_ms
+experimental knotrel_cluster::NewMoveRequest::reservation
+experimental impl core::clone::Clone for knotrel_cluster::NewMoveRequest
+experimental impl core::cmp::Eq for knotrel_cluster::NewMoveRequest
+experimental impl core::cmp::PartialEq for knotrel_cluster::NewMoveRequest
+experimental impl core::fmt::Debug for knotrel_cluster::NewMoveRequest
+internal     impl core::marker::Freeze for knotrel_cluster::NewMoveRequest
+experimental impl core::marker::Send for knotrel_cluster::NewMoveRequest
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::NewMoveRequest
+experimental impl core::marker::Sync for knotrel_cluster::NewMoveRequest
+experimental impl core::marker::Unpin for knotrel_cluster::NewMoveRequest
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::NewMoveRequest
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NewMoveRequest
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NewMoveRequest
 experimental knotrel_cluster::NodeRegistration
 experimental knotrel_cluster::NodeRegistration::advertised
 experimental knotrel_cluster::NodeRegistration::client_url
