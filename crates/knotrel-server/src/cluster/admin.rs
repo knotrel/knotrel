@@ -4,23 +4,29 @@
 //! They show the cluster as the control plane records it: the registered
 //! nodes with the capacity each advertises for placement, and every
 //! tenant's graphs with their owner, ownership epoch, claim and planned
-//! move. Any node answers them, from the cluster catalog, and they are
-//! registered only in cluster mode: without it these paths stay unknown, as
+//! move. An operator requests a move there: the request is recorded in the
+//! control plane, with room reserved on the destination, and the
+//! destination carries it out ([`crate::migration::requests`]); no node
+//! forwards anything to another ([ADR 0027] decision 1). Any node answers
+//! them, from the cluster catalog, and they are registered only in cluster
+//! mode: without it these paths stay unknown, as
 //! in 1.4. With authentication, each needs the `cluster-admin` role
 //! ([`crate::auth::Action::ClusterAdmin`]), checked by the authentication
 //! middleware before the handler runs.
 //!
 //! [ADR 0024]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md
+//! [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
 
 use std::collections::BTreeSet;
 
 use axum::extract::{Path, Query};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use knotrel_cluster::{
-    CatalogEntry, Claim, ClusterNodeId, ControlPlaneError, GraphState, MigrationRecord,
+    CatalogEntry, Claim, ClusterNodeId, Conflict, ControlPlaneError, GraphState, MigrationRecord,
+    MoveRequest, MoveRequestState, NewMoveRequest, ReservationRequest,
 };
 use serde::{Deserialize, Serialize};
 
@@ -42,6 +48,10 @@ pub(crate) fn routes(cluster: ClusterNode) -> Router<Service> {
         .route(Route::ClusterNodes.as_str(), get(nodes))
         .route(Route::ClusterGraphs.as_str(), get(graphs))
         .route(Route::ClusterGraph.as_str(), get(graph))
+        .route(
+            Route::ClusterGraphMove.as_str(),
+            post(request_move).delete(withdraw_move),
+        )
         .layer(Extension(cluster))
 }
 
@@ -110,6 +120,20 @@ struct MoveView {
     state: &'static str,
 }
 
+/// The wire form of a move request.
+#[derive(Debug, Serialize)]
+struct MoveRequestView {
+    /// The owner when the move was requested.
+    source: String,
+    destination: String,
+    /// RFC 3339, whole seconds.
+    requested_at: String,
+    /// `pending` or `failed`.
+    state: &'static str,
+    /// Why the move failed; `None` unless it did.
+    reason: Option<String>,
+}
+
 /// `GET /v1/cluster/graphs/{graph_id}`.
 #[derive(Debug, Serialize)]
 struct GraphDetail {
@@ -118,6 +142,14 @@ struct GraphDetail {
     claim: Option<ClaimView>,
     #[serde(rename = "move")]
     migration: Option<MoveView>,
+    move_request: Option<MoveRequestView>,
+}
+
+/// The body of `POST /v1/cluster/graphs/{graph_id}/move`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveBody {
+    destination: String,
 }
 
 /// Query parameters of `GET /v1/cluster/graphs`.
@@ -161,6 +193,22 @@ impl From<MigrationRecord> for MoveView {
             destination: record.destination.as_str().to_owned(),
             epoch: record.epoch.get().to_string(),
             state: record.state.name(),
+        }
+    }
+}
+
+impl From<MoveRequest> for MoveRequestView {
+    fn from(request: MoveRequest) -> Self {
+        let reason = match &request.state {
+            MoveRequestState::Failed { reason } => Some(reason.clone()),
+            MoveRequestState::Pending => None,
+        };
+        Self {
+            source: request.source.as_str().to_owned(),
+            destination: request.destination.as_str().to_owned(),
+            requested_at: crate::graphs::rfc3339(request.requested_at_ms / 1000),
+            state: request.state.name(),
+            reason,
         }
     }
 }
@@ -290,16 +338,154 @@ async fn graph(Extension(cluster): Extension<ClusterNode>, Path(id): Path<String
         let owner_registered = plane.node(entry.value.owner.clone()).await?.is_some();
         let claim = plane.claim_of(graph.clone()).await?;
         let migration = plane.migration(graph.clone()).await?;
+        let request = plane.move_request(graph.clone()).await?;
         Ok::<_, ControlPlaneError>(Some(GraphDetail {
             graph: GraphView::of(&entry.value, owner_registered),
             claim: claim.map(|claim| claim.value.into()),
             migration: migration.map(|record| record.value.into()),
+            move_request: request.map(|request| request.value.into()),
         }))
     };
     match read.await {
         Ok(Some(detail)) => fresh(detail),
         Ok(None) => crate::graphs::not_found(),
         Err(error) => unavailable(&error),
+    }
+}
+
+/// 409 `move_refused`, saying why.
+fn refused(message: &str) -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::MoveRefused,
+        message.to_owned(),
+    )
+}
+
+/// The answer to a failed move request or withdrawal.
+fn move_failure(error: &ControlPlaneError) -> Response {
+    let refusal = match error {
+        ControlPlaneError::Conflict(conflict) => match conflict {
+            Conflict::GraphNotFound => return crate::graphs::not_found(),
+            Conflict::GraphState { .. } => "the graph is not active",
+            Conflict::MigrationOpen => "a move of the graph is under way",
+            Conflict::MoveRequested { .. } => "a move of the graph is already requested",
+            Conflict::NodeNotRegistered => "the destination is not registered",
+            Conflict::CapacityExceeded { .. } => "the destination has no room for the graph",
+            Conflict::MoveRequestNotFound => "no move of the graph is requested",
+            _ => "the cluster changed meanwhile; read it again and retry",
+        },
+        ControlPlaneError::Invalid(_) => "the graph is on the destination already",
+        error if !error.may_have_applied() => return unavailable(error),
+        error => {
+            tracing::warn!(%error, "a move request's outcome is unknown");
+            return crate::graphs::unavailable(
+                "the outcome is unknown; read the graph to learn whether it changed",
+            );
+        }
+    };
+    refused(refusal)
+}
+
+/// `POST /v1/cluster/graphs/{graph_id}/move`: records a request to move the
+/// graph to `destination`, with room for it reserved there (by the
+/// destination's advertised capacity); the destination carries it out.
+async fn request_move(
+    Extension(cluster): Extension<ClusterNode>,
+    Path(id): Path<String>,
+    body: Result<Json<MoveBody>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Some(id) = crate::graphs::graph_id(&id) else {
+        return crate::graphs::not_found();
+    };
+    let Ok(Json(body)) = body else {
+        return crate::graphs::invalid("the body must be a JSON object with destination only");
+    };
+    let Ok(destination) = ClusterNodeId::new(body.destination) else {
+        return crate::graphs::invalid("destination must be a node identifier");
+    };
+    let graph = super::cluster_graph(&id);
+    let plane = cluster.plane();
+    let read = async {
+        let entry = plane.graph(graph.clone()).await?;
+        let registration = plane.node(destination.clone()).await?;
+        Ok::<_, ControlPlaneError>((entry, registration))
+    };
+    let (entry, registration) = match read.await {
+        Ok(read) => read,
+        Err(error) => return unavailable(&error),
+    };
+    let Some(entry) = entry else {
+        return crate::graphs::not_found();
+    };
+    if !GraphView::of(&entry.value, true).movable {
+        return refused("only durable and external/snapshot graphs move");
+    }
+    let Some(registration) = registration else {
+        return refused("the destination is not registered");
+    };
+    let Some(capacity) = Capacity::decode(&registration.value.advertised) else {
+        return refused("the destination advertises no capacity this node reads");
+    };
+    let request = NewMoveRequest {
+        graph,
+        destination,
+        // The graph's size is not in the catalog: the destination checks
+        // its memory when it installs the graph.
+        reservation: ReservationRequest {
+            bytes: 0,
+            registration: registration.revision,
+            room: capacity.room(),
+        },
+        now_ms: super::placement::wall_clock_ms(),
+    };
+    match plane.request_move(request).await {
+        Ok(request) => {
+            let mut response = fresh(MoveRequestView::from(request.value));
+            *response.status_mut() = StatusCode::ACCEPTED;
+            response
+        }
+        Err(error) => move_failure(&error),
+    }
+}
+
+/// `DELETE /v1/cluster/graphs/{graph_id}/move`: withdraws the graph's move
+/// request, pending or failed. A move its destination has begun is not
+/// withdrawn.
+async fn withdraw_move(
+    Extension(cluster): Extension<ClusterNode>,
+    Path(id): Path<String>,
+) -> Response {
+    let Some(id) = crate::graphs::graph_id(&id) else {
+        return crate::graphs::not_found();
+    };
+    let graph = super::cluster_graph(&id);
+    let plane = cluster.plane();
+    let read = async {
+        let entry = plane.graph(graph.clone()).await?;
+        let request = plane.move_request(graph.clone()).await?;
+        let migration = plane.migration(graph.clone()).await?;
+        Ok::<_, ControlPlaneError>((entry, request, migration))
+    };
+    let (entry, request, migration) = match read.await {
+        Ok(read) => read,
+        Err(error) => return unavailable(&error),
+    };
+    if entry.is_none() {
+        return crate::graphs::not_found();
+    }
+    let Some(request) = request else {
+        return refused("no move of the graph is requested");
+    };
+    let begun = migration.is_some_and(|record| {
+        !record.value.state.is_terminal() && record.value.destination == request.value.destination
+    });
+    if begun && request.value.state == MoveRequestState::Pending {
+        return refused("the destination has begun the move; it ends on its own");
+    }
+    match plane.remove_move(graph, request.revision).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => move_failure(&error),
     }
 }
 

@@ -83,6 +83,7 @@ export const ERROR_CODES = [
   'memory_budget_exceeded',
   'memory_busy',
   'mode_conflict',
+  'move_refused',
   'node_limit_exceeded',
   'nothing_to_back_up',
   'out_of_order_sequence',
