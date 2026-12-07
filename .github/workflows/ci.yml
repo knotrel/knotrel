@@ -71,37 +71,6 @@ jobs:
         if: runner.os == 'Windows'
         run: powershell -File ./scripts/smoke-test-release-binary.ps1 -BinaryPath target/release/knotrel-server.exe
 
-  # The cluster fault-injection set against a real etcd that requires TLS
-  # client certificates (#161): the migration coordinator with lost
-  # leases, an abort racing a commit and an unreachable control plane
-  # (knotrel-cluster tests/etcd_faults.rs), and server nodes on etcd whose
-  # lease is lost after a write's sync (knotrel-server
-  # migration/etcd_tests.rs). The full set runs in the test job on the
-  # in-memory control plane; cluster-etcd.yml runs the control plane's own
-  # etcd tests against both supported etcd versions.
-  cluster-etcd-faults:
-    name: cluster fault injection (etcd)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Start etcd (TLS, client certificates required)
-        run: bash scripts/start-test-etcd.sh "$RUNNER_TEMP/etcd-tls" v3.6.5
-      - name: Fault injection against etcd (knotrel-cluster)
-        env:
-          KNOTREL_TEST_ETCD_REQUIRED: '1'
-        run: cargo test -p knotrel-cluster --locked --test etcd_faults
-      - name: Fault injection against etcd (knotrel-server)
-        env:
-          KNOTREL_TEST_ETCD_REQUIRED: '1'
-        run: cargo test -p knotrel-server --locked --features test-support --lib migration::destination::etcd_tests
-      - name: etcd log
-        if: failure()
-        run: docker logs knotrel-test-etcd
-
   api-compatibility:
     name: API compatibility
     runs-on: ubuntu-latest

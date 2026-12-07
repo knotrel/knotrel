@@ -517,3 +517,151 @@ async fn a_creation_deleted_before_its_owner_confirms_is_never_finished() {
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{}", reply.body);
     }
 }
+
+// ----- Another tenant's graph on a node that does not own it ------------------------
+
+/// A node whose clients authenticate through a gateway (tenant, subject and
+/// roles in headers).
+fn gateway() -> Build {
+    Build {
+        server: Some(Box::new(|config: crate::ServerConfig| {
+            config.with_authentication(crate::auth::Authentication::gateway_identity(
+                crate::auth::GatewayIdentity::new(),
+            ))
+        })),
+        ..Build::default()
+    }
+}
+
+/// `method path` on `node` as a client of `tenant` with every role: its
+/// status and body.
+async fn as_tenant(
+    node: &Node,
+    tenant: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> (StatusCode, serde_json::Value) {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+    let roles = "probe,metrics,read,inspect,mutate,feeder-control,feeder-data,import,graph-admin,tenant-admin";
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("x-knotrel-auth-subject", "client")
+        .header("x-knotrel-auth-tenant", tenant)
+        .header("x-knotrel-auth-roles", roles);
+    let request = match body {
+        Some(body) => request
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string())),
+        None => request.body(Body::empty()),
+    }
+    .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or_default())
+}
+
+/// What a client of `tenant` is told about graph `id` on `node`, on a data
+/// route and on the resource routes.
+async fn answers(node: &Node, tenant: &str, id: &str) -> Vec<(StatusCode, serde_json::Value)> {
+    let link = json!({"op": "link", "source": "1", "target": "2"});
+    let mut seen = Vec::new();
+    for (method, path, body) in [
+        ("POST", format!("/v1/graphs/{id}/operations"), Some(link)),
+        ("GET", format!("/v1/graphs/{id}/stats"), None),
+        ("GET", format!("/v1/graphs/{id}"), None),
+        ("DELETE", format!("/v1/graphs/{id}"), None),
+    ] {
+        seen.push(as_tenant(node, tenant, method, &path, body).await);
+    }
+    seen
+}
+
+/// Every answer is 404 `graph_not_found`, with nothing about an owner.
+fn all_not_found(seen: &[(StatusCode, serde_json::Value)]) {
+    for (status, body) in seen {
+        assert_eq!(*status, StatusCode::NOT_FOUND, "{body}");
+        assert_eq!(body["code"], "graph_not_found", "{body}");
+        assert!(body.get("owner").is_none(), "{body}");
+    }
+}
+
+#[tokio::test]
+async fn another_tenants_graph_is_not_found_on_a_node_that_does_not_own_it() {
+    let plane = MemoryControlPlane::new();
+    let n1 = node_built(&plane, "n1", gateway()).await;
+    let n2 = node_built(&plane, "n2", gateway()).await;
+    let n3 = node_built(&plane, "n3", gateway()).await;
+    let (status, body) = as_tenant(
+        &n1,
+        "acme",
+        "POST",
+        "/v1/graphs",
+        Some(json!({"mode": "durable"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    let unknown = "g_00000000-0000-4000-8000-0000000000ff";
+
+    // The owner is elsewhere: its tenant gets the hint, another tenant the
+    // answer of a graph that does not exist, on the owner too.
+    let (status, body) =
+        as_tenant(&n2, "acme", "GET", &format!("/v1/graphs/{id}/stats"), None).await;
+    assert_eq!(status, StatusCode::MISDIRECTED_REQUEST, "{body}");
+    assert_eq!(body["owner"]["node"], "n1");
+    let missing = answers(&n2, "other", unknown).await;
+    all_not_found(&missing);
+    for node in [&n2, &n1] {
+        let seen = answers(node, "other", &id).await;
+        all_not_found(&seen);
+        assert_eq!(seen[0].1, missing[0].1, "the same body as an unknown graph");
+    }
+
+    // A committed move to n3 that n3 has not claimed yet: 503 graph_moving
+    // for the tenant, 404 for another.
+    let client = plane.connect();
+    let record = client
+        .begin_migration(knotrel_cluster::NewMigration {
+            graph: graph(&id),
+            source: ClusterNodeId::new("n1").unwrap(),
+            destination: ClusterNodeId::new("n3").unwrap(),
+            token: knotrel_cluster::TransferToken::generate().unwrap(),
+        })
+        .await
+        .unwrap();
+    let position = knotrel_cluster::CutoverPosition(0);
+    let record = client
+        .enter_cutover(graph(&id), record.revision, position)
+        .await
+        .unwrap();
+    client
+        .commit_migration(graph(&id), record.revision)
+        .await
+        .unwrap();
+    let (status, body) =
+        as_tenant(&n3, "acme", "GET", &format!("/v1/graphs/{id}/stats"), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "graph_moving");
+    all_not_found(&answers(&n3, "other", &id).await);
+
+    // No live owner: 503 graph_owner_unavailable for the tenant, 404 for
+    // another.
+    for _ in 0..2 {
+        n2.cluster().renew().await.unwrap();
+        plane.advance(Duration::from_secs(6));
+    }
+    n2.cluster().renew().await.unwrap();
+    n1.cluster().renew().await.unwrap();
+    assert!(!n1.cluster().has_valid_lease());
+    let (status, body) =
+        as_tenant(&n2, "acme", "GET", &format!("/v1/graphs/{id}/stats"), None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "graph_owner_unavailable");
+    all_not_found(&answers(&n2, "other", &id).await);
+    // Nothing another tenant sent changed the graph.
+    assert!(client.graph(graph(&id)).await.unwrap().is_some());
+}
