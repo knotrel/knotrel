@@ -34,8 +34,18 @@ describe('App shell and overview', () => {
     expect(overview.getByText('http://knotrel:8080')).toBeInTheDocument();
     expect(overview.getAllByText('Ready').length).toBeGreaterThan(0);
     expect(overview.getByText(/Inspection on/)).toBeInTheDocument();
+    expect(overview.queryByText(/Cluster node/)).toBeNull();
     expect(overview.getByText(/Liveness: process alive/)).toBeInTheDocument();
     expect(overview.getByText(/not exposed by the Knotrel HTTP API/)).toBeInTheDocument();
+  });
+
+  it('shows the cluster node only in cluster mode', async () => {
+    const api = fakeApi({}, info({ cluster: { node: 'n1', url: 'https://n1.example:8080' } }));
+    renderApp(api);
+    const overview = within(panel('overview'));
+    expect(await overview.findByText('https://n1.example:8080')).toBeInTheDocument();
+    expect(overview.getByText('n1')).toBeInTheDocument();
+    expect(overview.getByText(/Cluster node/)).toBeInTheDocument();
   });
 
   it('lists conditions that need attention', async () => {

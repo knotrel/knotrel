@@ -81,6 +81,14 @@ export function FailureView({ failure }: { failure: Failure }) {
           Message: <span className="server-text">{summary.serverMessage}</span>
         </p>
       )}
+      {summary.owner !== undefined && (
+        <p>
+          Owner: node <Exact value={summary.owner.node} /> at <Exact value={summary.owner.url} />{' '}
+          (epoch <Exact value={summary.owner.epoch} />
+          ). The console sends requests only to the server its gateway is configured for: use a
+          console or client connected to that node.
+        </p>
+      )}
     </div>
   );
 }

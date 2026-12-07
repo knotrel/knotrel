@@ -113,6 +113,18 @@ describe('authentication failures', () => {
     expect(forbidden.detail).toMatch(/lacks the role/);
     expect(summarizeFailure(serverError(422, 'self_loop')).title).toBe('Server error 422');
   });
+
+  it('carries the owner hint of a 421 answer and nothing otherwise', () => {
+    const owner = { node: 'n2', url: 'https://n2.example:8080', epoch: '7' };
+    const summary = summarizeFailure({
+      kind: 'server-error',
+      status: 421,
+      error: { code: 'graph_not_owned', known: true, message: 'm', owner },
+    });
+    expect(summary.owner).toEqual(owner);
+    expect(summary.detail).toMatch(/Nothing was changed here/);
+    expect(summarizeFailure(serverError(503, 'graph_moving')).owner).toBeUndefined();
+  });
 });
 
 describe('sync guidance', () => {
