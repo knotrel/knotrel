@@ -470,11 +470,12 @@ fn build_router_from_service(
             api::Route::BackupRestore.as_str(),
             post(backup::restore).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
-        .layer(axum::Extension(graph_resources))
+        .layer(axum::Extension(std::sync::Arc::clone(&graph_resources)))
         .layer(axum::Extension(backups));
+    let admin_graphs = graph_resources;
     // In cluster mode, the cluster administration routes (any node).
     if let Some(cluster) = service.cluster() {
-        router = router.merge(cluster::admin::routes(cluster.clone()));
+        router = router.merge(cluster::admin::routes(cluster.clone(), admin_graphs));
     }
     if let Some(metrics) = &metrics {
         let scrape = std::sync::Arc::clone(metrics);

@@ -5,7 +5,9 @@
 //! in the control plane ([`crate::cluster::admin`]). While it stands, no
 //! creation or move is placed on the node, and the node itself, every
 //! [`DRAIN_EVERY`], requests the move of each graph it owns to the other
-//! node with the most room ([`crate::cluster::placement::choose`]); the
+//! node with the most room ([`crate::cluster::placement::choose`]; with
+//! `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant`, the node with room holding the
+//! fewest of the tenant's graphs first); the
 //! destinations carry the moves out ([`super::requests`]). A graph that
 //! cannot move (`in_memory`, or `source_managed` without snapshots) stays,
 //! which keeps the drain from finishing, unless the drain was requested
@@ -17,11 +19,12 @@
 //! capacity each round, so its graph count shows the drain's progress. The
 //! marker stays once the node is empty, until an operator removes it.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use knotrel_cluster::{
-    Conflict, ControlPlaneError, Drain, GraphId, GraphState, NewMoveRequest, NodeRegistration,
-    ReservationRequest, Versioned,
+    ClusterNodeId, Conflict, ControlPlaneError, Drain, GraphId, GraphState, NewMoveRequest,
+    NodeRegistration, ReservationRequest, TenantId, Versioned,
 };
 
 use crate::cluster::ClusterNode;
@@ -83,11 +86,14 @@ pub(crate) async fn round(cluster: &ClusterNode) {
     }
 }
 
-/// The registrations read in a round, and the nodes found full.
+/// The registrations read in a round, the nodes found full, and, under
+/// tenant anti-affinity, each tenant's graphs per node, counting the moves
+/// requested in the round.
 #[derive(Default)]
 struct Targets {
     nodes: Option<Vec<Versioned<NodeRegistration>>>,
-    full: Vec<knotrel_cluster::ClusterNodeId>,
+    full: Vec<ClusterNodeId>,
+    spreads: BTreeMap<TenantId, Option<BTreeMap<ClusterNodeId, u64>>>,
 }
 
 /// Requests the move of `graph` away from this node, or deletes it under a
@@ -106,7 +112,7 @@ async fn empty(cluster: &ClusterNode, drain: &Drain, graph: GraphId, targets: &m
         return;
     }
     if movable(&entry.value) {
-        return request(cluster, graph, targets).await;
+        return request(cluster, graph, &entry.value.tenant, targets).await;
     }
     if drain.force {
         tracing::info!(graph_id = graph.as_str(), "a forced drain deletes a graph");
@@ -115,9 +121,18 @@ async fn empty(cluster: &ClusterNode, drain: &Drain, graph: GraphId, targets: &m
     }
 }
 
-/// Requests the move of `graph` to the node with the most room, trying
-/// another when the chosen one turns out full or changed.
-async fn request(cluster: &ClusterNode, graph: GraphId, targets: &mut Targets) {
+/// Requests the move of `graph` of `tenant` to the node with the most room
+/// (under tenant anti-affinity, the node with room holding the fewest of
+/// the tenant's graphs first), trying another when the chosen one turns
+/// out full or changed.
+async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targets: &mut Targets) {
+    if !targets.spreads.contains_key(tenant) {
+        let spread = cluster.spread(tenant).await;
+        let Some(spread) = logged(spread, "the tenant's graphs cannot be counted") else {
+            return;
+        };
+        targets.spreads.insert(tenant.clone(), spread);
+    }
     for _ in 0..ATTEMPTS {
         if targets.nodes.is_none() {
             let nodes = logged(cluster.plane().nodes().await, "the nodes cannot be read");
@@ -136,12 +151,17 @@ async fn request(cluster: &ClusterNode, graph: GraphId, targets: &mut Targets) {
             node,
             registration,
             room,
-        } = choose(this, here, nodes, &targets.full, 0, None)
+        } = choose(
+            this,
+            here,
+            nodes,
+            &targets.full,
+            0,
+            targets.spreads[tenant].as_ref(),
+        )
         else {
-            tracing::warn!(
-                graph_id = graph.as_str(),
-                "no node has room for a drained graph"
-            );
+            let id = graph.as_str();
+            tracing::warn!(graph_id = id, "no node has room for a drained graph");
             return;
         };
         let request = NewMoveRequest {
@@ -162,7 +182,11 @@ async fn request(cluster: &ClusterNode, graph: GraphId, targets: &mut Targets) {
                 targets.nodes = None;
             }
             result => {
-                logged(result, "a drained graph's move was not requested");
+                let requested = logged(result, "a drained graph's move was not requested");
+                let spread = targets.spreads.get_mut(tenant).and_then(Option::as_mut);
+                if let Some(counts) = spread.filter(|_| requested.is_some()) {
+                    *counts.entry(node).or_insert(0) += 1;
+                }
                 return;
             }
         }

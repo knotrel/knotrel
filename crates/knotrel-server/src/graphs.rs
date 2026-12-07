@@ -2333,6 +2333,18 @@ fn placed_graph(text: &str) -> Option<(EngineConfig, GraphKind, Residency, Graph
     Some((engine, kind, residency, record))
 }
 
+/// Deletes the registered local copy `handle` of `tenant`, which no claim
+/// covers (a copy kept without serving it), at an operator's request: 204,
+/// or 202 while admitted work drains.
+pub(crate) async fn delete_copy(
+    service: &Service,
+    graphs: &Graphs,
+    tenant: TenantId,
+    handle: knotrel_runtime::GraphHandle<GraphState>,
+) -> Response {
+    delete_local(service, graphs, tenant, handle, Precondition::None).await
+}
+
 /// The response to a refused creation: the tenant's quota (409), or no
 /// identifier could be generated (503, logged).
 pub(crate) fn creation_failure(error: CreateError) -> Response {

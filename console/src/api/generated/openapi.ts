@@ -1553,6 +1553,100 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/cluster/graphs/{graph_id}/adopt': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Adopt a lost owner's graph from its data
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4.
+     *
+     *     Send it to a node started on the data directory of the graph's lost owner (the owner's
+     *     volume attached to it, or its files copied there), under another node identifier. That
+     *     node then owns the graph and serves it with the lost owner's data. Before sending it,
+     *     make sure the old owner's process is stopped for good, or its volume detached: Knotrel
+     *     cannot check that.
+     *
+     *     The node checks its copy of the graph (`state` `foreign` on `GET /v1/cluster/copies`):
+     *     it was recorded by the node the catalog names as owner, that owner is not registered,
+     *     and the copy's newest claim is the catalog's, or one the catalog never recorded. A copy
+     *     made under an earlier claim is refused. Whether the files are the owner's final state,
+     *     not an earlier snapshot of its volume, is the operator's responsibility.
+     */
+    post: operations['adopt_cluster_graph'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/cluster/copies': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List the copies this node keeps without serving them
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4. Unlike the other cluster routes, it
+     *     answers for the node that receives it: the copies are in its data directory.
+     *
+     *     Lists, in identifier order, the graphs whose files this node keeps but does not serve:
+     *     `quarantined` copies (the cluster gave the graph to another node, or no longer has it;
+     *     never served or adopted again), and `foreign` copies (recorded by another node, for
+     *     example after starting this node on a lost node's data directory; see
+     *     `POST /v1/cluster/graphs/{graph_id}/adopt`).
+     */
+    get: operations['list_cluster_copies'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/cluster/copies/{graph_id}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    post?: never;
+    /**
+     * Remove a copy this node keeps without serving it
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4. It answers for the node that
+     *     receives it.
+     *
+     *     Deletes the files of a `quarantined` or `foreign` copy listed by
+     *     `GET /v1/cluster/copies`. This deletes data and cannot be undone: a quarantined copy may
+     *     be the only copy left of a graph the cluster no longer has, and a foreign copy may be a
+     *     lost owner's only data. The cluster catalog is not changed.
+     */
+    delete: operations['remove_cluster_copy'];
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1686,6 +1780,32 @@ export interface components {
       /** @description The node being drained. */
       node: string;
     } & components['schemas']['ClusterDrain'];
+    ClusterAdoption: {
+      id: string;
+      /** @description The adopting node, now the graph's owner. */
+      owner: string;
+      /** @description The ownership epoch it claimed, as a decimal string. */
+      epoch: string;
+    };
+    ClusterCopyList: {
+      /** @description The node that answered; the copies are in its data directory. */
+      node: string;
+      copies: components['schemas']['ClusterCopy'][];
+    };
+    ClusterCopy: {
+      id: string;
+      /** @description The owning tenant; `null` for the local tenant of a server without authentication. */
+      tenant: string | null;
+      /**
+       * @description `quarantined`: the cluster gave the graph to another node, or no longer has it; the copy is never served or adopted again. `foreign`: recorded by another node; it can be adopted with `POST /v1/cluster/graphs/{graph_id}/adopt`.
+       * @enum {string}
+       */
+      state: 'quarantined' | 'foreign';
+      /** @description The node that recorded the copy's newest claim, if any. */
+      recorded_by: string | null;
+      /** @description That claim's ownership epoch, as a decimal string. */
+      epoch: string | null;
+    };
     ClusterDrainBody: {
       /**
        * @description Delete the node's graphs that cannot move (`in_memory`, or `source_managed` without snapshots), with their data, instead of waiting for them. This cannot be undone.
@@ -2034,6 +2154,8 @@ export interface components {
      *       lease, is not registered, or the control plane cannot be reached); nothing was applied.
      *     - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
      *       outcome is unknown, so retry with the same `Idempotency-Key`.
+     *     - `adoption_refused` (409): an adoption of a lost owner's graph is refused; the message
+     *       says why. Nothing was changed.
      *     - `cluster_node_not_found` (404): the cluster administration routes name a node that is
      *       not registered; nothing was changed.
      *     - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
@@ -2043,6 +2165,7 @@ export interface components {
      * @enum {string}
      */
     ErrorCode:
+      | 'adoption_refused'
       | 'authority_mismatch'
       | 'backup_corrupt'
       | 'backup_exists'
@@ -6604,6 +6727,164 @@ export interface operations {
       404: components['responses']['ClusterNodeNotFound'];
       429: components['responses']['RateLimited'];
       /** @description `cluster_unavailable`: the cluster catalog cannot be written now; nothing was changed. `unavailable`: the answer was lost, so the drain may or may not be ended; read the nodes to learn which, or send the request again. Also draining (`shutting_down`) or `request_timeout`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  adopt_cluster_graph: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description This node owns the graph and serves it. */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "id": "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90",
+           *       "owner": "n3",
+           *       "epoch": "4"
+           *     }
+           */
+          'application/json': components['schemas']['ClusterAdoption'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description The cluster catalog has no such graph, or the identifier is malformed (`graph_not_found`). */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description The adoption is refused (`adoption_refused`); the message says why: this node keeps no adoptable copy of the graph (none, or a quarantined one), the copy was not recorded by the graph's owner or is older than its newest claim, the owner is registered, the graph is being deleted, this node owns it already, a node holds a claim on it, or the cluster changed meanwhile. Nothing was changed. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "result": "error",
+           *       "code": "adoption_refused",
+           *       "message": "the owner is registered; only a lost owner's graph is adopted"
+           *     }
+           */
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      /** @description `cluster_unavailable`: the cluster catalog cannot be read or written now, or this node has no lease; nothing was changed. `unavailable`: the answer was lost, so this node may or may not own the graph; read the graph to learn which, or send the request again. Also draining (`shutting_down`) or `request_timeout`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  list_cluster_copies: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description This node's copies */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "node": "n3",
+           *       "copies": [
+           *         {
+           *           "id": "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90",
+           *           "tenant": "acme",
+           *           "state": "foreign",
+           *           "recorded_by": "n1",
+           *           "epoch": "3"
+           *         }
+           *       ]
+           *     }
+           */
+          'application/json': components['schemas']['ClusterCopyList'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      429: components['responses']['RateLimited'];
+      503: components['responses']['DrainingOrTimeout'];
+    };
+  };
+  remove_cluster_copy: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The copy is being removed; work admitted on it still drains. */
+      202: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['GraphDeleting'];
+        };
+      };
+      /** @description The copy is removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description This node keeps no quarantined or foreign copy of the graph, or the identifier is malformed (`graph_not_found`). A graph this node serves is deleted with `DELETE /v1/graphs/{graph_id}`. */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      /** @description `unavailable`: the copy is deleted, but its files could not be removed; the node removes them when it starts again. Also draining (`shutting_down`) or `request_timeout`. */
       503: {
         headers: {
           [name: string]: unknown;

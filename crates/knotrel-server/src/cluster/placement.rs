@@ -262,10 +262,7 @@ impl ClusterNode {
         bytes: u64,
     ) -> Result<Choice, ControlPlaneError> {
         let nodes = self.inner.link.plane.nodes().await?;
-        let spread = match self.inner.anti_affinity {
-            crate::AntiAffinity::Tenant => Some(self.tenant_spread(tenant).await?),
-            crate::AntiAffinity::None => None,
-        };
+        let spread = self.spread(tenant).await?;
         // Draining nodes, this one included, take no new graph.
         let mut passed = full.to_vec();
         passed.extend(self.draining().await?);
@@ -281,6 +278,25 @@ impl ClusterNode {
             bytes,
             spread.as_ref(),
         ))
+    }
+
+    /// How many of `tenant`'s graphs each node owns, under
+    /// [`AntiAffinity::Tenant`] ([`Self::tenant_spread`]); `None` without
+    /// anti-affinity.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error reading the tenant's graphs.
+    ///
+    /// [`AntiAffinity::Tenant`]: crate::AntiAffinity::Tenant
+    pub(crate) async fn spread(
+        &self,
+        tenant: &TenantId,
+    ) -> Result<Option<BTreeMap<ClusterNodeId, u64>>, ControlPlaneError> {
+        match self.inner.anti_affinity {
+            crate::AntiAffinity::Tenant => Ok(Some(self.tenant_spread(tenant).await?)),
+            crate::AntiAffinity::None => Ok(None),
+        }
     }
 
     /// The nodes being drained.
