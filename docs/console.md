@@ -335,6 +335,29 @@ a graph resource and is never listed. Forwarding them is a security change
 of the gateway list. Graph management (create, change, delete) is not
 offered.
 
+## Cluster mode
+
+New in 1.5, experimental. In [cluster mode](cluster-deployment.md) the
+console still talks to the one server its gateway is configured for, and
+never to another node by itself.
+
+- **Overview.** The Server tile shows the node's identifier and client URL
+  from the `cluster` object of `GET /v1/info`. Without cluster mode nothing
+  is shown.
+- **Graphs page.** Any node lists the tenant's graphs of the whole cluster.
+  A graph's status is the owner's own value only on the owner node: on
+  another node it shows Loading until the creation is confirmed and Active
+  afterwards.
+- **Owner hints.** An answer 421 `graph_not_owned` shows the owner's node,
+  client URL and epoch, as text, with the explanation that nothing was
+  changed. The console does not follow the hint: sending requests to
+  another origin would bypass its gateway's fixed upstream. To work with
+  that graph, use a console or a client connected to the owner node. Every
+  node answers the routes the console uses, so such an answer is rare.
+- **Other cluster answers** (503 `graph_moving`, `graph_owner_unavailable`
+  and `commit_unconfirmed`) are explained like any server error. The
+  console never retries a mutation by itself.
+
 ## Capabilities and API mapping
 
 Every value comes from these endpoints. Values the API does not expose are

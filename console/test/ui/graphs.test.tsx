@@ -147,6 +147,29 @@ describe('Graphs page', () => {
   });
 });
 
+describe('Graphs page in cluster mode', () => {
+  it('shows the owner named by a 421 answer as text', async () => {
+    const failure: Failure = {
+      kind: 'server-error',
+      status: 421,
+      error: {
+        code: 'graph_not_owned',
+        known: true,
+        message: 'owned elsewhere',
+        owner: { node: 'n2', url: 'https://n2.example:8080', epoch: '18446744073709551615' },
+      },
+    };
+    renderPage(fakeApi({ listGraphs: vi.fn(async () => failed(failure)) }));
+    expect(await screen.findByText('Server error 421')).toBeInTheDocument();
+    expect(screen.getByText(/Another cluster node owns this graph/)).toBeInTheDocument();
+    expect(screen.getByText('n2')).toBeInTheDocument();
+    expect(screen.getByText('https://n2.example:8080')).toBeInTheDocument();
+    expect(screen.getByText('18446744073709551615')).toBeInTheDocument();
+    expect(screen.getByText(/use a console or client connected to that node/)).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /n2\.example/ })).toBeNull();
+  });
+});
+
 describe('Overview with gateway identity', () => {
   const metrics = { availability: 'unknown' } as Parameters<typeof attentionItems>[1];
   const now = new Date('2026-11-20T10:00:00Z');

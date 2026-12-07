@@ -184,15 +184,51 @@ export interface ClusterInfo {
 
 function decodeCluster(value: JsonValue, path: string): ClusterInfo {
   const body = object(value, path);
-  const node = string(body.node, `${path}.node`);
+  return { node: clusterNode(body.node, `${path}.node`), url: clientUrl(body.url, `${path}.url`) };
+}
+
+/** A cluster node identifier: 1 to 64 ASCII letters, digits, `.`, `_` and `-`. */
+function clusterNode(value: JsonValue | undefined, path: string): string {
+  const node = string(value, path);
   if (!/^[A-Za-z0-9._-]{1,64}$/.test(node)) {
-    fail(`${path}.node`, 'must be 1 to 64 letters, digits, ".", "_" or "-"');
+    fail(path, 'must be 1 to 64 letters, digits, ".", "_" or "-"');
   }
-  const url = string(body.url, `${path}.url`);
+  return node;
+}
+
+/** A node's advertised client URL: `http://` or `https://` only. */
+function clientUrl(value: JsonValue | undefined, path: string): string {
+  const url = string(value, path);
   if (!/^https?:\/\//.test(url)) {
-    fail(`${path}.url`, 'must be an http:// or https:// URL');
+    fail(path, 'must be an http:// or https:// URL');
   }
-  return { node, url };
+  return url;
+}
+
+/**
+ * The owner named by a 421 `graph_not_owned` answer (cluster mode,
+ * experimental, new in 1.5).
+ */
+export interface OwnerHint {
+  /** The owner node's identifier. */
+  node: string;
+  /** The owner's client URL, as its operator configured it. */
+  url: string;
+  /** The ownership epoch, an exact decimal string (it may exceed 2^53). */
+  epoch: string;
+}
+
+function decodeOwnerHint(value: JsonValue, path: string): OwnerHint {
+  const body = object(value, path);
+  const epoch = string(body.epoch, `${path}.epoch`);
+  if (!/^(0|[1-9][0-9]*)$/.test(epoch) || BigInt(epoch) > U64_MAX) {
+    fail(`${path}.epoch`, 'expected a u64 decimal string');
+  }
+  return {
+    node: clusterNode(body.node, `${path}.node`),
+    url: clientUrl(body.url, `${path}.url`),
+    epoch,
+  };
 }
 
 /** The `rate_limit` member of `GET /v1/info`. */
@@ -352,17 +388,24 @@ export interface ServerError {
   known: boolean;
   /** Server message, to be displayed as plain text only. */
   message: string;
+  /** The owner hint of a 421 `graph_not_owned` answer, when the body has one. */
+  owner?: OwnerHint;
 }
 
-/** Decodes the `{"result":"error","code","message"}` envelope. */
+/**
+ * Decodes the `{"result":"error","code","message"}` envelope, with the
+ * `owner` hint that cluster mode adds to 421 `graph_not_owned`.
+ */
 export function decodeServerError(value: JsonValue): ServerError {
   const body = object(value, 'error');
   oneOf(['error'] as const, body.result, 'error.result');
   const code = string(body.code, 'error.code');
+  const owner = optional(body, 'owner', 'error', decodeOwnerHint);
   return {
     code,
     known: (ERROR_CODES as readonly string[]).includes(code),
     message: string(body.message, 'error.message'),
+    ...(owner === undefined ? {} : { owner }),
   };
 }
 

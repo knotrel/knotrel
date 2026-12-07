@@ -206,6 +206,12 @@ export function OverviewPage({
                     ? 'off'
                     : 'unknown'}
               </li>
+              {info.cluster && (
+                <li>
+                  Cluster node <Exact value={info.cluster.node} /> at{' '}
+                  <Exact value={info.cluster.url} /> (experimental)
+                </li>
+              )}
             </ul>
           ) : (
             <p>Configuration not loaded yet.</p>

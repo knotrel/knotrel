@@ -195,7 +195,9 @@ export function GraphsPage({ api, active }: { api: ConsoleApi; active: boolean }
             Graph resources are experimental (server 1.3). The list shows the graphs owned by your
             tenant, ordered by identifier, {GRAPH_PAGE} per page; pages are read one at a time and
             are not a snapshot. The default graph, which the other pages act on, is not a graph
-            resource and is never listed.
+            resource and is never listed. In cluster mode (experimental, server 1.5) any node lists
+            the tenant's graphs of the whole cluster, and the status is the owner node's own value
+            only on that node: elsewhere it shows loading or active.
           </InfoTip>
           <span className="toolbar-end">
             {graphs.loadedAt && (
