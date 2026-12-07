@@ -43,10 +43,13 @@ pub(crate) enum Route {
     ClusterGraph,
     ClusterGraphMove,
     ClusterNodeDrain,
+    ClusterGraphAdopt,
+    ClusterCopies,
+    ClusterCopy,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 28] = [
+    pub(crate) const ALL: [Self; 31] = [
         Self::Health,
         Self::Ready,
         Self::Metrics,
@@ -75,6 +78,9 @@ impl Route {
         Self::ClusterGraph,
         Self::ClusterGraphMove,
         Self::ClusterNodeDrain,
+        Self::ClusterGraphAdopt,
+        Self::ClusterCopies,
+        Self::ClusterCopy,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -107,6 +113,9 @@ impl Route {
             Self::ClusterGraph => "/v1/cluster/graphs/{graph_id}",
             Self::ClusterGraphMove => "/v1/cluster/graphs/{graph_id}/move",
             Self::ClusterNodeDrain => "/v1/cluster/nodes/{node}/drain",
+            Self::ClusterGraphAdopt => "/v1/cluster/graphs/{graph_id}/adopt",
+            Self::ClusterCopies => "/v1/cluster/copies",
+            Self::ClusterCopy => "/v1/cluster/copies/{graph_id}",
         }
     }
 }
@@ -198,6 +207,9 @@ pub(crate) const MAX_SOURCE_POSITION_BYTES: usize = 256;
 /// Serialized as [`ErrorCode::as_str`], the single spelling of every code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
+    /// An operator's adoption of a lost owner's graph is refused (cluster
+    /// mode, experimental, new in 1.5).
+    AdoptionRefused,
     AuthorityMismatch,
     BackupCorrupt,
     BackupExists,
@@ -301,7 +313,8 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 84] = [
+    pub(crate) const ALL: [Self; 85] = [
+        Self::AdoptionRefused,
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
         Self::BackupExists,
@@ -390,6 +403,7 @@ impl ErrorCode {
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
+            Self::AdoptionRefused => "adoption_refused",
             Self::AuthorityMismatch => "authority_mismatch",
             Self::BackupCorrupt => "backup_corrupt",
             Self::BackupExists => "backup_exists",
@@ -3318,6 +3332,9 @@ mod tests {
                 "/v1/cluster/graphs/{graph_id}",
                 "/v1/cluster/graphs/{graph_id}/move",
                 "/v1/cluster/nodes/{node}/drain",
+                "/v1/cluster/graphs/{graph_id}/adopt",
+                "/v1/cluster/copies",
+                "/v1/cluster/copies/{graph_id}",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -3374,6 +3391,7 @@ mod tests {
         assert_eq!(
             ErrorCode::ALL.map(ErrorCode::as_str),
             [
+                "adoption_refused",
                 "authority_mismatch",
                 "backup_corrupt",
                 "backup_exists",

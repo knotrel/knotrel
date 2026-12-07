@@ -20,11 +20,12 @@
 //! [ADR 0027]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0027-owner-routing-and-no-effect-answers.md
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::extract::{Path, Query};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use knotrel_cluster::{
     CatalogEntry, Claim, ClusterNodeId, Conflict, ControlPlaneError, Drain, GraphState,
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use super::ClusterNode;
 use super::placement::Capacity;
 use crate::api::{ErrorCode, Route, error_response};
+use crate::graphs::Graphs;
 use crate::service::Service;
 
 /// Default page size of `GET /v1/cluster/graphs`.
@@ -45,7 +47,7 @@ const MAX_LIMIT: usize = 1000;
 /// The administration routes of `cluster`, to merge into the client router
 /// before its layers, so that they share its authentication, timeout and
 /// metrics.
-pub(crate) fn routes(cluster: ClusterNode) -> Router<Service> {
+pub(crate) fn routes(cluster: ClusterNode, resources: Arc<Graphs>) -> Router<Service> {
     Router::new()
         .route(Route::ClusterNodes.as_str(), get(nodes))
         .route(Route::ClusterGraphs.as_str(), get(graphs))
@@ -58,7 +60,14 @@ pub(crate) fn routes(cluster: ClusterNode) -> Router<Service> {
             Route::ClusterNodeDrain.as_str(),
             post(request_drain).delete(end_drain),
         )
+        .route(
+            Route::ClusterGraphAdopt.as_str(),
+            post(super::copies::adopt),
+        )
+        .route(Route::ClusterCopies.as_str(), get(super::copies::list))
+        .route(Route::ClusterCopy.as_str(), delete(super::copies::purge))
         .layer(Extension(cluster))
+        .layer(Extension(resources))
 }
 
 /// The wire form of a registered node.
@@ -273,7 +282,7 @@ fn state_name(state: GraphState) -> &'static str {
 }
 
 /// A 200 answer with `body`, never cached: it describes the cluster now.
-fn fresh(body: impl Serialize) -> Response {
+pub(super) fn fresh(body: impl Serialize) -> Response {
     let mut response = Json(body).into_response();
     response
         .headers_mut()
@@ -283,7 +292,7 @@ fn fresh(body: impl Serialize) -> Response {
 
 /// 503 `cluster_unavailable`: the catalog could not be read; nothing was
 /// changed.
-fn unavailable(error: &ControlPlaneError) -> Response {
+pub(super) fn unavailable(error: &ControlPlaneError) -> Response {
     tracing::warn!(%error, "the cluster catalog cannot be read");
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,

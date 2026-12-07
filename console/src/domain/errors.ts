@@ -10,6 +10,8 @@ import { isKnownErrorCode } from '../api/decode';
 import type { ErrorCode } from '../api/wire';
 
 const EXPLANATIONS: Record<ErrorCode, string> = {
+  adoption_refused:
+    "The adoption of the lost owner's graph was refused; the message says why. Nothing was changed.",
   authority_mismatch:
     'This graph keeps its own durable log (knotrel/wal) and takes no feeder: send writes to the graph directly.',
   backup_corrupt:
