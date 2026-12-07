@@ -42,15 +42,21 @@ pub(crate) fn start(service: &Service, graphs: &Arc<Graphs>) {
         return;
     };
     let (weak, graphs) = (service.downgrade(), Arc::clone(graphs));
-    handle.spawn(async move {
-        while let Some(service) = weak.upgrade() {
-            if service.cluster().is_some_and(ClusterNode::has_valid_lease) {
-                round(&service, &graphs).await;
-            }
-            drop(service);
-            tokio::time::sleep(REQUESTS_EVERY).await;
-        }
-    });
+    handle.spawn(async move { while tick(weak.upgrade(), &graphs).await {} });
+}
+
+/// One round once the node has a valid lease, then the pause before the
+/// next; `false` once the service is gone, which ends the task.
+async fn tick(service: Option<Service>, graphs: &Graphs) -> bool {
+    let Some(service) = service else {
+        return false;
+    };
+    if service.cluster().is_some_and(ClusterNode::has_valid_lease) {
+        round(&service, graphs).await;
+    }
+    drop(service);
+    tokio::time::sleep(REQUESTS_EVERY).await;
+    true
 }
 
 /// Carries out every pending move request naming this node, one after the
@@ -94,18 +100,18 @@ async fn carry_out(
     if migration.is_some_and(|record| !record.value.state.is_terminal()) {
         return;
     }
-    let error = match migrate(service, graphs, graph.as_str()).await {
-        Ok(_) => return finish(cluster, &request).await,
-        // Left for its reconciliation; the next round sees how it ended.
-        Err(MoveError::Unsettled) => return,
-        Err(error) => error,
+    let Err(error) = migrate(service, graphs, graph.as_str()).await else {
+        return finish(cluster, &request).await;
     };
-    // After the commit the move only goes forward: the next round finds the
-    // graph here.
+    // An unsettled move is left for its reconciliation, and a committed one
+    // only goes forward: the next round sees how either ended. Any other
+    // failure left the graph with its owner.
     let here = cluster.entry(graph.clone()).await;
-    if matches!(&here, Ok(Some(entry)) if cluster.owns_entry(&entry.value)) {
-        return;
-    }
+    let committed = matches!(&here, Ok(Some(entry)) if cluster.owns_entry(&entry.value));
+    let failure = (!committed)
+        .then_some(error)
+        .filter(|error| !matches!(error, MoveError::Unsettled));
+    let Some(error) = failure else { return };
     tracing::warn!(%error, graph_id = graph.as_str(), "a requested move failed");
     let failed = cluster
         .plane()

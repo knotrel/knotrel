@@ -2217,7 +2217,9 @@ curl -X POST http://n3.example:8080/v1/cluster/graphs/g_0b9f3c52-7a41-4e8d-9c6f-
 
 The answer, 202, is the recorded request. Room for the graph is reserved on
 the destination from its advertised capacity, so creations placed meanwhile
-do not take it. The destination then moves the graph on its own, within
+do not take it. The reservation counts one graph, not memory: the cluster
+catalog does not know a graph's size, so the destination checks its memory
+budget when it takes the graph over. The destination then moves the graph on its own, within
 about a second: it copies the graph while the owner keeps serving it, pauses
 the graph's writes for at most the cutover bound
 (`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`) to take it over, and removes the
@@ -2238,8 +2240,8 @@ A move is refused with 409 `move_refused`, and the message says why, when
 the graph is not `active`, cannot move (`movable` is `false`), is on the
 destination already, or has a move under way or requested; or when the
 destination is not registered, advertises no capacity this node can read, or
-has no room left. The destination checks its memory budget when it takes the
-graph over; a graph that does not fit there fails the move. A body that is
+has no room left. A graph that does not fit the destination's memory budget
+fails the move. A body that is
 not `{"destination": "<node>"}` answers 422 `invalid_request`. When the
 cluster catalog cannot be reached the answer is 503 `cluster_unavailable`
 and nothing was recorded; when the answer was lost it is 503 `unavailable`,

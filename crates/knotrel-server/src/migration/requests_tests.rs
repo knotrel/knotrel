@@ -176,7 +176,8 @@ async fn the_destination_carries_requests_out_on_its_own() {
     }
     assert_eq!(state(&n0, &id).await, None);
     assert_eq!(owner(&n0, &id).await, "n1");
-    drop(n1);
+    // The task ends once the service is gone.
+    assert!(!tick(None, &graphs(&n1)).await);
 }
 
 #[test]
