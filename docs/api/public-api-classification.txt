@@ -2386,6 +2386,30 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::Upda
 experimental knotrel_runtime::UpdateError::Invalid::0
 
 # knotrel-server
+experimental knotrel_server::AntiAffinity
+experimental impl core::clone::Clone for knotrel_server::AntiAffinity
+internal     impl core::clone::TrivialClone for knotrel_server::AntiAffinity
+experimental impl core::cmp::Eq for knotrel_server::AntiAffinity
+experimental impl core::cmp::PartialEq for knotrel_server::AntiAffinity
+experimental impl core::default::Default for knotrel_server::AntiAffinity
+experimental impl core::fmt::Debug for knotrel_server::AntiAffinity
+experimental impl core::marker::Copy for knotrel_server::AntiAffinity
+internal     impl core::marker::Freeze for knotrel_server::AntiAffinity
+experimental impl core::marker::Send for knotrel_server::AntiAffinity
+internal     impl core::marker::StructuralPartialEq for knotrel_server::AntiAffinity
+experimental impl core::marker::Sync for knotrel_server::AntiAffinity
+experimental impl core::marker::Unpin for knotrel_server::AntiAffinity
+internal     impl core::marker::UnsafeUnpin for knotrel_server::AntiAffinity
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::AntiAffinity
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::AntiAffinity
+experimental knotrel_server::AntiAffinity::None
+experimental knotrel_server::AntiAffinity::Tenant
+experimental knotrel_server::AntiAffinity::as_str
+experimental knotrel_server::AntiAffinity::parse
+experimental knotrel_server::ClusterSettings::anti_affinity
+experimental knotrel_server::ClusterSettings::tenant_max_graphs
+experimental knotrel_server::ClusterSettings::with_anti_affinity
+experimental knotrel_server::ClusterSettings::with_tenant_max_graphs
 experimental knotrel_server::ClusterSettings
 experimental impl core::clone::Clone for knotrel_server::ClusterSettings
 experimental impl core::cmp::Eq for knotrel_server::ClusterSettings

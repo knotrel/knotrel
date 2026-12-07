@@ -242,6 +242,10 @@ struct Inner {
     internal_url: String,
     link: ControlPlaneLink,
     cutover: Duration,
+    /// `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS`, checked by each creation.
+    tenant_max_graphs: Option<u64>,
+    /// `KNOTREL_CLUSTER_ANTI_AFFINITY`, applied by each placement.
+    anti_affinity: crate::AntiAffinity,
     runtime: Runtime<GraphState>,
     /// The lease and claims, shared with the runtime's fencing. Kept apart
     /// from the node so the runtime never holds the node (and through it
@@ -334,6 +338,8 @@ impl ClusterNode {
                 internal_url: internal_url(settings),
                 link,
                 cutover: settings.cutover_timeout(),
+                tenant_max_graphs: settings.tenant_max_graphs(),
+                anti_affinity: settings.anti_affinity(),
                 runtime,
                 state: Arc::new(Ownerships {
                     lease: Mutex::new(LeaseState::None),
@@ -1647,6 +1653,7 @@ mod node_tests {
         test: &'a str,
         timing: Option<LeaseTiming>,
         configure: fn(ServerConfig) -> ServerConfig,
+        settings: fn(ClusterSettings) -> ClusterSettings,
     }
 
     fn build<'a>(name: &'a str, test: &'a str) -> Build<'a> {
@@ -1655,6 +1662,7 @@ mod node_tests {
             test,
             timing: None,
             configure: |config| config,
+            settings: |settings| settings,
         }
     }
 
@@ -1685,6 +1693,7 @@ mod node_tests {
             if let Some(timing) = self.timing {
                 settings = settings.with_lease_timing_for_test(timing);
             }
+            let settings = (self.settings)(settings);
             let config = (self.configure)(ServerConfig::default())
                 .with_storage_format_upgrade(true)
                 .with_data_dir(&dir)

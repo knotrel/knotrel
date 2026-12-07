@@ -473,8 +473,10 @@ export interface paths {
      *       first), lost on restart.
      *
      *     In cluster mode (experimental, new in 1.5) the receiving node keeps a persisted graph when
-     *     it has room, else places it on the node that advertises the most room; other graphs stay on
-     *     the receiving node. The 201 follows the owner's confirmation; from another node its body is
+     *     it has room, else places it on the node that advertises the most room (with
+     *     `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant`, on the node with room holding the fewest of the
+     *     tenant's graphs); other graphs stay on the receiving node. 409 `graph_quota_exceeded` also
+     *     when the tenant reaches `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` in the whole cluster. The 201 follows the owner's confirmation; from another node its body is
      *     the catalog resource (as `GET /v1/graphs/{graph_id}` there). 503 `unavailable` when the owner
      *     cannot take the graph, or does not confirm within the request timeout (the outcome is then
      *     unknown; a retry with the same key returns the graph). The `Idempotency-Key` window is
@@ -1684,7 +1686,7 @@ export interface components {
      *     | `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
      *     | `graph_load_failed` | 503 | per-graph routes, only with `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR`: loading the unloaded `bounded` graph from its files failed; it stays unloaded, the next request tries again, other graphs are unaffected (experimental, new in 1.4) |
      *     | `graph_not_found` | 404 | graph resources and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
-     *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
+     *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached; in cluster mode also the tenant's `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` (experimental) |
      *     | `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global memory budget; nothing is changed (experimental, new in 1.4) |
      *     | `graph_unavailable` | 409 | per-graph routes: the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
      *     | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
