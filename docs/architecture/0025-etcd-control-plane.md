@@ -63,8 +63,8 @@ access rules let each node write only its own keys. That cannot hold in 1.5:
 
 Decision 3 now requires a dedicated etcd whose client CA signs only Knotrel
 node certificates, and states that any node holding such a certificate can
-write any Knotrel key. Per-node key isolation is deferred to a follow-up
-issue, together with native mTLS
+write any Knotrel key. Per-node key isolation is deferred to
+[#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
 ([#223](https://github.com/knotrel/knotrel/issues/223)).
 
 ## Alternatives considered

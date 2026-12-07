@@ -66,8 +66,8 @@ tokens. etcd cannot enforce that with Knotrel 1.5 (see the
 [amendment of ADR 0025](0025-etcd-control-plane.md#amendment-of-2026-12-07)).
 Condition 4 now requires a dedicated etcd whose client CA signs only Knotrel
 node certificates, and states that any node holding such a certificate can
-write any Knotrel key. Per-node key isolation is deferred to a follow-up
-issue, together with native mTLS
+write any Knotrel key. Per-node key isolation is deferred to
+[#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
 ([#223](https://github.com/knotrel/knotrel/issues/223)).
 
 ## Alternatives considered
