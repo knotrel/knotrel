@@ -906,6 +906,13 @@ fn listing_is_per_tenant_and_paged_in_identifier_order() {
             .entries,
         vec![]
     );
+    // The whole catalog spans the tenants, in the same order.
+    let all = ready(n1.cp.all_graphs(None, 3)).unwrap();
+    assert_eq!(ids(&all), ["g_a", "g_aa", "g_b"]);
+    let rest = ready(n1.cp.all_graphs(all.next_after, 3)).unwrap();
+    assert_eq!(ids(&rest), ["g_c", "g_d"]);
+    assert_eq!(rest.next_after, None);
+    assert_eq!(ready(n1.cp.all_graphs(None, 0)).unwrap().entries.len(), 1);
 }
 
 // ----- Claims -------------------------------------------------------------------

@@ -1380,6 +1380,86 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/cluster/nodes': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List the cluster's registered nodes
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4. Any node answers from the cluster
+     *     catalog.
+     *
+     *     Lists the nodes registered now, in identifier order, with the capacity each advertises
+     *     for placement. A node whose lease ran out (stopped, crashed or cut off from the control
+     *     plane) is not listed until it joins again.
+     */
+    get: operations['list_cluster_nodes'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/cluster/graphs': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * List every tenant's graphs with their owners
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4. Any node answers from the cluster
+     *     catalog.
+     *
+     *     One page of the cluster catalog: every tenant's created graphs, graphs being created or
+     *     deleted included, in identifier order, with their owner and ownership epoch. The default
+     *     graph of each node is not in the catalog. Records (`name`, `metadata`...) are not shown.
+     */
+    get: operations['list_cluster_graphs'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/cluster/graphs/{graph_id}': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    /**
+     * Read one graph's ownership, claim and planned move
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4. Any node answers from the cluster
+     *     catalog, whatever the graph's tenant.
+     *
+     *     The graph's catalog entry, as in the listing, with its ownership claim and its planned
+     *     move, if any. The values are read one after another, not at one instant.
+     */
+    get: operations['get_cluster_graph'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1486,6 +1566,71 @@ export interface components {
       metadata?: {
         [key: string]: string | null;
       } | null;
+    };
+    ClusterNodeList: {
+      nodes: components['schemas']['ClusterNode'][];
+    };
+    ClusterNode: {
+      /** @description The node identifier (`KNOTREL_CLUSTER_NODE_ID`). */
+      node: string;
+      /** @description The client URL the node's operator configured (`KNOTREL_CLUSTER_ADVERTISE_URL`). */
+      url: string;
+      /** @description The capacity the node advertises for placement, or `null` when it advertises none this node can read (a node of another release, or one still joining). */
+      capacity: components['schemas']['ClusterCapacity'] | null;
+    };
+    ClusterCapacity: {
+      /** @description Persisted graphs on the node. */
+      graphs: number;
+      /** @description The node's `KNOTREL_MAX_GRAPHS`. */
+      max_graphs: number;
+      /** @description The node's `KNOTREL_MEMORY_BUDGET` in bytes, or `null` without one. */
+      memory_budget: number | null;
+      /** @description Accounted bytes, reservations included, rounded up to a mebibyte; 0 without a memory budget. */
+      memory_used: number;
+    };
+    ClusterGraphList: {
+      graphs: components['schemas']['ClusterGraph'][];
+      /** @description Cursor of the next page, or `null` when this page is the last. */
+      next_after: components['schemas']['GraphId'] | null;
+    };
+    ClusterGraph: {
+      id: components['schemas']['GraphId'];
+      /** @description The owning tenant, or `null` for the local tenant of a server without authentication. */
+      tenant: string | null;
+      /** @description The node that owns the graph, or is about to claim it. */
+      owner: string;
+      /** @description Whether the owner is registered now. A graph whose owner is not is unavailable until the owner returns, or until the operator adopts or deletes it. */
+      owner_registered: boolean;
+      /** @description The ownership epoch, as a decimal string: it grows with every claim, and is `0` before the first. */
+      epoch: string;
+      /**
+       * @description `loading` until the owner confirms the creation, `active` afterwards, `deleting` once a deletion is marked.
+       * @enum {string}
+       */
+      state: 'loading' | 'active' | 'deleting';
+      /** @description Whether the graph can move to another node: `durable` graphs and `source_managed` graphs with persistence `snapshot`. */
+      movable: boolean;
+    };
+    ClusterGraphDetail: components['schemas']['ClusterGraph'] & {
+      /** @description The live ownership claim, or `null` when no node holds one (the owner is lost or restarting, has not claimed the graph yet, or released it during a move). */
+      claim: components['schemas']['ClusterClaim'] | null;
+      /** @description The graph's planned move, or `null` when none is recorded. */
+      move: components['schemas']['ClusterMove'] | null;
+    };
+    ClusterClaim: {
+      node: string;
+      epoch: string;
+    };
+    ClusterMove: {
+      source: string;
+      destination: string;
+      /** @description The ownership epoch the move started at. */
+      epoch: string;
+      /**
+       * @description `copying` while the destination copies the graph, `cutover` while the source's writes are stopped, then `committed` (the destination owns the graph) or `aborted` (the source keeps it).
+       * @enum {string}
+       */
+      state: 'copying' | 'cutover' | 'committed' | 'aborted';
     };
     GraphList: {
       graphs: components['schemas']['GraphResource'][];
@@ -1751,6 +1896,8 @@ export interface components {
      *       lease, is not registered, or the control plane cannot be reached); nothing was applied.
      *     - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
      *       outcome is unknown, so retry with the same `Idempotency-Key`.
+     *     - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
+     *       read the cluster catalog; nothing was changed.
      * @enum {string}
      */
     ErrorCode:
@@ -1766,6 +1913,7 @@ export interface components {
       | 'barrier_not_reached'
       | 'barrier_position_mismatch'
       | 'busy'
+      | 'cluster_unavailable'
       | 'commit_unconfirmed'
       | 'conflicting_duplicate'
       | 'desynchronized'
@@ -2556,6 +2704,22 @@ export interface components {
     };
   };
   responses: {
+    /** @description This node cannot read the cluster catalog now (`cluster_unavailable`): the control plane is unreachable or answered an error. Nothing was changed; retry later, on this or another node. Also draining (`shutting_down`) or `request_timeout`. */
+    ClusterUnavailable: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "cluster_unavailable",
+         *       "message": "this node cannot read the cluster catalog now"
+         *     }
+         */
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
     /** @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`): another node owns the graph (`graph_not_owned`), and nothing was applied by this attempt. Send the same request to `owner.url`. Given only after authentication, the role check and the lookup in the tenant's scope; a graph outside the scope answers 404 `graph_not_found`. Never given without cluster mode, and never for the default graph. */
     GraphNotOwned: {
       headers: {
@@ -5913,6 +6077,144 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+    };
+  };
+  list_cluster_nodes: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The registered nodes */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "nodes": [
+           *         {
+           *           "node": "n1",
+           *           "url": "https://n1.example:8080",
+           *           "capacity": {
+           *             "graphs": 3,
+           *             "max_graphs": 16,
+           *             "memory_budget": null,
+           *             "memory_used": 0
+           *           }
+           *         }
+           *       ]
+           *     }
+           */
+          'application/json': components['schemas']['ClusterNodeList'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      429: components['responses']['RateLimited'];
+      503: components['responses']['ClusterUnavailable'];
+    };
+  };
+  list_cluster_graphs: {
+    parameters: {
+      query?: {
+        /** @description Page size, 1 to 1000 (default 100). */
+        limit?: number;
+        /** @description The `next_after` of the previous page. */
+        after?: components['schemas']['GraphId'];
+      };
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description One page of the cluster catalog */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ClusterGraphList'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description `invalid_request`: an unknown or repeated query parameter, or `limit` outside 1-1000; `invalid_cursor`: a malformed `after`. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      503: components['responses']['ClusterUnavailable'];
+    };
+  };
+  get_cluster_graph: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The graph's ownership */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "id": "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90",
+           *       "tenant": "acme",
+           *       "owner": "n1",
+           *       "owner_registered": true,
+           *       "epoch": "3",
+           *       "state": "active",
+           *       "movable": true,
+           *       "claim": {
+           *         "node": "n1",
+           *         "epoch": "3"
+           *       },
+           *       "move": {
+           *         "source": "n1",
+           *         "destination": "n2",
+           *         "epoch": "3",
+           *         "state": "copying"
+           *       }
+           *     }
+           */
+          'application/json': components['schemas']['ClusterGraphDetail'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description The cluster catalog has no such graph, or the identifier is malformed (`graph_not_found`). */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      503: components['responses']['ClusterUnavailable'];
     };
   };
 }

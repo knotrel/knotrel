@@ -27,6 +27,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   barrier_not_reached: 'The feeder barrier was ahead of the applied stream.',
   barrier_position_mismatch: 'The feeder barrier source position did not match.',
   busy: 'The server admission queue was full. The request was not admitted; retry later.',
+  cluster_unavailable:
+    'This node cannot read the cluster catalog right now. Nothing was changed; retry later, on this or another node.',
   commit_unconfirmed:
     'The cluster node lost ownership of the graph while committing: the change may or may not be applied. For a durable graph, retry with the same idempotency key.',
   conflicting_duplicate: 'A redelivered feeder event conflicted with history.',

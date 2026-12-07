@@ -454,13 +454,19 @@ impl State {
         Ok(entry.ttl)
     }
 
-    fn list_graphs(&self, tenant: &TenantId, after: Option<&GraphId>, limit: usize) -> GraphPage {
+    /// One page of the entries of `tenant`, or of every tenant.
+    fn list_graphs(
+        &self,
+        tenant: Option<&TenantId>,
+        after: Option<&GraphId>,
+        limit: usize,
+    ) -> GraphPage {
         let limit = limit.clamp(1, 1000);
         let mut entries: Vec<Versioned<CatalogEntry>> = self
             .graphs
             .iter()
             .filter(|(graph, _)| after.is_none_or(|after| *graph > after))
-            .filter(|(_, entry)| entry.value.tenant == *tenant)
+            .filter(|(_, entry)| tenant.is_none_or(|tenant| entry.value.tenant == *tenant))
             .take(limit + 1)
             .map(|(_, entry)| entry.clone())
             .collect();
@@ -706,7 +712,15 @@ impl ControlPlane for MemoryClient {
         after: Option<GraphId>,
         limit: usize,
     ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
-        self.run(move |state, _| Ok(state.list_graphs(&tenant, after.as_ref(), limit)))
+        self.run(move |state, _| Ok(state.list_graphs(Some(&tenant), after.as_ref(), limit)))
+    }
+
+    fn all_graphs(
+        &self,
+        after: Option<GraphId>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
+        self.run(move |state, _| Ok(state.list_graphs(None, after.as_ref(), limit)))
     }
 
     fn reservations(

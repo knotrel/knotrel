@@ -306,7 +306,8 @@ impl core::marker::Unpin for knotrel_server::auth::Action
 impl core::marker::UnsafeUnpin for knotrel_server::auth::Action
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Action
 impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Action
-pub const knotrel_server::auth::Action::ALL: [Self; 10]
+pub const knotrel_server::auth::Action::ALL: [Self; 11]
+pub knotrel_server::auth::Action::ClusterAdmin
 pub knotrel_server::auth::Action::FeederControl
 pub knotrel_server::auth::Action::FeederData
 pub knotrel_server::auth::Action::GraphAdmin
@@ -540,6 +541,7 @@ impl core::marker::Unpin for knotrel_server::auth::Resource
 impl core::marker::UnsafeUnpin for knotrel_server::auth::Resource
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Resource
 impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Resource
+pub knotrel_server::auth::Resource::Cluster
 pub knotrel_server::auth::Resource::Graph { id, tenant }
 pub knotrel_server::auth::Resource::Graph::id: alloc::string::String
 pub knotrel_server::auth::Resource::Graph::tenant: core::option::Option<knotrel_server::auth::TenantId>

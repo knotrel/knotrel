@@ -192,6 +192,7 @@ experimental knotrel_cluster::ControlPlane
 experimental knotrel_cluster::ControlPlane::abort_migration
 experimental knotrel_cluster::ControlPlane::activate_graph
 experimental knotrel_cluster::ControlPlane::adopt
+experimental knotrel_cluster::ControlPlane::all_graphs
 experimental knotrel_cluster::ControlPlane::begin_migration
 experimental knotrel_cluster::ControlPlane::claim
 experimental knotrel_cluster::ControlPlane::claim_of
@@ -2722,6 +2723,7 @@ experimental knotrel_server::auth::Action::Mutate
 experimental knotrel_server::auth::Action::Probe
 experimental knotrel_server::auth::Action::Read
 experimental knotrel_server::auth::Action::TenantAdmin
+experimental knotrel_server::auth::Action::ClusterAdmin
 experimental knotrel_server::auth::Action::as_str
 experimental knotrel_server::auth::Action::parse
 experimental knotrel_server::auth::AuditLevel
@@ -2949,6 +2951,7 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth:
 experimental knotrel_server::auth::Resource::Graph
 experimental knotrel_server::auth::Resource::Graph::id
 experimental knotrel_server::auth::Resource::Graph::tenant
+experimental knotrel_server::auth::Resource::Cluster
 experimental knotrel_server::auth::Resource::Server
 experimental knotrel_server::auth::Resource::graph
 experimental knotrel_server::auth::Resource::Tenant::tenant

@@ -1122,6 +1122,7 @@ the `default` graph belongs to no tenant.
 | `inspect` | also `GET /v1/graphs/{graph_id}/nodes`, `/nodes/{node}`, `/nodes/{node}/edges`, `/edges` (new in 1.4) |
 | `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`; `POST /v1/snapshots` (new in 1.3); `POST /v1/graphs/{graph_id}/snapshots` (new in 1.4) |
 | `tenant-admin` | the `tenant` parameter of the graph resource and per-graph routes (acting on another tenant), together with the operation's own role |
+| `cluster-admin` | in cluster mode, the [cluster administration routes](#cluster-administration-cluster-mode-experimental) under `/v1/cluster/`, which see every node and every tenant's graphs (experimental, new in 1.5) |
 
 Probes and metrics need an identity too. A mutation needs both `read` and
 `mutate`.
@@ -1207,7 +1208,7 @@ requires `KNOTREL_AUTH=gateway-identity`.
 | Level | Recorded |
 | --- | --- |
 | `off` (default) | nothing |
-| `changes` | every request whose action is `mutate`, `feeder-control`, `feeder-data`, `import`, `graph-admin` or `tenant-admin`, **allowed or refused**; every other refusal (401, 403, 429), probes included; every failed request (4xx, 5xx or dropped) whose method is not `GET`, `HEAD` or `OPTIONS`, such as another tenant's mutation on a per-graph route, answered 404 before the mutation is parsed |
+| `changes` | every request whose action is `mutate`, `feeder-control`, `feeder-data`, `import`, `graph-admin`, `tenant-admin` or `cluster-admin`, **allowed or refused**; every other refusal (401, 403, 429), probes included; every failed request (4xx, 5xx or dropped) whose method is not `GET`, `HEAD` or `OPTIONS`, such as another tenant's mutation on a per-graph route, answered 404 before the mutation is parsed |
 | `all` | as `changes`, plus allowed `read` and `inspect` requests |
 
 Successful probes and metrics scrapes are never recorded.
@@ -1996,8 +1997,11 @@ catalog by any node, and the owner-only routes with the answers
 `graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`,
 the planned moves of graphs between nodes with the bounded write cutover
 (`graph_moving`) and the [internal listener](#internal-listener-cluster-mode-experimental)
-that carries their data, a cluster-wide tenant quota and anti-affinity.
-Planned: a route or command to start a move.
+that carries their data, a cluster-wide tenant quota and anti-affinity,
+and the [administration routes](#cluster-administration-cluster-mode-experimental)
+that show the nodes and the ownership of every graph.
+Planned: administration routes to start a move, drain a node and adopt the
+graphs of a lost node.
 Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
 
@@ -2143,8 +2147,62 @@ the internal listener is never shown:
 
 Without cluster mode the `cluster` object is absent.
 
-Administration routes (drain, move, node status, placement) will live under
-`/v1/cluster/` with a new role, `cluster-admin`.
+### Cluster administration (cluster mode, Experimental)
+
+The routes under `/v1/cluster/` show the cluster as the cluster catalog
+records it. They exist only in cluster mode: without it these paths are
+unknown (404), as in 1.4. Any node answers them, for every node and every
+tenant. With authentication they need the `cluster-admin` role, and they are
+recorded by the `changes` audit level. Without authentication, like every
+other route, they are open to whoever reaches the client listener.
+
+| Route | Answer |
+| --- | --- |
+| `GET /v1/cluster/nodes` | The registered nodes, in identifier order, with the capacity each advertises for placement |
+| `GET /v1/cluster/graphs` | One page of every tenant's graphs, in identifier order, with their owner; `limit` (1 to 1000, default 100) and `after` (the previous page's `next_after`) |
+| `GET /v1/cluster/graphs/{graph_id}` | One graph, with its ownership claim and its planned move |
+
+A node is listed while its lease is alive. A node that stopped, crashed or
+lost contact with the cluster catalog drops out of the list until it joins
+again:
+
+```json
+{"nodes":[{"node":"n1","url":"https://n1.example:8080",
+  "capacity":{"graphs":3,"max_graphs":16,"memory_budget":null,"memory_used":0}}]}
+```
+
+`capacity` counts the node's persisted graphs against its
+`KNOTREL_MAX_GRAPHS` and, with `KNOTREL_MEMORY_BUDGET`, its accounted memory
+in bytes, rounded up to a mebibyte. It is `null` for a node that advertises
+nothing this release can read.
+
+The graph listing includes graphs still being created (`loading`) and graphs
+being deleted (`deleting`); it shows no record fields such as `name` or
+`metadata`. One graph adds its claim and its move:
+
+```json
+{"id":"g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90","tenant":"acme",
+ "owner":"n1","owner_registered":true,"epoch":"3","state":"active",
+ "movable":true,"claim":{"node":"n1","epoch":"3"},
+ "move":{"source":"n1","destination":"n2","epoch":"3","state":"copying"}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `tenant` | The owning tenant; `null` for the local tenant of a server without authentication |
+| `owner` | The node that owns the graph, or is about to claim it |
+| `owner_registered` | Whether the owner is listed by `GET /v1/cluster/nodes`. When it is not, the graph is unavailable until the owner returns, or until it is adopted by another node or deleted |
+| `epoch` | The ownership epoch, a decimal string: it grows with every claim, and is `"0"` before the first |
+| `state` | `loading` until the owner confirms the creation, `active` afterwards, `deleting` once a deletion is marked |
+| `movable` | Whether the graph can move: `durable` graphs, and `source_managed` graphs with persistence `snapshot` |
+| `claim` | The live claim, or `null` when no node holds one: the owner is lost or restarting, has not claimed the graph yet, or released it in a move |
+| `move` | The graph's planned move, or `null`: `copying` while the destination copies, `cutover` while the source's writes are stopped, then `committed` (the destination owns the graph) or `aborted` (the source keeps it) |
+
+The values of one graph are read one after another, so during a move they
+may disagree for a moment. Every answer has `Cache-Control: no-store`. When
+the cluster catalog cannot be read, the answer is 503
+`cluster_unavailable`. An unknown or malformed graph identifier answers 404
+`graph_not_found`, and a malformed `after` 422 `invalid_cursor`.
 
 ### Internal listener (cluster mode, Experimental)
 
