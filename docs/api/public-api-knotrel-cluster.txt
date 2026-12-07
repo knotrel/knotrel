@@ -179,6 +179,7 @@ pub fn knotrel_cluster::ControlPlane::begin_migration(&self, request: knotrel_cl
 pub fn knotrel_cluster::ControlPlane::claim(&self, request: knotrel_cluster::ClaimRequest) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::Claim>>>
 pub fn knotrel_cluster::ControlPlane::claim_of(&self, graph: knotrel_cluster::GraphId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<core::option::Option<knotrel_cluster::Versioned<knotrel_cluster::Claim>>>>
 pub fn knotrel_cluster::ControlPlane::clear_migration(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
+pub fn knotrel_cluster::ControlPlane::cluster_id(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::EtcdClusterId>>
 pub fn knotrel_cluster::ControlPlane::commit_migration(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>>>
 pub fn knotrel_cluster::ControlPlane::create_graph(&self, request: knotrel_cluster::NewGraph) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::CreateOutcome>>
 pub fn knotrel_cluster::ControlPlane::current_revision(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Revision>>
@@ -420,6 +421,25 @@ pub const knotrel_cluster::Epoch::ZERO: Self
 pub const fn knotrel_cluster::Epoch::get(self) -> u64
 pub const fn knotrel_cluster::Epoch::new(value: u64) -> Self
 pub const fn knotrel_cluster::Epoch::next(self) -> core::option::Option<Self>
+pub struct knotrel_cluster::EtcdClusterId(_);
+impl core::clone::Clone for knotrel_cluster::EtcdClusterId
+impl core::clone::TrivialClone for knotrel_cluster::EtcdClusterId
+impl core::cmp::Eq for knotrel_cluster::EtcdClusterId
+impl core::cmp::PartialEq for knotrel_cluster::EtcdClusterId
+impl core::fmt::Debug for knotrel_cluster::EtcdClusterId
+impl core::fmt::Display for knotrel_cluster::EtcdClusterId
+impl core::hash::Hash for knotrel_cluster::EtcdClusterId
+impl core::marker::Copy for knotrel_cluster::EtcdClusterId
+impl core::marker::Freeze for knotrel_cluster::EtcdClusterId
+impl core::marker::Send for knotrel_cluster::EtcdClusterId
+impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdClusterId
+impl core::marker::Sync for knotrel_cluster::EtcdClusterId
+impl core::marker::Unpin for knotrel_cluster::EtcdClusterId
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdClusterId
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdClusterId
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdClusterId
+pub const fn knotrel_cluster::EtcdClusterId::get(self) -> u64
+pub const fn knotrel_cluster::EtcdClusterId::new(value: u64) -> core::option::Option<Self>
 pub struct knotrel_cluster::EtcdConfig
 impl core::clone::Clone for knotrel_cluster::EtcdConfig
 impl core::cmp::Eq for knotrel_cluster::EtcdConfig

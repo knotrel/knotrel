@@ -21,9 +21,10 @@
 //! No release writes a newer version of a format into an existing directory
 //! without an explicit opt-in ([`crate::upgrade::prepare_data_dir`]). 1.4
 //! wrote no newer version of any format 1.3 wrote. 1.5 writes the versions
-//! 1.4 wrote, except in cluster mode, which records ownership stamps in
-//! catalog version 2 ([`crate::catalog::CLUSTER_CATALOG_FORMAT_VERSION`])
-//! after the operator's opt-in upgrade. A 1.4 release cannot open a
+//! 1.4 wrote, except in cluster mode, which records ownership stamps and
+//! the etcd cluster ID in catalog version 2
+//! ([`crate::catalog::CLUSTER_CATALOG_FORMAT_VERSION`]) after the
+//! operator's opt-in upgrade. A 1.4 release cannot open a
 //! directory whose catalog is in version 2.
 //!
 //! ```

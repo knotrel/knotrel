@@ -1,7 +1,8 @@
 //! Adoption of a restarted node's graphs (ADR 0026 decision 5, ADR 0031):
 //! the node serves its graphs again without operator action, quarantines
-//! for good a copy the catalog gave away, deletes what the cluster deleted
-//! meanwhile, and leaves another node's copy to the operator.
+//! for good a copy the catalog gave away or no longer lists, deletes only
+//! what the catalog marks for deletion, leaves another node's copy to the
+//! operator, and never joins another etcd cluster.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -193,16 +194,17 @@ async fn a_copy_the_catalog_gave_away_is_quarantined_for_good() {
 }
 
 #[tokio::test]
-async fn a_graph_deleted_while_its_owner_was_down_is_removed() {
+async fn only_a_deletion_record_deletes_a_local_copy() {
     let plane = MemoryControlPlane::new();
     let mut n1 = Process::start(&plane, "n1", Build::default).await;
     let n2 = node(&plane, "n2").await;
-    let removed = create(n1.node(), json!({"mode": "durable"})).await;
+    let unlisted = create(n1.node(), json!({"mode": "durable"})).await;
     let marked = create(n1.node(), json!({"mode": "durable"})).await;
     n1.crash().await;
-    // Without a claim, another node removes the entry at once.
+    // Without a claim, another node removes the entry at once: nothing is
+    // left in the catalog to tell n1 why the entry is gone.
     assert_eq!(
-        status_of(&n2, "DELETE", &format!("/v1/graphs/{removed}")).await,
+        status_of(&n2, "DELETE", &format!("/v1/graphs/{unlisted}")).await,
         StatusCode::NO_CONTENT
     );
     // A deletion marked for n1 to complete.
@@ -215,13 +217,148 @@ async fn a_graph_deleted_while_its_owner_was_down_is_removed() {
     let node = n1.node();
     recover(node).await;
     assert!(entry(node, &marked).await.is_none());
-    for id in [&removed, &marked] {
-        eventually(async || recorded(node, id).is_none() && !graph_dir(node, id).exists()).await;
+    eventually(async || recorded(node, &marked).is_none() && !graph_dir(node, &marked).exists())
+        .await;
+    // The unlisted copy is quarantined, files kept, and not served.
+    assert_eq!(
+        recorded(node, &unlisted).unwrap().0,
+        GraphLifecycle::Quarantined
+    );
+    assert!(graph_dir(node, &unlisted).exists());
+    let quarantined = node.service.runtime().quarantined();
+    assert!(
+        quarantined
+            .iter()
+            .any(|(_, graph)| graph.as_str() == unlisted)
+    );
+    for id in [&unlisted, &marked] {
         assert_eq!(
             status_of(node, "GET", &format!("/v1/graphs/{id}")).await,
             StatusCode::NOT_FOUND
         );
     }
+    // A later start keeps it, and never loads it.
+    n1.crash().await;
+    n1.restart().await;
+    let node = n1.node();
+    recover(node).await;
+    assert!(graph_dir(node, &unlisted).exists());
+    let tenant = knotrel_runtime::TenantId::local_default();
+    assert!(
+        node.service
+            .runtime()
+            .get(&tenant, &local(&unlisted))
+            .is_err()
+    );
+}
+
+/// Builds node `name` on `plane` with the data directory `dir`, in a
+/// runtime of its own that is dropped afterwards, as a process that stops:
+/// the outcome of the startup check, and whether the node joined.
+fn start_on(
+    plane: &MemoryControlPlane,
+    name: &'static str,
+    dir: &Arc<TempDir>,
+) -> (Result<(), crate::ConfigError>, bool) {
+    let (plane, dir) = (plane.clone(), Arc::clone(dir));
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let (config, _) = config_with(&plane, name, "127.0.0.1:0", &dir, Build::default());
+            let checked = config.verify_etcd_cluster().await;
+            let service = crate::service::Service::with_config(
+                crate::empty_graph(&config),
+                config.max_pending_jobs(),
+                crate::Lifecycle::ready(),
+                &config,
+            );
+            let joined = service.cluster().unwrap().join().await.is_ok();
+            (checked, joined)
+        })
+    })
+    .join()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_node_never_joins_another_etcd_cluster() {
+    let first = MemoryControlPlane::new();
+    let mut n1 = Process::start(&first, "n1", Build::default).await;
+    let id = create(n1.node(), json!({"mode": "durable"})).await;
+    link(n1.node(), &id, 0).await;
+    // The first join recorded the etcd cluster in the data directory.
+    let pinned = first.connect().cluster_id().await.unwrap();
+    let catalog = n1.node().config.persistence().unwrap().catalog().snapshot();
+    assert_eq!(catalog.etcd_cluster_id(), Some(pinned.get()));
+    let dir = n1.dir();
+    n1.crash().await;
+
+    // A fresh etcd (a wrong endpoint, or a rebuilt etcd): the startup
+    // check refuses it, and so does every join.
+    let fresh = MemoryControlPlane::new();
+    let other = fresh.connect().cluster_id().await.unwrap();
+    let (checked, joined) = start_on(&fresh, "n1", &dir);
+    let error = checked.unwrap_err().to_string();
+    assert!(error.contains("KNOTREL_CLUSTER_ETCD_ENDPOINTS"), "{error}");
+    assert!(error.contains(&pinned.to_string()), "{error}");
+    assert!(error.contains(&other.to_string()), "{error}");
+    assert!(!joined);
+    // Nothing reached the fresh etcd, and nothing changed locally.
+    assert!(fresh.connect().nodes().await.unwrap().is_empty());
+    assert!(
+        fresh
+            .connect()
+            .claim_of(graph(&id))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Back on its own etcd, the node serves its graph again.
+    n1.restart().await;
+    let node = n1.node();
+    recover(node).await;
+    assert_eq!(recorded(node, &id).unwrap().0, GraphLifecycle::Active);
+    assert!(connected(node, &id).await);
+}
+
+#[tokio::test]
+async fn the_startup_check_records_the_cluster_or_waits_for_it() {
+    // Outside cluster mode there is nothing to check.
+    crate::ServerConfig::default()
+        .verify_etcd_cluster()
+        .await
+        .unwrap();
+    let plane = MemoryControlPlane::new();
+    let dir = Arc::new(TempDir::new("pin"));
+    // An etcd that cannot be reached is checked again before joining.
+    let cut = plane.connect();
+    cut.set_reachable(false);
+    let build = Build {
+        plane: Some(Arc::new(cut) as Arc<dyn ControlPlane>),
+        ..Build::default()
+    };
+    let (config, _) = config_with(&plane, "n1", "127.0.0.1:0", &dir, build);
+    config.verify_etcd_cluster().await.unwrap();
+    assert_eq!(
+        config
+            .persistence()
+            .unwrap()
+            .catalog()
+            .snapshot()
+            .etcd_cluster_id(),
+        None
+    );
+    drop(config);
+    // The first start that reaches it records it.
+    let (checked, joined) = start_on(&plane, "n1", &dir);
+    checked.unwrap();
+    assert!(joined);
+    let reading = crate::cluster::PinError::Plane(ControlPlaneError::Unavailable("down".into()));
+    assert!(reading.to_string().contains("cannot be read"), "{reading}");
 }
 
 #[tokio::test]
@@ -332,17 +469,8 @@ async fn adoption_retries_until_the_catalog_settles_it() {
         .graph_id
         .clone();
     let graph = graph(&id);
-    // Neither a name that is no local graph ID nor a graph that is not
-    // registered here has a local copy to quarantine or delete.
+    // A name that is no local graph ID has no local copy to quarantine.
     cluster.quarantine_durably(&tenant, "not a graph").await;
-    let graphs = Graphs::new(&n1.config);
-    crate::graphs::delete_unclaimed(
-        &n1.service,
-        &graphs,
-        tenant.clone(),
-        &local("g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90"),
-    )
-    .await;
     // A graph this node holds is adopted already.
     assert_eq!(
         cluster.adopt(&tenant, &graph, &stamp("n1", 1)).await,
@@ -442,4 +570,28 @@ async fn nothing_is_claimed_without_a_durable_record() {
     assert_eq!(recorded(&n1, &id).unwrap().0, GraphLifecycle::Active);
     let quarantined = n1.service.runtime().quarantined();
     assert!(quarantined.iter().any(|(_, graph)| graph.as_str() == id));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_cluster_id_that_cannot_be_recorded_stops_the_node() {
+    use std::os::unix::fs::PermissionsExt;
+    let plane = MemoryControlPlane::new();
+    let dir = Arc::new(TempDir::new("unpinned"));
+    let cut = plane.connect();
+    cut.set_reachable(false);
+    let build = Build {
+        plane: Some(Arc::new(cut) as Arc<dyn ControlPlane>),
+        ..Build::default()
+    };
+    // A data directory that never reached etcd: nothing recorded yet.
+    drop(config_with(&plane, "n1", "127.0.0.1:0", &dir, build));
+    let mode = std::fs::metadata(&dir.0).unwrap().permissions();
+    std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let (checked, joined) = start_on(&plane, "n1", &dir);
+    std::fs::set_permissions(&dir.0, mode).unwrap();
+    let error = checked.unwrap_err().to_string();
+    assert!(error.contains("cannot be recorded"), "{error}");
+    assert!(!joined);
+    assert!(plane.connect().nodes().await.unwrap().is_empty());
 }

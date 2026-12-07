@@ -203,6 +203,7 @@ experimental knotrel_cluster::ControlPlane::clear_migration
 experimental knotrel_cluster::ControlPlane::commit_migration
 experimental knotrel_cluster::ControlPlane::create_graph
 experimental knotrel_cluster::ControlPlane::current_revision
+experimental knotrel_cluster::ControlPlane::cluster_id
 experimental knotrel_cluster::ControlPlane::enter_cutover
 experimental knotrel_cluster::ControlPlane::fail_move
 experimental knotrel_cluster::ControlPlane::grant_lease
@@ -880,6 +881,25 @@ experimental impl core::marker::Unpin for knotrel_cluster::Revision
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Revision
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Revision
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Revision
+experimental knotrel_cluster::EtcdClusterId
+experimental knotrel_cluster::EtcdClusterId::get
+experimental knotrel_cluster::EtcdClusterId::new
+experimental impl core::clone::Clone for knotrel_cluster::EtcdClusterId
+internal     impl core::clone::TrivialClone for knotrel_cluster::EtcdClusterId
+experimental impl core::cmp::Eq for knotrel_cluster::EtcdClusterId
+experimental impl core::cmp::PartialEq for knotrel_cluster::EtcdClusterId
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdClusterId
+experimental impl core::fmt::Display for knotrel_cluster::EtcdClusterId
+experimental impl core::hash::Hash for knotrel_cluster::EtcdClusterId
+experimental impl core::marker::Copy for knotrel_cluster::EtcdClusterId
+internal     impl core::marker::Freeze for knotrel_cluster::EtcdClusterId
+experimental impl core::marker::Send for knotrel_cluster::EtcdClusterId
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdClusterId
+experimental impl core::marker::Sync for knotrel_cluster::EtcdClusterId
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdClusterId
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdClusterId
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdClusterId
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdClusterId
 experimental knotrel_cluster::SourceMove
 experimental knotrel_cluster::SourceMove::deadline
 experimental knotrel_cluster::SourceMove::enter_cutover
@@ -2657,6 +2677,7 @@ experimental knotrel_server::ServerConfig::with_backup_dir
 experimental knotrel_server::ServerConfig::storage_format_upgrade
 experimental knotrel_server::ServerConfig::with_storage_format_upgrade
 experimental knotrel_server::ServerConfig::cluster
+experimental knotrel_server::ServerConfig::verify_etcd_cluster
 experimental knotrel_server::ServerConfig::with_cluster
 experimental knotrel_server::ServerConfig::wal_checkpoint_bytes
 experimental knotrel_server::ServerConfig::with_wal_checkpoint_bytes
@@ -5718,6 +5739,8 @@ internal impl core::marker::UnsafeUnpin for knotrel_storage::catalog::OwnershipS
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::OwnershipStamp
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::OwnershipStamp
 experimental knotrel_runtime::CatalogTxn::publish_ownership
+experimental knotrel_runtime::CatalogTxn::etcd_cluster_id
+experimental knotrel_runtime::CatalogTxn::publish_etcd_cluster_id
 experimental knotrel_runtime::CatalogTxn::publish_quarantine
 experimental knotrel_runtime::CataloguedGraph::ownership
 experimental knotrel_runtime::CataloguedGraph::with_ownership
@@ -5725,6 +5748,8 @@ experimental knotrel_runtime::StartupReport::quarantined
 experimental knotrel_storage::catalog::CLUSTER_CATALOG_FORMAT_VERSION
 experimental knotrel_storage::catalog::Catalog::quarantine
 experimental knotrel_storage::catalog::Catalog::required_version
+experimental knotrel_storage::catalog::Catalog::etcd_cluster_id
+experimental knotrel_storage::catalog::Catalog::set_etcd_cluster_id
 experimental knotrel_storage::catalog::Catalog::set_ownership
 experimental knotrel_storage::catalog::CatalogError::GraphQuarantined
 experimental knotrel_storage::catalog::CatalogError::GraphQuarantined::0

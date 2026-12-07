@@ -12,10 +12,10 @@ use std::sync::Mutex;
 
 use knotrel_cluster::{
     BoxFuture, CatalogEntry, Claim, ClaimRequest, ClusterNodeId, ControlPlane, ControlPlaneError,
-    ControlPlaneResult, CreateOutcome, CutoverPosition, Epoch, GraphId, GraphPage, LeaseGrant,
-    LeaseId, LeaseTtl, MemoryClient, MigrationRecord, MoveRequest, NewGraph, NewMigration,
-    NewMoveRequest, NodeRegistration, Reservation, Revision, TenantId, TransferRequest, Versioned,
-    WatchScope, Watcher,
+    ControlPlaneResult, CreateOutcome, CutoverPosition, Epoch, EtcdClusterId, GraphId, GraphPage,
+    LeaseGrant, LeaseId, LeaseTtl, MemoryClient, MigrationRecord, MoveRequest, NewGraph,
+    NewMigration, NewMoveRequest, NodeRegistration, Reservation, Revision, TenantId,
+    TransferRequest, Versioned, WatchScope, Watcher,
 };
 
 /// One scripted step, for the next call of an operation.
@@ -104,6 +104,7 @@ macro_rules! scripted {
 impl ControlPlane for Scripted {
     scripted! {
         current_revision() -> Revision;
+        cluster_id() -> EtcdClusterId;
         grant_lease(ttl: LeaseTtl) -> LeaseGrant;
         keep_alive(lease: LeaseId) -> LeaseTtl;
         revoke_lease(lease: LeaseId) -> ();
