@@ -128,11 +128,15 @@ pub enum Action {
     /// resources of any tenant (the `tenant` query parameter of the graph
     /// resource routes), still subject to each action's own role.
     TenantAdmin,
+    /// Cluster administration (cluster mode, experimental, new in 1.5): the
+    /// `/v1/cluster/` routes, which see and act on every node and every
+    /// tenant's graphs.
+    ClusterAdmin,
 }
 
 impl Action {
     /// Every action, in declaration order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Probe,
         Self::Metrics,
         Self::Read,
@@ -143,11 +147,13 @@ impl Action {
         Self::Import,
         Self::GraphAdmin,
         Self::TenantAdmin,
+        Self::ClusterAdmin,
     ];
 
     /// The action's name, which is also the role that grants it:
     /// `probe`, `metrics`, `read`, `inspect`, `mutate`, `feeder-control`,
-    /// `feeder-data`, `import`, `graph-admin` or `tenant-admin`.
+    /// `feeder-data`, `import`, `graph-admin`, `tenant-admin` or
+    /// `cluster-admin`.
     ///
     /// ```rust
     /// use knotrel_server::auth::Action;
@@ -168,6 +174,7 @@ impl Action {
             Self::Import => "import",
             Self::GraphAdmin => "graph-admin",
             Self::TenantAdmin => "tenant-admin",
+            Self::ClusterAdmin => "cluster-admin",
         }
     }
 
@@ -380,6 +387,10 @@ pub enum Resource {
         /// subject to roles.
         tenant: Option<TenantId>,
     },
+    /// The cluster as a whole: its nodes and every tenant's graphs (the
+    /// cluster administration routes; cluster mode, experimental, new in
+    /// 1.5).
+    Cluster,
 }
 
 impl Resource {
@@ -1253,6 +1264,9 @@ pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
         Route::FeederEvents => (Action::FeederData, default_graph()),
         Route::FeederImport => (Action::Import, default_graph()),
         Route::Snapshots => (Action::GraphAdmin, default_graph()),
+        Route::ClusterNodes | Route::ClusterGraphs | Route::ClusterGraph => {
+            (Action::ClusterAdmin, Resource::Cluster)
+        }
         Route::Graphs | Route::Graph | Route::Backups | Route::Backup | Route::BackupRestore => {
             return None;
         }
