@@ -54,6 +54,7 @@ macro_rules! scripted {
 
 scripted! {
     current_revision() -> kc::Revision;
+    cluster_id() -> kc::EtcdClusterId;
     grant_lease(ttl: LeaseTtl) -> kc::LeaseGrant;
     keep_alive(lease: LeaseId) -> LeaseTtl;
     revoke_lease(lease: LeaseId) -> ();
@@ -69,6 +70,7 @@ scripted! {
     remove_graph(graph: kc::GraphId, expected: kc::Revision, by: ClusterNodeId) -> ();
     graph(graph: kc::GraphId) -> Option<kc::Versioned<CatalogEntry>>;
     list_graphs(tenant: TenantId, after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
+    all_graphs(after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
     reservations(node: ClusterNodeId) -> Vec<kc::Reservation>;
     claim(request: ClaimRequest) -> kc::Versioned<kc::Claim>;
     adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> kc::Versioned<kc::Claim>;

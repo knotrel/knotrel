@@ -28,9 +28,14 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov
-      # The knotrel-cluster etcd tests (tests/etcd.rs) run against a real
-      # etcd here, so the etcd control plane counts toward coverage.
-      - name: Start etcd for the knotrel-cluster tests
+      # The tests that need a real etcd run against it here, so the etcd
+      # control plane counts toward coverage: knotrel-cluster's
+      # tests/etcd.rs and the cluster fault-injection set of #161
+      # (knotrel-cluster tests/etcd_faults.rs and knotrel-server
+      # migration/etcd_tests.rs, which --all-features builds with
+      # test-support). KNOTREL_TEST_ETCD_REQUIRED makes a missing etcd fail
+      # them instead of skipping them.
+      - name: Start etcd for the etcd tests
         run: bash scripts/start-test-etcd.sh "$RUNNER_TEMP/etcd-tls"
       - name: Generate code coverage
         env:

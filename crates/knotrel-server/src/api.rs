@@ -38,10 +38,13 @@ pub(crate) enum Route {
     Backups,
     Backup,
     BackupRestore,
+    ClusterNodes,
+    ClusterGraphs,
+    ClusterGraph,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 23] = [
+    pub(crate) const ALL: [Self; 26] = [
         Self::Health,
         Self::Ready,
         Self::Metrics,
@@ -65,6 +68,9 @@ impl Route {
         Self::Backups,
         Self::Backup,
         Self::BackupRestore,
+        Self::ClusterNodes,
+        Self::ClusterGraphs,
+        Self::ClusterGraph,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -92,6 +98,9 @@ impl Route {
             Self::Backups => "/v1/backups",
             Self::Backup => "/v1/backups/{backup_id}",
             Self::BackupRestore => "/v1/backups/{backup_id}/restore",
+            Self::ClusterNodes => "/v1/cluster/nodes",
+            Self::ClusterGraphs => "/v1/cluster/graphs",
+            Self::ClusterGraph => "/v1/cluster/graphs/{graph_id}",
         }
     }
 }
@@ -195,6 +204,9 @@ pub(crate) enum ErrorCode {
     BarrierNotReached,
     BarrierPositionMismatch,
     Busy,
+    /// This node cannot read the cluster catalog (cluster mode,
+    /// experimental, new in 1.5).
+    ClusterUnavailable,
     /// A write was applied but its owner's lease could not be confirmed
     /// before the answer (cluster mode, experimental, new in 1.5).
     CommitUnconfirmed,
@@ -277,7 +289,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 81] = [
+    pub(crate) const ALL: [Self; 82] = [
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
         Self::BackupExists,
@@ -290,6 +302,7 @@ impl ErrorCode {
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
+        Self::ClusterUnavailable,
         Self::CommitUnconfirmed,
         Self::ConflictingDuplicate,
         Self::Desynchronized,
@@ -375,6 +388,7 @@ impl ErrorCode {
             Self::BarrierNotReached => "barrier_not_reached",
             Self::BarrierPositionMismatch => "barrier_position_mismatch",
             Self::Busy => "busy",
+            Self::ClusterUnavailable => "cluster_unavailable",
             Self::CommitUnconfirmed => "commit_unconfirmed",
             Self::ConflictingDuplicate => "conflicting_duplicate",
             Self::Desynchronized => "desynchronized",
@@ -3283,6 +3297,9 @@ mod tests {
                 "/v1/backups",
                 "/v1/backups/{backup_id}",
                 "/v1/backups/{backup_id}/restore",
+                "/v1/cluster/nodes",
+                "/v1/cluster/graphs",
+                "/v1/cluster/graphs/{graph_id}",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -3351,6 +3368,7 @@ mod tests {
                 "barrier_not_reached",
                 "barrier_position_mismatch",
                 "busy",
+                "cluster_unavailable",
                 "commit_unconfirmed",
                 "conflicting_duplicate",
                 "desynchronized",

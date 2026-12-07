@@ -16,7 +16,9 @@ use std::time::Duration;
 use serde_json::{Value as Json, json};
 
 use crate::error::{Conflict, ControlPlaneError};
-use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
+use crate::ids::{
+    ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
+};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
     MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
@@ -416,6 +418,20 @@ fn header_revision(answer: &Json) -> ControlPlaneResult<u64> {
     )
 }
 
+/// The header's `cluster_id`, a uint64 (a JSON string, as proto3 JSON
+/// encodes 64-bit integers).
+fn header_cluster_id(answer: &Json) -> ControlPlaneResult<EtcdClusterId> {
+    answer
+        .get("header")
+        .and_then(|header| header.get("cluster_id"))
+        .and_then(|value| match value {
+            Json::String(text) => text.parse().ok(),
+            other => other.as_u64(),
+        })
+        .and_then(EtcdClusterId::new)
+        .ok_or_else(|| gateway_error("missing or invalid cluster ID"))
+}
+
 /// A bytes field (base64); absent means empty.
 fn bytes_field(value: Option<&Json>) -> ControlPlaneResult<Vec<u8>> {
     value.map_or(Ok(Vec::new()), |value| {
@@ -636,6 +652,20 @@ fn index_page(layout: &Layout, prefix: &str, kvs: &[Kv], limit: usize) -> (Vec<G
     (graphs, more)
 }
 
+/// A page of at most `limit` entries out of `entries`, read with one more
+/// than `limit` to learn whether more follow.
+fn entry_page(mut entries: Vec<Versioned<CatalogEntry>>, limit: usize) -> GraphPage {
+    let more = entries.len() > limit;
+    entries.truncate(limit);
+    let next_after = more
+        .then(|| entries.last().map(|entry| entry.value.graph.clone()))
+        .flatten();
+    GraphPage {
+        entries,
+        next_after,
+    }
+}
+
 impl ControlPlane for EtcdControlPlane {
     fn current_revision(&self) -> BoxFuture<'_, ControlPlaneResult<Revision>> {
         Box::pin(async move {
@@ -644,6 +674,18 @@ impl ControlPlane for EtcdControlPlane {
                 .range(json!({"key": key, "limit": "1", "keys_only": true}))
                 .await?;
             Ok(Revision::new(revision))
+        })
+    }
+
+    fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>> {
+        Box::pin(async move {
+            let key = base64_encode(self.layout.prefix().as_bytes());
+            let request = json!({"key": key, "limit": "1", "keys_only": true});
+            let answer = self
+                .call("/v3/kv/range", &request)
+                .await
+                .map_err(Failure::for_read)?;
+            header_cluster_id(&answer)
         })
     }
 
@@ -869,6 +911,42 @@ impl ControlPlane for EtcdControlPlane {
                 entries,
                 next_after: more.then(|| graphs.last().cloned()).flatten(),
             })
+        })
+    }
+
+    fn all_graphs(
+        &self,
+        after: Option<GraphId>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
+        Box::pin(async move {
+            let limit = limit.clamp(1, 1000);
+            let prefix = self.layout.kind_prefix("graphs");
+            // The first key after `after`'s entry key, or the prefix itself.
+            let start = after.as_ref().map_or_else(
+                || prefix.clone().into_bytes(),
+                |after| {
+                    let mut start = self.layout.key(&Key::Entry(after.clone())).into_bytes();
+                    start.push(0);
+                    start
+                },
+            );
+            let (_, kvs) = self
+                .range(json!({
+                    "key": base64_encode(&start),
+                    "range_end": base64_encode(&prefix_end(&prefix)),
+                    "limit": (limit + 1).to_string(),
+                }))
+                .await?;
+            Ok(entry_page(
+                decode_all(&kvs, |key, kv| {
+                    Ok(Versioned {
+                        value: codec::decode_entry(key, &kv.value)?,
+                        revision: Revision::new(kv.mod_revision),
+                    })
+                })?,
+                limit,
+            ))
         })
     }
 

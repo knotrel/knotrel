@@ -426,6 +426,35 @@ async fn concurrent_creations_share_the_tenant_count() {
             .entries
             .is_empty()
     );
+
+    // The whole catalog, every tenant's entries, in the same order.
+    let mut other = new_graph(&cp, &graph("g_other"), &owner).await;
+    other.tenant = TenantId::named("other").unwrap();
+    assert!(matches!(
+        cp.create_graph(other).await.unwrap(),
+        CreateOutcome::Created(_)
+    ));
+    let all = cp.all_graphs(None, 4).await.unwrap();
+    assert_eq!(all.entries.len(), 4);
+    let rest = cp.all_graphs(all.next_after.clone(), 4).await.unwrap();
+    assert_eq!(rest.entries.len(), 2);
+    assert!(rest.next_after.is_none());
+    let everything: Vec<String> = all
+        .entries
+        .iter()
+        .chain(&rest.entries)
+        .map(|entry| entry.value.graph.as_str().to_owned())
+        .collect();
+    let mut expected = sorted.clone();
+    expected.push("g_other".to_owned());
+    expected.sort();
+    assert_eq!(everything, expected);
+    assert!(
+        rest.entries
+            .iter()
+            .chain(&all.entries)
+            .all(|entry| entry.revision.get() > 0)
+    );
 }
 
 #[tokio::test]
@@ -505,6 +534,9 @@ async fn migration_commit_and_abort_exclude_each_other() {
 async fn watches_deliver_changes_in_order() {
     let Some(cp) = plane("watch") else { return };
     let start = cp.current_revision().await.unwrap();
+    // The cluster ID is etcd's own, the same on every request.
+    let cluster = cp.cluster_id().await.unwrap();
+    assert_eq!(cp.cluster_id().await.unwrap(), cluster);
     let mut catalog = cp.watch(WatchScope::Catalog, start).await.unwrap();
     let mut claims = cp.watch(WatchScope::Claims, start).await.unwrap();
     let (n1, lease) = join(&cp, "n1", 30).await;

@@ -16,7 +16,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use crate::error::{Conflict, ControlPlaneError};
-use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
+use crate::ids::{
+    ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
+};
 use crate::model::{
     CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage,
     LeaseGrant, MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation,
@@ -151,8 +153,13 @@ pub struct MemoryControlPlane {
 #[derive(Debug)]
 struct Shared {
     clock: ManualClock,
+    cluster: EtcdClusterId,
     state: Mutex<State>,
 }
+
+/// The identifier of the next in-memory control plane: each plane is
+/// another cluster, as a rebuilt etcd is.
+static NEXT_CLUSTER: AtomicU64 = AtomicU64::new(1);
 
 impl Default for MemoryControlPlane {
     fn default() -> Self {
@@ -173,6 +180,8 @@ impl MemoryControlPlane {
         Self {
             shared: Arc::new(Shared {
                 clock,
+                cluster: EtcdClusterId::new(NEXT_CLUSTER.fetch_add(1, Ordering::Relaxed))
+                    .expect("the counter starts at 1"),
                 state: Mutex::new(State::default()),
             }),
         }
@@ -445,13 +454,19 @@ impl State {
         Ok(entry.ttl)
     }
 
-    fn list_graphs(&self, tenant: &TenantId, after: Option<&GraphId>, limit: usize) -> GraphPage {
+    /// One page of the entries of `tenant`, or of every tenant.
+    fn list_graphs(
+        &self,
+        tenant: Option<&TenantId>,
+        after: Option<&GraphId>,
+        limit: usize,
+    ) -> GraphPage {
         let limit = limit.clamp(1, 1000);
         let mut entries: Vec<Versioned<CatalogEntry>> = self
             .graphs
             .iter()
             .filter(|(graph, _)| after.is_none_or(|after| *graph > after))
-            .filter(|(_, entry)| entry.value.tenant == *tenant)
+            .filter(|(_, entry)| tenant.is_none_or(|tenant| entry.value.tenant == *tenant))
             .take(limit + 1)
             .map(|(_, entry)| entry.clone())
             .collect();
@@ -599,6 +614,11 @@ impl ControlPlane for MemoryClient {
         self.run(|state, _| Ok(Revision::new(state.revision)))
     }
 
+    fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>> {
+        let cluster = self.shared.cluster;
+        self.run(move |_, _| Ok(cluster))
+    }
+
     fn grant_lease(&self, ttl: LeaseTtl) -> BoxFuture<'_, ControlPlaneResult<LeaseGrant>> {
         self.run(move |state, now| Ok(state.grant_lease(ttl, now)))
     }
@@ -692,7 +712,15 @@ impl ControlPlane for MemoryClient {
         after: Option<GraphId>,
         limit: usize,
     ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
-        self.run(move |state, _| Ok(state.list_graphs(&tenant, after.as_ref(), limit)))
+        self.run(move |state, _| Ok(state.list_graphs(Some(&tenant), after.as_ref(), limit)))
+    }
+
+    fn all_graphs(
+        &self,
+        after: Option<GraphId>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>> {
+        self.run(move |state, _| Ok(state.list_graphs(None, after.as_ref(), limit)))
     }
 
     fn reservations(

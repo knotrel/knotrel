@@ -205,12 +205,14 @@ impl<'a> core::marker::UnsafeUnpin for knotrel_runtime::CatalogTxn<'a>
 impl<'a> !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CatalogTxn<'a>
 impl<'a> !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CatalogTxn<'a>
 pub fn knotrel_runtime::CatalogTxn::decide_creation(&self, tenant: &knotrel_runtime::TenantId, key: knotrel_runtime::CreationKey<'_>) -> knotrel_storage::catalog::CreationDecision
+pub fn knotrel_runtime::CatalogTxn::etcd_cluster_id(&self) -> core::option::Option<u64>
 pub fn knotrel_runtime::CatalogTxn::finish_deletion(&mut self, id: &knotrel_runtime::GraphId) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::graph(&self, id: &knotrel_runtime::GraphId) -> core::option::Option<&knotrel_storage::catalog::CatalogGraph>
 pub fn knotrel_runtime::CatalogTxn::has_room(&self) -> bool
 pub fn knotrel_runtime::CatalogTxn::now_ms(&self) -> u64
 pub fn knotrel_runtime::CatalogTxn::publish_creation(&mut self, graph: &knotrel_runtime::CataloguedGraph, creation: core::option::Option<knotrel_runtime::CreationKey<'_>>, prepare: impl core::ops::function::FnOnce(&knotrel_runtime::GraphDirs) -> core::result::Result<(), alloc::string::String>) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_deleting(&mut self, id: &knotrel_runtime::GraphId) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
+pub fn knotrel_runtime::CatalogTxn::publish_etcd_cluster_id(&mut self, id: u64) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_ownership(&mut self, id: &knotrel_runtime::GraphId, stamp: knotrel_storage::catalog::OwnershipStamp) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_quarantine(&mut self, id: &knotrel_runtime::GraphId) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_record(&mut self, id: &knotrel_runtime::GraphId, record: &knotrel_runtime::GraphRecord) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
