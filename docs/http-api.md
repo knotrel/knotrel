@@ -2281,8 +2281,11 @@ the move again. When no other node has room, the graphs wait.
 
 A graph that cannot move (`movable` is `false`: `in_memory` graphs, and
 `source_managed` graphs without snapshots) stays, so the node never empties.
-To delete such graphs instead, drain with `{"force": true}`. Sending the
-drain again changes `force` and keeps the first `requested_at`.
+`{"force": true}` deletes such graphs instead, with their data: this cannot
+be undone. Use it only when those graphs can be lost or rebuilt elsewhere,
+for example `in_memory` graphs that clients fill again, or `source_managed`
+graphs whose source can feed a new graph. Sending the drain again changes
+`force` and keeps the first `requested_at`.
 
 The drain stays after the node is empty, so that nothing is placed there
 until it stops. `DELETE /v1/cluster/nodes/{node}/drain` ends it: the node

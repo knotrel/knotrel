@@ -1530,7 +1530,8 @@ export interface paths {
      *     and each graph's move on `GET /v1/cluster/graphs/{graph_id}`.
      *
      *     A graph that cannot move (`movable` is false) stays on the node, so the drain does not
-     *     finish, unless `force` is true: then such graphs are deleted. A move that fails stays
+     *     finish, unless `force` is true: then such graphs are deleted, with their data, and this
+     *     cannot be undone. A move that fails stays
      *     `failed` on its graph until it is withdrawn; the drain then requests it again.
      *
      *     The drain stays once the node is empty, until it is ended with `DELETE`. Asked again,
@@ -1687,7 +1688,7 @@ export interface components {
     } & components['schemas']['ClusterDrain'];
     ClusterDrainBody: {
       /**
-       * @description Delete the node's graphs that cannot move (`in_memory`, or `source_managed` without snapshots) instead of waiting for them.
+       * @description Delete the node's graphs that cannot move (`in_memory`, or `source_managed` without snapshots), with their data, instead of waiting for them. This cannot be undone.
        * @default false
        */
       force: boolean;
