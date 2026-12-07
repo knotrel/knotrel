@@ -1165,6 +1165,31 @@ impl CatalogTxn<'_> {
         self.publish(next)
     }
 
+    /// The ID of the etcd cluster the data directory belongs to, if
+    /// recorded ([`Catalog::etcd_cluster_id`]).
+    #[must_use]
+    pub fn etcd_cluster_id(&self) -> Option<u64> {
+        self.published.etcd_cluster_id()
+    }
+
+    /// Records `id` as the etcd cluster the data directory belongs to, at
+    /// the node's first join (cluster mode, new in 1.5.0, Experimental).
+    /// The catalog is written in format version 2 from then on. Recording
+    /// the ID already recorded publishes nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogWriteError::Invalid`] if `id` is 0;
+    /// [`CatalogWriteError::Catalog`] if the publication failed.
+    pub fn publish_etcd_cluster_id(&mut self, id: u64) -> Result<(), CatalogWriteError> {
+        if self.published.etcd_cluster_id() == Some(id) {
+            return Ok(());
+        }
+        let mut next = self.published.clone();
+        next.set_etcd_cluster_id(id)?;
+        self.publish(next)
+    }
+
     /// Quarantines the graph `id` durably (cluster mode, [ADR 0026]
     /// decision 5; new in 1.5.0, Experimental): its files stay, and no
     /// later startup loads it ([`StartupReport::quarantined`]). Quarantining

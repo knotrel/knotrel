@@ -54,8 +54,18 @@
 //! resolves the planned moves it took part in, then adopts each local graph
 //! with [`ClusterNode::adopt`]: the node claims it again when the catalog names
 //! this node at the stamped epoch, or one less, and quarantines its copy
-//! when the catalog names another owner or epoch ([ADR 0026] decision 5,
-//! [ADR 0031]).
+//! when the catalog names another owner or epoch, or has no entry for the
+//! graph ([ADR 0026] decision 5, [ADR 0031]). A local copy is deleted only
+//! on a deletion record, never because an entry is missing.
+//!
+//! # The etcd cluster of a data directory
+//!
+//! The ownership stamps only mean something to the etcd cluster that
+//! granted the epochs. At its first join the node records that cluster's ID
+//! in the local catalog, and before every later join it compares the two
+//! ([`pin_etcd_cluster`]): another cluster, such as a wrong endpoint or a
+//! rebuilt etcd, is refused, at startup
+//! ([`crate::ServerConfig::verify_etcd_cluster`]) and at every join.
 //!
 //! [ADR 0024]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0024-whole-graph-distribution.md
 //! [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
@@ -70,7 +80,7 @@ use std::time::{Duration, Instant};
 
 use knotrel_cluster::{
     CatalogEntry, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch,
-    GraphState as CatalogState, LeaseId, LeaseTtl, MigrationState, TenantId,
+    EtcdClusterId, GraphState as CatalogState, LeaseId, LeaseTtl, MigrationState, TenantId,
 };
 use knotrel_runtime::{
     LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Runtime, SystemClock,
@@ -267,16 +277,87 @@ struct Inner {
     persistence: Arc<crate::persistence::Persistence>,
 }
 
+/// Why [`pin_etcd_cluster`] refused the etcd cluster.
+#[derive(Debug)]
+pub(crate) enum PinError {
+    /// The cluster ID cannot be read.
+    Plane(ControlPlaneError),
+    /// The data directory belongs to another etcd cluster.
+    Mismatch {
+        /// The ID recorded in the data directory.
+        recorded: u64,
+        /// The ID of the cluster the endpoints reach.
+        found: EtcdClusterId,
+    },
+    /// The ID cannot be recorded in the data directory.
+    Record(String),
+}
+
+impl std::fmt::Display for PinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plane(error) => write!(f, "the etcd cluster ID cannot be read: {error}"),
+            Self::Mismatch { recorded, found } => write!(
+                f,
+                "the data directory belongs to etcd cluster {recorded:016x}, but \
+                 KNOTREL_CLUSTER_ETCD_ENDPOINTS reach etcd cluster {found}: check the \
+                 endpoints. A rebuilt or restored etcd is another cluster, which this \
+                 node's ownership records do not apply to"
+            ),
+            Self::Record(error) => write!(
+                f,
+                "the etcd cluster ID cannot be recorded in the data directory: {error}"
+            ),
+        }
+    }
+}
+
+impl From<PinError> for ControlPlaneError {
+    fn from(error: PinError) -> Self {
+        match error {
+            PinError::Plane(error) => error,
+            other => Self::Unavailable(other.to_string()),
+        }
+    }
+}
+
+/// Compares the ID of the etcd cluster `plane` reaches with the one
+/// recorded in the data directory of `persistence`, and records it when
+/// none is (the node's first join). Returns the ID.
+///
+/// # Errors
+///
+/// [`PinError`]: the IDs differ, or the ID cannot be read or recorded.
+pub(crate) async fn pin_etcd_cluster(
+    plane: &dyn ControlPlane,
+    persistence: &Arc<crate::persistence::Persistence>,
+) -> Result<EtcdClusterId, PinError> {
+    let found = plane.cluster_id().await.map_err(PinError::Plane)?;
+    let persistence = Arc::clone(persistence);
+    crate::graphs::joined(
+        tokio::task::spawn_blocking(move || {
+            let mut txn = persistence.catalog().transaction();
+            if let Some(recorded) = txn.etcd_cluster_id()
+                && recorded != found.get()
+            {
+                return Err(PinError::Mismatch { recorded, found });
+            }
+            txn.publish_etcd_cluster_id(found.get())
+                .map_err(|error| PinError::Record(error.to_string()))?;
+            Ok(found)
+        })
+        .await,
+    )
+}
+
 /// What [`ClusterNode::adopt`] did with a local graph after a restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Adoption {
     /// Claimed again at this epoch.
     Claimed(Epoch),
-    /// The catalog names another owner or epoch: the copy is quarantined.
+    /// The catalog names another owner or epoch, or has no entry for the
+    /// graph: the copy is quarantined.
     Quarantined,
-    /// The catalog no longer has the graph: delete the local copy
-    /// ([ADR 0031] decision 4).
-    Deleted,
     /// The graph is marked for deletion on this node: complete it.
     Deleting(knotrel_cluster::Versioned<CatalogEntry>),
     /// The copy was recorded by another node: only the operator may adopt
@@ -456,6 +537,13 @@ impl ClusterNode {
             return Ok(());
         }
         let plane = &self.inner.link.plane;
+        // Nothing is joined, so nothing is claimed, without the check.
+        if let Err(error) = pin_etcd_cluster(plane.as_ref(), &self.inner.persistence).await {
+            if !matches!(error, PinError::Plane(_)) {
+                tracing::error!(node = %self.inner.node, %error, "not joining the cluster");
+            }
+            return Err(error.into());
+        }
         let sent = self.inner.link.clock.now();
         let grant = plane.grant_lease(self.inner.link.timing.ttl).await?;
         let registration = self.registration(grant.lease, self.capacity().encode());
@@ -806,9 +894,12 @@ impl ClusterNode {
     ///
     /// - a stamp of another node is left to the operator
     ///   ([`Adoption::Foreign`]);
-    /// - an entry the catalog no longer has, or marks for deletion on this
-    ///   node, is deleted here ([`Adoption::Deleted`],
-    ///   [`Adoption::Deleting`]);
+    /// - an entry the catalog marks for deletion on this node is deleted
+    ///   here ([`Adoption::Deleting`]);
+    /// - a graph the catalog has no entry for is quarantined, never
+    ///   deleted: an absent entry is no deletion record, and a wrong,
+    ///   rebuilt or restored etcd has none either. Only an operator removes
+    ///   the copy;
     /// - an entry naming this node at the stamped epoch, or one less (a
     ///   claim recorded whose transaction failed), is claimed at the next
     ///   epoch, recorded first, and activated if its creation was never
@@ -841,7 +932,12 @@ impl ClusterNode {
         }
         let entry = match self.inner.link.plane.graph(graph.clone()).await {
             Ok(Some(entry)) => entry,
-            Ok(None) => return Adoption::Deleted,
+            Ok(None) => {
+                tracing::error!(%graph, "the cluster catalog has no entry for this node's graph; quarantining this copy, not deleting it");
+                self.quarantine_durably(tenant, graph.as_str()).await;
+                self.forget(graph.as_str());
+                return Adoption::Quarantined;
+            }
             Err(error) => {
                 tracing::warn!(%graph, %error, "the catalog entry cannot be read; adoption retries");
                 return Adoption::Retry;

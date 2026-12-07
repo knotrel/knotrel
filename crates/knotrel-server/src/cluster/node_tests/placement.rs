@@ -280,7 +280,7 @@ async fn the_owner_finishes_or_abandons_placed_creations() {
 async fn a_memory_budget_refuses_a_placed_creation() {
     let _logs = quiet_logs();
     let plane = MemoryControlPlane::new();
-    let mut owner = build("n2", "budget");
+    let mut owner = build("n2", "placed-budget");
     owner.configure = |config| config.with_memory_budget(1).unwrap();
     let n2 = owner.join(&plane).await;
     placed(&plane, &n2, G1, durable_record()).await;
