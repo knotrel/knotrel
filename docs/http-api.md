@@ -2273,9 +2273,10 @@ guarantees, through its infrastructure:
 - **Confidentiality and integrity in transit.** Graph data is encrypted and
   protected against modification between nodes, by mesh mutual TLS or an
   encrypted overlay such as WireGuard or IPsec.
-- **A protected control plane.** etcd is reachable only with client
-  certificates, and its access rules let nodes write only their own keys and
-  read the transfer tokens.
+- **A protected control plane.** etcd is a dedicated cluster, reachable only
+  over TLS with client certificates, and its client CA signs only Knotrel
+  node certificates. Any node holding such a certificate can write any
+  Knotrel key and read the transfer tokens.
 - **Bounded clock rate.** Node clocks may differ, but their rates stay within
   the drift margin the leases assume.
 
