@@ -158,23 +158,33 @@ async fn loads(app: &Router) -> (u64, u64) {
     )
 }
 
-/// Waits until graph `id`'s residency state is `state`.
+/// Waits until every graph of `ids` is unloaded.
 ///
-/// Reading the resource pins the graph for the duration of the request,
-/// and the background eviction skips a pinned graph until its next round,
-/// about once a second. Polling often on a loaded machine can therefore
-/// keep the graph pinned at every round, so the poll interval is long
-/// compared with a request.
-async fn wait_for_state(app: &Router, id: &str, state: &str) {
+/// The background eviction runs only above the high watermark and unloads
+/// down to the low one. A graph pinned during that round (a request, or a
+/// slow sync on a loaded runner) is skipped, and the graphs unloaded
+/// meanwhile can bring the process back under the high watermark, after
+/// which no round runs again. So the watermark is crossed again while
+/// waiting.
+///
+/// Reading a resource pins the graph for the duration of the request, so
+/// the poll interval is long compared with a request: polling often on a
+/// loaded machine could keep a graph pinned at every round.
+async fn wait_for_unloaded(app: &Router, ids: &[&str]) {
     let start = Instant::now();
     loop {
-        if resource(app, id).await["residency_state"] == state {
+        let mut resident = false;
+        for id in ids {
+            resident |= resource(app, id).await["residency_state"] != "unloaded";
+        }
+        if !resident {
             return;
         }
         assert!(
             start.elapsed() < Duration::from_secs(30),
-            "graph {id} never became {state}"
+            "graphs {ids:?} never all became unloaded"
         );
+        cross_the_high_watermark(app).await;
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
@@ -206,7 +216,7 @@ async fn fill_until_unloaded(app: &Router, id: &str) -> u64 {
         assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     }
     cross_the_high_watermark(app).await;
-    wait_for_state(app, id, "unloaded").await;
+    wait_for_unloaded(app, &[id]).await;
     1000
 }
 
@@ -328,18 +338,21 @@ async fn a_timed_out_request_neither_cancels_nor_restarts_the_load() {
     let dir = TempDir::new("timeout");
     let app = server(
         config(&dir)
-            .with_request_timeout(Duration::from_millis(1000))
+            .with_request_timeout(Duration::from_millis(3000))
             .unwrap()
-            .with_load_delay_for_test(Duration::from_millis(1500)),
+            .with_load_delay_for_test(Duration::from_millis(4000)),
     );
     let id = create(&app, json!({"mode": "durable", "residency": "bounded"})).await;
     let edges = fill_until_unloaded(&app, &id).await;
     let before = loads(&app).await;
+    // The first request times out whatever the runner's speed: the load
+    // takes longer than the request timeout. The timeout is long enough
+    // for the setup's requests on a slow runner.
     let first = stats(&app, &id);
     let second = async {
-        // Joins the load after it started; its own timeout ends after the
-        // load does.
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        // Joins the load halfway; its own timeout ends a second after the
+        // load's delay does.
+        tokio::time::sleep(Duration::from_millis(2000)).await;
         stats(&app, &id).await
     };
     let (first, second) = tokio::join!(first, second);
@@ -434,7 +447,7 @@ async fn an_external_graph_is_unloaded_after_its_lease_and_restored_catching_up(
     cross_the_high_watermark(&app).await;
     assert_eq!(resource(&app, &id).await["residency_state"], "resident");
     // Once the lease has expired, the background eviction unloads it.
-    wait_for_state(&app, &id, "unloaded").await;
+    wait_for_unloaded(&app, &[&id]).await;
     let snapshots = dir.path().join("graphs").join(&id).join("snapshots");
     assert!(
         std::fs::read_dir(&snapshots).unwrap().count() > 0,
@@ -555,7 +568,7 @@ async fn a_durable_graph_reloads_from_its_checkpoint_and_log() {
         batch(&app, &other, vec![link(1, 2)]).await.status,
         StatusCode::OK
     );
-    wait_for_state(&app, &id, "unloaded").await;
+    wait_for_unloaded(&app, &[&id]).await;
     let reply = stats(&app, &id).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     assert_eq!(reply.body["edge_count"], 1);
@@ -578,7 +591,7 @@ async fn an_external_graph_never_imported_unloads_and_loads_empty() {
     )
     .await;
     cross_the_high_watermark(&app).await;
-    wait_for_state(&app, &id, "unloaded").await;
+    wait_for_unloaded(&app, &[&id]).await;
     let (reply, during) = tokio::join!(stats(&app, &id), async {
         tokio::time::sleep(Duration::from_millis(200)).await;
         resource(&app, &id).await
@@ -607,7 +620,7 @@ async fn a_failed_load_reaches_feeder_routes_and_snapshots() {
     let created = feeder(&app, &id, "import", import.clone()).await;
     assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
     cross_the_high_watermark(&app).await;
-    wait_for_state(&app, &id, "unloaded").await;
+    wait_for_unloaded(&app, &[&id]).await;
     // A file replaces the snapshot directory: the load cannot open it.
     let snapshots = dir.path().join("graphs").join(&id).join("snapshots");
     std::fs::remove_dir_all(&snapshots).unwrap();
@@ -650,9 +663,7 @@ async fn unloaded_durable_graphs(app: &Router, count: usize) -> Vec<String> {
         ids.push(id);
     }
     cross_the_high_watermark(app).await;
-    for id in &ids {
-        wait_for_state(app, id, "unloaded").await;
-    }
+    wait_for_unloaded(app, &ids.iter().map(String::as_str).collect::<Vec<_>>()).await;
     ids
 }
 
@@ -714,7 +725,7 @@ async fn an_external_graph_with_snapshots_but_no_generation_stays_resident() {
     )
     .await;
     assert_eq!(import.status, StatusCode::CREATED, "{:?}", import.body);
-    wait_for_state(&app, &id, "unloaded").await;
+    wait_for_unloaded(&app, &[&id]).await;
     corrupt(&dir.path().join("graphs").join(&id).join("snapshots"));
     let reply = stats(&app, &id).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
@@ -825,7 +836,7 @@ async fn backups_replaces_and_restores_work_on_unloaded_bounded_graphs() {
     let reply = batch(&app, &id, vec![link(5000, 5001)]).await;
     assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
     cross_the_high_watermark(&app).await;
-    wait_for_state(&app, &id, "unloaded").await;
+    wait_for_unloaded(&app, &[&id]).await;
     let replaced = send(
         &app,
         "POST",
@@ -840,7 +851,7 @@ async fn backups_replaces_and_restores_work_on_unloaded_bounded_graphs() {
     assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
     let copy = restored.body["id"].as_str().unwrap().to_owned();
     cross_the_high_watermark(&app).await;
-    wait_for_state(&app, &copy, "unloaded").await;
+    wait_for_unloaded(&app, &[&copy]).await;
     assert_eq!(stats(&app, &copy).await.body["edge_count"], edges);
     let _ = std::fs::remove_dir_all(&backups);
 }
