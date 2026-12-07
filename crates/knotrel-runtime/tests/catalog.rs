@@ -1041,3 +1041,24 @@ fn a_catalog_without_cluster_data_keeps_version_1() {
         .unwrap();
     assert_eq!(catalog_version(dir.path()), 1);
 }
+
+#[test]
+fn the_etcd_cluster_id_is_recorded_once_and_survives_a_restart() {
+    let dir = TempDir::new("pinned");
+    {
+        let (catalog, _) = open(dir.path());
+        let mut txn = catalog.transaction();
+        assert_eq!(txn.etcd_cluster_id(), None);
+        assert!(matches!(
+            txn.publish_etcd_cluster_id(0),
+            Err(CatalogWriteError::Invalid(_))
+        ));
+        txn.publish_etcd_cluster_id(7).unwrap();
+        // Recording it again publishes nothing.
+        txn.publish_etcd_cluster_id(7).unwrap();
+        assert_eq!(txn.etcd_cluster_id(), Some(7));
+    }
+    assert_eq!(catalog_version(dir.path()), 2);
+    let (catalog, _) = open(dir.path());
+    assert_eq!(catalog.snapshot().etcd_cluster_id(), Some(7));
+}

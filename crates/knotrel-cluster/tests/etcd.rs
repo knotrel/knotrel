@@ -534,6 +534,9 @@ async fn migration_commit_and_abort_exclude_each_other() {
 async fn watches_deliver_changes_in_order() {
     let Some(cp) = plane("watch") else { return };
     let start = cp.current_revision().await.unwrap();
+    // The cluster ID is etcd's own, the same on every request.
+    let cluster = cp.cluster_id().await.unwrap();
+    assert_eq!(cp.cluster_id().await.unwrap(), cluster);
     let mut catalog = cp.watch(WatchScope::Catalog, start).await.unwrap();
     let mut claims = cp.watch(WatchScope::Claims, start).await.unwrap();
     let (n1, lease) = join(&cp, "n1", 30).await;

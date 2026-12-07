@@ -787,6 +787,7 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::Catalog
 pub fn knotrel_storage::catalog::Catalog::create_graph(&mut self, graph: knotrel_storage::catalog::CatalogGraph, creation: core::option::Option<knotrel_storage::catalog::CreationEntry>, now_ms: u64) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::creations(&self) -> &[knotrel_storage::catalog::CreationEntry]
 pub fn knotrel_storage::catalog::Catalog::decide_creation(&self, tenant_id: core::option::Option<&str>, key: &str, request_digest: &[u8], now_ms: u64) -> knotrel_storage::catalog::CreationDecision
+pub fn knotrel_storage::catalog::Catalog::etcd_cluster_id(&self) -> core::option::Option<u64>
 pub fn knotrel_storage::catalog::Catalog::expire_creations(&mut self, now_ms: u64) -> usize
 pub fn knotrel_storage::catalog::Catalog::from_parts(graphs: impl core::iter::traits::collect::IntoIterator<Item = knotrel_storage::catalog::CatalogGraph>, creations: impl core::iter::traits::collect::IntoIterator<Item = knotrel_storage::catalog::CreationEntry>) -> core::result::Result<Self, knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::graph(&self, graph_id: &str) -> core::option::Option<&knotrel_storage::catalog::CatalogGraph>
@@ -798,6 +799,7 @@ pub fn knotrel_storage::catalog::Catalog::new() -> Self
 pub fn knotrel_storage::catalog::Catalog::quarantine(&mut self, graph_id: &str) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::remove_graph(&mut self, graph_id: &str) -> core::result::Result<knotrel_storage::catalog::CatalogGraph, knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::required_version(&self) -> u16
+pub fn knotrel_storage::catalog::Catalog::set_etcd_cluster_id(&mut self, id: u64) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::set_ownership(&mut self, graph_id: &str, stamp: knotrel_storage::catalog::OwnershipStamp) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::Catalog::update_graph(&mut self, graph: knotrel_storage::catalog::CatalogGraph) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub enum knotrel_storage::catalog::CatalogError

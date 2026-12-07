@@ -1748,3 +1748,18 @@ fn default_plane_shares_its_clock_and_compaction_only_moves_forward() {
         Err(ControlPlaneError::Compacted { compact_revision }) if compact_revision == revision
     ));
 }
+
+#[test]
+fn each_plane_is_another_etcd_cluster() {
+    let plane = MemoryControlPlane::new();
+    let (first, second) = (plane.connect(), plane.connect());
+    let id = ready(first.cluster_id()).unwrap();
+    assert_eq!(ready(second.cluster_id()).unwrap(), id);
+    let rebuilt = MemoryControlPlane::new().connect();
+    assert_ne!(ready(rebuilt.cluster_id()).unwrap(), id);
+    first.set_reachable(false);
+    assert!(matches!(
+        ready(first.cluster_id()),
+        Err(ControlPlaneError::Unavailable(_))
+    ));
+}
