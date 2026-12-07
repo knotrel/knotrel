@@ -10,6 +10,10 @@ It restates behavior defined in the [HTTP API](http-api.md) and the
 [integration contract](integration-contract.md); it adds no guarantee of its
 own. Configuration is read once at startup; changing it requires a restart.
 
+Several nodes sharing graphs through etcd (cluster mode, experimental, new in
+1.5) have their own conditions and settings: see the
+[cluster deployment guide](cluster-deployment.md).
+
 ## Assumptions
 
 - **Security.**
@@ -574,6 +578,11 @@ proxy_set_header X-Knotrel-Auth-Tenant  $knotrel_auth_tenant;
   16). Tenants and the descriptive `environment` field do not isolate
   production from other workloads: use separate deployments and credentials
   for that.
+- **Cluster administration** (experimental, new in 1.5, cluster mode only):
+  `cluster-admin` grants the read-only routes under `/v1/cluster/`, which
+  show every node and every tenant's graphs with their owners
+  ([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)).
+  Give it only to the cluster's operators.
 - **Probes need an identity.** An orchestrator that probes Knotrel directly
   must send `X-Knotrel-Auth-Subject` and `X-Knotrel-Auth-Roles: probe` from
   inside the trusted boundary (the example's Compose health check does), or
@@ -608,8 +617,8 @@ every condition below holds.** Exposing the Knotrel listener itself to them
    standard mechanism (OIDC, client certificates, …) and terminates TLS.
 2. **Least-privilege roles and tenants per credential**: untrusted clients get
    only the roles they need (typically `read`, perhaps `inspect`); never
-   `feeder-control`, `feeder-data`, `import`, `graph-admin` or `tenant-admin`.
-   The feeder uses its own credential, reachable only from the trusted side.
+   `feeder-control`, `feeder-data`, `import`, `graph-admin`, `tenant-admin`
+   or `cluster-admin`. The feeder uses its own credential, reachable only from the trusted side.
 3. **A rate limit per identity** (`KNOTREL_RATE_LIMIT`), sized for the
    expected load, plus a rate or connection limit at the gateway for traffic
    that does not authenticate.
