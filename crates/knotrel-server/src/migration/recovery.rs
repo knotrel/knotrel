@@ -20,8 +20,9 @@
 //! decision 5), once its own move, if any, was read: the node claims it
 //! again when the catalog names this node at the epoch recorded in the
 //! local catalog, or one less, quarantines it when the catalog names
-//! another owner or epoch (a committed move included), and deletes it when
-//! the catalog deleted it ([ADR 0031] decision 4). A local graph without a
+//! another owner or epoch (a committed move included) or has no entry for
+//! it, and deletes it only when the catalog marks it for deletion on this
+//! node ([ADR 0031] decision 4). A local graph without a
 //! recorded epoch is not adopted: a destination's installed copy is claimed
 //! by the move's recovery, and a graph the cluster catalog does not have is
 //! reported and not served.
@@ -220,11 +221,6 @@ async fn adopt(
     };
     match cluster.adopt(tenant, &graph, stamp).await {
         Adoption::Retry => false,
-        Adoption::Deleted => {
-            tracing::info!(graph = %id.as_str(), "the cluster deleted the graph; deleting the local copy");
-            crate::graphs::delete_unclaimed(service, graphs, tenant.clone(), id).await;
-            true
-        }
         Adoption::Deleting(entry) => {
             crate::graphs::complete_cluster_deletion(service, graphs, &entry).await;
             true

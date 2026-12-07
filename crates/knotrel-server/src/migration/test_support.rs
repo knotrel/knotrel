@@ -95,7 +95,10 @@ pub(crate) struct Build {
     pub(crate) plane: Option<Arc<dyn ControlPlane>>,
 }
 
-fn config_with(
+/// The configuration of node `name` on `plane` with the data directory
+/// `dir`, built as `build` says (its `dir` and `listening` are not used),
+/// and the node's client.
+pub(crate) fn config_with(
     plane: &MemoryControlPlane,
     name: &str,
     listen: &str,
@@ -386,6 +389,11 @@ impl Process {
         };
         process.boot().await;
         process
+    }
+
+    /// The process's data directory.
+    pub(crate) fn dir(&self) -> Arc<TempDir> {
+        Arc::clone(&self.dir)
     }
 
     /// The running node.

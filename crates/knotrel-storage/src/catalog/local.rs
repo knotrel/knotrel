@@ -23,7 +23,9 @@
 //! Version 1 with two changes to each graph: the lifecycle may also be 2
 //! (quarantined), and it is followed by the ownership stamp, an optional
 //! value of the node identifier (text) and the epoch (`u64`, at least 1).
-//! Only a catalog that needs it is written in version 2
+//! The creation entries are followed by the ID of the etcd cluster the
+//! data directory belongs to (`u64`, 0 before the node's first join;
+//! [`Catalog::etcd_cluster_id`]). Only a catalog that needs it is written in version 2
 //! ([`Catalog::required_version`]), or a data directory already upgraded
 //! to it ([`LocalCatalogStore`]).
 
@@ -142,6 +144,9 @@ pub(crate) fn encode_catalog_as(catalog: &Catalog, version: u16) -> Vec<u8> {
         out.bytes(&entry.request_digest);
         out.text(&entry.graph_id);
         out.u64(entry.created_at_ms);
+    }
+    if cluster {
+        out.u64(catalog.etcd_cluster_id().unwrap_or(0));
     }
     let total = (out.0.len() + TRAILER_LEN) as u64;
     out.u64(total);
@@ -268,12 +273,16 @@ pub(crate) fn decode_catalog_accepting(
             created_at_ms: input.u64()?,
         });
     }
+    let etcd_cluster = if cluster { input.u64()? } else { 0 };
     if !input.bytes.is_empty() {
         return Err(corrupt(CorruptKind::LengthMismatch));
     }
-    Catalog::from_parts(graphs, entries)
-        .map(|catalog| (catalog, version))
-        .map_err(|_| corrupt(CorruptKind::InvalidValue))
+    let mut catalog =
+        Catalog::from_parts(graphs, entries).map_err(|_| corrupt(CorruptKind::InvalidValue))?;
+    if etcd_cluster != 0 {
+        catalog.set_etcd_cluster_id(etcd_cluster)?;
+    }
+    Ok((catalog, version))
 }
 
 /// Encodes into a byte vector.

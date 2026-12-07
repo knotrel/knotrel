@@ -1,6 +1,7 @@
 //! Identifiers and counters of the control plane.
 
 use std::fmt;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::error::ControlPlaneError;
@@ -282,6 +283,47 @@ impl Revision {
 impl fmt::Display for Revision {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
+    }
+}
+
+/// The identifier of the etcd cluster behind the control plane (etcd's
+/// `cluster_id`, in every response header; new in 1.5.0, Experimental).
+/// A node records it in its data directory at its first join and refuses
+/// to join another cluster afterwards, since the catalog's ownership stamps
+/// only mean something against the cluster that granted them. Shown as 16
+/// hexadecimal digits, as etcd logs it.
+///
+/// ```
+/// use knotrel_cluster::EtcdClusterId;
+///
+/// let id = EtcdClusterId::new(0xcdf8_1819_4e3a_8c32).unwrap();
+/// assert_eq!(id.to_string(), "cdf818194e3a8c32");
+/// assert_eq!(id.get(), 0xcdf8_1819_4e3a_8c32);
+/// assert!(EtcdClusterId::new(0).is_none());
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EtcdClusterId(NonZeroU64);
+
+impl EtcdClusterId {
+    /// The identifier with this value; none for 0, which no cluster has.
+    #[must_use]
+    pub const fn new(value: u64) -> Option<Self> {
+        match NonZeroU64::new(value) {
+            Some(value) => Some(Self(value)),
+            None => None,
+        }
+    }
+
+    /// The identifier's value.
+    #[must_use]
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl fmt::Display for EtcdClusterId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:016x}", self.0)
     }
 }
 
