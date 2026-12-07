@@ -4,6 +4,8 @@ Status: Accepted on 2026-12-05 (knotrel/knotrel#292). On 2026-12-05 the
 maintainer required a new epoch for every change of owner, a stated way of
 excluding the previous owner, and the handover invariant of decision 1.
 Issue: [#161](https://github.com/knotrel/knotrel/issues/161).
+Decision 2 amended by the maintainer on 2026-12-07
+([amendment](#amendment-of-2026-12-07)).
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0025](0025-etcd-control-plane.md) (control plane),
@@ -36,8 +38,11 @@ pause, disks stall and networks partition.
      bound to the owner's node lease, so it disappears in exactly two
      cases: the owner deletes it (release), or the node lease expires.
 
-   etcd's access rules let a node create and delete only its own claims and
-   registration. Every message between nodes about a graph carries the
+   etcd does not restrict which node writes a claim or a registration: any
+   node with an accepted client certificate can write any Knotrel key
+   ([ADR 0025](0025-etcd-control-plane.md) decision 3, as amended). Nodes
+   create and delete only their own claims and registration because the
+   code does so. Every message between nodes about a graph carries the
    epoch, and a message with an older epoch is refused.
 3. **Claiming.** A node claims epoch e + 1 in a transaction that sets the
    catalog epoch to e + 1 and requires:
@@ -80,6 +85,19 @@ pause, disks stall and networks partition.
    ([ADR 0031](0031-owner-loss-and-catalog-cleanup.md)), and reported. A
    node whose lease did not expire keeps its claims and resumes after a
    successful renewal.
+
+## Amendment of 2026-12-07
+
+Decided by the maintainer on 2026-12-07. Decision 2 first said that etcd's
+access rules let a node create and delete only its own claims and
+registration. etcd cannot enforce that in 1.5 (see the
+[amendment of ADR 0025](0025-etcd-control-plane.md#amendment-of-2026-12-07)):
+a claim's key is named after the graph, not the node, and etcd's user
+authentication does not work with Knotrel's client. A node holding an
+accepted certificate can therefore write any claim. The handover invariant
+still holds among nodes that run Knotrel's code; a compromised node is
+outside it. Per-node key isolation is deferred to [#333](https://github.com/knotrel/knotrel/issues/333),
+together with native mTLS ([#223](https://github.com/knotrel/knotrel/issues/223)).
 
 ## Alternatives considered
 

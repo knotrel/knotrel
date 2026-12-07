@@ -3,6 +3,8 @@
 Status: Accepted on 2026-12-05 (knotrel/knotrel#292). The maintainer chose
 etcd v3 on 2026-12-05 (Q1). Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161).
+Decision 3 amended by the maintainer on 2026-12-07
+([amendment](#amendment-of-2026-12-07)).
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (what the control plane
@@ -38,10 +40,32 @@ consensus algorithm of its own.
    The server depends on it. `knotrel-core` and `knotrel-runtime` do not
    depend on the etcd client: the runtime receives ownership through a
    small interface of its own.
-3. **Access to etcd** uses TLS with client certificates. etcd's access
-   rules let each node write only its own keys
-   ([ADR 0026](0026-ownership-epochs-and-fencing.md),
+3. **Access to etcd** uses TLS with client certificates. The supported
+   deployment uses a dedicated etcd whose client CA signs only Knotrel node
+   certificates. Any node holding such a certificate can write any Knotrel
+   key; per-node key isolation is deferred
+   ([amendment](#amendment-of-2026-12-07),
+   [ADR 0026](0026-ownership-epochs-and-fencing.md),
    [ADR 0029](0029-migration-transport-trust-boundary.md)).
+
+## Amendment of 2026-12-07
+
+Decided by the maintainer on 2026-12-07. Decision 3 first said that etcd's
+access rules let each node write only its own keys. That cannot hold in 1.5:
+
+- Knotrel uses etcd's JSON gateway, which does not use the client
+  certificate's common name for etcd's user authentication. With
+  authentication enabled, etcd refuses every Knotrel request (checked with
+  etcd 3.6.5).
+- Claims, catalog entries, tenant counts, moves, transfer tokens and
+  reservations are written by whichever node creates, claims or moves a
+  graph, so per-node rules could cover only node registrations.
+
+Decision 3 now requires a dedicated etcd whose client CA signs only Knotrel
+node certificates, and states that any node holding such a certificate can
+write any Knotrel key. Per-node key isolation is deferred to
+[#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
+([#223](https://github.com/knotrel/knotrel/issues/223)).
 
 ## Alternatives considered
 

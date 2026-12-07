@@ -66,6 +66,12 @@ bounds and audit (M8.4), and the abuse tests of T7.8, T7.9 and T7.12–T7.15
 (M8.5). Native authentication in Knotrel (static tokens, JWT) and native
 TLS/mTLS (#223) are later options, not requirements of this disposition.
 
+**Since v1.5 (experimental): cluster mode** (`KNOTREL_CLUSTER=true`, off by
+default). Several nodes share an etcd cluster, and nodes exchange the data of
+moving graphs over an internal listener. Its boundaries, threats and
+deployment conditions are in [section 11](#11-cluster-mode-experimental-new-in-15);
+E4 stays unsupported.
+
 Out of scope: the security of the authoritative source itself, of the
 operator's identity provider, of the container runtime and host, and of
 third-party feeders other than the reference PostgreSQL feeder. Side channels
@@ -398,7 +404,8 @@ here; each is a proposal.
 
 Update this document with any change to: routes, modes or the trust model;
 the console's forwarding rules; the gateway example; resource bounds; the
-reference feeder's connections; the release pipeline. Each new mitigation names
+reference feeder's connections; the release pipeline; cluster mode's
+listeners, control-plane access, hints and deployment conditions. Each new mitigation names
 its validation; a mitigation without one is listed as "doc only" or as a gap.
 
 ## 10. Maintainer acceptance (2026-11-23)
@@ -421,3 +428,97 @@ to fix, not an accepted risk (as D1 was, T4.6).
 | O5 | Reference feeder without TLS (N2) | Deferred to 1.x with a tracked activity | The reference feeder is supported only on a trusted network and cannot be used through the gateway (E3) | Backlog TM-O5: `sslmode` and CA file for PostgreSQL, rustls and a credential file for Knotrel, gateway smoke test with the feeder |
 | O6 | Gateway example without rate or connection limits; unvalidated security configuration (N3, N4) | Deferred to 1.x with a tracked activity | The example is not a production gateway; the static-archive nginx configuration, the console's CSP and `nosniff` headers and the absence of CORS headers on Knotrel are not asserted by tests | Backlog TM-O6: `limit_req`/`limit_conn` in the example with a smoke check; `nginx -t` of the archive configuration; header and CORS-preflight assertions |
 | O7 | Private Vulnerability Reporting disabled (G4) | **rc gate closed**: enabled by the maintainer and verified on 2026-11-23 (API `"enabled": true`; **Report a vulnerability** on the public Security page) | — | Backlog TM-O7: verify after activation (`"enabled": true` from the API and **Report a vulnerability** on the Security tab) |
+
+## 11. Cluster mode (experimental, new in 1.5)
+
+Added on 2026-12-07 for cluster mode
+([ADR 0024](architecture/0024-whole-graph-distribution.md) to
+[ADR 0032](architecture/0032-cluster-code-in-the-published-binary.md),
+[#161](https://github.com/knotrel/knotrel/issues/161)). Cluster mode is off by
+default (`KNOTREL_CLUSTER=false`): without it the server opens no connection
+to etcd and binds no internal listener, and sections 1 to 10 apply unchanged.
+How to deploy it is in the
+[cluster deployment guide](cluster-deployment.md).
+
+### Scope and exposure
+
+A cluster is a set of nodes, each a `knotrel-server` process with its own
+data directory, that share an etcd cluster. Each created graph has one owner
+node at a time; nodes never forward requests, and a node that does not own a
+graph answers 421 `graph_not_owned` with the owner's client URL (an owner
+hint). The client listener of every node keeps exposures E1 to E3; E4 stays
+unsupported. A cluster deployment is supported only under the five conditions
+of [ADR 0029](architecture/0029-migration-transport-trust-boundary.md):
+reachability of the internal listener by cluster nodes only, peer
+authentication, confidentiality and integrity between nodes, a protected
+control plane, and bounded clock rates. A deployment that does not meet them
+is unsupported, like E4.
+
+### Assets added by cluster mode
+
+| ID | Asset | Why it matters |
+| --- | --- | --- |
+| A7 | **Ownership**: the catalog entry, owner and epoch of each created graph, and each node's lease and claims | Two nodes serving one graph would lose confirmed writes or give diverging answers |
+| A8 | **Graph data in transit**: checkpoints, log records and snapshots of a moving graph | The full content of a graph crosses the network during a move |
+| A9 | **The cluster catalog in etcd**: graph records, tenant counts, creation keys, reservations, node registrations and client URLs | Every node trusts it for routing, quotas and deletion |
+| A10 | **Transfer tokens**: a random 256-bit secret per move | Together with the move's epoch and destination, it is the only credential the internal listener checks |
+| A11 | **etcd client credentials**: each node's client key and certificate | Whoever holds an accepted certificate can read and write the whole catalog |
+
+### Actors added by cluster mode
+
+| Actor | Trust | Normal capabilities |
+| --- | --- | --- |
+| **Cluster node** | Trusted component, authenticated to etcd by its client certificate and to other nodes by the infrastructure (conditions 2 and 3) | Serves the graphs it owns; reads and writes the catalog; copies moving graphs over the internal listener |
+| **etcd cluster** | Trusted authority for ownership and the catalog | Stores the catalog, grants and expires leases, orders every ownership change |
+| **Compromised node**: a node whose process, host or etcd credentials an attacker controls | Inside the boundary, considered for blast radius | Anything its etcd certificate and network position allow |
+
+### Trust boundaries
+
+| ID | Boundary | Crossing | Controls |
+| --- | --- | --- | --- |
+| B8 | **Internal listener** (`KNOTREL_CLUSTER_INTERNAL_LISTEN`) | Node → node, plain HTTP: the data of planned moves | Separate socket that serves no client route and is never named in a hint or in `GET /v1/info`; each request must present the move's epoch, destination and transfer token, checked against the catalog before anything is read; format checksums; conditions 1 to 3 in the infrastructure |
+| B9 | **etcd** | Node → etcd, `/v3` JSON API over TLS | TLS 1.2/1.3 with a client certificate per node, `https://` endpoints only; leases, compare-and-set transactions on revisions; condition 4 in the infrastructure |
+| B10 | **Owner hints** | Node → client: 421 with an owner URL; client → another node | Hints only after authentication, the role check and the tenant-scoped lookup; the URL is the owner's configured client URL, read from its registration, never from a request; clients follow at most three hints with stop rules |
+
+### Threats and mitigations
+
+| ID | Threat (STRIDE) | Mitigation | Validation |
+| --- | --- | --- | --- |
+| T8.1 | **Unauthorized peer on the internal listener** reads a graph's checkpoint, log or snapshot, or triggers a cutover (I, T, D) | Condition 1 (only nodes reach the listener) and condition 2 (peer authentication) in the infrastructure. In Knotrel: every request must name a move recorded in the catalog for that graph, with its epoch, destination and token; anything else answers 403 `transfer_refused` before the graph is read; the listener exists only in cluster mode | `listener_tests.rs::requests_must_present_the_migration`, `a_server_without_cluster_mode_has_no_transfers`; `transfer_tests.rs::the_source_refuses_requests_that_do_not_match_the_migration`; `knotrel-cluster` `memory/tests.rs::transfers_are_accepted_only_for_the_open_migration_its_destination_epoch_and_token`; conditions 1 and 2: doc only |
+| T8.2 | **Eavesdropping or tampering between nodes**: graph data and the transfer token travel in clear HTTP (I, T) | Condition 3 (mesh mutual TLS or an encrypted overlay). In Knotrel: the checksums of the checkpoint, snapshot and log formats detect accidental corruption; the destination verifies the final position before the commit. Checksums are not a defense against a deliberate modification, and the token adds a check without protecting the channel | Storage format checksum tests (`knotrel-storage` `format.rs`, `wal/segment.rs::cut_or_damaged_frames_are_torn`, `structurally_invalid_bodies_are_corrupt`); `transfer_tests.rs::a_final_position_the_source_never_reached_is_refused`; condition 3: doc only. Native mutual TLS: [#223](https://github.com/knotrel/knotrel/issues/223) |
+| T8.3 | **Token disclosure** through logs or error bodies (I) | The token is 256 random bits, kept in etcd; its `Debug` form is redacted, and a refusal names a missing or invalid header, never its value | `knotrel-cluster` `tests.rs::tokens_round_trip_through_hex_and_stay_redacted` |
+| T8.4 | **Two owners**: a paused, partitioned or restarted node keeps serving a graph that another node now owns (T) | Every claim creates a new epoch and requires that no earlier claim remains; claims are bound to the node lease; a node serves only while it holds the claim and its local lease deadline (time the renewal was sent + 10 s − 1 s drift margin) has not passed, checked at admission, under the write lock and before every answer; a change applied when the deadline passes before its answer answers 503 `commit_unconfirmed`; a returning node whose copy the catalog no longer names at its epoch quarantines it; commit and abort of a move exclude each other | `knotrel-runtime` `fence.rs::a_deadline_passing_before_the_lock_applies_nothing`, `a_read_whose_deadline_passes_is_not_served`, `a_write_synced_before_the_deadline_and_answered_after_it_is_unconfirmed`; `cluster.rs::a_lost_lease_stops_serving_with_no_effect`, `a_deadline_passing_during_a_request_has_no_confirmed_effect`; `knotrel-cluster` `memory/tests.rs::a_claim_while_an_old_claim_lives_is_refused_even_for_the_same_node`, `a_late_commit_after_an_abort_and_a_new_move_is_refused`; `adoption_tests.rs::a_recorded_epoch_is_claimed_or_refused_by_the_catalog`; condition 5 (clock rate): doc only |
+| T8.5 | **A no-effect answer that did apply**: a client resends a write after 421 or 503 and it applies twice (T) | 421 `graph_not_owned`, 503 `graph_moving` and 503 `graph_owner_unavailable` are given only before admission or under the write lock before anything is applied; a possible commit answers 503 `commit_unconfirmed` (unknown outcome); the idempotency window of a durable graph moves with it | `node_tests/contract.rs::a_no_effect_answer_changes_nothing_on_any_node`, `a_retry_with_the_same_key_settles_an_unconfirmed_commit` |
+| T8.6 | **Hint as an existence oracle**: a principal learns that a graph of another tenant exists, or where it lives (I) | The hint comes after authentication, the role check and the lookup in the caller's tenant scope; a graph outside it answers 404 `graph_not_found` on every node; an unknown graph answers 404 on every node | `cluster.rs::requests_for_graphs_not_served_here_are_answered_from_the_catalog` (unknown graph); tenant scope across nodes: see C1 |
+| T8.7 | **Hint redirection**: a client is sent to an endpoint that is not a cluster node and hands it its request and credentials (S, I) | The hint URL is the owner's `KNOTREL_CLUSTER_ADVERTISE_URL`, validated at startup (origin only, no user information, path, query or fragment), stored under the owner's registration and never taken from a request; the internal listener is never named. Clients accept only known node origins and never follow `https://` to `http://` ([following owner hints](cluster-deployment.md#following-owner-hints)) | `configuration.rs::advertised_and_etcd_origins_are_parsed_strictly`; `node_tests/contract.rs::a_client_following_the_owner_hint_reaches_the_owner`; client-side allowlist: doc only |
+| T8.8 | **Hint loops** between nodes with diverging views of the catalog (D) | Clients follow at most three hints and stop on a hint that names the node that gave it, or the same node as the previous hint with an epoch not higher | Doc only (client rule) |
+| T8.9 | **Unauthorized access to etcd**: a client without an accepted certificate reads or rewrites the catalog (S, T, I) | etcd endpoints must be `https://`; Knotrel presents a client certificate and verifies etcd's server certificate against `KNOTREL_CLUSTER_ETCD_CA_FILE`; etcd is dedicated, runs with `--client-cert-auth`, and its client CA signs only Knotrel node certificates (condition 4, as amended on 2026-12-07) | `knotrel-cluster` `etcd/transport.rs::endpoints_need_https_a_host_and_a_port`; `scripts/start-test-etcd.sh` asserts that etcd refuses a request without a client certificate (`cluster-etcd.yml`); certificate issuance: doc only |
+| T8.10 | **Compromised node** (E, T, I, D) | None beyond the boundary: a node's etcd certificate grants read and write access to the whole catalog (C2), so a compromised node can rewrite owners and epochs, read every transfer token and request any moving graph's data, delete catalog entries, and point hints at any URL it registers. It cannot read graphs other nodes own outside a move | Doc only; blast radius is the cluster |
+| T8.11 | **Compromised, replaced or rolled-back etcd** (T, D) | None in Knotrel beyond the epoch checks: a node trusts the catalog it reads. A node that restarts against a catalog with no entry for a graph it had claimed deletes its local copy, as for a graph deleted while it was down (C3; quarantined instead, and a start against another etcd cluster refused, before the 1.5.0 release); copies whose epoch no longer matches are quarantined, not served. Stop every node before restoring etcd ([cluster deployment guide](cluster-deployment.md#etcd)) | Doc only |
+| T8.12 | **Loss of etcd** makes every created graph unavailable (D) | Each node stops serving its created graphs once its lease deadline passes and answers 503 `graph_owner_unavailable`, with nothing applied; the default graph keeps serving; nodes claim their graphs again when etcd returns. Run three or five etcd members | `cluster.rs::a_lost_lease_stops_serving_with_no_effect`; etcd availability: doc only |
+| T8.13 | **Cluster code reachable without cluster mode** (E, D) | Without `KNOTREL_CLUSTER=true` every `KNOTREL_CLUSTER_*` variable fails startup, no etcd connection is opened and no internal listener is bound | `configuration.rs::cluster_settings_are_refused_without_cluster_mode`; `published_binary.rs::the_published_binary_serves_without_etcd`; `listener_tests.rs::a_server_without_cluster_mode_has_no_transfers` |
+| T8.14 | **Cluster-wide disclosure through the administration routes** `GET /v1/cluster/nodes`, `/v1/cluster/graphs` and `/v1/cluster/graphs/{graph_id}`: node URLs and capacities, every tenant's graph identifiers, owners, epochs and moves (I) | Read-only: they change nothing and show no record fields (`name`, `metadata`). They exist only in cluster mode (404 otherwise). Without authentication they are open, like every route, to whoever reaches the client listener (T1.2). With gateway-verified identity they need the `cluster-admin` role, which no other role implies, and the `changes` audit level records every request, allowed or refused. A catalog that cannot be read answers 503 `cluster_unavailable` | `admin_tests.rs::the_routes_need_the_cluster_admin_role`, `the_routes_are_unknown_without_cluster_mode`, `an_unreadable_catalog_answers_cluster_unavailable`, `listing_parameters_are_checked`; role grant: doc only |
+
+### Findings
+
+| ID | Finding | Severity within the trust model | Proposed fix |
+| --- | --- | --- | --- |
+| C1 | **No cluster-mode test that the tenant scope comes before the hint.** The order is implemented (the catalog lookup is scoped to the caller's tenant) and tested for a single node, but no test sends a request for another tenant's graph to a non-owner node with gateway-verified identity and asserts 404 rather than 421 | Low: implementation follows ADR 0027 decision 2 | A contract test with two tenants and three nodes asserting 404 `graph_not_found` on the owner and on the other nodes, for every per-graph route class |
+| C2 | **etcd cannot restrict a node to its own keys.** Knotrel uses etcd's JSON gateway, which ignores the client certificate's common name for etcd's user authentication: with `etcdctl auth enable`, etcd refuses every Knotrel request (verified with etcd 3.6.5). Even with user authentication, claims, catalog entries, tenant counts, moves, tokens and reservations are written by whichever node creates, claims or moves a graph, so per-node rules could cover only node registrations | Medium: widens the blast radius of one node's credentials to the whole cluster (T8.10) | **Decided by the maintainer on 2026-12-07** (amendments of [ADR 0025](architecture/0025-etcd-control-plane.md#amendment-of-2026-12-07), [ADR 0026](architecture/0026-ownership-epochs-and-fencing.md#amendment-of-2026-12-07) and [ADR 0029](architecture/0029-migration-transport-trust-boundary.md#amendment-of-2026-12-07)): the supported deployment uses a dedicated etcd whose client CA signs only Knotrel node certificates, and any node holding such a certificate can write any Knotrel key. Per-node key isolation is deferred to [#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS ([#223](https://github.com/knotrel/knotrel/issues/223)) |
+| C3 | **A node deletes local graphs that the catalog does not list.** At restart, a graph the node had claimed but that has no catalog entry is deleted locally. A wrong `KNOTREL_CLUSTER_ETCD_ENDPOINTS`, a rebuilt or rolled-back etcd, or a compromised etcd therefore makes nodes delete data | Medium for integrity and availability: one configuration or recovery mistake loses every affected graph's local data | **Decided by the maintainer on 2026-12-07; changes before the 1.5.0 release:** the node quarantines such a copy instead of deleting it, and refuses to start when etcd's cluster identity differs from the one it recorded |
+
+### Residual risks of cluster mode
+
+- The internal listener has no authentication or encryption of its own; its
+  protection is entirely the infrastructure's (conditions 1 to 3) until
+  [#223](https://github.com/knotrel/knotrel/issues/223).
+- Any accepted etcd certificate is a full credential for the cluster: it
+  can write any Knotrel key (C2, ADR 0025 decision 3 as amended on
+  2026-12-07). Per-node key isolation is deferred to
+  [#333](https://github.com/knotrel/knotrel/issues/333), together with
+  [#223](https://github.com/knotrel/knotrel/issues/223).
+- A graph whose owner is lost is unavailable until the owner returns or the
+  operator acts; Knotrel cannot fence another host, so confirming that a lost
+  owner has stopped before its data is adopted is the operator's
+  responsibility ([ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)).
+- Lease fencing assumes clock rates within 10 % of etcd's (condition 5).
