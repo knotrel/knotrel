@@ -177,6 +177,9 @@ async fn settled_stats(app: &axum::Router, id: &str) -> (StatusCode, Value) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_before_or_rolled_back_at_the_swap_leaves_the_graph_unchanged() {
+    // The feeder lease is 60 s on the shared test clock, which other tests
+    // of this binary move forward under this lock.
+    let _clock = crate::service::lock_clock_for_test().await;
     for engine in ENGINES {
         for fault in [Fault::Staged, Fault::SwapRefused, Fault::RolledBack] {
             let dirs = Dirs::new("unchanged");
@@ -194,9 +197,8 @@ async fn a_failure_before_or_rolled_back_at_the_swap_leaves_the_graph_unchanged(
             assert_eq!(after["generation"], 1, "{engine} {fault:?}");
             assert_eq!(after["edge_count"], 2, "{engine} {fault:?}");
             assert_eq!(after["source_position"], "pos-11", "{engine} {fault:?}");
-            // Still synchronized in generation 1: `ready`, or `stale` once
-            // the lease reads as expired (other tests in this binary move
-            // the shared test clock forward).
+            // Still synchronized in generation 1: `ready`, or `stale` if the
+            // lease reads as expired.
             let status = after["sync_status"].as_str().unwrap();
             assert!(
                 status == "ready" || status == "stale",
@@ -217,6 +219,9 @@ async fn a_failure_before_or_rolled_back_at_the_swap_leaves_the_graph_unchanged(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failure_after_the_files_moved_fails_the_graph_until_a_restart() {
+    // The feeder lease is 60 s on the shared test clock, which other tests
+    // of this binary move forward under this lock.
+    let _clock = crate::service::lock_clock_for_test().await;
     for engine in ENGINES {
         // Set aside and not renamed back: startup puts the previous files
         // back. Swapped but unconfirmed: startup serves the restored ones.
@@ -253,6 +258,9 @@ async fn a_failure_after_the_files_moved_fails_the_graph_until_a_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_snapshot_being_published_refuses_the_replace() {
+    // The feeder lease is 60 s on the shared test clock, which other tests
+    // of this binary move forward under this lock.
+    let _clock = crate::service::lock_clock_for_test().await;
     let dirs = Dirs::new("snapshot-running");
     let app = dirs.app();
     let (id, _) = backed_up(&app, "compact-bfs").await;
