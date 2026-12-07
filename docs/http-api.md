@@ -2126,7 +2126,9 @@ cannot move.
 `GET /v1/backups` on the new owner does not list backups taken on the old
 one. A restore that keeps the identity of a graph still in the cluster
 catalog answers 409 `graph_id_taken`. A graph whose owner is lost comes back
-only on a node given that owner's data, or it can be deleted from any node
+only on a node given that owner's data
+([adoption](#cluster-administration-cluster-mode-experimental)), or it can be
+deleted from any node
 ([ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)). A
 `standalone` graph is gone when its owner restarts, as in 1.4, and it keeps
 its content through a brief loss of contact with the cluster catalog.
@@ -2152,7 +2154,8 @@ Without cluster mode the `cluster` object is absent.
 ### Cluster administration (cluster mode, Experimental)
 
 The routes under `/v1/cluster/` show the cluster as the cluster catalog
-records it, move graphs between nodes and drain nodes. They exist only in cluster mode: without it these paths are
+records it, move graphs between nodes, drain nodes, and bring back a lost
+node's graphs. They exist only in cluster mode: without it these paths are
 unknown (404), as in 1.4. Any node answers them, for every node and every
 tenant. With authentication they need the `cluster-admin` role, and they are
 recorded by the `changes` audit level. Without authentication, like every
@@ -2167,6 +2170,9 @@ other route, they are open to whoever reaches the client listener.
 | `DELETE /v1/cluster/graphs/{graph_id}/move` | Withdraws the graph's move request: 204 |
 | `POST /v1/cluster/nodes/{node}/drain` | Drains the node: it takes no new graph and moves its graphs away; 202 with the drain |
 | `DELETE /v1/cluster/nodes/{node}/drain` | Ends the node's drain: 204 |
+| `POST /v1/cluster/graphs/{graph_id}/adopt` | Sent to a node started on a lost owner's data: makes it the graph's owner; 200 |
+| `GET /v1/cluster/copies` | The copies of graphs the receiving node keeps without serving them |
+| `DELETE /v1/cluster/copies/{graph_id}` | Removes one of those copies from the receiving node: 204 |
 
 A node is listed while its lease is alive. A node that stopped, crashed or
 lost contact with the cluster catalog drops out of the list until it joins
@@ -2300,6 +2306,64 @@ and a body other than `{"force": <boolean>}` or none answers 422
 `invalid_request`. When the cluster catalog cannot be reached the answer is
 503 `cluster_unavailable` and nothing changed; when the answer was lost it is
 503 `unavailable`, and `GET /v1/cluster/nodes` tells whether it changed.
+
+**When a node is lost.** Nothing moves a graph on its own. While its owner
+is gone, a graph answers 503 `graph_owner_unavailable` on every node, and
+`GET /v1/cluster/graphs` shows it with `owner_registered` `false`. There are
+three ways out:
+
+- Start the node again, on its data directory and with the same
+  `KNOTREL_CLUSTER_NODE_ID`, on the same host or another one. It serves its
+  graphs again on its own.
+- Adopt its graphs on another node identifier. First make sure the old
+  process is stopped for good, or its volume detached: Knotrel cannot check
+  that, and two processes writing the same graph lose data. Then start a
+  node with a new `KNOTREL_CLUSTER_NODE_ID` on the lost node's data
+  directory (its volume attached, or its files copied there), and send
+  `POST /v1/cluster/graphs/{graph_id}/adopt` to that node for each graph it
+  lists as `foreign` on `GET /v1/cluster/copies`. Each adopted graph is
+  owned and served by that node, with the lost node's data.
+- Delete the graph from any node with `DELETE /v1/graphs/{graph_id}`. Its
+  data is lost.
+
+```bash
+curl -X POST http://n3.example:8080/v1/cluster/graphs/g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90/adopt
+```
+
+```json
+{"id":"g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90","owner":"n3","epoch":"4"}
+```
+
+The node adopts a copy only when the cluster catalog names the node that
+recorded it as the graph's owner, that owner is not registered, and the
+copy has the graph's newest claim, so a copy taken before a later move or
+claim is refused. It cannot tell the owner's final files from an earlier
+snapshot of the same volume taken under the same claim: attach the volume
+as the owner left it. A refusal answers 409 `adoption_refused` and says
+why. When the answer is lost (503 `unavailable`), send the request again:
+it is accepted until the node owns the graph.
+
+**Copies kept without serving them.** A node keeps a graph's files without
+serving them when the cluster catalog gave the graph to another node, names
+a claim its copy does not know, or no longer has the graph (for example
+after the node was pointed at another etcd cluster). Such a copy is
+`quarantined`: it is never served or adopted again. A copy recorded by
+another node is `foreign` until it is adopted. `GET /v1/cluster/copies`
+lists both kinds for the node that receives it, unlike the other routes
+here, which answer for the whole cluster:
+
+```json
+{"node":"n3","copies":[{"id":"g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90",
+  "tenant":"acme","state":"foreign","recorded_by":"n1","epoch":"3"}]}
+```
+
+`DELETE /v1/cluster/copies/{graph_id}`, sent to that node, deletes such a
+copy's files. This deletes data and cannot be undone: a quarantined copy can
+be the last copy of a graph the cluster no longer has, so keep it until you
+know it is not needed. The answer is 204, or 202 while work admitted on the
+copy finishes. A graph the node serves, or one it keeps no such copy of,
+answers 404 `graph_not_found`; delete a served graph with
+`DELETE /v1/graphs/{graph_id}`.
 
 ### Internal listener (cluster mode, Experimental)
 

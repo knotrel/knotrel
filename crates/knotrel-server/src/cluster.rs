@@ -95,6 +95,7 @@ use crate::api::{ErrorCode, error_response};
 use crate::service::GraphState;
 
 pub(crate) mod admin;
+pub(crate) mod copies;
 pub(crate) mod placement;
 
 /// The lease time-to-live and renewal pacing of a node.
@@ -680,13 +681,19 @@ impl ClusterNode {
             })
             .await?;
         let epoch = claimed.value.epoch;
+        self.hold(key, lease, epoch);
+        Ok(epoch)
+    }
+
+    /// Holds the claim of `key` at `epoch`, granted under `lease`, unless
+    /// that lease was lost while the claim was in flight (which dropped
+    /// every claim).
+    fn hold(&self, key: Arc<str>, lease: LeaseId, epoch: Epoch) {
         let mut claims = self.inner.state.claims.lock();
-        // A lease lost while the claim was in flight dropped every claim.
         if matches!(*self.inner.state.lease.lock(), LeaseState::Held { lease: current, .. } if current == lease)
         {
             claims.held.insert(key, epoch);
         }
-        Ok(epoch)
     }
 
     /// Claims the graph a committed move hands to this node, its
@@ -900,6 +907,10 @@ impl ClusterNode {
     ///   deleted: an absent entry is no deletion record, and a wrong,
     ///   rebuilt or restored etcd has none either. Only an operator removes
     ///   the copy;
+    /// - this node's stamp one epoch ahead of an entry naming another
+    ///   owner is an operator's adoption whose outcome was not learned
+    ///   ([`copies`]): left to the operator ([`Adoption::Foreign`]), who
+    ///   sends it again;
     /// - an entry naming this node at the stamped epoch, or one less (a
     ///   claim recorded whose transaction failed), is claimed at the next
     ///   epoch, recorded first, and activated if its creation was never
@@ -948,6 +959,16 @@ impl ClusterNode {
         let owned = entry.value.owner == self.inner.node;
         if owned && entry.value.state == CatalogState::Deleting {
             return Adoption::Deleting(entry);
+        }
+        // An operator's adoption whose outcome was not learned recorded the
+        // next epoch here while the catalog still names the lost owner: the
+        // operator tries it again ([`copies`]).
+        let adopting = !owned
+            && entry.value.state != CatalogState::Deleting
+            && current.next() == Some(stamped);
+        if adopting {
+            tracing::warn!(%graph, owner = %entry.value.owner, "an adoption of the graph did not finish; only the operator may adopt it");
+            return Adoption::Foreign;
         }
         if !owned
             || entry.value.state == CatalogState::Deleting

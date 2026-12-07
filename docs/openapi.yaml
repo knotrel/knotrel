@@ -4371,6 +4371,185 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
 
+  /v1/cluster/graphs/{graph_id}/adopt:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: adopt_cluster_graph
+      x-knotrel-role: cluster-admin
+      summary: Adopt a lost owner's graph from its data
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4.
+
+        Send it to a node started on the data directory of the graph's lost owner (the owner's
+        volume attached to it, or its files copied there), under another node identifier. That
+        node then owns the graph and serves it with the lost owner's data. Before sending it,
+        make sure the old owner's process is stopped for good, or its volume detached: Knotrel
+        cannot check that.
+
+        The node checks its copy of the graph (`state` `foreign` on `GET /v1/cluster/copies`):
+        it was recorded by the node the catalog names as owner, that owner is not registered,
+        and the copy's newest claim is the catalog's, or one the catalog never recorded. A copy
+        made under an earlier claim is refused. Whether the files are the owner's final state,
+        not an earlier snapshot of its volume, is the operator's responsibility.
+      responses:
+        '200':
+          description: This node owns the graph and serves it.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterAdoption'
+              example:
+                id: g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90
+                owner: n3
+                epoch: '4'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: >-
+            The cluster catalog has no such graph, or the identifier is malformed
+            (`graph_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '409':
+          description: >-
+            The adoption is refused (`adoption_refused`); the message says why: this node keeps
+            no adoptable copy of the graph (none, or a quarantined one), the copy was not recorded
+            by the graph's owner or is older than its newest claim, the owner is registered, the
+            graph is being deleted, this node owns it already, a node holds a claim on it, or the
+            cluster changed meanwhile. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+              example:
+                result: error
+                code: adoption_refused
+                message: the owner is registered; only a lost owner's graph is adopted
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: >-
+            `cluster_unavailable`: the cluster catalog cannot be read or written now, or this node
+            has no lease; nothing was changed. `unavailable`: the answer was lost, so this node may
+            or may not own the graph; read the graph to learn which, or send the request again.
+            Also draining (`shutting_down`) or `request_timeout`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+  /v1/cluster/copies:
+    get:
+      x-knotrel-stability: experimental
+      operationId: list_cluster_copies
+      x-knotrel-role: cluster-admin
+      summary: List the copies this node keeps without serving them
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4. Unlike the other cluster routes, it
+        answers for the node that receives it: the copies are in its data directory.
+
+        Lists, in identifier order, the graphs whose files this node keeps but does not serve:
+        `quarantined` copies (the cluster gave the graph to another node, or no longer has it;
+        never served or adopted again), and `foreign` copies (recorded by another node, for
+        example after starting this node on a lost node's data directory; see
+        `POST /v1/cluster/graphs/{graph_id}/adopt`).
+      responses:
+        '200':
+          description: This node's copies
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterCopyList'
+              example:
+                node: n3
+                copies:
+                  - id: g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90
+                    tenant: acme
+                    state: foreign
+                    recorded_by: n1
+                    epoch: '3'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/DrainingOrTimeout'
+  /v1/cluster/copies/{graph_id}:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    delete:
+      x-knotrel-stability: experimental
+      operationId: remove_cluster_copy
+      x-knotrel-role: cluster-admin
+      summary: Remove a copy this node keeps without serving it
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4. It answers for the node that
+        receives it.
+
+        Deletes the files of a `quarantined` or `foreign` copy listed by
+        `GET /v1/cluster/copies`. This deletes data and cannot be undone: a quarantined copy may
+        be the only copy left of a graph the cluster no longer has, and a foreign copy may be a
+        lost owner's only data. The cluster catalog is not changed.
+      responses:
+        '202':
+          description: The copy is being removed; work admitted on it still drains.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GraphDeleting'
+        '204':
+          description: The copy is removed.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: >-
+            This node keeps no quarantined or foreign copy of the graph, or the identifier is
+            malformed (`graph_not_found`). A graph this node serves is deleted with
+            `DELETE /v1/graphs/{graph_id}`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: >-
+            `unavailable`: the copy is deleted, but its files could not be removed; the node
+            removes them when it starts again. Also draining (`shutting_down`) or
+            `request_timeout`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+
 components:
   securitySchemes:
     GatewayIdentity:
@@ -5057,6 +5236,53 @@ components:
               type: string
               description: The node being drained.
         - $ref: '#/components/schemas/ClusterDrain'
+    ClusterAdoption:
+      type: object
+      required: [id, owner, epoch]
+      properties:
+        id:
+          type: string
+        owner:
+          type: string
+          description: The adopting node, now the graph's owner.
+        epoch:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The ownership epoch it claimed, as a decimal string.
+    ClusterCopyList:
+      type: object
+      required: [node, copies]
+      properties:
+        node:
+          type: string
+          description: The node that answered; the copies are in its data directory.
+        copies:
+          type: array
+          items:
+            $ref: '#/components/schemas/ClusterCopy'
+    ClusterCopy:
+      type: object
+      required: [id, tenant, state, recorded_by, epoch]
+      properties:
+        id:
+          type: string
+        tenant:
+          type: [string, 'null']
+          description: The owning tenant; `null` for the local tenant of a server without authentication.
+        state:
+          type: string
+          enum: [quarantined, foreign]
+          description: >-
+            `quarantined`: the cluster gave the graph to another node, or no longer has it; the
+            copy is never served or adopted again. `foreign`: recorded by another node; it can be
+            adopted with `POST /v1/cluster/graphs/{graph_id}/adopt`.
+        recorded_by:
+          type: [string, 'null']
+          description: The node that recorded the copy's newest claim, if any.
+        epoch:
+          type: [string, 'null']
+          pattern: '^[0-9]+$'
+          description: That claim's ownership epoch, as a decimal string.
     ClusterDrainBody:
       type: object
       additionalProperties: false
@@ -5592,6 +5818,8 @@ components:
           lease, is not registered, or the control plane cannot be reached); nothing was applied.
         - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
           outcome is unknown, so retry with the same `Idempotency-Key`.
+        - `adoption_refused` (409): an adoption of a lost owner's graph is refused; the message
+          says why. Nothing was changed.
         - `cluster_node_not_found` (404): the cluster administration routes name a node that is
           not registered; nothing was changed.
         - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
@@ -5599,6 +5827,7 @@ components:
         - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
           why. Nothing was changed.
       enum:
+        - adoption_refused
         - authority_mismatch
         - backup_corrupt
         - backup_exists

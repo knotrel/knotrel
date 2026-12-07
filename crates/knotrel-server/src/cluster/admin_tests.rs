@@ -667,6 +667,7 @@ async fn the_routes_need_the_cluster_admin_role() {
         "/v1/cluster/nodes".to_owned(),
         "/v1/cluster/graphs".to_owned(),
         format!("/v1/cluster/graphs/{G1}"),
+        "/v1/cluster/copies".to_owned(),
     ] {
         let (status, _, _) = read(&n0.app, &path, &[]).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED, "{path}");
@@ -695,10 +696,17 @@ async fn the_routes_need_the_cluster_admin_role() {
             assert_eq!(response.status(), expected, "{method}");
         }
     }
-    let path = "/v1/cluster/nodes/n9/drain";
-    for (method, expected) in [
-        ("POST", StatusCode::NOT_FOUND),
-        ("DELETE", StatusCode::NO_CONTENT),
+    let adopt = format!("/v1/cluster/graphs/{G1}/adopt");
+    let copy = format!("/v1/cluster/copies/{G1}");
+    for (path, method, expected) in [
+        ("/v1/cluster/nodes/n9/drain", "POST", StatusCode::NOT_FOUND),
+        (
+            "/v1/cluster/nodes/n9/drain",
+            "DELETE",
+            StatusCode::NO_CONTENT,
+        ),
+        (adopt.as_str(), "POST", StatusCode::CONFLICT),
+        (copy.as_str(), "DELETE", StatusCode::NOT_FOUND),
     ] {
         for (headers, expected) in [
             (&tenant_admin[..], StatusCode::FORBIDDEN),
@@ -714,7 +722,7 @@ async fn the_routes_need_the_cluster_admin_role() {
                 .oneshot(request.body(Body::empty()).unwrap())
                 .await
                 .unwrap();
-            assert_eq!(response.status(), expected, "{method}");
+            assert_eq!(response.status(), expected, "{method} {path}");
         }
     }
 }
@@ -726,6 +734,7 @@ async fn the_routes_are_unknown_without_cluster_mode() {
         "/v1/cluster/nodes",
         "/v1/cluster/graphs",
         &format!("/v1/cluster/graphs/{G1}"),
+        "/v1/cluster/copies",
     ] {
         let (status, body) = get(&app, path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
@@ -735,6 +744,8 @@ async fn the_routes_are_unknown_without_cluster_mode() {
     for path in [
         format!("/v1/cluster/graphs/{G1}/move"),
         "/v1/cluster/nodes/n0/drain".to_owned(),
+        format!("/v1/cluster/graphs/{G1}/adopt"),
+        format!("/v1/cluster/copies/{G1}"),
     ] {
         for method in ["POST", "DELETE"] {
             let (status, body) = send(&app, method, &path, Some("{}")).await;

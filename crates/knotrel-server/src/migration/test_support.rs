@@ -496,6 +496,14 @@ impl Process {
         assert!(self.node.is_none(), "crash the process first");
         self.boot().await;
     }
+
+    /// Starts a node named `name` on this process's data directory after
+    /// [`Self::crash`], as an operator attaching a lost node's volume to
+    /// another node would.
+    pub(crate) async fn restart_as(&mut self, name: &'static str) {
+        self.name = name;
+        self.restart().await;
+    }
 }
 
 impl Drop for Process {

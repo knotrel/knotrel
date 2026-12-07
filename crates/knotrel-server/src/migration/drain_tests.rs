@@ -189,3 +189,40 @@ async fn the_drained_node_moves_its_graphs_on_its_own() {
     assert!(!tick(None).await);
     drop(n1);
 }
+
+#[tokio::test]
+async fn anti_affinity_spreads_a_drained_tenants_graphs() {
+    let plane = MemoryControlPlane::new();
+    let script = Arc::new(ScriptedPlane::new(plane.connect()));
+    let build = Build {
+        plane: Some(Arc::clone(&script) as Arc<dyn ControlPlane>),
+        listening: true,
+        settings: Some(Box::new(|settings: crate::ClusterSettings| {
+            settings.with_anti_affinity(crate::AntiAffinity::Tenant)
+        })),
+        ..Build::default()
+    };
+    let n0 = node_built(&plane, "n0", build).await;
+    keep_lease(&n0);
+    // Created while n0 is alone, so both stay there.
+    let first = create(&n0, json!({"mode": "durable"})).await;
+    let second = create(&n0, json!({"mode": "durable"})).await;
+    let _n1 = node(&plane, "n1").await;
+    let _n2 = node(&plane, "n2").await;
+    drain(&n0, "n0", false).await;
+    // The tenant's graphs cannot be counted: the next round tries again.
+    let unavailable = ControlPlaneError::Unavailable("scripted".into());
+    script.fail("list_graphs", unavailable, 2);
+    round(n0.cluster()).await;
+    assert_eq!(destination(&n0, &first).await, None);
+    assert_eq!(destination(&n0, &second).await, None);
+    // Both nodes have the same room: the second graph goes to the node
+    // without one of the tenant's graphs.
+    round(n0.cluster()).await;
+    let mut destinations = vec![
+        destination(&n0, &first).await.unwrap(),
+        destination(&n0, &second).await.unwrap(),
+    ];
+    destinations.sort();
+    assert_eq!(destinations, ["n1", "n2"]);
+}
