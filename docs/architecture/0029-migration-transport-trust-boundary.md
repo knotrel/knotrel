@@ -4,7 +4,8 @@ Status: Accepted on 2026-12-05 (knotrel/knotrel#292). On 2026-12-05 the
 maintainer chose a private network or a service mesh for migration traffic
 in v1.5.0, leaving native mTLS to
 [#223](https://github.com/knotrel/knotrel/issues/223) (Q5). The same decision
-requires the infrastructure's guarantees to be stated. Issue:
+requires the infrastructure's guarantees to be stated. Condition 4 amended
+by the maintainer on 2026-12-07 ([amendment](#amendment-of-2026-12-07)). Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161).
 
 Related: [ADR 0017](0017-authentication-and-trust-boundary.md) (trust
@@ -45,15 +46,29 @@ authenticates every request.
    3. *Confidentiality and integrity in transit.* Graph data is encrypted
       and protected against modification between nodes, by mesh mTLS or an
       encrypted overlay such as WireGuard or IPsec.
-   4. *A protected control plane.* etcd is reachable only with client
-      certificates, and its access rules let nodes write only their own keys
-      and read the transfer tokens.
+   4. *A protected control plane.* etcd is a dedicated cluster, reachable
+      only over TLS with client certificates, and its client CA signs only
+      Knotrel node certificates. Any node holding such a certificate can
+      write any Knotrel key and read the transfer tokens
+      ([amendment](#amendment-of-2026-12-07)).
    5. *Bounded clock rate.* Node clocks may differ, but their rates stay
       within the drift margin the leases assume
       ([ADR 0026](0026-ownership-epochs-and-fencing.md)).
 
    A deployment that does not meet them is unsupported, like exposure E4 of
    ADR 0017.
+
+## Amendment of 2026-12-07
+
+Decided by the maintainer on 2026-12-07. Condition 4 first said that etcd's
+access rules let nodes write only their own keys and read the transfer
+tokens. etcd cannot enforce that with Knotrel 1.5 (see the
+[amendment of ADR 0025](0025-etcd-control-plane.md#amendment-of-2026-12-07)).
+Condition 4 now requires a dedicated etcd whose client CA signs only Knotrel
+node certificates, and states that any node holding such a certificate can
+write any Knotrel key. Per-node key isolation is deferred to a follow-up
+issue, together with native mTLS
+([#223](https://github.com/knotrel/knotrel/issues/223)).
 
 ## Alternatives considered
 
