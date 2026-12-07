@@ -200,21 +200,37 @@ treat it as critical state.
   warning below before restoring one.
 
 **Never point a node at another or an emptied catalog.** A node trusts the
-catalog it reads. When it restarts, it deletes the local copy of each graph it
-had claimed whose catalog entry is gone, because that is how a graph deleted
-while its owner was down is completed. So a node started against the wrong
-etcd endpoints, against a rebuilt or wiped etcd, or against etcd restored from
-a snapshot taken before some graphs were created, **deletes those graphs'
-local data**. A restored snapshot also rolls back ownership: graphs moved
-after it are named under their old owner, and copies whose recorded epoch no
-longer matches are quarantined (kept on disk, never served). If etcd must be
-restored, stop every Knotrel node first, take a backup of each node's data
-directory (and its graphs' backups), and plan the recovery before starting any
-node again.
+catalog it reads, with two safeguards:
 
-This behavior changes before the 1.5.0 release: such a copy will be
-quarantined instead of deleted, and a node will refuse to start against an
-etcd cluster other than the one it recorded.
+- **It never joins another etcd cluster.** The first time a node reaches etcd,
+  it records etcd's cluster ID in its data directory. If its
+  `KNOTREL_CLUSTER_ETCD_ENDPOINTS` later reach another etcd cluster, such as a
+  wrong endpoint or a rebuilt or wiped etcd, the node refuses to start, with
+  an error that names both cluster IDs. If etcd cannot be reached at startup,
+  the node starts and runs the same check before it joins, and never joins
+  another cluster. Nothing is claimed, changed or deleted on either side.
+- **It never deletes data because a catalog entry is missing.** When a node
+  restarts, it quarantines the local copy of each graph it had claimed whose
+  catalog entry is gone: the copy is kept on disk and never served or loaded
+  again. Removing a quarantined copy is an operator action. A node deletes a
+  local copy only when the catalog records the deletion for it: a deletion
+  marked while it still held the graph, which it completes when it returns.
+  A graph deleted through another node once no node held it loses its entry
+  at once, so its old owner quarantines its copy.
+
+Restoring etcd from a snapshot still needs care. A restored etcd may keep its
+cluster ID, so the first safeguard does not apply. It also rolls back
+ownership: graphs moved after the snapshot are named under their old owner,
+and copies whose recorded epoch no longer matches are quarantined. Graphs
+created after the snapshot have no entry, so their copies are quarantined
+too. If etcd must be restored, stop every Knotrel node first, take a backup of
+each node's data directory (and its graphs' backups), and plan the recovery
+before starting any node again.
+
+Replacing etcd with a new cluster on purpose cannot be done in place yet: a
+node whose data directory recorded the old cluster never joins the new one.
+The only way today is to start the node with a new data directory and restore
+its graphs from backups.
 
 **What happens when etcd is unavailable.** Each node holds a 10 second lease in
 etcd, renewed every 3 seconds. A node that cannot renew stops serving its
@@ -387,9 +403,11 @@ Nothing moves a graph on its own. While its owner is down, a graph answers
   ([ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)).
 - **Restore a backup** under a new identity, as in 1.4: writes after the
   backup are not in it. Backup directories are per node.
-- **Delete** the graph from any node, with `graph-admin` on its tenant.
+- **Delete** the graph from any node, with `graph-admin` on its tenant. If
+  the lost node comes back, it quarantines its copy of the deleted graph.
 
-A copy that a node finds the catalog has given to another node, or that was
-recorded under an older epoch, is **quarantined**: kept on disk for the
-operator, never served and never adopted. Remove it once you have confirmed
-that the current owner has the data.
+A copy that a node finds the catalog has given to another node, recorded
+under an older epoch, or no longer listed at all is **quarantined**: kept on
+disk for the operator, never served and never adopted. Remove it once you
+have confirmed that the data is no longer needed or that the current owner
+has it.
