@@ -1305,6 +1305,41 @@ impl ServerConfig {
         Ok(self)
     }
 
+    /// Checks, in cluster mode, that the etcd cluster the endpoints reach is
+    /// the one this data directory joined first, and records it on the
+    /// first start (experimental, new in 1.5). Call it at startup, before
+    /// serving: the node checks again before every join, so an etcd that
+    /// cannot be reached now is only logged. Without cluster mode it does
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] when the data directory belongs to another etcd
+    /// cluster (a wrong endpoint, or a rebuilt or restored etcd), or the
+    /// cluster ID cannot be recorded: the server must not start.
+    pub async fn verify_etcd_cluster(&self) -> Result<(), ConfigError> {
+        let (Some(link), Some(persistence)) = (
+            self.cluster().and_then(ClusterSettings::control_plane_link),
+            self.persistence(),
+        ) else {
+            return Ok(());
+        };
+        match crate::cluster::pin_etcd_cluster(link.plane.as_ref(), persistence).await {
+            Ok(id) => {
+                tracing::info!(etcd_cluster = %id, "the etcd cluster is the data directory's");
+                Ok(())
+            }
+            Err(crate::cluster::PinError::Plane(error)) => {
+                tracing::warn!(%error, "the etcd cluster ID cannot be read yet; it is checked before joining");
+                Ok(())
+            }
+            Err(error) => Err(ConfigError(format!(
+                "{}: {error}",
+                Setting::ClusterEtcdEndpoints
+            ))),
+        }
+    }
+
     /// The cluster settings set by [`Self::with_cluster`], or `None` when
     /// cluster mode is off (the default; experimental, new in 1.5).
     pub fn cluster(&self) -> Option<&ClusterSettings> {

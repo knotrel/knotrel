@@ -2333,20 +2333,6 @@ fn placed_graph(text: &str) -> Option<(EngineConfig, GraphKind, Residency, Graph
     Some((engine, kind, residency, record))
 }
 
-/// Deletes, after a restart, the local copy of graph `id` of `tenant`, which
-/// the cluster catalog no longer has (ADR 0031 decision 4). The copy holds
-/// no claim, so nothing is served from it meanwhile.
-pub(crate) async fn delete_unclaimed(
-    service: &Service,
-    graphs: &Graphs,
-    tenant: TenantId,
-    id: &GraphId,
-) {
-    if let Ok(handle) = service.runtime().get(&tenant, id) {
-        let _ = delete_local(service, graphs, tenant, handle, Precondition::None).await;
-    }
-}
-
 /// Deletes the registered local copy `handle` of `tenant`, which no claim
 /// covers (a copy kept without serving it), at an operator's request: 204,
 /// or 202 while admitted work drains.

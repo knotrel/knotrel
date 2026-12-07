@@ -759,3 +759,11 @@ mod tests;
 #[cfg(test)]
 #[path = "destination_crash_tests.rs"]
 mod crash_tests;
+
+#[cfg(test)]
+#[path = "lost_lease_tests.rs"]
+mod lost_lease_tests;
+
+#[cfg(test)]
+#[path = "fault_tests.rs"]
+mod fault_tests;
