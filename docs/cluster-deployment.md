@@ -187,7 +187,7 @@ treat it as critical state.
   one node's keys from another's. Do not turn on etcd's user authentication
   (`etcdctl auth enable`): Knotrel 1.5 does not support it, and etcd then
   refuses every request from Knotrel nodes. Per-node key isolation is planned
-  together with native mutual TLS
+  in [#333](https://github.com/knotrel/knotrel/issues/333), together with native mutual TLS
   ([#223](https://github.com/knotrel/knotrel/issues/223)).
 - **Network.** Only the Knotrel nodes and etcd's own members need to reach
   etcd's client port.

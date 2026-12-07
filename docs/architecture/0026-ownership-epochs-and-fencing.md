@@ -96,7 +96,7 @@ a claim's key is named after the graph, not the node, and etcd's user
 authentication does not work with Knotrel's client. A node holding an
 accepted certificate can therefore write any claim. The handover invariant
 still holds among nodes that run Knotrel's code; a compromised node is
-outside it. Per-node key isolation is deferred to a follow-up issue,
+outside it. Per-node key isolation is deferred to [#333](https://github.com/knotrel/knotrel/issues/333),
 together with native mTLS ([#223](https://github.com/knotrel/knotrel/issues/223)).
 
 ## Alternatives considered
