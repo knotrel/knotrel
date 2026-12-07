@@ -351,6 +351,29 @@ A feeder whose graph moved gets 421 from the old owner, then 409
 `stale_instance_id` from the new one: it opens a new session there, resumes
 after `applied_source_position` and sends a barrier, as after a restart.
 
+## Observing the cluster
+
+Any node answers the read-only administration routes, for every node and
+every tenant
+([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)):
+
+- `GET /v1/cluster/nodes` lists the nodes whose lease is alive, with the
+  capacity each advertises for placement. A stopped or cut-off node drops out
+  of the list until it joins again.
+- `GET /v1/cluster/graphs` lists every tenant's graphs, in pages, with their
+  owner, epoch and state.
+- `GET /v1/cluster/graphs/{graph_id}` shows one graph with its ownership claim
+  and its planned move, if any. `owner_registered: false` or `claim: null`
+  tells you that the owner is lost or restarting.
+
+With authentication these routes need the `cluster-admin` role, which sees
+across tenants: give it only to the cluster's operators. The `changes` audit
+level records them. Without authentication they are open, like every other
+route, to whoever reaches the client listener. When the cluster catalog
+cannot be read they answer 503 `cluster_unavailable`. Use them during rolling
+restarts to check that a node is listed again and that its graphs show a
+claim.
+
 ## When a node is lost
 
 Nothing moves a graph on its own. While its owner is down, a graph answers
