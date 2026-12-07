@@ -1264,9 +1264,10 @@ pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
         Route::FeederEvents => (Action::FeederData, default_graph()),
         Route::FeederImport => (Action::Import, default_graph()),
         Route::Snapshots => (Action::GraphAdmin, default_graph()),
-        Route::ClusterNodes | Route::ClusterGraphs | Route::ClusterGraph => {
-            (Action::ClusterAdmin, Resource::Cluster)
-        }
+        Route::ClusterNodes
+        | Route::ClusterGraphs
+        | Route::ClusterGraph
+        | Route::ClusterGraphMove => (Action::ClusterAdmin, Resource::Cluster),
         Route::Graphs | Route::Graph | Route::Backups | Route::Backup | Route::BackupRestore => {
             return None;
         }

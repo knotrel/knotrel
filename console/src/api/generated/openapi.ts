@@ -1448,13 +1448,56 @@ export interface paths {
      *     path is unknown (404 with an empty body), as in 1.4. Any node answers from the cluster
      *     catalog, whatever the graph's tenant.
      *
-     *     The graph's catalog entry, as in the listing, with its ownership claim and its planned
-     *     move, if any. The values are read one after another, not at one instant.
+     *     The graph's catalog entry, as in the listing, with its ownership claim, its planned
+     *     move and its move request, if any. The values are read one after another, not at one
+     *     instant.
      */
     get: operations['get_cluster_graph'];
     put?: never;
     post?: never;
     delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
+  '/v1/cluster/graphs/{graph_id}/move': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Request a move of one graph to another node
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4. Any node records the request.
+     *
+     *     Records a request to move the graph to `destination` and reserves room for it there, by
+     *     the capacity the destination advertises. The destination then carries the move out on
+     *     its own: it copies the graph while the owner keeps serving it, takes it over after a
+     *     short write pause, and removes the request. If the move fails, the request stays,
+     *     `failed`, with the reason, and the graph stays with its owner. Follow the request on
+     *     `GET /v1/cluster/graphs/{graph_id}` (`move_request`, then `move`, then `owner`).
+     *
+     *     Only `durable` graphs and `external`/`snapshot` graphs move (`movable`). The destination
+     *     checks its memory budget when it takes the graph over.
+     */
+    post: operations['request_cluster_graph_move'];
+    /**
+     * Withdraw a graph's move request
+     * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body), as in 1.4. Any node answers.
+     *
+     *     Removes the graph's move request, `pending` or `failed`, and the room it reserved. A move
+     *     the destination has begun is not withdrawn (409): it ends on its own, moved or not.
+     */
+    delete: operations['withdraw_cluster_graph_move'];
     options?: never;
     head?: never;
     patch?: never;
@@ -1616,6 +1659,8 @@ export interface components {
       claim: components['schemas']['ClusterClaim'] | null;
       /** @description The graph's planned move, or `null` when none is recorded. */
       move: components['schemas']['ClusterMove'] | null;
+      /** @description The graph's move request, or `null` when none is recorded (none was made, or the move completed or was withdrawn). */
+      move_request: components['schemas']['ClusterMoveRequest'] | null;
     };
     ClusterClaim: {
       node: string;
@@ -1631,6 +1676,27 @@ export interface components {
        * @enum {string}
        */
       state: 'copying' | 'cutover' | 'committed' | 'aborted';
+    };
+    ClusterMoveBody: {
+      /** @description The node to move the graph to, as `GET /v1/cluster/nodes` lists it. */
+      destination: string;
+    };
+    ClusterMoveRequest: {
+      /** @description The owner when the move was requested. */
+      source: string;
+      destination: string;
+      /**
+       * Format: date-time
+       * @description Request time, RFC 3339 UTC with whole seconds.
+       */
+      requested_at: string;
+      /**
+       * @description `pending` until the destination has the graph (the request is then removed); `failed` when the move failed and the graph stayed with its owner.
+       * @enum {string}
+       */
+      state: 'pending' | 'failed';
+      /** @description Why the move failed; `null` unless `failed`. */
+      reason: string | null;
     };
     GraphList: {
       graphs: components['schemas']['GraphResource'][];
@@ -1898,6 +1964,8 @@ export interface components {
      *       outcome is unknown, so retry with the same `Idempotency-Key`.
      *     - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
      *       read the cluster catalog; nothing was changed.
+     *     - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
+     *       why. Nothing was changed.
      * @enum {string}
      */
     ErrorCode:
@@ -1954,6 +2022,7 @@ export interface components {
       | 'memory_budget_exceeded'
       | 'memory_busy'
       | 'mode_conflict'
+      | 'move_refused'
       | 'node_limit_exceeded'
       | 'nothing_to_back_up'
       | 'out_of_order_sequence'
@@ -2704,6 +2773,22 @@ export interface components {
     };
   };
   responses: {
+    /** @description The move or its withdrawal is refused (`move_refused`); the message says why: the graph is not active, does not move, is on the destination already, or has a move under way or requested; the destination is not registered, advertises no capacity this node reads, or has no room; no move is requested; or the cluster changed meanwhile. Nothing was changed. */
+    MoveRefused: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "move_refused",
+         *       "message": "the destination has no room for the graph"
+         *     }
+         */
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
     /** @description This node cannot read the cluster catalog now (`cluster_unavailable`): the control plane is unreachable or answered an error. Nothing was changed; retry later, on this or another node. Also draining (`shutting_down`) or `request_timeout`. */
     ClusterUnavailable: {
       headers: {
@@ -6196,6 +6281,13 @@ export interface operations {
            *         "destination": "n2",
            *         "epoch": "3",
            *         "state": "copying"
+           *       },
+           *       "move_request": {
+           *         "source": "n1",
+           *         "destination": "n2",
+           *         "requested_at": "2026-12-07T10:15:00Z",
+           *         "state": "pending",
+           *         "reason": null
            *       }
            *     }
            */
@@ -6215,6 +6307,122 @@ export interface operations {
       };
       429: components['responses']['RateLimited'];
       503: components['responses']['ClusterUnavailable'];
+    };
+  };
+  request_cluster_graph_move: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        /**
+         * @example {
+         *       "destination": "n2"
+         *     }
+         */
+        'application/json': components['schemas']['ClusterMoveBody'];
+      };
+    };
+    responses: {
+      /** @description The request is recorded; the destination carries it out. */
+      202: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "source": "n1",
+           *       "destination": "n2",
+           *       "requested_at": "2026-12-07T10:15:00Z",
+           *       "state": "pending",
+           *       "reason": null
+           *     }
+           */
+          'application/json': components['schemas']['ClusterMoveRequest'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description The cluster catalog has no such graph, or the identifier is malformed (`graph_not_found`). */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      409: components['responses']['MoveRefused'];
+      /** @description The body is not a JSON object with `destination` only, or `destination` is not a node identifier (`invalid_request`). */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      /** @description `cluster_unavailable`: the cluster catalog cannot be read or written now; nothing was recorded. `unavailable`: the answer was lost, so the request may or may not be recorded; read the graph to learn which. Also draining (`shutting_down`) or `request_timeout`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  withdraw_cluster_graph_move: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The request is removed. */
+      204: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content?: never;
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description The cluster catalog has no such graph, or the identifier is malformed (`graph_not_found`). */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      409: components['responses']['MoveRefused'];
+      429: components['responses']['RateLimited'];
+      /** @description `cluster_unavailable`: the cluster catalog cannot be read or written now; nothing was changed. `unavailable`: the answer was lost, so the request may or may not be removed; read the graph to learn which. Also draining (`shutting_down`) or `request_timeout`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
     };
   };
 }

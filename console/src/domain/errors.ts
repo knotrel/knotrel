@@ -82,6 +82,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
     "The graph's or the tenant's memory budget has no room for this growth. Nothing was applied and reads still work; delete data or graphs, or raise the budget.",
   memory_busy: 'The server memory budget has no room right now. Nothing was applied; retry later.',
   mode_conflict: 'The endpoint is not available in the current server mode.',
+  move_refused:
+    'The move, or its withdrawal, was refused; the message says why. Nothing was changed.',
   node_limit_exceeded: 'The configured node ceiling would be exceeded. Nothing was changed.',
   nothing_to_back_up: 'The graph has no published snapshot yet; take a snapshot first.',
   out_of_order_sequence: 'A feeder delivery sequence arrived out of order.',

@@ -157,6 +157,9 @@ pub knotrel_cluster::Conflict::MigrationNotFound
 pub knotrel_cluster::Conflict::MigrationOpen
 pub knotrel_cluster::Conflict::MigrationState { state }
 pub knotrel_cluster::Conflict::MigrationState::state: knotrel_cluster::MigrationState
+pub knotrel_cluster::Conflict::MoveRequestNotFound
+pub knotrel_cluster::Conflict::MoveRequested { destination }
+pub knotrel_cluster::Conflict::MoveRequested::destination: knotrel_cluster::ClusterNodeId
 pub knotrel_cluster::Conflict::NodeNotRegistered
 pub knotrel_cluster::Conflict::NodeRegistered { lease }
 pub knotrel_cluster::Conflict::NodeRegistered::lease: knotrel_cluster::LeaseId
@@ -180,17 +183,22 @@ pub fn knotrel_cluster::ControlPlane::commit_migration(&self, graph: knotrel_clu
 pub fn knotrel_cluster::ControlPlane::create_graph(&self, request: knotrel_cluster::NewGraph) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::CreateOutcome>>
 pub fn knotrel_cluster::ControlPlane::current_revision(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Revision>>
 pub fn knotrel_cluster::ControlPlane::enter_cutover(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision, position: knotrel_cluster::CutoverPosition) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>>>
+pub fn knotrel_cluster::ControlPlane::fail_move(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision, reason: alloc::string::String) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MoveRequest>>>
 pub fn knotrel_cluster::ControlPlane::grant_lease(&self, ttl: knotrel_cluster::LeaseTtl) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::LeaseGrant>>
 pub fn knotrel_cluster::ControlPlane::graph(&self, graph: knotrel_cluster::GraphId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<core::option::Option<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>>>
 pub fn knotrel_cluster::ControlPlane::keep_alive(&self, lease: knotrel_cluster::LeaseId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::LeaseTtl>>
 pub fn knotrel_cluster::ControlPlane::list_graphs(&self, tenant: knotrel_cluster::TenantId, after: core::option::Option<knotrel_cluster::GraphId>, limit: usize) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::GraphPage>>
 pub fn knotrel_cluster::ControlPlane::mark_deleting(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>>
 pub fn knotrel_cluster::ControlPlane::migration(&self, graph: knotrel_cluster::GraphId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<core::option::Option<knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>>>>
+pub fn knotrel_cluster::ControlPlane::move_request(&self, graph: knotrel_cluster::GraphId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<core::option::Option<knotrel_cluster::Versioned<knotrel_cluster::MoveRequest>>>>
+pub fn knotrel_cluster::ControlPlane::move_requests(&self, destination: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Versioned<knotrel_cluster::MoveRequest>>>>
 pub fn knotrel_cluster::ControlPlane::node(&self, node: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<core::option::Option<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>>
 pub fn knotrel_cluster::ControlPlane::nodes(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>>
 pub fn knotrel_cluster::ControlPlane::register_node(&self, registration: knotrel_cluster::NodeRegistration) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>
 pub fn knotrel_cluster::ControlPlane::release(&self, graph: knotrel_cluster::GraphId, owner: knotrel_cluster::ClusterNodeId, epoch: knotrel_cluster::Epoch) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
 pub fn knotrel_cluster::ControlPlane::remove_graph(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision, by: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
+pub fn knotrel_cluster::ControlPlane::remove_move(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
+pub fn knotrel_cluster::ControlPlane::request_move(&self, request: knotrel_cluster::NewMoveRequest) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MoveRequest>>>
 pub fn knotrel_cluster::ControlPlane::reservations(&self, node: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Reservation>>>
 pub fn knotrel_cluster::ControlPlane::revoke_lease(&self, lease: knotrel_cluster::LeaseId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
 pub fn knotrel_cluster::ControlPlane::update_record(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision, record: alloc::string::String) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>>
@@ -579,6 +587,7 @@ pub fn knotrel_cluster::LeaseTtl::from_secs(secs: u64) -> core::result::Result<S
 pub const knotrel_cluster::MAX_ADVERTISED_BYTES: usize = 4_096usize
 pub const knotrel_cluster::MAX_CREATION_ENTRIES_PER_TENANT: usize = 256usize
 pub const knotrel_cluster::MAX_CREATION_KEY_BYTES: usize = 256usize
+pub const knotrel_cluster::MAX_MOVE_REASON_BYTES: usize = 1_024usize
 pub const knotrel_cluster::MAX_RECORD_BYTES: usize = 65_536usize
 pub const knotrel_cluster::MAX_RESERVATIONS_PER_NODE: usize = 1_024usize
 pub const knotrel_cluster::MAX_URL_BYTES: usize = 2_048usize
@@ -681,6 +690,41 @@ pub knotrel_cluster::MigrationState::Cutover { position }
 pub knotrel_cluster::MigrationState::Cutover::position: knotrel_cluster::CutoverPosition
 pub fn knotrel_cluster::MigrationState::is_terminal(self) -> bool
 pub fn knotrel_cluster::MigrationState::name(self) -> &'static str
+pub struct knotrel_cluster::MoveRequest
+impl core::clone::Clone for knotrel_cluster::MoveRequest
+impl core::cmp::Eq for knotrel_cluster::MoveRequest
+impl core::cmp::PartialEq for knotrel_cluster::MoveRequest
+impl core::fmt::Debug for knotrel_cluster::MoveRequest
+impl core::marker::Freeze for knotrel_cluster::MoveRequest
+impl core::marker::Send for knotrel_cluster::MoveRequest
+impl core::marker::StructuralPartialEq for knotrel_cluster::MoveRequest
+impl core::marker::Sync for knotrel_cluster::MoveRequest
+impl core::marker::Unpin for knotrel_cluster::MoveRequest
+impl core::marker::UnsafeUnpin for knotrel_cluster::MoveRequest
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MoveRequest
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MoveRequest
+pub knotrel_cluster::MoveRequest::destination: knotrel_cluster::ClusterNodeId
+pub knotrel_cluster::MoveRequest::graph: knotrel_cluster::GraphId
+pub knotrel_cluster::MoveRequest::requested_at_ms: u64
+pub knotrel_cluster::MoveRequest::source: knotrel_cluster::ClusterNodeId
+pub knotrel_cluster::MoveRequest::state: knotrel_cluster::MoveRequestState
+pub enum knotrel_cluster::MoveRequestState
+impl core::clone::Clone for knotrel_cluster::MoveRequestState
+impl core::cmp::Eq for knotrel_cluster::MoveRequestState
+impl core::cmp::PartialEq for knotrel_cluster::MoveRequestState
+impl core::fmt::Debug for knotrel_cluster::MoveRequestState
+impl core::marker::Freeze for knotrel_cluster::MoveRequestState
+impl core::marker::Send for knotrel_cluster::MoveRequestState
+impl core::marker::StructuralPartialEq for knotrel_cluster::MoveRequestState
+impl core::marker::Sync for knotrel_cluster::MoveRequestState
+impl core::marker::Unpin for knotrel_cluster::MoveRequestState
+impl core::marker::UnsafeUnpin for knotrel_cluster::MoveRequestState
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MoveRequestState
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MoveRequestState
+pub knotrel_cluster::MoveRequestState::Failed { reason }
+pub knotrel_cluster::MoveRequestState::Failed::reason: alloc::string::String
+pub knotrel_cluster::MoveRequestState::Pending
+pub fn knotrel_cluster::MoveRequestState::name(&self) -> &'static str
 pub struct knotrel_cluster::NewGraph
 impl core::clone::Clone for knotrel_cluster::NewGraph
 impl core::cmp::Eq for knotrel_cluster::NewGraph
@@ -719,6 +763,23 @@ pub knotrel_cluster::NewMigration::destination: knotrel_cluster::ClusterNodeId
 pub knotrel_cluster::NewMigration::graph: knotrel_cluster::GraphId
 pub knotrel_cluster::NewMigration::source: knotrel_cluster::ClusterNodeId
 pub knotrel_cluster::NewMigration::token: knotrel_cluster::TransferToken
+pub struct knotrel_cluster::NewMoveRequest
+impl core::clone::Clone for knotrel_cluster::NewMoveRequest
+impl core::cmp::Eq for knotrel_cluster::NewMoveRequest
+impl core::cmp::PartialEq for knotrel_cluster::NewMoveRequest
+impl core::fmt::Debug for knotrel_cluster::NewMoveRequest
+impl core::marker::Freeze for knotrel_cluster::NewMoveRequest
+impl core::marker::Send for knotrel_cluster::NewMoveRequest
+impl core::marker::StructuralPartialEq for knotrel_cluster::NewMoveRequest
+impl core::marker::Sync for knotrel_cluster::NewMoveRequest
+impl core::marker::Unpin for knotrel_cluster::NewMoveRequest
+impl core::marker::UnsafeUnpin for knotrel_cluster::NewMoveRequest
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NewMoveRequest
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NewMoveRequest
+pub knotrel_cluster::NewMoveRequest::destination: knotrel_cluster::ClusterNodeId
+pub knotrel_cluster::NewMoveRequest::graph: knotrel_cluster::GraphId
+pub knotrel_cluster::NewMoveRequest::now_ms: u64
+pub knotrel_cluster::NewMoveRequest::reservation: knotrel_cluster::ReservationRequest
 pub struct knotrel_cluster::NodeRegistration
 impl core::clone::Clone for knotrel_cluster::NodeRegistration
 impl core::cmp::Eq for knotrel_cluster::NodeRegistration

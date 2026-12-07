@@ -17,8 +17,9 @@ use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, Revision, TenantId};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CreationEntry, CutoverPosition, GraphState,
-    MAX_CREATION_ENTRIES_PER_TENANT, MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MigrationRecord,
-    MigrationState, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
+    MAX_CREATION_ENTRIES_PER_TENANT, MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES,
+    MAX_RESERVATIONS_PER_NODE, MigrationRecord, MigrationState, MoveRequest, MoveRequestState,
+    NewGraph, NewMigration, NewMoveRequest, NodeRegistration, Reservation, TransferRequest,
     Versioned,
 };
 use crate::plane::ControlPlaneResult;
@@ -45,6 +46,7 @@ pub(crate) trait View {
     /// The reservations held on `node`, in graph identifier order; empty
     /// when it holds none.
     fn reservations(&self, node: &ClusterNodeId) -> &[Reservation];
+    fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>>;
     fn lease_alive(&self, lease: LeaseId) -> bool;
 }
 
@@ -66,6 +68,8 @@ pub(crate) enum Write {
     /// The reservations held on a node, in graph identifier order; an empty
     /// list removes the value.
     PutReservations(ClusterNodeId, Vec<Reservation>),
+    PutMove(MoveRequest),
+    DeleteMove(GraphId),
 }
 
 /// The writes of a transaction and how to build its result.
@@ -439,10 +443,122 @@ pub(crate) fn remove_graph(
     }
     writes.push(Write::DeleteEntry(graph.clone()));
     writes.extend(release_reservation(view, &entry.value.owner, graph));
+    if let Some(request) = view.move_request(graph) {
+        writes.push(Write::DeleteMove(graph.clone()));
+        if request.value.destination != entry.value.owner {
+            writes.extend(release_reservation(view, &request.value.destination, graph));
+        }
+    }
     let tenant = entry.value.tenant.clone();
     let mut state = view.tenant(&tenant).cloned().unwrap_or_default();
     state.graphs = state.graphs.saturating_sub(1);
     writes.push(Write::PutTenant(tenant, state));
+    Ok(Plan::apply(writes, |_| ()))
+}
+
+// ----- Move requests ------------------------------------------------------------
+
+fn move_request<'a>(
+    view: &'a impl View,
+    graph: &GraphId,
+) -> ControlPlaneResult<&'a Versioned<MoveRequest>> {
+    view.move_request(graph)
+        .ok_or(ControlPlaneError::Conflict(Conflict::MoveRequestNotFound))
+}
+
+/// The write that releases what a pending `request` holds on its
+/// destination, if anything.
+fn release_move(view: &impl View, request: &MoveRequest) -> Option<Write> {
+    if request.state != MoveRequestState::Pending {
+        return None;
+    }
+    release_reservation(view, &request.destination, &request.graph)
+}
+
+pub(crate) fn request_move(
+    view: &impl View,
+    request: NewMoveRequest,
+) -> ControlPlaneResult<Plan<Versioned<MoveRequest>>> {
+    let entry = entry(view, &request.graph)?;
+    if entry.value.state != GraphState::Active {
+        return conflict(Conflict::GraphState {
+            state: entry.value.state,
+        });
+    }
+    if entry.value.owner == request.destination {
+        return Err(ControlPlaneError::Invalid(
+            "the graph is on the destination already".to_owned(),
+        ));
+    }
+    if open_migration(view, &request.graph).is_some() {
+        return conflict(Conflict::MigrationOpen);
+    }
+    if let Some(existing) = view.move_request(&request.graph)
+        && existing.value.state == MoveRequestState::Pending
+    {
+        return conflict(Conflict::MoveRequested {
+            destination: existing.value.destination.clone(),
+        });
+    }
+    let reservations = reserve(
+        view,
+        &request.destination,
+        &request.reservation,
+        Reservation {
+            graph: request.graph.clone(),
+            tenant: entry.value.tenant.clone(),
+            bytes: request.reservation.bytes,
+            created_at_ms: request.now_ms,
+        },
+    )?;
+    let value = MoveRequest {
+        graph: request.graph,
+        source: entry.value.owner.clone(),
+        destination: request.destination.clone(),
+        requested_at_ms: request.now_ms,
+        state: MoveRequestState::Pending,
+    };
+    Ok(Plan::apply(
+        vec![
+            Write::PutReservations(request.destination, reservations),
+            Write::PutMove(value.clone()),
+        ],
+        versioned(value),
+    ))
+}
+
+pub(crate) fn fail_move(
+    view: &impl View,
+    graph: &GraphId,
+    expected: Revision,
+    reason: String,
+) -> ControlPlaneResult<Plan<Versioned<MoveRequest>>> {
+    if reason.len() > MAX_MOVE_REASON_BYTES {
+        return Err(ControlPlaneError::Invalid(format!(
+            "a failure reason is at most {MAX_MOVE_REASON_BYTES} bytes"
+        )));
+    }
+    let request = move_request(view, graph)?;
+    if request.value.state != MoveRequestState::Pending {
+        return Ok(Plan::unchanged(request.clone()));
+    }
+    check_revision(request.revision, expected)?;
+    let mut writes = Vec::from_iter(release_move(view, &request.value));
+    let mut value = request.value.clone();
+    value.state = MoveRequestState::Failed { reason };
+    writes.push(Write::PutMove(value.clone()));
+    Ok(Plan::apply(writes, versioned(value)))
+}
+
+pub(crate) fn remove_move(
+    view: &impl View,
+    graph: &GraphId,
+    expected: Revision,
+) -> ControlPlaneResult<Plan<()>> {
+    let request = move_request(view, graph)?;
+    check_revision(request.revision, expected)?;
+    let mut writes = Vec::from_iter(release_move(view, &request.value));
+    writes.push(Write::DeleteMove(graph.clone()));
     Ok(Plan::apply(writes, |_| ()))
 }
 

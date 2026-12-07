@@ -71,6 +71,12 @@ scripted! {
     list_graphs(tenant: TenantId, after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
     all_graphs(after: Option<kc::GraphId>, limit: usize) -> kc::GraphPage;
     reservations(node: ClusterNodeId) -> Vec<kc::Reservation>;
+    request_move(request: kc::NewMoveRequest) -> kc::Versioned<kc::MoveRequest>;
+    move_request(graph: kc::GraphId) -> Option<kc::Versioned<kc::MoveRequest>>;
+    move_requests(destination: ClusterNodeId) -> Vec<kc::Versioned<kc::MoveRequest>>;
+    fail_move(graph: kc::GraphId, expected: kc::Revision, reason: String)
+        -> kc::Versioned<kc::MoveRequest>;
+    remove_move(graph: kc::GraphId, expected: kc::Revision) -> ();
     claim(request: ClaimRequest) -> kc::Versioned<kc::Claim>;
     adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> kc::Versioned<kc::Claim>;
     release(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();

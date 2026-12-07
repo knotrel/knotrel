@@ -1,0 +1,190 @@
+//! Move requests carried out by their destination, on nodes of one
+//! process sharing an in-memory control plane.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use knotrel_cluster::{
+    ClusterNodeId, ControlPlane, ControlPlaneError, GraphId, MemoryControlPlane, MoveRequestState,
+};
+use serde_json::json;
+
+use super::*;
+use crate::cluster::placement::Capacity;
+use crate::migration::test_support::{
+    Build, Node, begin, create, keep_lease, link, listening, node, node_built, post_json,
+};
+use crate::scripted_plane::ScriptedPlane;
+
+fn graphs(node: &Node) -> Graphs {
+    Graphs::new(&node.config)
+}
+
+fn graph(id: &str) -> GraphId {
+    GraphId::new(id).unwrap()
+}
+
+/// Requests, through `node`, the move of `id` to `destination`.
+async fn request(node: &Node, id: &str, destination: &str) {
+    let path = format!("/v1/cluster/graphs/{id}/move");
+    let (status, body) = post_json(&node.app, &path, json!({ "destination": destination })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+/// The state of `id`'s move request, if any.
+async fn state(node: &Node, id: &str) -> Option<MoveRequestState> {
+    let request = node.client.move_request(graph(id)).await.unwrap();
+    request.map(|request| request.value.state)
+}
+
+async fn owner(node: &Node, id: &str) -> String {
+    let entry = node.client.graph(graph(id)).await.unwrap().unwrap();
+    entry.value.owner.as_str().to_owned()
+}
+
+async fn reserved(node: &Node, on: &str) -> usize {
+    let on = ClusterNodeId::new(on).unwrap();
+    node.client.reservations(on).await.unwrap().len()
+}
+
+/// A source serving its internal routes, a destination, and a durable
+/// graph on the source; both keep their leases.
+async fn pair(plane: &MemoryControlPlane) -> (Node, Node, String) {
+    let n0 = listening(plane, "n0").await;
+    let n1 = node(plane, "n1").await;
+    keep_lease(&n0);
+    keep_lease(&n1);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    (n0, n1, id)
+}
+
+#[tokio::test]
+async fn a_requested_move_is_carried_out_by_its_destination() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    request(&n0, &id, "n1").await;
+    assert_eq!(reserved(&n0, "n1").await, 1);
+    // The source and other nodes leave it to the destination.
+    round(&n0.service, &graphs(&n0)).await;
+    assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
+
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(owner(&n0, &id).await, "n1");
+    assert_eq!(state(&n0, &id).await, None);
+    assert_eq!(reserved(&n0, "n1").await, 0);
+    // The destination counts the graph in the capacity it advertises.
+    let registration = n0.client.node(ClusterNodeId::new("n1").unwrap()).await;
+    let advertised = registration.unwrap().unwrap().value.advertised;
+    assert_eq!(Capacity::decode(&advertised).unwrap().graphs, 1);
+    link(&n1, &id, 10).await;
+}
+
+#[tokio::test]
+async fn a_requested_move_that_fails_is_marked_failed() {
+    let plane = MemoryControlPlane::new();
+    // The source does not serve its internal routes: the copy fails.
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    keep_lease(&n0);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    request(&n0, &id, "n1").await;
+    round(&n1.service, &graphs(&n1)).await;
+    let Some(MoveRequestState::Failed { reason }) = state(&n0, &id).await else {
+        panic!("the request did not fail");
+    };
+    assert!(reason.contains("copy failed"), "{reason}");
+    assert_eq!(owner(&n0, &id).await, "n0");
+    assert_eq!(reserved(&n0, "n1").await, 0);
+    // A failed request is not tried again.
+    round(&n1.service, &graphs(&n1)).await;
+    assert!(matches!(
+        state(&n0, &id).await,
+        Some(MoveRequestState::Failed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_request_whose_graph_is_here_already_is_removed() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    request(&n0, &id, "n1").await;
+    // The move committed, and the node stopped before it removed the
+    // request.
+    migrate(&n1.service, &graphs(&n1), &id).await.unwrap();
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(state(&n0, &id).await, None);
+    assert_eq!(reserved(&n0, "n1").await, 0);
+}
+
+#[tokio::test]
+async fn a_move_under_way_is_left_to_finish() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    request(&n0, &id, "n1").await;
+    begin(&n1, &id).await;
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
+    assert_eq!(owner(&n0, &id).await, "n0");
+}
+
+#[tokio::test]
+async fn an_unreadable_catalog_leaves_requests_for_the_next_round() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let script = Arc::new(ScriptedPlane::new(plane.connect()));
+    let build = Build {
+        plane: Some(Arc::clone(&script) as Arc<dyn ControlPlane>),
+        ..Build::default()
+    };
+    let n1 = node_built(&plane, "n1", build).await;
+    keep_lease(&n0);
+    keep_lease(&n1);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    request(&n0, &id, "n1").await;
+    let unavailable = || ControlPlaneError::Unavailable("scripted".into());
+    script.fail("move_requests", unavailable(), 1);
+    round(&n1.service, &graphs(&n1)).await;
+    script.fail("migration", unavailable(), 1);
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
+    // Then it moves.
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(owner(&n0, &id).await, "n1");
+    assert_eq!(state(&n0, &id).await, None);
+}
+
+#[tokio::test]
+async fn the_destination_carries_requests_out_on_its_own() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    keep_lease(&n0);
+    let build = Build {
+        background: true,
+        ..Build::default()
+    };
+    let n1 = node_built(&plane, "n1", build).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    request(&n0, &id, "n1").await;
+    // Generous for slow runners: a round runs every second.
+    for _ in 0..600 {
+        if state(&n0, &id).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state(&n0, &id).await, None);
+    assert_eq!(owner(&n0, &id).await, "n1");
+    drop(n1);
+}
+
+#[test]
+fn a_failure_reason_is_cut_at_a_character_boundary() {
+    let long = MoveError::Refused("é".repeat(MAX_MOVE_REASON_BYTES));
+    let cut = reason(&long);
+    assert!(cut.len() <= MAX_MOVE_REASON_BYTES);
+    assert!(cut.starts_with("the move cannot start: é"));
+    let short = MoveError::Ended;
+    assert_eq!(reason(&short), short.to_string());
+}

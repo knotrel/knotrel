@@ -458,6 +458,7 @@ impl CopyDriver {
     }
 
     /// The copy, for its directory, mark and positions.
+    #[cfg(test)]
     pub(crate) fn copy(&self) -> Option<&MigrationCopy> {
         self.copy.as_ref()
     }

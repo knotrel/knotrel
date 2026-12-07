@@ -10,8 +10,8 @@ use std::time::Duration;
 use super::*;
 use crate::{
     CREATION_WINDOW_MS, CreationKey, CreationRequest, GraphState, MAX_CREATION_ENTRIES_PER_TENANT,
-    MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MigrationState, RequestDigest, ReservationRequest,
-    Room,
+    MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MigrationState,
+    MoveRequestState, RequestDigest, ReservationRequest, Room,
 };
 
 /// Completes an in-memory operation, which is ready at once.
@@ -713,6 +713,211 @@ fn an_adopted_creation_keeps_its_reservation_on_the_adopter() {
         reservations(&n2.cp, &n2),
         [("g_a".to_owned(), 1), ("g_c".to_owned(), 1)]
     );
+}
+
+// ----- Move requests ------------------------------------------------------------
+
+/// A request to move `id` to `destination`, reserving `bytes` in `room`.
+fn move_to(id: &GraphId, destination: &Node, bytes: u64, room: Room) -> NewMoveRequest {
+    NewMoveRequest {
+        graph: id.clone(),
+        destination: destination.id.clone(),
+        reservation: ReservationRequest {
+            bytes,
+            room,
+            ..unbounded(destination)
+        },
+        now_ms: NOW,
+    }
+}
+
+#[test]
+fn a_move_request_reserves_room_on_its_destination_until_it_ends() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    let g1 = active_graph(&n1, "g_1");
+    let g2 = active_graph(&n1, "g_2");
+    let room = Room {
+        graphs: Some(1),
+        bytes: None,
+    };
+    let requested = ready(n1.cp.request_move(move_to(&g1, &n2, 7, room))).unwrap();
+    assert_eq!(requested.value.source, n1.id);
+    assert_eq!(requested.value.destination, n2.id);
+    assert_eq!(requested.value.requested_at_ms, NOW);
+    assert_eq!(requested.value.state, MoveRequestState::Pending);
+    assert_eq!(requested.value.state.name(), "pending");
+    assert_eq!(reservations(&n1.cp, &n2), [("g_1".to_owned(), 7)]);
+    let held = ready(n1.cp.reservations(n2.id.clone())).unwrap();
+    assert_eq!(held[0].tenant, acme());
+    assert_eq!(
+        ready(n2.cp.move_request(g1.clone())).unwrap(),
+        Some(requested.clone())
+    );
+    assert_eq!(
+        ready(n2.cp.move_requests(n2.id.clone())).unwrap(),
+        std::slice::from_ref(&requested)
+    );
+    assert!(
+        ready(n2.cp.move_requests(n1.id.clone()))
+            .unwrap()
+            .is_empty()
+    );
+    // A second request of the graph is refused while the first is pending,
+    // and n2's room is taken.
+    assert_eq!(
+        conflict_of(ready(n1.cp.request_move(move_to(&g1, &n2, 7, room)))),
+        Conflict::MoveRequested {
+            destination: n2.id.clone()
+        }
+    );
+    assert_eq!(
+        conflict_of(ready(n1.cp.request_move(move_to(&g2, &n2, 0, room)))),
+        Conflict::CapacityExceeded { reservations: 1 }
+    );
+    // The destination fails it: the reservation ends, the reason is kept,
+    // and failing again changes nothing.
+    let failed = ready(
+        n2.cp
+            .fail_move(g1.clone(), requested.revision, "no copy".into()),
+    )
+    .unwrap();
+    let reason = MoveRequestState::Failed {
+        reason: "no copy".into(),
+    };
+    assert_eq!(failed.value.state, reason);
+    assert_eq!(failed.value.state.name(), "failed");
+    assert!(reservations(&n1.cp, &n2).is_empty());
+    assert_eq!(
+        ready(
+            n2.cp
+                .fail_move(g1.clone(), requested.revision, "late".into())
+        )
+        .unwrap(),
+        failed
+    );
+    // A new request replaces the failed one; removing it ends its
+    // reservation.
+    let again = ready(n1.cp.request_move(move_to(&g1, &n2, 3, room))).unwrap();
+    assert_eq!(reservations(&n1.cp, &n2), [("g_1".to_owned(), 3)]);
+    assert_eq!(
+        conflict_of(ready(n1.cp.remove_move(g1.clone(), failed.revision))),
+        Conflict::RevisionMismatch {
+            current: Some(again.revision)
+        }
+    );
+    ready(n1.cp.remove_move(g1.clone(), again.revision)).unwrap();
+    assert!(reservations(&n1.cp, &n2).is_empty());
+    assert_eq!(ready(n1.cp.move_request(g1.clone())).unwrap(), None);
+    assert_eq!(
+        conflict_of(ready(n1.cp.remove_move(g1.clone(), again.revision))),
+        Conflict::MoveRequestNotFound
+    );
+    assert_eq!(
+        conflict_of(ready(n1.cp.fail_move(g1, again.revision, String::new()))),
+        Conflict::MoveRequestNotFound
+    );
+    // A failed request holds nothing: removing it changes no reservation.
+    let third = ready(n1.cp.request_move(move_to(&g2, &n2, 1, room))).unwrap();
+    let failed = ready(n2.cp.fail_move(g2.clone(), third.revision, "x".into())).unwrap();
+    ready(n1.cp.remove_move(g2, failed.revision)).unwrap();
+    assert!(reservations(&n1.cp, &n2).is_empty());
+}
+
+#[test]
+fn a_move_request_needs_an_active_graph_elsewhere_with_no_open_migration() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    let request =
+        |id: &GraphId, to: &Node| ready(n1.cp.request_move(move_to(id, to, 0, Room::UNBOUNDED)));
+    assert_eq!(
+        conflict_of(request(&graph("g_none"), &n2)),
+        Conflict::GraphNotFound
+    );
+    let loading = graph("g_loading");
+    created(ready(n1.cp.create_graph(new_graph(&loading, &n1))).unwrap());
+    assert_eq!(
+        conflict_of(request(&loading, &n2)),
+        Conflict::GraphState {
+            state: GraphState::Loading
+        }
+    );
+    let g1 = active_graph(&n1, "g_1");
+    assert!(matches!(
+        request(&g1, &n1),
+        Err(ControlPlaneError::Invalid(_))
+    ));
+    let (record, _) = begin(&n1, &n2, &g1);
+    assert_eq!(conflict_of(request(&g1, &n2)), Conflict::MigrationOpen);
+    ready(n2.cp.abort_migration(g1.clone(), record.revision)).unwrap();
+    // A destination that is not registered takes no move.
+    let stale = NewMoveRequest {
+        destination: node("n9"),
+        ..move_to(&g1, &n2, 0, Room::UNBOUNDED)
+    };
+    assert_eq!(
+        conflict_of(ready(n1.cp.request_move(stale))),
+        Conflict::NodeNotRegistered
+    );
+    assert!(reservations(&n1.cp, &n2).is_empty());
+    request(&g1, &n2).unwrap();
+    // A failure reason has a bound.
+    let pending = ready(n1.cp.move_request(g1.clone())).unwrap().unwrap();
+    assert!(matches!(
+        ready(
+            n2.cp
+                .fail_move(g1, pending.revision, "x".repeat(MAX_MOVE_REASON_BYTES + 1))
+        ),
+        Err(ControlPlaneError::Invalid(_))
+    ));
+}
+
+#[test]
+fn removing_a_graph_ends_its_move_request_and_reservation() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    let remove = |id: &GraphId| {
+        let deleting = ready(n1.cp.mark_deleting(id.clone(), entry(&n1.cp, id).revision)).unwrap();
+        ready(
+            n1.cp
+                .remove_graph(id.clone(), deleting.revision, n1.id.clone()),
+        )
+        .unwrap();
+    };
+    let g1 = active_graph(&n1, "g_1");
+    ready(n1.cp.request_move(move_to(&g1, &n2, 5, Room::UNBOUNDED))).unwrap();
+    remove(&g1);
+    assert_eq!(ready(n1.cp.move_request(g1)).unwrap(), None);
+    assert!(reservations(&n1.cp, &n2).is_empty());
+    // A failed request goes with its graph too.
+    let g2 = active_graph(&n1, "g_2");
+    let pending = ready(n1.cp.request_move(move_to(&g2, &n2, 5, Room::UNBOUNDED))).unwrap();
+    ready(n2.cp.fail_move(g2.clone(), pending.revision, "x".into())).unwrap();
+    remove(&g2);
+    assert_eq!(ready(n1.cp.move_request(g2)).unwrap(), None);
+    // A graph moved to its destination before the request was removed:
+    // the destination, now the owner, holds the reservation once.
+    let g3 = active_graph(&n1, "g_3");
+    ready(n1.cp.request_move(move_to(&g3, &n2, 5, Room::UNBOUNDED))).unwrap();
+    let (copying, _) = begin(&n1, &n2, &g3);
+    let cutover = ready(
+        n1.cp
+            .enter_cutover(g3.clone(), copying.revision, CutoverPosition(1)),
+    )
+    .unwrap();
+    ready(n2.cp.commit_migration(g3.clone(), cutover.revision)).unwrap();
+    ready(n1.cp.release(g3.clone(), n1.id.clone(), Epoch::new(1))).unwrap();
+    let deleting = ready(n2.cp.mark_deleting(g3.clone(), entry(&n2.cp, &g3).revision)).unwrap();
+    ready(
+        n2.cp
+            .remove_graph(g3.clone(), deleting.revision, n2.id.clone()),
+    )
+    .unwrap();
+    assert_eq!(ready(n2.cp.move_request(g3)).unwrap(), None);
+    assert!(reservations(&n2.cp, &n2).is_empty());
 }
 
 // ----- Record updates and deletion ----------------------------------------------
