@@ -160,10 +160,8 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             targets.spreads[tenant].as_ref(),
         )
         else {
-            tracing::warn!(
-                graph_id = graph.as_str(),
-                "no node has room for a drained graph"
-            );
+            let id = graph.as_str();
+            tracing::warn!(graph_id = id, "no node has room for a drained graph");
             return;
         };
         let request = NewMoveRequest {
