@@ -317,6 +317,7 @@ pub enum CreationDecision {
 pub struct Catalog {
     graphs: BTreeMap<String, CatalogGraph>,
     creations: Vec<CreationEntry>,
+    etcd_cluster: Option<u64>,
 }
 
 impl Catalog {
@@ -393,11 +394,36 @@ impl Catalog {
     /// or is quarantined, else [`CATALOG_FORMAT_VERSION`].
     #[must_use]
     pub fn required_version(&self) -> u16 {
-        if self.graphs.values().any(CatalogGraph::needs_cluster_format) {
+        if self.etcd_cluster.is_some()
+            || self.graphs.values().any(CatalogGraph::needs_cluster_format)
+        {
             CLUSTER_CATALOG_FORMAT_VERSION
         } else {
             CATALOG_FORMAT_VERSION
         }
+    }
+
+    /// The ID of the etcd cluster this data directory belongs to (cluster
+    /// mode, new in 1.5.0, Experimental): recorded at the node's first
+    /// join, and compared at every later one, so the ownership stamps are
+    /// never read against another cluster's catalog. Only catalog format
+    /// version 2 holds it.
+    #[must_use]
+    pub fn etcd_cluster_id(&self) -> Option<u64> {
+        self.etcd_cluster
+    }
+
+    /// Records the etcd cluster ID ([`Self::etcd_cluster_id`]).
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Invalid`] if `id` is 0, which no etcd cluster has.
+    pub fn set_etcd_cluster_id(&mut self, id: u64) -> Result<(), CatalogError> {
+        if id == 0 {
+            return Err(invalid("etcd cluster ID"));
+        }
+        self.etcd_cluster = Some(id);
+        Ok(())
     }
 
     fn find_creation(&self, tenant_id: Option<&str>, key: &str) -> Option<&CreationEntry> {

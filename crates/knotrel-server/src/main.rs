@@ -23,6 +23,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             .try_init()?;
     }
     let config = knotrel_server::ServerConfig::from_env()?;
+    config.verify_etcd_cluster().await?;
     let address = config.address();
     let engine = config.engine();
     let max_pending_jobs = config.max_pending_jobs();
