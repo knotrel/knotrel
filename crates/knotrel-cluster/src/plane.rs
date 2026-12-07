@@ -5,7 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 
 use crate::error::ControlPlaneError;
-use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
+use crate::ids::{
+    ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
+};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
     MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
@@ -49,6 +51,11 @@ pub type ControlPlaneResult<T> = Result<T, ControlPlaneError>;
 pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// The store's current revision.
     fn current_revision(&self) -> BoxFuture<'_, ControlPlaneResult<Revision>>;
+
+    /// The identifier of the etcd cluster behind the store
+    /// ([`EtcdClusterId`]): a rebuilt or another cluster answers another
+    /// one.
+    fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>>;
 
     // ----- Leases and membership ----------------------------------------
 
@@ -228,6 +235,15 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     fn list_graphs(
         &self,
         tenant: TenantId,
+        after: Option<GraphId>,
+        limit: usize,
+    ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>>;
+
+    /// One page of the whole catalog, every tenant's entries, in ascending
+    /// graph identifier order, starting after `after`. `limit` is clamped to
+    /// 1..=1000. For the cluster administration, which sees every graph.
+    fn all_graphs(
+        &self,
         after: Option<GraphId>,
         limit: usize,
     ) -> BoxFuture<'_, ControlPlaneResult<GraphPage>>;

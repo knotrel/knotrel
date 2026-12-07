@@ -204,6 +204,7 @@ pub fn knotrel_server::ServerConfig::tenant_max_graphs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_pending_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_memory_budget(&self) -> core::option::Option<u64>
 pub fn knotrel_server::ServerConfig::topology_lifecycle(&self) -> bool
+pub async fn knotrel_server::ServerConfig::verify_etcd_cluster(&self) -> core::result::Result<(), knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::wal_checkpoint_bytes(&self) -> u64
 pub fn knotrel_server::ServerConfig::with_authentication(self, authentication: knotrel_server::auth::Authentication) -> Self
 pub fn knotrel_server::ServerConfig::with_backup_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
@@ -305,7 +306,8 @@ impl core::marker::Unpin for knotrel_server::auth::Action
 impl core::marker::UnsafeUnpin for knotrel_server::auth::Action
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Action
 impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Action
-pub const knotrel_server::auth::Action::ALL: [Self; 10]
+pub const knotrel_server::auth::Action::ALL: [Self; 11]
+pub knotrel_server::auth::Action::ClusterAdmin
 pub knotrel_server::auth::Action::FeederControl
 pub knotrel_server::auth::Action::FeederData
 pub knotrel_server::auth::Action::GraphAdmin
@@ -539,6 +541,7 @@ impl core::marker::Unpin for knotrel_server::auth::Resource
 impl core::marker::UnsafeUnpin for knotrel_server::auth::Resource
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Resource
 impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Resource
+pub knotrel_server::auth::Resource::Cluster
 pub knotrel_server::auth::Resource::Graph { id, tenant }
 pub knotrel_server::auth::Resource::Graph::id: alloc::string::String
 pub knotrel_server::auth::Resource::Graph::tenant: core::option::Option<knotrel_server::auth::TenantId>

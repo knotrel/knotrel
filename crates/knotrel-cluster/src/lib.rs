@@ -148,8 +148,8 @@ mod tests;
 pub use error::{Conflict, ControlPlaneError};
 pub use etcd::{EtcdConfig, EtcdControlPlane};
 pub use ids::{
-    ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, LeaseTtl, RequestDigest, Revision,
-    TenantId,
+    ClusterNodeId, CreationKey, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, RequestDigest,
+    Revision, TenantId,
 };
 pub use memory::{Fault, ManualClock, MemoryClient, MemoryControlPlane};
 pub use migration::{

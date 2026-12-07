@@ -469,6 +469,10 @@ fn build_router_from_service(
         )
         .layer(axum::Extension(graph_resources))
         .layer(axum::Extension(backups));
+    // In cluster mode, the cluster administration routes (any node).
+    if let Some(cluster) = service.cluster() {
+        router = router.merge(cluster::admin::routes(cluster.clone()));
+    }
     if let Some(metrics) = &metrics {
         let scrape = std::sync::Arc::clone(metrics);
         router = router.route(

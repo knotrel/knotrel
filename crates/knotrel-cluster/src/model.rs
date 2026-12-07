@@ -442,7 +442,7 @@ pub struct LeaseGrant {
 /// One page of [`ControlPlane::list_graphs`](crate::ControlPlane::list_graphs).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphPage {
-    /// The tenant's entries, in ascending graph identifier order.
+    /// The entries, in ascending graph identifier order.
     pub entries: Vec<Versioned<CatalogEntry>>,
     /// The identifier to pass as `after` for the next page, or `None` when
     /// the listing is complete.
