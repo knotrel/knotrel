@@ -10,6 +10,10 @@ It restates behavior defined in the [HTTP API](http-api.md) and the
 [integration contract](integration-contract.md); it adds no guarantee of its
 own. Configuration is read once at startup; changing it requires a restart.
 
+Several nodes sharing graphs through etcd (cluster mode, experimental, new in
+1.5) have their own conditions and settings: see the
+[cluster deployment guide](cluster-deployment.md).
+
 ## Assumptions
 
 - **Security.**
