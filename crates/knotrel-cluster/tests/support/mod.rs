@@ -10,6 +10,7 @@
 
 #![allow(dead_code)] // Each test binary uses part of the harness.
 
+pub mod etcd;
 pub mod scripted;
 
 use std::future::Future;
