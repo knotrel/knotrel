@@ -653,6 +653,14 @@ fn cluster_data_is_written_in_version_2() {
     // A catalog without cluster data in version 2 round-trips too.
     let plain = encode_catalog_as(&sample(), 2);
     assert_eq!(decode_catalog(&plain, 10), Ok(sample()));
+    // The etcd cluster ID alone needs version 2, and round-trips.
+    let mut pinned = sample();
+    pinned.set_etcd_cluster_id(u64::MAX).unwrap();
+    let encoded = encode_catalog(&pinned);
+    assert_eq!(encoded[8], 2);
+    assert_eq!(decode_catalog(&encoded, 10), Ok(pinned.clone()));
+    assert_eq!(pinned.etcd_cluster_id(), Some(u64::MAX));
+    assert!(pinned.set_etcd_cluster_id(0).is_err());
     for cut in 0..bytes.len() {
         assert!(decode_catalog(&bytes[..cut], 10).is_err(), "cut at {cut}");
     }
@@ -676,9 +684,9 @@ fn every_version_2_rule_is_checked() {
             },
         )
         .unwrap();
-    // The body ends with the stamp (presence, "n1", epoch: 13 bytes) and
-    // the creation count (4 bytes).
-    let ownership = |body: &[u8]| body.len() - 4 - 13;
+    // The body ends with the stamp (presence, "n1", epoch: 13 bytes), the
+    // creation count (4 bytes) and the etcd cluster ID (8 bytes).
+    let ownership = |body: &[u8]| body.len() - 8 - 4 - 13;
     // The lifecycle byte before the stamp: quarantined is 2, 3 is unknown.
     let bytes = edited(&catalog, |body| {
         let at = ownership(body) - 1;
@@ -700,7 +708,7 @@ fn every_version_2_rule_is_checked() {
     // Epoch 0 breaks the stamp's rule.
     let bytes = edited(&catalog, |body| {
         let len = body.len();
-        body[len - 4 - 8..len - 4].copy_from_slice(&0u64.to_le_bytes());
+        body[len - 8 - 4 - 8..len - 8 - 4].copy_from_slice(&0u64.to_le_bytes());
     });
     assert_eq!(
         decode_catalog(&bytes, 10),

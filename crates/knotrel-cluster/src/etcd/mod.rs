@@ -16,7 +16,9 @@ use std::time::Duration;
 use serde_json::{Value as Json, json};
 
 use crate::error::{Conflict, ControlPlaneError};
-use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
+use crate::ids::{
+    ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
+};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
     MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation, TransferRequest,
@@ -416,6 +418,20 @@ fn header_revision(answer: &Json) -> ControlPlaneResult<u64> {
     )
 }
 
+/// The header's `cluster_id`, a uint64 (a JSON string, as proto3 JSON
+/// encodes 64-bit integers).
+fn header_cluster_id(answer: &Json) -> ControlPlaneResult<EtcdClusterId> {
+    answer
+        .get("header")
+        .and_then(|header| header.get("cluster_id"))
+        .and_then(|value| match value {
+            Json::String(text) => text.parse().ok(),
+            other => other.as_u64(),
+        })
+        .and_then(EtcdClusterId::new)
+        .ok_or_else(|| gateway_error("missing or invalid cluster ID"))
+}
+
 /// A bytes field (base64); absent means empty.
 fn bytes_field(value: Option<&Json>) -> ControlPlaneResult<Vec<u8>> {
     value.map_or(Ok(Vec::new()), |value| {
@@ -644,6 +660,18 @@ impl ControlPlane for EtcdControlPlane {
                 .range(json!({"key": key, "limit": "1", "keys_only": true}))
                 .await?;
             Ok(Revision::new(revision))
+        })
+    }
+
+    fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>> {
+        Box::pin(async move {
+            let key = base64_encode(self.layout.prefix().as_bytes());
+            let request = json!({"key": key, "limit": "1", "keys_only": true});
+            let answer = self
+                .call("/v3/kv/range", &request)
+                .await
+                .map_err(Failure::for_read)?;
+            header_cluster_id(&answer)
         })
     }
 
