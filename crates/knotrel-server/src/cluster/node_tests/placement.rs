@@ -7,7 +7,7 @@
 //! [ADR 0030]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md
 
 use super::*;
-use crate::cluster::placement::{Capacity, Confirmation};
+use crate::cluster::placement::{Capacity, Choice, Confirmation};
 
 const G1: &str = "g_00000000-0000-4000-8000-000000000001";
 const G2: &str = "g_00000000-0000-4000-8000-000000000002";
@@ -215,6 +215,12 @@ async fn placement_falls_back_to_this_node_and_reports_control_plane_failures() 
     // The owner's room changed since it advertised it: the next placement
     // passes it over, and with no other node this node's limit answers.
     n1.script.fail("create_graph", mismatch(), 1);
+    let (status, _, body) = post().await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "graph_quota_exceeded");
+    // The owner was drained meanwhile: the same.
+    let draining = kc::ControlPlaneError::Conflict(kc::Conflict::NodeDraining);
+    n1.script.fail("create_graph", draining, 1);
     let (status, _, body) = post().await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "graph_quota_exceeded");
@@ -490,4 +496,46 @@ async fn anti_affinity_counts_a_tenants_graphs_over_several_pages() {
         matches!(&choice, crate::cluster::placement::Choice::On { node, .. } if node.as_str() == "n2"),
         "{choice:?}"
     );
+}
+
+#[tokio::test]
+async fn draining_nodes_take_no_new_graph() {
+    let plane = MemoryControlPlane::new();
+    let n1 = node(&plane, "n1", "draining").await;
+    let _n2 = node(&plane, "n2", "draining").await;
+    let _n3 = node(&plane, "n3", "draining").await;
+    let drain = async |name: &str| {
+        let drain = kc::Drain {
+            node: node_id(name),
+            force: false,
+            requested_at_ms: 0,
+        };
+        plane.connect().mark_drain(drain).await.unwrap();
+    };
+    let place = async || {
+        n1.cluster()
+            .placement(&TenantId::local_default(), &[], 1)
+            .await
+    };
+    let on = |choice: Choice| match choice {
+        Choice::On { node, .. } => node.as_str().to_owned(),
+        Choice::Here => "here".to_owned(),
+    };
+    assert_eq!(on(place().await.unwrap()), "here");
+    // This node is drained: the other node with the most room.
+    drain("n1").await;
+    assert_eq!(on(place().await.unwrap()), "n2");
+    drain("n2").await;
+    assert_eq!(on(place().await.unwrap()), "n3");
+    // Every node is drained: this node, whose reservation then fails.
+    drain("n3").await;
+    assert_eq!(on(place().await.unwrap()), "here");
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "graph_owner_unavailable");
+    // A graph with persistence none stays on the receiving node: the same.
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(json!({}))).await;
+    assert_eq!(body["code"], "graph_owner_unavailable", "{status} {body}");
+    n1.script.fail("drains", unavailable(), 1);
+    assert!(place().await.is_err());
 }

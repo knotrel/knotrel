@@ -219,6 +219,14 @@ fn every_conflict_has_a_message() {
             "no room on the owner (2 reservations held)",
         ),
         (Conflict::TransferRefused, "transfer refused"),
+        (
+            Conflict::MoveRequested {
+                destination: ClusterNodeId::new("n2").unwrap(),
+            },
+            "a move to n2 is requested",
+        ),
+        (Conflict::MoveRequestNotFound, "no move request"),
+        (Conflict::NodeDraining, "node is being drained"),
     ];
     for (conflict, text) in cases {
         assert_eq!(conflict.to_string(), text);

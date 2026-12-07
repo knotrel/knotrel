@@ -192,6 +192,15 @@ pub enum Conflict {
     /// this destination, at this epoch, with this token. The cause is not
     /// told apart, so a refused caller learns nothing about the token.
     TransferRefused,
+    /// A pending move request of the graph exists.
+    MoveRequested {
+        /// The node the request names.
+        destination: ClusterNodeId,
+    },
+    /// The graph has no move request.
+    MoveRequestNotFound,
+    /// The node is being drained: it takes no new graph.
+    NodeDraining,
 }
 
 impl fmt::Display for Conflict {
@@ -235,6 +244,11 @@ impl fmt::Display for Conflict {
                 write!(f, "no room on the owner ({reservations} reservations held)")
             }
             Self::TransferRefused => f.write_str("transfer refused"),
+            Self::MoveRequested { destination } => {
+                write!(f, "a move to {destination} is requested")
+            }
+            Self::MoveRequestNotFound => f.write_str("no move request"),
+            Self::NodeDraining => f.write_str("node is being drained"),
         }
     }
 }

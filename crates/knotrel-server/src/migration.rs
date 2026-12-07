@@ -16,26 +16,24 @@
 //! - [`image`]: the moves of `source_managed` graphs, as one snapshot;
 //! - [`destination`]: the destination's side, which coordinates the move,
 //!   copies, commits and takes the graph over;
+//! - [`drain`]: a drained node's requests to move its graphs away
+//!   (`POST /v1/cluster/nodes/{node}/drain`);
 //! - [`recovery`]: the resolution of the moves a restarted node took part
-//!   in.
-//!
-//! Nothing starts a move yet: an operator route is planned (#161).
+//!   in;
+//! - [`requests`]: the moves operators request
+//!   (`POST /v1/cluster/graphs/{graph_id}/move`), carried out by their
+//!   destination.
 //!
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 
-// Nothing starts a move yet: the operator route that calls
-// `destination::migrate` is planned (#161).
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the operator route that starts a move is planned")
-)]
-
 pub(crate) mod destination;
+pub(crate) mod drain;
 pub(crate) mod image;
 pub(crate) mod listener;
 pub(crate) mod peer;
 pub(crate) mod recovery;
+pub(crate) mod requests;
 pub(crate) mod source;
 #[cfg(test)]
 pub(crate) mod test_support;

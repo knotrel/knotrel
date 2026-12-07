@@ -20,9 +20,9 @@ use crate::ids::{
     ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
 };
 use crate::model::{
-    CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage,
-    LeaseGrant, MigrationRecord, NewGraph, NewMigration, NodeRegistration, Reservation,
-    TransferRequest, Versioned, WatchEvent, WatchScope,
+    CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CutoverPosition, Drain, GraphPage,
+    LeaseGrant, MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
+    NodeRegistration, Reservation, TransferRequest, Versioned, WatchEvent, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, TenantState, View, Write};
@@ -344,7 +344,8 @@ struct MigrationSlot {
 ///   exists, because only a claim changes the epoch and a claim requires
 ///   none to remain);
 /// - `tenants[t].graphs` is the number of entries of tenant `t`;
-/// - every reservation names a `Loading` entry, and no list is empty;
+/// - every reservation names a `Loading` entry or the graph of a pending
+///   move request to its node, and no list is empty;
 /// - `events` is in revision order, and holds every event after
 ///   `compacted`.
 #[derive(Debug, Default)]
@@ -360,6 +361,8 @@ struct State {
     reservations: BTreeMap<ClusterNodeId, Vec<Reservation>>,
     claims: BTreeMap<GraphId, Versioned<Claim>>,
     migrations: BTreeMap<GraphId, MigrationSlot>,
+    moves: BTreeMap<GraphId, Versioned<MoveRequest>>,
+    drains: BTreeMap<ClusterNodeId, Versioned<Drain>>,
     /// Watch history: (sequence number, event).
     events: Vec<(u64, WatchEvent)>,
     wakers: Vec<Waker>,
@@ -562,6 +565,26 @@ impl State {
                     self.reservations.insert(node, reservations);
                 }
             }
+            Write::PutMove(request) => {
+                let versioned = Versioned {
+                    value: request,
+                    revision,
+                };
+                self.moves.insert(versioned.value.graph.clone(), versioned);
+            }
+            Write::DeleteMove(graph) => {
+                self.moves.remove(&graph);
+            }
+            Write::PutDrain(drain) => {
+                let versioned = Versioned {
+                    value: drain,
+                    revision,
+                };
+                self.drains.insert(versioned.value.node.clone(), versioned);
+            }
+            Write::DeleteDrain(node) => {
+                self.drains.remove(&node);
+            }
             Write::PutNode(registration) => {
                 let versioned = Versioned {
                     value: registration,
@@ -602,6 +625,14 @@ impl View for State {
 
     fn reservations(&self, node: &ClusterNodeId) -> &[Reservation] {
         self.reservations.get(node).map_or(&[], Vec::as_slice)
+    }
+
+    fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>> {
+        self.moves.get(graph)
+    }
+
+    fn drain(&self, node: &ClusterNodeId) -> Option<&Versioned<Drain>> {
+        self.drains.get(node)
     }
 
     fn lease_alive(&self, lease: LeaseId) -> bool {
@@ -728,6 +759,72 @@ impl ControlPlane for MemoryClient {
         node: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<Vec<Reservation>>> {
         self.run(move |state, _| Ok(View::reservations(state, &node).to_vec()))
+    }
+
+    fn mark_drain(&self, drain: Drain) -> BoxFuture<'_, ControlPlaneResult<Versioned<Drain>>> {
+        self.run(move |state, _| state.transact(|view| rules::mark_drain(view, drain)))
+    }
+
+    fn drain(
+        &self,
+        node: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<Drain>>>> {
+        self.run(move |state, _| Ok(state.drains.get(&node).cloned()))
+    }
+
+    fn drains(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<Drain>>>> {
+        self.run(|state, _| Ok(state.drains.values().cloned().collect()))
+    }
+
+    fn clear_drain(&self, node: ClusterNodeId) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        self.run(move |state, _| state.transact(|view| rules::clear_drain(view, &node)))
+    }
+
+    fn request_move(
+        &self,
+        request: NewMoveRequest,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>> {
+        self.run(move |state, _| state.transact(|view| rules::request_move(view, request)))
+    }
+
+    fn move_request(
+        &self,
+        graph: GraphId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<MoveRequest>>>> {
+        self.run(move |state, _| Ok(state.moves.get(&graph).cloned()))
+    }
+
+    fn move_requests(
+        &self,
+        destination: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<MoveRequest>>>> {
+        self.run(move |state, _| {
+            Ok(state
+                .moves
+                .values()
+                .filter(|request| request.value.destination == destination)
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn fail_move(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+        reason: String,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>> {
+        self.run(move |state, _| {
+            state.transact(|view| rules::fail_move(view, &graph, expected, reason))
+        })
+    }
+
+    fn remove_move(
+        &self,
+        graph: GraphId,
+        expected: Revision,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        self.run(move |state, _| state.transact(|view| rules::remove_move(view, &graph, expected)))
     }
 
     fn claim(&self, request: ClaimRequest) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {

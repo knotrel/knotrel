@@ -158,10 +158,11 @@ pub use migration::{
 };
 pub use model::{
     CREATION_WINDOW_MS, CatalogEntry, Change, Claim, ClaimRequest, CreateOutcome, CreationEntry,
-    CreationRequest, CutoverPosition, GraphPage, GraphState, LeaseGrant, MAX_ADVERTISED_BYTES,
-    MAX_CREATION_ENTRIES_PER_TENANT, MAX_CREATION_KEY_BYTES, MAX_RECORD_BYTES,
-    MAX_RESERVATIONS_PER_NODE, MAX_URL_BYTES, MigrationRecord, MigrationState, NewGraph,
-    NewMigration, NodeRegistration, Reservation, ReservationRequest, Room, TransferRequest,
+    CreationRequest, CutoverPosition, Drain, GraphPage, GraphState, LeaseGrant,
+    MAX_ADVERTISED_BYTES, MAX_CREATION_ENTRIES_PER_TENANT, MAX_CREATION_KEY_BYTES,
+    MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MAX_URL_BYTES,
+    MigrationRecord, MigrationState, MoveRequest, MoveRequestState, NewGraph, NewMigration,
+    NewMoveRequest, NodeRegistration, Reservation, ReservationRequest, Room, TransferRequest,
     Versioned, WatchEvent, WatchScope,
 };
 pub use plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};

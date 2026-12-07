@@ -16,10 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use knotrel_cluster::{
     Change, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, CreateOutcome,
-    CreationKey, CreationRequest, CutoverPosition, EtcdConfig, EtcdControlPlane, GraphId,
-    GraphState, LeaseId, LeaseTtl, MigrationState, NewGraph, NewMigration, NodeRegistration,
-    RequestDigest, ReservationRequest, Revision, Room, TenantId, TransferRequest, TransferToken,
-    WatchScope,
+    CreationKey, CreationRequest, CutoverPosition, Drain, EtcdConfig, EtcdControlPlane, GraphId,
+    GraphState, LeaseId, LeaseTtl, MigrationState, MoveRequestState, NewGraph, NewMigration,
+    NewMoveRequest, NodeRegistration, RequestDigest, ReservationRequest, Revision, Room, TenantId,
+    TransferRequest, TransferToken, WatchScope,
 };
 
 const NOW: u64 = 1_700_000_000_000;
@@ -374,6 +374,143 @@ async fn reservations_follow_creations_until_confirmed_or_removed() {
         .await
         .unwrap();
     assert!(held(&n2).await.is_empty());
+}
+
+#[tokio::test]
+async fn move_requests_reserve_on_their_destination_until_they_end() {
+    let Some(cp) = plane("moves") else {
+        return;
+    };
+    let (n1, l1) = join(&cp, "n1", 30).await;
+    let (n2, _) = join(&cp, "n2", 30).await;
+    let held = |node: &ClusterNodeId| {
+        let cp = &cp;
+        let node = node.clone();
+        async move {
+            cp.reservations(node)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|reservation| reservation.graph.as_str().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+    let mut ids = Vec::new();
+    for id in ["g_1", "g_2"] {
+        let id = graph(id);
+        cp.create_graph(new_graph(&cp, &id, &n1).await)
+            .await
+            .unwrap();
+        let claim = cp.claim(claim_request(&id, &n1, l1, 0)).await.unwrap();
+        cp.activate_graph(id.clone(), n1.clone(), claim.value.epoch)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    let registration = cp.node(n2.clone()).await.unwrap().unwrap().revision;
+    let request = |id: &GraphId| NewMoveRequest {
+        graph: id.clone(),
+        destination: n2.clone(),
+        reservation: ReservationRequest {
+            bytes: 4,
+            registration,
+            room: Room {
+                graphs: Some(1),
+                bytes: None,
+            },
+        },
+        now_ms: NOW,
+    };
+    let pending = cp.request_move(request(&ids[0])).await.unwrap();
+    assert_eq!(pending.value.source, n1);
+    assert_eq!(held(&n2).await, ["g_1"]);
+    assert_eq!(
+        cp.move_request(ids[0].clone()).await.unwrap(),
+        Some(pending.clone())
+    );
+    assert_eq!(cp.move_request(ids[1].clone()).await.unwrap(), None);
+    assert_eq!(
+        cp.move_requests(n2.clone()).await.unwrap(),
+        std::slice::from_ref(&pending)
+    );
+    assert!(cp.move_requests(n1.clone()).await.unwrap().is_empty());
+    assert_eq!(
+        conflict_of(cp.request_move(request(&ids[1])).await),
+        Conflict::CapacityExceeded { reservations: 1 }
+    );
+    // Failing it ends the reservation and keeps the reason.
+    let failed = cp
+        .fail_move(ids[0].clone(), pending.revision, "no copy".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        failed.value.state,
+        MoveRequestState::Failed {
+            reason: "no copy".into()
+        }
+    );
+    assert_eq!(
+        cp.move_request(ids[0].clone()).await.unwrap(),
+        Some(failed.clone())
+    );
+    assert!(held(&n2).await.is_empty());
+    // Removing a request ends it; removing the graph ends a pending one.
+    let second = cp.request_move(request(&ids[1])).await.unwrap();
+    cp.remove_move(ids[0].clone(), failed.revision)
+        .await
+        .unwrap();
+    assert_eq!(
+        conflict_of(cp.remove_move(ids[0].clone(), failed.revision).await),
+        Conflict::MoveRequestNotFound
+    );
+    assert_eq!(held(&n2).await, ["g_2"]);
+    let entry = cp.graph(ids[1].clone()).await.unwrap().unwrap();
+    let deleting = cp
+        .mark_deleting(ids[1].clone(), entry.revision)
+        .await
+        .unwrap();
+    cp.remove_graph(ids[1].clone(), deleting.revision, n1.clone())
+        .await
+        .unwrap();
+    assert!(held(&n2).await.is_empty());
+    assert_eq!(cp.move_request(second.value.graph).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn drains_refuse_reservations_until_cleared() {
+    let Some(cp) = plane("drains") else {
+        return;
+    };
+    let (n1, _) = join(&cp, "n1", 30).await;
+    let drain = Drain {
+        node: n1.clone(),
+        force: false,
+        requested_at_ms: NOW,
+    };
+    let marked = cp.mark_drain(drain.clone()).await.unwrap();
+    assert_eq!(marked.value, drain);
+    assert_eq!(cp.drain(n1.clone()).await.unwrap(), Some(marked.clone()));
+    assert_eq!(cp.drains().await.unwrap(), [marked]);
+    let request = new_graph(&cp, &graph("g_1"), &n1).await;
+    assert_eq!(
+        conflict_of(cp.create_graph(request.clone()).await),
+        Conflict::NodeDraining
+    );
+    cp.clear_drain(n1.clone()).await.unwrap();
+    cp.clear_drain(n1.clone()).await.unwrap();
+    assert_eq!(cp.drain(n1.clone()).await.unwrap(), None);
+    assert!(cp.drains().await.unwrap().is_empty());
+    cp.create_graph(request).await.unwrap();
+    assert_eq!(
+        conflict_of(
+            cp.mark_drain(Drain {
+                node: node("n9"),
+                ..drain
+            })
+            .await
+        ),
+        Conflict::NodeNotRegistered
+    );
 }
 
 #[tokio::test]

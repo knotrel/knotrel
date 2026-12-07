@@ -467,8 +467,13 @@ impl DedupWindow {
                 .min(self.capacity);
             bytes_of(slots, size_of::<Option<DedupEntry>>())
         };
+        // Evicted identifiers leave tombstones in the map's table, and an
+        // insert that finds no free slot rehashes it: in place while at most
+        // half of its capacity is in use, otherwise into a larger table. So a
+        // map whose size does not change can still grow, and only at most
+        // half full is it certain not to.
         let items = self.event_ids.len().saturating_add(entries);
-        let map = if items <= self.event_ids.capacity() {
+        let map = if items <= self.event_ids.capacity() / 2 {
             0
         } else {
             table_bytes(
@@ -1173,6 +1178,32 @@ mod tests {
         window.reset();
         assert!(window.is_empty());
         assert_eq!(window.check_sequence(25, 25), DedupLookup::Evicted);
+    }
+
+    /// A full window records one entry at a time for many rounds: each
+    /// insert evicts one identifier, the map's tombstones force rehashes,
+    /// and none of them may exceed the reserved bound.
+    #[test]
+    fn a_full_window_stays_within_its_record_bound_across_rehashes() {
+        for capacity in [7, 10, 14, 100] {
+            let mut window = DedupWindow::new(capacity);
+            for sequence in 1..=20_000u64 {
+                let entry = entry(sequence);
+                let bound = window.record_bound(
+                    sequence,
+                    1,
+                    entry.event_id.len() as u64,
+                    entry.source_position.len() as u64,
+                );
+                let before = window.allocated_bytes();
+                window.record(entry);
+                let after = window.allocated_bytes();
+                assert!(
+                    after.saturating_sub(before) <= bound,
+                    "capacity {capacity}, sequence {sequence}: {before} -> {after}, bound {bound}"
+                );
+            }
+        }
     }
 
     #[test]

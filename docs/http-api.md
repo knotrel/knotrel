@@ -1999,9 +1999,10 @@ the planned moves of graphs between nodes with the bounded write cutover
 (`graph_moving`) and the [internal listener](#internal-listener-cluster-mode-experimental)
 that carries their data, a cluster-wide tenant quota and anti-affinity,
 and the [administration routes](#cluster-administration-cluster-mode-experimental)
-that show the nodes and the ownership of every graph.
-Planned: administration routes to start a move, drain a node and adopt the
-graphs of a lost node.
+that show the nodes and the ownership of every graph and move a graph to
+another node.
+Planned: administration routes to drain a node and adopt the graphs of a
+lost node.
 Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
 
@@ -2013,7 +2014,8 @@ owner is the node that advertises the most room: persisted graphs first,
 then memory. With no room anywhere, the receiving node keeps the graph and
 its own limits answer as in 1.4. Other graphs are always created on the
 receiving node. Each node advertises its room to the others, and updates
-it as its graphs come and go.
+it as its graphs come and go. A node being drained takes no new graph
+([draining a node](#cluster-administration-cluster-mode-experimental)).
 
 With `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant`, the owner is instead the node
 with room that holds the fewest of the tenant's graphs, the receiving node
@@ -2150,7 +2152,7 @@ Without cluster mode the `cluster` object is absent.
 ### Cluster administration (cluster mode, Experimental)
 
 The routes under `/v1/cluster/` show the cluster as the cluster catalog
-records it. They exist only in cluster mode: without it these paths are
+records it, move graphs between nodes and drain nodes. They exist only in cluster mode: without it these paths are
 unknown (404), as in 1.4. Any node answers them, for every node and every
 tenant. With authentication they need the `cluster-admin` role, and they are
 recorded by the `changes` audit level. Without authentication, like every
@@ -2158,9 +2160,13 @@ other route, they are open to whoever reaches the client listener.
 
 | Route | Answer |
 | --- | --- |
-| `GET /v1/cluster/nodes` | The registered nodes, in identifier order, with the capacity each advertises for placement |
+| `GET /v1/cluster/nodes` | The registered nodes, in identifier order, with the capacity each advertises for placement and its drain |
 | `GET /v1/cluster/graphs` | One page of every tenant's graphs, in identifier order, with their owner; `limit` (1 to 1000, default 100) and `after` (the previous page's `next_after`) |
-| `GET /v1/cluster/graphs/{graph_id}` | One graph, with its ownership claim and its planned move |
+| `GET /v1/cluster/graphs/{graph_id}` | One graph, with its ownership claim, its planned move and its move request |
+| `POST /v1/cluster/graphs/{graph_id}/move` | Requests a move of the graph to another node: 202 with the request |
+| `DELETE /v1/cluster/graphs/{graph_id}/move` | Withdraws the graph's move request: 204 |
+| `POST /v1/cluster/nodes/{node}/drain` | Drains the node: it takes no new graph and moves its graphs away; 202 with the drain |
+| `DELETE /v1/cluster/nodes/{node}/drain` | Ends the node's drain: 204 |
 
 A node is listed while its lease is alive. A node that stopped, crashed or
 lost contact with the cluster catalog drops out of the list until it joins
@@ -2168,23 +2174,27 @@ again:
 
 ```json
 {"nodes":[{"node":"n1","url":"https://n1.example:8080",
-  "capacity":{"graphs":3,"max_graphs":16,"memory_budget":null,"memory_used":0}}]}
+  "capacity":{"graphs":3,"max_graphs":16,"memory_budget":null,"memory_used":0},
+  "drain":null}]}
 ```
 
 `capacity` counts the node's persisted graphs against its
 `KNOTREL_MAX_GRAPHS` and, with `KNOTREL_MEMORY_BUDGET`, its accounted memory
 in bytes, rounded up to a mebibyte. It is `null` for a node that advertises
-nothing this release can read.
+nothing this release can read. `drain` is `null` unless the node is being
+drained (see below).
 
 The graph listing includes graphs still being created (`loading`) and graphs
 being deleted (`deleting`); it shows no record fields such as `name` or
-`metadata`. One graph adds its claim and its move:
+`metadata`. One graph adds its claim, its move and its move request:
 
 ```json
 {"id":"g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90","tenant":"acme",
  "owner":"n1","owner_registered":true,"epoch":"3","state":"active",
  "movable":true,"claim":{"node":"n1","epoch":"3"},
- "move":{"source":"n1","destination":"n2","epoch":"3","state":"copying"}}
+ "move":{"source":"n1","destination":"n2","epoch":"3","state":"copying"},
+ "move_request":{"source":"n1","destination":"n2",
+  "requested_at":"2026-12-07T10:15:00Z","state":"pending","reason":null}}
 ```
 
 | Field | Meaning |
@@ -2197,12 +2207,99 @@ being deleted (`deleting`); it shows no record fields such as `name` or
 | `movable` | Whether the graph can move: `durable` graphs, and `source_managed` graphs with persistence `snapshot` |
 | `claim` | The live claim, or `null` when no node holds one: the owner is lost or restarting, has not claimed the graph yet, or released it in a move |
 | `move` | The graph's planned move, or `null`: `copying` while the destination copies, `cutover` while the source's writes are stopped, then `committed` (the destination owns the graph) or `aborted` (the source keeps it) |
+| `move_request` | The graph's move request, or `null`: `pending` until the graph is on the destination, when the request goes away; `failed`, with its `reason`, when the move failed and the graph stayed where it was |
 
 The values of one graph are read one after another, so during a move they
 may disagree for a moment. Every answer has `Cache-Control: no-store`. When
 the cluster catalog cannot be read, the answer is 503
 `cluster_unavailable`. An unknown or malformed graph identifier answers 404
 `graph_not_found`, and a malformed `after` 422 `invalid_cursor`.
+
+**Moving a graph.** To move a graph to another node, send the destination's
+identifier, as `GET /v1/cluster/nodes` lists it, to any node:
+
+```bash
+curl -X POST http://n3.example:8080/v1/cluster/graphs/g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90/move \
+  -H 'content-type: application/json' -d '{"destination":"n2"}'
+```
+
+The answer, 202, is the recorded request. Room for the graph is reserved on
+the destination from its advertised capacity, so creations placed meanwhile
+do not take it. The reservation counts one graph, not memory: the cluster
+catalog does not know a graph's size, so the destination checks its memory
+budget when it takes the graph over. The destination then moves the graph on its own, within
+about a second: it copies the graph while the owner keeps serving it, pauses
+the graph's writes for at most the cutover bound
+(`KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`) to take it over, and removes the
+request. Follow it on `GET /v1/cluster/graphs/{graph_id}`: `move_request`
+while it waits, `move` while it runs, then `owner`. Clients that send
+requests to the old owner afterwards get 421 `graph_not_owned` with the new
+owner's address. A destination moves the graphs requested to it one at a
+time.
+
+If the move fails, the graph stays with its owner, and the request stays
+with `state` `failed` and the `reason`; its reserved room is released. A new
+request replaces it, and `DELETE /v1/cluster/graphs/{graph_id}/move`
+withdraws it. A pending request is withdrawn the same way until the
+destination begins the move; after that, the move ends on its own, moved or
+not.
+
+A move is refused with 409 `move_refused`, and the message says why, when
+the graph is not `active`, cannot move (`movable` is `false`), is on the
+destination already, or has a move under way or requested; or when the
+destination is not registered, is being drained, advertises no capacity this
+node can read, or has no room left. A graph that does not fit the destination's memory budget
+fails the move. A body that is
+not `{"destination": "<node>"}` answers 422 `invalid_request`. When the
+cluster catalog cannot be reached the answer is 503 `cluster_unavailable`
+and nothing was recorded; when the answer was lost it is 503 `unavailable`,
+and reading the graph tells whether the request was recorded.
+
+**Draining a node.** Before stopping a node for good, or for maintenance,
+drain it: send its identifier to any node.
+
+```bash
+curl -X POST http://n3.example:8080/v1/cluster/nodes/n1/drain
+```
+
+The answer, 202, is the drain:
+
+```json
+{"node":"n1","requested_at":"2026-12-07T10:15:00Z","force":false}
+```
+
+From then on no new graph goes to the node. Creations sent to it are placed
+on other nodes; a graph that stays on the node that receives it (persistence
+`none`), or one for which no other node has room, answers 503
+`graph_owner_unavailable`, so send it to another node. Moves to the node are
+refused with 409 `move_refused`.
+
+The node then requests a move for each of its graphs, on its own, about
+every five seconds, to the other node with the most room, and the
+destinations carry the moves out as above, each one graph at a time. Follow
+the drain on `GET /v1/cluster/nodes`, where the node's `capacity.graphs`
+falls to 0, and each graph on `GET /v1/cluster/graphs/{graph_id}`. A move
+that fails stays `failed` on its graph; withdraw it and the drain requests
+the move again. When no other node has room, the graphs wait.
+
+A graph that cannot move (`movable` is `false`: `in_memory` graphs, and
+`source_managed` graphs without snapshots) stays, so the node never empties.
+`{"force": true}` deletes such graphs instead, with their data: this cannot
+be undone. Use it only when those graphs can be lost or rebuilt elsewhere,
+for example `in_memory` graphs that clients fill again, or `source_managed`
+graphs whose source can feed a new graph. Sending the drain again changes
+`force` and keeps the first `requested_at`.
+
+The drain stays after the node is empty, so that nothing is placed there
+until it stops. `DELETE /v1/cluster/nodes/{node}/drain` ends it: the node
+takes new graphs again, and moves already requested go on (withdraw them to
+stop them). Ending a drain that does not exist also answers 204.
+
+An unknown or malformed node identifier answers 404 `cluster_node_not_found`,
+and a body other than `{"force": <boolean>}` or none answers 422
+`invalid_request`. When the cluster catalog cannot be reached the answer is
+503 `cluster_unavailable` and nothing changed; when the answer was lost it is
+503 `unavailable`, and `GET /v1/cluster/nodes` tells whether it changed.
 
 ### Internal listener (cluster mode, Experimental)
 

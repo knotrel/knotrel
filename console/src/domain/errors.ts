@@ -27,6 +27,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   barrier_not_reached: 'The feeder barrier was ahead of the applied stream.',
   barrier_position_mismatch: 'The feeder barrier source position did not match.',
   busy: 'The server admission queue was full. The request was not admitted; retry later.',
+  cluster_node_not_found: 'No such cluster node is registered. Nothing was changed.',
   cluster_unavailable:
     'This node cannot read the cluster catalog right now. Nothing was changed; retry later, on this or another node.',
   commit_unconfirmed:
@@ -82,6 +83,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
     "The graph's or the tenant's memory budget has no room for this growth. Nothing was applied and reads still work; delete data or graphs, or raise the budget.",
   memory_busy: 'The server memory budget has no room right now. Nothing was applied; retry later.',
   mode_conflict: 'The endpoint is not available in the current server mode.',
+  move_refused:
+    'The move, or its withdrawal, was refused; the message says why. Nothing was changed.',
   node_limit_exceeded: 'The configured node ceiling would be exceeded. Nothing was changed.',
   nothing_to_back_up: 'The graph has no published snapshot yet; take a snapshot first.',
   out_of_order_sequence: 'A feeder delivery sequence arrived out of order.',

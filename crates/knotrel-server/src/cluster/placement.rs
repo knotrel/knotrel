@@ -246,8 +246,8 @@ impl ClusterNode {
     }
 
     /// Chooses the owner of a new persisted graph of `tenant` and `bytes`,
-    /// passing over the nodes in `full` ([`choose`]), and spreading the
-    /// tenant's graphs under [`AntiAffinity::Tenant`].
+    /// passing over the nodes in `full` and the draining nodes ([`choose`]),
+    /// and spreading the tenant's graphs under [`AntiAffinity::Tenant`].
     ///
     /// # Errors
     ///
@@ -266,14 +266,31 @@ impl ClusterNode {
             crate::AntiAffinity::Tenant => Some(self.tenant_spread(tenant).await?),
             crate::AntiAffinity::None => None,
         };
+        // Draining nodes, this one included, take no new graph.
+        let mut passed = full.to_vec();
+        passed.extend(self.draining().await?);
+        let mut here = self.capacity();
+        if passed.contains(&self.inner.node) {
+            here.graphs = here.max_graphs;
+        }
         Ok(choose(
             &self.inner.node,
-            self.capacity(),
+            here,
             &nodes,
-            full,
+            &passed,
             bytes,
             spread.as_ref(),
         ))
+    }
+
+    /// The nodes being drained.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error.
+    pub(crate) async fn draining(&self) -> Result<Vec<ClusterNodeId>, ControlPlaneError> {
+        let drains = self.inner.link.plane.drains().await?;
+        Ok(drains.into_iter().map(|drain| drain.value.node).collect())
     }
 
     /// How many of `tenant`'s catalogued graphs each node owns, counted over
@@ -326,11 +343,7 @@ impl ClusterNode {
         bytes: u64,
         owner: Option<Owner>,
     ) -> Result<CreateOutcome, ControlPlaneError> {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| {
-                u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-            });
+        let now_ms = wall_clock_ms();
         // Without a registration since this node joined, the control plane
         // refuses the stale revision here: no effect.
         let owner = owner.unwrap_or_else(|| Owner {
@@ -443,6 +456,16 @@ impl ClusterNode {
             tracing::warn!(%error, graph_id = graph.as_str(), "an abandoned creation was not removed");
         }
     }
+}
+
+/// The wall clock, in milliseconds since the Unix epoch: the time a
+/// creation or a move request records.
+pub(crate) fn wall_clock_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 /// Whether `entry` is a creation placed on `node` that it has not claimed

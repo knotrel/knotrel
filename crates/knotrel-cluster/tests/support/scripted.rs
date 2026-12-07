@@ -12,10 +12,10 @@ use std::sync::Mutex;
 
 use knotrel_cluster::{
     BoxFuture, CatalogEntry, Claim, ClaimRequest, ClusterNodeId, ControlPlane, ControlPlaneError,
-    ControlPlaneResult, CreateOutcome, CutoverPosition, Epoch, EtcdClusterId, GraphId, GraphPage,
-    LeaseGrant, LeaseId, LeaseTtl, MemoryClient, MigrationRecord, NewGraph, NewMigration,
-    NodeRegistration, Reservation, Revision, TenantId, TransferRequest, Versioned, WatchScope,
-    Watcher,
+    ControlPlaneResult, CreateOutcome, CutoverPosition, Drain, Epoch, EtcdClusterId, GraphId,
+    GraphPage, LeaseGrant, LeaseId, LeaseTtl, MemoryClient, MigrationRecord, MoveRequest, NewGraph,
+    NewMigration, NewMoveRequest, NodeRegistration, Reservation, Revision, TenantId,
+    TransferRequest, Versioned, WatchScope, Watcher,
 };
 
 /// One scripted step, for the next call of an operation.
@@ -120,6 +120,15 @@ impl ControlPlane for Scripted {
         list_graphs(tenant: TenantId, after: Option<GraphId>, limit: usize) -> GraphPage;
         all_graphs(after: Option<GraphId>, limit: usize) -> GraphPage;
         reservations(node: ClusterNodeId) -> Vec<Reservation>;
+        mark_drain(drain: Drain) -> Versioned<Drain>;
+        drain(node: ClusterNodeId) -> Option<Versioned<Drain>>;
+        drains() -> Vec<Versioned<Drain>>;
+        clear_drain(node: ClusterNodeId) -> ();
+        request_move(request: NewMoveRequest) -> Versioned<MoveRequest>;
+        move_request(graph: GraphId) -> Option<Versioned<MoveRequest>>;
+        move_requests(destination: ClusterNodeId) -> Vec<Versioned<MoveRequest>>;
+        fail_move(graph: GraphId, expected: Revision, reason: String) -> Versioned<MoveRequest>;
+        remove_move(graph: GraphId, expected: Revision) -> ();
         claim(request: ClaimRequest) -> Versioned<Claim>;
         adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> Versioned<Claim>;
         release(graph: GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();

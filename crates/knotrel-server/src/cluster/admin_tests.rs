@@ -4,15 +4,19 @@
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header};
+use std::sync::Arc;
+
 use knotrel_cluster::{
-    ClaimRequest, ClusterNodeId, ControlPlane, Epoch, GraphId, LeaseTtl, MemoryClient,
-    MemoryControlPlane, NewGraph, NodeRegistration, ReservationRequest, Room, TenantId,
+    ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch, GraphId,
+    LeaseTtl, MemoryClient, MemoryControlPlane, NewGraph, NodeRegistration, ReservationRequest,
+    Room, TenantId,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::auth::{Authentication, GatewayIdentity};
 use crate::migration::test_support::{Build, begin, create, keep_lease, node, node_built};
+use crate::scripted_plane::ScriptedPlane;
 
 const G1: &str = "g_00000000-0000-4000-8000-000000000001";
 const G2: &str = "g_00000000-0000-4000-8000-000000000002";
@@ -56,9 +60,55 @@ fn node_id(name: &str) -> ClusterNodeId {
     ClusterNodeId::new(name).unwrap()
 }
 
+/// A `method` request of `path` on `app`, with `body` as JSON if any:
+/// status and body.
+async fn send(app: &Router, method: &str, path: &str, body: Option<&str>) -> (StatusCode, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_owned())))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// `POST /v1/cluster/graphs/{id}/move` to `destination` on `app`.
+async fn request_move(app: &Router, id: &str, destination: &str) -> (StatusCode, Value) {
+    let body = json!({ "destination": destination }).to_string();
+    let path = format!("/v1/cluster/graphs/{id}/move");
+    send(app, "POST", &path, Some(&body)).await
+}
+
+/// `DELETE /v1/cluster/graphs/{id}/move` on `app`.
+async fn withdraw(app: &Router, id: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        "DELETE",
+        &format!("/v1/cluster/graphs/{id}/move"),
+        None,
+    )
+    .await
+}
+
 /// Registers `name` under a lease of its own on `client`, as a node that
 /// advertises nothing this release reads; returns the lease.
 async fn register(client: &MemoryClient, name: &str) -> knotrel_cluster::LeaseId {
+    register_advertising(client, name, "").await
+}
+
+/// Registers `name` under a lease of its own on `client`, advertising
+/// `advertised`; returns the lease.
+async fn register_advertising(
+    client: &MemoryClient,
+    name: &str,
+    advertised: &str,
+) -> knotrel_cluster::LeaseId {
     let lease = client
         .grant_lease(LeaseTtl::from_secs(60).unwrap())
         .await
@@ -70,7 +120,7 @@ async fn register(client: &MemoryClient, name: &str) -> knotrel_cluster::LeaseId
             lease,
             client_url: format!("https://{name}.example:8080"),
             internal_url: format!("http://{name}.internal:9090"),
-            advertised: String::new(),
+            advertised: advertised.to_owned(),
         })
         .await
         .unwrap();
@@ -204,7 +254,7 @@ async fn one_graph_shows_its_claim_and_its_move() {
         json!({
             "id": id, "tenant": null, "owner": "n0", "owner_registered": true,
             "epoch": "1", "state": "active", "movable": true,
-            "claim": {"node": "n0", "epoch": "1"}, "move": null,
+            "claim": {"node": "n0", "epoch": "1"}, "move": null, "move_request": null,
         })
     );
 
@@ -274,6 +324,327 @@ async fn an_unreadable_catalog_answers_cluster_unavailable() {
 }
 
 #[tokio::test]
+async fn a_move_is_requested_shown_and_withdrawn() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    keep_lease(&n0);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    // Any node records it, here one that takes no part in the move.
+    let n2 = node(&plane, "n2").await;
+    let (status, body) = request_move(&n2.app, &id, "n1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["source"], "n0");
+    assert_eq!(body["destination"], "n1");
+    assert_eq!(body["state"], "pending");
+    assert_eq!(body["reason"], Value::Null);
+    assert!(body["requested_at"].as_str().unwrap().ends_with('Z'));
+    // The destination's room is reserved for it.
+    let held = n0.client.reservations(node_id("n1")).await.unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].graph.as_str(), id);
+    let (status, detail) = get(&n0.app, &format!("/v1/cluster/graphs/{id}")).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["move_request"], body);
+    // A second request is refused while the first is pending.
+    let (status, again) = request_move(&n0.app, &id, "n2").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_eq!(again["code"], "move_refused");
+    assert!(
+        again["message"]
+            .as_str()
+            .unwrap()
+            .contains("already requested")
+    );
+    // Withdrawn, it ends its reservation; there is nothing left to withdraw.
+    let (status, body) = withdraw(&n1.app, &id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    assert!(
+        n0.client
+            .reservations(node_id("n1"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (status, body) = withdraw(&n1.app, &id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "move_refused");
+    // A failed request is withdrawn too, and shows its reason until then.
+    request_move(&n0.app, &id, "n1").await;
+    let pending = n0.client.move_request(GraphId::new(&*id).unwrap()).await;
+    let revision = pending.unwrap().unwrap().revision;
+    n0.client
+        .fail_move(GraphId::new(&*id).unwrap(), revision, "no copy".into())
+        .await
+        .unwrap();
+    let (_, detail) = get(&n0.app, &format!("/v1/cluster/graphs/{id}")).await;
+    assert_eq!(detail["move_request"]["state"], "failed");
+    assert_eq!(detail["move_request"]["reason"], "no copy");
+    let (status, body) = withdraw(&n0.app, &id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+}
+
+#[tokio::test]
+async fn a_move_is_refused_unless_the_graph_and_the_destination_allow_it() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    keep_lease(&n0);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    // Not a graph, or not catalogued.
+    for unknown in ["default", G2] {
+        let (status, body) = request_move(&n0.app, unknown, "n1").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+        assert_eq!(body["code"], "graph_not_found");
+        let (status, _) = withdraw(&n0.app, unknown).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{unknown}");
+    }
+    // The body names one valid node identifier.
+    let path = format!("/v1/cluster/graphs/{id}/move");
+    for body in ["{}", r#"{"destination":"n1","x":1}"#, "nope"] {
+        let (status, answer) = send(&n0.app, "POST", &path, Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(answer["code"], "invalid_request", "{body}");
+    }
+    let (status, body) = request_move(&n0.app, &id, "n/1").await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    let refusal = async |id: &str, destination: &str| {
+        let (status, body) = request_move(&n0.app, id, destination).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "move_refused");
+        body["message"].as_str().unwrap().to_owned()
+    };
+    assert!(refusal(&id, "n9").await.contains("not registered"));
+    register(&n0.client, "n8").await;
+    assert!(refusal(&id, "n8").await.contains("no capacity"));
+    let full = r#"{"v":1,"graphs":1,"max_graphs":1,"memory_budget":null,"memory_used":0}"#;
+    register_advertising(&n0.client, "n7", full).await;
+    assert!(refusal(&id, "n7").await.contains("no room"));
+    assert!(refusal(&id, "n0").await.contains("already"));
+    // A graph that does not move.
+    register(&n0.client, "n9").await;
+    catalogue(&n0.client, G1, TenantId::local_default(), "n9").await;
+    assert!(refusal(G1, "n1").await.contains("durable"));
+    // A move under way.
+    begin(&n1, &id).await;
+    assert!(refusal(&id, "n1").await.contains("under way"));
+    // A graph being deleted.
+    let other = create(&n0, json!({"mode": "durable"})).await;
+    let graph = GraphId::new(&*other).unwrap();
+    let revision = n0
+        .client
+        .graph(graph.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    n0.client.mark_deleting(graph, revision).await.unwrap();
+    assert!(refusal(&other, "n1").await.contains("not active"));
+}
+
+#[tokio::test]
+async fn a_move_the_destination_began_is_not_withdrawn() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    keep_lease(&n0);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let (status, body) = request_move(&n0.app, &id, "n1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    begin(&n1, &id).await;
+    let (status, body) = withdraw(&n0.app, &id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("begun"));
+}
+
+/// `POST /v1/cluster/nodes/{name}/drain` on `app`, with `body` if any.
+async fn drain(app: &Router, name: &str, body: Option<&str>) -> (StatusCode, Value) {
+    send(
+        app,
+        "POST",
+        &format!("/v1/cluster/nodes/{name}/drain"),
+        body,
+    )
+    .await
+}
+
+/// `DELETE /v1/cluster/nodes/{name}/drain` on `app`.
+async fn end_drain(app: &Router, name: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        "DELETE",
+        &format!("/v1/cluster/nodes/{name}/drain"),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_drain_is_requested_shown_and_ended() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    node(&plane, "n1").await;
+    keep_lease(&n0);
+    let (status, body) = drain(&n0.app, "n1", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["node"], "n1");
+    assert_eq!(body["force"], false);
+    let requested_at = body["requested_at"].as_str().unwrap().to_owned();
+    assert!(requested_at.ends_with('Z'), "{requested_at}");
+    let (_, body) = get(&n0.app, "/v1/cluster/nodes").await;
+    assert_eq!(body["nodes"][0]["drain"], Value::Null);
+    assert_eq!(body["nodes"][1]["drain"]["force"], false);
+    assert_eq!(
+        body["nodes"][1]["drain"]["requested_at"],
+        requested_at.as_str()
+    );
+
+    // Asked again, it keeps its first time and takes the new force.
+    let (status, body) = drain(&n0.app, "n1", Some(r#"{"force": true}"#)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["force"], true);
+    assert_eq!(body["requested_at"], requested_at.as_str());
+
+    // No move goes to a draining node.
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let (status, body) = request_move(&n0.app, &id, "n1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("drained"),
+        "{body}"
+    );
+
+    let (status, _) = end_drain(&n0.app, "n1").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Ending it again changes nothing.
+    let (status, _) = end_drain(&n0.app, "n1").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = get(&n0.app, "/v1/cluster/nodes").await;
+    assert_eq!(body["nodes"][1]["drain"], Value::Null);
+    let (status, body) = request_move(&n0.app, &id, "n1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn a_drain_needs_a_registered_node_and_a_valid_body() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    for name in ["n9", "not%20a%20node"] {
+        let (status, body) = drain(&n0.app, name, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name}: {body}");
+        assert_eq!(body["code"], "cluster_node_not_found", "{name}");
+    }
+    let (status, body) = end_drain(&n0.app, "not%20a%20node").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "cluster_node_not_found");
+    for body in ["nope", r#"{"force": 1}"#, r#"{"destination": "n1"}"#] {
+        let (status, answer) = drain(&n0.app, "n0", Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+    }
+    let (status, body) = drain(&n0.app, "n0", Some("{}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn control_plane_failures_of_a_drain_are_told_apart() {
+    let plane = MemoryControlPlane::new();
+    let (n0, script) = scripted(&plane, "n0").await;
+    let unavailable = || ControlPlaneError::Unavailable("scripted".into());
+    let unknown = || ControlPlaneError::OutcomeUnknown("scripted".into());
+    for (method, error, code) in [
+        ("mark_drain", unavailable(), "cluster_unavailable"),
+        ("mark_drain", unknown(), "unavailable"),
+        ("clear_drain", unavailable(), "cluster_unavailable"),
+        ("clear_drain", unknown(), "unavailable"),
+    ] {
+        script.fail(method, error, 1);
+        let (status, body) = if method == "mark_drain" {
+            drain(&n0.app, "n0", None).await
+        } else {
+            end_drain(&n0.app, "n0").await
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}: {body}");
+        assert_eq!(body["code"], code, "{method}");
+    }
+    script.fail("drains", unavailable(), 1);
+    let (status, body) = get(&n0.app, "/v1/cluster/nodes").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "cluster_unavailable");
+}
+
+/// A node on a scripted control plane.
+async fn scripted(
+    plane: &MemoryControlPlane,
+    name: &str,
+) -> (crate::migration::test_support::Node, Arc<ScriptedPlane>) {
+    let script = Arc::new(ScriptedPlane::new(plane.connect()));
+    let build = Build {
+        plane: Some(Arc::clone(&script) as Arc<dyn ControlPlane>),
+        ..Build::default()
+    };
+    (node_built(plane, name, build).await, script)
+}
+
+#[tokio::test]
+async fn control_plane_failures_of_a_move_request_are_told_apart() {
+    let plane = MemoryControlPlane::new();
+    let (n0, script) = scripted(&plane, "n0").await;
+    node(&plane, "n1").await;
+    keep_lease(&n0);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let conflict = |conflict| ControlPlaneError::Conflict(conflict);
+    let cases = [
+        (
+            conflict(Conflict::GraphNotFound),
+            StatusCode::NOT_FOUND,
+            "graph_not_found",
+        ),
+        (
+            conflict(Conflict::NodeNotRegistered),
+            StatusCode::CONFLICT,
+            "move_refused",
+        ),
+        (
+            conflict(Conflict::RevisionMismatch { current: None }),
+            StatusCode::CONFLICT,
+            "move_refused",
+        ),
+        (
+            ControlPlaneError::Unavailable("scripted".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cluster_unavailable",
+        ),
+        (
+            ControlPlaneError::OutcomeUnknown("scripted".into()),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        ),
+    ];
+    for (error, status, code) in cases {
+        script.fail("request_move", error.clone(), 1);
+        let (answered, body) = request_move(&n0.app, &id, "n1").await;
+        assert_eq!(answered, status, "{error}: {body}");
+        assert_eq!(body["code"], code, "{error}");
+    }
+    // A withdrawal that loses its race, and a catalog that cannot be read.
+    request_move(&n0.app, &id, "n1").await;
+    script.fail("remove_move", conflict(Conflict::MoveRequestNotFound), 1);
+    let (status, body) = withdraw(&n0.app, &id).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body["message"].as_str().unwrap().contains("no move"));
+    script.fail(
+        "move_request",
+        ControlPlaneError::Unavailable("scripted".into()),
+        1,
+    );
+    let (status, body) = withdraw(&n0.app, &id).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    script.fail("node", ControlPlaneError::Unavailable("scripted".into()), 1);
+    let (status, body) = request_move(&n0.app, &id, "n1").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+}
+
+#[tokio::test]
 async fn the_routes_need_the_cluster_admin_role() {
     let plane = MemoryControlPlane::new();
     let build = Build {
@@ -306,6 +677,46 @@ async fn the_routes_need_the_cluster_admin_role() {
         assert_ne!(status, StatusCode::FORBIDDEN, "{path}");
         assert_ne!(status, StatusCode::UNAUTHORIZED, "{path}");
     }
+    let path = format!("/v1/cluster/graphs/{G1}/move");
+    for method in ["POST", "DELETE"] {
+        for (headers, expected) in [
+            (&tenant_admin[..], StatusCode::FORBIDDEN),
+            (&operator[..], StatusCode::NOT_FOUND),
+        ] {
+            let mut request = Request::builder().method(method).uri(&path);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"destination":"n1"}"#))
+                .unwrap();
+            let response = n0.app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{method}");
+        }
+    }
+    let path = "/v1/cluster/nodes/n9/drain";
+    for (method, expected) in [
+        ("POST", StatusCode::NOT_FOUND),
+        ("DELETE", StatusCode::NO_CONTENT),
+    ] {
+        for (headers, expected) in [
+            (&tenant_admin[..], StatusCode::FORBIDDEN),
+            (&operator[..], expected),
+        ] {
+            let mut request = Request::builder().method(method).uri(path);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let response = n0
+                .app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{method}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -320,5 +731,15 @@ async fn the_routes_are_unknown_without_cluster_mode() {
         assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
         // The router's own answer to an unknown path, as in 1.4.
         assert_eq!(body, Value::Null, "{path}");
+    }
+    for path in [
+        format!("/v1/cluster/graphs/{G1}/move"),
+        "/v1/cluster/nodes/n0/drain".to_owned(),
+    ] {
+        for method in ["POST", "DELETE"] {
+            let (status, body) = send(&app, method, &path, Some("{}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(body, Value::Null, "{method} {path}");
+        }
     }
 }
