@@ -62,7 +62,7 @@ jobs:
       - name: Tests against etcd
         env:
           KNOTREL_TEST_ETCD_REQUIRED: '1'
-        run: cargo test -p knotrel-cluster --locked --test etcd
+        run: cargo test -p knotrel-cluster --locked --test etcd --test etcd_faults
       - name: etcd log
         if: failure()
         run: docker logs knotrel-test-etcd
