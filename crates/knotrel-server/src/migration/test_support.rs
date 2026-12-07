@@ -93,6 +93,9 @@ pub(crate) struct Build {
     /// The node's control plane, in place of its own in-memory client
     /// (for example a [`crate::scripted_plane::ScriptedPlane`]).
     pub(crate) plane: Option<Arc<dyn ControlPlane>>,
+    /// The node's lease clock (for example a [`TripClock`]), in place of
+    /// the system clock.
+    pub(crate) clock: Option<Arc<dyn LeaseClock>>,
 }
 
 fn config_with(
@@ -113,7 +116,9 @@ fn config_with(
         build
             .plane
             .unwrap_or_else(|| Arc::new(client.clone()) as Arc<dyn ControlPlane>),
-        Arc::new(SystemClock) as Arc<dyn LeaseClock>,
+        build
+            .clock
+            .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn LeaseClock>),
         build.background,
     );
     let settings = match build.settings {
@@ -290,6 +295,49 @@ pub(crate) async fn try_link(
         retry_after,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+/// A lease clock that jumps an hour ahead at its `n`-th reading after
+/// [`TripClock::arm`], so a test can let a node's lease deadline pass at
+/// any point of a request (between the sync of a write and its answer, for
+/// example). It never goes backwards.
+#[derive(Debug)]
+pub(crate) struct TripClock {
+    calls: AtomicU64,
+    trip_at: AtomicU64,
+    hours: AtomicU64,
+}
+
+impl TripClock {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicU64::new(0),
+            trip_at: AtomicU64::new(u64::MAX),
+            hours: AtomicU64::new(0),
+        })
+    }
+
+    /// Jumps at the `n`-th reading from now (the first is 0).
+    pub(crate) fn arm(&self, n: u64) {
+        self.calls.store(0, Ordering::SeqCst);
+        self.trip_at.store(n, Ordering::SeqCst);
+    }
+
+    /// Disarms the clock; whether it jumped since [`Self::arm`].
+    pub(crate) fn disarm(&self) -> bool {
+        self.trip_at.swap(u64::MAX, Ordering::SeqCst) == u64::MAX
+    }
+}
+
+impl LeaseClock for TripClock {
+    fn now(&self) -> std::time::Instant {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        if call >= self.trip_at.load(Ordering::SeqCst) {
+            self.trip_at.store(u64::MAX, Ordering::SeqCst);
+            self.hours.fetch_add(1, Ordering::SeqCst);
+        }
+        std::time::Instant::now() + Duration::from_secs(3600 * self.hours.load(Ordering::SeqCst))
+    }
 }
 
 /// Renews the lease of `node`, which runs without background tasks, every
