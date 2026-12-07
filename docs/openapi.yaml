@@ -1795,10 +1795,15 @@ paths:
         - For any other graph, keys are kept in memory: at most 256 per tenant (oldest evicted
           first), lost on restart.
 
-        In cluster mode (experimental, new in 1.5) the receiving node creates and owns the graph,
-        and the `Idempotency-Key` window is cluster-wide: a retry with the same key and body answers
-        201 on the owner and 421 `graph_not_owned` elsewhere. 503 `graph_owner_unavailable` when
-        this node has no lease or cannot reach the cluster catalog; nothing is created.
+        In cluster mode (experimental, new in 1.5) the receiving node keeps a persisted graph when
+        it has room, else places it on the node that advertises the most room; other graphs stay on
+        the receiving node. The 201 follows the owner's confirmation; from another node its body is
+        the catalog resource (as `GET /v1/graphs/{graph_id}` there). 503 `unavailable` when the owner
+        cannot take the graph, or does not confirm within the request timeout (the outcome is then
+        unknown; a retry with the same key returns the graph). The `Idempotency-Key` window is
+        cluster-wide: a retry with the same key and body answers 201 on the owner and 421
+        `graph_not_owned` elsewhere. 503 `graph_owner_unavailable` when this node has no lease or
+        cannot reach the cluster catalog; nothing is created.
       parameters:
         - $ref: '#/components/parameters/TenantSelection'
         - name: Idempotency-Key

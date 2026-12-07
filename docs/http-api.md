@@ -1988,23 +1988,42 @@ writes acknowledged after it are lost.
 tracked on [#161](https://github.com/knotrel/knotrel/issues/161). Everything
 in this section is Experimental, and names may change before the release.
 Implemented: the [settings](#startup-configuration-and-engine-selection),
-the `cluster` object of `GET /v1/info`, the creation of a graph on the node
-that receives `POST /v1/graphs`, the resource routes served from the cluster
+the `cluster` object of `GET /v1/info`, the creation of a graph with its
+placement on a node with room, the resource routes served from the cluster
 catalog by any node, and the owner-only routes with the answers
 `graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`, and
 the planned moves of graphs between nodes with the bounded write cutover
 (`graph_moving`) and the [internal listener](#internal-listener-cluster-mode-experimental)
-that carries their data. Planned: a route or command to start a move,
-placement on another node, and a cluster-wide tenant quota.
+that carries their data. Planned: a route or command to start a move, and a
+cluster-wide tenant quota.
 Routes, headers and errors enter
 [openapi.yaml](openapi.yaml) with their implementation.
 
 **Creating a graph.** In cluster mode the node that receives
-`POST /v1/graphs` creates the graph and owns it. The `Idempotency-Key`
-window is cluster-wide: a retry with the same key and body answers 201 on
-the owner and 421 with the owner hint on any other node; a different body
-answers 422 `idempotency_key_reused` on every node. A creation that cannot
-reach the cluster catalog, or whose node has lost its lease, answers 503
+`POST /v1/graphs` chooses the graph's owner. It keeps a `durable` graph, or
+a `source_managed` graph with persistence `snapshot`, when it has room for
+it under `KNOTREL_MAX_GRAPHS` and `KNOTREL_MEMORY_BUDGET`. Otherwise the
+owner is the node that advertises the most room: persisted graphs first,
+then memory. With no room anywhere, the receiving node keeps the graph and
+its own limits answer as in 1.4. Other graphs are always created on the
+receiving node. Each node advertises its room to the others, and updates
+it as its graphs come and go.
+
+The 201 follows the owner's confirmation: the owner has created the graph
+(a durable graph's empty log included). From another node, the 201 has the
+same body as `GET /v1/graphs/{graph_id}` there, so `status` is `active` and
+the owner's own values are absent, and the client follows 421 hints to reach
+the graph's data. When the owner cannot take the graph (its tenant quota,
+for example), the answer is 503 `unavailable` and the graph is not created.
+When the owner does not confirm within the request timeout, the answer is
+503 `unavailable` and the outcome is unknown: the owner may still create the
+graph, and a retry with the same `Idempotency-Key` returns it.
+
+The `Idempotency-Key` window is cluster-wide: a retry with the same key and
+body answers 201 on the owner and 421 with the owner hint on any other node,
+after waiting for a creation still in progress; a different body answers 422
+`idempotency_key_reused` on every node. A creation that cannot reach the
+cluster catalog, or whose node has lost its lease, answers 503
 `graph_owner_unavailable` and creates nothing.
 
 Cluster mode is off by default. Without it nothing in this section applies,
