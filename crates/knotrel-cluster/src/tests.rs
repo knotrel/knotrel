@@ -226,6 +226,7 @@ fn every_conflict_has_a_message() {
             "a move to n2 is requested",
         ),
         (Conflict::MoveRequestNotFound, "no move request"),
+        (Conflict::NodeDraining, "node is being drained"),
     ];
     for (conflict, text) in cases {
         assert_eq!(conflict.to_string(), text);

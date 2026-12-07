@@ -18,9 +18,9 @@ use serde_json::{Value as Json, json};
 use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
 use crate::model::{
-    CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
-    MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest, NodeRegistration,
-    Reservation, TransferRequest, Versioned, WatchScope,
+    CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, Drain, GraphPage,
+    LeaseGrant, MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
+    NodeRegistration, Reservation, TransferRequest, Versioned, WatchScope,
 };
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
@@ -354,6 +354,11 @@ fn operations(layout: &Layout, snapshot: &Snapshot, writes: &[Write]) -> Vec<Jso
                 operations.push(put(&key, &codec::encode_move(request), None));
             }
             Write::DeleteMove(graph) => operations.push(delete(&Key::Move(graph.clone()))),
+            Write::PutDrain(drain) => {
+                let key = Key::Drain(drain.node.clone());
+                operations.push(put(&key, &codec::encode_drain(drain), None));
+            }
+            Write::DeleteDrain(node) => operations.push(delete(&Key::Drain(node.clone()))),
         }
     }
     operations
@@ -491,6 +496,7 @@ struct Snapshot {
     tenants: HashMap<TenantId, TenantState>,
     reservations: HashMap<ClusterNodeId, Vec<Reservation>>,
     moves: HashMap<GraphId, Versioned<MoveRequest>>,
+    drains: HashMap<ClusterNodeId, Versioned<Drain>>,
     /// Lease liveness checked before the read.
     alive: HashMap<LeaseId, bool>,
 }
@@ -569,6 +575,11 @@ impl Snapshot {
                 self.moves
                     .insert(graph.clone(), Versioned { value, revision });
             }
+            Key::Drain(node) => {
+                let value = codec::decode_drain(&name, &kv.value)?;
+                self.drains
+                    .insert(node.clone(), Versioned { value, revision });
+            }
             // Index keys hold no value; only their existence matters.
             Key::Index(..) => {}
         }
@@ -607,6 +618,10 @@ impl View for Snapshot {
 
     fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>> {
         self.moves.get(graph)
+    }
+
+    fn drain(&self, node: &ClusterNodeId) -> Option<&Versioned<Drain>> {
+        self.drains.get(node)
     }
 
     /// A lease checked before the read answers as checked. Any other lease
@@ -773,6 +788,7 @@ impl ControlPlane for EtcdControlPlane {
                 Key::Tenant(request.tenant.clone()),
                 Key::Node(request.owner.clone()),
                 Key::Reservations(request.owner.clone()),
+                Key::Drain(request.owner.clone()),
             ];
             // A live creation entry of the key names a graph whose entry
             // decides between a replay and a deletion: read it too.
@@ -970,6 +986,56 @@ impl ControlPlane for EtcdControlPlane {
         })
     }
 
+    fn mark_drain(&self, drain: Drain) -> BoxFuture<'_, ControlPlaneResult<Versioned<Drain>>> {
+        Box::pin(async move {
+            let keys = vec![
+                Key::Node(drain.node.clone()),
+                Key::Drain(drain.node.clone()),
+            ];
+            self.transact(keys, &[], none, |view| {
+                rules::mark_drain(view, drain.clone())
+            })
+            .await
+        })
+    }
+
+    fn drain(
+        &self,
+        node: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<Drain>>>> {
+        Box::pin(async move {
+            let keys = [Key::Drain(node.clone())];
+            let mut snapshot = self.snapshot(&keys, &HashMap::new()).await?;
+            Ok(snapshot.drains.remove(&node))
+        })
+    }
+
+    fn drains(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<Drain>>>> {
+        Box::pin(async move {
+            let prefix = self.layout.kind_prefix("drains");
+            let (_, kvs) = self
+                .range(json!({
+                    "key": base64_encode(prefix.as_bytes()),
+                    "range_end": base64_encode(&prefix_end(&prefix)),
+                }))
+                .await?;
+            decode_all(&kvs, |key, kv| {
+                Ok(Versioned {
+                    value: codec::decode_drain(key, &kv.value)?,
+                    revision: Revision::new(kv.mod_revision),
+                })
+            })
+        })
+    }
+
+    fn clear_drain(&self, node: ClusterNodeId) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        Box::pin(async move {
+            let keys = vec![Key::Drain(node.clone())];
+            self.transact(keys, &[], none, |view| rules::clear_drain(view, &node))
+                .await
+        })
+    }
+
     fn request_move(
         &self,
         request: NewMoveRequest,
@@ -980,6 +1046,7 @@ impl ControlPlane for EtcdControlPlane {
                 Key::Move(request.graph.clone()),
                 Key::Node(request.destination.clone()),
                 Key::Reservations(request.destination.clone()),
+                Key::Drain(request.destination.clone()),
             ]);
             self.transact(keys, &[], none, |view| {
                 rules::request_move(view, request.clone())

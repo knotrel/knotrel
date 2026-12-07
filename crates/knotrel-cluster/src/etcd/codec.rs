@@ -13,6 +13,7 @@
 //! | `nodes/<node>` | node registration | the node's lease |
 //! | `reservations/<node>` | capacity reservations held on the node | none |
 //! | `moves/<graph>` | move request | none |
+//! | `drains/<node>` | drain marker | none |
 //!
 //! `<graph>` is the graph identifier percent-encoded (bytes outside
 //! `A-Z a-z 0-9 . _ ~ -` become `%XX`), so keys stay readable with
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::ControlPlaneError;
 use crate::ids::{ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, RequestDigest, TenantId};
 use crate::model::{
-    CatalogEntry, Claim, CreationEntry, CutoverPosition, GraphState, MigrationRecord,
+    CatalogEntry, Claim, CreationEntry, CutoverPosition, Drain, GraphState, MigrationRecord,
     MigrationState, MoveRequest, MoveRequestState, NodeRegistration, Reservation,
 };
 use crate::rules::TenantState;
@@ -151,6 +152,7 @@ pub(crate) enum Key {
     Index(TenantId, GraphId),
     Reservations(ClusterNodeId),
     Move(GraphId),
+    Drain(ClusterNodeId),
 }
 
 /// The key layout under one prefix.
@@ -196,6 +198,7 @@ impl Layout {
             Key::Tenant(tenant) => format!("{p}tenants/{}", tenant_segment(tenant)),
             Key::Reservations(node) => format!("{p}reservations/{node}"),
             Key::Move(graph) => format!("{p}moves/{}", percent_encode(graph.as_str())),
+            Key::Drain(node) => format!("{p}drains/{node}"),
             Key::Index(tenant, graph) => format!(
                 "{p}index/{}/{}",
                 tenant_hex(tenant),
@@ -222,7 +225,8 @@ impl Layout {
     }
 
     /// Parses a watched key into the kind of value it holds. Keys of other
-    /// kinds (tenants, index, tokens, reservations, moves) give `None`.
+    /// kinds (tenants, index, tokens, reservations, moves, drains) give
+    /// `None`.
     pub(crate) fn parse(&self, key: &str) -> Option<Key> {
         let rest = key.strip_prefix(&self.prefix)?;
         let (kind, name) = rest.split_once('/')?;
@@ -628,6 +632,34 @@ pub(crate) fn decode_move(key: &str, value: &[u8]) -> Result<MoveRequest, Contro
     })
 }
 
+#[derive(Serialize, Deserialize)]
+struct DrainDoc {
+    v: u32,
+    node: String,
+    force: bool,
+    requested_at_ms: u64,
+}
+
+pub(crate) fn encode_drain(drain: &Drain) -> Vec<u8> {
+    let doc = DrainDoc {
+        v: VERSION,
+        node: drain.node.as_str().to_owned(),
+        force: drain.force,
+        requested_at_ms: drain.requested_at_ms,
+    };
+    serde_json::to_vec(&doc).expect("a drain always encodes")
+}
+
+pub(crate) fn decode_drain(key: &str, value: &[u8]) -> Result<Drain, ControlPlaneError> {
+    let doc: DrainDoc = parse(key, value)?;
+    check_version(key, doc.v)?;
+    Ok(Drain {
+        node: field(key, ClusterNodeId::new(doc.node))?,
+        force: doc.force,
+        requested_at_ms: doc.requested_at_ms,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,6 +714,9 @@ mod tests {
         let moves = layout.key(&Key::Move(GraphId::new("g/1").unwrap()));
         assert_eq!(moves, "/knotrel/moves/g%2F1");
         assert_eq!(layout.parse(&moves), None);
+        let drains = layout.key(&Key::Drain(ClusterNodeId::new("n-1").unwrap()));
+        assert_eq!(drains, "/knotrel/drains/n-1");
+        assert_eq!(layout.parse(&drains), None);
         assert_eq!(layout.parse("/other/graphs/g"), None);
         assert_eq!(
             layout.key(&Key::Tenant(TenantId::local_default())),
@@ -831,6 +866,12 @@ mod tests {
             reason: "no room".into(),
         };
         assert_eq!(decode_move("k", &encode_move(&request)).unwrap(), request);
+        let drain = Drain {
+            node: node.clone(),
+            force: true,
+            requested_at_ms: 9,
+        };
+        assert_eq!(decode_drain("k", &encode_drain(&drain)).unwrap(), drain);
     }
 
     #[test]
@@ -899,6 +940,15 @@ mod tests {
         ] {
             assert!(matches!(
                 decode_move("k", value.as_bytes()),
+                Err(ControlPlaneError::Corrupt { .. })
+            ));
+        }
+        for value in [
+            r#"{"v":2,"node":"n","force":false,"requested_at_ms":0}"#,
+            r#"{"v":1,"node":"n/1","force":false,"requested_at_ms":0}"#,
+        ] {
+            assert!(matches!(
+                decode_drain("k", value.as_bytes()),
                 Err(ControlPlaneError::Corrupt { .. })
             ));
         }

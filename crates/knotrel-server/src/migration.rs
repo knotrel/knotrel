@@ -16,6 +16,8 @@
 //! - [`image`]: the moves of `source_managed` graphs, as one snapshot;
 //! - [`destination`]: the destination's side, which coordinates the move,
 //!   copies, commits and takes the graph over;
+//! - [`drain`]: a drained node's requests to move its graphs away
+//!   (`POST /v1/cluster/nodes/{node}/drain`);
 //! - [`recovery`]: the resolution of the moves a restarted node took part
 //!   in;
 //! - [`requests`]: the moves operators request
@@ -26,6 +28,7 @@
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 
 pub(crate) mod destination;
+pub(crate) mod drain;
 pub(crate) mod image;
 pub(crate) mod listener;
 pub(crate) mod peer;

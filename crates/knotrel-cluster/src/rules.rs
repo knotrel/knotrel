@@ -16,8 +16,8 @@
 use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, Revision, TenantId};
 use crate::model::{
-    CatalogEntry, Claim, ClaimRequest, CreateOutcome, CreationEntry, CutoverPosition, GraphState,
-    MAX_CREATION_ENTRIES_PER_TENANT, MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES,
+    CatalogEntry, Claim, ClaimRequest, CreateOutcome, CreationEntry, CutoverPosition, Drain,
+    GraphState, MAX_CREATION_ENTRIES_PER_TENANT, MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES,
     MAX_RESERVATIONS_PER_NODE, MigrationRecord, MigrationState, MoveRequest, MoveRequestState,
     NewGraph, NewMigration, NewMoveRequest, NodeRegistration, Reservation, TransferRequest,
     Versioned,
@@ -47,6 +47,7 @@ pub(crate) trait View {
     /// when it holds none.
     fn reservations(&self, node: &ClusterNodeId) -> &[Reservation];
     fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>>;
+    fn drain(&self, node: &ClusterNodeId) -> Option<&Versioned<Drain>>;
     fn lease_alive(&self, lease: LeaseId) -> bool;
 }
 
@@ -70,6 +71,8 @@ pub(crate) enum Write {
     PutReservations(ClusterNodeId, Vec<Reservation>),
     PutMove(MoveRequest),
     DeleteMove(GraphId),
+    PutDrain(Drain),
+    DeleteDrain(ClusterNodeId),
 }
 
 /// The writes of a transaction and how to build its result.
@@ -179,8 +182,9 @@ fn with_reservation(held: &[Reservation], reservation: Reservation) -> Vec<Reser
     reservations
 }
 
-/// The reservations of `node` with `reservation` added, if the room the
-/// creation read is still the owner's and the reservation fits in it.
+/// The reservations of `node` with `reservation` added, if the node is not
+/// being drained, the room the creation read is still the owner's and the
+/// reservation fits in it.
 fn reserve(
     view: &impl View,
     node: &ClusterNodeId,
@@ -190,6 +194,9 @@ fn reserve(
     let Some(registration) = view.node(node) else {
         return conflict(Conflict::NodeNotRegistered);
     };
+    if view.drain(node).is_some() {
+        return conflict(Conflict::NodeDraining);
+    }
     if registration.revision != request.registration {
         return conflict(Conflict::RevisionMismatch {
             current: Some(registration.revision),
@@ -235,6 +242,31 @@ pub(crate) fn register_node(
         vec![Write::PutNode(registration.clone())],
         versioned(registration),
     ))
+}
+
+pub(crate) fn mark_drain(
+    view: &impl View,
+    drain: Drain,
+) -> ControlPlaneResult<Plan<Versioned<Drain>>> {
+    if view.node(&drain.node).is_none() {
+        return conflict(Conflict::NodeNotRegistered);
+    }
+    // Marked again, a drain keeps its first request time.
+    let mut value = drain;
+    if let Some(existing) = view.drain(&value.node) {
+        value.requested_at_ms = existing.value.requested_at_ms;
+    }
+    Ok(Plan::apply(
+        vec![Write::PutDrain(value.clone())],
+        versioned(value),
+    ))
+}
+
+pub(crate) fn clear_drain(view: &impl View, node: &ClusterNodeId) -> ControlPlaneResult<Plan<()>> {
+    Ok(match view.drain(node) {
+        Some(_) => Plan::apply(vec![Write::DeleteDrain(node.clone())], |_| ()),
+        None => Plan::unchanged(()),
+    })
 }
 
 // ----- Catalog ----------------------------------------------------------------

@@ -1029,7 +1029,8 @@ async fn create_elsewhere(
         Err(ControlPlaneError::Conflict(
             Conflict::CapacityExceeded { .. }
             | Conflict::RevisionMismatch { .. }
-            | Conflict::NodeNotRegistered,
+            | Conflict::NodeNotRegistered
+            | Conflict::NodeDraining,
         )) => return Ok(None),
         Err(error) => placement_failure(&error),
     }))

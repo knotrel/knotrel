@@ -199,6 +199,8 @@ pub enum Conflict {
     },
     /// The graph has no move request.
     MoveRequestNotFound,
+    /// The node is being drained: it takes no new graph.
+    NodeDraining,
 }
 
 impl fmt::Display for Conflict {
@@ -246,6 +248,7 @@ impl fmt::Display for Conflict {
                 write!(f, "a move to {destination} is requested")
             }
             Self::MoveRequestNotFound => f.write_str("no move request"),
+            Self::NodeDraining => f.write_str("node is being drained"),
         }
     }
 }

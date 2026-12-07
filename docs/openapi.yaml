@@ -1805,7 +1805,10 @@ paths:
         unknown; a retry with the same key returns the graph). The `Idempotency-Key` window is
         cluster-wide: a retry with the same key and body answers 201 on the owner and 421
         `graph_not_owned` elsewhere. 503 `graph_owner_unavailable` when this node has no lease or
-        cannot reach the cluster catalog; nothing is created.
+        cannot reach the cluster catalog; nothing is created. No graph goes to a node being
+        drained (`POST /v1/cluster/nodes/{node}/drain`): a draining node places persisted graphs
+        on other nodes, and answers 503 `graph_owner_unavailable` for other graphs, or when no
+        other node has room.
       parameters:
         - $ref: '#/components/parameters/TenantSelection'
         - name: Idempotency-Key
@@ -3964,7 +3967,7 @@ paths:
         catalog.
 
         Lists the nodes registered now, in identifier order, with the capacity each advertises
-        for placement. A node whose lease ran out (stopped, crashed or cut off from the control
+        for placement and its drain, if any. A node whose lease ran out (stopped, crashed or cut off from the control
         plane) is not listed until it joins again.
       responses:
         '200':
@@ -3987,6 +3990,7 @@ paths:
                       max_graphs: 16
                       memory_budget: null
                       memory_used: 0
+                    drain: null
         '401':
           $ref: '#/components/responses/Unauthenticated'
         '403':
@@ -4250,6 +4254,122 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
 
+  /v1/cluster/nodes/{node}/drain:
+    parameters:
+      - name: node
+        in: path
+        required: true
+        description: The node identifier, as `GET /v1/cluster/nodes` lists it.
+        schema:
+          type: string
+    post:
+      x-knotrel-stability: experimental
+      operationId: drain_cluster_node
+      x-knotrel-role: cluster-admin
+      summary: Drain a node
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4. Any node records the drain.
+
+        Marks the node as being drained. From then on no new graph goes to it: creations are
+        placed on other nodes, and moves to it are refused. The node then moves each of its
+        graphs, on its own, to the other node with the most room, a few at a time (each
+        destination takes one at a time); follow its graph count on `GET /v1/cluster/nodes`,
+        and each graph's move on `GET /v1/cluster/graphs/{graph_id}`.
+
+        A graph that cannot move (`movable` is false) stays on the node, so the drain does not
+        finish, unless `force` is true: then such graphs are deleted. A move that fails stays
+        `failed` on its graph until it is withdrawn; the drain then requests it again.
+
+        The drain stays once the node is empty, until it is ended with `DELETE`. Asked again,
+        the drain keeps its first `requested_at` and takes the new `force`.
+      requestBody:
+        required: false
+        description: Optional; without a body, `force` is false.
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClusterDrainBody'
+            example:
+              force: false
+      responses:
+        '202':
+          description: The node is being drained.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterDrainAnswer'
+              example:
+                node: n1
+                requested_at: '2026-12-07T10:15:00Z'
+                force: false
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ClusterNodeNotFound'
+        '422':
+          description: >-
+            The body is neither empty nor a JSON object with `force` only (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: >-
+            `cluster_unavailable`: the cluster catalog cannot be read or written now; nothing was
+            recorded. `unavailable`: the answer was lost, so the drain may or may not be recorded;
+            read the nodes to learn which. Also draining (`shutting_down`) or `request_timeout`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+    delete:
+      x-knotrel-stability: experimental
+      operationId: end_cluster_node_drain
+      x-knotrel-role: cluster-admin
+      summary: End a node's drain
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body), as in 1.4. Any node answers.
+
+        Ends the node's drain, if any: the node takes new graphs again. Moves already requested
+        go on; withdraw them on `DELETE /v1/cluster/graphs/{graph_id}/move`. Ending a drain that
+        does not exist changes nothing and also answers 204.
+      responses:
+        '204':
+          description: The node is not being drained.
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ClusterNodeNotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: >-
+            `cluster_unavailable`: the cluster catalog cannot be written now; nothing was changed.
+            `unavailable`: the answer was lost, so the drain may or may not be ended; read the
+            nodes to learn which, or send the request again. Also draining (`shutting_down`) or
+            `request_timeout`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+
 components:
   securitySchemes:
     GatewayIdentity:
@@ -4367,12 +4487,24 @@ components:
       schema:
         type: string
   responses:
+    ClusterNodeNotFound:
+      description: >-
+        No such node is registered, or the identifier is malformed (`cluster_node_not_found`).
+        Nothing was changed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+          example:
+            result: error
+            code: cluster_node_not_found
+            message: no such node is registered
     MoveRefused:
       description: >-
         The move or its withdrawal is refused (`move_refused`); the message says why: the graph
         is not active, does not move, is on the destination already, or has a move under way or
-        requested; the destination is not registered, advertises no capacity this node reads, or
-        has no room; no move is requested; or the cluster changed meanwhile. Nothing was changed.
+        requested; the destination is not registered, is being drained, advertises no capacity
+        this node reads, or has no room; no move is requested; or the cluster changed meanwhile. Nothing was changed.
       content:
         application/json:
           schema:
@@ -4884,7 +5016,7 @@ components:
             $ref: '#/components/schemas/ClusterNode'
     ClusterNode:
       type: object
-      required: [node, url, capacity]
+      required: [node, url, capacity, drain]
       properties:
         node:
           type: string
@@ -4899,6 +5031,41 @@ components:
           oneOf:
             - $ref: '#/components/schemas/ClusterCapacity'
             - type: 'null'
+        drain:
+          description: The node's drain, or `null` when it is not being drained.
+          oneOf:
+            - $ref: '#/components/schemas/ClusterDrain'
+            - type: 'null'
+    ClusterDrain:
+      type: object
+      required: [requested_at, force]
+      properties:
+        requested_at:
+          type: string
+          format: date-time
+          description: When the drain was first requested (RFC 3339, whole seconds).
+        force:
+          type: boolean
+          description: Whether graphs that cannot move are deleted.
+    ClusterDrainAnswer:
+      allOf:
+        - type: object
+          required: [node]
+          properties:
+            node:
+              type: string
+              description: The node being drained.
+        - $ref: '#/components/schemas/ClusterDrain'
+    ClusterDrainBody:
+      type: object
+      additionalProperties: false
+      properties:
+        force:
+          type: boolean
+          default: false
+          description: >-
+            Delete the node's graphs that cannot move (`in_memory`, or `source_managed` without
+            snapshots) instead of waiting for them.
     ClusterCapacity:
       type: object
       required: [graphs, max_graphs, memory_budget, memory_used]
@@ -5424,6 +5591,8 @@ components:
           lease, is not registered, or the control plane cannot be reached); nothing was applied.
         - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
           outcome is unknown, so retry with the same `Idempotency-Key`.
+        - `cluster_node_not_found` (404): the cluster administration routes name a node that is
+          not registered; nothing was changed.
         - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
           read the cluster catalog; nothing was changed.
         - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
@@ -5441,6 +5610,7 @@ components:
         - barrier_not_reached
         - barrier_position_mismatch
         - busy
+        - cluster_node_not_found
         - cluster_unavailable
         - commit_unconfirmed
         - conflicting_duplicate

@@ -27,6 +27,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   barrier_not_reached: 'The feeder barrier was ahead of the applied stream.',
   barrier_position_mismatch: 'The feeder barrier source position did not match.',
   busy: 'The server admission queue was full. The request was not admitted; retry later.',
+  cluster_node_not_found: 'No such cluster node is registered. Nothing was changed.',
   cluster_unavailable:
     'This node cannot read the cluster catalog right now. Nothing was changed; retry later, on this or another node.',
   commit_unconfirmed:
