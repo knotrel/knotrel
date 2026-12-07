@@ -1134,6 +1134,11 @@ impl ClusterNode {
         });
     }
 
+    /// The graphs whose claims this node holds.
+    pub(crate) fn held(&self) -> Vec<Arc<str>> {
+        self.inner.state.held()
+    }
+
     /// Whether the catalog entry `entry` names this node as the owner.
     pub(crate) fn owns_entry(&self, entry: &CatalogEntry) -> bool {
         entry.owner == self.inner.node

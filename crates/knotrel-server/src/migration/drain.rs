@@ -1,0 +1,182 @@
+//! The drained node's side of a drain (cluster mode, experimental, new in
+//! 1.5).
+//!
+//! `POST /v1/cluster/nodes/{node}/drain` records a drain marker for a node
+//! in the control plane ([`crate::cluster::admin`]). While it stands, no
+//! creation or move is placed on the node, and the node itself, every
+//! [`DRAIN_EVERY`], requests the move of each graph it owns to the other
+//! node with the most room ([`crate::cluster::placement::choose`]); the
+//! destinations carry the moves out ([`super::requests`]). A graph that
+//! cannot move (`in_memory`, or `source_managed` without snapshots) stays,
+//! which keeps the drain from finishing, unless the drain was requested
+//! with `force`: then such a graph is deleted.
+//!
+//! A graph whose move is requested (pending or failed) or under way is
+//! left alone: a failed request stays until an operator withdraws it, and
+//! the next round requests the move again. The node advertises its
+//! capacity each round, so its graph count shows the drain's progress. The
+//! marker stays once the node is empty, until an operator removes it.
+
+use std::time::Duration;
+
+use knotrel_cluster::{
+    Conflict, ControlPlaneError, Drain, GraphId, GraphState, NewMoveRequest, NodeRegistration,
+    ReservationRequest, Versioned,
+};
+
+use crate::cluster::ClusterNode;
+use crate::cluster::admin::movable;
+use crate::cluster::placement::{Capacity, Choice, choose, wall_clock_ms};
+use crate::service::Service;
+
+/// The pause between two rounds of a drain.
+const DRAIN_EVERY: Duration = Duration::from_secs(5);
+
+/// The destinations tried for one graph in a round.
+const ATTEMPTS: usize = 3;
+
+/// Starts draining this node whenever a drain marker names it, in cluster
+/// mode with background tasks.
+pub(crate) fn start(service: &Service) {
+    let background = service.cluster().is_some_and(ClusterNode::runs_background);
+    if !background {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = service.downgrade();
+    handle.spawn(async move { while tick(weak.upgrade()).await {} });
+}
+
+/// One round once the node has a valid lease, then the pause before the
+/// next; `false` once the service is gone, which ends the task.
+async fn tick(service: Option<Service>) -> bool {
+    let Some(cluster) = service.as_ref().and_then(Service::cluster).cloned() else {
+        return false;
+    };
+    drop(service);
+    if cluster.has_valid_lease() {
+        round(&cluster).await;
+    }
+    drop(cluster);
+    tokio::time::sleep(DRAIN_EVERY).await;
+    true
+}
+
+/// When a drain marker names this node: advertises its capacity, then
+/// requests the move of each graph it owns (or deletes it, under `force`,
+/// when it cannot move).
+pub(crate) async fn round(cluster: &ClusterNode) {
+    let drain = cluster.plane().drain(cluster.node_id().clone()).await;
+    let Some(drain) = logged(drain, "the drain marker cannot be read").flatten() else {
+        return;
+    };
+    logged(cluster.advertise().await, "the capacity was not advertised");
+    let mut targets = Targets::default();
+    for graph in cluster
+        .held()
+        .iter()
+        .filter_map(|graph| GraphId::new(&**graph).ok())
+    {
+        empty(cluster, &drain.value, graph, &mut targets).await;
+    }
+}
+
+/// The registrations read in a round, and the nodes found full.
+#[derive(Default)]
+struct Targets {
+    nodes: Option<Vec<Versioned<NodeRegistration>>>,
+    full: Vec<knotrel_cluster::ClusterNodeId>,
+}
+
+/// Requests the move of `graph` away from this node, or deletes it under a
+/// forced drain when it cannot move; leaves it when it is not active here
+/// or a move of it is requested.
+async fn empty(cluster: &ClusterNode, drain: &Drain, graph: GraphId, targets: &mut Targets) {
+    let read = async {
+        let entry = cluster.entry(graph.clone()).await?;
+        let request = cluster.plane().move_request(graph.clone()).await?;
+        Ok((entry, request))
+    };
+    let Some((Some(entry), None)) = logged(read.await, "a drained graph cannot be read") else {
+        return;
+    };
+    if entry.value.state != GraphState::Active || !cluster.owns_entry(&entry.value) {
+        return;
+    }
+    if movable(&entry.value) {
+        return request(cluster, graph, targets).await;
+    }
+    if drain.force {
+        tracing::info!(graph_id = graph.as_str(), "a forced drain deletes a graph");
+        let marked = cluster.mark_deleting(graph, entry.revision).await;
+        logged(marked, "a graph of a forced drain was not marked deleting");
+    }
+}
+
+/// Requests the move of `graph` to the node with the most room, trying
+/// another when the chosen one turns out full or changed.
+async fn request(cluster: &ClusterNode, graph: GraphId, targets: &mut Targets) {
+    for _ in 0..ATTEMPTS {
+        if targets.nodes.is_none() {
+            let nodes = logged(cluster.plane().nodes().await, "the nodes cannot be read");
+            let draining = logged(cluster.draining().await, "the drains cannot be read");
+            let (Some(nodes), Some(draining)) = (nodes, draining) else {
+                return;
+            };
+            targets.full.extend(draining);
+            targets.nodes = Some(nodes);
+        }
+        let nodes = targets.nodes.as_deref().unwrap_or_default();
+        // This node, being drained, has no room.
+        let here = Capacity::new(1, 1, None);
+        let this = cluster.node_id();
+        let Choice::On {
+            node,
+            registration,
+            room,
+        } = choose(this, here, nodes, &targets.full, 0, None)
+        else {
+            tracing::warn!(
+                graph_id = graph.as_str(),
+                "no node has room for a drained graph"
+            );
+            return;
+        };
+        let request = NewMoveRequest {
+            graph: graph.clone(),
+            destination: node.clone(),
+            reservation: ReservationRequest {
+                bytes: 0,
+                registration,
+                room,
+            },
+            now_ms: wall_clock_ms(),
+        };
+        match cluster.plane().request_move(request).await {
+            Err(ControlPlaneError::Conflict(Conflict::CapacityExceeded { .. })) => {
+                targets.full.push(node);
+            }
+            Err(ControlPlaneError::Conflict(Conflict::RevisionMismatch { .. })) => {
+                targets.nodes = None;
+            }
+            result => {
+                logged(result, "a drained graph's move was not requested");
+                return;
+            }
+        }
+    }
+}
+
+/// `result`'s value, or `None` after logging its error with `what`; the
+/// next round tries again.
+fn logged<T>(result: Result<T, ControlPlaneError>, what: &str) -> Option<T> {
+    result
+        .inspect_err(|error| tracing::debug!(%error, "{what}"))
+        .ok()
+}
+
+#[cfg(test)]
+#[path = "drain_tests.rs"]
+mod tests;

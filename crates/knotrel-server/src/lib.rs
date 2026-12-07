@@ -343,6 +343,7 @@ fn build_router_from_service(
     migration::recovery::start(&service, &graph_resources);
     // In cluster mode a node carries out the moves requested to it.
     migration::requests::start(&service, &graph_resources);
+    migration::drain::start(&service);
     // In cluster mode the internal listener serves migration transfers.
     migration::listener::start(&service, std::sync::Arc::default(), &config);
     let backups = std::sync::Arc::new(backup::Backups::new(&config));

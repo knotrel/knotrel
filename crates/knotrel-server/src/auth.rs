@@ -1267,7 +1267,8 @@ pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
         Route::ClusterNodes
         | Route::ClusterGraphs
         | Route::ClusterGraph
-        | Route::ClusterGraphMove => (Action::ClusterAdmin, Resource::Cluster),
+        | Route::ClusterGraphMove
+        | Route::ClusterNodeDrain => (Action::ClusterAdmin, Resource::Cluster),
         Route::Graphs | Route::Graph | Route::Backups | Route::Backup | Route::BackupRestore => {
             return None;
         }

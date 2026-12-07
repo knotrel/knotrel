@@ -8,6 +8,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use super::*;
+use crate::model::Drain;
 use crate::{
     CREATION_WINDOW_MS, CreationKey, CreationRequest, GraphState, MAX_CREATION_ENTRIES_PER_TENANT,
     MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES, MAX_RESERVATIONS_PER_NODE, MigrationState,
@@ -918,6 +919,68 @@ fn removing_a_graph_ends_its_move_request_and_reservation() {
     .unwrap();
     assert_eq!(ready(n2.cp.move_request(g3)).unwrap(), None);
     assert!(reservations(&n2.cp, &n2).is_empty());
+}
+
+// ----- Drains -------------------------------------------------------------------
+
+fn drain_of(node: &Node, force: bool) -> Drain {
+    Drain {
+        node: node.id.clone(),
+        force,
+        requested_at_ms: NOW,
+    }
+}
+
+#[test]
+fn a_draining_node_takes_no_new_graph_until_its_drain_ends() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let n2 = Node::join(&plane, "n2");
+    let g1 = active_graph(&n1, "g_1");
+    let marked = ready(n1.cp.mark_drain(drain_of(&n2, false))).unwrap();
+    assert_eq!(marked.value, drain_of(&n2, false));
+    // Marked again, the drain changes its force and keeps its time.
+    let again = ready(n1.cp.mark_drain(Drain {
+        requested_at_ms: NOW + 5,
+        ..drain_of(&n2, true)
+    }))
+    .unwrap();
+    assert_eq!(again.value, drain_of(&n2, true));
+    assert_eq!(
+        ready(n2.cp.drain(n2.id.clone())).unwrap(),
+        Some(again.clone())
+    );
+    assert_eq!(ready(n2.cp.drain(n1.id.clone())).unwrap(), None);
+    assert_eq!(ready(n2.cp.drains()).unwrap(), [again]);
+    // No creation and no move goes to it.
+    assert_eq!(
+        conflict_of(ready(n1.cp.create_graph(new_graph(&graph("g_2"), &n2)))),
+        Conflict::NodeDraining
+    );
+    assert_eq!(
+        conflict_of(ready(n1.cp.request_move(move_to(
+            &g1,
+            &n2,
+            0,
+            Room::UNBOUNDED
+        )))),
+        Conflict::NodeDraining
+    );
+    // Its drain ended, it takes them again; ending it twice changes nothing.
+    ready(n1.cp.clear_drain(n2.id.clone())).unwrap();
+    let revision = ready(n1.cp.current_revision()).unwrap();
+    ready(n1.cp.clear_drain(n2.id.clone())).unwrap();
+    assert_eq!(ready(n1.cp.current_revision()).unwrap(), revision);
+    assert!(ready(n1.cp.drains()).unwrap().is_empty());
+    created(ready(n1.cp.create_graph(new_graph(&graph("g_2"), &n2))).unwrap());
+    // A node that is not registered is not drained.
+    assert_eq!(
+        conflict_of(ready(n1.cp.mark_drain(Drain {
+            node: node("n9"),
+            ..drain_of(&n1, false)
+        }))),
+        Conflict::NodeNotRegistered
+    );
 }
 
 // ----- Record updates and deletion ----------------------------------------------

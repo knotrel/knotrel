@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use knotrel_cluster::{
     Change, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, CreateOutcome,
-    CreationKey, CreationRequest, CutoverPosition, EtcdConfig, EtcdControlPlane, GraphId,
+    CreationKey, CreationRequest, CutoverPosition, Drain, EtcdConfig, EtcdControlPlane, GraphId,
     GraphState, LeaseId, LeaseTtl, MigrationState, MoveRequestState, NewGraph, NewMigration,
     NewMoveRequest, NodeRegistration, RequestDigest, ReservationRequest, Revision, Room, TenantId,
     TransferRequest, TransferToken, WatchScope,
@@ -474,6 +474,43 @@ async fn move_requests_reserve_on_their_destination_until_they_end() {
         .unwrap();
     assert!(held(&n2).await.is_empty());
     assert_eq!(cp.move_request(second.value.graph).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn drains_refuse_reservations_until_cleared() {
+    let Some(cp) = plane("drains") else {
+        return;
+    };
+    let (n1, _) = join(&cp, "n1", 30).await;
+    let drain = Drain {
+        node: n1.clone(),
+        force: false,
+        requested_at_ms: NOW,
+    };
+    let marked = cp.mark_drain(drain.clone()).await.unwrap();
+    assert_eq!(marked.value, drain);
+    assert_eq!(cp.drain(n1.clone()).await.unwrap(), Some(marked.clone()));
+    assert_eq!(cp.drains().await.unwrap(), [marked]);
+    let request = new_graph(&cp, &graph("g_1"), &n1).await;
+    assert_eq!(
+        conflict_of(cp.create_graph(request.clone()).await),
+        Conflict::NodeDraining
+    );
+    cp.clear_drain(n1.clone()).await.unwrap();
+    cp.clear_drain(n1.clone()).await.unwrap();
+    assert_eq!(cp.drain(n1.clone()).await.unwrap(), None);
+    assert!(cp.drains().await.unwrap().is_empty());
+    cp.create_graph(request).await.unwrap();
+    assert_eq!(
+        conflict_of(
+            cp.mark_drain(Drain {
+                node: node("n9"),
+                ..drain
+            })
+            .await
+        ),
+        Conflict::NodeNotRegistered
+    );
 }
 
 #[tokio::test]

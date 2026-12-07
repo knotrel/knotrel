@@ -457,6 +457,121 @@ async fn a_move_the_destination_began_is_not_withdrawn() {
     assert!(body["message"].as_str().unwrap().contains("begun"));
 }
 
+/// `POST /v1/cluster/nodes/{name}/drain` on `app`, with `body` if any.
+async fn drain(app: &Router, name: &str, body: Option<&str>) -> (StatusCode, Value) {
+    send(
+        app,
+        "POST",
+        &format!("/v1/cluster/nodes/{name}/drain"),
+        body,
+    )
+    .await
+}
+
+/// `DELETE /v1/cluster/nodes/{name}/drain` on `app`.
+async fn end_drain(app: &Router, name: &str) -> (StatusCode, Value) {
+    send(
+        app,
+        "DELETE",
+        &format!("/v1/cluster/nodes/{name}/drain"),
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_drain_is_requested_shown_and_ended() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    node(&plane, "n1").await;
+    keep_lease(&n0);
+    let (status, body) = drain(&n0.app, "n1", None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["node"], "n1");
+    assert_eq!(body["force"], false);
+    let requested_at = body["requested_at"].as_str().unwrap().to_owned();
+    assert!(requested_at.ends_with('Z'), "{requested_at}");
+    let (_, body) = get(&n0.app, "/v1/cluster/nodes").await;
+    assert_eq!(body["nodes"][0]["drain"], Value::Null);
+    assert_eq!(body["nodes"][1]["drain"]["force"], false);
+    assert_eq!(
+        body["nodes"][1]["drain"]["requested_at"],
+        requested_at.as_str()
+    );
+
+    // Asked again, it keeps its first time and takes the new force.
+    let (status, body) = drain(&n0.app, "n1", Some(r#"{"force": true}"#)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["force"], true);
+    assert_eq!(body["requested_at"], requested_at.as_str());
+
+    // No move goes to a draining node.
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let (status, body) = request_move(&n0.app, &id, "n1").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("drained"),
+        "{body}"
+    );
+
+    let (status, _) = end_drain(&n0.app, "n1").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    // Ending it again changes nothing.
+    let (status, _) = end_drain(&n0.app, "n1").await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, body) = get(&n0.app, "/v1/cluster/nodes").await;
+    assert_eq!(body["nodes"][1]["drain"], Value::Null);
+    let (status, body) = request_move(&n0.app, &id, "n1").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn a_drain_needs_a_registered_node_and_a_valid_body() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    for name in ["n9", "not%20a%20node"] {
+        let (status, body) = drain(&n0.app, name, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{name}: {body}");
+        assert_eq!(body["code"], "cluster_node_not_found", "{name}");
+    }
+    let (status, body) = end_drain(&n0.app, "not%20a%20node").await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["code"], "cluster_node_not_found");
+    for body in ["nope", r#"{"force": 1}"#, r#"{"destination": "n1"}"#] {
+        let (status, answer) = drain(&n0.app, "n0", Some(body)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {answer}");
+    }
+    let (status, body) = drain(&n0.app, "n0", Some("{}")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+#[tokio::test]
+async fn control_plane_failures_of_a_drain_are_told_apart() {
+    let plane = MemoryControlPlane::new();
+    let (n0, script) = scripted(&plane, "n0").await;
+    let unavailable = || ControlPlaneError::Unavailable("scripted".into());
+    let unknown = || ControlPlaneError::OutcomeUnknown("scripted".into());
+    for (method, error, code) in [
+        ("mark_drain", unavailable(), "cluster_unavailable"),
+        ("mark_drain", unknown(), "unavailable"),
+        ("clear_drain", unavailable(), "cluster_unavailable"),
+        ("clear_drain", unknown(), "unavailable"),
+    ] {
+        script.fail(method, error, 1);
+        let (status, body) = if method == "mark_drain" {
+            drain(&n0.app, "n0", None).await
+        } else {
+            end_drain(&n0.app, "n0").await
+        };
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{method}: {body}");
+        assert_eq!(body["code"], code, "{method}");
+    }
+    script.fail("drains", unavailable(), 1);
+    let (status, body) = get(&n0.app, "/v1/cluster/nodes").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "cluster_unavailable");
+}
+
 /// A node on a scripted control plane.
 async fn scripted(
     plane: &MemoryControlPlane,
@@ -580,6 +695,28 @@ async fn the_routes_need_the_cluster_admin_role() {
             assert_eq!(response.status(), expected, "{method}");
         }
     }
+    let path = "/v1/cluster/nodes/n9/drain";
+    for (method, expected) in [
+        ("POST", StatusCode::NOT_FOUND),
+        ("DELETE", StatusCode::NO_CONTENT),
+    ] {
+        for (headers, expected) in [
+            (&tenant_admin[..], StatusCode::FORBIDDEN),
+            (&operator[..], expected),
+        ] {
+            let mut request = Request::builder().method(method).uri(path);
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let response = n0
+                .app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{method}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -595,10 +732,14 @@ async fn the_routes_are_unknown_without_cluster_mode() {
         // The router's own answer to an unknown path, as in 1.4.
         assert_eq!(body, Value::Null, "{path}");
     }
-    let path = format!("/v1/cluster/graphs/{G1}/move");
-    for method in ["POST", "DELETE"] {
-        let (status, body) = send(&app, method, &path, Some("{}")).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{method}");
-        assert_eq!(body, Value::Null, "{method}");
+    for path in [
+        format!("/v1/cluster/graphs/{G1}/move"),
+        "/v1/cluster/nodes/n0/drain".to_owned(),
+    ] {
+        for method in ["POST", "DELETE"] {
+            let (status, body) = send(&app, method, &path, Some("{}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
+            assert_eq!(body, Value::Null, "{method} {path}");
+        }
     }
 }

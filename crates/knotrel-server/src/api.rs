@@ -42,10 +42,11 @@ pub(crate) enum Route {
     ClusterGraphs,
     ClusterGraph,
     ClusterGraphMove,
+    ClusterNodeDrain,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::Health,
         Self::Ready,
         Self::Metrics,
@@ -73,6 +74,7 @@ impl Route {
         Self::ClusterGraphs,
         Self::ClusterGraph,
         Self::ClusterGraphMove,
+        Self::ClusterNodeDrain,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -104,6 +106,7 @@ impl Route {
             Self::ClusterGraphs => "/v1/cluster/graphs",
             Self::ClusterGraph => "/v1/cluster/graphs/{graph_id}",
             Self::ClusterGraphMove => "/v1/cluster/graphs/{graph_id}/move",
+            Self::ClusterNodeDrain => "/v1/cluster/nodes/{node}/drain",
         }
     }
 }
@@ -207,6 +210,9 @@ pub(crate) enum ErrorCode {
     BarrierNotReached,
     BarrierPositionMismatch,
     Busy,
+    /// The cluster administration routes name a node that is not registered
+    /// (cluster mode, experimental, new in 1.5).
+    ClusterNodeNotFound,
     /// This node cannot read the cluster catalog (cluster mode,
     /// experimental, new in 1.5).
     ClusterUnavailable,
@@ -295,7 +301,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 83] = [
+    pub(crate) const ALL: [Self; 84] = [
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
         Self::BackupExists,
@@ -308,6 +314,7 @@ impl ErrorCode {
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
+        Self::ClusterNodeNotFound,
         Self::ClusterUnavailable,
         Self::CommitUnconfirmed,
         Self::ConflictingDuplicate,
@@ -395,6 +402,7 @@ impl ErrorCode {
             Self::BarrierNotReached => "barrier_not_reached",
             Self::BarrierPositionMismatch => "barrier_position_mismatch",
             Self::Busy => "busy",
+            Self::ClusterNodeNotFound => "cluster_node_not_found",
             Self::ClusterUnavailable => "cluster_unavailable",
             Self::CommitUnconfirmed => "commit_unconfirmed",
             Self::ConflictingDuplicate => "conflicting_duplicate",
@@ -3309,6 +3317,7 @@ mod tests {
                 "/v1/cluster/graphs",
                 "/v1/cluster/graphs/{graph_id}",
                 "/v1/cluster/graphs/{graph_id}/move",
+                "/v1/cluster/nodes/{node}/drain",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -3377,6 +3386,7 @@ mod tests {
                 "barrier_not_reached",
                 "barrier_position_mismatch",
                 "busy",
+                "cluster_node_not_found",
                 "cluster_unavailable",
                 "commit_unconfirmed",
                 "conflicting_duplicate",
