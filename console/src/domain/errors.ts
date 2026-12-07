@@ -5,7 +5,7 @@
  * whenever the OpenAPI enumeration (and therefore the generated type) changes.
  */
 import type { Failure } from '../api/endpoints';
-import type { ServerError } from '../api/decode';
+import type { OwnerHint, ServerError } from '../api/decode';
 import { isKnownErrorCode } from '../api/decode';
 import type { ErrorCode } from '../api/wire';
 
@@ -151,6 +151,8 @@ export interface FailureSummary {
   serverMessage?: string;
   /** Error code, if any. */
   code?: string;
+  /** The graph's owner, from a 421 `graph_not_owned` answer in cluster mode. */
+  owner?: OwnerHint;
 }
 
 /** Summarizes any request failure for display. */
@@ -189,6 +191,7 @@ export function summarizeFailure(failure: Failure): FailureSummary {
         detail: explainServerError(failure.error),
         serverMessage: failure.error.message,
         code: failure.error.code,
+        ...(failure.error.owner === undefined ? {} : { owner: failure.error.owner }),
       };
     case 'gateway-rejected':
       return {

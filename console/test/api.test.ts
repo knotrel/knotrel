@@ -277,6 +277,35 @@ describe('decoders', () => {
     expect(isKnownErrorCode('busy')).toBe(true);
     expect(() => decodeServerError(j('{"result":"changed"}'))).toThrow();
   });
+
+  it('decodes the owner hint of a 421 answer, keeping the epoch exact', () => {
+    const error = decodeServerError(
+      j(
+        '{"result":"error","code":"graph_not_owned","message":"m","owner":{"node":"n2","url":"https://n2.example:8080","epoch":"18446744073709551615"}}',
+      ),
+    );
+    expect(error).toEqual({
+      code: 'graph_not_owned',
+      known: true,
+      message: 'm',
+      owner: { node: 'n2', url: 'https://n2.example:8080', epoch: '18446744073709551615' },
+    });
+  });
+
+  it.each([
+    ['{"node":"n/2","url":"https://n2","epoch":"1"}', /error\.owner\.node/],
+    ['{"node":"n2","url":"javascript:alert(1)","epoch":"1"}', /error\.owner\.url/],
+    ['{"node":"n2","url":"https://n2","epoch":"07"}', /error\.owner\.epoch/],
+    ['{"node":"n2","url":"https://n2","epoch":"18446744073709551616"}', /error\.owner\.epoch/],
+    ['{"node":"n2","url":"https://n2","epoch":7}', /error\.owner\.epoch/],
+    ['[]', /error\.owner/],
+  ])('rejects an invalid owner hint %s', (owner, pattern) => {
+    expect(() =>
+      decodeServerError(
+        j(`{"result":"error","code":"graph_not_owned","message":"m","owner":${owner}}`),
+      ),
+    ).toThrow(pattern);
+  });
 });
 
 const GRAPH_ID = 'g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90';
