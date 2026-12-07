@@ -167,6 +167,7 @@ experimental knotrel_cluster::Conflict::MigrationState::state
 experimental knotrel_cluster::Conflict::MoveRequestNotFound
 experimental knotrel_cluster::Conflict::MoveRequested
 experimental knotrel_cluster::Conflict::MoveRequested::destination
+experimental knotrel_cluster::Conflict::NodeDraining
 experimental knotrel_cluster::Conflict::NodeNotRegistered
 experimental knotrel_cluster::Conflict::NodeRegistered
 experimental knotrel_cluster::Conflict::NodeRegistered::lease
@@ -205,6 +206,10 @@ experimental knotrel_cluster::ControlPlane::create_graph
 experimental knotrel_cluster::ControlPlane::current_revision
 experimental knotrel_cluster::ControlPlane::cluster_id
 experimental knotrel_cluster::ControlPlane::enter_cutover
+experimental knotrel_cluster::ControlPlane::clear_drain
+experimental knotrel_cluster::ControlPlane::drain
+experimental knotrel_cluster::ControlPlane::drains
+experimental knotrel_cluster::ControlPlane::mark_drain
 experimental knotrel_cluster::ControlPlane::fail_move
 experimental knotrel_cluster::ControlPlane::grant_lease
 experimental knotrel_cluster::ControlPlane::graph
@@ -416,6 +421,22 @@ experimental impl core::marker::Unpin for knotrel_cluster::DestinationStatus
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::DestinationStatus
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::DestinationStatus
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::DestinationStatus
+experimental knotrel_cluster::Drain
+experimental knotrel_cluster::Drain::force
+experimental knotrel_cluster::Drain::node
+experimental knotrel_cluster::Drain::requested_at_ms
+experimental impl core::clone::Clone for knotrel_cluster::Drain
+experimental impl core::cmp::Eq for knotrel_cluster::Drain
+experimental impl core::cmp::PartialEq for knotrel_cluster::Drain
+experimental impl core::fmt::Debug for knotrel_cluster::Drain
+internal     impl core::marker::Freeze for knotrel_cluster::Drain
+experimental impl core::marker::Send for knotrel_cluster::Drain
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::Drain
+experimental impl core::marker::Sync for knotrel_cluster::Drain
+experimental impl core::marker::Unpin for knotrel_cluster::Drain
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Drain
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Drain
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Drain
 experimental knotrel_cluster::Epoch
 experimental knotrel_cluster::Epoch::ZERO
 experimental knotrel_cluster::Epoch::get

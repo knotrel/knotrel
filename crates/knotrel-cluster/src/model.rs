@@ -279,6 +279,22 @@ pub struct NewMoveRequest {
     pub now_ms: u64,
 }
 
+/// A node being drained: it takes no new graphs (no creation is placed on
+/// it and no move goes to it), and it moves the graphs it owns to other
+/// nodes. The marker has no lease: it outlives restarts of the node, until
+/// an operator clears it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drain {
+    /// The node.
+    pub node: ClusterNodeId,
+    /// Whether graphs that cannot move are deleted instead of blocking the
+    /// drain.
+    pub force: bool,
+    /// Request time, in milliseconds since the Unix epoch, by the wall clock
+    /// of the node that recorded it.
+    pub requested_at_ms: u64,
+}
+
 /// A creation idempotency entry, cluster-wide
 /// ([ADR 0030](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0030-graph-creation-in-cluster-mode.md)
 /// decision 1).

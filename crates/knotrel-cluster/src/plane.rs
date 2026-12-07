@@ -9,9 +9,9 @@ use crate::ids::{
     ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
 };
 use crate::model::{
-    CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, GraphPage, LeaseGrant,
-    MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest, NodeRegistration,
-    Reservation, TransferRequest, Versioned, WatchEvent, WatchScope,
+    CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, Drain, GraphPage,
+    LeaseGrant, MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
+    NodeRegistration, Reservation, TransferRequest, Versioned, WatchEvent, WatchScope,
 };
 
 /// A boxed, sendable future: the return type of every [`ControlPlane`]
@@ -133,6 +133,8 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     ///   if the tenant already has `tenant_max_graphs` graphs;
     /// - [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered)
     ///   if the owner is not registered;
+    /// - [`Conflict::NodeDraining`](crate::Conflict::NodeDraining) if the
+    ///   owner is being drained;
     /// - [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch)
     ///   if the owner's registration is no longer at
     ///   `reservation.registration` (its room may have changed: read it
@@ -256,6 +258,30 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
         node: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<Vec<Reservation>>>;
 
+    // ----- Drains -----------------------------------------------------------
+
+    /// Marks `drain.node` as being drained, or changes the `force` of its
+    /// drain (keeping the first request time). From then on the node takes
+    /// no new graph: a reservation on it, by a creation or a move request,
+    /// fails with [`Conflict::NodeDraining`](crate::Conflict::NodeDraining).
+    ///
+    /// # Errors
+    ///
+    /// [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered).
+    fn mark_drain(&self, drain: Drain) -> BoxFuture<'_, ControlPlaneResult<Versioned<Drain>>>;
+
+    /// The drain of `node`, if it is being drained.
+    fn drain(
+        &self,
+        node: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<Drain>>>>;
+
+    /// Every drain, in node identifier order.
+    fn drains(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<Drain>>>>;
+
+    /// Ends the drain of `node`, if any: it takes new graphs again.
+    fn clear_drain(&self, node: ClusterNodeId) -> BoxFuture<'_, ControlPlaneResult<()>>;
+
     // ----- Move requests -------------------------------------------------
 
     /// Records a request to move `request.graph` to `request.destination`,
@@ -276,6 +302,7 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// - [`Conflict::MoveRequested`](crate::Conflict::MoveRequested) if a
     ///   pending request of the graph exists;
     /// - [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered),
+    ///   [`Conflict::NodeDraining`](crate::Conflict::NodeDraining),
     ///   [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch) or
     ///   [`Conflict::CapacityExceeded`](crate::Conflict::CapacityExceeded)
     ///   as for the reservation of [`create_graph`](Self::create_graph).
