@@ -13,9 +13,11 @@
 //! - as a source, every catalogued local graph whose migration record names
 //!   it: a move still copying is aborted, a cutover aborts once the bound
 //!   passed again (unless the destination commits first), and after a
-//!   commit the local copy is deleted ([`super::source::follow_recovered`]).
-//!   A copy the previous process quarantined is deleted too when the record
-//!   still holds that commit; any other record leaves it quarantined.
+//!   commit the local copy is deleted once the destination claimed the
+//!   graph ([`super::source::follow_recovered`]). A copy the previous
+//!   process quarantined is deleted too when the record still holds that
+//!   commit, once the same claim is made; any other record leaves it
+//!   quarantined.
 //!
 //! Then each local graph is adopted ([`ClusterNode::adopt`], ADR 0026
 //! decision 5), once its own move, if any, was read: the node claims it

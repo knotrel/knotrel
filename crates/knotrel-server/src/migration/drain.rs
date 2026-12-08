@@ -5,7 +5,8 @@
 //! in the control plane ([`crate::cluster::admin`]). While it stands, no
 //! creation or move is placed on the node, and the node itself, every
 //! [`DRAIN_EVERY`], requests the move of each graph it owns to the other
-//! node with the most room ([`crate::cluster::placement::choose`]; with
+//! node with the most room for the graph's tenant, its tenant quota
+//! `KNOTREL_TENANT_MAX_GRAPHS` counted ([`crate::cluster::placement::choose`]; with
 //! `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant`, the node with room holding the
 //! fewest of the tenant's graphs first); the
 //! destinations carry the moves out ([`super::requests`]). A graph that
@@ -29,7 +30,7 @@ use knotrel_cluster::{
 
 use crate::cluster::ClusterNode;
 use crate::cluster::admin::movable;
-use crate::cluster::placement::{Capacity, Choice, choose, wall_clock_ms};
+use crate::cluster::placement::{Capacity, Choice, TenantGraphs, choose, wall_clock_ms};
 use crate::service::Service;
 
 /// The pause between two rounds of a drain.
@@ -86,14 +87,13 @@ pub(crate) async fn round(cluster: &ClusterNode) {
     }
 }
 
-/// The registrations read in a round, the nodes found full, and, under
-/// tenant anti-affinity, each tenant's graphs per node, counting the moves
-/// requested in the round.
+/// The registrations read in a round, the nodes found full, and each
+/// tenant's graphs per node, counting the moves requested in the round.
 #[derive(Default)]
 struct Targets {
     nodes: Option<Vec<Versioned<NodeRegistration>>>,
     full: Vec<ClusterNodeId>,
-    spreads: BTreeMap<TenantId, Option<BTreeMap<ClusterNodeId, u64>>>,
+    tenants: BTreeMap<TenantId, TenantGraphs>,
 }
 
 /// Requests the move of `graph` away from this node, or deletes it under a
@@ -122,16 +122,16 @@ async fn empty(cluster: &ClusterNode, drain: &Drain, graph: GraphId, targets: &m
 }
 
 /// Requests the move of `graph` of `tenant` to the node with the most room
-/// (under tenant anti-affinity, the node with room holding the fewest of
-/// the tenant's graphs first), trying another when the chosen one turns
-/// out full or changed.
+/// for the tenant, its tenant quota counted (under tenant anti-affinity,
+/// the node with room holding the fewest of the tenant's graphs first),
+/// trying another when the chosen one turns out full or changed.
 async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targets: &mut Targets) {
-    if !targets.spreads.contains_key(tenant) {
-        let spread = cluster.spread(tenant).await;
-        let Some(spread) = logged(spread, "the tenant's graphs cannot be counted") else {
+    if !targets.tenants.contains_key(tenant) {
+        let counted = cluster.tenant_graphs(tenant).await;
+        let Some(counted) = logged(counted, "the tenant's graphs cannot be counted") else {
             return;
         };
-        targets.spreads.insert(tenant.clone(), spread);
+        targets.tenants.insert(tenant.clone(), counted);
     }
     for _ in 0..ATTEMPTS {
         if targets.nodes.is_none() {
@@ -157,7 +157,7 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             nodes,
             &targets.full,
             0,
-            targets.spreads[tenant].as_ref(),
+            &targets.tenants[tenant],
         )
         else {
             let id = graph.as_str();
@@ -183,9 +183,12 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             }
             result => {
                 let requested = logged(result, "a drained graph's move was not requested");
-                let spread = targets.spreads.get_mut(tenant).and_then(Option::as_mut);
-                if let Some(counts) = spread.filter(|_| requested.is_some()) {
-                    *counts.entry(node).or_insert(0) += 1;
+                if let Some(counted) = targets
+                    .tenants
+                    .get_mut(tenant)
+                    .filter(|_| requested.is_some())
+                {
+                    counted.add(node);
                 }
                 return;
             }

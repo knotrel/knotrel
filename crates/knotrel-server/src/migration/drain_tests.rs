@@ -54,6 +54,40 @@ async fn carry_out(node: &Node) {
 }
 
 #[tokio::test]
+async fn a_drain_passes_over_a_node_at_its_tenant_quota() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    // n1 holds at most one graph of each tenant.
+    let quota = Build {
+        server: Some(Box::new(|config: crate::ServerConfig| {
+            config.with_tenant_quotas(1, 64, 4).unwrap()
+        })),
+        ..Build::default()
+    };
+    let n1 = node_built(&plane, "n1", quota).await;
+    let n2 = node(&plane, "n2").await;
+    for node in [&n0, &n1, &n2] {
+        keep_lease(node);
+    }
+    let durable = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &durable, 0).await;
+    // n1 has the most room, but already holds the tenant's one graph.
+    let held = create(&n1, json!({"mode": "durable"})).await;
+    assert_eq!(owner(&n0, &held).await, "n1");
+    for _ in 0..2 {
+        let more = create(&n2, json!({"mode": "durable"})).await;
+        assert_eq!(owner(&n0, &more).await, "n2");
+    }
+    n1.cluster().advertise().await.unwrap();
+    n2.cluster().advertise().await.unwrap();
+    drain(&n0, "n0", false).await;
+    round(n0.cluster()).await;
+    assert_eq!(destination(&n0, &durable).await.as_deref(), Some("n2"));
+    carry_out(&n2).await;
+    assert_eq!(owner(&n0, &durable).await, "n2");
+}
+
+#[tokio::test]
 async fn a_drained_node_moves_its_graphs_away() {
     let plane = MemoryControlPlane::new();
     let n0 = listening(&plane, "n0").await;
@@ -84,9 +118,12 @@ async fn a_drained_node_moves_its_graphs_away() {
     assert_eq!(destination(&n0, &durable).await, None);
     // The old owner deletes its copy: it keeps none, and its capacity
     // falls to 0, which the next round advertises to placement.
-    eventually(async || n0.cluster().capacity().kept_copies == 0).await;
+    eventually(async || {
+        let capacity = n0.cluster().capacity();
+        (capacity.graphs, capacity.kept_copies) == (0, 0)
+    })
+    .await;
     assert!(n0.cluster().copies().is_empty());
-    assert_eq!(n0.cluster().capacity().graphs, 0);
     round(n0.cluster()).await;
     assert_eq!(destination(&n0, &durable).await, None);
     let nodes = n0.client.nodes().await.unwrap();

@@ -94,8 +94,9 @@ async fn a_durable_graph_moves_here_with_its_cursor_and_keys() {
     assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap());
     assert_eq!(entry.epoch, Epoch::new(2));
     assert!(!copy_dir(&root(&n1), &id).exists());
-    // The source deletes its copy once its claim is released: the commit
-    // recorded the handover. Its whole catalog slot is free again.
+    // The source deletes its copy once this node claimed the graph, which
+    // it does only once it installed its own. Its whole catalog slot is
+    // free again.
     let cluster = n0.service.cluster().unwrap();
     eventually(async || cluster.data_dir().catalog().snapshot().graph(&id).is_none()).await;
     assert!(cluster.copies().is_empty());
@@ -348,6 +349,7 @@ pub(super) async fn prepared<'a>(
         record,
         root,
         rounds: 2,
+        reserved: parking_lot::Mutex::new(None),
     }
 }
 
@@ -519,6 +521,48 @@ async fn the_destination_claims_once_the_source_released() {
             Some(Epoch::new(2))
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_not_installed_after_the_commit_is_tried_again_and_the_source_keeps_its_own() {
+    use std::os::unix::fs::PermissionsExt;
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    // n1 cannot create the graph's directories: its installation fails
+    // after the commit.
+    let graphs_dir = root(&n1).join("graphs");
+    std::fs::create_dir_all(&graphs_dir).unwrap();
+    let mode = std::fs::metadata(&graphs_dir).unwrap().permissions();
+    std::fs::set_permissions(&graphs_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let source = n0.service.cluster().unwrap();
+    let kept = || source.data_dir().catalog().snapshot().graph(&id).is_some();
+    let destination = graphs(&n1);
+    let moving = migrate(&n1.service, &destination, &id);
+    let checking = async {
+        // The move committed and the source released its claim, but n1
+        // has not claimed the graph: both copies stay.
+        eventually(async || {
+            let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+            let released = n0.client.claim_of(graph(&id)).await.unwrap().is_none();
+            entry.owner.as_str() == "n1" && released
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(kept());
+        assert!(copy_dir(&root(&n1), &id).exists());
+        assert!(n1.client.claim_of(graph(&id)).await.unwrap().is_none());
+        std::fs::set_permissions(&graphs_dir, mode).unwrap();
+    };
+    let (moved, ()) = tokio::join!(moving, checking);
+    // Tried again, the installation succeeds: n1 claims and serves the
+    // graph, and only then does the source delete its copy.
+    assert_eq!(moved.unwrap().epoch, Epoch::new(2));
+    link(&n1, &id, 10).await;
+    eventually(async || !kept()).await;
 }
 
 #[test]

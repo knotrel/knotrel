@@ -60,6 +60,47 @@ async fn pair(plane: &MemoryControlPlane) -> (Node, Node, String) {
     (n0, n1, id)
 }
 
+/// A node that holds at most one graph of each tenant
+/// (`KNOTREL_TENANT_MAX_GRAPHS=1`).
+fn one_graph_per_tenant() -> Build {
+    Build {
+        server: Some(Box::new(|config: crate::ServerConfig| {
+            config.with_tenant_quotas(1, 64, 4).unwrap()
+        })),
+        ..Build::default()
+    }
+}
+
+#[tokio::test]
+async fn a_destination_at_its_tenant_quota_fails_the_request_before_the_cutover() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node_built(&plane, "n1", one_graph_per_tenant()).await;
+    keep_lease(&n0);
+    keep_lease(&n1);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    // n1 holds the tenant's one graph it takes.
+    let held = create(&n1, json!({"mode": "durable"})).await;
+    assert_eq!(owner(&n0, &held).await, "n1");
+    request(&n0, &id, "n1").await;
+    round(&n1.service, &graphs(&n1)).await;
+    // The request fails with the reason, before the source stopped its
+    // writes: no move was recorded, the graph stays with its owner, and
+    // nothing of it is left on n1.
+    let Some(MoveRequestState::Failed { reason }) = state(&n0, &id).await else {
+        panic!("the request did not fail");
+    };
+    assert!(reason.contains("tenant graph quota"), "{reason}");
+    assert!(n0.client.migration(graph(&id)).await.unwrap().is_none());
+    assert_eq!(owner(&n0, &id).await, "n0");
+    assert_eq!(reserved(&n0, "n1").await, 0);
+    let tenant = knotrel_runtime::TenantId::local_default();
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    assert!(n1.service.runtime().get(&tenant, &parsed).is_err());
+    link(&n0, &id, 10).await;
+}
+
 #[tokio::test]
 async fn a_requested_move_is_carried_out_by_its_destination() {
     let plane = MemoryControlPlane::new();

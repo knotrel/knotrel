@@ -8,7 +8,13 @@
 //! graph here ([`super::destination::migrate`]), advertises its new
 //! capacity, then removes the request, which ends its reservation. A move
 //! that fails marks the request failed with the reason, which also ends the
-//! reservation; the graph stays with its owner.
+//! reservation; the graph stays with its owner. A node that cannot hold
+//! one more graph of the tenant (`KNOTREL_TENANT_MAX_GRAPHS`) fails the
+//! request so, before the source stops its writes.
+//!
+//! After the commit a move only goes forward: a copy that cannot be
+//! installed yet is tried again, with a warning, and a commit whose answer
+//! was lost is taken over here, until this node claims the graph.
 //!
 //! A move that is under way (an open migration record, after a restart
 //! too) is left to finish: its own recovery settles it, and the next round
@@ -30,6 +36,13 @@ use crate::service::Service;
 
 /// The pause between two reads of the requests naming this node.
 const REQUESTS_EVERY: Duration = Duration::from_secs(1);
+
+/// The first pause before taking over again a committed move that is not
+/// taken over yet ([`take_over_committed`]).
+const TAKE_OVER_EVERY: Duration = Duration::from_millis(100);
+
+/// The longest such pause.
+const TAKE_OVER_MAX: Duration = Duration::from_secs(30);
 
 /// Starts carrying out the move requests naming this node, in cluster mode
 /// with background tasks.
@@ -108,16 +121,38 @@ async fn carry_out(
     // failure left the graph with its owner.
     let here = cluster.entry(graph.clone()).await;
     let committed = matches!(&here, Ok(Some(entry)) if cluster.owns_entry(&entry.value));
-    let failure = (!committed)
-        .then_some(error)
-        .filter(|error| !matches!(error, MoveError::Unsettled));
-    let Some(error) = failure else { return };
+    if committed {
+        if matches!(error, MoveError::Unsettled) {
+            // The commit's answer was lost: the move goes on here.
+            return take_over_committed(service, graphs, graph.as_str()).await;
+        }
+        tracing::warn!(%error, graph_id = graph.as_str(), "a committed move did not finish here");
+        return;
+    }
+    if matches!(error, MoveError::Unsettled) {
+        return;
+    }
     tracing::warn!(%error, graph_id = graph.as_str(), "a requested move failed");
     let failed = cluster
         .plane()
         .fail_move(graph, request.revision, reason(&error))
         .await;
     logged(failed, "a failed move request was not marked");
+}
+
+/// Takes over graph `graph_id`, whose move to this node committed although
+/// the commit's answer was lost ([`super::destination::recover`]), trying
+/// again after each failure, from [`TAKE_OVER_EVERY`] doubling up to
+/// [`TAKE_OVER_MAX`].
+async fn take_over_committed(service: &Service, graphs: &Graphs, graph_id: &str) {
+    let Some(id) = crate::graphs::graph_id(graph_id) else {
+        return;
+    };
+    let mut pause = TAKE_OVER_EVERY;
+    while !super::destination::recover(service, graphs, id.clone()).await {
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(TAKE_OVER_MAX);
+    }
 }
 
 /// Ends a request whose graph is here: advertises this node's new

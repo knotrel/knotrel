@@ -2346,8 +2346,8 @@ pub(crate) async fn delete_copy(
 }
 
 /// Deletes the local copy of `id` of `tenant` that this node handed over:
-/// the source of a committed move, once its claim is released ([ADR 0028]
-/// decision 6). Only the catalog's record of that commit leads here, never
+/// the source of a committed move, once its claim is released and the new
+/// owner claimed the graph ([ADR 0028] decision 6). Only the catalog's record of that commit leads here, never
 /// a missing entry. Admitted work, reads of the quarantined copy included,
 /// is waited for without a bound. A failure is logged: the copy then stays
 /// quarantined, and startup finishes a deletion already published.

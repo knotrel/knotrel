@@ -326,12 +326,14 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
         n0.restart().await;
         if commit_first {
             // The destination commits before the bound passes again: the
-            // restarted source hands the graph over and deletes its copy.
+            // restarted source hands the graph over, and deletes its copy
+            // once the destination claimed the graph.
             publish_and_commit(&mut move_).await.unwrap();
             recover_source(&n0).await;
+            assert!(kept(n0.node(), &id));
+            move_.this.take_over(&mut move_.mv).await.unwrap();
             eventually(async || !kept(n0.node(), &id)).await;
             assert!(!quarantined(n0.node(), &id));
-            move_.this.take_over(&mut move_.mv).await.unwrap();
             assert!(connected(&n1, &id).await);
             assert_eq!(
                 try_link(n0.node(), &id, 10).await.0,
@@ -384,10 +386,12 @@ async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
         n0.restart().await;
         recover_source(&n0).await;
         // A record still committed tells the restarted source to delete its
-        // copy; once cleared, the catalog sends clients to the owner.
+        // copy once the destination claimed the graph; once cleared, the
+        // catalog sends clients to the owner.
         if !released {
-            eventually(async || !kept(n0.node(), &id)).await;
+            assert!(kept(n0.node(), &id));
             move_.this.take_over(&mut move_.mv).await.unwrap();
+            eventually(async || !kept(n0.node(), &id)).await;
         }
         assert!(connected(&n1, &id).await);
         assert_eq!(
@@ -432,11 +436,13 @@ async fn a_copy_quarantined_at_the_handover_is_deleted_after_a_crash() {
         std::fs::set_permissions(&data_dir, mode).unwrap();
         assert!(kept(n0.node(), &id));
     }
-    // The record still holds the commit: the copy is deleted.
+    // The record still holds the commit: the copy is deleted once the
+    // destination claimed the graph.
     recover_source(&n0).await;
+    assert!(kept(n0.node(), &id));
+    move_.this.take_over(&mut move_.mv).await.unwrap();
     eventually(async || !kept(n0.node(), &id)).await;
     assert_eq!(n0.node().cluster().capacity().kept_copies, 0);
-    move_.this.take_over(&mut move_.mv).await.unwrap();
     assert!(connected(&n1, &id).await);
 }
 
@@ -458,9 +464,9 @@ async fn an_abort_racing_a_commit_whose_answer_was_lost_finds_the_commit() {
     assert!(status.is_err() || status == Ok(DestinationStatus::Uncertain));
     tokio::time::sleep(Duration::from_millis(400)).await;
     eventually(async || n0.client.claim_of(graph(&id)).await.unwrap().is_none()).await;
-    // Once the claim is released, the source deletes its copy.
-    eventually(async || !kept(&n0, &id)).await;
-    assert!(!quarantined(&n0, &id));
+    // The claim is released; the copy stays quarantined until the
+    // destination claims the graph.
+    assert!(quarantined(&n0, &id));
     // The destination reads the commit, and takes the graph over.
     move_
         .this
@@ -472,6 +478,9 @@ async fn an_abort_racing_a_commit_whose_answer_was_lost_finds_the_commit() {
         Epoch::new(2)
     );
     assert!(connected(&n1, &id).await);
+    // Then the source deletes its copy.
+    eventually(async || !kept(&n0, &id)).await;
+    assert!(!quarantined(&n0, &id));
 }
 
 #[tokio::test]

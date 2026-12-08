@@ -165,6 +165,7 @@ async fn nodes_are_listed_with_their_advertised_capacity() {
     assert_eq!(nodes[0]["capacity"]["graphs"], 0);
     assert_eq!(nodes[0]["capacity"]["kept_copies"], 0);
     assert!(nodes[0]["capacity"]["max_graphs"].as_u64().unwrap() > 0);
+    assert_eq!(nodes[0]["capacity"]["tenant_max_graphs"], 16);
     assert_eq!(nodes[0]["capacity"]["memory_budget"], Value::Null);
     assert_eq!(nodes[0]["capacity"]["memory_used"], 0);
     // An advertisement this release does not read shows no capacity.

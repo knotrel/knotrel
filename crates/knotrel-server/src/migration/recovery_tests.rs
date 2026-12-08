@@ -119,7 +119,7 @@ async fn only_a_committed_move_deletes_a_quarantined_copy_at_restart() {
         create(&n0, json!({"mode": "durable"})).await,
         create(&n0, json!({"mode": "durable"})).await,
     );
-    committed(&n0, &n1, &moved).await;
+    let mut dest = committed(&n0, &n1, &moved).await;
     begin(&n1, &copying).await;
     for id in [&moved, &unlisted, &copying] {
         n0.cluster().quarantine_durably(&tenant, id).await;
@@ -141,7 +141,18 @@ async fn only_a_committed_move_deletes_a_quarantined_copy_at_restart() {
     assert_eq!(recovery.sources.len(), 3);
     n0.client.set_reachable(true);
     assert!(recovery.round(&n0.service, &graphs).await);
-    // The commit names this node as the source: its copy is deleted.
+    // The commit names this node as the source: its copy is deleted once
+    // the destination claimed the graph, not before.
+    assert!(kept(&moved));
+    let mut claimed = None;
+    for _ in 0..500 {
+        claimed = n1.cluster().take_over(&tenant, &mut dest).await.unwrap();
+        if claimed.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(claimed, Some(knotrel_cluster::Epoch::new(2)));
     eventually(async || !kept(&moved)).await;
     // Without a record, or with a move not committed, the copy stays, and
     // the open move is left to its destination.
