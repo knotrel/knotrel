@@ -531,7 +531,7 @@ class CommittedFilesTests(unittest.TestCase):
         with open(api.STABILITY, encoding="utf-8") as handle:
             rows, errors = api.parse_stability(handle.read())
         self.assertEqual(errors, [])
-        self.assertEqual({row[0] for row in rows}, {"knotrel_cluster", "knotrel_core", "knotrel_runtime", "knotrel_server", "knotrel_storage"})
+        self.assertEqual({row[0] for row in rows}, {"knotrel_client", "knotrel_cluster", "knotrel_core", "knotrel_runtime", "knotrel_server", "knotrel_storage"})
 
     def test_committed_snapshots_cover_every_classified_item(self):
         with open(api.CLASSIFICATION, encoding="utf-8") as handle:

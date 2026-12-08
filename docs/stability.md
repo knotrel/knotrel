@@ -28,7 +28,8 @@ values*).
 
 The Rust tables below are checked in CI (job `public API`,
 `scripts/public-api.py`) against the committed public API snapshot
-(`docs/api/public-api-knotrel-cluster.txt`, `docs/api/public-api-knotrel-core.txt`,
+(`docs/api/public-api-knotrel-client.txt`,
+`docs/api/public-api-knotrel-cluster.txt`, `docs/api/public-api-knotrel-core.txt`,
 `docs/api/public-api-knotrel-runtime.txt`,
 `docs/api/public-api-knotrel-server.txt`, `docs/api/public-api-knotrel-storage.txt`,
 generated from rustdoc JSON) and the per-item classification
@@ -278,6 +279,22 @@ because the class is Experimental.
 | `DestinationMove`, `SourceMove`, `MigrationObserver`, `CutoverBound`, `WriteGate`, `DestinationStatus`, `SourceStatus`, `Observed`, `TakeOver`, `ClaimTicket` | Experimental | Coordinator of a planned migration with the bounded write cutover of [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md): each party's next transaction, and the answer its node gives for the graph during the move |
 | `MemoryControlPlane`, `MemoryClient`, `ManualClock`, `Fault` | Experimental | Deterministic in-memory implementation with a controllable clock and fault injection, for tests |
 | `EtcdControlPlane`, `EtcdConfig` | Experimental | Implementation on an etcd v3 cluster over TLS with a client certificate per node; the key layout under the prefix is internal and may change |
+
+## Rust: `knotrel-client`
+
+**New in 1.5.** The official Rust client of the HTTP API
+([Using Knotrel from Rust](rust-client.md)). Its whole public API is
+**Experimental**: it may change in a minor release. The crate depends on no
+other Knotrel crate, and no foreign type appears in its API. The enums are
+exhaustive; adding a variant is allowed because the class is Experimental.
+The HTTP contract it speaks keeps its own classes ([HTTP API](#http-api)).
+
+| Item | Class | Notes |
+| --- | --- | --- |
+| `Client`, `Graph` | Experimental | Asynchronous client with reusable connections, and a handle on the default graph or a created graph |
+| `ClientBuilder`, `Credentials` | Experimental | Endpoints, trusted origins, deadline, connection settings, retry bounds, certificate authorities and gateway credentials; `Debug` redacts credentials and header values |
+| `Error`, `Outcome`, `OutcomeUnknown`, `ServerError`, `OwnerHint`, `RoutingError`, `RoutingErrorKind`, `TransportError`, `TransportErrorKind` | Experimental | Errors that keep the HTTP status and the Knotrel code, and say whether the call may have applied (only `Error::OutcomeUnknown`) |
+| `GraphId`, `IdempotencyKey`, `Operation`, `OperationResult`, `Batch`, `CreateGraph`, `GraphMode`, `GraphResource`, `ServerInfo`, `ClusterInfo` | Experimental | Requests and answers of the HTTP API; node identifiers are `u64` |
 
 ## Reclassified from Stable to Experimental
 

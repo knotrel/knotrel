@@ -367,6 +367,10 @@ for attempt in 0..=3:
 stop means: return the last answer; retry later, on any node
 ```
 
+The Rust client, `knotrel-client`, follows these rules, with the trusted
+origins you configure: see
+[Using Knotrel from Rust](rust-client.md#cluster-mode).
+
 A feeder whose graph moved gets 421 from the old owner, then 409
 `stale_instance_id` from the new one: it opens a new session there, resumes
 after `applied_source_position` and sends a barrier, as after a restart.

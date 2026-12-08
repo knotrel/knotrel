@@ -27,6 +27,8 @@
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 
+#[cfg(test)]
+mod client_tests;
 pub(crate) mod destination;
 pub(crate) mod drain;
 pub(crate) mod image;

@@ -96,6 +96,9 @@ pub(crate) struct Build {
     /// The node's lease clock (for example a [`TripClock`]), in place of
     /// the system clock.
     pub(crate) clock: Option<Arc<dyn LeaseClock>>,
+    /// The client URL the node advertises, in place of
+    /// `https://<name>.example:8080`.
+    pub(crate) advertise: Option<String>,
 }
 
 /// The configuration of node `name` on `plane` with the data directory
@@ -109,21 +112,21 @@ pub(crate) fn config_with(
     build: Build,
 ) -> (ServerConfig, MemoryClient) {
     let client = plane.connect();
-    let settings = ClusterSettings::new(
-        name,
-        &format!("https://{name}.example:8080"),
-        listen.parse().unwrap(),
-    )
-    .unwrap()
-    .with_control_plane_for_test(
-        build
-            .plane
-            .unwrap_or_else(|| Arc::new(client.clone()) as Arc<dyn ControlPlane>),
-        build
-            .clock
-            .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn LeaseClock>),
-        build.background,
-    );
+    let advertise = build
+        .advertise
+        .clone()
+        .unwrap_or_else(|| format!("https://{name}.example:8080"));
+    let settings = ClusterSettings::new(name, &advertise, listen.parse().unwrap())
+        .unwrap()
+        .with_control_plane_for_test(
+            build
+                .plane
+                .unwrap_or_else(|| Arc::new(client.clone()) as Arc<dyn ControlPlane>),
+            build
+                .clock
+                .unwrap_or_else(|| Arc::new(SystemClock) as Arc<dyn LeaseClock>),
+            build.background,
+        );
     let settings = match build.settings {
         Some(configure) => configure(settings),
         None => settings,

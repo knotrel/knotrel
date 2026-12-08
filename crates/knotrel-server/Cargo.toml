@@ -41,6 +41,10 @@ mime.workspace = true
 prometheus-client.workspace = true
 
 [dev-dependencies]
+# The Rust client's tests against real nodes (tests/client.rs, cluster
+# client_tests.rs). A path-only dev dependency is left out of the published
+# manifest, so knotrel-server's publication does not wait for the client's.
+knotrel-client = { path = "../knotrel-client" }
 tokio = { workspace = true, features = ["io-util"] }
 knotrel-runtime = { workspace = true, features = ["test-support"] }
 tower.workspace = true
