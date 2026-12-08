@@ -189,8 +189,8 @@ paths:
         A `source_managed` graph that is not initialized or is desynchronized has no snapshot
         to move: it is refused with 409 `graph_not_movable` before its writes stop. If the admitted
         writes outlast the bound, the move is aborted and writes resume. Once the move is
-        committed the source stops serving the graph, quarantines its copy and releases its
-        claim; once it is aborted, writes resume. While the catalog cannot be read, writes stay
+        committed the source stops serving the graph, releases its claim and then deletes its
+        copy; once it is aborted, writes resume. While the catalog cannot be read, writes stay
         suspended.
       parameters:
         - $ref: '#/components/parameters/GraphId'

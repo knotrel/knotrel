@@ -163,6 +163,7 @@ async fn nodes_are_listed_with_their_advertised_capacity() {
     assert_eq!(names, ["n0", "n1", "n2"]);
     assert_eq!(nodes[0]["url"], "https://n0.example:8080");
     assert_eq!(nodes[0]["capacity"]["graphs"], 0);
+    assert_eq!(nodes[0]["capacity"]["kept_copies"], 0);
     assert!(nodes[0]["capacity"]["max_graphs"].as_u64().unwrap() > 0);
     assert_eq!(nodes[0]["capacity"]["memory_budget"], Value::Null);
     assert_eq!(nodes[0]["capacity"]["memory_used"], 0);

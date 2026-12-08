@@ -1814,8 +1814,10 @@ export interface components {
       force: boolean;
     };
     ClusterCapacity: {
-      /** @description Persisted graphs on the node. */
+      /** @description Persisted graphs on the node, without the copies it keeps without serving them. A drain brings it to 0. */
       graphs: number;
+      /** @description Copies the node keeps without serving them, listed by `GET /v1/cluster/copies` on that node. Each uses one of the node's `KNOTREL_MAX_GRAPHS` places until it is removed: new graphs are placed on the node only while `graphs` plus `kept_copies` is below `max_graphs`. */
+      kept_copies: number;
       /** @description The node's `KNOTREL_MAX_GRAPHS`. */
       max_graphs: number;
       /** @description The node's `KNOTREL_MEMORY_BUDGET` in bytes, or `null` without one. */
@@ -6402,6 +6404,7 @@ export interface operations {
            *           "url": "https://n1.example:8080",
            *           "capacity": {
            *             "graphs": 3,
+           *             "kept_copies": 0,
            *             "max_graphs": 16,
            *             "memory_budget": null,
            *             "memory_used": 0

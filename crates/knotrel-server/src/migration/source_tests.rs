@@ -106,7 +106,6 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
     let plane = MemoryControlPlane::new();
     let n0 = node(&plane, "n0").await;
     let n1 = node(&plane, "n1").await;
-    let cluster = n0.service.cluster().unwrap();
 
     // Not delivered: recorded again by the follow task.
     let id = create(&n0, json!({"mode": "durable"})).await;
@@ -115,7 +114,7 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
     let (mut dest, request) = begin(&n1, &id).await;
     n0.client.inject(Fault::Unavailable);
     let status = cut_over(
-        cluster,
+        &n0.service,
         &n0.exports,
         dest.record().clone(),
         tenant,
@@ -146,7 +145,7 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
     let (mut dest, _) = begin(&n1, &id).await;
     n0.client.inject(Fault::LostAnswer);
     let status = cut_over(
-        cluster,
+        &n0.service,
         &n0.exports,
         dest.record().clone(),
         tenant,
@@ -176,7 +175,7 @@ async fn only_the_source_of_a_copying_move_cuts_over() {
     let (tenant, _, log) = parts(&n0, &id);
     let (dest, _) = begin(&n1, &id).await;
     let status = cut_over(
-        n1.service.cluster().unwrap(),
+        &n1.service,
         &n1.exports,
         dest.record().clone(),
         tenant,
@@ -211,6 +210,7 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
     assert_eq!(source.status(), SourceStatus::HandedOver);
 
     let cutover = Cutover {
+        service: n0.service.downgrade(),
         cluster: cluster.clone(),
         exports: Arc::clone(&n0.exports),
         tenant,
@@ -218,13 +218,51 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
         epoch: source.record().value.epoch,
         last: Some(Final::Log(log)),
     };
+    let catalogued = || cluster.data_dir().catalog().snapshot().graph(&id).is_some();
     n0.client.set_reachable(false);
     assert!(!cutover.settle(&mut source).await);
     assert!(n0.client.claim_of(graph.clone()).await.is_err());
+    // Until the claim is released the copy is kept, quarantined.
+    assert!(catalogued());
+    assert_eq!(cluster.capacity().kept_copies, 1);
+    assert_eq!(cluster.capacity().graphs, 0);
     n0.client.set_reachable(true);
     assert!(n1.client.claim_of(graph.clone()).await.unwrap().is_some());
     assert!(cutover.settle(&mut source).await);
     assert!(n1.client.claim_of(graph).await.unwrap().is_none());
+    // Then it is deleted: the catalog recorded the handover.
+    eventually(async || !catalogued()).await;
+    assert_eq!(cluster.capacity().kept_copies, 0);
+    assert!(cluster.copies().is_empty());
+}
+
+#[tokio::test]
+async fn a_handed_over_copy_is_not_deleted_once_the_service_is_gone() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let cluster = n0.service.cluster().unwrap().clone();
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let (tenant, graph, log) = parts(&n0, &id);
+    let gone = node(&plane, "n9").await.service.downgrade();
+    assert!(gone.upgrade().is_none());
+    let cutover = Cutover {
+        service: gone,
+        cluster,
+        exports: Arc::clone(&n0.exports),
+        tenant,
+        graph,
+        epoch: Epoch::new(1),
+        last: Some(Final::Log(log)),
+    };
+    cutover.remove_copy();
+    tokio::task::yield_now().await;
+    let tenant = knotrel_runtime::TenantId::local_default();
+    assert!(n0.service.runtime().get(&tenant, &parse(&id)).is_ok());
+}
+
+/// `id` as a local graph identifier.
+fn parse(id: &str) -> knotrel_runtime::GraphId {
+    crate::graphs::graph_id(id).unwrap()
 }
 
 #[tokio::test]

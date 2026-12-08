@@ -22,9 +22,11 @@
 //! A task then follows the move to its end with [`SourceMove::reconcile`]:
 //! after an abort (or a move that never recorded P) the gate opens and
 //! writes resume under the same epoch; after the commit the node stops
-//! serving the graph, reads included, quarantines its copy and releases its
-//! claim. Losing the control plane is neither: writes stay suspended until
-//! a read settles the move.
+//! serving the graph, reads included, quarantines its copy, releases its
+//! claim and then deletes the copy: the commit recorded in the catalog hands
+//! the graph over, so the copy is no longer this node's to keep. Losing the
+//! control plane is neither: writes stay suspended until a read settles the
+//! move.
 //!
 //! # Correctness
 //!
@@ -62,6 +64,7 @@ use parking_lot::Mutex;
 
 use super::transfer::Exports;
 use crate::cluster::ClusterNode;
+use crate::service::{Service, WeakService};
 
 /// The `Retry-After` of a write refused while the outcome of a move is
 /// unknown, and the least one given.
@@ -249,6 +252,8 @@ pub(crate) async fn admit_replace(
 
 /// The source's cutover of one move: what its follow task needs.
 struct Cutover {
+    /// The node's service, which deletes the copy once it is handed over.
+    service: WeakService,
     cluster: ClusterNode,
     exports: Arc<Exports>,
     tenant: knotrel_runtime::TenantId,
@@ -321,16 +326,20 @@ impl Snapshotter {
 /// A second call for the same move answers the current status of the first
 /// one and changes nothing.
 pub(crate) async fn cut_over(
-    cluster: &ClusterNode,
+    service: &Service,
     exports: &Arc<Exports>,
     record: Versioned<MigrationRecord>,
     tenant: knotrel_runtime::TenantId,
     last: Final,
 ) -> SourceStatus {
+    let cluster = service
+        .cluster()
+        .expect("a move's source is in cluster mode");
     let gates = cluster.gates();
     let plane = Arc::clone(cluster.plane());
     let bound = bound(cluster);
     let cutover = Cutover {
+        service: service.downgrade(),
         cluster: cluster.clone(),
         exports: Arc::clone(exports),
         tenant,
@@ -392,17 +401,21 @@ pub(super) fn bound(cluster: &ClusterNode) -> CutoverBound {
 /// Follows, on this node, its source, a move that [`SourceMove::recover`]
 /// resolved after a restart, to its end, as [`cut_over`] does: a cutover
 /// left by the previous process aborts once the bound passes again, and a
-/// commit quarantines the local copy. Returns the move's status.
+/// commit deletes the local copy. Returns the move's status.
 ///
 /// A restarted node holds no claim, so it admits no write meanwhile, and
 /// never records P: [`SourceMove::recover`] answers no draining move.
 pub(crate) async fn follow_recovered(
-    cluster: &ClusterNode,
+    service: &Service,
     tenant: knotrel_runtime::TenantId,
     mut source: SourceMove,
 ) -> SourceStatus {
+    let cluster = service
+        .cluster()
+        .expect("a move's source is in cluster mode");
     let record = &source.record().value;
     let cutover = Cutover {
+        service: service.downgrade(),
         cluster: cluster.clone(),
         exports: Arc::default(),
         tenant,
@@ -425,6 +438,20 @@ pub(super) fn warn_failed<T, E: std::fmt::Display>(graph: &str, step: &str, resu
 }
 
 impl Cutover {
+    /// Deletes, in the background, the copy this node handed over by the
+    /// committed move, while the service is alive.
+    fn remove_copy(&self) {
+        let Some(service) = self.service.upgrade() else {
+            return;
+        };
+        let local = knotrel_runtime::GraphId::parse(self.graph.as_str());
+        let local = local.expect("cluster graph identifiers are local ones");
+        let tenant = self.tenant.clone();
+        tokio::spawn(async move {
+            crate::graphs::remove_handed_over(&service, tenant, local).await;
+        });
+    }
+
     /// P, once every admitted write ended ([`Final`]); `None` after a
     /// restart, or if the snapshot cannot be taken.
     async fn position(&self) -> Option<CutoverPosition> {
@@ -465,7 +492,9 @@ impl Cutover {
     }
 
     /// Applies the move's status to the gate and, once it ended, to the
-    /// node. Returns whether nothing is left to do.
+    /// node: after the commit, once the claim is released, deletes the copy
+    /// in the background ([`crate::graphs::remove_handed_over`]). Returns
+    /// whether nothing is left to do.
     async fn settle(&self, source: &mut SourceMove) -> bool {
         let key = self.graph.as_str();
         let gates = self.cluster.gates();
@@ -477,6 +506,9 @@ impl Cutover {
             let plane = Arc::clone(self.cluster.plane());
             let released = source.release(plane.as_ref()).await;
             warn_failed(self.graph.as_str(), "releasing the claim", released);
+            if source.status() == SourceStatus::Released {
+                self.remove_copy();
+            }
         }
         let status = source.status();
         gates.record(key, self.epoch, status, source.deadline());

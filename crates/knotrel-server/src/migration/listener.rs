@@ -457,7 +457,8 @@ async fn cutover(
         }
     };
     let tenant = handle.tenant().clone();
-    let status = super::source::cut_over(cluster, &internal.exports, record, tenant, last).await;
+    let status =
+        super::source::cut_over(&internal.service, &internal.exports, record, tenant, last).await;
     match status {
         SourceStatus::Cutover { position } => {
             let body = serde_json::json!({"cutover_position": position.0.to_string()});

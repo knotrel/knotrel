@@ -484,6 +484,11 @@ impl ClusterNode {
         )
     }
 
+    /// This node's data directory: a node in cluster mode always has one.
+    pub(crate) fn data_dir(&self) -> &Arc<crate::persistence::Persistence> {
+        &self.inner.persistence
+    }
+
     /// Whether this node may serve `graph` now: it holds the graph's claim
     /// and its lease deadline has not passed.
     pub(crate) fn serves(&self, graph: &knotrel_runtime::GraphId) -> bool {

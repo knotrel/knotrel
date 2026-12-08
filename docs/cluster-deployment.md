@@ -383,7 +383,9 @@ every tenant
 
 - `GET /v1/cluster/nodes` lists the nodes whose lease is alive, with the
   capacity each advertises for placement. A stopped or cut-off node drops out
-  of the list until it joins again.
+  of the list until it joins again. The copies a node keeps without serving
+  them are counted apart, as `kept_copies`, not as graphs; each still takes
+  one of its `KNOTREL_MAX_GRAPHS` places until you remove it.
 - `GET /v1/cluster/graphs` lists every tenant's graphs, in pages, with their
   owner, epoch and state.
 - `GET /v1/cluster/graphs/{graph_id}` shows one graph with its ownership claim

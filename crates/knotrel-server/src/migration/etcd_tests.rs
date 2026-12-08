@@ -145,6 +145,34 @@ async fn on_etcd_a_write_synced_before_p_survives_a_lease_lost_after_p() {
 }
 
 #[tokio::test]
+async fn on_etcd_a_committed_move_deletes_the_source_copy() {
+    let Some(plane) = etcd("handed-over") else {
+        return;
+    };
+    let (n0, _clock, n1) = nodes(&plane).await;
+    keep_lease(&n0);
+    keep_lease(&n1);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
+    let mut moving = copying(&n1, &graphs, &id, &root).await;
+    let position = moving.cut_over().await;
+    moving.publish_and_commit(position).await;
+    assert_eq!(
+        moving.this.take_over(&mut moving.mv).await.unwrap(),
+        Epoch::new(2)
+    );
+    // The source learns the commit, releases its claim and deletes its
+    // copy: it keeps none, and its capacity falls to 0.
+    let source = n0.cluster();
+    eventually(async || source.data_dir().catalog().snapshot().graph(&id).is_none()).await;
+    let capacity = source.capacity();
+    assert_eq!((capacity.graphs, capacity.kept_copies), (0, 0));
+    assert!(source.copies().is_empty());
+    assert_eq!(owner(&plane, &id).await, ("n1".into(), 2));
+}
+
+#[tokio::test]
 async fn on_etcd_an_aborted_move_closes_its_export_at_once() {
     let Some(plane) = etcd("abort-export") else {
         return;

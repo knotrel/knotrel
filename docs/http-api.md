@@ -2189,14 +2189,19 @@ again:
 
 ```json
 {"nodes":[{"node":"n1","url":"https://n1.example:8080",
-  "capacity":{"graphs":3,"max_graphs":16,"memory_budget":null,"memory_used":0},
+  "capacity":{"graphs":3,"kept_copies":0,"max_graphs":16,"memory_budget":null,
+   "memory_used":0},
   "drain":null}]}
 ```
 
-`capacity` counts the node's persisted graphs against its
-`KNOTREL_MAX_GRAPHS` and, with `KNOTREL_MEMORY_BUDGET`, its accounted memory
-in bytes, rounded up to a mebibyte. It is `null` for a node that advertises
-nothing this release can read. `drain` is `null` unless the node is being
+`capacity` counts the node's persisted graphs (`graphs`) and the copies it
+keeps without serving them (`kept_copies`, listed by `GET /v1/cluster/copies`
+on that node) against its `KNOTREL_MAX_GRAPHS` and, with
+`KNOTREL_MEMORY_BUDGET`, its accounted memory in bytes, rounded up to a
+mebibyte. A kept copy is not one of the node's graphs, but it uses one of the
+`KNOTREL_MAX_GRAPHS` places until it is removed, so new graphs are placed on
+the node only while `graphs` plus `kept_copies` is below `max_graphs`. It is
+`null` for a node that advertises nothing this release can read. `drain` is `null` unless the node is being
 drained (see below).
 
 The graph listing includes graphs still being created (`loading`) and graphs
@@ -2293,7 +2298,8 @@ The node then requests a move for each of its graphs, on its own, about
 every five seconds, to the other node with the most room, and the
 destinations carry the moves out as above, each one graph at a time. Follow
 the drain on `GET /v1/cluster/nodes`, where the node's `capacity.graphs`
-falls to 0, and each graph on `GET /v1/cluster/graphs/{graph_id}`. A move
+falls to 0, and each graph on `GET /v1/cluster/graphs/{graph_id}`. Once a
+move is committed, the drained node deletes its copy of the graph. A move
 that fails stays `failed` on its graph; withdraw it and the drain requests
 the move again. When no other node has room, the graphs wait.
 
@@ -2442,7 +2448,7 @@ source waits for the writes it already admitted, up to the cutover bound
 the catalog and answers it. Asking again answers the same position. If the
 admitted writes outlast the bound, the move is aborted and writes resume.
 Once the move is committed, the source stops serving the graph, reads
-included, quarantines its copy and releases its claim; once it is aborted,
+included, releases its claim and then deletes its copy; once it is aborted,
 writes resume. While the catalog cannot be read, writes stay suspended.
 
 A refusal uses the error object of the client API: 400

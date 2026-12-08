@@ -4,7 +4,9 @@ Status: Accepted on 2026-12-05 (knotrel/knotrel#292). The maintainer
 approved, on 2026-12-05, a default cutover bound of 5 s, configurable (Q7).
 The same decision defines when the bound starts, what clients observe, and
 that the expiry alone never assigns the graph to another node. Issue:
-[#161](https://github.com/knotrel/knotrel/issues/161).
+[#161](https://github.com/knotrel/knotrel/issues/161). Amended on 2026-12-08
+(decision 6): after a commit the source deletes its copy instead of keeping
+it for the operator.
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (movable graphs),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (fencing),
@@ -91,8 +93,13 @@ control plane, must never leave two owners or lose a confirmed write.
    destination does not return. The source recovers from its own log, which holds everything up to
    P, and beyond it after the abort. After the commit, the destination is the owner and recovers
    from its own log. The source's copy is quarantined
-   ([ADR 0026](0026-ownership-epochs-and-fencing.md) decision 5), then
-   removed once the operator confirms.
+   ([ADR 0026](0026-ownership-epochs-and-fencing.md) decision 5) as soon as
+   it learns the commit, so it is never served again, and deleted once its
+   claim is released: the committed record names it as the source that
+   handed the graph over. A source that restarts while that record still
+   holds the commit deletes its copy too, quarantined or not. When the
+   record is gone, the source cannot tell a commit from any other change of
+   owner, so its copy stays quarantined until the operator removes it.
 7. **What changes for a feeder.** Its next request to the old owner gets
    421. On the new owner it gets 409 `stale_instance_id`, because instance
    IDs belong to processes. It opens a session, resumes after

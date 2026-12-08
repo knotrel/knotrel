@@ -28,13 +28,19 @@ const SPREAD_PAGE: usize = 1000;
 const MEMORY_GRAIN: u64 = 1 << 20;
 
 /// The capacity a node advertises for placement
-/// ([`NodeRegistration::advertised`]): its persisted graphs against
-/// `KNOTREL_MAX_GRAPHS`, and its accounted memory against
-/// `KNOTREL_MEMORY_BUDGET` when one is set.
+/// ([`NodeRegistration::advertised`]): its persisted graphs and the copies
+/// it keeps without serving them against `KNOTREL_MAX_GRAPHS`, and its
+/// accounted memory against `KNOTREL_MEMORY_BUDGET` when one is set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Capacity {
-    /// Persisted (catalogued) graphs on the node.
+    /// Persisted (catalogued) graphs on the node, without the copies it
+    /// keeps without serving them: what a drain empties.
     pub(crate) graphs: u64,
+    /// Copies the node keeps without serving them, quarantined or foreign
+    /// ([`super::copies`]). Each still holds a slot of the local catalog,
+    /// which `KNOTREL_MAX_GRAPHS` bounds, until the operator removes it.
+    #[serde(default)]
+    pub(crate) kept_copies: u64,
     /// `KNOTREL_MAX_GRAPHS`.
     pub(crate) max_graphs: u64,
     /// `KNOTREL_MEMORY_BUDGET`, or `None` without memory accounting.
@@ -45,7 +51,8 @@ pub(crate) struct Capacity {
 
 impl Capacity {
     /// The capacity of a node with `graphs` of `max_graphs` persisted graphs
-    /// and the accounted memory `memory` (`(budget, used)`), if any.
+    /// and the accounted memory `memory` (`(budget, used)`), if any, keeping
+    /// no copy without serving it.
     pub(crate) fn new(graphs: u64, max_graphs: u64, memory: Option<(u64, u64)>) -> Self {
         let (memory_budget, memory_used) = match memory {
             Some((budget, used)) => (Some(budget), used.div_ceil(MEMORY_GRAIN) * MEMORY_GRAIN),
@@ -53,9 +60,18 @@ impl Capacity {
         };
         Self {
             graphs,
+            kept_copies: 0,
             max_graphs,
             memory_budget,
             memory_used,
+        }
+    }
+
+    /// This capacity, with `kept_copies` copies kept without serving them.
+    pub(crate) fn keeping(self, kept_copies: u64) -> Self {
+        Self {
+            kept_copies,
+            ..self
         }
     }
 
@@ -76,11 +92,12 @@ impl Capacity {
         (advertised.v == 1).then_some(advertised.capacity)
     }
 
-    /// The room left for a new graph: persisted graphs, and bytes when a
-    /// memory budget is set.
+    /// The room left for a new graph: the free slots of the local catalog,
+    /// which kept copies hold too, and bytes when a memory budget is set.
     pub(crate) fn room(&self) -> Room {
+        let used = self.graphs.saturating_add(self.kept_copies);
         Room {
-            graphs: Some(self.max_graphs.saturating_sub(self.graphs)),
+            graphs: Some(self.max_graphs.saturating_sub(used)),
             bytes: self
                 .memory_budget
                 .map(|budget| budget.saturating_sub(self.memory_used)),
@@ -198,7 +215,8 @@ impl Drop for Creating {
 }
 
 impl ClusterNode {
-    /// This node's capacity now.
+    /// This node's capacity now. Reads the local catalog: `O(graphs on this
+    /// node)`.
     pub(crate) fn capacity(&self) -> Capacity {
         let catalog = self.inner.persistence.catalog();
         let memory = self
@@ -206,7 +224,13 @@ impl ClusterNode {
             .runtime
             .memory_usage()
             .map(|usage| (usage.budgets.global(), usage.accounted_bytes));
-        Capacity::new(catalog.len() as u64, catalog.max_graphs(), memory)
+        let snapshot = catalog.snapshot();
+        let kept = snapshot
+            .graphs()
+            .filter(|graph| self.copy_state(graph).is_some());
+        let kept = kept.count() as u64;
+        let graphs = (snapshot.len() as u64).saturating_sub(kept);
+        Capacity::new(graphs, catalog.max_graphs(), memory).keeping(kept)
     }
 
     /// This node's registration under `lease`, advertising `advertised`.
@@ -539,6 +563,38 @@ mod tests {
         ] {
             assert_eq!(Capacity::decode(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn kept_copies_are_not_graphs_but_hold_catalog_slots() {
+        let plain = Capacity::new(2, 10, None);
+        // An advertisement without the field reads as keeping no copy.
+        let older = r#"{"v":1,"graphs":2,"max_graphs":10,"memory_budget":null,"memory_used":0}"#;
+        assert_eq!(Capacity::decode(older), Some(plain));
+        let keeping = plain.keeping(3);
+        assert_eq!((keeping.graphs, keeping.kept_copies), (2, 3));
+        assert_eq!(Capacity::decode(&keeping.encode()), Some(keeping));
+        assert_eq!(keeping.room().graphs, Some(5));
+        assert_eq!(Capacity::new(2, 4, None).keeping(3).room().graphs, Some(0));
+        // Placement sees the slots a removed copy frees.
+        let this = id("n1");
+        let full = Capacity::new(10, 10, None);
+        let nodes = [
+            registered("n2", 2, &Capacity::new(1, 10, None).keeping(8).encode()),
+            registered("n3", 3, &Capacity::new(5, 10, None).encode()),
+        ];
+        assert!(matches!(
+            choose(&this, full, &nodes, &[], 1, None),
+            Choice::On { node, .. } if node == id("n3")
+        ));
+        let nodes = [
+            registered("n2", 4, &Capacity::new(1, 10, None).encode()),
+            registered("n3", 3, &Capacity::new(5, 10, None).encode()),
+        ];
+        assert!(matches!(
+            choose(&this, full, &nodes, &[], 1, None),
+            Choice::On { node, .. } if node == id("n2")
+        ));
     }
 
     #[test]

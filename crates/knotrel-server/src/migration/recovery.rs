@@ -13,8 +13,9 @@
 //! - as a source, every catalogued local graph whose migration record names
 //!   it: a move still copying is aborted, a cutover aborts once the bound
 //!   passed again (unless the destination commits first), and after a
-//!   commit the local copy is quarantined
-//!   ([`super::source::follow_recovered`]).
+//!   commit the local copy is deleted ([`super::source::follow_recovered`]).
+//!   A copy the previous process quarantined is deleted too when the record
+//!   still holds that commit; any other record leaves it quarantined.
 //!
 //! Then each local graph is adopted ([`ClusterNode::adopt`], ADR 0026
 //! decision 5), once its own move, if any, was read: the node claims it
@@ -47,7 +48,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use knotrel_cluster::SourceMove;
+use knotrel_cluster::{MigrationState, SourceMove};
 use knotrel_runtime::{GraphId, TenantId};
 use knotrel_storage::catalog::{GraphLifecycle, OwnershipStamp};
 
@@ -64,8 +65,9 @@ const RECOVER_EVERY: Duration = Duration::from_millis(250);
 /// The moves a restarted node still has to resolve.
 #[derive(Debug, Default)]
 pub(crate) struct Recovery {
-    /// Catalogued local graphs whose record was not read yet.
-    sources: Vec<(GraphId, TenantId)>,
+    /// Catalogued local graphs whose record was not read yet, and whether
+    /// each is a quarantined copy.
+    sources: Vec<(GraphId, TenantId, bool)>,
     /// Moves to this node, by graph identifier, not resolved yet.
     destinations: BTreeSet<String>,
     /// Active local graphs not adopted yet, with their recorded epoch.
@@ -79,28 +81,33 @@ impl Recovery {
         let Some(data_dir) = &graphs.data_dir else {
             return Self::default();
         };
-        // Quarantined copies are neither moved nor adopted.
-        let adoptions: Vec<_> = data_dir
-            .catalog()
-            .snapshot()
+        let local = |graph: &knotrel_storage::catalog::CatalogGraph| {
+            let tenant = graph
+                .tenant_id
+                .as_deref()
+                .map_or(Ok(TenantId::local_default()), TenantId::new);
+            Some((crate::graphs::graph_id(&graph.graph_id)?, tenant.ok()?))
+        };
+        let catalog = data_dir.catalog().snapshot();
+        // Quarantined copies are not adopted: only a committed move of
+        // theirs is read, which deletes them.
+        let adoptions: Vec<_> = catalog
             .graphs()
             .filter(|graph| graph.lifecycle == GraphLifecycle::Active)
             .filter_map(|graph| {
-                let tenant = graph
-                    .tenant_id
-                    .as_deref()
-                    .map_or(Ok(TenantId::local_default()), TenantId::new);
-                Some((
-                    crate::graphs::graph_id(&graph.graph_id)?,
-                    tenant.ok()?,
-                    graph.ownership.clone(),
-                ))
+                let (id, tenant) = local(graph)?;
+                Some((id, tenant, graph.ownership.clone()))
             })
             .collect();
+        let kept = catalog
+            .graphs()
+            .filter(|graph| graph.lifecycle == GraphLifecycle::Quarantined)
+            .filter_map(|graph| local(graph).map(|(id, tenant)| (id, tenant, true)));
         Self {
             sources: adoptions
                 .iter()
-                .map(|(id, tenant, _)| (id.clone(), tenant.clone()))
+                .map(|(id, tenant, _)| (id.clone(), tenant.clone(), false))
+                .chain(kept)
                 .collect(),
             destinations: moves_in(data_dir.catalog().layout().root()),
             adoptions,
@@ -122,10 +129,9 @@ impl Recovery {
     /// and returns whether nothing is left. The node must hold a lease for
     /// a committed move to be claimed.
     pub(crate) async fn round(&mut self, service: &Service, graphs: &Graphs) -> bool {
-        let cluster = service.cluster().expect("recovery runs in cluster mode");
-        for (id, tenant) in std::mem::take(&mut self.sources) {
-            if !recover_source(cluster, &id, &tenant).await {
-                self.sources.push((id, tenant));
+        for (id, tenant, kept) in std::mem::take(&mut self.sources) {
+            if !recover_source(service, &id, &tenant, kept).await {
+                self.sources.push((id, tenant, kept));
             }
         }
         for name in std::mem::take(&mut self.destinations) {
@@ -136,7 +142,7 @@ impl Recovery {
         }
         for (id, tenant, stamp) in std::mem::take(&mut self.adoptions) {
             // A graph whose move was not read yet waits for it.
-            let pending = self.sources.iter().any(|(source, _)| *source == id);
+            let pending = self.sources.iter().any(|(source, ..)| *source == id);
             if pending || !adopt(service, graphs, &id, &tenant, stamp.as_ref()).await {
                 self.adoptions.push((id, tenant, stamp));
             }
@@ -172,8 +178,31 @@ pub(crate) fn start(service: &Service, graphs: &Arc<Graphs>) {
 }
 
 /// Resolves the migration record of local graph `id`, if it names this
-/// node as the source, and returns whether it was read.
-async fn recover_source(cluster: &ClusterNode, id: &GraphId, tenant: &TenantId) -> bool {
+/// node as the source, and returns whether it was read. For a quarantined
+/// copy (`kept`), only a record holding the commit is followed, which
+/// deletes the copy; the record is not otherwise changed.
+async fn recover_source(service: &Service, id: &GraphId, tenant: &TenantId, kept: bool) -> bool {
+    let cluster = service.cluster().expect("recovery runs in cluster mode");
+    if kept {
+        let record = cluster
+            .plane()
+            .migration(crate::cluster::cluster_graph(id))
+            .await;
+        match record {
+            Ok(Some(record))
+                if record.value.source == *cluster.node_id()
+                    && matches!(record.value.state, MigrationState::Committed { .. }) => {}
+            Ok(_) => return true,
+            Err(error) => {
+                warn_failed(
+                    id.as_str(),
+                    "reading the move's record",
+                    Err::<(), _>(error),
+                );
+                return false;
+            }
+        }
+    }
     let recovered = SourceMove::recover(
         cluster.plane().as_ref(),
         crate::cluster::cluster_graph(id),
@@ -185,7 +214,7 @@ async fn recover_source(cluster: &ClusterNode, id: &GraphId, tenant: &TenantId) 
     match recovered {
         Ok(found) => {
             if let Some(source) = found {
-                follow_recovered(cluster, tenant.clone(), source).await;
+                follow_recovered(service, tenant.clone(), source).await;
             }
             true
         }

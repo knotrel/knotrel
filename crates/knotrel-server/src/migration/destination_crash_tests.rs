@@ -182,13 +182,25 @@ async fn a_destination_crash_at_any_step_ends_with_one_owner() {
     }
 }
 
-/// A source whose cutover bound is short, serving its internal routes.
+/// A source whose cutover bound is short, serving its internal routes: for
+/// the tests whose move must end by the bound passing.
 fn source() -> Build {
+    source_bounded(Duration::from_millis(300))
+}
+
+/// A source whose cutover bound outlasts any test, serving its internal
+/// routes: for the tests whose move must commit. Under a short bound, a
+/// slow runner can let the bound pass while the destination publishes its
+/// copy, and the source then aborts the move before the commit.
+fn patient_source() -> Build {
+    source_bounded(crate::ClusterSettings::MAX_CUTOVER_TIMEOUT)
+}
+
+/// A source with cutover bound `bound`, serving its internal routes.
+fn source_bounded(bound: Duration) -> Build {
     Build {
-        settings: Some(Box::new(|settings: crate::ClusterSettings| {
-            settings
-                .with_cutover_timeout(Duration::from_millis(300))
-                .unwrap()
+        settings: Some(Box::new(move |settings: crate::ClusterSettings| {
+            settings.with_cutover_timeout(bound).unwrap()
         })),
         listening: true,
         ..Build::default()
@@ -199,6 +211,12 @@ fn source() -> Build {
 fn quarantined(node: &Node, id: &str) -> bool {
     let quarantined = node.service.runtime().quarantined();
     quarantined.iter().any(|(_, graph)| graph.as_str() == id)
+}
+
+/// Whether `node` keeps a copy of `id` in its local catalog, in any state.
+fn kept(node: &Node, id: &str) -> bool {
+    let cluster = node.service.cluster().unwrap();
+    cluster.data_dir().catalog().snapshot().graph(id).is_some()
 }
 
 /// A move of `id` to n1 that stands after the source recorded P, and its
@@ -308,10 +326,11 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
         n0.restart().await;
         if commit_first {
             // The destination commits before the bound passes again: the
-            // restarted source hands the graph over.
+            // restarted source hands the graph over and deletes its copy.
             publish_and_commit(&mut move_).await.unwrap();
             recover_source(&n0).await;
-            assert!(quarantined(n0.node(), &id));
+            eventually(async || !kept(n0.node(), &id)).await;
+            assert!(!quarantined(n0.node(), &id));
             move_.this.take_over(&mut move_.mv).await.unwrap();
             assert!(connected(&n1, &id).await);
             assert_eq!(
@@ -348,7 +367,7 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
 #[tokio::test]
 async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
     let plane = MemoryControlPlane::new();
-    let mut n0 = Process::start(&plane, "n0", source).await;
+    let mut n0 = Process::start(&plane, "n0", patient_source).await;
     let n1 = node(&plane, "n1").await;
     // n1 outlives the source's crashes and restarts: keep its lease.
     keep_lease(&n1);
@@ -364,10 +383,10 @@ async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
         n0.crash().await;
         n0.restart().await;
         recover_source(&n0).await;
-        // A record still committed tells the restarted source to quarantine
-        // its copy; once cleared, the catalog sends clients to the owner.
-        assert_eq!(quarantined(n0.node(), &id), !released);
+        // A record still committed tells the restarted source to delete its
+        // copy; once cleared, the catalog sends clients to the owner.
         if !released {
+            eventually(async || !kept(n0.node(), &id)).await;
             move_.this.take_over(&mut move_.mv).await.unwrap();
         }
         assert!(connected(&n1, &id).await);
@@ -376,6 +395,49 @@ async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
             StatusCode::MISDIRECTED_REQUEST
         );
     }
+}
+
+#[tokio::test]
+async fn a_copy_quarantined_at_the_handover_is_deleted_after_a_crash() {
+    let plane = MemoryControlPlane::new();
+    let mut n0 = Process::start(&plane, "n0", patient_source).await;
+    let n1 = node(&plane, "n1").await;
+    keep_lease(&n1);
+    let (graphs, dest_root) = (Graphs::new(&n1.config), root(&n1));
+    let id = create(n0.node(), json!({"mode": "durable"})).await;
+    link(n0.node(), &id, 0).await;
+    let mut move_ = cut_over(&n1, &graphs, &id, &dest_root).await;
+    // The source must not learn the commit before it crashes, or it could
+    // release its claim and delete its copy first. The restarted process
+    // connects again.
+    n0.node().client.set_reachable(false);
+    publish_and_commit(&mut move_).await.unwrap();
+    // The source quarantined its copy at the handover, then crashed before
+    // deleting it: the restarted node does not load the copy.
+    let tenant = knotrel_runtime::TenantId::local_default();
+    n0.node().cluster().quarantine_durably(&tenant, &id).await;
+    n0.crash().await;
+    n0.restart().await;
+    assert!(kept(n0.node(), &id));
+    assert_eq!(n0.node().cluster().capacity().kept_copies, 1);
+    #[cfg(unix)]
+    {
+        // Its files cannot be removed: the copy stays quarantined.
+        use std::os::unix::fs::PermissionsExt;
+        let data_dir = root(n0.node());
+        let mode = std::fs::metadata(&data_dir).unwrap().permissions();
+        std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let parsed = crate::graphs::graph_id(&id).unwrap();
+        crate::graphs::remove_handed_over(&n0.node().service, tenant, parsed).await;
+        std::fs::set_permissions(&data_dir, mode).unwrap();
+        assert!(kept(n0.node(), &id));
+    }
+    // The record still holds the commit: the copy is deleted.
+    recover_source(&n0).await;
+    eventually(async || !kept(n0.node(), &id)).await;
+    assert_eq!(n0.node().cluster().capacity().kept_copies, 0);
+    move_.this.take_over(&mut move_.mv).await.unwrap();
+    assert!(connected(&n1, &id).await);
 }
 
 #[tokio::test]
@@ -396,7 +458,9 @@ async fn an_abort_racing_a_commit_whose_answer_was_lost_finds_the_commit() {
     assert!(status.is_err() || status == Ok(DestinationStatus::Uncertain));
     tokio::time::sleep(Duration::from_millis(400)).await;
     eventually(async || n0.client.claim_of(graph(&id)).await.unwrap().is_none()).await;
-    assert!(quarantined(&n0, &id));
+    // Once the claim is released, the source deletes its copy.
+    eventually(async || !kept(&n0, &id)).await;
+    assert!(!quarantined(&n0, &id));
     // The destination reads the commit, and takes the graph over.
     move_
         .this
