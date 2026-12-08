@@ -279,6 +279,10 @@ cat << EOF > "$APP_DIR/.cargo/config.toml"
 [patch.crates-io]
 knotrel-client = { path = "../knotrel-client-${VERSION}" }
 EOF
+# Seeding the application with the workspace lockfile keeps the offline build
+# on the versions already in the cargo cache: without a lockfile, cargo would
+# resolve afresh and fail if one of them had been yanked upstream since.
+cp "$REPO_ROOT/Cargo.lock" "$APP_DIR/Cargo.lock"
 (
     cd "$APP_DIR"
     cargo build --offline
