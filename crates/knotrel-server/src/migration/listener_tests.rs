@@ -444,7 +444,12 @@ async fn a_cutover_waits_for_admitted_writes_within_its_bound() {
 #[tokio::test]
 async fn an_export_closes_once_its_move_ends() {
     let plane = MemoryControlPlane::new();
-    let n0 = node(&plane, "n0").await;
+    // A short safety net: a broken watch is opened again after it.
+    let build = Build {
+        check_every: Some(Duration::from_millis(100)),
+        ..Build::default()
+    };
+    let n0 = node_built(&plane, "n0", build).await;
     let n1 = node(&plane, "n1").await;
     let id = create(&n0, json!({"mode": "durable"})).await;
     let (mut dest, request) = begin(&n1, &id).await;
@@ -453,15 +458,23 @@ async fn an_export_closes_once_its_move_ends() {
     // An export closed otherwise is no longer checked.
     peer.open().await.unwrap();
     assert!(n0.exports.close(&request.graph));
-    // An open move keeps its export, even while the catalog is unreachable.
+    // An open move keeps its export, even while the control plane is
+    // unreachable and the watch cannot be opened again.
     peer.open().await.unwrap();
     n0.client.set_reachable(false);
-    tokio::time::sleep(EXPORT_CHECK_EVERY + Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(350)).await;
     n0.client.set_reachable(true);
-    tokio::time::sleep(EXPORT_CHECK_EVERY).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(!peer.checkpoint().await.unwrap().is_empty());
-    // An aborted move's export goes, with its hold.
+    // A move aborted while the watch is broken: the safety net closes the
+    // export once the control plane answers again.
+    n0.client.set_reachable(false);
+    tokio::time::sleep(Duration::from_millis(50)).await;
     dest.abort(&n1.client).await.unwrap();
-    eventually(async || matches!(peer.checkpoint().await, Err(PeerError::Refused))).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(n0.exports.is_open(&request));
+    n0.client.set_reachable(true);
+    eventually(async || !n0.exports.is_open(&request)).await;
+    assert!(matches!(peer.checkpoint().await, Err(PeerError::Refused)));
     n0.exports.close_matching(&request);
 }

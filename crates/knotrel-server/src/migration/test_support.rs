@@ -96,7 +96,15 @@ pub(crate) struct Build {
     /// The node's lease clock (for example a [`TripClock`]), in place of
     /// the system clock.
     pub(crate) clock: Option<Arc<dyn LeaseClock>>,
+    /// How often the node's open exports check their move besides the
+    /// checks on every change to their graph: [`NO_EXPORT_CHECK`] if
+    /// `None`, so an export a test sees closed was closed by the watch.
+    pub(crate) check_every: Option<Duration>,
 }
+
+/// The safety-net check interval of a test node's exports by default: an
+/// hour, longer than any test.
+pub(crate) const NO_EXPORT_CHECK: Duration = Duration::from_secs(3600);
 
 /// The configuration of node `name` on `plane` with the data directory
 /// `dir`, built as `build` says (its `dir` and `listening` are not used),
@@ -178,6 +186,7 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
         || "127.0.0.1:0".to_owned(),
         |socket| socket.local_addr().unwrap().to_string(),
     );
+    let check_every = build.check_every.unwrap_or(NO_EXPORT_CHECK);
     let (config, client) = config_with(plane, name, &listen, &dir, build);
     let lifecycle = Lifecycle::ready();
     let service = Service::with_config(
@@ -188,7 +197,7 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
     );
     let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
     service.cluster().unwrap().join().await.unwrap();
-    let exports = Arc::<Exports>::default();
+    let exports = Arc::new(Exports::with_check_every(check_every));
     let internal = router(
         service.clone(),
         Arc::clone(&exports),

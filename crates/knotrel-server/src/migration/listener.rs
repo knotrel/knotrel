@@ -83,9 +83,6 @@ pub(crate) const IMAGE_ROUTE: &str = "/internal/v1/transfers/{graph_id}/image";
 /// How long the listener waits before binding again after a failure.
 const BIND_RETRY: Duration = Duration::from_secs(5);
 
-/// How often an open export checks that its move is still open.
-const EXPORT_CHECK_EVERY: Duration = Duration::from_secs(1);
-
 /// The listener's shared state.
 #[derive(Clone)]
 struct Internal {
@@ -341,13 +338,30 @@ async fn open(
     Ok(axum::Json(body).into_response())
 }
 
-/// Closes the export of `request` once its move has ended, every
-/// [`EXPORT_CHECK_EVERY`], so a move aborted while copying (or a destination
-/// that never returned) does not keep holding the log. Ends with the
-/// export.
+/// Closes the export of `request` as soon as its move has ended, so a move
+/// aborted while copying (by the destination, by the source, after a
+/// restart of either, or because the destination left the cluster) does
+/// not keep holding the log. Ends with the export.
+///
+/// The task watches the graph in the control plane and checks the request
+/// again ([`ControlPlane::verify_transfer`]) on every change to it: the
+/// catalog entry, the claim and the migration record. It also checks every
+/// [`Exports::check_every`], the safety net for a watch that broke; a
+/// broken watch is opened again after that check, so a control plane that
+/// keeps failing costs one check per interval.
+///
+/// # Cost
+///
+/// One watch per open export, and one control plane read per change to the
+/// graph or per interval: at most one export per graph is open.
 async fn expire(plane: Arc<dyn ControlPlane>, exports: Arc<Exports>, request: TransferRequest) {
+    let mut changes = None;
+    let mut rewatch = true;
     loop {
-        tokio::time::sleep(EXPORT_CHECK_EVERY).await;
+        if changes.is_none() && rewatch {
+            // Opened before the check, so no change after it is missed.
+            changes = watch(plane.as_ref(), &request.graph).await;
+        }
         if !exports.is_open(&request) {
             return;
         }
@@ -355,7 +369,38 @@ async fn expire(plane: Arc<dyn ControlPlane>, exports: Arc<Exports>, request: Tr
             exports.close_matching(&request);
             return;
         }
+        let changed = {
+            let next = async {
+                match changes.as_mut() {
+                    Some(watcher) => watcher.next().await.is_ok(),
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                delivered = next => Some(delivered),
+                () = tokio::time::sleep(exports.check_every()) => None,
+            }
+        };
+        match changed {
+            Some(true) => {}
+            // The watch broke: check now, watch again after the next interval.
+            Some(false) => (changes, rewatch) = (None, false),
+            None => rewatch = true,
+        }
     }
+}
+
+/// A watch of `graph`'s changes from the control plane's current revision,
+/// or `None` if the control plane cannot open one now.
+async fn watch(
+    plane: &dyn ControlPlane,
+    graph: &GraphId,
+) -> Option<Box<dyn knotrel_cluster::Watcher>> {
+    let revision = plane.current_revision().await.ok()?;
+    plane
+        .watch(knotrel_cluster::WatchScope::Graph(graph.clone()), revision)
+        .await
+        .ok()
 }
 
 /// `POST /internal/v1/transfers/{graph_id}/cutover`: the write cutover of
