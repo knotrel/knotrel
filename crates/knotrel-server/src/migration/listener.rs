@@ -52,7 +52,7 @@ use serde::Deserialize;
 
 use super::image::Kind;
 use super::source::{Final, Snapshotter};
-use super::transfer::{ExportError, Exports};
+use super::transfer::{ExportError, ExportHandle, Exports};
 use crate::service::{GraphState, ScopedGraph, Service, Target};
 
 /// A durable graph's log and checkpoint stores.
@@ -321,7 +321,7 @@ async fn open(
             checkpoints,
         )
     };
-    let position = match export(stores.clone()).await {
+    let (position, export) = match export(stores.clone()).await {
         Err(ExportError::NoCheckpoint) => {
             let target = Target::Graph(Arc::new(ScopedGraph::new(
                 handle.clone(),
@@ -333,52 +333,63 @@ async fn open(
         }
         other => other?,
     };
-    tokio::spawn(expire(plane, Arc::clone(&internal.exports), request));
+    tokio::spawn(expire(
+        plane,
+        Arc::clone(&internal.exports),
+        export,
+        request,
+    ));
     let body = serde_json::json!({"checkpoint_position": position.get().to_string()});
     Ok(axum::Json(body).into_response())
 }
 
-/// Closes the export of `request` as soon as its move has ended, so a move
-/// aborted while copying (by the destination, by the source, after a
+/// Closes `export`, opened for `request`, as soon as its move has ended, so
+/// a move aborted while copying (by the destination, by the source, after a
 /// restart of either, or because the destination left the cluster) does
-/// not keep holding the log. Ends with the export.
+/// not keep holding the log. Ends once the export is closed or replaced.
 ///
-/// The task watches the graph in the control plane and checks the request
-/// again ([`ControlPlane::verify_transfer`]) on every change to it: the
-/// catalog entry, the claim and the migration record. It also checks every
+/// The task watches the migration records in the control plane and checks
+/// the request again ([`ControlPlane::verify_transfer`]) on every change to
+/// the record of the export's graph: the check reads only that record and
+/// its token, which change with it. It also checks every
 /// [`Exports::check_every`], the safety net for a watch that broke; a
 /// broken watch is opened again after that check, so a control plane that
 /// keeps failing costs one check per interval.
 ///
 /// # Cost
 ///
-/// One watch per open export, and one control plane read per change to the
-/// graph or per interval: at most one export per graph is open.
-async fn expire(plane: Arc<dyn ControlPlane>, exports: Arc<Exports>, request: TransferRequest) {
+/// One watch of the migration records per open export, at most one per
+/// graph; a change to another graph's record is skipped without a read,
+/// and each change to this graph's record, or each interval, costs one
+/// control plane read.
+async fn expire(
+    plane: Arc<dyn ControlPlane>,
+    exports: Arc<Exports>,
+    export: ExportHandle,
+    request: TransferRequest,
+) {
     let mut changes = None;
     let mut rewatch = true;
     loop {
         if changes.is_none() && rewatch {
             // Opened before the check, so no change after it is missed.
-            changes = watch(plane.as_ref(), &request.graph).await;
-        }
-        if !exports.is_open(&request) {
-            return;
+            changes = watch(plane.as_ref()).await;
         }
         if let Err(ControlPlaneError::Conflict(_)) = plane.verify_transfer(request.clone()).await {
-            exports.close_matching(&request);
+            exports.close_export(&export);
             return;
         }
         let changed = {
             let next = async {
                 match changes.as_mut() {
-                    Some(watcher) => watcher.next().await.is_ok(),
+                    Some(watcher) => changed(watcher.as_mut(), &request.graph).await,
                     None => std::future::pending().await,
                 }
             };
             tokio::select! {
                 delivered = next => Some(delivered),
                 () = tokio::time::sleep(exports.check_every()) => None,
+                () = export.dropped() => return,
             }
         };
         match changed {
@@ -390,17 +401,26 @@ async fn expire(plane: Arc<dyn ControlPlane>, exports: Arc<Exports>, request: Tr
     }
 }
 
-/// A watch of `graph`'s changes from the control plane's current revision,
-/// or `None` if the control plane cannot open one now.
-async fn watch(
-    plane: &dyn ControlPlane,
-    graph: &GraphId,
-) -> Option<Box<dyn knotrel_cluster::Watcher>> {
+/// A watch of the migration records from the control plane's current
+/// revision, or `None` if the control plane cannot open one now.
+async fn watch(plane: &dyn ControlPlane) -> Option<Box<dyn knotrel_cluster::Watcher>> {
     let revision = plane.current_revision().await.ok()?;
     plane
-        .watch(knotrel_cluster::WatchScope::Graph(graph.clone()), revision)
+        .watch(knotrel_cluster::WatchScope::Migrations, revision)
         .await
         .ok()
+}
+
+/// Waits for the next change of `graph`'s migration record on `watcher`,
+/// skipping the other graphs'; `false` once the watch broke.
+async fn changed(watcher: &mut dyn knotrel_cluster::Watcher, graph: &GraphId) -> bool {
+    loop {
+        match watcher.next().await {
+            Ok(event) if event.change.graph() == Some(graph) => return true,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// `POST /internal/v1/transfers/{graph_id}/cutover`: the write cutover of

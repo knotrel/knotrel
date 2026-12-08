@@ -237,7 +237,8 @@ impl TransferPeer for Loopback {
                     Arc::clone(&self.log),
                     Arc::clone(&self.checkpoints),
                 )
-                .await?)
+                .await?
+                .0)
         })
     }
 
@@ -379,7 +380,7 @@ async fn the_source_refuses_requests_that_do_not_match_the_migration() {
         Err(ExportError::Refused)
     ));
 
-    assert_eq!(open(plane.request.clone()).await.unwrap(), p(0));
+    assert_eq!(open(plane.request.clone()).await.unwrap().0, p(0));
     // Every later request must match the opened one exactly.
     let mut other_epoch = plane.request.clone();
     other_epoch.epoch = Epoch::new(2);

@@ -458,9 +458,15 @@ async fn an_export_closes_once_its_move_ends() {
     // An export closed otherwise is no longer checked.
     peer.open().await.unwrap();
     assert!(n0.exports.close(&request.graph));
-    // An open move keeps its export, even while the control plane is
-    // unreachable and the watch cannot be opened again.
+    // An open move keeps its export when another graph's move ends, and
+    // even while the control plane is unreachable and the watch cannot be
+    // opened again.
     peer.open().await.unwrap();
+    let other = create(&n0, json!({"mode": "durable"})).await;
+    let (mut other_move, _) = begin(&n1, &other).await;
+    other_move.abort(&n1.client).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(n0.exports.is_open(&request));
     n0.client.set_reachable(false);
     tokio::time::sleep(Duration::from_millis(350)).await;
     n0.client.set_reachable(true);
@@ -476,5 +482,5 @@ async fn an_export_closes_once_its_move_ends() {
     n0.client.set_reachable(true);
     eventually(async || !n0.exports.is_open(&request)).await;
     assert!(matches!(peer.checkpoint().await, Err(PeerError::Refused)));
-    n0.exports.close_matching(&request);
+    n0.exports.close(&request.graph);
 }

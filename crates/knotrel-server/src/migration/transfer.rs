@@ -158,6 +158,29 @@ struct Export {
     /// The request the export was opened for, checked by the control plane.
     request: TransferRequest,
     source: Mutex<TransferSource>,
+    /// Notified once the export is dropped from [`Exports`]: closed, or
+    /// replaced by a newer export of the graph.
+    dropped: tokio::sync::Notify,
+}
+
+impl Export {
+    /// Tells the task following this export that it was dropped. The
+    /// notification is kept until that task waits for it.
+    fn drop_from_exports(&self) {
+        self.dropped.notify_one();
+    }
+}
+
+/// One opened export, for the task that follows its move
+/// ([`Exports::open`]).
+pub(crate) struct ExportHandle(Arc<Export>);
+
+impl ExportHandle {
+    /// Waits until the export is dropped from [`Exports`] by anything but
+    /// [`Exports::close_export`] with this handle.
+    pub(crate) async fn dropped(&self) {
+        self.0.dropped.notified().await;
+    }
 }
 
 /// The transfers this node serves as a source, at most one per graph.
@@ -216,7 +239,7 @@ impl Exports {
         graph_id: &str,
         log: Arc<dyn LogStore>,
         checkpoints: Arc<dyn CheckpointStore + Send + Sync>,
-    ) -> Result<CommitPosition, ExportError> {
+    ) -> Result<(CommitPosition, ExportHandle), ExportError> {
         match cp.verify_transfer(request.clone()).await {
             Ok(_) => {}
             Err(ControlPlaneError::Conflict(_)) => return Err(ExportError::Refused),
@@ -231,11 +254,16 @@ impl Exports {
         let export = Arc::new(Export {
             request,
             source: Mutex::new(source),
+            dropped: tokio::sync::Notify::new(),
         });
-        self.open
+        let replaced = self
+            .open
             .lock()
             .insert(export.request.graph.clone(), Arc::clone(&export));
-        Ok(position)
+        if let Some(replaced) = replaced {
+            replaced.drop_from_exports();
+        }
+        Ok((position, ExportHandle(export)))
     }
 
     /// Writes the pinned checkpoint, with its idempotency window, in the
@@ -293,7 +321,23 @@ impl Exports {
     /// Drops the export of `graph`, if any, which releases its hold. Returns
     /// whether one was open.
     pub(crate) fn close(&self, graph: &GraphId) -> bool {
-        self.open.lock().remove(graph).is_some()
+        let removed = self.open.lock().remove(graph);
+        removed
+            .inspect(|export| export.drop_from_exports())
+            .is_some()
+    }
+
+    /// Drops the export of `handle` if it is still open, which releases its
+    /// hold.
+    pub(crate) fn close_export(&self, handle: &ExportHandle) {
+        let mut open = self.open.lock();
+        let graph = &handle.0.request.graph;
+        if open
+            .get(graph)
+            .is_some_and(|export| Arc::ptr_eq(export, &handle.0))
+        {
+            open.remove(graph);
+        }
     }
 
     /// Whether an export of `graph` is open, whatever its request.
@@ -303,17 +347,9 @@ impl Exports {
     }
 
     /// Whether an export matching every field of `request` is open.
+    #[cfg(test)]
     pub(crate) fn is_open(&self, request: &TransferRequest) -> bool {
         self.find(request).is_ok()
-    }
-
-    /// Drops the export of `request`'s graph if it matches every field of
-    /// `request`, which releases its hold.
-    pub(crate) fn close_matching(&self, request: &TransferRequest) {
-        let mut open = self.open.lock();
-        if self.find_in(&open, request).is_ok() {
-            open.remove(&request.graph);
-        }
     }
 
     /// The export matching every field of `request`.
