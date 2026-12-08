@@ -182,13 +182,25 @@ async fn a_destination_crash_at_any_step_ends_with_one_owner() {
     }
 }
 
-/// A source whose cutover bound is short, serving its internal routes.
+/// A source whose cutover bound is short, serving its internal routes: for
+/// the tests whose move must end by the bound passing.
 fn source() -> Build {
+    source_bounded(Duration::from_millis(300))
+}
+
+/// A source whose cutover bound outlasts any test, serving its internal
+/// routes: for the tests whose move must commit. Under a short bound, a
+/// slow runner can let the bound pass while the destination publishes its
+/// copy, and the source then aborts the move before the commit.
+fn patient_source() -> Build {
+    source_bounded(crate::ClusterSettings::MAX_CUTOVER_TIMEOUT)
+}
+
+/// A source with cutover bound `bound`, serving its internal routes.
+fn source_bounded(bound: Duration) -> Build {
     Build {
-        settings: Some(Box::new(|settings: crate::ClusterSettings| {
-            settings
-                .with_cutover_timeout(Duration::from_millis(300))
-                .unwrap()
+        settings: Some(Box::new(move |settings: crate::ClusterSettings| {
+            settings.with_cutover_timeout(bound).unwrap()
         })),
         listening: true,
         ..Build::default()
@@ -355,7 +367,7 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
 #[tokio::test]
 async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
     let plane = MemoryControlPlane::new();
-    let mut n0 = Process::start(&plane, "n0", source).await;
+    let mut n0 = Process::start(&plane, "n0", patient_source).await;
     let n1 = node(&plane, "n1").await;
     // n1 outlives the source's crashes and restarts: keep its lease.
     keep_lease(&n1);
@@ -388,7 +400,7 @@ async fn a_source_crash_after_the_commit_or_the_release_hands_the_graph_over() {
 #[tokio::test]
 async fn a_copy_quarantined_at_the_handover_is_deleted_after_a_crash() {
     let plane = MemoryControlPlane::new();
-    let mut n0 = Process::start(&plane, "n0", source).await;
+    let mut n0 = Process::start(&plane, "n0", patient_source).await;
     let n1 = node(&plane, "n1").await;
     keep_lease(&n1);
     let (graphs, dest_root) = (Graphs::new(&n1.config), root(&n1));
