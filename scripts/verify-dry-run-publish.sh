@@ -4,10 +4,11 @@ set -euo pipefail
 
 # verify-dry-run-publish.sh
 # Executes crates.io package publish dry-runs for knotrel-core, knotrel-storage,
-# knotrel-cluster, knotrel-runtime and knotrel-server (publication order).
+# knotrel-cluster, knotrel-runtime, knotrel-client and knotrel-server (publication order).
 # - A crate's dry-run publish is mandatory when every knotrel crate it depends on
 #   (normal or dev dependency) is published on crates.io at the same version.
-#   knotrel-core and knotrel-storage have none, so their dry runs are always mandatory.
+#   knotrel-client, knotrel-core and knotrel-storage have none, so their dry runs are always
+#   mandatory.
 # - During bootstrap, a crate's dry run is deferred ONLY upon a confirmed HTTP 404 for a
 #   knotrel dependency of the same version.
 # - Any registry network error, timeout, HTTP 429, 5xx, or Cargo failure immediately fails.
@@ -36,14 +37,15 @@ API_BASE="${CRATES_IO_API_BASE:-https://crates.io/api/v1/crates}"
 
 # Publication order and knotrel dependencies (normal and dev) of each crate.
 # tests/test_release_publishing.py checks this table against `cargo metadata`.
-CRATES=(knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server)
+CRATES=(knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-client knotrel-server)
 knotrel_deps() {
     case "$1" in
         knotrel-core) echo "" ;;
         knotrel-storage) echo "" ;;
         knotrel-cluster) echo "knotrel-storage" ;;
         knotrel-runtime) echo "knotrel-core knotrel-storage" ;;
-        knotrel-server) echo "knotrel-core knotrel-storage knotrel-cluster knotrel-runtime" ;;
+        knotrel-client) echo "" ;;
+        knotrel-server) echo "knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-client" ;;
         *) echo "ERROR: unknown crate $1" >&2; exit 1 ;;
     esac
 }

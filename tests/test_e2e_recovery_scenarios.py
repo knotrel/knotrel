@@ -2,8 +2,9 @@
 """
 End-to-End Recovery Simulation Test Suite for Knotrel release publishing.
 Simulates all 12 scenarios without actual registry uploads. "Core" and "server" are the
-first and last crates of the publication order; knotrel-storage, knotrel-cluster and
-knotrel-runtime, which sit between them, are already published with matching checksums in
+first and last crates of the publication order; knotrel-storage, knotrel-cluster,
+knotrel-runtime and knotrel-client, which sit between them, are already published with
+matching checksums in
 every scenario (their upload order is covered by tests/test_release_publishing.py):
 1. Neither crate is published.
 2. Core published, server absent.
@@ -59,7 +60,9 @@ def create_release_test_assets(assets_dir, version="0.1.0", dummy_content=b"samp
         f"knotrel-cluster-{version}.crate",
         f"knotrel-cluster-{version}.crate.sha256",
         f"knotrel-runtime-{version}.crate",
+        f"knotrel-client-{version}.crate",
         f"knotrel-runtime-{version}.crate.sha256",
+        f"knotrel-client-{version}.crate.sha256",
         f"knotrel-server-{version}.crate",
         f"knotrel-server-{version}.crate.sha256",
         "SHA256SUMS",
@@ -85,7 +88,7 @@ def setup_test_repo(path):
     with open(os.path.join(path, "crates", "knotrel-core", "Cargo.toml"), "w") as f:
         f.write('[package]\nname = "knotrel-core"\nversion = "0.1.0"\nedition = "2021"\n')
 
-    for name in ("knotrel-storage", "knotrel-cluster", "knotrel-runtime", "knotrel-server"):
+    for name in ("knotrel-storage", "knotrel-cluster", "knotrel-runtime", "knotrel-client", "knotrel-server"):
         os.makedirs(os.path.join(path, "crates", name, "src"), exist_ok=True)
         with open(os.path.join(path, "crates", name, "src", "lib.rs"), "w") as f:
             f.write("pub fn crate_fn() {}\n")
@@ -148,7 +151,7 @@ class TestEndToEndRecoveryScenarios(unittest.TestCase):
         self.core_sha = compute_sha256(self.core_crate)
         self.server_sha = compute_sha256(self.server_crate)
         self.middle_shas = {c: compute_sha256(os.path.join(self.assets_dir, f"{c}-0.1.0.crate"))
-                            for c in ("knotrel-storage", "knotrel-cluster", "knotrel-runtime")}
+                            for c in ("knotrel-storage", "knotrel-cluster", "knotrel-runtime", "knotrel-client")}
         self.middle_lock_entries = "".join(
             f'\n[[package]]\nname = "{c}"\nversion = "0.1.0"\n'
             f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{sha}"\n'
@@ -171,7 +174,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
-    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" "{self.assets_dir}/knotrel-client-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -310,7 +313,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
-    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" "{self.assets_dir}/knotrel-client-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -359,7 +362,7 @@ exit 0
         try:
             res = self.run_publish_crates(server.url())
             self.assertEqual(res.returncode, 0, f"Publish failed: {res.stdout}\n{res.stderr}")
-            self.assertIn("All 5 crates successfully published and verified on crates.io", res.stdout)
+            self.assertIn("All 6 crates successfully published and verified on crates.io", res.stdout)
 
             # Now run finalization
             res_fin = self.run_finalize_release(server.url())
@@ -399,7 +402,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
-    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" "{self.assets_dir}/knotrel-client-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -450,7 +453,7 @@ exit 0
         try:
             res = self.run_publish_crates(server.url())
             self.assertEqual(res.returncode, 0, f"Publish failed: {res.stdout}\n{res.stderr}")
-            self.assertIn("knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server v0.1.0 already exist on crates.io with verified matching checksums", res.stdout)
+            self.assertIn("knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-client knotrel-server v0.1.0 already exist on crates.io with verified matching checksums", res.stdout)
             # No publish calls in log
             self.assertFalse(os.path.exists(self.publish_log))
 
@@ -505,7 +508,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
-    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" "{self.assets_dir}/knotrel-client-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -680,7 +683,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
-    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" "{self.assets_dir}/knotrel-client-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then
@@ -755,7 +758,7 @@ if [[ "$1" == "package" ]]; then
     mkdir -p target/package
     cp "{self.core_crate}" target/package/knotrel-core-0.1.0.crate
     cp "{self.server_crate}" target/package/knotrel-server-0.1.0.crate
-    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" target/package/
+    cp "{self.assets_dir}/knotrel-storage-0.1.0.crate" "{self.assets_dir}/knotrel-cluster-0.1.0.crate" "{self.assets_dir}/knotrel-runtime-0.1.0.crate" "{self.assets_dir}/knotrel-client-0.1.0.crate" target/package/
     exit 0
 fi
 if [[ "$1" == "publish" ]]; then

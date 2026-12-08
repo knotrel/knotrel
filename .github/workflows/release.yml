@@ -349,11 +349,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist-source
-          for crate in knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server; do
+          for crate in knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-client knotrel-server; do
             cp "target/package/${crate}-${RELEASE_VERSION}.crate" dist-source/
           done
           cd dist-source
-          for crate in knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-server; do
+          for crate in knotrel-core knotrel-storage knotrel-cluster knotrel-runtime knotrel-client knotrel-server; do
             sha256sum "${crate}-${RELEASE_VERSION}.crate" > "${crate}-${RELEASE_VERSION}.crate.sha256"
           done
 
@@ -419,6 +419,8 @@ jobs:
             "knotrel-cluster-${RELEASE_VERSION}.crate.sha256"
             "knotrel-runtime-${RELEASE_VERSION}.crate"
             "knotrel-runtime-${RELEASE_VERSION}.crate.sha256"
+            "knotrel-client-${RELEASE_VERSION}.crate"
+            "knotrel-client-${RELEASE_VERSION}.crate.sha256"
             "knotrel-server-${RELEASE_VERSION}.crate"
             "knotrel-server-${RELEASE_VERSION}.crate.sha256"
             "SHA256SUMS"
@@ -507,7 +509,7 @@ jobs:
       - name: Pre-fetch candidate dependencies
         run: cargo fetch --locked
 
-      - name: Publish crates to crates.io (knotrel-core, knotrel-storage, knotrel-cluster, knotrel-runtime, knotrel-server)
+      - name: Publish crates to crates.io (knotrel-core, knotrel-storage, knotrel-cluster, knotrel-runtime, knotrel-client, knotrel-server)
         run: |
           ./scripts/publish-crates.sh "$RELEASE_VERSION" "$CANDIDATE_SHA" "${{ runner.temp }}/final-release-assets"
 

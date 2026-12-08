@@ -149,6 +149,8 @@ EXPECTED_FILES=(
     "knotrel-cluster-${VERSION}.crate.sha256"
     "knotrel-runtime-${VERSION}.crate"
     "knotrel-runtime-${VERSION}.crate.sha256"
+    "knotrel-client-${VERSION}.crate"
+    "knotrel-client-${VERSION}.crate.sha256"
     "knotrel-server-${VERSION}.crate"
     "knotrel-server-${VERSION}.crate.sha256"
     "SHA256SUMS"
@@ -319,10 +321,10 @@ for f in "${EXPECTED_FILES[@]}"; do
         exit 1
     fi
 done
-echo "Confirmed: All 20 release asset digests verified byte-for-byte against candidate release bundle."
+echo "Confirmed: All 22 release asset digests verified byte-for-byte against candidate release bundle."
 
 if [[ "$VALIDATION_RESULT" == "VALID_DRAFT" ]]; then
-    echo "Confirmed: Existing draft release $TAG_NAME matches candidate commit and exact 20-asset bundle."
+    echo "Confirmed: Existing draft release $TAG_NAME matches candidate commit and exact 22-asset bundle."
     echo "Safely reusing existing draft release."
     exit 0
 else

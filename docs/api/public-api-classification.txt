@@ -2,7 +2,8 @@
 #
 # Format: one line per public item, "<class> <key>", class = stable |
 # experimental | internal (docs/compatibility.md, section 2). The key is the
-# item's public path in docs/api/public-api-knotrel-cluster.txt,
+# item's public path in docs/api/public-api-knotrel-client.txt,
+# public-api-knotrel-cluster.txt,
 # public-api-knotrel-core.txt, public-api-knotrel-runtime.txt,
 # public-api-knotrel-server.txt or public-api-knotrel-storage.txt, or "impl <Trait> for <Type>" for a trait
 # implementation (listed after its type's members).
@@ -22,6 +23,506 @@
 #   whose class differs from its parent's, with the same class.
 # Keep the file in this order: by path within each crate, implementations
 # after their type's members.
+
+# knotrel-client (Experimental, new in 1.5: the Rust client of the HTTP API)
+experimental knotrel_client::Batch
+experimental knotrel_client::Batch::idempotency_key
+experimental knotrel_client::Batch::is_query
+experimental knotrel_client::Batch::new
+experimental knotrel_client::Batch::operations
+experimental knotrel_client::Batch::with_idempotency_key
+experimental impl core::clone::Clone for knotrel_client::Batch
+experimental impl core::cmp::Eq for knotrel_client::Batch
+experimental impl core::cmp::PartialEq for knotrel_client::Batch
+experimental impl core::fmt::Debug for knotrel_client::Batch
+internal impl core::marker::Freeze for knotrel_client::Batch
+experimental impl core::marker::Send for knotrel_client::Batch
+internal impl core::marker::StructuralPartialEq for knotrel_client::Batch
+experimental impl core::marker::Sync for knotrel_client::Batch
+experimental impl core::marker::Unpin for knotrel_client::Batch
+internal impl core::marker::UnsafeUnpin for knotrel_client::Batch
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Batch
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::Batch
+experimental knotrel_client::Client
+experimental knotrel_client::Client::builder
+experimental knotrel_client::Client::connected
+experimental knotrel_client::Client::create_graph
+experimental knotrel_client::Client::default_graph
+experimental knotrel_client::Client::get_graph
+experimental knotrel_client::Client::graph
+experimental knotrel_client::Client::info
+experimental knotrel_client::Client::new
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Client
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_client::Client
+experimental impl core::clone::Clone for knotrel_client::Client
+experimental impl core::fmt::Debug for knotrel_client::Client
+internal impl core::marker::Freeze for knotrel_client::Client
+experimental impl core::marker::Send for knotrel_client::Client
+experimental impl core::marker::Sync for knotrel_client::Client
+experimental impl core::marker::Unpin for knotrel_client::Client
+internal impl core::marker::UnsafeUnpin for knotrel_client::Client
+experimental knotrel_client::ClientBuilder
+experimental knotrel_client::ClientBuilder::DEFAULT_CONNECT_TIMEOUT
+experimental knotrel_client::ClientBuilder::DEFAULT_MAX_MOVING_RETRIES
+experimental knotrel_client::ClientBuilder::DEFAULT_MAX_RESENDS
+experimental knotrel_client::ClientBuilder::DEFAULT_POOL_IDLE_TIMEOUT
+experimental knotrel_client::ClientBuilder::DEFAULT_TIMEOUT
+experimental knotrel_client::ClientBuilder::add_root_certificates_pem
+experimental knotrel_client::ClientBuilder::build
+experimental knotrel_client::ClientBuilder::connect_timeout
+experimental knotrel_client::ClientBuilder::credentials
+experimental knotrel_client::ClientBuilder::endpoint
+experimental knotrel_client::ClientBuilder::header
+experimental knotrel_client::ClientBuilder::max_moving_retries
+experimental knotrel_client::ClientBuilder::max_resends
+experimental knotrel_client::ClientBuilder::new
+experimental knotrel_client::ClientBuilder::pool_idle_timeout
+experimental knotrel_client::ClientBuilder::timeout
+experimental knotrel_client::ClientBuilder::trusted_endpoint
+experimental impl core::default::Default for knotrel_client::ClientBuilder
+experimental impl core::fmt::Debug for knotrel_client::ClientBuilder
+internal impl core::marker::Freeze for knotrel_client::ClientBuilder
+experimental impl core::marker::Send for knotrel_client::ClientBuilder
+experimental impl core::marker::Sync for knotrel_client::ClientBuilder
+experimental impl core::marker::Unpin for knotrel_client::ClientBuilder
+internal impl core::marker::UnsafeUnpin for knotrel_client::ClientBuilder
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::ClientBuilder
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::ClientBuilder
+experimental knotrel_client::ClusterInfo
+experimental knotrel_client::ClusterInfo::node
+experimental knotrel_client::ClusterInfo::url
+experimental impl core::clone::Clone for knotrel_client::ClusterInfo
+experimental impl core::cmp::Eq for knotrel_client::ClusterInfo
+experimental impl core::cmp::PartialEq for knotrel_client::ClusterInfo
+experimental impl core::fmt::Debug for knotrel_client::ClusterInfo
+internal impl core::marker::Freeze for knotrel_client::ClusterInfo
+experimental impl core::marker::Send for knotrel_client::ClusterInfo
+internal impl core::marker::StructuralPartialEq for knotrel_client::ClusterInfo
+experimental impl core::marker::Sync for knotrel_client::ClusterInfo
+experimental impl core::marker::Unpin for knotrel_client::ClusterInfo
+internal impl core::marker::UnsafeUnpin for knotrel_client::ClusterInfo
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::ClusterInfo
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::ClusterInfo
+experimental impl serde_core::de::Deserialize<'de> for knotrel_client::ClusterInfo
+experimental knotrel_client::CreateGraph
+experimental knotrel_client::CreateGraph::description
+experimental knotrel_client::CreateGraph::engine
+experimental knotrel_client::CreateGraph::environment
+experimental knotrel_client::CreateGraph::idempotency_key
+experimental knotrel_client::CreateGraph::metadata
+experimental knotrel_client::CreateGraph::mode
+experimental knotrel_client::CreateGraph::name
+experimental knotrel_client::CreateGraph::new
+experimental knotrel_client::CreateGraph::persistence
+experimental knotrel_client::CreateGraph::with_idempotency_key
+experimental impl core::clone::Clone for knotrel_client::CreateGraph
+experimental impl core::cmp::Eq for knotrel_client::CreateGraph
+experimental impl core::cmp::PartialEq for knotrel_client::CreateGraph
+experimental impl core::default::Default for knotrel_client::CreateGraph
+experimental impl core::fmt::Debug for knotrel_client::CreateGraph
+internal impl core::marker::Freeze for knotrel_client::CreateGraph
+experimental impl core::marker::Send for knotrel_client::CreateGraph
+internal impl core::marker::StructuralPartialEq for knotrel_client::CreateGraph
+experimental impl core::marker::Sync for knotrel_client::CreateGraph
+experimental impl core::marker::Unpin for knotrel_client::CreateGraph
+internal impl core::marker::UnsafeUnpin for knotrel_client::CreateGraph
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::CreateGraph
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::CreateGraph
+experimental impl serde_core::ser::Serialize for knotrel_client::CreateGraph
+experimental knotrel_client::Credentials
+experimental knotrel_client::Credentials::basic
+experimental knotrel_client::Credentials::bearer
+experimental impl core::clone::Clone for knotrel_client::Credentials
+experimental impl core::cmp::Eq for knotrel_client::Credentials
+experimental impl core::cmp::PartialEq for knotrel_client::Credentials
+experimental impl core::fmt::Debug for knotrel_client::Credentials
+internal impl core::marker::Freeze for knotrel_client::Credentials
+experimental impl core::marker::Send for knotrel_client::Credentials
+internal impl core::marker::StructuralPartialEq for knotrel_client::Credentials
+experimental impl core::marker::Sync for knotrel_client::Credentials
+experimental impl core::marker::Unpin for knotrel_client::Credentials
+internal impl core::marker::UnsafeUnpin for knotrel_client::Credentials
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Credentials
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::Credentials
+experimental knotrel_client::Error
+experimental knotrel_client::Error::InvalidArgument
+experimental knotrel_client::Error::InvalidArgument::0
+experimental knotrel_client::Error::OutcomeUnknown
+experimental knotrel_client::Error::OutcomeUnknown::0
+experimental knotrel_client::Error::Protocol
+experimental knotrel_client::Error::Protocol::0
+experimental knotrel_client::Error::Routing
+experimental knotrel_client::Error::Routing::0
+experimental knotrel_client::Error::Server
+experimental knotrel_client::Error::Server::0
+experimental knotrel_client::Error::Transport
+experimental knotrel_client::Error::Transport::0
+experimental knotrel_client::Error::code
+experimental knotrel_client::Error::outcome
+experimental knotrel_client::Error::retry_after
+experimental knotrel_client::Error::server_error
+experimental impl core::error::Error for knotrel_client::Error
+experimental impl core::fmt::Debug for knotrel_client::Error
+experimental impl core::fmt::Display for knotrel_client::Error
+internal impl core::marker::Freeze for knotrel_client::Error
+experimental impl core::marker::Send for knotrel_client::Error
+experimental impl core::marker::Sync for knotrel_client::Error
+experimental impl core::marker::Unpin for knotrel_client::Error
+internal impl core::marker::UnsafeUnpin for knotrel_client::Error
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Error
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::Error
+experimental knotrel_client::Graph
+experimental knotrel_client::Graph::add_node
+experimental knotrel_client::Graph::batch
+experimental knotrel_client::Graph::connected
+experimental knotrel_client::Graph::cut
+experimental knotrel_client::Graph::execute
+experimental knotrel_client::Graph::id
+experimental knotrel_client::Graph::link
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Graph
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_client::Graph
+experimental impl core::clone::Clone for knotrel_client::Graph
+experimental impl core::fmt::Debug for knotrel_client::Graph
+internal impl core::marker::Freeze for knotrel_client::Graph
+experimental impl core::marker::Send for knotrel_client::Graph
+experimental impl core::marker::Sync for knotrel_client::Graph
+experimental impl core::marker::Unpin for knotrel_client::Graph
+internal impl core::marker::UnsafeUnpin for knotrel_client::Graph
+experimental knotrel_client::GraphId
+experimental knotrel_client::GraphId::MAX_LEN
+experimental knotrel_client::GraphId::as_str
+experimental knotrel_client::GraphId::new
+experimental impl core::clone::Clone for knotrel_client::GraphId
+experimental impl core::cmp::Eq for knotrel_client::GraphId
+experimental impl core::cmp::Ord for knotrel_client::GraphId
+experimental impl core::cmp::PartialEq for knotrel_client::GraphId
+experimental impl core::cmp::PartialOrd for knotrel_client::GraphId
+experimental impl core::fmt::Debug for knotrel_client::GraphId
+experimental impl core::fmt::Display for knotrel_client::GraphId
+experimental impl core::hash::Hash for knotrel_client::GraphId
+internal impl core::marker::Freeze for knotrel_client::GraphId
+experimental impl core::marker::Send for knotrel_client::GraphId
+internal impl core::marker::StructuralPartialEq for knotrel_client::GraphId
+experimental impl core::marker::Sync for knotrel_client::GraphId
+experimental impl core::marker::Unpin for knotrel_client::GraphId
+internal impl core::marker::UnsafeUnpin for knotrel_client::GraphId
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::GraphId
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::GraphId
+experimental impl core::str::traits::FromStr for knotrel_client::GraphId
+experimental impl serde_core::de::Deserialize<'de> for knotrel_client::GraphId
+experimental knotrel_client::GraphMode
+experimental knotrel_client::GraphMode::Durable
+experimental knotrel_client::GraphMode::SourceManaged
+experimental knotrel_client::GraphMode::Standalone
+experimental knotrel_client::GraphMode::as_str
+experimental impl core::clone::Clone for knotrel_client::GraphMode
+internal impl core::clone::TrivialClone for knotrel_client::GraphMode
+experimental impl core::cmp::Eq for knotrel_client::GraphMode
+experimental impl core::cmp::PartialEq for knotrel_client::GraphMode
+experimental impl core::fmt::Debug for knotrel_client::GraphMode
+experimental impl core::hash::Hash for knotrel_client::GraphMode
+experimental impl core::marker::Copy for knotrel_client::GraphMode
+internal impl core::marker::Freeze for knotrel_client::GraphMode
+experimental impl core::marker::Send for knotrel_client::GraphMode
+internal impl core::marker::StructuralPartialEq for knotrel_client::GraphMode
+experimental impl core::marker::Sync for knotrel_client::GraphMode
+experimental impl core::marker::Unpin for knotrel_client::GraphMode
+internal impl core::marker::UnsafeUnpin for knotrel_client::GraphMode
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::GraphMode
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::GraphMode
+experimental impl serde_core::ser::Serialize for knotrel_client::GraphMode
+experimental knotrel_client::GraphResource
+experimental knotrel_client::GraphResource::authority
+experimental knotrel_client::GraphResource::created_at
+experimental knotrel_client::GraphResource::description
+experimental knotrel_client::GraphResource::engine
+experimental knotrel_client::GraphResource::environment
+experimental knotrel_client::GraphResource::id
+experimental knotrel_client::GraphResource::is_durable
+experimental knotrel_client::GraphResource::metadata
+experimental knotrel_client::GraphResource::mode
+experimental knotrel_client::GraphResource::name
+experimental knotrel_client::GraphResource::persistence
+experimental knotrel_client::GraphResource::revision
+experimental knotrel_client::GraphResource::status
+experimental knotrel_client::GraphResource::tenant
+experimental impl core::clone::Clone for knotrel_client::GraphResource
+experimental impl core::cmp::Eq for knotrel_client::GraphResource
+experimental impl core::cmp::PartialEq for knotrel_client::GraphResource
+experimental impl core::fmt::Debug for knotrel_client::GraphResource
+internal impl core::marker::Freeze for knotrel_client::GraphResource
+experimental impl core::marker::Send for knotrel_client::GraphResource
+internal impl core::marker::StructuralPartialEq for knotrel_client::GraphResource
+experimental impl core::marker::Sync for knotrel_client::GraphResource
+experimental impl core::marker::Unpin for knotrel_client::GraphResource
+internal impl core::marker::UnsafeUnpin for knotrel_client::GraphResource
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::GraphResource
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::GraphResource
+experimental impl serde_core::de::Deserialize<'de> for knotrel_client::GraphResource
+experimental knotrel_client::IdempotencyKey
+experimental knotrel_client::IdempotencyKey::MAX_LEN
+experimental knotrel_client::IdempotencyKey::as_str
+experimental knotrel_client::IdempotencyKey::new
+experimental knotrel_client::IdempotencyKey::random
+experimental impl core::clone::Clone for knotrel_client::IdempotencyKey
+experimental impl core::cmp::Eq for knotrel_client::IdempotencyKey
+experimental impl core::cmp::PartialEq for knotrel_client::IdempotencyKey
+experimental impl core::fmt::Debug for knotrel_client::IdempotencyKey
+experimental impl core::fmt::Display for knotrel_client::IdempotencyKey
+experimental impl core::hash::Hash for knotrel_client::IdempotencyKey
+internal impl core::marker::Freeze for knotrel_client::IdempotencyKey
+experimental impl core::marker::Send for knotrel_client::IdempotencyKey
+internal impl core::marker::StructuralPartialEq for knotrel_client::IdempotencyKey
+experimental impl core::marker::Sync for knotrel_client::IdempotencyKey
+experimental impl core::marker::Unpin for knotrel_client::IdempotencyKey
+internal impl core::marker::UnsafeUnpin for knotrel_client::IdempotencyKey
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::IdempotencyKey
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::IdempotencyKey
+experimental knotrel_client::Operation
+experimental knotrel_client::Operation::AddNode
+experimental knotrel_client::Operation::AddNode::node
+experimental knotrel_client::Operation::Connected
+experimental knotrel_client::Operation::Connected::source
+experimental knotrel_client::Operation::Connected::target
+experimental knotrel_client::Operation::Cut
+experimental knotrel_client::Operation::Cut::source
+experimental knotrel_client::Operation::Cut::target
+experimental knotrel_client::Operation::EdgeState
+experimental knotrel_client::Operation::EdgeState::source
+experimental knotrel_client::Operation::EdgeState::target
+experimental knotrel_client::Operation::Link
+experimental knotrel_client::Operation::Link::source
+experimental knotrel_client::Operation::Link::target
+experimental knotrel_client::Operation::NodeState
+experimental knotrel_client::Operation::NodeState::node
+experimental knotrel_client::Operation::RemoveNode
+experimental knotrel_client::Operation::RemoveNode::node
+experimental knotrel_client::Operation::SetEdgeEnabled
+experimental knotrel_client::Operation::SetEdgeEnabled::enabled
+experimental knotrel_client::Operation::SetEdgeEnabled::source
+experimental knotrel_client::Operation::SetEdgeEnabled::target
+experimental knotrel_client::Operation::SetNodeActive
+experimental knotrel_client::Operation::SetNodeActive::active
+experimental knotrel_client::Operation::SetNodeActive::node
+experimental knotrel_client::Operation::is_query
+experimental impl core::clone::Clone for knotrel_client::Operation
+internal impl core::clone::TrivialClone for knotrel_client::Operation
+experimental impl core::cmp::Eq for knotrel_client::Operation
+experimental impl core::cmp::PartialEq for knotrel_client::Operation
+experimental impl core::fmt::Debug for knotrel_client::Operation
+experimental impl core::hash::Hash for knotrel_client::Operation
+experimental impl core::marker::Copy for knotrel_client::Operation
+internal impl core::marker::Freeze for knotrel_client::Operation
+experimental impl core::marker::Send for knotrel_client::Operation
+internal impl core::marker::StructuralPartialEq for knotrel_client::Operation
+experimental impl core::marker::Sync for knotrel_client::Operation
+experimental impl core::marker::Unpin for knotrel_client::Operation
+internal impl core::marker::UnsafeUnpin for knotrel_client::Operation
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Operation
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::Operation
+experimental impl serde_core::ser::Serialize for knotrel_client::Operation
+experimental knotrel_client::OperationResult
+experimental knotrel_client::OperationResult::Changed
+experimental knotrel_client::OperationResult::Changed::changed
+experimental knotrel_client::OperationResult::Connected
+experimental knotrel_client::OperationResult::Connected::connected
+experimental knotrel_client::OperationResult::EdgeState
+experimental knotrel_client::OperationResult::EdgeState::effective
+experimental knotrel_client::OperationResult::EdgeState::enabled
+experimental knotrel_client::OperationResult::EdgeState::registered
+experimental knotrel_client::OperationResult::Error
+experimental knotrel_client::OperationResult::Error::code
+experimental knotrel_client::OperationResult::Error::message
+experimental knotrel_client::OperationResult::NodeState
+experimental knotrel_client::OperationResult::NodeState::active
+experimental knotrel_client::OperationResult::NodeState::registered
+experimental impl core::clone::Clone for knotrel_client::OperationResult
+experimental impl core::cmp::Eq for knotrel_client::OperationResult
+experimental impl core::cmp::PartialEq for knotrel_client::OperationResult
+experimental impl core::fmt::Debug for knotrel_client::OperationResult
+internal impl core::marker::Freeze for knotrel_client::OperationResult
+experimental impl core::marker::Send for knotrel_client::OperationResult
+internal impl core::marker::StructuralPartialEq for knotrel_client::OperationResult
+experimental impl core::marker::Sync for knotrel_client::OperationResult
+experimental impl core::marker::Unpin for knotrel_client::OperationResult
+internal impl core::marker::UnsafeUnpin for knotrel_client::OperationResult
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::OperationResult
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::OperationResult
+experimental impl serde_core::de::Deserialize<'de> for knotrel_client::OperationResult
+experimental knotrel_client::Outcome
+experimental knotrel_client::Outcome::NotApplied
+experimental knotrel_client::Outcome::Unknown
+experimental impl core::clone::Clone for knotrel_client::Outcome
+internal impl core::clone::TrivialClone for knotrel_client::Outcome
+experimental impl core::cmp::Eq for knotrel_client::Outcome
+experimental impl core::cmp::PartialEq for knotrel_client::Outcome
+experimental impl core::fmt::Debug for knotrel_client::Outcome
+experimental impl core::hash::Hash for knotrel_client::Outcome
+experimental impl core::marker::Copy for knotrel_client::Outcome
+internal impl core::marker::Freeze for knotrel_client::Outcome
+experimental impl core::marker::Send for knotrel_client::Outcome
+internal impl core::marker::StructuralPartialEq for knotrel_client::Outcome
+experimental impl core::marker::Sync for knotrel_client::Outcome
+experimental impl core::marker::Unpin for knotrel_client::Outcome
+internal impl core::marker::UnsafeUnpin for knotrel_client::Outcome
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Outcome
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::Outcome
+experimental knotrel_client::OutcomeUnknown
+experimental knotrel_client::OutcomeUnknown::cause
+experimental knotrel_client::OutcomeUnknown::deduplicated
+experimental knotrel_client::OutcomeUnknown::idempotency_key
+experimental knotrel_client::OutcomeUnknown::safe_to_resend
+experimental impl core::fmt::Debug for knotrel_client::OutcomeUnknown
+experimental impl core::fmt::Display for knotrel_client::OutcomeUnknown
+internal impl core::marker::Freeze for knotrel_client::OutcomeUnknown
+experimental impl core::marker::Send for knotrel_client::OutcomeUnknown
+experimental impl core::marker::Sync for knotrel_client::OutcomeUnknown
+experimental impl core::marker::Unpin for knotrel_client::OutcomeUnknown
+internal impl core::marker::UnsafeUnpin for knotrel_client::OutcomeUnknown
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::OutcomeUnknown
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::OutcomeUnknown
+experimental knotrel_client::OwnerHint
+experimental knotrel_client::OwnerHint::epoch
+experimental knotrel_client::OwnerHint::node
+experimental knotrel_client::OwnerHint::url
+experimental impl core::clone::Clone for knotrel_client::OwnerHint
+experimental impl core::cmp::Eq for knotrel_client::OwnerHint
+experimental impl core::cmp::PartialEq for knotrel_client::OwnerHint
+experimental impl core::fmt::Debug for knotrel_client::OwnerHint
+internal impl core::marker::Freeze for knotrel_client::OwnerHint
+experimental impl core::marker::Send for knotrel_client::OwnerHint
+internal impl core::marker::StructuralPartialEq for knotrel_client::OwnerHint
+experimental impl core::marker::Sync for knotrel_client::OwnerHint
+experimental impl core::marker::Unpin for knotrel_client::OwnerHint
+internal impl core::marker::UnsafeUnpin for knotrel_client::OwnerHint
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::OwnerHint
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::OwnerHint
+experimental knotrel_client::RoutingError
+experimental knotrel_client::RoutingError::answer
+experimental knotrel_client::RoutingError::kind
+experimental impl core::clone::Clone for knotrel_client::RoutingError
+experimental impl core::cmp::Eq for knotrel_client::RoutingError
+experimental impl core::cmp::PartialEq for knotrel_client::RoutingError
+experimental impl core::fmt::Debug for knotrel_client::RoutingError
+experimental impl core::fmt::Display for knotrel_client::RoutingError
+internal impl core::marker::Freeze for knotrel_client::RoutingError
+experimental impl core::marker::Send for knotrel_client::RoutingError
+internal impl core::marker::StructuralPartialEq for knotrel_client::RoutingError
+experimental impl core::marker::Sync for knotrel_client::RoutingError
+experimental impl core::marker::Unpin for knotrel_client::RoutingError
+internal impl core::marker::UnsafeUnpin for knotrel_client::RoutingError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::RoutingError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::RoutingError
+experimental knotrel_client::RoutingErrorKind
+experimental knotrel_client::RoutingErrorKind::Downgrade
+experimental knotrel_client::RoutingErrorKind::InvalidHint
+experimental knotrel_client::RoutingErrorKind::Loop
+experimental knotrel_client::RoutingErrorKind::TooManyHops
+experimental knotrel_client::RoutingErrorKind::UntrustedOwner
+experimental impl core::clone::Clone for knotrel_client::RoutingErrorKind
+internal impl core::clone::TrivialClone for knotrel_client::RoutingErrorKind
+experimental impl core::cmp::Eq for knotrel_client::RoutingErrorKind
+experimental impl core::cmp::PartialEq for knotrel_client::RoutingErrorKind
+experimental impl core::fmt::Debug for knotrel_client::RoutingErrorKind
+experimental impl core::hash::Hash for knotrel_client::RoutingErrorKind
+experimental impl core::marker::Copy for knotrel_client::RoutingErrorKind
+internal impl core::marker::Freeze for knotrel_client::RoutingErrorKind
+experimental impl core::marker::Send for knotrel_client::RoutingErrorKind
+internal impl core::marker::StructuralPartialEq for knotrel_client::RoutingErrorKind
+experimental impl core::marker::Sync for knotrel_client::RoutingErrorKind
+experimental impl core::marker::Unpin for knotrel_client::RoutingErrorKind
+internal impl core::marker::UnsafeUnpin for knotrel_client::RoutingErrorKind
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::RoutingErrorKind
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::RoutingErrorKind
+experimental knotrel_client::ServerError
+experimental knotrel_client::ServerError::code
+experimental knotrel_client::ServerError::is
+experimental knotrel_client::ServerError::message
+experimental knotrel_client::ServerError::origin
+experimental knotrel_client::ServerError::owner
+experimental knotrel_client::ServerError::retry_after
+experimental knotrel_client::ServerError::status
+experimental impl core::clone::Clone for knotrel_client::ServerError
+experimental impl core::cmp::Eq for knotrel_client::ServerError
+experimental impl core::cmp::PartialEq for knotrel_client::ServerError
+experimental impl core::fmt::Debug for knotrel_client::ServerError
+experimental impl core::fmt::Display for knotrel_client::ServerError
+internal impl core::marker::Freeze for knotrel_client::ServerError
+experimental impl core::marker::Send for knotrel_client::ServerError
+internal impl core::marker::StructuralPartialEq for knotrel_client::ServerError
+experimental impl core::marker::Sync for knotrel_client::ServerError
+experimental impl core::marker::Unpin for knotrel_client::ServerError
+internal impl core::marker::UnsafeUnpin for knotrel_client::ServerError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::ServerError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::ServerError
+experimental knotrel_client::ServerInfo
+experimental knotrel_client::ServerInfo::authentication
+experimental knotrel_client::ServerInfo::authority
+experimental knotrel_client::ServerInfo::cluster
+experimental knotrel_client::ServerInfo::default_graph_is_durable
+experimental knotrel_client::ServerInfo::engine
+experimental knotrel_client::ServerInfo::experimental
+experimental knotrel_client::ServerInfo::inspection
+experimental knotrel_client::ServerInfo::instance_id
+experimental knotrel_client::ServerInfo::max_batch_operations
+experimental knotrel_client::ServerInfo::max_body_bytes
+experimental knotrel_client::ServerInfo::max_edges
+experimental knotrel_client::ServerInfo::max_nodes
+experimental knotrel_client::ServerInfo::max_pending_jobs
+experimental knotrel_client::ServerInfo::mode
+experimental knotrel_client::ServerInfo::persistence
+experimental knotrel_client::ServerInfo::topology_lifecycle
+experimental impl core::clone::Clone for knotrel_client::ServerInfo
+experimental impl core::cmp::Eq for knotrel_client::ServerInfo
+experimental impl core::cmp::PartialEq for knotrel_client::ServerInfo
+experimental impl core::fmt::Debug for knotrel_client::ServerInfo
+internal impl core::marker::Freeze for knotrel_client::ServerInfo
+experimental impl core::marker::Send for knotrel_client::ServerInfo
+internal impl core::marker::StructuralPartialEq for knotrel_client::ServerInfo
+experimental impl core::marker::Sync for knotrel_client::ServerInfo
+experimental impl core::marker::Unpin for knotrel_client::ServerInfo
+internal impl core::marker::UnsafeUnpin for knotrel_client::ServerInfo
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::ServerInfo
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::ServerInfo
+experimental impl serde_core::de::Deserialize<'de> for knotrel_client::ServerInfo
+experimental knotrel_client::TransportError
+experimental knotrel_client::TransportError::detail
+experimental knotrel_client::TransportError::kind
+experimental knotrel_client::TransportError::origin
+experimental knotrel_client::TransportError::sent
+experimental impl core::clone::Clone for knotrel_client::TransportError
+experimental impl core::cmp::Eq for knotrel_client::TransportError
+experimental impl core::cmp::PartialEq for knotrel_client::TransportError
+experimental impl core::fmt::Debug for knotrel_client::TransportError
+experimental impl core::fmt::Display for knotrel_client::TransportError
+internal impl core::marker::Freeze for knotrel_client::TransportError
+experimental impl core::marker::Send for knotrel_client::TransportError
+internal impl core::marker::StructuralPartialEq for knotrel_client::TransportError
+experimental impl core::marker::Sync for knotrel_client::TransportError
+experimental impl core::marker::Unpin for knotrel_client::TransportError
+internal impl core::marker::UnsafeUnpin for knotrel_client::TransportError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::TransportError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::TransportError
+experimental knotrel_client::TransportErrorKind
+experimental knotrel_client::TransportErrorKind::Connect
+experimental knotrel_client::TransportErrorKind::Io
+experimental knotrel_client::TransportErrorKind::Timeout
+experimental knotrel_client::TransportErrorKind::Tls
+experimental impl core::clone::Clone for knotrel_client::TransportErrorKind
+internal impl core::clone::TrivialClone for knotrel_client::TransportErrorKind
+experimental impl core::cmp::Eq for knotrel_client::TransportErrorKind
+experimental impl core::cmp::PartialEq for knotrel_client::TransportErrorKind
+experimental impl core::fmt::Debug for knotrel_client::TransportErrorKind
+experimental impl core::hash::Hash for knotrel_client::TransportErrorKind
+experimental impl core::marker::Copy for knotrel_client::TransportErrorKind
+internal impl core::marker::Freeze for knotrel_client::TransportErrorKind
+experimental impl core::marker::Send for knotrel_client::TransportErrorKind
+internal impl core::marker::StructuralPartialEq for knotrel_client::TransportErrorKind
+experimental impl core::marker::Sync for knotrel_client::TransportErrorKind
+experimental impl core::marker::Unpin for knotrel_client::TransportErrorKind
+internal impl core::marker::UnsafeUnpin for knotrel_client::TransportErrorKind
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::TransportErrorKind
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::TransportErrorKind
 
 # knotrel-cluster (Experimental, unreleased: cluster mode, ADR 0025, #161)
 experimental knotrel_cluster::BoxFuture
