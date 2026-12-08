@@ -810,7 +810,6 @@ code, its status and where it comes from (the same table is in the
 
 | Code | Status | Where |
 | --- | --- | --- |
-| `adoption_refused` | 409 | `POST /v1/cluster/graphs/{graph_id}/adopt`, only in cluster mode: the receiving node's copy cannot be adopted; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental), experimental, new in 1.5) |
 | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
 | `backup_corrupt` | 422 | backups: a backup file is missing, truncated, altered or undecodable; nothing was written (experimental, new in 1.4) |
 | `backup_exists` | 409 | `POST /v1/graphs/{graph_id}/backups`: a set with this `backup_id` exists (experimental, new in 1.4) |
@@ -823,9 +822,6 @@ code, its status and where it comes from (the same table is in the
 | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
 | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
 | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the [per-graph routes](#per-graph-data-routes-experimental-new-in-14) also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
-| `cluster_node_not_found` | 404 | `POST` and `DELETE /v1/cluster/nodes/{node}/drain`, only in cluster mode: no such node is registered, or the identifier is malformed (experimental, new in 1.5) |
-| `cluster_unavailable` | 503 | the routes under `/v1/cluster/`, only in cluster mode: the cluster catalog cannot be read or written now; nothing was changed ([cluster administration](#cluster-administration-cluster-mode-experimental), experimental, new in 1.5) |
-| `commit_unconfirmed` | 503 | routes of a created graph that write, only in [cluster mode](#cluster-mode-experimental-new-in-15): the owner lost its lease after applying the change and before the answer; the outcome is unknown (experimental, new in 1.5) |
 | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
 | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
 | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
@@ -839,10 +835,7 @@ code, its status and where it comes from (the same table is in the
 | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
 | `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
 | `graph_load_failed` | 503 | per-graph routes, only with `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR`: loading the unloaded `bounded` graph from its files failed; it stays unloaded, the next request tries again, other graphs are unaffected (experimental, new in 1.4) |
-| `graph_moving` | 503 | routes of a created graph, only in [cluster mode](#cluster-mode-experimental-new-in-15): the graph is in the write cutover of a planned move (writes, imports, events, gaps, `replace`, `DELETE`); sent with `Retry-After`; nothing applied (experimental, new in 1.5) |
 | `graph_not_found` | 404 | [graph resources](#graph-resources-experimental-new-in-13) and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
-| `graph_not_owned` | 421 | `POST /v1/graphs` and the owner-only routes of a created graph, only in [cluster mode](#cluster-mode-experimental-new-in-15): another node owns the graph; the body adds `owner`; nothing applied (experimental, new in 1.5) |
-| `graph_owner_unavailable` | 503 | graph resource routes and routes of a created graph, only in [cluster mode](#cluster-mode-experimental-new-in-15): no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node (experimental, new in 1.5) |
 | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental); in cluster mode also the tenant's `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` in the whole cluster (new in 1.5) |
 | `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global [memory budget](#memory-budgets-and-residency-experimental-new-in-14); nothing is changed (experimental, new in 1.4) |
 | `graph_unavailable` | 409 | [per-graph routes](#per-graph-data-routes-experimental-new-in-14): the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
@@ -865,7 +858,6 @@ code, its status and where it comes from (the same table is in the
 | `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
 | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: only the global [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
 | `mode_conflict` | 409 | every feeder route in standalone mode |
-| `move_refused` | 409 | `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`, only in cluster mode: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental), experimental, new in 1.5) |
 | `node_limit_exceeded` | 422 | operations, batch items, events, import |
 | `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
@@ -895,6 +887,17 @@ code, its status and where it comes from (the same table is in the
 | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
 | `unknown_node` | 404, 422 | operations: unknown query vertex or lifecycle node (404); the same as a batch item; inspection `GET /v1/nodes/{node}` and `/edges` (404); lifecycle events (422) |
 | `unverifiable_duplicate` | 409 | events: a retry of a sequence older than the deduplication window |
+
+Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (experimental, new in 1.5; the same list follows the table in the `ErrorCode` schema). A node without cluster mode never sends them:
+
+- `adoption_refused` (409): `POST /v1/cluster/graphs/{graph_id}/adopt`: the receiving node's copy cannot be adopted; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
+- `cluster_node_not_found` (404): `POST` and `DELETE /v1/cluster/nodes/{node}/drain`: no such node is registered, or the identifier is malformed
+- `cluster_unavailable` (503): the routes under `/v1/cluster/`: the cluster catalog cannot be read or written now; nothing was changed ([cluster administration](#cluster-administration-cluster-mode-experimental))
+- `commit_unconfirmed` (503): routes of a created graph that write: the owner lost its lease after applying the change and before the answer; the outcome is unknown
+- `graph_moving` (503): routes of a created graph: the graph is in the write cutover of a planned move (writes, imports, events, gaps, `replace`, `DELETE`); sent with `Retry-After`; nothing applied
+- `graph_not_owned` (421): `POST /v1/graphs` and the owner-only routes of a created graph: another node owns the graph; the body adds `owner`; nothing applied
+- `graph_owner_unavailable` (503): graph resource routes and routes of a created graph: no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node
+- `move_refused` (409): `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
 
 In a batch, per-operation errors appear in the `results` of a 200, without a
 status of their own. Besides the codes above, unregistered paths get 404 and
