@@ -563,7 +563,9 @@ proxy_set_header X-Knotrel-Auth-Tenant  $knotrel_auth_tenant;
 
 - **Roles** grant exactly one action each: `probe`, `metrics`, `read`,
   `inspect`, `mutate` (with `read` for mutations), `feeder-control`,
-  `feeder-data`, `import` ([role table](http-api.md#roles-and-actions)).
+  `feeder-data`, `import`, `graph-admin`, `tenant-admin`, and, only in
+  cluster mode, `cluster-admin` ([role table](http-api.md#roles-and-actions)).
+  Without cluster mode `cluster-admin` is an unknown role and answers 401.
   Separate feeder roles close the feeder takeover by a query client inside
   the boundary ([threat model](threat-model.md) G3) without relying only on
   the gateway's routing.
@@ -579,10 +581,13 @@ proxy_set_header X-Knotrel-Auth-Tenant  $knotrel_auth_tenant;
   production from other workloads: use separate deployments and credentials
   for that.
 - **Cluster administration** (experimental, new in 1.5, cluster mode only):
-  `cluster-admin` grants the read-only routes under `/v1/cluster/`, which
-  show every node and every tenant's graphs with their owners
+  `cluster-admin` grants the routes under `/v1/cluster/`, which show every
+  node and every tenant's graphs with their owners and move, drain and adopt
+  graphs
   ([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)).
-  Give it only to the cluster's operators.
+  Give it only to the cluster's operators. The role exists only in cluster
+  mode: without it, a gateway that sends `cluster-admin` gets 401
+  `unauthenticated`, as for any unknown role.
 - **Probes need an identity.** An orchestrator that probes Knotrel directly
   must send `X-Knotrel-Auth-Subject` and `X-Knotrel-Auth-Roles: probe` from
   inside the trusted boundary (the example's Compose health check does), or
@@ -618,7 +623,7 @@ every condition below holds.** Exposing the Knotrel listener itself to them
 2. **Least-privilege roles and tenants per credential**: untrusted clients get
    only the roles they need (typically `read`, perhaps `inspect`); never
    `feeder-control`, `feeder-data`, `import`, `graph-admin`, `tenant-admin`
-   or `cluster-admin`. The feeder uses its own credential, reachable only from the trusted side.
+   or (in cluster mode) `cluster-admin`. The feeder uses its own credential, reachable only from the trusted side.
 3. **A rate limit per identity** (`KNOTREL_RATE_LIMIT`), sized for the
    expected load, plus a rate or connection limit at the gateway for traffic
    that does not authenticate.

@@ -4568,7 +4568,8 @@ components:
         - `X-Knotrel-Auth-Tenant` (optional): `^[a-z0-9][a-z0-9_-]{0,62}$`.
         - `X-Knotrel-Auth-Roles` (optional, absent = no roles): comma-separated, at most 16, from
           `probe`, `metrics`, `read`, `inspect`, `mutate`, `feeder-control`, `feeder-data`,
-          `import`, `graph-admin`, `tenant-admin`, `cluster-admin` (experimental, new in 1.5).
+          `import`, `graph-admin`, `tenant-admin`, and `cluster-admin` (experimental, new in 1.5,
+          only in cluster mode: without it `cluster-admin` is an unknown role).
           Each role grants only the action of the same name; `tenant-admin` also lets the graph
           resource routes act on another tenant (`tenant` parameter), still with each operation's
           own role; `cluster-admin` grants the cluster administration routes (`/v1/cluster/`),
