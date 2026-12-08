@@ -139,6 +139,11 @@ See runnable Cargo examples in [`crates/knotrel-core/examples`](crates/knotrel-c
 - `cargo run -p knotrel-core --example bulk_import`
 - `cargo run -p knotrel-core --example engine_selection`
 
+To talk to a running server from Rust instead, use `knotrel-client`
+(experimental, new in 1.5): an asynchronous client with owner routing for
+cluster mode. See [Using Knotrel from Rust](docs/rust-client.md), which also
+explains when to pick which crate.
+
 ## Integration model
 
 - **Your database or event source owns the authoritative graph.** Knotrel holds
@@ -443,6 +448,7 @@ metrics. See [the console documentation](docs/console.md).
 ## Documentation
 
 - [HTTP API](docs/http-api.md) and [OpenAPI specification](docs/openapi.yaml): operations, batch semantics, limits and errors.
+- [Using Knotrel from Rust](docs/rust-client.md) (`knotrel-client`, experimental, new in 1.5): the Rust client, its configuration, retries and errors, and when to use `knotrel-core` instead.
 - [Power-grid tutorial](docs/tutorials/power-grid.md): runnable topology demonstration of connectivity loss and restoration over the HTTP API.
 - [Node and edge lifecycle contract](docs/topology-lifecycle.md): opt-in activation, enabling and removal semantics, costs and limits.
 - [Integration contract](docs/integration-contract.md): source-managed mode, feeder sessions, imports, events and readiness.
@@ -468,6 +474,7 @@ are not implemented.
 | --- | --- |
 | `knotrel-core` | Synchronous graph operations and exact connectivity |
 | `knotrel-server` | Axum HTTP API, validation and bounded blocking graph work |
+| `knotrel-client` | Asynchronous Rust client of the HTTP API, with owner routing for cluster mode (experimental) |
 
 Rust **1.100.0**, edition **2024**, and Cargo resolver **3** are pinned for the
 workspace and server. The `knotrel-core` minimum supported Rust version (MSRV)

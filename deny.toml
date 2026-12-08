@@ -17,6 +17,10 @@ private = { ignore = true }
 # allow list above is for dependencies.
 [[licenses.exceptions]]
 allow = ["Elastic-2.0"]
+crate = "knotrel-client"
+
+[[licenses.exceptions]]
+allow = ["Elastic-2.0"]
 crate = "knotrel-cluster"
 
 [[licenses.exceptions]]

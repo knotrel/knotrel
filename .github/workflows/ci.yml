@@ -58,6 +58,14 @@ jobs:
         run: cargo run -p knotrel-core --example bulk_import
       - name: Run example (engine_selection)
         run: cargo run -p knotrel-core --example engine_selection
+      # The first example of the knotrel-client README and rustdoc, against
+      # the release server built above.
+      - name: Run Rust client example (unix)
+        if: runner.os != 'Windows'
+        run: python3 scripts/run-client-example.py target/release/knotrel-server
+      - name: Run Rust client example (windows)
+        if: runner.os == 'Windows'
+        run: python scripts/run-client-example.py target/release/knotrel-server.exe
       - name: Run README network quickstart (unix)
         if: runner.os != 'Windows'
         run: python3 examples/quickstart/network_demo.py target/release/knotrel-server
@@ -105,11 +113,12 @@ jobs:
       # API always fail; an approved one is declared in the crate's
       # cargo-semver-checks lint configuration, reviewed with the change.
       # knotrel-runtime and knotrel-storage have no release to compare against
-      # before v1.3.0, nor knotrel-cluster before its first release (their
+      # before v1.3.0, nor knotrel-cluster and knotrel-client before their
+      # first release (their
       # whole API is Experimental, docs/stability.md); drop each exclusion
       # once the previous release tag contains the crate.
       - name: Public Rust API (cargo-semver-checks)
-        run: cargo semver-checks check-release --workspace --exclude knotrel-cluster --exclude knotrel-runtime --exclude knotrel-storage --baseline-rev "${{ steps.base.outputs.tag }}" --release-type minor
+        run: cargo semver-checks check-release --workspace --exclude knotrel-client --exclude knotrel-cluster --exclude knotrel-runtime --exclude knotrel-storage --baseline-rev "${{ steps.base.outputs.tag }}" --release-type minor
       - name: HTTP API (OpenAPI compatibility)
         shell: bash
         run: |
@@ -173,6 +182,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # knotrel-client is published for applications: its whole dependency tree
+  # must pass the license, advisory, ban and source policy on its own.
+  client-dependencies:
+    name: client dependencies (cargo deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-deny@0.19.0
+      - name: Licenses, advisories, bans and sources of knotrel-client
+        run: cargo deny --locked --manifest-path crates/knotrel-client/Cargo.toml check licenses advisories bans sources
 
   package-verify:
     name: package-verify

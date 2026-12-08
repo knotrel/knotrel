@@ -24,7 +24,8 @@ def main():
     if not re.fullmatch(r'\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?', args.version):
         parser.error('expected an exact release version')
     outcomes = []
-    for crate in ('knotrel-core', 'knotrel-storage', 'knotrel-cluster', 'knotrel-runtime', 'knotrel-server'):
+    for crate in ('knotrel-core', 'knotrel-storage', 'knotrel-cluster', 'knotrel-runtime', 'knotrel-client',
+                  'knotrel-server'):
         url = f'https://docs.rs/crate/{crate}/{args.version}/status.json'
         try:
             request = urllib.request.Request(url, headers={'User-Agent': 'knotrel-release-doc-check'})
