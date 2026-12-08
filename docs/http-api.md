@@ -810,6 +810,7 @@ code, its status and where it comes from (the same table is in the
 
 | Code | Status | Where |
 | --- | --- | --- |
+| `adoption_refused` | 409 | `POST /v1/cluster/graphs/{graph_id}/adopt`, only in cluster mode: the receiving node's copy cannot be adopted; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental), experimental, new in 1.5) |
 | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
 | `backup_corrupt` | 422 | backups: a backup file is missing, truncated, altered or undecodable; nothing was written (experimental, new in 1.4) |
 | `backup_exists` | 409 | `POST /v1/graphs/{graph_id}/backups`: a set with this `backup_id` exists (experimental, new in 1.4) |
@@ -822,6 +823,9 @@ code, its status and where it comes from (the same table is in the
 | `barrier_not_reached` | 409 | barrier: `barrier_delivery_sequence` ahead of the applied sequence |
 | `barrier_position_mismatch` | 409 | barrier: equal sequence, different `barrier_source_position` (when supplied) |
 | `busy` | 503 | the request's admission lane is exhausted: operations, batch, stats, inspection (shared lane); session, heartbeat (feeder control lane); events, barrier, gap (feeder data lane); on the [per-graph routes](#per-graph-data-routes-experimental-new-in-14) also the tenant's `KNOTREL_TENANT_MAX_PENDING_JOBS` quota |
+| `cluster_node_not_found` | 404 | `POST` and `DELETE /v1/cluster/nodes/{node}/drain`, only in cluster mode: no such node is registered, or the identifier is malformed (experimental, new in 1.5) |
+| `cluster_unavailable` | 503 | the routes under `/v1/cluster/`, only in cluster mode: the cluster catalog cannot be read or written now; nothing was changed ([cluster administration](#cluster-administration-cluster-mode-experimental), experimental, new in 1.5) |
+| `commit_unconfirmed` | 503 | routes of a created graph that write, only in [cluster mode](#cluster-mode-experimental-new-in-15): the owner lost its lease after applying the change and before the answer; the outcome is unknown (experimental, new in 1.5) |
 | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
 | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
 | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
@@ -835,8 +839,11 @@ code, its status and where it comes from (the same table is in the
 | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
 | `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
 | `graph_load_failed` | 503 | per-graph routes, only with `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR`: loading the unloaded `bounded` graph from its files failed; it stays unloaded, the next request tries again, other graphs are unaffected (experimental, new in 1.4) |
+| `graph_moving` | 503 | routes of a created graph, only in [cluster mode](#cluster-mode-experimental-new-in-15): the graph is in the write cutover of a planned move (writes, imports, events, gaps, `replace`, `DELETE`); sent with `Retry-After`; nothing applied (experimental, new in 1.5) |
 | `graph_not_found` | 404 | [graph resources](#graph-resources-experimental-new-in-13) and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
-| `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental) |
+| `graph_not_owned` | 421 | `POST /v1/graphs` and the owner-only routes of a created graph, only in [cluster mode](#cluster-mode-experimental-new-in-15): another node owns the graph; the body adds `owner`; nothing applied (experimental, new in 1.5) |
+| `graph_owner_unavailable` | 503 | graph resource routes and routes of a created graph, only in [cluster mode](#cluster-mode-experimental-new-in-15): no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node (experimental, new in 1.5) |
+| `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental); in cluster mode also the tenant's `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` in the whole cluster (new in 1.5) |
 | `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global [memory budget](#memory-budgets-and-residency-experimental-new-in-14); nothing is changed (experimental, new in 1.4) |
 | `graph_unavailable` | 409 | [per-graph routes](#per-graph-data-routes-experimental-new-in-14): the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
 | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
@@ -858,6 +865,7 @@ code, its status and where it comes from (the same table is in the
 | `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
 | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: only the global [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
 | `mode_conflict` | 409 | every feeder route in standalone mode |
+| `move_refused` | 409 | `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`, only in cluster mode: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental), experimental, new in 1.5) |
 | `node_limit_exceeded` | 422 | operations, batch items, events, import |
 | `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
@@ -924,7 +932,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_DATA_DIR` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md); [persisted graphs](#persisted-graphs-experimental-new-in-14)). Path of the data directory: the catalog of persisted graphs and one directory per graph, `graphs/<graph_id>/`. Created if missing and locked at startup, after every other setting is validated; startup fails if another process holds the lock, the directory cannot be created, read or locked, it needs a storage format upgrade that `KNOTREL_STORAGE_FORMAT_UPGRADE` does not allow, the catalog is corrupt, of an unknown format version or holds more than `KNOTREL_MAX_GRAPHS` graphs, or a catalogued graph cannot be reopened with the current settings (an engine without topology lifecycle support while `KNOTREL_TOPOLOGY_LIFECYCLE=true`, or more graphs for a tenant than `KNOTREL_TENANT_MAX_GRAPHS`). In source-managed mode the default graph's snapshots are in `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. The logs and checkpoints of [durable graphs](#durable-graphs-experimental-new-in-14) are in `graphs/<graph_id>/wal/` and `graphs/<graph_id>/snapshots/`; startup also fails if a durable graph's log is missing, locked or corrupt, has a gap, or replays differently. With `KNOTREL_MODE=durable` the default graph's log is created on first start in `graphs/default/wal/`, or the graph is recovered from it; startup fails if `graphs/default/` holds checkpoints or snapshots but no log. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR` | unset (nothing persisted) |
 | `KNOTREL_WAL_CHECKPOINT_BYTES` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md); [durable graphs](#durable-graphs-experimental-new-in-14)). Log bytes written since the newest checkpoint of a durable graph after which an automatic checkpoint is taken in the background; `0` or 1 048 576 (1 MiB) to 1 099 511 627 776 (1 TiB). `0` takes none: checkpoints are then only taken on demand, and the log grows until one is. It also sets the size of the log's segment files, a quarter of it from 256 KiB to 64 MiB, which bounds how much log is kept ([log space](#durable-graphs-experimental-new-in-14)) | `67108864` (64 MiB) |
 | `KNOTREL_STORAGE_FORMAT_UPGRADE` | Experimental (new in 1.5, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md) decision 7). Exactly `true` or `false`; `true` requires `KNOTREL_DATA_DIR`. `true` allows the server to rewrite a data directory whose files hold an older format version, which this release reads but no longer writes, into the newest version, before it opens the directory. With `false`, such a directory fails startup with the format, the version found and the version required, and nothing is written. After an upgrade the previous release can no longer open the directory: take backups first, since restoring one with the previous release is the only way back. An upgrade interrupted by a crash is finished at the next start, with or without the opt-in. Outside cluster mode no format of this release needs an upgrade: a 1.4 data directory opens unchanged either way. Cluster mode upgrades the catalog to version 2 at its first start ([storage format versions](compatibility.md#71-storage-format-versions)) | `false` |
-| `KNOTREL_CLUSTER` | Experimental (new in 1.5, under development, [cluster mode](#cluster-mode-experimental-new-in-15)). Exactly `true` or `false`. `true` turns cluster mode on and requires `KNOTREL_DATA_DIR`, `KNOTREL_STORAGE_FORMAT_UPGRADE=true` (cluster mode records ownership epochs in a newer catalog format), and every `KNOTREL_CLUSTER_*` setting below except the cutover bound, the tenant quota and anti-affinity. With `false`, every `KNOTREL_CLUSTER_*` variable fails startup, and the server opens no connection to etcd | `false` |
+| `KNOTREL_CLUSTER` | Experimental (new in 1.5, [cluster mode](#cluster-mode-experimental-new-in-15)). Exactly `true` or `false`. `true` turns cluster mode on and requires `KNOTREL_DATA_DIR`, `KNOTREL_STORAGE_FORMAT_UPGRADE=true` (cluster mode records ownership epochs in a newer catalog format), and every `KNOTREL_CLUSTER_*` setting below except the cutover bound, the tenant quota and anti-affinity. With `false`, every `KNOTREL_CLUSTER_*` variable fails startup, and the server opens no connection to etcd | `false` |
 | `KNOTREL_CLUSTER_NODE_ID` | Experimental (new in 1.5). This node's identifier, unique in the cluster: 1 to 64 ASCII letters, digits, `.`, `_` and `-` | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` or `https://` origin where clients reach this node, such as `https://n1.example:8080`, returned in owner hints and in `GET /v1/info`: a host (name, IPv4 address or bracketed IPv6 address) and an optional port, with no user information, path, query or fragment; one trailing `/` is removed. At most 2048 bytes | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_INTERNAL_LISTEN` | Experimental (new in 1.5). IP socket address of the internal listener for migration traffic, on a network that only cluster nodes reach ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); it must differ from `KNOTREL_ADDR` and is never shown to clients | none (required in cluster mode) |
@@ -1985,26 +1993,24 @@ writes acknowledged after it are lost.
 
 ## Cluster mode (experimental, new in 1.5)
 
-**Experimental, under development.** Designed in
+**Experimental.** Designed in
 [ADR 0024](architecture/0024-whole-graph-distribution.md) to
 [ADR 0032](architecture/0032-cluster-code-in-the-published-binary.md) and
 tracked on [#161](https://github.com/knotrel/knotrel/issues/161). Everything
-in this section is Experimental, and names may change before the release.
-Implemented: the [settings](#startup-configuration-and-engine-selection),
-the `cluster` object of `GET /v1/info`, the creation of a graph with its
-placement on a node with room, the resource routes served from the cluster
-catalog by any node, and the owner-only routes with the answers
-`graph_not_owned`, `graph_owner_unavailable` and `commit_unconfirmed`,
-the planned moves of graphs between nodes with the bounded write cutover
-(`graph_moving`) and the [internal listener](#internal-listener-cluster-mode-experimental)
-that carries their data, a cluster-wide tenant quota and anti-affinity,
-and the [administration routes](#cluster-administration-cluster-mode-experimental)
-that show the nodes and the ownership of every graph and move a graph to
-another node.
-Planned: administration routes to drain a node and adopt the graphs of a
-lost node.
-Routes, headers and errors enter
-[openapi.yaml](openapi.yaml) with their implementation.
+in this section is Experimental: settings, routes, answers and fields may
+change in a minor release. Cluster mode covers the
+[settings](#startup-configuration-and-engine-selection), the `cluster`
+object of `GET /v1/info`, the creation of a graph with its placement on a
+node with room, the resource routes served from the cluster catalog by any
+node, the owner-only routes with the answers `graph_not_owned`,
+`graph_owner_unavailable` and `commit_unconfirmed`, the planned moves of
+graphs between nodes with the bounded write cutover (`graph_moving`) and the
+[internal listener](#internal-listener-cluster-mode-experimental) that
+carries their data, a cluster-wide tenant quota and anti-affinity, and the
+[administration routes](#cluster-administration-cluster-mode-experimental)
+that show the nodes and the ownership of every graph, move a graph to
+another node, drain a node and adopt the graphs of a lost node. The
+[cluster deployment guide](cluster-deployment.md) covers operation.
 
 **Creating a graph.** In cluster mode the node that receives
 `POST /v1/graphs` chooses the graph's owner. It keeps a `durable` graph, or
