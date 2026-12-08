@@ -149,9 +149,13 @@ pub(super) async fn failed(
 /// node as a restarted node does ([`super::destination::take_over_committed`]):
 /// takes the graph over if the move committed, else ends the move.
 fn settle_later(service: &Service, graphs: &Graphs, graph_id: &str) {
-    if let Some(id) = crate::graphs::graph_id(graph_id) {
-        super::destination::take_over_committed(service, &graphs.config, id);
-    }
+    let id = knotrel_runtime::GraphId::parse(graph_id);
+    let id = id.expect("cluster graph identifiers are local ones");
+    drop(super::destination::take_over_committed(
+        service,
+        &graphs.config,
+        id,
+    ));
 }
 
 /// Ends a request whose graph is here: advertises this node's new

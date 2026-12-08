@@ -451,9 +451,6 @@ impl Cutover {
     /// owner claims only once it installed its own, so a destination that
     /// cannot install it leaves this copy in place.
     fn remove_copy(&self) {
-        if self.service.upgrade().is_none() {
-            return;
-        }
         let local = knotrel_runtime::GraphId::parse(self.graph.as_str());
         let local = local.expect("cluster graph identifiers are local ones");
         let (service, tenant) = (self.service.clone(), self.tenant.clone());
@@ -570,14 +567,11 @@ async fn claimed_since(
     graph: &knotrel_cluster::GraphId,
     epoch: Epoch,
 ) -> Option<bool> {
-    let Some(cluster) = service.cluster() else {
-        return Some(false);
-    };
-    match cluster.entry(graph.clone()).await {
-        Ok(Some(entry)) => Some(entry.value.epoch > epoch),
-        Ok(None) => None,
-        Err(_) => Some(false),
-    }
+    let cluster = service.cluster().expect("a source runs in cluster mode");
+    let entry = cluster.entry(graph.clone()).await;
+    entry.map_or(Some(false), |entry| {
+        entry.map(|entry| entry.value.epoch > epoch)
+    })
 }
 
 #[cfg(test)]

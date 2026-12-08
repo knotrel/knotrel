@@ -764,3 +764,20 @@ async fn the_routes_are_unknown_without_cluster_mode() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_creation_is_placed_without_the_tenant_quota_when_the_tenant_cannot_be_counted() {
+    let plane = MemoryControlPlane::new();
+    let (n0, script) = scripted(&plane, "n0").await;
+    keep_lease(&n0);
+    // Without tenant anti-affinity, the counts only bound each node's
+    // room: the graph is placed without them.
+    script.fail(
+        "list_graphs",
+        ControlPlaneError::Unavailable("scripted".into()),
+        1,
+    );
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let entry = n0.client.graph(GraphId::new(&id).unwrap()).await.unwrap();
+    assert_eq!(entry.unwrap().value.owner.as_str(), "n0");
+}

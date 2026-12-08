@@ -221,15 +221,12 @@ pub(crate) async fn migrate(
     // the move ends without the commit.
     this.reserve()
         .map_err(|error| MoveError::Refused(format!("this node cannot take the graph: {error}")))?;
-    let ended = |error: MoveError| {
-        if !matches!(error, MoveError::Unsettled) {
-            cluster.release_move_slot(&this.id);
-        }
-        error
-    };
-    this.record_intent()
-        .map_err(|error| MoveError::Refused(format!("the move cannot be recorded here: {error}")))
-        .map_err(ended)?;
+    if let Err(error) = this.record_intent() {
+        cluster.release_move_slot(&this.id);
+        return Err(MoveError::Refused(format!(
+            "the move cannot be recorded here: {error}"
+        )));
+    }
     let plane = Arc::clone(cluster.plane());
     let begun = DestinationMove::begin(
         plane.as_ref(),
@@ -245,7 +242,8 @@ pub(crate) async fn migrate(
             if !matches!(error, ControlPlaneError::OutcomeUnknown(_)) {
                 this.forget_intent();
             }
-            return Err(ended(error.into()));
+            cluster.release_move_slot(&this.id);
+            return Err(error.into());
         }
     };
     let request = TransferRequest {
@@ -259,7 +257,7 @@ pub(crate) async fn migrate(
         .await
     {
         Ok(position) => position,
-        Err(error) => return Err(ended(this.give_up(&mut mv, error).await)),
+        Err(error) => return Err(this.give_up(&mut mv, error).await),
     };
     let epoch = this.take_over(&mut mv).await.inspect_err(|error| {
         tracing::warn!(graph = %this.id.as_str(), %error, "the committed move is not taken over yet; retrying");
@@ -312,21 +310,14 @@ pub(super) async fn recover(
     };
     let this = entry.and_then(|entry| Move::of(service, graphs, cluster, id.clone(), &entry.value));
     match (mv.status(), this) {
-        (DestinationStatus::Committed, Some(this)) => {
-            if !this.installed()
-                && let Err(error) = this.reserve()
-            {
-                tracing::warn!(graph = %id.as_str(), %error, "the moved graph has no place here yet; retrying");
-                return false;
+        // The installation reserves the graph's place first.
+        (DestinationStatus::Committed, Some(this)) => match this.take_over(&mut mv).await {
+            Ok(_) | Err(MoveError::Ended) => true,
+            Err(error) => {
+                tracing::warn!(graph = %id.as_str(), %error, "the committed move is not taken over yet; retrying");
+                false
             }
-            match this.take_over(&mut mv).await {
-                Ok(_) | Err(MoveError::Ended) => true,
-                Err(error) => {
-                    tracing::warn!(graph = %id.as_str(), %error, "the committed move is not taken over yet; retrying");
-                    false
-                }
-            }
-        }
+        },
         // Aborted, lost (the record is another move's: clearing it is
         // refused), or committed for a graph deleted meanwhile.
         (
@@ -357,16 +348,14 @@ pub(super) async fn recover(
 /// to [`TAKE_OVER_MAX`], and ends once the graph is claimed here, its
 /// record or catalog entry is gone, or the service is. Holds the service
 /// only during an attempt, so the move requests of other graphs go on.
+/// Returns the task, which nobody needs to await.
 pub(crate) fn take_over_committed(
     service: &Service,
     config: &crate::ServerConfig,
     id: knotrel_runtime::GraphId,
-) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
+) -> tokio::task::JoinHandle<()> {
     let (weak, config) = (service.downgrade(), config.clone());
-    handle.spawn(async move {
+    tokio::spawn(async move {
         let mut pause = SETTLE_EVERY;
         loop {
             let Some(service) = weak.upgrade() else {
@@ -379,7 +368,7 @@ pub(crate) fn take_over_committed(
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(TAKE_OVER_MAX);
         }
-    });
+    })
 }
 
 impl<'a> Move<'a> {
@@ -608,9 +597,10 @@ impl Move<'_> {
             Ok(DestinationStatus::Aborted | DestinationStatus::Lost) => {
                 let _ = mv.clear(self.plane()).await;
             }
-            // The copy may be committed: keep it.
+            // The copy may be committed: keep it, and the graph's place.
             _ => return MoveError::Unsettled,
         }
+        self.cluster.release_move_slot(&self.id);
         self.discard().await;
         error
     }
@@ -678,14 +668,15 @@ impl Move<'_> {
             install_blocking(&service, &config, &data_dir, &graph, loading, &copy, kind)
         })
         .await;
-        match installed {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err((loading, error))) => {
-                self.cluster.return_move_slot(loading);
-                Err(MoveError::Install(error.to_string()))
-            }
-            Err(_) => Err(MoveError::Install("the installation stopped".to_owned())),
-        }
+        // A panicked installation lost the place: the next one reserves it
+        // again.
+        let stopped = Err((None, "the installation stopped".into()));
+        let Err((loading, error)) = installed.unwrap_or(stopped) else {
+            return Ok(());
+        };
+        let slot = |loading| self.cluster.return_move_slot(loading);
+        loading.into_iter().for_each(slot);
+        Err(MoveError::Install(error.to_string()))
     }
 
     /// Step 5, second half: claims epoch e + 1 once the source released its
@@ -773,10 +764,10 @@ fn install_blocking(
     loading: LoadingGraph<GraphState>,
     copy: &Path,
     kind: Kind,
-) -> Result<(), (LoadingGraph<GraphState>, BoxError)> {
+) -> Result<(), (Option<LoadingGraph<GraphState>>, BoxError)> {
     let state = match open_installed(config, data_dir, graph, copy, kind) {
         Ok(state) => state,
-        Err(error) => return Err((loading, error)),
+        Err(error) => return Err((Some(loading), error)),
     };
     loading
         .finish(state)
