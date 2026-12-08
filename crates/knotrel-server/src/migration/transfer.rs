@@ -9,8 +9,11 @@
 //! against the control plane ([`ControlPlane::verify_transfer`]): an open
 //! migration of that graph, at that epoch, to that destination, with that
 //! token. Every later request must name the same graph, epoch, destination
-//! and token, compared in constant time. The source drops the export when
-//! its move ends ([`Exports::close`]), which releases the hold.
+//! and token, compared in constant time. The source drops the export as
+//! soon as its move ends ([`Exports::close`]), which releases the hold: the
+//! internal listener follows each export's graph in the control plane and
+//! checks the request again on every change, with a check every
+//! [`EXPORT_CHECK_EVERY`] as a safety net.
 //!
 //! # Destination
 //!
@@ -56,6 +59,11 @@ use parking_lot::Mutex;
 
 /// The size at which a record chunk ends: 4 MiB, plus at most one record.
 pub(crate) const CHUNK_BYTES: u64 = 4 << 20;
+
+/// How often an open export checks that its move is still open, besides
+/// the checks on every change to its graph: the safety net for a watch of
+/// the control plane that broke or missed a change.
+pub(crate) const EXPORT_CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The directory of the data directory that holds migration copies, one per
 /// graph, outside `graphs/`: a copy is never opened as a graph before the
@@ -150,12 +158,43 @@ struct Export {
     /// The request the export was opened for, checked by the control plane.
     request: TransferRequest,
     source: Mutex<TransferSource>,
+    /// Notified once the export is dropped from [`Exports`]: closed, or
+    /// replaced by a newer export of the graph.
+    dropped: tokio::sync::Notify,
+}
+
+impl Export {
+    /// Tells the task following this export that it was dropped. The
+    /// notification is kept until that task waits for it.
+    fn drop_from_exports(&self) {
+        self.dropped.notify_one();
+    }
+}
+
+/// One opened export, for the task that follows its move
+/// ([`Exports::open`]).
+pub(crate) struct ExportHandle(Arc<Export>);
+
+impl ExportHandle {
+    /// Waits until the export is dropped from [`Exports`] by anything but
+    /// [`Exports::close_export`] with this handle.
+    pub(crate) async fn dropped(&self) {
+        self.0.dropped.notified().await;
+    }
 }
 
 /// The transfers this node serves as a source, at most one per graph.
-#[derive(Default)]
 pub(crate) struct Exports {
     open: Mutex<HashMap<GraphId, Arc<Export>>>,
+    /// The safety-net check interval: [`EXPORT_CHECK_EVERY`], other values
+    /// in tests.
+    check_every: std::time::Duration,
+}
+
+impl Default for Exports {
+    fn default() -> Self {
+        Self::with_check_every(EXPORT_CHECK_EVERY)
+    }
 }
 
 impl fmt::Debug for Exports {
@@ -167,6 +206,20 @@ impl fmt::Debug for Exports {
 }
 
 impl Exports {
+    /// No export yet, with the safety-net check every `check_every`.
+    pub(crate) fn with_check_every(check_every: std::time::Duration) -> Self {
+        Self {
+            open: Mutex::default(),
+            check_every,
+        }
+    }
+
+    /// How often an open export checks its move besides the checks on every
+    /// change to its graph.
+    pub(crate) fn check_every(&self) -> std::time::Duration {
+        self.check_every
+    }
+
     /// Opens the transfer of `request`'s graph, whose storage identifier is
     /// `graph_id`, from its live stores: checks the request against the
     /// control plane, then pins the newest checkpoint. Replaces an earlier
@@ -186,7 +239,7 @@ impl Exports {
         graph_id: &str,
         log: Arc<dyn LogStore>,
         checkpoints: Arc<dyn CheckpointStore + Send + Sync>,
-    ) -> Result<CommitPosition, ExportError> {
+    ) -> Result<(CommitPosition, ExportHandle), ExportError> {
         match cp.verify_transfer(request.clone()).await {
             Ok(_) => {}
             Err(ControlPlaneError::Conflict(_)) => return Err(ExportError::Refused),
@@ -201,11 +254,16 @@ impl Exports {
         let export = Arc::new(Export {
             request,
             source: Mutex::new(source),
+            dropped: tokio::sync::Notify::new(),
         });
-        self.open
+        let replaced = self
+            .open
             .lock()
             .insert(export.request.graph.clone(), Arc::clone(&export));
-        Ok(position)
+        if let Some(replaced) = replaced {
+            replaced.drop_from_exports();
+        }
+        Ok((position, ExportHandle(export)))
     }
 
     /// Writes the pinned checkpoint, with its idempotency window, in the
@@ -263,21 +321,35 @@ impl Exports {
     /// Drops the export of `graph`, if any, which releases its hold. Returns
     /// whether one was open.
     pub(crate) fn close(&self, graph: &GraphId) -> bool {
-        self.open.lock().remove(graph).is_some()
+        let removed = self.open.lock().remove(graph);
+        removed
+            .inspect(|export| export.drop_from_exports())
+            .is_some()
+    }
+
+    /// Drops the export of `handle` if it is still open, which releases its
+    /// hold.
+    pub(crate) fn close_export(&self, handle: &ExportHandle) {
+        let mut open = self.open.lock();
+        let graph = &handle.0.request.graph;
+        if open
+            .get(graph)
+            .is_some_and(|export| Arc::ptr_eq(export, &handle.0))
+        {
+            open.remove(graph);
+        }
+    }
+
+    /// Whether an export of `graph` is open, whatever its request.
+    #[cfg(test)]
+    pub(crate) fn exporting(&self, graph: &GraphId) -> bool {
+        self.open.lock().contains_key(graph)
     }
 
     /// Whether an export matching every field of `request` is open.
+    #[cfg(test)]
     pub(crate) fn is_open(&self, request: &TransferRequest) -> bool {
         self.find(request).is_ok()
-    }
-
-    /// Drops the export of `request`'s graph if it matches every field of
-    /// `request`, which releases its hold.
-    pub(crate) fn close_matching(&self, request: &TransferRequest) {
-        let mut open = self.open.lock();
-        if self.find_in(&open, request).is_ok() {
-            open.remove(&request.graph);
-        }
     }
 
     /// The export matching every field of `request`.

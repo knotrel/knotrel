@@ -19,6 +19,7 @@ use knotrel_cluster::{
 use knotrel_runtime::LeaseClock;
 use serde_json::json;
 
+use super::abort_export_tests::{closed_at_once, serves};
 use super::lost_lease_tests::{Ledger, Renewing, copying, refused_during_the_cutover};
 use super::tests::root;
 use super::*;
@@ -141,4 +142,44 @@ async fn on_etcd_a_write_synced_before_p_survives_a_lease_lost_after_p() {
     );
     assert_eq!(owner(&plane, &id).await, ("n1".into(), 2));
     ledger.settle(&n1, &id, &lost).await;
+}
+
+#[tokio::test]
+async fn on_etcd_an_aborted_move_closes_its_export_at_once() {
+    let Some(plane) = etcd("abort-export") else {
+        return;
+    };
+    let (n0, _clock, n1) = nodes(&plane).await;
+    keep_lease(&n0);
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let graph = GraphId::new(&id).unwrap();
+    let n0_id = ClusterNodeId::new("n0").unwrap();
+    let destination = n1.cluster().node_id().clone();
+    let mut mv = DestinationMove::begin(
+        plane.as_ref(),
+        graph.clone(),
+        n0_id.clone(),
+        destination.clone(),
+    )
+    .await
+    .unwrap();
+    let request = knotrel_cluster::TransferRequest {
+        graph,
+        epoch: mv.epoch(),
+        destination,
+        token: mv.token().unwrap().expose_hex(),
+    };
+    let internal = plane.node(n0_id).await.unwrap().unwrap().value.internal_url;
+    let peer = HttpPeer::new(&internal, request.clone()).unwrap();
+    peer.open().await.unwrap();
+    assert!(n0.exports.is_open(&request));
+
+    mv.abort(plane.as_ref()).await.unwrap();
+    closed_at_once(&n0, &request).await;
+    serves(&n0, &id, 10).await;
+    migrate(&n1.service, &Graphs::new(&n1.config), &id)
+        .await
+        .unwrap();
+    assert_eq!(owner(&plane, &id).await, ("n1".into(), 2));
 }

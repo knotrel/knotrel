@@ -771,3 +771,7 @@ mod fault_tests;
 #[cfg(test)]
 #[path = "etcd_tests.rs"]
 mod etcd_tests;
+
+#[cfg(test)]
+#[path = "abort_export_tests.rs"]
+mod abort_export_tests;

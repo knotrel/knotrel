@@ -237,7 +237,8 @@ impl TransferPeer for Loopback {
                     Arc::clone(&self.log),
                     Arc::clone(&self.checkpoints),
                 )
-                .await?)
+                .await?
+                .0)
         })
     }
 
@@ -379,7 +380,7 @@ async fn the_source_refuses_requests_that_do_not_match_the_migration() {
         Err(ExportError::Refused)
     ));
 
-    assert_eq!(open(plane.request.clone()).await.unwrap(), p(0));
+    assert_eq!(open(plane.request.clone()).await.unwrap().0, p(0));
     // Every later request must match the opened one exactly.
     let mut other_epoch = plane.request.clone();
     other_epoch.epoch = Epoch::new(2);
@@ -572,4 +573,32 @@ fn errors_explain_themselves() {
     assert!(same_secret("abc", "abc"));
     assert!(!same_secret("abc", "abd"));
     assert!(!same_secret("abc", "ab"));
+}
+
+#[tokio::test]
+async fn closing_an_export_by_its_handle_spares_a_newer_one() {
+    let source = Source::new(true);
+    source.append(2, 8);
+    let plane = Plane::new().await;
+    let exports = Exports::default();
+    let open = || {
+        exports.open(
+            &plane.cp,
+            plane.request.clone(),
+            GRAPH,
+            Arc::clone(&source.log),
+            Arc::clone(&source.checkpoints),
+        )
+    };
+    let (_, first) = open().await.unwrap();
+    // A newer export of the graph replaces the first and tells its task.
+    let (_, second) = open().await.unwrap();
+    first.dropped().await;
+    exports.close_export(&first);
+    assert!(exports.is_open(&plane.request));
+    // Its own handle closes it; a second close changes nothing.
+    exports.close_export(&second);
+    assert!(!exports.is_open(&plane.request));
+    exports.close_export(&second);
+    assert!(!exports.close(&plane.request.graph));
 }

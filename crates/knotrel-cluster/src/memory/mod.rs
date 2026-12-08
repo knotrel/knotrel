@@ -986,10 +986,10 @@ impl MemoryWatcher {
                 compact_revision: Revision::new(state.compacted),
             }));
         }
-        for (sequence, event) in &state.events {
-            if *sequence <= self.cursor {
-                continue;
-            }
+        // Sequence numbers are contiguous: resume after the cursor without
+        // scanning the events already delivered or skipped.
+        let start = usize::try_from(self.cursor + 1 - first_sequence(&state)).unwrap_or(usize::MAX);
+        for (sequence, event) in state.events.get(start..).unwrap_or_default() {
             self.cursor = *sequence;
             if self.scope.matches(&event.change) {
                 return Poll::Ready(Ok(event.clone()));
