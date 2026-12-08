@@ -77,7 +77,7 @@ impl ClusterNode {
 
     /// The state of the local copy `graph` if this node keeps it without
     /// serving it.
-    fn copy_state(&self, graph: &CatalogGraph) -> Option<CopyState> {
+    pub(super) fn copy_state(&self, graph: &CatalogGraph) -> Option<CopyState> {
         let foreign = graph.lifecycle == GraphLifecycle::Active
             && graph
                 .ownership
@@ -138,7 +138,7 @@ impl ClusterNode {
 
     /// Removes the files of the local copy `id`, which is not loaded:
     /// marks it deleting in the local catalog, then deletes it. Blocking.
-    fn purge_unloaded(
+    pub(crate) fn purge_unloaded(
         &self,
         id: &knotrel_runtime::GraphId,
     ) -> Result<(), knotrel_runtime::CatalogWriteError> {

@@ -13,7 +13,7 @@ use serde_json::json;
 use super::*;
 use crate::graphs::Graphs;
 use crate::migration::test_support::{
-    Build, Node, create, keep_lease, link, listening, node, node_built,
+    Build, Node, create, eventually, keep_lease, link, listening, node, node_built,
 };
 use crate::scripted_plane::ScriptedPlane;
 
@@ -82,8 +82,19 @@ async fn a_drained_node_moves_its_graphs_away() {
     carry_out(&n1).await;
     assert_eq!(owner(&n0, &durable).await, "n1");
     assert_eq!(destination(&n0, &durable).await, None);
+    // The old owner deletes its copy: it keeps none, and its capacity
+    // falls to 0, which the next round advertises to placement.
+    eventually(async || n0.cluster().capacity().kept_copies == 0).await;
+    assert!(n0.cluster().copies().is_empty());
+    assert_eq!(n0.cluster().capacity().graphs, 0);
     round(n0.cluster()).await;
     assert_eq!(destination(&n0, &durable).await, None);
+    let nodes = n0.client.nodes().await.unwrap();
+    let n0_id = ClusterNodeId::new("n0").unwrap();
+    let advertised = nodes.iter().find(|node| node.value.node == n0_id).unwrap();
+    let capacity = Capacity::decode(&advertised.value.advertised).unwrap();
+    assert_eq!((capacity.graphs, capacity.kept_copies), (0, 0));
+    assert_eq!(capacity.room().graphs, Some(capacity.max_graphs));
 
     // A forced drain deletes what cannot move.
     drain(&n0, "n0", true).await;

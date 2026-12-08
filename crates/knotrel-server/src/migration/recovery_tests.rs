@@ -73,7 +73,11 @@ async fn a_scan_finds_local_graphs_and_moves_by_their_files() {
     std::fs::write(intent_file(&root(&n1), "notes"), b"").unwrap();
     std::fs::write(copy_dir(&root(&n1), "notes.txt"), b"").unwrap();
     let recovery = Recovery::scan(&graphs(&n1));
-    let sources: Vec<&str> = recovery.sources.iter().map(|(id, _)| id.as_str()).collect();
+    let sources: Vec<&str> = recovery
+        .sources
+        .iter()
+        .map(|(id, ..)| id.as_str())
+        .collect();
     assert_eq!(sources, [local.as_str()]);
     let destinations: Vec<&str> = recovery.destinations.iter().map(String::as_str).collect();
     assert_eq!(destinations, [moving, copied]);
@@ -102,6 +106,83 @@ async fn a_round_tries_again_what_it_cannot_read() {
     // The move that did not commit is aborted and forgotten.
     assert!(n1.client.migration(graph(&moving)).await.unwrap().is_none());
     assert!(!intent_file(&root(&n1), &moving).exists());
+}
+
+#[tokio::test]
+async fn only_a_committed_move_deletes_a_quarantined_copy_at_restart() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let tenant = knotrel_runtime::TenantId::local_default();
+    let (moved, unlisted, copying) = (
+        create(&n0, json!({"mode": "durable"})).await,
+        create(&n0, json!({"mode": "durable"})).await,
+        create(&n0, json!({"mode": "durable"})).await,
+    );
+    committed(&n0, &n1, &moved).await;
+    begin(&n1, &copying).await;
+    for id in [&moved, &unlisted, &copying] {
+        n0.cluster().quarantine_durably(&tenant, id).await;
+    }
+    let kept = |id: &str| {
+        n0.cluster()
+            .data_dir()
+            .catalog()
+            .snapshot()
+            .graph(id)
+            .is_some()
+    };
+    let graphs = graphs(&n0);
+    let mut recovery = Recovery::scan(&graphs);
+    // Quarantined copies are read as sources only, never adopted.
+    assert_eq!((recovery.sources.len(), recovery.adoptions.len()), (3, 0));
+    n0.client.set_reachable(false);
+    assert!(!recovery.round(&n0.service, &graphs).await);
+    assert_eq!(recovery.sources.len(), 3);
+    n0.client.set_reachable(true);
+    assert!(recovery.round(&n0.service, &graphs).await);
+    // The commit names this node as the source: its copy is deleted.
+    eventually(async || !kept(&moved)).await;
+    // Without a record, or with a move not committed, the copy stays, and
+    // the open move is left to its destination.
+    assert!(kept(&unlisted) && kept(&copying));
+    let record = n0.client.migration(graph(&copying)).await.unwrap().unwrap();
+    assert_eq!(record.value.state, knotrel_cluster::MigrationState::Copying);
+    assert_eq!(n0.cluster().capacity().kept_copies, 2);
+    assert_eq!(n0.cluster().capacity().graphs, 0);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_handed_over_copy_that_cannot_be_deleted_stays_quarantined() {
+    use std::os::unix::fs::PermissionsExt;
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let tenant = knotrel_runtime::TenantId::local_default();
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    n0.cluster().quarantine_durably(&tenant, &id).await;
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    let mode = std::fs::metadata(root(&n0)).unwrap().permissions();
+    std::fs::set_permissions(root(&n0), std::fs::Permissions::from_mode(0o500)).unwrap();
+    crate::graphs::remove_handed_over(&n0.service, tenant.clone(), parsed.clone()).await;
+    std::fs::set_permissions(root(&n0), mode.clone()).unwrap();
+    let kept = || {
+        n0.cluster()
+            .data_dir()
+            .catalog()
+            .snapshot()
+            .graph(&id)
+            .is_some()
+    };
+    assert!(kept());
+    assert!(n0.service.runtime().get(&tenant, &parsed).is_ok());
+    // A copy this node does not have: nothing is left to delete.
+    let unloaded = "g_21234567-89ab-4def-8123-456789abcdef";
+    let unloaded = crate::graphs::graph_id(unloaded).unwrap();
+    crate::graphs::remove_handed_over(&n0.service, tenant.clone(), unloaded).await;
+    // Once it can be written, the copy is deleted.
+    crate::graphs::remove_handed_over(&n0.service, tenant, parsed).await;
+    assert!(!kept());
 }
 
 #[tokio::test]

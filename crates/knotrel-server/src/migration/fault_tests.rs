@@ -177,7 +177,7 @@ async fn a_bound_passing_while_the_control_plane_is_unreachable_keeps_writes_sus
         if committed {
             // It hands the graph over: the destination claims e + 1.
             assert_eq!(this.take_over(&mut mv).await.unwrap(), Epoch::new(2));
-            // The source quarantines its copy once it learns the commit.
+            // The source stops serving once it learns the commit.
             eventually(async || !serves(&n0, &id)).await;
             assert_eq!(owner(&n1, &id).await, ("n1".into(), 2));
             ledger.check(&n1, &id).await;

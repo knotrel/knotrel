@@ -2345,6 +2345,52 @@ pub(crate) async fn delete_copy(
     delete_local(service, graphs, tenant, handle, Precondition::None).await
 }
 
+/// Deletes the local copy of `id` of `tenant` that this node handed over:
+/// the source of a committed move, once its claim is released ([ADR 0028]
+/// decision 6). Only the catalog's record of that commit leads here, never
+/// a missing entry. Admitted work, reads of the quarantined copy included,
+/// is waited for without a bound. A failure is logged: the copy then stays
+/// quarantined, and startup finishes a deletion already published.
+///
+/// [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
+pub(crate) async fn remove_handed_over(service: &Service, tenant: TenantId, id: GraphId) {
+    let cluster = service
+        .cluster()
+        .expect("only a node in cluster mode hands a graph over")
+        .clone();
+    let data_dir = Arc::clone(cluster.data_dir());
+    let blocking = {
+        let (service, data_dir, id) = (service.clone(), Arc::clone(&data_dir), id.clone());
+        move || match service.runtime().get(&tenant, &id) {
+            Ok(handle) => {
+                let none = Precondition::None;
+                match delete_with_data_dir(&service, &data_dir, &tenant, handle, &none) {
+                    Ok((deletion, _)) => deletion.map(Some).map_err(|error| error.to_string()),
+                    Err(_) => Err("the catalog was not published".to_owned()),
+                }
+            }
+            // Not registered: a copy an earlier process quarantined.
+            Err(_) => match cluster.purge_unloaded(&id) {
+                Ok(()) | Err(knotrel_runtime::CatalogWriteError::NotCatalogued) => Ok(None),
+                Err(error) => Err(error.to_string()),
+            },
+        }
+    };
+    match joined(tokio::task::spawn_blocking(blocking).await) {
+        Ok(Some(deletion)) => finish_deletion(Arc::new(deletion), data_dir, id.clone()).await,
+        Ok(None) => {}
+        Err(error) => {
+            tracing::error!(graph_id = id.as_str(), %error, "the handed-over copy was not deleted; it stays quarantined");
+            return;
+        }
+    }
+    tracing::info!(
+        event = "graph_deleted",
+        graph_id = id.as_str(),
+        "the moved graph's copy on its old owner is deleted"
+    );
+}
+
 /// The response to a refused creation: the tenant's quota (409), or no
 /// identifier could be generated (503, logged).
 pub(crate) fn creation_failure(error: CreateError) -> Response {
@@ -2534,23 +2580,30 @@ async fn drain(
         .await
         .unwrap_or(DrainOutcome::StillDraining);
     if let Some(data_dir) = catalogued {
-        let id = id.clone();
-        let finish = async move {
-            deletion.drained().await;
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(error) = data_dir.catalog().transaction().finish_deletion(&id) {
-                    tracing::warn!(%error, graph_id = id.as_str(), "removing a deleted graph's files failed; startup finishes it");
-                }
-            })
-            .await;
-        };
         // After a 202 the removal finishes in the background.
-        let finishing = tokio::spawn(finish);
+        let finishing = tokio::spawn(finish_deletion(deletion, data_dir, id.clone()));
         if outcome == DrainOutcome::Drained {
             joined(finishing.await);
         }
     }
     drain_response(outcome)
+}
+
+/// Removes the files of `id`, a catalogued graph whose deletion is
+/// published, once `deletion` drained. A failure is logged: startup
+/// finishes it.
+async fn finish_deletion(
+    deletion: Arc<knotrel_runtime::Deletion>,
+    data_dir: Arc<DataDir>,
+    id: GraphId,
+) {
+    deletion.drained().await;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Err(error) = data_dir.catalog().transaction().finish_deletion(&id) {
+            tracing::warn!(%error, graph_id = id.as_str(), "removing a deleted graph's files failed; startup finishes it");
+        }
+    })
+    .await;
 }
 
 /// Seconds since the Unix epoch, or 0 if the clock is before it.

@@ -94,10 +94,13 @@ async fn a_durable_graph_moves_here_with_its_cursor_and_keys() {
     assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap());
     assert_eq!(entry.epoch, Epoch::new(2));
     assert!(!copy_dir(&root(&n1), &id).exists());
-    // The source keeps its quarantined copy: the graph does not move back
-    // before the catalog cleanup removes it.
-    let error = migrate(&n0.service, &graphs(&n0), &id).await.unwrap_err();
-    assert!(error.to_string().contains("earlier copy"), "{error}");
+    // The source deletes its copy once its claim is released: the commit
+    // recorded the handover. Its whole catalog slot is free again.
+    let cluster = n0.service.cluster().unwrap();
+    eventually(async || cluster.data_dir().catalog().snapshot().graph(&id).is_none()).await;
+    assert!(cluster.copies().is_empty());
+    let capacity = cluster.capacity();
+    assert_eq!((capacity.graphs, capacity.kept_copies), (0, 0));
 }
 
 /// `GET path` on `node`: its status, `X-Knotrel-State-Version` and body.
