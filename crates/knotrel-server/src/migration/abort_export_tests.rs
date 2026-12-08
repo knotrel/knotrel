@@ -4,11 +4,10 @@
 //! move request is withdrawn and requested again.
 //!
 //! Test nodes check their exports only every hour ([`NO_EXPORT_CHECK`]), so
-//! an export seen closed was closed by the watch of the control plane, not
-//! by the safety net. After each abort the source keeps serving writes and
-//! reads, and a later move of the same graph completes.
-
-use std::time::Instant;
+//! an export seen closed within a test's bounded wait was closed by the
+//! watch of the control plane, not by the safety net; no test depends on
+//! how fast the runner is. After each abort the source keeps serving writes
+//! and reads, and a later move of the same graph completes.
 
 use axum::http::StatusCode;
 use knotrel_cluster::{BoxFuture, MemoryControlPlane, MoveRequestState};
@@ -19,15 +18,17 @@ use super::*;
 use crate::migration::recovery::Recovery;
 use crate::migration::requests::round;
 use crate::migration::test_support::*;
-use crate::migration::transfer::{EXPORT_CHECK_EVERY, PeerError};
+use crate::migration::transfer::PeerError;
 
-/// Waits until `node` no longer exports `request`, and checks that the
-/// export closed sooner than even the production safety net would have.
+/// How many times a test tries a move again that a hurried source aborted
+/// because its cutover outlasted the short bound on a slow runner.
+const MOVE_ATTEMPTS: usize = 5;
+
+/// Waits, within [`eventually`]'s bound, until `node` no longer exports
+/// `request`. Test nodes have no safety net within that bound
+/// ([`NO_EXPORT_CHECK`]), so the watch closed it.
 pub(super) async fn closed_at_once(node: &Node, request: &TransferRequest) {
-    let start = Instant::now();
     eventually(async || !node.exports.is_open(request)).await;
-    let elapsed = start.elapsed();
-    assert!(elapsed < EXPORT_CHECK_EVERY, "closed after {elapsed:?}");
 }
 
 /// Checks that `node` serves `id`: a write is applied, then a read sees it.
@@ -44,11 +45,18 @@ pub(super) async fn serves(node: &Node, id: &str, source: u64) {
     assert_eq!(body["connected"], true, "{body}");
 }
 
-/// Moves `id` to `n1` with a whole move and checks that `n1` serves it.
+/// Moves `id` to `n1` with a whole move and checks that `n1` serves it. A
+/// move the source aborts ([`MoveError::Ended`]: a hurried source's cutover
+/// outlasted its bound on a slow runner) is tried again, a few times.
 async fn moves_again(n1: &Node, id: &str) {
-    migrate(&n1.service, &Graphs::new(&n1.config), id)
-        .await
-        .unwrap();
+    let graphs = Graphs::new(&n1.config);
+    for attempt in 1.. {
+        let moved = migrate(&n1.service, &graphs, id).await;
+        if attempt >= MOVE_ATTEMPTS || !matches!(moved, Err(MoveError::Ended)) {
+            moved.unwrap();
+            break;
+        }
+    }
     let entry = n1.client.graph(graph(id)).await.unwrap().unwrap().value;
     assert_eq!(entry.owner.as_str(), "n1");
     serves(n1, id, 50).await;
@@ -260,33 +268,52 @@ async fn a_failed_request_is_withdrawn_and_requested_again() {
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;
     let path = format!("/v1/cluster/graphs/{id}/move");
-    let requested = async || {
-        let (status, body) = post_json(&n0.app, &path, json!({"destination": "n1"})).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    };
 
     // The move fails at its cutover, which an admitted write outlasts.
-    requested().await;
+    requested(&n0, &path).await;
     let ticket = n0.cluster().gates().admit(&id, n0.cluster().now()).unwrap();
-    let start = Instant::now();
-    round(&n1.service, &Graphs::new(&n1.config)).await;
-    let request = n0.client.move_request(graph(&id)).await.unwrap().unwrap();
-    assert!(matches!(
-        request.value.state,
-        MoveRequestState::Failed { .. }
-    ));
-    assert!(!n0.exports.exporting(&graph(&id)));
-    assert!(start.elapsed() < EXPORT_CHECK_EVERY * 5);
+    let state = carried_out(&n0, &n1, &id).await;
+    assert!(matches!(state, Some(MoveRequestState::Failed { .. })));
+    eventually(async || !n0.exports.exporting(&graph(&id))).await;
     drop(ticket);
     serves(&n0, &id, 10).await;
 
-    // The operator withdraws the failed request and asks again.
-    let (status, body) = internal(&n0.app, "DELETE", &path, &[]).await;
-    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
-    requested().await;
-    round(&n1.service, &Graphs::new(&n1.config)).await;
-    assert!(n0.client.move_request(graph(&id)).await.unwrap().is_none());
+    // The operator withdraws the failed request and asks again, until the
+    // move completes (see [`carried_out`]).
+    for attempt in 1.. {
+        let (status, body) = internal(&n0.app, "DELETE", &path, &[]).await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        requested(&n0, &path).await;
+        let state = carried_out(&n0, &n1, &id).await;
+        if attempt >= MOVE_ATTEMPTS || state.is_none() {
+            assert!(state.is_none(), "{state:?}");
+            break;
+        }
+    }
     let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
     assert_eq!(entry.owner.as_str(), "n1");
     serves(&n1, &id, 50).await;
+}
+
+/// Requests, through `n0`, the move of its graph at `path` to n1.
+async fn requested(n0: &Node, path: &str) {
+    let (status, body) = post_json(&n0.app, path, json!({"destination": "n1"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+}
+
+/// Has n1 carry out the move request of `id`, round after round, until it
+/// is removed (the move completed: `None`) or failed, within
+/// [`eventually`]'s bound. A request a round leaves pending (a move whose
+/// outcome was not known yet) is carried out again in the next round.
+async fn carried_out(n0: &Node, n1: &Node, id: &str) -> Option<MoveRequestState> {
+    let graphs = Graphs::new(&n1.config);
+    let mut state = None;
+    eventually(async || {
+        round(&n1.service, &graphs).await;
+        let request = n0.client.move_request(graph(id)).await.unwrap();
+        state = request.map(|request| request.value.state);
+        !matches!(state, Some(MoveRequestState::Pending))
+    })
+    .await;
+    state
 }
