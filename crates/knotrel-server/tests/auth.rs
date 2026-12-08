@@ -228,10 +228,63 @@ async fn missing_or_forged_identity_is_unauthenticated_on_every_route() {
     assert_eq!(unknown.status, StatusCode::NOT_FOUND);
 }
 
+/// Without cluster mode the role `cluster-admin` does not exist: alone or
+/// among valid roles it answers exactly as any unknown role did in 1.4. Cluster
+/// mode accepting it is covered by `cluster/admin_tests.rs`.
+#[tokio::test]
+async fn cluster_admin_is_an_unknown_role_without_cluster_mode() {
+    let app = gateway(base());
+    let unknown = identity("read,admin");
+    for (method, path, body, _) in routes() {
+        let expected = send(&app, method, path, &borrow(&unknown), body.clone()).await;
+        assert_eq!(expected.status, StatusCode::UNAUTHORIZED);
+        for roles in [
+            "cluster-admin",
+            "read,cluster-admin",
+            &format!("{ALL_ROLES},cluster-admin"),
+        ] {
+            let reply = send(&app, method, path, &borrow(&identity(roles)), body.clone()).await;
+            assert_eq!(
+                reply.status,
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} {roles}"
+            );
+            assert_eq!(reply.body, expected.body, "{method} {path} {roles}");
+            assert_eq!(
+                reply.challenge, expected.challenge,
+                "{method} {path} {roles}"
+            );
+            assert_eq!(
+                reply.json(),
+                json!({
+                    "result": "error",
+                    "code": "unauthenticated",
+                    "message": "missing or invalid gateway identity"
+                }),
+                "{method} {path} {roles}"
+            );
+        }
+    }
+    // The cluster administration paths stay unknown too, after the same 401.
+    let reply = send(
+        &app,
+        "GET",
+        "/v1/cluster/nodes",
+        &borrow(&identity("cluster-admin")),
+        None,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+}
+
 #[tokio::test]
 async fn each_role_grants_exactly_its_action() {
     for (method, path, body, needed) in routes() {
-        for role in Action::ALL {
+        // `cluster-admin` exists only in cluster mode (see above).
+        for role in Action::ALL
+            .into_iter()
+            .filter(|role| *role != Action::ClusterAdmin)
+        {
             // A mutation also needs read; give it so the mutation refinement
             // is what decides.
             let roles = if needed == Action::Mutate && role != Action::Read {

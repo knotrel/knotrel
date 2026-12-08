@@ -28,7 +28,9 @@
 //! missing subject, a malformed value, a header sent more than once, an
 //! unknown role or any other header with the reserved prefix answers 401
 //! `unauthenticated`. Each role grants exactly the action of the same name
-//! ([`RoleAuthorizer`]); a missing role answers 403 `forbidden`.
+//! ([`RoleAuthorizer`]); a missing role answers 403 `forbidden`. The role
+//! `cluster-admin` exists only in cluster mode: without it the server's
+//! gateway identity treats it as an unknown role, as in 1.4.
 //!
 //! Two deployment conditions keep a client from forging an identity, and both
 //! are **requirements**: the gateway strips or overwrites every identity
@@ -699,7 +701,31 @@ impl GatewayIdentity {
 }
 
 impl Authenticator for GatewayIdentity {
+    /// Authenticates a request without cluster mode: `cluster-admin` is an
+    /// unknown role, as in 1.4.
     fn authenticate(&self, request: &RequestHead<'_>) -> Result<Principal, Unauthenticated> {
+        self.identify(request, false)
+    }
+}
+
+/// The gateway identity of a server in cluster mode, which also accepts the
+/// role `cluster-admin`.
+struct ClusterGatewayIdentity(GatewayIdentity);
+
+impl Authenticator for ClusterGatewayIdentity {
+    fn authenticate(&self, request: &RequestHead<'_>) -> Result<Principal, Unauthenticated> {
+        self.0.identify(request, true)
+    }
+}
+
+impl GatewayIdentity {
+    /// Reads the identity headers; `cluster` says whether the role
+    /// `cluster-admin` exists (cluster mode).
+    fn identify(
+        &self,
+        request: &RequestHead<'_>,
+        cluster: bool,
+    ) -> Result<Principal, Unauthenticated> {
         if let Some(peers) = &self.trusted_peers {
             let trusted = request
                 .peer()
@@ -745,7 +771,9 @@ impl Authenticator for GatewayIdentity {
                 if count > MAX_ROLES {
                     return Err(Unauthenticated::new("too_many_roles"));
                 }
-                let role = Action::parse(role).ok_or(Unauthenticated::new("unknown_role"))?;
+                let role = Action::parse(role)
+                    .filter(|role| cluster || *role != Action::ClusterAdmin)
+                    .ok_or(Unauthenticated::new("unknown_role"))?;
                 principal.roles |= role.bit();
             }
         }
@@ -1114,11 +1142,17 @@ impl Authentication {
         }
     }
 
-    /// The installed checks, or `None` when disabled.
-    pub(crate) fn checks(&self) -> Option<Arc<Checks>> {
+    /// The installed checks, or `None` when disabled. `cluster` says whether
+    /// the server runs in cluster mode, the only mode in which gateway
+    /// identity accepts the role `cluster-admin`.
+    pub(crate) fn checks(&self, cluster: bool) -> Option<Arc<Checks>> {
         let (authenticator, authorizer): (Arc<dyn Authenticator>, Arc<dyn Authorizer>) =
             match &self.kind {
                 Kind::None => return None,
+                Kind::Gateway(gateway) if cluster => (
+                    Arc::new(ClusterGatewayIdentity(gateway.clone())),
+                    Arc::new(RoleAuthorizer),
+                ),
                 Kind::Gateway(gateway) => (Arc::new(gateway.clone()), Arc::new(RoleAuthorizer)),
                 Kind::Custom {
                     authenticator,
@@ -1524,6 +1558,31 @@ mod tests {
     }
 
     #[test]
+    fn cluster_mode_accepts_the_cluster_admin_role() {
+        let map = headers(&[
+            ("x-knotrel-auth-subject", "operator"),
+            ("x-knotrel-auth-roles", "read,cluster-admin"),
+        ]);
+        let cluster = ClusterGatewayIdentity(GatewayIdentity::new());
+        let principal = cluster.authenticate(&head(&map, None)).unwrap();
+        assert_eq!(
+            principal.roles().collect::<Vec<_>>(),
+            [Action::Read, Action::ClusterAdmin]
+        );
+        let map = headers(&[
+            ("x-knotrel-auth-subject", "operator"),
+            ("x-knotrel-auth-roles", "cluster-admin,admin"),
+        ]);
+        assert_eq!(
+            cluster
+                .authenticate(&head(&map, None))
+                .unwrap_err()
+                .reason(),
+            "unknown_role"
+        );
+    }
+
+    #[test]
     fn rejects_malformed_identities() {
         assert_eq!(reason(&[]), "missing_subject");
         assert_eq!(
@@ -1573,6 +1632,17 @@ mod tests {
             ]),
             "unknown_role"
         );
+        // Without cluster mode `cluster-admin` is unknown, as in 1.4, alone
+        // or among valid roles.
+        for roles in ["cluster-admin", "read,cluster-admin,mutate"] {
+            assert_eq!(
+                reason(&[
+                    ("x-knotrel-auth-subject", "a"),
+                    ("x-knotrel-auth-roles", roles)
+                ]),
+                "unknown_role"
+            );
+        }
         let many = vec!["read"; 17].join(",");
         assert_eq!(
             reason(&[
@@ -1748,7 +1818,7 @@ mod tests {
         let none = Authentication::default();
         assert!(!none.is_enabled());
         assert_eq!(none.mode(), None);
-        assert!(none.checks().is_none());
+        assert!(none.checks(false).is_none());
         assert!(!none.needs_peer());
         assert_eq!(format!("{none:?}"), "Authentication::None");
         let gateway = Authentication::gateway_identity(
@@ -1756,13 +1826,13 @@ mod tests {
         );
         assert!(gateway.needs_peer());
         assert!(format!("{gateway:?}").starts_with("Authentication::GatewayIdentity"));
-        assert_eq!(gateway.checks().unwrap().mode, "gateway-identity");
+        assert_eq!(gateway.checks(false).unwrap().mode, "gateway-identity");
         let custom =
             Authentication::custom(Arc::new(GatewayIdentity::new()), Arc::new(RoleAuthorizer));
         assert_eq!(format!("{custom:?}"), "Authentication::Custom");
         assert!(custom.gateway().is_none());
         assert!(!custom.needs_peer());
-        assert_eq!(custom.checks().unwrap().mode, "custom");
+        assert_eq!(custom.checks(true).unwrap().mode, "custom");
     }
 
     #[test]

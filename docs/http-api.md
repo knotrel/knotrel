@@ -1133,7 +1133,7 @@ the `default` graph belongs to no tenant.
 | `inspect` | also `GET /v1/graphs/{graph_id}/nodes`, `/nodes/{node}`, `/nodes/{node}/edges`, `/edges` (new in 1.4) |
 | `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`; `POST /v1/snapshots` (new in 1.3); `POST /v1/graphs/{graph_id}/snapshots` (new in 1.4) |
 | `tenant-admin` | the `tenant` parameter of the graph resource and per-graph routes (acting on another tenant), together with the operation's own role |
-| `cluster-admin` | in cluster mode, the [cluster administration routes](#cluster-administration-cluster-mode-experimental) under `/v1/cluster/`, which see every node and every tenant's graphs (experimental, new in 1.5) |
+| `cluster-admin` | only in cluster mode: the [cluster administration routes](#cluster-administration-cluster-mode-experimental) under `/v1/cluster/`, which see every node and every tenant's graphs (experimental, new in 1.5). Without cluster mode the role does not exist: like any unknown role, it answers 401 `unauthenticated`, as in 1.4 |
 
 Probes and metrics need an identity too. A mutation needs both `read` and
 `mutate`.

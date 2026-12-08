@@ -678,6 +678,14 @@ async fn the_routes_need_the_cluster_admin_role() {
         assert_ne!(status, StatusCode::FORBIDDEN, "{path}");
         assert_ne!(status, StatusCode::UNAUTHORIZED, "{path}");
     }
+    // In cluster mode the role is accepted among other roles too; without
+    // cluster mode it is unknown (tests/auth.rs).
+    let mixed = [
+        ("x-knotrel-auth-subject", "operator"),
+        ("x-knotrel-auth-roles", "read,cluster-admin,mutate"),
+    ];
+    let (status, _, body) = read(&n0.app, "/v1/cluster/nodes", &mixed).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let path = format!("/v1/cluster/graphs/{G1}/move");
     for method in ["POST", "DELETE"] {
         for (headers, expected) in [

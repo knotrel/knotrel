@@ -499,7 +499,7 @@ fn build_router_from_service(
             },
             lifecycle::shutdown_gate,
         ));
-    if let Some(checks) = config.authentication().checks() {
+    if let Some(checks) = config.authentication().checks(config.cluster().is_some()) {
         if let Some(limit) = config.authentication().rate_limit() {
             // Inside authentication (it needs the identity), outside the gate,
             // timeout and handlers: throttled before the body and admission.
