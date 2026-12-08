@@ -3,13 +3,17 @@
 set -euo pipefail
 
 # verify-source-packages.sh
-# Packages knotrel-cluster, knotrel-core, knotrel-runtime, knotrel-server and
-# knotrel-storage into .crate archives, extracts them into an isolated
-# temporary directory outside the workspace, verifies license integrity,
-# patches the server's dependencies to the extracted cluster, core, runtime and
-# storage, and validates offline buildability (knotrel-storage has no
-# dependencies and also builds on its own). knotrel-server depends on
-# knotrel-cluster (cluster mode, experimental, off by default).
+# Packages knotrel-client, knotrel-cluster, knotrel-core, knotrel-runtime,
+# knotrel-server and knotrel-storage into .crate archives, extracts them into
+# an isolated temporary directory outside the workspace, verifies license
+# integrity, patches the server's dependencies to the extracted client,
+# cluster, core, runtime and storage, and validates offline buildability
+# (knotrel-storage and knotrel-client have no knotrel dependencies and also
+# build on their own). knotrel-server depends on knotrel-cluster (cluster
+# mode, experimental, off by default) and, for its tests, on knotrel-client.
+# Finally, an application outside the workspace that depends only on the
+# extracted knotrel-client builds the client's `connected` example and runs
+# it against the extracted server.
 # Supports dynamic version detection from Cargo metadata or an explicit version argument.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -69,8 +73,9 @@ RUNTIME_CRATE="target/package/knotrel-runtime-${VERSION}.crate"
 SERVER_CRATE="target/package/knotrel-server-${VERSION}.crate"
 STORAGE_CRATE="target/package/knotrel-storage-${VERSION}.crate"
 CLUSTER_CRATE="target/package/knotrel-cluster-${VERSION}.crate"
+CLIENT_CRATE="target/package/knotrel-client-${VERSION}.crate"
 
-for crate_file in "$CORE_CRATE" "$RUNTIME_CRATE" "$SERVER_CRATE" "$STORAGE_CRATE" "$CLUSTER_CRATE"; do
+for crate_file in "$CORE_CRATE" "$RUNTIME_CRATE" "$SERVER_CRATE" "$STORAGE_CRATE" "$CLUSTER_CRATE" "$CLIENT_CRATE"; do
     if [[ ! -f "$crate_file" ]]; then
         echo "ERROR: Expected $crate_file does not exist." >&2
         exit 1
@@ -79,8 +84,8 @@ done
 
 # Reject unexpected/stale crate files in target/package
 CRATE_COUNT="$(find target/package -maxdepth 1 -name '*.crate' | wc -l | tr -d ' ')"
-if [[ "$CRATE_COUNT" -ne 5 ]]; then
-    echo "ERROR: Unexpected number of .crate archives in target/package (expected 5, found $CRATE_COUNT)." >&2
+if [[ "$CRATE_COUNT" -ne 6 ]]; then
+    echo "ERROR: Unexpected number of .crate archives in target/package (expected 6, found $CRATE_COUNT)." >&2
     exit 1
 fi
 
@@ -99,20 +104,22 @@ tar -xzf "$RUNTIME_CRATE" -C "$TMP_DIR"
 tar -xzf "$SERVER_CRATE" -C "$TMP_DIR"
 tar -xzf "$STORAGE_CRATE" -C "$TMP_DIR"
 tar -xzf "$CLUSTER_CRATE" -C "$TMP_DIR"
+tar -xzf "$CLIENT_CRATE" -C "$TMP_DIR"
 
 EXTRACTED_CORE="$TMP_DIR/knotrel-core-${VERSION}"
 EXTRACTED_RUNTIME="$TMP_DIR/knotrel-runtime-${VERSION}"
 EXTRACTED_SERVER="$TMP_DIR/knotrel-server-${VERSION}"
 EXTRACTED_STORAGE="$TMP_DIR/knotrel-storage-${VERSION}"
 EXTRACTED_CLUSTER="$TMP_DIR/knotrel-cluster-${VERSION}"
+EXTRACTED_CLIENT="$TMP_DIR/knotrel-client-${VERSION}"
 
-if [[ ! -d "$EXTRACTED_CORE" || ! -d "$EXTRACTED_RUNTIME" || ! -d "$EXTRACTED_SERVER" || ! -d "$EXTRACTED_STORAGE" || ! -d "$EXTRACTED_CLUSTER" ]]; then
+if [[ ! -d "$EXTRACTED_CORE" || ! -d "$EXTRACTED_RUNTIME" || ! -d "$EXTRACTED_SERVER" || ! -d "$EXTRACTED_STORAGE" || ! -d "$EXTRACTED_CLUSTER" || ! -d "$EXTRACTED_CLIENT" ]]; then
     echo "ERROR: Failed to find extracted directories in $TMP_DIR." >&2
     exit 1
 fi
 
 echo "=== 7. Verifying licenses in extracted packages ==="
-for extracted in "$EXTRACTED_CORE" "$EXTRACTED_RUNTIME" "$EXTRACTED_SERVER" "$EXTRACTED_STORAGE" "$EXTRACTED_CLUSTER"; do
+for extracted in "$EXTRACTED_CORE" "$EXTRACTED_RUNTIME" "$EXTRACTED_SERVER" "$EXTRACTED_STORAGE" "$EXTRACTED_CLUSTER" "$EXTRACTED_CLIENT"; do
     name="$(basename "$extracted")"
     if [[ ! -f "$extracted/LICENSE.md" ]]; then
         echo "ERROR: LICENSE.md missing from $name archive." >&2
@@ -133,6 +140,7 @@ echo "=== 8. Configuring isolated Cargo resolution override ==="
 mkdir -p "$EXTRACTED_SERVER/.cargo"
 cat << EOF > "$EXTRACTED_SERVER/.cargo/config.toml"
 [patch.crates-io]
+knotrel-client = { path = "../knotrel-client-${VERSION}" }
 knotrel-cluster = { path = "../knotrel-cluster-${VERSION}" }
 knotrel-core = { path = "../knotrel-core-${VERSION}" }
 knotrel-runtime = { path = "../knotrel-runtime-${VERSION}" }
@@ -212,12 +220,25 @@ if resolved_cluster != expected_cluster_manifest or resolved_cluster.startswith(
     print(f'ERROR: knotrel-cluster not resolved from the extracted archive: {resolved_cluster}', file=sys.stderr)
     sys.exit(1)
 print('Confirmed: knotrel-cluster resolved exactly and exclusively from the isolated extracted source archive.')
-" "$EXTRACTED_SERVER" "$EXTRACTED_CORE/Cargo.toml" "$REPO_ROOT" "$EXTRACTED_RUNTIME/Cargo.toml" "$EXTRACTED_STORAGE/Cargo.toml" "$EXTRACTED_CLUSTER/Cargo.toml"
 
-echo "=== 10. Building extracted knotrel-server against extracted cluster, core, runtime and storage ==="
+expected_client_manifest = os.path.realpath(sys.argv[7])
+client_packages = [p for p in meta.get('packages', []) if p.get('name') == 'knotrel-client']
+if not client_packages:
+    print('ERROR: knotrel-client not found in cargo metadata packages list', file=sys.stderr)
+    sys.exit(1)
+resolved_client = os.path.realpath(client_packages[0]['manifest_path'])
+print(f'Expected client manifest: {expected_client_manifest}')
+print(f'Resolved client manifest: {resolved_client}')
+if resolved_client != expected_client_manifest or resolved_client.startswith(repo_root):
+    print(f'ERROR: knotrel-client not resolved from the extracted archive: {resolved_client}', file=sys.stderr)
+    sys.exit(1)
+print('Confirmed: knotrel-client resolved exactly and exclusively from the isolated extracted source archive.')
+" "$EXTRACTED_SERVER" "$EXTRACTED_CORE/Cargo.toml" "$REPO_ROOT" "$EXTRACTED_RUNTIME/Cargo.toml" "$EXTRACTED_STORAGE/Cargo.toml" "$EXTRACTED_CLUSTER/Cargo.toml" "$EXTRACTED_CLIENT/Cargo.toml"
+
+echo "=== 10. Building extracted knotrel-server against extracted client, cluster, core, runtime and storage ==="
 (
     cd "$EXTRACTED_SERVER"
-    cargo check --offline --locked
+    cargo build --offline --locked
     cargo test --offline --locked --no-run
 )
 
@@ -227,5 +248,50 @@ echo "=== 11. Building extracted knotrel-storage (no dependencies) ==="
     cargo check --offline --locked
     cargo test --offline --locked --no-run
 )
+
+echo "=== 12. Building extracted knotrel-client (no knotrel dependencies) ==="
+(
+    cd "$EXTRACTED_CLIENT"
+    cargo check --offline --locked
+    cargo build --offline --locked --examples
+)
+
+echo "=== 13. Running the client example from an application outside the workspace ==="
+# The application depends only on the extracted knotrel-client and on tokio,
+# as the crate's README tells users to; its main is the packaged example.
+APP_DIR="$TMP_DIR/client-app"
+mkdir -p "$APP_DIR/src" "$APP_DIR/.cargo"
+cp "$EXTRACTED_CLIENT/examples/connected.rs" "$APP_DIR/src/main.rs"
+cat << EOF > "$APP_DIR/Cargo.toml"
+[package]
+name = "client-app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+knotrel-client = "${VERSION}"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[workspace]
+EOF
+cat << EOF > "$APP_DIR/.cargo/config.toml"
+[patch.crates-io]
+knotrel-client = { path = "../knotrel-client-${VERSION}" }
+EOF
+(
+    cd "$APP_DIR"
+    cargo build --offline
+    APP_TREE="$(cargo tree --offline --prefix none --edges normal)"
+    if grep -E '^knotrel-(core|server|runtime|storage|cluster) ' <<< "$APP_TREE"; then
+        echo "ERROR: the application depends on a Knotrel crate other than knotrel-client." >&2
+        exit 1
+    fi
+)
+SERVER_BINARY="$EXTRACTED_SERVER/target/debug/knotrel-server"
+[[ -x "$SERVER_BINARY" ]] || SERVER_BINARY="$SERVER_BINARY.exe"
+APP_BINARY="$APP_DIR/target/debug/client-app"
+[[ -x "$APP_BINARY" ]] || APP_BINARY="$APP_BINARY.exe"
+python3 "$REPO_ROOT/scripts/run-client-example.py" "$SERVER_BINARY" -- "$APP_BINARY"
 
 echo "=== Source package verification succeeded! ==="

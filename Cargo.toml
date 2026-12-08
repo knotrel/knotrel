@@ -11,6 +11,7 @@ license = "Elastic-2.0"
 publish = true
 
 [workspace.dependencies]
+knotrel-client = { path = "crates/knotrel-client", version = "1.4.0" }
 knotrel-cluster = { path = "crates/knotrel-cluster", version = "1.4.0" }
 knotrel-core = { path = "crates/knotrel-core", version = "1.4.0" }
 knotrel-runtime = { path = "crates/knotrel-runtime", version = "1.4.0" }
