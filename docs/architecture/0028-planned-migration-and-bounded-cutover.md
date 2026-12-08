@@ -105,9 +105,13 @@ control plane, must never leave two owners or lose a confirmed write.
    holds the commit deletes its copy too, quarantined or not, after the
    same claim. When the record is gone, the source cannot tell a commit
    from any other change of owner, so its copy stays quarantined until the
-   operator removes it. A destination that cannot hold one more graph of
-   the tenant refuses the move before it starts, so the source never stops
-   its writes for a move that cannot complete.
+   operator removes it; so does it when the graph is deleted before the
+   claim. A destination that cannot hold one more graph of the tenant
+   refuses the move before it starts, so the source never stops its writes
+   for a move that cannot complete. Otherwise it reserves the graph's place
+   before the move starts and keeps it until the graph is installed or the
+   move ends without a commit, so no other graph of the tenant takes it
+   meanwhile.
 7. **What changes for a feeder.** Its next request to the old owner gets
    421. On the new owner it gets 409 `stale_instance_id`, because instance
    IDs belong to processes. It opens a session, resumes after

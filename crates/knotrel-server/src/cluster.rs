@@ -271,6 +271,9 @@ struct Inner {
     /// The creations this node is finishing as their owner, so each is
     /// finished once.
     creating: Mutex<std::collections::HashSet<Arc<str>>>,
+    /// The registry places reserved for graphs moving to this node, until
+    /// each is installed or its move ends without it ([`ClusterNode::reserve_move`]).
+    move_slots: Mutex<HashMap<knotrel_runtime::GraphId, knotrel_runtime::LoadingGraph<GraphState>>>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
     /// The data directory, whose catalog records the epochs and the
@@ -431,6 +434,7 @@ impl ClusterNode {
                 membership: tokio::sync::Mutex::new(()),
                 registration: Mutex::new((knotrel_cluster::Revision::ZERO, String::new())),
                 creating: Mutex::default(),
+                move_slots: Mutex::default(),
                 gates: Arc::default(),
                 persistence,
             }),
@@ -487,6 +491,55 @@ impl ClusterNode {
     /// This node's data directory: a node in cluster mode always has one.
     pub(crate) fn data_dir(&self) -> &Arc<crate::persistence::Persistence> {
         &self.inner.persistence
+    }
+
+    /// Reserves `graph`'s place in this node's registry for its move here,
+    /// under the tenant quota (`KNOTREL_TENANT_MAX_GRAPHS`): the graph shows
+    /// as loading and refuses work until installed. Does nothing when the
+    /// place is reserved already. The place stays reserved until the
+    /// installation takes it ([`Self::take_move_slot`]) or the move ends
+    /// without it ([`Self::release_move_slot`]), across attempts and
+    /// recovery rounds.
+    ///
+    /// # Errors
+    ///
+    /// The registry's refusal: the tenant holds its maximum number of
+    /// graphs here, or a graph with this identifier is registered.
+    pub(crate) fn reserve_move(
+        &self,
+        graph: &knotrel_runtime::CataloguedGraph,
+        limits: knotrel_runtime::AdmissionLimits,
+    ) -> Result<(), knotrel_runtime::CreateError> {
+        let mut slots = self.inner.move_slots.lock();
+        if slots.contains_key(&graph.id) {
+            return Ok(());
+        }
+        let loading = self.inner.runtime.register_catalogued(graph, limits)?;
+        slots.insert(graph.id.clone(), loading);
+        Ok(())
+    }
+
+    /// Takes the place reserved for the move of `id` here, to install the
+    /// graph in; [`Self::return_move_slot`] gives it back if that fails.
+    pub(crate) fn take_move_slot(
+        &self,
+        id: &knotrel_runtime::GraphId,
+    ) -> Option<knotrel_runtime::LoadingGraph<GraphState>> {
+        self.inner.move_slots.lock().remove(id)
+    }
+
+    /// Keeps `loading`, a place [`Self::take_move_slot`] took, reserved
+    /// again after a failed installation.
+    pub(crate) fn return_move_slot(&self, loading: knotrel_runtime::LoadingGraph<GraphState>) {
+        let id = loading.id().clone();
+        self.inner.move_slots.lock().insert(id, loading);
+    }
+
+    /// Gives up the place reserved for the move of `id` here, if any: the
+    /// move ended without the graph coming here.
+    pub(crate) fn release_move_slot(&self, id: &knotrel_runtime::GraphId) {
+        let released = self.inner.move_slots.lock().remove(id);
+        drop(released);
     }
 
     /// Whether this node may serve `graph` now: it holds the graph's claim

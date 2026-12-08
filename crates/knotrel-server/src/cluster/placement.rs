@@ -342,7 +342,17 @@ impl ClusterNode {
         bytes: u64,
     ) -> Result<Choice, ControlPlaneError> {
         let nodes = self.inner.link.plane.nodes().await?;
-        let tenant = self.tenant_graphs(tenant).await?;
+        let tenant = match self.tenant_graphs(tenant).await {
+            Ok(tenant) => tenant,
+            // Without spreading, the counts only bound each node's tenant
+            // room: placed without them, as before the tenant quota was
+            // counted, a graph a node cannot hold is refused by that node.
+            Err(error) if !matches!(self.inner.anti_affinity, crate::AntiAffinity::Tenant) => {
+                tracing::warn!(%error, "the tenant's graphs cannot be counted; placing without the tenant quota");
+                TenantGraphs::default()
+            }
+            Err(error) => return Err(error),
+        };
         // Draining nodes, this one included, take no new graph.
         let mut passed = full.to_vec();
         passed.extend(self.draining().await?);

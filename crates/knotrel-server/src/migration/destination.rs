@@ -30,14 +30,16 @@
 //! Before step 1 the graph's place in this node's registry is reserved
 //! ([`Move::reserve`]): a node that cannot hold one more graph of the
 //! tenant (`KNOTREL_TENANT_MAX_GRAPHS`) refuses the move before the source
-//! stops its writes, and the installation after the commit cannot fail on
-//! that count.
+//! stops its writes. The place stays reserved until the graph is installed
+//! in it, across failed attempts and recovery rounds, so the installation
+//! after the commit cannot fail on that count.
 //!
 //! Until step 4 any failure aborts the move: the source resumes its writes,
 //! and the copy is deleted. After the commit the move only goes forward:
 //! until the claim, this node answers 503 `graph_moving`. A failure after
-//! the commit keeps the copy; the move request is carried out again until
-//! the graph is claimed here ([`super::requests`]).
+//! the commit keeps the copy and the reserved place, and a task of its own
+//! takes the graph over until it is claimed here ([`take_over_committed`]),
+//! without holding up the other move requests.
 //!
 //! Before step 1 the move's intent file is written durably
 //! ([`intent_file`]); it is removed once the move ended. A restarted node
@@ -53,8 +55,6 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
-
-use parking_lot::Mutex;
 
 use knotrel_cluster::{
     ControlPlane, ControlPlaneError, CutoverPosition, DestinationMove, DestinationStatus, Epoch,
@@ -85,9 +85,15 @@ const SETTLE_EVERY: Duration = Duration::from_millis(100);
 /// [`SETTLE_EVERY`], about ten seconds beyond the source's answers.
 const SETTLE_ROUNDS: usize = 100;
 
-/// The longest pause between two attempts to install a committed copy:
-/// from [`SETTLE_EVERY`], each failure doubles the pause up to this.
-const INSTALL_RETRY_MAX: Duration = Duration::from_secs(30);
+/// The longest pause between two attempts to take over a committed move
+/// ([`take_over_committed`]): from [`SETTLE_EVERY`], each failed attempt
+/// doubles the pause up to this.
+const TAKE_OVER_MAX: Duration = Duration::from_secs(30);
+
+/// How many reads of the claim [`Move::claim`] waits for, every
+/// [`SETTLE_EVERY`], while the source still holds its claim: about ten
+/// seconds, then a later attempt claims.
+const CLAIM_ROUNDS: usize = 100;
 
 /// A completed move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,9 +171,6 @@ struct Move<'a> {
     root: &'a Path,
     /// How many reads a cutover or a commit waits for: [`SETTLE_ROUNDS`].
     rounds: usize,
-    /// The graph's reserved place in the registry ([`Self::reserve`]),
-    /// until the installation takes it.
-    reserved: Mutex<Option<LoadingGraph<GraphState>>>,
 }
 
 /// Moves graph `graph_id` from its owner to this node (see the
@@ -175,11 +178,13 @@ struct Move<'a> {
 ///
 /// # Errors
 ///
-/// [`MoveError`]: before the commit the move is aborted and the copy
-/// deleted (unless the outcome is [`MoveError::Unsettled`]). After it, a
-/// copy that cannot be installed is tried again, with a warning, until it
-/// is installed: only [`MoveError::Ended`] (the record went to another
-/// move) ends the move then.
+/// [`MoveError`]: before the commit the move is aborted, the copy deleted
+/// and the graph's reserved place given up (unless the outcome is
+/// [`MoveError::Unsettled`], which keeps both). After it, an error leaves
+/// the copy and the place for a later takeover ([`take_over_committed`]):
+/// [`MoveError::Install`] when the copy cannot be installed yet,
+/// [`MoveError::Unsettled`] when the source's claim stays, and
+/// [`MoveError::Ended`] when the record went to another move.
 pub(crate) async fn migrate(
     service: &Service,
     graphs: &Graphs,
@@ -212,13 +217,19 @@ pub(crate) async fn migrate(
         // cleanup of ADR 0031 removes it first.
         return Err(refused("this node keeps an earlier copy of the graph"));
     }
-    // Held until the installation, or dropped with the move if it ends
-    // without the commit.
+    // Held until the installation, across its attempts, or given up when
+    // the move ends without the commit.
     this.reserve()
         .map_err(|error| MoveError::Refused(format!("this node cannot take the graph: {error}")))?;
-    this.record_intent().map_err(|error| {
-        MoveError::Refused(format!("the move cannot be recorded here: {error}"))
-    })?;
+    let ended = |error: MoveError| {
+        if !matches!(error, MoveError::Unsettled) {
+            cluster.release_move_slot(&this.id);
+        }
+        error
+    };
+    this.record_intent()
+        .map_err(|error| MoveError::Refused(format!("the move cannot be recorded here: {error}")))
+        .map_err(ended)?;
     let plane = Arc::clone(cluster.plane());
     let begun = DestinationMove::begin(
         plane.as_ref(),
@@ -234,7 +245,7 @@ pub(crate) async fn migrate(
             if !matches!(error, ControlPlaneError::OutcomeUnknown(_)) {
                 this.forget_intent();
             }
-            return Err(error.into());
+            return Err(ended(error.into()));
         }
     };
     let request = TransferRequest {
@@ -248,9 +259,11 @@ pub(crate) async fn migrate(
         .await
     {
         Ok(position) => position,
-        Err(error) => return Err(this.give_up(&mut mv, error).await),
+        Err(error) => return Err(ended(this.give_up(&mut mv, error).await)),
     };
-    let epoch = this.take_over_retrying(&mut mv).await?;
+    let epoch = this.take_over(&mut mv).await.inspect_err(|error| {
+        tracing::warn!(graph = %this.id.as_str(), %error, "the committed move is not taken over yet; retrying");
+    })?;
     tracing::info!(graph = %this.id.as_str(), epoch = epoch.get(), position = position.get(), "graph moved here");
     Ok(Moved { epoch, position })
 }
@@ -261,9 +274,15 @@ pub(crate) async fn migrate(
 ///
 /// A move that did not commit is aborted ([`DestinationMove::recover`]),
 /// and its copy deleted; a committed move is installed from its copy,
-/// unless the local catalog has the graph already, then claimed. A move
-/// whose outcome cannot be read, or whose copy cannot be installed yet, is
-/// left for a later round.
+/// unless the local catalog has the graph already, then claimed. The
+/// graph's place in the registry is reserved first and kept across rounds
+/// ([`ClusterNode::reserve_move`]), so a creation here cannot take it. A
+/// move whose outcome cannot be read, or whose copy cannot be installed or
+/// claimed yet, is left for a later round. Also takes over, in the same
+/// way, a committed move of this process that is not taken over yet
+/// ([`take_over_committed`]).
+///
+/// [`ClusterNode::reserve_move`]: crate::cluster::ClusterNode::reserve_move
 pub(super) async fn recover(
     service: &Service,
     graphs: &Graphs,
@@ -288,23 +307,33 @@ pub(super) async fn recover(
     };
     // No move to this node is recorded: it ended.
     let Some(mut mv) = recovered else {
+        cluster.release_move_slot(&id);
         return discard(root, id.as_str()).await;
     };
     let this = entry.and_then(|entry| Move::of(service, graphs, cluster, id.clone(), &entry.value));
     match (mv.status(), this) {
-        (DestinationStatus::Committed, Some(this)) => match this.take_over(&mut mv).await {
-            Err(MoveError::Install(reason)) => {
-                tracing::warn!(graph = %id.as_str(), %reason, "the moved graph cannot be installed yet; retrying");
-                false
+        (DestinationStatus::Committed, Some(this)) => {
+            if !this.installed()
+                && let Err(error) = this.reserve()
+            {
+                tracing::warn!(graph = %id.as_str(), %error, "the moved graph has no place here yet; retrying");
+                return false;
             }
-            _ => true,
-        },
+            match this.take_over(&mut mv).await {
+                Ok(_) | Err(MoveError::Ended) => true,
+                Err(error) => {
+                    tracing::warn!(graph = %id.as_str(), %error, "the committed move is not taken over yet; retrying");
+                    false
+                }
+            }
+        }
         // Aborted, lost (the record is another move's: clearing it is
         // refused), or committed for a graph deleted meanwhile.
         (
             DestinationStatus::Aborted | DestinationStatus::Lost | DestinationStatus::Committed,
             _,
         ) => {
+            cluster.release_move_slot(&id);
             let cleared = mv.clear(plane.as_ref()).await;
             warn_failed(id.as_str(), "clearing the migration record", cleared);
             discard(root, id.as_str()).await
@@ -319,6 +348,38 @@ pub(super) async fn recover(
             _,
         ) => false,
     }
+}
+
+/// Takes over, in a task of its own, graph `id`, whose move to this node
+/// committed but is not taken over yet: the copy could not be installed,
+/// the source's claim stayed, or the commit's answer was lost. Tries
+/// [`recover`] again after each failure, from [`SETTLE_EVERY`] doubling up
+/// to [`TAKE_OVER_MAX`], and ends once the graph is claimed here, its
+/// record or catalog entry is gone, or the service is. Holds the service
+/// only during an attempt, so the move requests of other graphs go on.
+pub(crate) fn take_over_committed(
+    service: &Service,
+    config: &crate::ServerConfig,
+    id: knotrel_runtime::GraphId,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let (weak, config) = (service.downgrade(), config.clone());
+    handle.spawn(async move {
+        let mut pause = SETTLE_EVERY;
+        loop {
+            let Some(service) = weak.upgrade() else {
+                return;
+            };
+            if recover(&service, &Graphs::new(&config), id.clone()).await {
+                return;
+            }
+            drop(service);
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(TAKE_OVER_MAX);
+        }
+    });
 }
 
 impl<'a> Move<'a> {
@@ -348,7 +409,6 @@ impl<'a> Move<'a> {
             kind,
             root: data_dir.catalog().layout().root(),
             rounds: SETTLE_ROUNDS,
-            reserved: Mutex::new(None),
         })
     }
 }
@@ -405,25 +465,6 @@ impl Move<'_> {
         warn_failed(self.id.as_str(), "clearing the migration record", cleared);
         self.forget_intent();
         Ok(epoch)
-    }
-
-    /// [`Self::take_over`] after the commit, tried again while the copy
-    /// cannot be installed: each failure is logged, then waited for, from
-    /// [`SETTLE_EVERY`] doubling up to [`INSTALL_RETRY_MAX`]. The copy stays
-    /// meanwhile, and the source keeps its own until this node claims the
-    /// graph.
-    async fn take_over_retrying(&self, mv: &mut DestinationMove) -> Result<Epoch, MoveError> {
-        let mut pause = SETTLE_EVERY;
-        loop {
-            match self.take_over(mv).await {
-                Err(MoveError::Install(reason)) => {
-                    tracing::warn!(graph = %self.id.as_str(), %reason, "the moved graph cannot be installed yet; retrying");
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(INSTALL_RETRY_MAX);
-                }
-                taken => return taken,
-            }
-        }
     }
 
     /// The plane.
@@ -604,34 +645,29 @@ impl Move<'_> {
 
     /// Reserves the graph's place in this node's registry, where it shows
     /// as loading and refuses work until installed, under the tenant quota
-    /// (`KNOTREL_TENANT_MAX_GRAPHS`) of this node.
+    /// (`KNOTREL_TENANT_MAX_GRAPHS`) of this node; kept until installed or
+    /// given up ([`crate::cluster::ClusterNode::reserve_move`]).
     ///
     /// # Errors
     ///
     /// The registry's refusal: the tenant holds its maximum number of
     /// graphs here, or a graph with this identifier is registered.
     fn reserve(&self) -> Result<(), knotrel_runtime::CreateError> {
-        let loading = self
-            .service
-            .runtime()
-            .register_catalogued(&self.catalogued(), self.graphs.limits)?;
-        *self.reserved.lock() = Some(loading);
-        Ok(())
+        self.cluster
+            .reserve_move(&self.catalogued(), self.graphs.limits)
     }
 
     /// Step 5, first half: installs the published copy as a graph of this
     /// node, durable or `external/snapshot`, which does not serve it before
-    /// the claim, in the place [`Self::reserve`] took, or takes now.
+    /// the claim, in the place [`Self::reserve`] took, or takes now. A
+    /// failure keeps the place reserved for the next attempt.
     async fn install(&self) -> Result<(), MoveError> {
-        let reserved = self.reserved.lock().take();
-        let loading = match reserved {
-            Some(loading) => loading,
-            None => self
-                .service
-                .runtime()
-                .register_catalogued(&self.catalogued(), self.graphs.limits)
-                .map_err(|error| MoveError::Install(error.to_string()))?,
-        };
+        self.reserve()
+            .map_err(|error| MoveError::Install(error.to_string()))?;
+        let loading = self
+            .cluster
+            .take_move_slot(&self.id)
+            .expect("the place was reserved just now");
         let service = self.service.clone();
         let config = self.graphs.config.clone();
         let data_dir = Arc::clone(self.data_dir());
@@ -642,15 +678,26 @@ impl Move<'_> {
             install_blocking(&service, &config, &data_dir, &graph, loading, &copy, kind)
         })
         .await;
-        installed
-            .unwrap_or(Err("the installation stopped".into()))
-            .map_err(|error| MoveError::Install(error.to_string()))
+        match installed {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err((loading, error))) => {
+                self.cluster.return_move_slot(loading);
+                Err(MoveError::Install(error.to_string()))
+            }
+            Err(_) => Err(MoveError::Install("the installation stopped".to_owned())),
+        }
     }
 
     /// Step 5, second half: claims epoch e + 1 once the source released its
-    /// claim.
+    /// claim, waiting for that at most [`CLAIM_ROUNDS`] reads.
+    ///
+    /// # Errors
+    ///
+    /// [`MoveError::Ended`] when the record went to another move;
+    /// [`MoveError::Unsettled`] while the source still holds its claim, or
+    /// the control plane fails, after the last read: a later attempt claims.
     async fn claim(&self, mv: &mut DestinationMove) -> Result<Epoch, MoveError> {
-        loop {
+        for _ in 0..CLAIM_ROUNDS {
             let taken = self.cluster.take_over(&self.tenant, mv).await;
             if let Ok(Some(epoch)) = taken {
                 return Ok(epoch);
@@ -662,6 +709,7 @@ impl Move<'_> {
             warn_failed(self.id.as_str(), "claiming the moved graph", taken);
             tokio::time::sleep(SETTLE_EVERY).await;
         }
+        Err(MoveError::Unsettled)
     }
 }
 
@@ -715,7 +763,8 @@ async fn discard(root: &Path, id: &str) -> bool {
 ///
 /// # Errors
 ///
-/// The reason; nothing is published then.
+/// The reason, with the place `loading` to keep for the next attempt;
+/// nothing is published then.
 fn install_blocking(
     service: &Service,
     config: &crate::ServerConfig,
@@ -724,7 +773,43 @@ fn install_blocking(
     loading: LoadingGraph<GraphState>,
     copy: &Path,
     kind: Kind,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<(), (LoadingGraph<GraphState>, BoxError)> {
+    let state = match open_installed(config, data_dir, graph, copy, kind) {
+        Ok(state) => state,
+        Err(error) => return Err((loading, error)),
+    };
+    loading
+        .finish(state)
+        .expect("a catalogued graph is deleted only under the catalog transaction");
+    if graph.residency == Residency::Bounded
+        && let Some(loader) = &service.loader
+    {
+        loader.track(graph.clone());
+    }
+    // Recovery deletes a copy left behind.
+    let deleted = delete_migration_copy(copy);
+    warn_failed(graph.id.as_str(), "deleting the installed copy", deleted);
+    Ok(())
+}
+
+/// An installation's error.
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// The first part of [`install_blocking`]: verifies the copy in `copy`,
+/// links its files into graph `graph`'s directories, opens the graph's
+/// state from them and publishes the graph in the local catalog of
+/// `data_dir`. Blocking.
+///
+/// # Errors
+///
+/// The reason; nothing is published then.
+fn open_installed(
+    config: &crate::ServerConfig,
+    data_dir: &crate::persistence::Persistence,
+    graph: &CataloguedGraph,
+    copy: &Path,
+    kind: Kind,
+) -> Result<GraphState, BoxError> {
     let settings = crate::persistence::settings(config, graph)?;
     match kind {
         Kind::Log => drop(verify_migration_copy(
@@ -756,18 +841,7 @@ fn install_blocking(
         .catalog()
         .transaction()
         .publish_creation(graph, None, |_| Ok(()))?;
-    loading
-        .finish(state)
-        .expect("a catalogued graph is deleted only under the catalog transaction");
-    if graph.residency == Residency::Bounded
-        && let Some(loader) = &service.loader
-    {
-        loader.track(graph.clone());
-    }
-    // Recovery deletes a copy left behind.
-    let deleted = delete_migration_copy(copy);
-    warn_failed(graph.id.as_str(), "deleting the installed copy", deleted);
-    Ok(())
+    Ok(state)
 }
 
 /// Checks that `copy` is the published image copy of graph `graph_id`

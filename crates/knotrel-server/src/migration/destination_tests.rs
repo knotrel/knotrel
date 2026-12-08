@@ -349,7 +349,6 @@ pub(super) async fn prepared<'a>(
         record,
         root,
         rounds: 2,
-        reserved: parking_lot::Mutex::new(None),
     }
 }
 
@@ -523,46 +522,111 @@ async fn the_destination_claims_once_the_source_released() {
     }
 }
 
-#[cfg(unix)]
+/// Makes the installation of `id` on `node` fail until the returned file
+/// is removed: a file stands where the graph's directory goes.
+pub(super) fn block_install(node: &Node, id: &str) -> std::path::PathBuf {
+    let blocker = root(node).join("graphs").join(id);
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, b"not a graph directory").unwrap();
+    blocker
+}
+
+/// A node that holds at most one graph of each tenant.
+fn one_graph_per_tenant() -> Build {
+    Build {
+        server: Some(Box::new(|config: crate::ServerConfig| {
+            config.with_tenant_quotas(1, 64, 4).unwrap()
+        })),
+        ..Build::default()
+    }
+}
+
 #[tokio::test]
 async fn a_copy_not_installed_after_the_commit_is_tried_again_and_the_source_keeps_its_own() {
-    use std::os::unix::fs::PermissionsExt;
     let plane = MemoryControlPlane::new();
     let n0 = listening(&plane, "n0").await;
     let n1 = node(&plane, "n1").await;
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;
-    // n1 cannot create the graph's directories: its installation fails
-    // after the commit.
-    let graphs_dir = root(&n1).join("graphs");
-    std::fs::create_dir_all(&graphs_dir).unwrap();
-    let mode = std::fs::metadata(&graphs_dir).unwrap().permissions();
-    std::fs::set_permissions(&graphs_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let blocker = block_install(&n1, &id);
     let source = n0.service.cluster().unwrap();
     let kept = || source.data_dir().catalog().snapshot().graph(&id).is_some();
-    let destination = graphs(&n1);
-    let moving = migrate(&n1.service, &destination, &id);
-    let checking = async {
-        // The move committed and the source released its claim, but n1
-        // has not claimed the graph: both copies stay.
-        eventually(async || {
-            let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
-            let released = n0.client.claim_of(graph(&id)).await.unwrap().is_none();
-            entry.owner.as_str() == "n1" && released
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(kept());
-        assert!(copy_dir(&root(&n1), &id).exists());
-        assert!(n1.client.claim_of(graph(&id)).await.unwrap().is_none());
-        std::fs::set_permissions(&graphs_dir, mode).unwrap();
-    };
-    let (moved, ()) = tokio::join!(moving, checking);
+    // The move commits, but the copy cannot be installed: the move is left
+    // to the takeover in the background.
+    let moved = migrate(&n1.service, &graphs(&n1), &id).await;
+    assert!(matches!(moved, Err(MoveError::Install(_))), "{moved:?}");
+    take_over_committed(
+        &n1.service,
+        &n1.config,
+        crate::graphs::graph_id(&id).unwrap(),
+    );
+    // The move committed and the source released its claim, but n1 has
+    // not claimed the graph: both copies stay.
+    eventually(async || n0.client.claim_of(graph(&id)).await.unwrap().is_none()).await;
+    let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+    assert_eq!(entry.owner.as_str(), "n1");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(kept());
+    assert!(copy_dir(&root(&n1), &id).exists());
+    assert!(n1.client.claim_of(graph(&id)).await.unwrap().is_none());
     // Tried again, the installation succeeds: n1 claims and serves the
     // graph, and only then does the source delete its copy.
-    assert_eq!(moved.unwrap().epoch, Epoch::new(2));
+    std::fs::remove_file(&blocker).unwrap();
+    eventually(async || {
+        let claim = n1.client.claim_of(graph(&id)).await.unwrap();
+        claim.is_some_and(|claim| claim.value.epoch == Epoch::new(2))
+    })
+    .await;
     link(&n1, &id, 10).await;
     eventually(async || !kept()).await;
+}
+
+#[tokio::test]
+async fn a_committed_move_keeps_its_place_under_the_tenant_quota_until_it_is_installed() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node_built(&plane, "n1", one_graph_per_tenant()).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let blocker = block_install(&n1, &id);
+    let moved = migrate(&n1.service, &graphs(&n1), &id).await;
+    assert!(matches!(moved, Err(MoveError::Install(_))), "{moved:?}");
+    // The installation failed after the commit, but the tenant's one place
+    // on n1 stays the moved graph's: another graph of the tenant cannot
+    // take it (before, the place ended with the failed attempt, and the
+    // next installation failed on the quota).
+    let other = CataloguedGraph::new(
+        n1.service.cluster().unwrap().data_dir().catalog().layout(),
+        crate::graphs::graph_id("g_01234567-89ab-4def-8123-456789abcdef").unwrap(),
+        knotrel_runtime::TenantId::local_default(),
+        GraphKind::new(Authority::Knotrel, Persistence::Wal).unwrap(),
+        Residency::Resident,
+        knotrel_runtime::GraphRecord::new(0)
+            .with_engine("compact-bfs")
+            .unwrap(),
+    )
+    .unwrap();
+    let refused = n1
+        .service
+        .runtime()
+        .register_catalogued(&other, graphs(&n1).limits);
+    assert!(
+        matches!(refused, Err(knotrel_runtime::CreateError::TenantQuota)),
+        "the moved graph's place was taken"
+    );
+    // The next attempt installs the graph in its place.
+    std::fs::remove_file(&blocker).unwrap();
+    take_over_committed(
+        &n1.service,
+        &n1.config,
+        crate::graphs::graph_id(&id).unwrap(),
+    );
+    eventually(async || {
+        let claim = n1.client.claim_of(graph(&id)).await.unwrap();
+        claim.is_some_and(|claim| claim.value.owner.as_str() == "n1")
+    })
+    .await;
+    link(&n1, &id, 10).await;
 }
 
 #[test]

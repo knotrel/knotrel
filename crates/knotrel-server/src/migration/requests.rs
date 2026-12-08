@@ -13,8 +13,10 @@
 //! request so, before the source stops its writes.
 //!
 //! After the commit a move only goes forward: a copy that cannot be
-//! installed yet is tried again, with a warning, and a commit whose answer
-//! was lost is taken over here, until this node claims the graph.
+//! installed yet, or a source claim that stays, is left to a task of its
+//! own that takes the graph over, with a warning per failed attempt, until
+//! this node claims it; a commit whose answer was lost is resolved the same
+//! way. Such a move never holds up the other requests.
 //!
 //! A move that is under way (an open migration record, after a restart
 //! too) is left to finish: its own recovery settles it, and the next round
@@ -36,13 +38,6 @@ use crate::service::Service;
 
 /// The pause between two reads of the requests naming this node.
 const REQUESTS_EVERY: Duration = Duration::from_secs(1);
-
-/// The first pause before taking over again a committed move that is not
-/// taken over yet ([`take_over_committed`]).
-const TAKE_OVER_EVERY: Duration = Duration::from_millis(100);
-
-/// The longest such pause.
-const TAKE_OVER_MAX: Duration = Duration::from_secs(30);
 
 /// Starts carrying out the move requests naming this node, in cluster mode
 /// with background tasks.
@@ -116,21 +111,31 @@ async fn carry_out(
     let Err(error) = migrate(service, graphs, graph.as_str()).await else {
         return finish(cluster, &request).await;
     };
-    // An unsettled move is left for its reconciliation, and a committed one
-    // only goes forward: the next round sees how either ended. Any other
-    // failure left the graph with its owner.
+    failed(service, graphs, &request, error).await;
+}
+
+/// Settles the request of a move that failed with `error`. A committed move
+/// only goes forward, and one whose outcome is unknown is resolved: both
+/// are left to a task of their own ([`settle_later`]), which takes the
+/// graph over, or ends the move, without holding up this node's other
+/// requests; the next round finds the graph here or the record closed. Any
+/// other failure left the graph with its owner: the request fails with the
+/// reason.
+pub(super) async fn failed(
+    service: &Service,
+    graphs: &Graphs,
+    request: &Versioned<MoveRequest>,
+    error: MoveError,
+) {
+    let cluster = service
+        .cluster()
+        .expect("move requests exist in cluster mode");
+    let graph = request.value.graph.clone();
     let here = cluster.entry(graph.clone()).await;
     let committed = matches!(&here, Ok(Some(entry)) if cluster.owns_entry(&entry.value));
-    if committed {
-        if matches!(error, MoveError::Unsettled) {
-            // The commit's answer was lost: the move goes on here.
-            return take_over_committed(service, graphs, graph.as_str()).await;
-        }
-        tracing::warn!(%error, graph_id = graph.as_str(), "a committed move did not finish here");
-        return;
-    }
-    if matches!(error, MoveError::Unsettled) {
-        return;
+    if committed || here.is_err() || matches!(error, MoveError::Unsettled) {
+        tracing::warn!(%error, graph_id = graph.as_str(), "a move is not settled yet; it is settled in the background");
+        return settle_later(service, graphs, graph.as_str());
     }
     tracing::warn!(%error, graph_id = graph.as_str(), "a requested move failed");
     let failed = cluster
@@ -140,18 +145,12 @@ async fn carry_out(
     logged(failed, "a failed move request was not marked");
 }
 
-/// Takes over graph `graph_id`, whose move to this node committed although
-/// the commit's answer was lost ([`super::destination::recover`]), trying
-/// again after each failure, from [`TAKE_OVER_EVERY`] doubling up to
-/// [`TAKE_OVER_MAX`].
-async fn take_over_committed(service: &Service, graphs: &Graphs, graph_id: &str) {
-    let Some(id) = crate::graphs::graph_id(graph_id) else {
-        return;
-    };
-    let mut pause = TAKE_OVER_EVERY;
-    while !super::destination::recover(service, graphs, id.clone()).await {
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(TAKE_OVER_MAX);
+/// Resolves, in a task of its own, the move of graph `graph_id` to this
+/// node as a restarted node does ([`super::destination::take_over_committed`]):
+/// takes the graph over if the move committed, else ends the move.
+fn settle_later(service: &Service, graphs: &Graphs, graph_id: &str) {
+    if let Some(id) = crate::graphs::graph_id(graph_id) {
+        super::destination::take_over_committed(service, &graphs.config, id);
     }
 }
 

@@ -13,7 +13,8 @@ use serde_json::json;
 use super::*;
 use crate::cluster::placement::Capacity;
 use crate::migration::test_support::{
-    Build, Node, begin, create, keep_lease, link, listening, node, node_built, post_json,
+    Build, Node, begin, create, eventually, keep_lease, link, listening, node, node_built,
+    post_json,
 };
 use crate::scripted_plane::ScriptedPlane;
 
@@ -41,6 +42,23 @@ async fn state(node: &Node, id: &str) -> Option<MoveRequestState> {
 async fn owner(node: &Node, id: &str) -> String {
     let entry = node.client.graph(graph(id)).await.unwrap().unwrap();
     entry.value.owner.as_str().to_owned()
+}
+
+/// The data directory's root of `node`.
+fn root(node: &Node) -> std::path::PathBuf {
+    node.config
+        .persistence()
+        .unwrap()
+        .catalog()
+        .layout()
+        .root()
+        .to_owned()
+}
+
+/// Whether n1 holds the claim of `id`.
+async fn claimed_by_n1(node: &Node, id: &str) -> bool {
+    let claim = node.client.claim_of(graph(id)).await.unwrap();
+    claim.is_some_and(|claim| claim.value.owner.as_str() == "n1")
 }
 
 async fn reserved(node: &Node, on: &str) -> usize {
@@ -219,6 +237,53 @@ async fn the_destination_carries_requests_out_on_its_own() {
     assert_eq!(owner(&n0, &id).await, "n1");
     // The task ends once the service is gone.
     assert!(!tick(None, &graphs(&n1)).await);
+}
+
+#[tokio::test]
+async fn a_move_whose_outcome_is_unknown_is_settled_in_the_background_not_failed() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    request(&n0, &id, "n1").await;
+    // A move of the graph to n1 is recorded, and its outcome is unknown.
+    let _recorded = begin(&n1, &id).await;
+    let pending = n1.client.move_request(graph(&id)).await.unwrap().unwrap();
+    failed(&n1.service, &graphs(&n1), &pending, MoveError::Unsettled).await;
+    // The request is not failed: the move is settled in a task of its own,
+    // which ends the uncommitted move; the graph stays with its owner.
+    assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
+    eventually(async || n0.client.migration(graph(&id)).await.unwrap().is_none()).await;
+    assert_eq!(owner(&n0, &id).await, "n0");
+    // The next round carries the request out.
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(owner(&n0, &id).await, "n1");
+    link(&n1, &id, 10).await;
+}
+
+#[tokio::test]
+async fn a_takeover_that_cannot_finish_does_not_hold_up_other_requests() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, stuck) = pair(&plane).await;
+    let other = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &other, 0).await;
+    // The stuck graph cannot be installed on n1 after its commit.
+    let blocker = root(&n1).join("graphs").join(&stuck);
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, b"not a graph directory").unwrap();
+    request(&n0, &stuck, "n1").await;
+    request(&n0, &other, "n1").await;
+    // One round carries both requests out, without waiting for the stuck
+    // takeover.
+    tokio::time::timeout(Duration::from_secs(20), round(&n1.service, &graphs(&n1)))
+        .await
+        .expect("the round waited for the stuck takeover");
+    assert_eq!(owner(&n0, &other).await, "n1");
+    link(&n1, &other, 10).await;
+    assert_eq!(owner(&n0, &stuck).await, "n1");
+    assert!(!claimed_by_n1(&n1, &stuck).await);
+    // Once the installation can succeed, the takeover finishes by itself.
+    std::fs::remove_file(&blocker).unwrap();
+    eventually(async || claimed_by_n1(&n1, &stuck).await).await;
+    link(&n1, &stuck, 10).await;
 }
 
 #[test]

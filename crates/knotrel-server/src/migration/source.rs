@@ -464,8 +464,14 @@ impl Cutover {
                 let Some(alive) = service.upgrade() else {
                     return;
                 };
-                if claimed_since(&alive, &graph, epoch).await {
-                    return crate::graphs::remove_handed_over(&alive, tenant, local).await;
+                match claimed_since(&alive, &graph, epoch).await {
+                    Some(true) => {
+                        return crate::graphs::remove_handed_over(&alive, tenant, local).await;
+                    }
+                    // Gone from the catalog: the copy stays quarantined,
+                    // and nothing is left to wait for.
+                    None => return,
+                    Some(false) => {}
                 }
                 drop(alive);
                 tokio::time::sleep(pause).await;
@@ -555,15 +561,23 @@ impl Cutover {
 
 /// Whether graph `graph`, handed over at epoch `epoch`, was claimed since
 /// at a newer epoch, which the new owner does only once it installed its
-/// copy. `false` while the catalog cannot be read, and for a missing entry,
-/// which never deletes anything (ADR 0026 decision 5): the copy then stays
-/// quarantined until the operator removes it.
-async fn claimed_since(service: &Service, graph: &knotrel_cluster::GraphId, epoch: Epoch) -> bool {
+/// copy: `Some(false)` while not, or while the catalog cannot be read, and
+/// `None` once the entry is gone. A missing entry never deletes anything
+/// (ADR 0026 decision 5): the copy then stays quarantined until the
+/// operator removes it.
+async fn claimed_since(
+    service: &Service,
+    graph: &knotrel_cluster::GraphId,
+    epoch: Epoch,
+) -> Option<bool> {
     let Some(cluster) = service.cluster() else {
-        return false;
+        return Some(false);
     };
-    let entry = cluster.entry(graph.clone()).await;
-    matches!(entry, Ok(Some(entry)) if entry.value.epoch > epoch)
+    match cluster.entry(graph.clone()).await {
+        Ok(Some(entry)) => Some(entry.value.epoch > epoch),
+        Ok(None) => None,
+        Err(_) => Some(false),
+    }
 }
 
 #[cfg(test)]
