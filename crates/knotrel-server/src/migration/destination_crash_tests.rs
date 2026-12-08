@@ -407,6 +407,10 @@ async fn a_copy_quarantined_at_the_handover_is_deleted_after_a_crash() {
     let id = create(n0.node(), json!({"mode": "durable"})).await;
     link(n0.node(), &id, 0).await;
     let mut move_ = cut_over(&n1, &graphs, &id, &dest_root).await;
+    // The source must not learn the commit before it crashes, or it could
+    // release its claim and delete its copy first. The restarted process
+    // connects again.
+    n0.node().client.set_reachable(false);
     publish_and_commit(&mut move_).await.unwrap();
     // The source quarantined its copy at the handover, then crashed before
     // deleting it: the restarted node does not load the copy.
