@@ -390,7 +390,7 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | `KNOTREL_DATA_DIR` | unset | Experimental (new in 1.4): data directory for [persisted](docs/http-api.md#persisted-graphs-experimental-new-in-14) and [durable](docs/http-api.md#durable-graphs-experimental-new-in-14) graphs; `KNOTREL_MODE=durable` makes the default graph durable |
 | `KNOTREL_BACKUP_DIR` | unset | Experimental (new in 1.4): backup directory, outside the data directory ([backup and restore](docs/http-api.md#backup-and-restore-experimental-new-in-14)) |
 | `KNOTREL_STORAGE_FORMAT_UPGRADE` | `false` | Experimental (new in 1.5, unreleased): `true` allows rewriting a data directory into a newer storage format; without it, a directory that needs one refuses to start. Back up first: the previous release cannot open an upgraded directory ([storage format versions](docs/compatibility.md#71-storage-format-versions)) |
-| `KNOTREL_CLUSTER` | `false` | Experimental (new in 1.5, unreleased, under development): `true` turns cluster mode on, with the `KNOTREL_CLUSTER_*` settings for this node's identity, advertised URL, internal listener and etcd control plane; it requires `KNOTREL_DATA_DIR` and `KNOTREL_STORAGE_FORMAT_UPGRADE=true` ([cluster mode](docs/http-api.md#cluster-mode-experimental-new-in-15)) |
+| `KNOTREL_CLUSTER` | `false` | Experimental (new in 1.5, unreleased): `true` turns cluster mode on, with the `KNOTREL_CLUSTER_*` settings for this node's identity, advertised URL, internal listener and etcd control plane; it requires `KNOTREL_DATA_DIR` and `KNOTREL_STORAGE_FORMAT_UPGRADE=true` ([cluster mode](docs/http-api.md#cluster-mode-experimental-new-in-15)) |
 | `KNOTREL_MEMORY_BUDGET` | unset | Experimental (new in 1.4): global budget of accounted bytes, not an RSS limit; unset turns memory accounting off ([memory budgets and residency](docs/http-api.md#memory-budgets-and-residency-experimental-new-in-14)) |
 | `KNOTREL_RATE_LIMIT` | `off` | Experimental (new in 1.4): requests per authenticated identity, `<n>/s` or `<n>/min`; requires `KNOTREL_AUTH=gateway-identity` ([rate limits](docs/http-api.md#rate-limits)); see also `KNOTREL_AUDIT` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | `4` | Source-managed mode: admission permits reserved for feeder events, barriers and gaps, which queries never use (since v0.9.0) |
@@ -465,14 +465,19 @@ metrics. See [the console documentation](docs/console.md).
 - [Contributing](CONTRIBUTING.md): quality and documentation requirements.
 - [knotrel-benchmarks](https://github.com/knotrel/knotrel-benchmarks): workloads, methodology and reports. Keep its clone beside this repository to run it locally.
 
-Authentication, persistence, multiple graph namespaces and distributed execution
-are not implemented.
+Authentication by a trusted gateway, several graphs per process, persistence
+and cluster mode are opt-in and experimental ([stability](docs/stability.md)).
+A graph is never split across processes: cluster mode places whole graphs on
+nodes.
 
 ## Development and quality gates
 
 | Crate | Responsibility |
 | --- | --- |
 | `knotrel-core` | Synchronous graph operations and exact connectivity |
+| `knotrel-storage` | Durable storage: snapshots, write-ahead log, checkpoints, catalog and backups (experimental) |
+| `knotrel-cluster` | Control plane of cluster mode on etcd (experimental) |
+| `knotrel-runtime` | Graph runtime between the engines and the HTTP layer (experimental) |
 | `knotrel-server` | Axum HTTP API, validation and bounded blocking graph work |
 | `knotrel-client` | Asynchronous Rust client of the HTTP API, with owner routing for cluster mode (experimental) |
 
