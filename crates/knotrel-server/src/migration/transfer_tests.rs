@@ -574,3 +574,31 @@ fn errors_explain_themselves() {
     assert!(!same_secret("abc", "abd"));
     assert!(!same_secret("abc", "ab"));
 }
+
+#[tokio::test]
+async fn closing_an_export_by_its_handle_spares_a_newer_one() {
+    let source = Source::new(true);
+    source.append(2, 8);
+    let plane = Plane::new().await;
+    let exports = Exports::default();
+    let open = || {
+        exports.open(
+            &plane.cp,
+            plane.request.clone(),
+            GRAPH,
+            Arc::clone(&source.log),
+            Arc::clone(&source.checkpoints),
+        )
+    };
+    let (_, first) = open().await.unwrap();
+    // A newer export of the graph replaces the first and tells its task.
+    let (_, second) = open().await.unwrap();
+    first.dropped().await;
+    exports.close_export(&first);
+    assert!(exports.is_open(&plane.request));
+    // Its own handle closes it; a second close changes nothing.
+    exports.close_export(&second);
+    assert!(!exports.is_open(&plane.request));
+    exports.close_export(&second);
+    assert!(!exports.close(&plane.request.graph));
+}
