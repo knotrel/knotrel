@@ -8,7 +8,15 @@
 //! graph here ([`super::destination::migrate`]), advertises its new
 //! capacity, then removes the request, which ends its reservation. A move
 //! that fails marks the request failed with the reason, which also ends the
-//! reservation; the graph stays with its owner.
+//! reservation; the graph stays with its owner. A node that cannot hold
+//! one more graph of the tenant (`KNOTREL_TENANT_MAX_GRAPHS`) fails the
+//! request so, before the source stops its writes.
+//!
+//! After the commit a move only goes forward: a copy that cannot be
+//! installed yet, or a source claim that stays, is left to a task of its
+//! own that takes the graph over, with a warning per failed attempt, until
+//! this node claims it; a commit whose answer was lost is resolved the same
+//! way. Such a move never holds up the other requests.
 //!
 //! A move that is under way (an open migration record, after a restart
 //! too) is left to finish: its own recovery settles it, and the next round
@@ -103,21 +111,51 @@ async fn carry_out(
     let Err(error) = migrate(service, graphs, graph.as_str()).await else {
         return finish(cluster, &request).await;
     };
-    // An unsettled move is left for its reconciliation, and a committed one
-    // only goes forward: the next round sees how either ended. Any other
-    // failure left the graph with its owner.
+    failed(service, graphs, &request, error).await;
+}
+
+/// Settles the request of a move that failed with `error`. A committed move
+/// only goes forward, and one whose outcome is unknown is resolved: both
+/// are left to a task of their own ([`settle_later`]), which takes the
+/// graph over, or ends the move, without holding up this node's other
+/// requests; the next round finds the graph here or the record closed. Any
+/// other failure left the graph with its owner: the request fails with the
+/// reason.
+pub(super) async fn failed(
+    service: &Service,
+    graphs: &Graphs,
+    request: &Versioned<MoveRequest>,
+    error: MoveError,
+) {
+    let cluster = service
+        .cluster()
+        .expect("move requests exist in cluster mode");
+    let graph = request.value.graph.clone();
     let here = cluster.entry(graph.clone()).await;
     let committed = matches!(&here, Ok(Some(entry)) if cluster.owns_entry(&entry.value));
-    let failure = (!committed)
-        .then_some(error)
-        .filter(|error| !matches!(error, MoveError::Unsettled));
-    let Some(error) = failure else { return };
+    if committed || here.is_err() || matches!(error, MoveError::Unsettled) {
+        tracing::warn!(%error, graph_id = graph.as_str(), "a move is not settled yet; it is settled in the background");
+        return settle_later(service, graphs, graph.as_str());
+    }
     tracing::warn!(%error, graph_id = graph.as_str(), "a requested move failed");
     let failed = cluster
         .plane()
         .fail_move(graph, request.revision, reason(&error))
         .await;
     logged(failed, "a failed move request was not marked");
+}
+
+/// Resolves, in a task of its own, the move of graph `graph_id` to this
+/// node as a restarted node does ([`super::destination::take_over_committed`]):
+/// takes the graph over if the move committed, else ends the move.
+fn settle_later(service: &Service, graphs: &Graphs, graph_id: &str) {
+    let id = knotrel_runtime::GraphId::parse(graph_id);
+    let id = id.expect("cluster graph identifiers are local ones");
+    drop(super::destination::take_over_committed(
+        service,
+        &graphs.config,
+        id,
+    ));
 }
 
 /// Ends a request whose graph is here: advertises this node's new

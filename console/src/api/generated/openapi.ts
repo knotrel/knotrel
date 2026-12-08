@@ -1820,6 +1820,8 @@ export interface components {
       kept_copies: number;
       /** @description The node's `KNOTREL_MAX_GRAPHS`. */
       max_graphs: number;
+      /** @description The node's `KNOTREL_TENANT_MAX_GRAPHS`: a new or moved graph goes to the node only while its tenant has fewer graphs there. `null` when the node does not advertise it, and then not counted. */
+      tenant_max_graphs: number | null;
       /** @description The node's `KNOTREL_MEMORY_BUDGET` in bytes, or `null` without one. */
       memory_budget: number | null;
       /** @description Accounted bytes, reservations included, rounded up to a mebibyte; 0 without a memory budget. */
@@ -6406,6 +6408,7 @@ export interface operations {
            *             "graphs": 3,
            *             "kept_copies": 0,
            *             "max_graphs": 16,
+           *             "tenant_max_graphs": 16,
            *             "memory_budget": null,
            *             "memory_used": 0
            *           },

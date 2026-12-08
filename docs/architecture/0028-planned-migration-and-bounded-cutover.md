@@ -6,7 +6,10 @@ The same decision defines when the bound starts, what clients observe, and
 that the expiry alone never assigns the graph to another node. Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161). Amended on 2026-12-08
 (decision 6): after a commit the source deletes its copy instead of keeping
-it for the operator.
+it for the operator. Amended again on 2026-12-08 (decision 6): the source
+deletes its copy only once the destination claimed the graph, and a
+destination that cannot hold the graph refuses the move before the
+cutover.
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (movable graphs),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (fencing),
@@ -94,12 +97,21 @@ control plane, must never leave two owners or lose a confirmed write.
    P, and beyond it after the abort. After the commit, the destination is the owner and recovers
    from its own log. The source's copy is quarantined
    ([ADR 0026](0026-ownership-epochs-and-fencing.md) decision 5) as soon as
-   it learns the commit, so it is never served again, and deleted once its
-   claim is released: the committed record names it as the source that
-   handed the graph over. A source that restarts while that record still
-   holds the commit deletes its copy too, quarantined or not. When the
-   record is gone, the source cannot tell a commit from any other change of
-   owner, so its copy stays quarantined until the operator removes it.
+   it learns the commit, so it is never served again. It is deleted once
+   the destination claimed the graph at e + 1, which the destination does
+   only after it installed its own copy: until then the source's copy is
+   the safety net, and a destination that cannot install yet keeps its own
+   copy and tries again. A source that restarts while the record still
+   holds the commit deletes its copy too, quarantined or not, after the
+   same claim. When the record is gone, the source cannot tell a commit
+   from any other change of owner, so its copy stays quarantined until the
+   operator removes it; so does it when the graph is deleted before the
+   claim. A destination that cannot hold one more graph of the tenant
+   refuses the move before it starts, so the source never stops its writes
+   for a move that cannot complete. Otherwise it reserves the graph's place
+   before the move starts and keeps it until the graph is installed or the
+   move ends without a commit, so no other graph of the tenant takes it
+   meanwhile.
 7. **What changes for a feeder.** Its next request to the old owner gets
    421. On the new owner it gets 409 `stale_instance_id`, because instance
    IDs belong to processes. It opens a session, resumes after

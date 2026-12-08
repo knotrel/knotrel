@@ -23,8 +23,10 @@
 //! after an abort (or a move that never recorded P) the gate opens and
 //! writes resume under the same epoch; after the commit the node stops
 //! serving the graph, reads included, quarantines its copy, releases its
-//! claim and then deletes the copy: the commit recorded in the catalog hands
-//! the graph over, so the copy is no longer this node's to keep. Losing the
+//! claim, and deletes the copy once the new owner claimed the graph: the
+//! commit recorded in the catalog hands the graph over, and the new owner
+//! claims it only once it installed its own copy, so this one is no longer
+//! needed. Until that claim the copy stays quarantined. Losing the
 //! control plane is neither: writes stay suspended until a read settles the
 //! move.
 //!
@@ -72,6 +74,11 @@ const UNSETTLED_RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// How often the follow task reads the migration record.
 const FOLLOW_EVERY: Duration = Duration::from_millis(200);
+
+/// The longest pause between two reads of a handed-over graph's catalog
+/// entry while its new owner has not claimed it: from [`FOLLOW_EVERY`],
+/// each read doubles the pause up to this.
+const CLAIMED_EVERY_MAX: Duration = Duration::from_secs(2);
 
 /// The write gates of the graphs this node serves, keyed by graph
 /// identifier. A graph has an entry only while it has writes in flight or
@@ -439,16 +446,34 @@ pub(super) fn warn_failed<T, E: std::fmt::Display>(graph: &str, step: &str, resu
 
 impl Cutover {
     /// Deletes, in the background, the copy this node handed over by the
-    /// committed move, while the service is alive.
+    /// committed move, once the new owner claimed the graph, while the
+    /// service is alive. Until then the copy stays quarantined: the new
+    /// owner claims only once it installed its own, so a destination that
+    /// cannot install it leaves this copy in place.
     fn remove_copy(&self) {
-        let Some(service) = self.service.upgrade() else {
-            return;
-        };
         let local = knotrel_runtime::GraphId::parse(self.graph.as_str());
         let local = local.expect("cluster graph identifiers are local ones");
-        let tenant = self.tenant.clone();
+        let (service, tenant) = (self.service.clone(), self.tenant.clone());
+        let (graph, epoch) = (self.graph.clone(), self.epoch);
         tokio::spawn(async move {
-            crate::graphs::remove_handed_over(&service, tenant, local).await;
+            let mut pause = FOLLOW_EVERY;
+            loop {
+                let Some(alive) = service.upgrade() else {
+                    return;
+                };
+                match claimed_since(&alive, &graph, epoch).await {
+                    Some(true) => {
+                        return crate::graphs::remove_handed_over(&alive, tenant, local).await;
+                    }
+                    // Gone from the catalog: the copy stays quarantined,
+                    // and nothing is left to wait for.
+                    None => return,
+                    Some(false) => {}
+                }
+                drop(alive);
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(CLAIMED_EVERY_MAX);
+            }
         });
     }
 
@@ -493,7 +518,8 @@ impl Cutover {
 
     /// Applies the move's status to the gate and, once it ended, to the
     /// node: after the commit, once the claim is released, deletes the copy
-    /// in the background ([`crate::graphs::remove_handed_over`]). Returns
+    /// in the background once the new owner claimed the graph
+    /// ([`Self::remove_copy`]). Returns
     /// whether nothing is left to do.
     async fn settle(&self, source: &mut SourceMove) -> bool {
         let key = self.graph.as_str();
@@ -528,6 +554,24 @@ impl Cutover {
             | SourceStatus::HandedOver => false,
         }
     }
+}
+
+/// Whether graph `graph`, handed over at epoch `epoch`, was claimed since
+/// at a newer epoch, which the new owner does only once it installed its
+/// copy: `Some(false)` while not, or while the catalog cannot be read, and
+/// `None` once the entry is gone. A missing entry never deletes anything
+/// (ADR 0026 decision 5): the copy then stays quarantined until the
+/// operator removes it.
+async fn claimed_since(
+    service: &Service,
+    graph: &knotrel_cluster::GraphId,
+    epoch: Epoch,
+) -> Option<bool> {
+    let cluster = service.cluster().expect("a source runs in cluster mode");
+    let entry = cluster.entry(graph.clone()).await;
+    entry.map_or(Some(false), |entry| {
+        entry.map(|entry| entry.value.epoch > epoch)
+    })
 }
 
 #[cfg(test)]

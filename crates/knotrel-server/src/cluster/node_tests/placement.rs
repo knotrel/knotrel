@@ -23,6 +23,22 @@ fn durable() -> Value {
     serde_json::from_str(DURABLE).unwrap()
 }
 
+/// Registers `name` again advertising its capacity without its tenant
+/// quota, as a node that does not advertise it: placement then does not
+/// count the quota.
+async fn without_tenant_quota(plane: &MemoryControlPlane, name: &str) {
+    let client = plane.connect();
+    let registered = client.node(node_id(name)).await.unwrap().unwrap().value;
+    let mut capacity = Capacity::decode(&registered.advertised).unwrap();
+    capacity.tenant_max_graphs = None;
+    let advertised = capacity.encode();
+    let registration = knotrel_cluster::NodeRegistration {
+        advertised,
+        ..registered
+    };
+    client.register_node(registration).await.unwrap();
+}
+
 /// A node that holds at most one persisted graph, and already holds one.
 async fn full_node(plane: &MemoryControlPlane, name: &str, test: &str) -> Node {
     let mut full = build(name, test);
@@ -180,6 +196,9 @@ async fn an_owner_gives_up_a_creation_it_cannot_take() {
     quota.configure = |config| config.with_tenant_quotas(1, 64, 4).unwrap();
     let n2 = quota.join(&plane).await;
     create(&n2, json!({})).await;
+    // Placement counts the tenant quota a node advertises: without it, n2
+    // is still chosen, then cannot take the graph.
+    without_tenant_quota(&plane, "n2").await;
     let round = spawn_round(watch_of(&n2)).await;
 
     let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
@@ -476,10 +495,14 @@ async fn anti_affinity_spreads_a_tenants_graphs_over_the_nodes() {
 async fn anti_affinity_counts_a_tenants_graphs_over_several_pages() {
     let _logs = quiet_logs();
     let plane = MemoryControlPlane::new();
+    // Tenant quotas well above the counts, which this test is not about.
     let mut spread = build("n1", "spread-pages");
     spread.settings = |settings| settings.with_anti_affinity(crate::AntiAffinity::Tenant);
+    spread.configure = |config| config.with_tenant_quotas(10_000, 64, 4).unwrap();
     let n1 = spread.join(&plane).await;
-    let n2 = node(&plane, "n2", "spread-pages").await;
+    let mut roomy = build("n2", "spread-pages");
+    roomy.configure = |config| config.with_tenant_quotas(10_000, 64, 4).unwrap();
+    let n2 = roomy.join(&plane).await;
     // In identifier order: a first page of the catalog's 1000 entries, all
     // on n2, then 1001 on n1, which only later pages show.
     for index in 0..2001_u32 {

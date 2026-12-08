@@ -213,7 +213,7 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
         service: n0.service.downgrade(),
         cluster: cluster.clone(),
         exports: Arc::clone(&n0.exports),
-        tenant,
+        tenant: tenant.clone(),
         graph: graph.clone(),
         epoch: source.record().value.epoch,
         last: Some(Final::Log(log)),
@@ -230,7 +230,14 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
     assert!(n1.client.claim_of(graph.clone()).await.unwrap().is_some());
     assert!(cutover.settle(&mut source).await);
     assert!(n1.client.claim_of(graph).await.unwrap().is_none());
-    // Then it is deleted: the catalog recorded the handover.
+    // Released, the copy stays quarantined while the destination has not
+    // claimed the graph: it may not have installed its own yet.
+    tokio::time::sleep(FOLLOW_EVERY * 4).await;
+    assert!(catalogued());
+    assert_eq!(cluster.capacity().kept_copies, 1);
+    // Then it is deleted: the new owner claimed the graph.
+    let claimed = n1.cluster().take_over(&tenant, &mut dest).await.unwrap();
+    assert_eq!(claimed, Some(Epoch::new(2)));
     eventually(async || !catalogued()).await;
     assert_eq!(cluster.capacity().kept_copies, 0);
     assert!(cluster.copies().is_empty());

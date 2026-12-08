@@ -13,9 +13,11 @@
 //! - as a source, every catalogued local graph whose migration record names
 //!   it: a move still copying is aborted, a cutover aborts once the bound
 //!   passed again (unless the destination commits first), and after a
-//!   commit the local copy is deleted ([`super::source::follow_recovered`]).
-//!   A copy the previous process quarantined is deleted too when the record
-//!   still holds that commit; any other record leaves it quarantined.
+//!   commit the local copy is deleted once the destination claimed the
+//!   graph ([`super::source::follow_recovered`]). A copy the previous
+//!   process quarantined is deleted too when the record still holds that
+//!   commit, once the same claim is made; any other record leaves it
+//!   quarantined.
 //!
 //! Then each local graph is adopted ([`ClusterNode::adopt`], ADR 0026
 //! decision 5), once its own move, if any, was read: the node claims it
@@ -30,7 +32,8 @@
 //!
 //! A move whose outcome cannot be read yet, and an adoption that cannot be
 //! settled yet (the previous claim is still alive, a move is in cutover),
-//! are tried again in the next round, every [`RECOVER_EVERY`], until
+//! are tried again in the next round, from [`RECOVER_EVERY`] up to
+//! [`RECOVER_MAX`] apart, until
 //! nothing is left.
 //!
 //! # Cost
@@ -61,6 +64,11 @@ use crate::service::Service;
 /// The pause between two rounds, and before the first while the node has no
 /// lease yet.
 const RECOVER_EVERY: Duration = Duration::from_millis(250);
+
+/// The longest pause between two rounds: from [`RECOVER_EVERY`], each round
+/// that leaves work doubles the pause up to this, so a move that keeps
+/// failing is tried, and warned about, at most this often.
+const RECOVER_MAX: Duration = Duration::from_secs(2);
 
 /// The moves a restarted node still has to resolve.
 #[derive(Debug, Default)]
@@ -166,13 +174,15 @@ pub(crate) fn start(service: &Service, graphs: &Arc<Graphs>) {
     let mut recovery = Recovery::scan(graphs);
     let (weak, graphs) = (service.downgrade(), Arc::clone(graphs));
     handle.spawn(async move {
+        let mut pause = RECOVER_EVERY;
         while let Some(service) = weak.upgrade() {
             let ready = service.cluster().is_some_and(ClusterNode::has_valid_lease);
             if ready && recovery.round(&service, &graphs).await {
                 return;
             }
             drop(service);
-            tokio::time::sleep(RECOVER_EVERY).await;
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(RECOVER_MAX);
         }
     });
 }

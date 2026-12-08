@@ -3989,6 +3989,7 @@ paths:
                       graphs: 3
                       kept_copies: 0
                       max_graphs: 16
+                      tenant_max_graphs: 16
                       memory_budget: null
                       memory_used: 0
                     drain: null
@@ -5297,7 +5298,7 @@ components:
             snapshots), with their data, instead of waiting for them. This cannot be undone.
     ClusterCapacity:
       type: object
-      required: [graphs, kept_copies, max_graphs, memory_budget, memory_used]
+      required: [graphs, kept_copies, max_graphs, tenant_max_graphs, memory_budget, memory_used]
       properties:
         graphs:
           type: integer
@@ -5317,6 +5318,13 @@ components:
           type: integer
           minimum: 0
           description: The node's `KNOTREL_MAX_GRAPHS`.
+        tenant_max_graphs:
+          type: [integer, 'null']
+          minimum: 0
+          description: >-
+            The node's `KNOTREL_TENANT_MAX_GRAPHS`: a new or moved graph goes to the node only while
+            its tenant has fewer graphs there. `null` when the node does not advertise it, and
+            then not counted.
         memory_budget:
           type: [integer, 'null']
           minimum: 0

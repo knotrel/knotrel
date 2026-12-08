@@ -29,8 +29,9 @@ const MEMORY_GRAIN: u64 = 1 << 20;
 
 /// The capacity a node advertises for placement
 /// ([`NodeRegistration::advertised`]): its persisted graphs and the copies
-/// it keeps without serving them against `KNOTREL_MAX_GRAPHS`, and its
-/// accounted memory against `KNOTREL_MEMORY_BUDGET` when one is set.
+/// it keeps without serving them against `KNOTREL_MAX_GRAPHS`, its
+/// per-tenant graph quota `KNOTREL_TENANT_MAX_GRAPHS`, and its accounted
+/// memory against `KNOTREL_MEMORY_BUDGET` when one is set.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Capacity {
     /// Persisted (catalogued) graphs on the node, without the copies it
@@ -43,6 +44,11 @@ pub(crate) struct Capacity {
     pub(crate) kept_copies: u64,
     /// `KNOTREL_MAX_GRAPHS`.
     pub(crate) max_graphs: u64,
+    /// `KNOTREL_TENANT_MAX_GRAPHS`: how many graphs of one tenant the node
+    /// takes. `None` in an advertisement without it, whose tenant room is
+    /// then not counted.
+    #[serde(default)]
+    pub(crate) tenant_max_graphs: Option<u64>,
     /// `KNOTREL_MEMORY_BUDGET`, or `None` without memory accounting.
     pub(crate) memory_budget: Option<u64>,
     /// Accounted bytes, reservations included, rounded up to a mebibyte.
@@ -62,6 +68,7 @@ impl Capacity {
             graphs,
             kept_copies: 0,
             max_graphs,
+            tenant_max_graphs: None,
             memory_budget,
             memory_used,
         }
@@ -71,6 +78,14 @@ impl Capacity {
     pub(crate) fn keeping(self, kept_copies: u64) -> Self {
         Self {
             kept_copies,
+            ..self
+        }
+    }
+
+    /// This capacity, with the per-tenant graph quota `tenant_max_graphs`.
+    pub(crate) fn with_tenant_quota(self, tenant_max_graphs: u64) -> Self {
+        Self {
+            tenant_max_graphs: Some(tenant_max_graphs),
             ..self
         }
     }
@@ -103,6 +118,45 @@ impl Capacity {
                 .map(|budget| budget.saturating_sub(self.memory_used)),
         }
     }
+
+    /// The room left for a new graph of a tenant that already has
+    /// `tenant_graphs` graphs on the node: [`Self::room`], with at most the
+    /// graphs its tenant quota still takes.
+    pub(crate) fn room_for(&self, tenant_graphs: u64) -> Room {
+        let mut room = self.room();
+        if let Some(quota) = self.tenant_max_graphs {
+            let left = quota.saturating_sub(tenant_graphs);
+            room.graphs = Some(room.graphs.map_or(left, |graphs| graphs.min(left)));
+        }
+        room
+    }
+}
+
+/// One tenant's graphs per node, for placing another of its graphs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TenantGraphs {
+    /// How many of the tenant's catalogued graphs each node owns
+    /// ([`ClusterNode::tenant_graphs`]); a node's room for the tenant is
+    /// bounded by its tenant quota less this count.
+    pub(crate) counts: BTreeMap<ClusterNodeId, u64>,
+    /// Whether the tenant's graphs are spread, under
+    /// [`AntiAffinity::Tenant`]: the node with the fewest of them first.
+    ///
+    /// [`AntiAffinity::Tenant`]: crate::AntiAffinity::Tenant
+    pub(crate) spread: bool,
+}
+
+impl TenantGraphs {
+    /// How many of the tenant's graphs `node` owns.
+    pub(crate) fn on(&self, node: &ClusterNodeId) -> u64 {
+        self.counts.get(node).copied().unwrap_or(0)
+    }
+
+    /// Counts one more of the tenant's graphs on `node`: a move or a
+    /// creation placed there.
+    pub(crate) fn add(&mut self, node: ClusterNodeId) {
+        *self.counts.entry(node).or_insert(0) += 1;
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -126,14 +180,15 @@ pub(crate) enum Choice {
     },
 }
 
-/// Chooses the owner of a new persisted graph of `bytes` among the nodes
-/// with room for it: this node (when its own capacity `here` has room) and
-/// the registered nodes, other than those in `full`, whose advertised room
-/// has it. Without `spread`, this node when it has room, else the node with
-/// the most room (graphs first, then bytes, then the smaller identifier).
-/// With `spread` (each node's count of the tenant's graphs), the node with
-/// the fewest first, then the same order. Without any room, this node,
-/// whose own limits then answer the creation as in 1.4.
+/// Chooses the owner of a new persisted graph of `bytes` of a tenant that
+/// has `tenant`'s graphs, among the nodes with room for it: this node (when
+/// its own capacity `here` has room) and the registered nodes, other than
+/// those in `full`, whose advertised room has it. A node's room counts its
+/// tenant quota too ([`Capacity::room_for`]). Without spreading, this node
+/// when it has room, else the node with the most room (graphs first, then
+/// bytes, then the smaller identifier). Spreading the tenant's graphs, the
+/// node with the fewest of them first, then the same order. Without any
+/// room, this node, whose own limits then answer the creation as in 1.4.
 ///
 /// Time `O(n log t)` for `n` registrations and `t` counted nodes.
 pub(crate) fn choose(
@@ -142,20 +197,16 @@ pub(crate) fn choose(
     nodes: &[Versioned<NodeRegistration>],
     full: &[ClusterNodeId],
     bytes: u64,
-    spread: Option<&BTreeMap<ClusterNodeId, u64>>,
+    tenant: &TenantGraphs,
 ) -> Choice {
-    let held = |node: &ClusterNodeId| {
-        spread
-            .and_then(|counts| counts.get(node))
-            .copied()
-            .unwrap_or(0)
-    };
+    let held = |node: &ClusterNodeId| if tenant.spread { tenant.on(node) } else { 0 };
     let unbounded = |room: &Room| room.bytes.unwrap_or(u64::MAX);
     let best = nodes
         .iter()
         .filter(|node| node.value.node != *this && !full.contains(&node.value.node))
         .filter_map(|node| {
-            let room = Capacity::decode(&node.value.advertised)?.room();
+            let capacity = Capacity::decode(&node.value.advertised)?;
+            let room = capacity.room_for(tenant.on(&node.value.node));
             room.fits(1, bytes).then_some((node, room))
         })
         .min_by(|(a, a_room), (b, b_room)| {
@@ -168,7 +219,8 @@ pub(crate) fn choose(
         });
     match best {
         Some((node, room))
-            if !here.room().fits(1, bytes) || held(&node.value.node) < held(this) =>
+            if !here.room_for(tenant.on(this)).fits(1, bytes)
+                || held(&node.value.node) < held(this) =>
         {
             Choice::On {
                 node: node.value.node.clone(),
@@ -230,7 +282,10 @@ impl ClusterNode {
             .filter(|graph| self.copy_state(graph).is_some());
         let kept = kept.count() as u64;
         let graphs = (snapshot.len() as u64).saturating_sub(kept);
-        Capacity::new(graphs, catalog.max_graphs(), memory).keeping(kept)
+        let tenant_max_graphs = self.inner.runtime.config().tenant_quotas().max_graphs();
+        Capacity::new(graphs, catalog.max_graphs(), memory)
+            .keeping(kept)
+            .with_tenant_quota(tenant_max_graphs as u64)
     }
 
     /// This node's registration under `lease`, advertising `advertised`.
@@ -271,7 +326,8 @@ impl ClusterNode {
 
     /// Chooses the owner of a new persisted graph of `tenant` and `bytes`,
     /// passing over the nodes in `full` and the draining nodes ([`choose`]),
-    /// and spreading the tenant's graphs under [`AntiAffinity::Tenant`].
+    /// counting each node's tenant quota, and spreading the tenant's graphs
+    /// under [`AntiAffinity::Tenant`].
     ///
     /// # Errors
     ///
@@ -286,7 +342,17 @@ impl ClusterNode {
         bytes: u64,
     ) -> Result<Choice, ControlPlaneError> {
         let nodes = self.inner.link.plane.nodes().await?;
-        let spread = self.spread(tenant).await?;
+        let tenant = match self.tenant_graphs(tenant).await {
+            Ok(tenant) => tenant,
+            // Without spreading, the counts only bound each node's tenant
+            // room: placed without them, as before the tenant quota was
+            // counted, a graph a node cannot hold is refused by that node.
+            Err(error) if !matches!(self.inner.anti_affinity, crate::AntiAffinity::Tenant) => {
+                tracing::warn!(%error, "the tenant's graphs cannot be counted; placing without the tenant quota");
+                TenantGraphs::default()
+            }
+            Err(error) => return Err(error),
+        };
         // Draining nodes, this one included, take no new graph.
         let mut passed = full.to_vec();
         passed.extend(self.draining().await?);
@@ -300,27 +366,27 @@ impl ClusterNode {
             &nodes,
             &passed,
             bytes,
-            spread.as_ref(),
+            &tenant,
         ))
     }
 
-    /// How many of `tenant`'s graphs each node owns, under
-    /// [`AntiAffinity::Tenant`] ([`Self::tenant_spread`]); `None` without
-    /// anti-affinity.
+    /// How many of `tenant`'s graphs each node owns
+    /// ([`Self::tenant_spread`]), and whether they are spread, under
+    /// [`AntiAffinity::Tenant`].
     ///
     /// # Errors
     ///
     /// The control plane's error reading the tenant's graphs.
     ///
     /// [`AntiAffinity::Tenant`]: crate::AntiAffinity::Tenant
-    pub(crate) async fn spread(
+    pub(crate) async fn tenant_graphs(
         &self,
         tenant: &TenantId,
-    ) -> Result<Option<BTreeMap<ClusterNodeId, u64>>, ControlPlaneError> {
-        match self.inner.anti_affinity {
-            crate::AntiAffinity::Tenant => Ok(Some(self.tenant_spread(tenant).await?)),
-            crate::AntiAffinity::None => Ok(None),
-        }
+    ) -> Result<TenantGraphs, ControlPlaneError> {
+        Ok(TenantGraphs {
+            counts: self.tenant_spread(tenant).await?,
+            spread: matches!(self.inner.anti_affinity, crate::AntiAffinity::Tenant),
+        })
     }
 
     /// The nodes being drained.
@@ -336,7 +402,8 @@ impl ClusterNode {
     /// How many of `tenant`'s catalogued graphs each node owns, counted over
     /// at most [`SPREAD_PAGES`] pages of [`SPREAD_PAGE`] entries. Graph
     /// identifiers are random, so beyond that the counts are those of a
-    /// uniform sample.
+    /// uniform sample, and a node chosen for a tenant whose count was
+    /// sampled may still refuse the graph by its own tenant quota.
     async fn tenant_spread(
         &self,
         tenant: &TenantId,
@@ -535,6 +602,82 @@ mod tests {
         ClusterNodeId::new(node).unwrap()
     }
 
+    /// The tenant's graphs `counts`, spread.
+    fn spread(counts: &BTreeMap<ClusterNodeId, u64>) -> TenantGraphs {
+        TenantGraphs {
+            counts: counts.clone(),
+            spread: true,
+        }
+    }
+
+    #[test]
+    fn a_node_at_its_tenant_quota_has_no_room_for_the_tenant() {
+        let capacity = Capacity::new(16, 100, None).with_tenant_quota(16);
+        assert_eq!(Capacity::decode(&capacity.encode()), Some(capacity));
+        assert_eq!(capacity.room().graphs, Some(84));
+        assert_eq!(capacity.room_for(3).graphs, Some(13));
+        assert_eq!(capacity.room_for(16).graphs, Some(0));
+        assert_eq!(capacity.room_for(20).graphs, Some(0));
+        // The smaller of the two rooms bounds the tenant.
+        let crowded = Capacity::new(98, 100, None).with_tenant_quota(16);
+        assert_eq!(crowded.room_for(3).graphs, Some(2));
+        // An advertisement without the quota does not count it.
+        assert_eq!(Capacity::new(16, 100, None).room_for(16).graphs, Some(84));
+        // The node with the most room holds the tenant's maximum: the other
+        // one is chosen, with the tenant's room reserved.
+        let this = id("n3");
+        let draining = Capacity::new(1, 1, None);
+        let nodes = [
+            registered(
+                "n1",
+                1,
+                &Capacity::new(16, 100, None).with_tenant_quota(16).encode(),
+            ),
+            registered(
+                "n2",
+                2,
+                &Capacity::new(17, 100, None).with_tenant_quota(20).encode(),
+            ),
+        ];
+        let tenant = TenantGraphs {
+            counts: BTreeMap::from([(id("n1"), 16), (id("n2"), 17)]),
+            spread: false,
+        };
+        assert_eq!(
+            choose(&this, draining, &nodes, &[], 0, &tenant),
+            Choice::On {
+                node: id("n2"),
+                registration: Revision::new(2),
+                room: Room {
+                    graphs: Some(3),
+                    bytes: None
+                }
+            }
+        );
+        // A tenant without graphs there fits on both: its room is the
+        // smaller of the two, so n2's higher quota gives it the most.
+        let other = TenantGraphs::default();
+        assert!(matches!(
+            choose(&this, draining, &nodes, &[], 0, &other),
+            Choice::On { node, room, .. } if node == id("n2") && room.graphs == Some(20)
+        ));
+        // A node at its tenant quota places the tenant's graph elsewhere.
+        let mut counted = tenant.clone();
+        counted.add(id("n3"));
+        assert_eq!(counted.on(&id("n3")), 1);
+        let here = Capacity::new(1, 100, None).with_tenant_quota(1);
+        assert!(matches!(
+            choose(&this, here, &nodes, &[], 0, &counted),
+            Choice::On { node, .. } if node == id("n2")
+        ));
+        // With no room for the tenant anywhere, this node answers.
+        let everyone = TenantGraphs {
+            counts: BTreeMap::from([(id("n1"), 16), (id("n2"), 20), (id("n3"), 1)]),
+            spread: false,
+        };
+        assert_eq!(choose(&this, here, &nodes, &[], 0, &everyone), Choice::Here);
+    }
+
     #[test]
     fn capacities_round_trip_and_give_their_room() {
         let capacity = Capacity::new(3, 10, Some((10 << 20, 1)));
@@ -584,7 +727,7 @@ mod tests {
             registered("n3", 3, &Capacity::new(5, 10, None).encode()),
         ];
         assert!(matches!(
-            choose(&this, full, &nodes, &[], 1, None),
+            choose(&this, full, &nodes, &[], 1, &TenantGraphs::default()),
             Choice::On { node, .. } if node == id("n3")
         ));
         let nodes = [
@@ -592,7 +735,7 @@ mod tests {
             registered("n3", 3, &Capacity::new(5, 10, None).encode()),
         ];
         assert!(matches!(
-            choose(&this, full, &nodes, &[], 1, None),
+            choose(&this, full, &nodes, &[], 1, &TenantGraphs::default()),
             Choice::On { node, .. } if node == id("n2")
         ));
     }
@@ -611,11 +754,14 @@ mod tests {
             registered("n6", 6, &full.encode()),
             registered("n7", 7, &Capacity::new(2, 10, Some((100, 0))).encode()),
         ];
-        assert_eq!(choose(&this, roomy, &nodes, &[], 1, None), Choice::Here);
+        assert_eq!(
+            choose(&this, roomy, &nodes, &[], 1, &TenantGraphs::default()),
+            Choice::Here
+        );
         // Without room here: the most graphs, then unbounded bytes, then
         // the smaller identifier.
         assert_eq!(
-            choose(&this, full, &nodes, &[], 1, None),
+            choose(&this, full, &nodes, &[], 1, &TenantGraphs::default()),
             Choice::On {
                 node: id("n4"),
                 registration: Revision::new(4),
@@ -626,25 +772,25 @@ mod tests {
             }
         );
         assert!(matches!(
-            choose(&this, full, &nodes, &[id("n4")], 1, None),
+            choose(&this, full, &nodes, &[id("n4")], 1, &TenantGraphs::default()),
             Choice::On { node, .. } if node == id("n3")
         ));
         // A node whose bytes cannot hold the graph is passed over.
         assert!(matches!(
-            choose(&this, full, &nodes, &[id("n4")], 101, None),
+            choose(&this, full, &nodes, &[id("n4")], 101, &TenantGraphs::default()),
             Choice::On { node, .. } if node == id("n2")
         ));
         // With no room anywhere, this node answers.
         let everyone = [id("n2"), id("n3"), id("n4"), id("n7")];
         assert_eq!(
-            choose(&this, full, &nodes, &everyone, 1, None),
+            choose(&this, full, &nodes, &everyone, 1, &TenantGraphs::default()),
             Choice::Here
         );
         // Spread: the node with the fewest of the tenant's graphs, this node
         // on a tie; a node without room is passed over even with fewer.
         let counts = BTreeMap::from([(id("n1"), 2), (id("n2"), 1), (id("n4"), 2), (id("n7"), 1)]);
         assert!(matches!(
-            choose(&this, roomy, &nodes, &[], 1, Some(&counts)),
+            choose(&this, roomy, &nodes, &[], 1, &spread(&counts)),
             Choice::On { node, .. } if node == id("n3")
         ));
         let even = BTreeMap::from([
@@ -656,11 +802,11 @@ mod tests {
             (id("n7"), 1),
         ]);
         assert_eq!(
-            choose(&this, roomy, &nodes, &[], 1, Some(&even)),
+            choose(&this, roomy, &nodes, &[], 1, &spread(&even)),
             Choice::Here
         );
         assert!(matches!(
-            choose(&this, full, &nodes, &[], 1, Some(&counts)),
+            choose(&this, full, &nodes, &[], 1, &spread(&counts)),
             Choice::On { node, .. } if node == id("n3")
         ));
     }

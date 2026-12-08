@@ -2018,9 +2018,10 @@ another node, drain a node and adopt the graphs of a lost node. The
 **Creating a graph.** In cluster mode the node that receives
 `POST /v1/graphs` chooses the graph's owner. It keeps a `durable` graph, or
 a `source_managed` graph with persistence `snapshot`, when it has room for
-it under `KNOTREL_MAX_GRAPHS` and `KNOTREL_MEMORY_BUDGET`. Otherwise the
-owner is the node that advertises the most room: persisted graphs first,
-then memory. With no room anywhere, the receiving node keeps the graph and
+it under `KNOTREL_MAX_GRAPHS`, `KNOTREL_TENANT_MAX_GRAPHS` and
+`KNOTREL_MEMORY_BUDGET`. Otherwise the owner is the node that advertises the
+most room: persisted graphs first, counting the tenant's graphs against
+each node's `KNOTREL_TENANT_MAX_GRAPHS`, then memory. With no room anywhere, the receiving node keeps the graph and
 its own limits answer as in 1.4. Other graphs are always created on the
 receiving node. Each node advertises its room to the others, and updates
 it as its graphs come and go. A node being drained takes no new graph
@@ -2189,8 +2190,8 @@ again:
 
 ```json
 {"nodes":[{"node":"n1","url":"https://n1.example:8080",
-  "capacity":{"graphs":3,"kept_copies":0,"max_graphs":16,"memory_budget":null,
-   "memory_used":0},
+  "capacity":{"graphs":3,"kept_copies":0,"max_graphs":16,"tenant_max_graphs":16,
+   "memory_budget":null,"memory_used":0},
   "drain":null}]}
 ```
 
@@ -2200,8 +2201,11 @@ on that node) against its `KNOTREL_MAX_GRAPHS` and, with
 `KNOTREL_MEMORY_BUDGET`, its accounted memory in bytes, rounded up to a
 mebibyte. A kept copy is not one of the node's graphs, but it uses one of the
 `KNOTREL_MAX_GRAPHS` places until it is removed, so new graphs are placed on
-the node only while `graphs` plus `kept_copies` is below `max_graphs`. It is
-`null` for a node that advertises nothing this release can read. `drain` is `null` unless the node is being
+the node only while `graphs` plus `kept_copies` is below `max_graphs`.
+`tenant_max_graphs` is the node's `KNOTREL_TENANT_MAX_GRAPHS`: a graph goes
+to the node only while its tenant has fewer graphs there; `null` when the
+node does not advertise it, and then not counted. `capacity`
+is `null` for a node that advertises nothing this release can read. `drain` is `null` unless the node is being
 drained (see below).
 
 The graph listing includes graphs still being created (`loading`) and graphs
@@ -2295,13 +2299,14 @@ on other nodes; a graph that stays on the node that receives it (persistence
 refused with 409 `move_refused`.
 
 The node then requests a move for each of its graphs, on its own, about
-every five seconds, to the other node with the most room, and the
+every five seconds, to the other node with the most room for the graph's
+tenant (counting each node's `KNOTREL_TENANT_MAX_GRAPHS`), and the
 destinations carry the moves out as above, each one graph at a time. Follow
 the drain on `GET /v1/cluster/nodes`, where the node's `capacity.graphs`
 falls to 0, and each graph on `GET /v1/cluster/graphs/{graph_id}`. Once a
-move is committed, the drained node deletes its copy of the graph. A move
-that fails stays `failed` on its graph; withdraw it and the drain requests
-the move again. When no other node has room, the graphs wait.
+move is committed and the destination serves the graph, the drained node
+deletes its copy of the graph. A move that fails stays `failed` on its
+graph, with the reason; withdraw it and the drain requests the move again. When no other node has room, the graphs wait.
 
 A graph that cannot move (`movable` is `false`: `in_memory` graphs, and
 `source_managed` graphs without snapshots) stays, so the node never empties.
@@ -2448,8 +2453,8 @@ source waits for the writes it already admitted, up to the cutover bound
 the catalog and answers it. Asking again answers the same position. If the
 admitted writes outlast the bound, the move is aborted and writes resume.
 Once the move is committed, the source stops serving the graph, reads
-included, releases its claim and then deletes its copy; once it is aborted,
-writes resume. While the catalog cannot be read, writes stay suspended.
+included, releases its claim, and deletes its copy once the destination has
+claimed the graph; once it is aborted, writes resume. While the catalog cannot be read, writes stay suspended.
 
 A refusal uses the error object of the client API: 400
 `invalid_transfer_request`, 403 `transfer_refused` (no recorded move

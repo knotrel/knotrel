@@ -94,8 +94,9 @@ async fn a_durable_graph_moves_here_with_its_cursor_and_keys() {
     assert_eq!(entry.owner, ClusterNodeId::new("n1").unwrap());
     assert_eq!(entry.epoch, Epoch::new(2));
     assert!(!copy_dir(&root(&n1), &id).exists());
-    // The source deletes its copy once its claim is released: the commit
-    // recorded the handover. Its whole catalog slot is free again.
+    // The source deletes its copy once this node claimed the graph, which
+    // it does only once it installed its own. Its whole catalog slot is
+    // free again.
     let cluster = n0.service.cluster().unwrap();
     eventually(async || cluster.data_dir().catalog().snapshot().graph(&id).is_none()).await;
     assert!(cluster.copies().is_empty());
@@ -292,6 +293,9 @@ async fn an_unreachable_source_aborts_the_move() {
     assert!(matches!(error, MoveError::Copy(_)), "{error}");
     assert!(n1.client.migration(graph(&id)).await.unwrap().is_none());
     assert!(!copy_dir(&root(&n1), &id).exists());
+    // The move ended without a commit: the graph's place ended with it.
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    assert!(n1.cluster().take_move_slot(&parsed).is_none());
 }
 
 /// A transport that reports a gap for the first `gaps` record requests.
@@ -519,6 +523,255 @@ async fn the_destination_claims_once_the_source_released() {
             Some(Epoch::new(2))
         );
     }
+}
+
+/// Makes the installation of `id` on `node` fail until the returned file
+/// is removed: a file stands where the graph's directory goes.
+pub(super) fn block_install(node: &Node, id: &str) -> std::path::PathBuf {
+    let blocker = root(node).join("graphs").join(id);
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, b"not a graph directory").unwrap();
+    blocker
+}
+
+/// A node that holds at most one graph of each tenant.
+fn one_graph_per_tenant() -> Build {
+    Build {
+        server: Some(Box::new(|config: crate::ServerConfig| {
+            config.with_tenant_quotas(1, 64, 4).unwrap()
+        })),
+        ..Build::default()
+    }
+}
+
+#[tokio::test]
+async fn a_copy_not_installed_after_the_commit_is_tried_again_and_the_source_keeps_its_own() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let blocker = block_install(&n1, &id);
+    let source = n0.service.cluster().unwrap();
+    let kept = || source.data_dir().catalog().snapshot().graph(&id).is_some();
+    // The move commits, but the copy cannot be installed: the move is left
+    // to the takeover in the background.
+    let moved = migrate(&n1.service, &graphs(&n1), &id).await;
+    assert!(matches!(moved, Err(MoveError::Install(_))), "{moved:?}");
+    take_over_committed(
+        &n1.service,
+        &n1.config,
+        crate::graphs::graph_id(&id).unwrap(),
+    );
+    // The move committed and the source released its claim, but n1 has
+    // not claimed the graph: both copies stay.
+    eventually(async || n0.client.claim_of(graph(&id)).await.unwrap().is_none()).await;
+    let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
+    assert_eq!(entry.owner.as_str(), "n1");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(kept());
+    assert!(copy_dir(&root(&n1), &id).exists());
+    assert!(n1.client.claim_of(graph(&id)).await.unwrap().is_none());
+    // Tried again, the installation succeeds: n1 claims and serves the
+    // graph, and only then does the source delete its copy.
+    std::fs::remove_file(&blocker).unwrap();
+    eventually(async || {
+        let claim = n1.client.claim_of(graph(&id)).await.unwrap();
+        claim.is_some_and(|claim| claim.value.epoch == Epoch::new(2))
+    })
+    .await;
+    link(&n1, &id, 10).await;
+    eventually(async || !kept()).await;
+}
+
+#[tokio::test]
+async fn a_committed_move_keeps_its_place_under_the_tenant_quota_until_it_is_installed() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node_built(&plane, "n1", one_graph_per_tenant()).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let blocker = block_install(&n1, &id);
+    let moved = migrate(&n1.service, &graphs(&n1), &id).await;
+    assert!(matches!(moved, Err(MoveError::Install(_))), "{moved:?}");
+    // The installation failed after the commit, but the tenant's one place
+    // on n1 stays the moved graph's: another graph of the tenant cannot
+    // take it (before, the place ended with the failed attempt, and the
+    // next installation failed on the quota).
+    let other = CataloguedGraph::new(
+        n1.service.cluster().unwrap().data_dir().catalog().layout(),
+        crate::graphs::graph_id("g_01234567-89ab-4def-8123-456789abcdef").unwrap(),
+        knotrel_runtime::TenantId::local_default(),
+        GraphKind::new(Authority::Knotrel, Persistence::Wal).unwrap(),
+        Residency::Resident,
+        knotrel_runtime::GraphRecord::new(0)
+            .with_engine("compact-bfs")
+            .unwrap(),
+    )
+    .unwrap();
+    let refused = n1
+        .service
+        .runtime()
+        .register_catalogued(&other, graphs(&n1).limits);
+    assert!(
+        matches!(refused, Err(knotrel_runtime::CreateError::TenantQuota)),
+        "the moved graph's place was taken"
+    );
+    // The next attempt installs the graph in its place.
+    std::fs::remove_file(&blocker).unwrap();
+    take_over_committed(
+        &n1.service,
+        &n1.config,
+        crate::graphs::graph_id(&id).unwrap(),
+    );
+    eventually(async || {
+        let claim = n1.client.claim_of(graph(&id)).await.unwrap();
+        claim.is_some_and(|claim| claim.value.owner.as_str() == "n1")
+    })
+    .await;
+    link(&n1, &id, 10).await;
+}
+
+/// A move of a new durable graph from n0 to n1 (whose tenant quota
+/// `build` sets) committed, whose copy n1 cannot install: n0 released its
+/// claim and n1 holds none. Returns the graph and the file that blocks the
+/// installation.
+async fn committed_not_installed(n0: &Node, n1: &Node) -> (String, std::path::PathBuf) {
+    let id = create(n0, json!({"mode": "durable"})).await;
+    link(n0, &id, 0).await;
+    let blocker = block_install(n1, &id);
+    let moved = migrate(&n1.service, &graphs(n1), &id).await;
+    assert!(matches!(moved, Err(MoveError::Install(_))), "{moved:?}");
+    eventually(async || n0.client.claim_of(graph(&id)).await.unwrap().is_none()).await;
+    (id, blocker)
+}
+
+/// Waits at most 10 s for the background takeover `task` to end.
+async fn ends(task: tokio::task::JoinHandle<()>) {
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the takeover goes on")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_restarted_takeover_waits_for_a_place_under_the_tenant_quota() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node_built(&plane, "n1", one_graph_per_tenant()).await;
+    let (id, blocker) = committed_not_installed(&n0, &n1).await;
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    // After a restart the place is no longer reserved, and another graph
+    // of the tenant took it.
+    n1.cluster().release_move_slot(&parsed);
+    let other = CataloguedGraph::new(
+        n1.cluster().data_dir().catalog().layout(),
+        crate::graphs::graph_id("g_01234567-89ab-4def-8123-456789abcdef").unwrap(),
+        knotrel_runtime::TenantId::local_default(),
+        GraphKind::new(Authority::Knotrel, Persistence::Wal).unwrap(),
+        Residency::Resident,
+        knotrel_runtime::GraphRecord::new(0)
+            .with_engine("compact-bfs")
+            .unwrap(),
+    )
+    .unwrap();
+    let taken = n1
+        .service
+        .runtime()
+        .register_catalogued(&other, graphs(&n1).limits)
+        .unwrap();
+    std::fs::remove_file(&blocker).unwrap();
+    // The graph has no place here: nothing is installed yet.
+    assert!(!recover(&n1.service, &graphs(&n1), parsed.clone()).await);
+    assert!(n1.client.claim_of(graph(&id)).await.unwrap().is_none());
+    // Once the place is free, the graph is installed and claimed.
+    drop(taken);
+    assert!(recover(&n1.service, &graphs(&n1), parsed).await);
+    link(&n1, &id, 10).await;
+}
+
+#[tokio::test]
+async fn the_background_takeover_ends_once_the_record_is_gone() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let (id, _blocker) = committed_not_installed(&n0, &n1).await;
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    let record = n1.client.migration(graph(&id)).await.unwrap().unwrap();
+    n1.client
+        .clear_migration(graph(&id), record.revision)
+        .await
+        .unwrap();
+    ends(take_over_committed(&n1.service, &n1.config, parsed.clone())).await;
+    // The move is forgotten: its place and its copy are gone.
+    assert!(n1.cluster().take_move_slot(&parsed).is_none());
+    assert!(!copy_dir(&root(&n1), &id).exists());
+}
+
+#[tokio::test]
+async fn the_background_takeover_ends_once_the_graph_is_deleted() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let (id, _blocker) = committed_not_installed(&n0, &n1).await;
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    let source = n0.service.cluster().unwrap();
+    let kept = || source.data_dir().catalog().snapshot().graph(&id).is_some();
+    let task = take_over_committed(&n1.service, &n1.config, parsed.clone());
+    // The graph is deleted before n1 claimed it.
+    let entry = n0.client.graph(graph(&id)).await.unwrap().unwrap();
+    let deleting = n0
+        .client
+        .mark_deleting(graph(&id), entry.revision)
+        .await
+        .unwrap();
+    n0.client
+        .remove_graph(
+            graph(&id),
+            deleting.revision,
+            ClusterNodeId::new("n0").unwrap(),
+        )
+        .await
+        .unwrap();
+    ends(task).await;
+    assert!(n1.cluster().take_move_slot(&parsed).is_none());
+    // The source stops waiting for a claim, and its copy stays
+    // quarantined.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(kept());
+}
+
+#[tokio::test]
+async fn the_background_takeover_ends_with_the_service() {
+    let plane = MemoryControlPlane::new();
+    let n0 = listening(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let (id, _blocker) = committed_not_installed(&n0, &n1).await;
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    let task = take_over_committed(&n1.service, &n1.config, parsed);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    drop(n1);
+    ends(task).await;
+}
+
+#[tokio::test]
+async fn a_claim_the_source_does_not_release_is_left_unsettled() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let (graphs, root) = (graphs(&n1), root(&n1));
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let this = prepared(&n1, &graphs, &id, &root).await;
+    let (mut dest, _) = begin(&n1, &id).await;
+    let _source = cut_over_by_hand(&n0, &dest, 0).await;
+    dest.observe(&n1.client).await.unwrap();
+    dest.commit(&n1.client, CutoverPosition(0)).await.unwrap();
+    // The source keeps its claim: after its last read, the claim is left
+    // to a later attempt.
+    assert!(matches!(
+        this.claim(&mut dest).await,
+        Err(MoveError::Unsettled)
+    ));
 }
 
 #[test]

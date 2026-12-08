@@ -251,8 +251,11 @@ its graphs again and serves them.
   [memory budgets](http-api.md#memory-budgets-and-residency-experimental-new-in-14)),
   with `KNOTREL_MAX_GRAPHS` and `KNOTREL_MEMORY_BUDGET` set. New persisted
   graphs go to the receiving node when it has room, otherwise to the node
-  that advertises the most room; with no room anywhere, the receiving node's
-  own limits answer as in 1.4.
+  that advertises the most room; a node's room for a tenant also stops at
+  its `KNOTREL_TENANT_MAX_GRAPHS` (default 16), which counts each node's
+  graphs of that tenant, so set it high enough for the graphs a drain moves
+  in. With no room anywhere, the receiving node's own limits answer as in
+  1.4.
 - **Room for moves.** A move needs room on the destination for the whole
   graph, its data directory included, while the source still serves it.
   Keep enough free capacity on the other nodes to move one node's graphs
