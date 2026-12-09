@@ -1,7 +1,7 @@
 //! The cluster control plane of Knotrel.
 //!
-//! **Experimental and unreleased.** This crate is part of cluster mode, which
-//! is designed and not yet available in a release. Its whole public API is
+//! **Experimental, new in 1.5.** This crate is part of cluster mode, which is
+//! off by default and experimental. Its whole public API is
 //! classified Experimental: it may change in a minor release
 //! ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
 //!
