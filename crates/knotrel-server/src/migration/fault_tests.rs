@@ -108,13 +108,16 @@ async fn a_partitioned_owner_serves_until_its_deadline_and_no_node_takes_its_gra
 
 // ----- A cutover bound passing while the control plane is unreachable ------------
 
+/// The cutover bound of [`source`]: long enough that it does not pass
+/// before a test cuts the source off from the control plane, even on a
+/// slow runner, short enough to wait for it to pass several times.
+const UNREACHABLE_BOUND: Duration = Duration::from_secs(1);
+
 /// A source with a short cutover bound, serving its internal routes.
 fn source() -> Build {
     Build {
         settings: Some(Box::new(|settings: crate::ClusterSettings| {
-            settings
-                .with_cutover_timeout(Duration::from_millis(300))
-                .unwrap()
+            settings.with_cutover_timeout(UNREACHABLE_BOUND).unwrap()
         })),
         listening: true,
         ..Build::default()
@@ -142,17 +145,20 @@ async fn a_bound_passing_while_the_control_plane_is_unreachable_keeps_writes_sus
             .await
             .unwrap();
         let position = this.cut_over(&mut mv, &peer).await.unwrap();
+        // The source cannot reach the control plane from the start of its
+        // cutover, before its bound can pass (on a slow runner, finishing
+        // the copy alone can take longer than the bound).
+        n0.client.set_reachable(false);
         copy.finish(CommitPosition::new(position.0)).await.unwrap();
         drop(copy);
         if committed {
             this.commit(&mut mv, position).await.unwrap();
         }
 
-        // The source cannot reach the control plane, and its bound passes
-        // several times over: it cannot learn whether the move committed,
-        // so its writes stay suspended, and nobody takes the graph.
-        n0.client.set_reachable(false);
-        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        // The bound passes several times over: the source cannot learn
+        // whether the move committed, so its writes stay suspended, and
+        // nobody takes the graph.
+        tokio::time::sleep(UNREACHABLE_BOUND * 5 / 2).await;
         for node in [&n0, &n1] {
             let (status, body) = ledger.write(node, &id, "unreachable").await;
             assert_ne!(status, StatusCode::OK, "{body}");
