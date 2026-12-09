@@ -713,3 +713,33 @@ async fn the_cluster_id_is_read_from_a_response_header() {
         "cdf818194e3a8c32"
     );
 }
+
+#[tokio::test]
+async fn lease_calls_use_their_own_connections() {
+    use super::fake::Reply;
+    use super::transport::Lane;
+    let cp = fake_plane(|path, body| match path {
+        "/v3/lease/grant" => Reply::Json(200, r#"{"ID":"77","TTL":"8"}"#.into()),
+        "/v3/lease/keepalive" => Reply::Json(200, r#"{"result":{"TTL":"9"}}"#.into()),
+        "/v3/lease/revoke" if body.contains("\"77\"") => Reply::Json(200, "{}".into()),
+        "/v3/lease/revoke" if body.contains("\"78\"") => Reply::Json(
+            404,
+            r#"{"code":5,"message":"etcdserver: requested lease not found"}"#.into(),
+        ),
+        _ => Reply::Json(400, r#"{"code":9,"message":"refused"}"#.into()),
+    })
+    .await;
+    let grant = cp
+        .grant_lease(LeaseTtl::from_secs(10).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(grant.lease, LeaseId::new(77));
+    assert_eq!(cp.keep_alive(grant.lease).await.unwrap().as_secs(), 9);
+    cp.revoke_lease(grant.lease).await.unwrap();
+    // A lease already gone is revoked; any other refusal is reported.
+    cp.revoke_lease(LeaseId::new(78)).await.unwrap();
+    assert!(cp.revoke_lease(LeaseId::new(79)).await.is_err());
+    // One reused connection of the lease lane, none of the catalog's.
+    assert_eq!(cp.transport.opened(Lane::Lease), 1);
+    assert_eq!(cp.transport.opened(Lane::Catalog), 0);
+}

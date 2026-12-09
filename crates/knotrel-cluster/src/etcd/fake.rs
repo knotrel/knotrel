@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -22,8 +23,10 @@ pub(super) enum Reply {
     Close,
     /// Announce a longer body than is sent, then close.
     Truncated,
-    /// Never answer (the connection stays open).
+    /// Never answer (the connection stays open until the client closes it).
     Hang,
+    /// A complete 200 answer with this body, after this delay.
+    After(std::time::Duration, String),
     /// A chunked answer of these chunks, then close without the last chunk.
     Chunks(Vec<String>),
 }
@@ -35,9 +38,39 @@ pub(super) fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The TLS connections a server holds open: now, and at most at once.
+#[derive(Debug, Default)]
+pub(super) struct Gauge {
+    open: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Gauge {
+    /// The most connections open at once so far.
+    pub(super) fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    fn opened(&self) {
+        let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(open, Ordering::SeqCst);
+    }
+
+    fn closed(&self) {
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Starts a server answering with `handler(path, body)` and returns its
 /// `https://127.0.0.1:port` endpoint.
 pub(super) async fn serve(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 'static) -> String {
+    serve_gauged(handler).await.0
+}
+
+/// [`serve`], with the gauge of the connections it holds open.
+pub(super) async fn serve_gauged(
+    handler: impl Fn(&str, &str) -> Reply + Send + Sync + 'static,
+) -> (String, Arc<Gauge>) {
     let chain = CertificateDer::pem_file_iter(fixture("server.pem"))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
@@ -55,16 +88,21 @@ pub(super) async fn serve(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let handler = Arc::new(handler);
+    let gauge = Arc::new(Gauge::default());
+    let connections = Arc::clone(&gauge);
     tokio::spawn(async move {
         loop {
             let (tcp, _) = listener.accept().await.unwrap();
             let acceptor = acceptor.clone();
             let handler = Arc::clone(&handler);
+            let gauge = Arc::clone(&connections);
             tokio::spawn(async move {
                 // A client that gives up during the handshake ends here.
                 let Ok(mut tls) = acceptor.accept(tcp).await else {
                     return;
                 };
+                gauge.opened();
+                let _closed = Closed(&gauge);
                 while let Some((path, body)) = read_request(&mut tls).await {
                     let (bytes, close) = match handler(&path, &body) {
                         Reply::Json(status, body) => (answer(status, &body), false),
@@ -74,7 +112,16 @@ pub(super) async fn serve(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 
                             b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{}".to_vec(),
                             true,
                         ),
-                        Reply::Hang => std::future::pending().await,
+                        // Until the client closes the connection.
+                        Reply::Hang => {
+                            let mut byte = [0_u8; 1];
+                            while tls.read(&mut byte).await.is_ok_and(|read| read > 0) {}
+                            return;
+                        }
+                        Reply::After(delay, body) => {
+                            tokio::time::sleep(delay).await;
+                            (answer(200, &body), false)
+                        }
                         Reply::Chunks(chunks) => {
                             let mut bytes =
                                 b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
@@ -92,7 +139,16 @@ pub(super) async fn serve(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 
             });
         }
     });
-    format!("https://127.0.0.1:{port}")
+    (format!("https://127.0.0.1:{port}"), gauge)
+}
+
+/// Counts a connection's end when dropped.
+struct Closed<'a>(&'a Gauge);
+
+impl Drop for Closed<'_> {
+    fn drop(&mut self) {
+        self.0.closed();
+    }
 }
 
 fn answer(status: u16, body: &str) -> Vec<u8> {
