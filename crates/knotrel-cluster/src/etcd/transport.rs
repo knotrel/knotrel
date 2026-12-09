@@ -743,6 +743,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_call_that_finds_every_connection_busy_sends_nothing() {
+        let endpoint = serve(|_, _| Reply::Json(200, "{}".into())).await;
+        let client = transport(vec![endpoint], Duration::from_millis(200));
+        // Every catalog connection is in use.
+        let busy = client
+            .catalog
+            .permits
+            .acquire_many(u32::try_from(CATALOG_CONNECTIONS).unwrap())
+            .await
+            .unwrap();
+        let failure = client
+            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failure, Failure::NotSent(detail) if detail.contains("busy")),
+            "{failure:?}"
+        );
+        assert_eq!(client.opened(Lane::Catalog), 0);
+        // The lease lane is not affected, and a freed connection is used.
+        client
+            .post(Lane::Lease, "/a", b"{}".to_vec())
+            .await
+            .unwrap();
+        drop(busy);
+        client
+            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn closed_idle_connections_are_replaced() {
         let endpoint = serve(|_, _| Reply::JsonThenClose(200, "{}".into())).await;
         let client = transport(vec![endpoint], Duration::from_secs(5));
