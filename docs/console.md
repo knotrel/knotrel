@@ -17,7 +17,7 @@ Insight:
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
 
-> **Status: released (1.5.0, YYYY-MM-DD)**, together with server 1.5.0.
+> **Status: released (1.5.0, 2026-12-09)**, together with server 1.5.0.
 > Image `ghcr.io/knotrel/knotrel-console:1.5.0`; archive on the
 > [GitHub Release v1.5.0](https://github.com/knotrel/knotrel/releases/tag/v1.5.0).
 

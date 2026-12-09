@@ -8,6 +8,9 @@ repository.workspace = true
 license.workspace = true
 readme = "README.md"
 publish.workspace = true
+# The published package holds only the library: the integration tests, their
+# etcd support and their test-only TLS keys stay in the repository for CI.
+include = ["/Cargo.toml", "/LICENSE.md", "/README.md", "/src/**/*.rs"]
 
 [dependencies]
 # Transfer tokens (ADR 0029) from the operating system's random source.
