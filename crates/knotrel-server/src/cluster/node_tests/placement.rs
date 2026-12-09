@@ -166,7 +166,10 @@ async fn an_unconfirmed_creation_is_settled_by_a_retry_with_the_same_key() {
     let (status, _, body) = send(&n1, "POST", "/v1/graphs", &keyed("k1"), Some(durable())).await;
     assert_ne!(status, StatusCode::CREATED, "{body}");
 
-    // The owner finds the pending creation when its task starts.
+    // The owner finds the pending creation when its task starts. No task
+    // renews the test nodes' leases, and the two waits above took seconds:
+    // renew n2's lease so its claim does not depend on the runner's speed.
+    n2.cluster().renew().await.unwrap();
     let round = spawn_round(watch_of(&n2)).await;
     assert!(eventually(async || reservations(&plane, "n2").await == 0).await);
     let (status, _, refused) = send(&n1, "POST", "/v1/graphs", &keyed("k1"), Some(durable())).await;
