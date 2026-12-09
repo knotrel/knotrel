@@ -30,13 +30,13 @@
 //! - [`SnapshotStore`] is the store interface; [`LocalStore`] keeps snapshots
 //!   in a local directory with atomic publication, a lock and retention.
 //!
-//! # Durable storage (new in 1.4.0)
+//! # Durable storage (new in 1.4)
 //!
 //! The contracts shared by the durable storage packages
 //! ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md),
 //! [ADR 0022](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md)
 //! and the [integration specification](https://github.com/knotrel/knotrel/blob/main/docs/design/v1.4-durable-storage-integration.md)).
-//! `knotrel-runtime` and `knotrel-server` use them from 1.4.0.
+//! `knotrel-runtime` and `knotrel-server` use them from 1.4.
 //!
 //! - [`wal`]: the write-ahead log of a durable graph. [`wal::LogStore`]
 //!   appends and syncs records at contiguous [`wal::CommitPosition`]s, lists
@@ -63,7 +63,7 @@
 //!   their SHA-256 digests and is published last;
 //!   [`backup::verify_backup_set`] checks every file against it.
 //!
-//! # Moving a durable graph (planned, unreleased)
+//! # Moving a durable graph (new in 1.5)
 //!
 //! - [`transfer`]: the storage side of moving a durable graph to another
 //!   node ([ADR 0028](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md)).

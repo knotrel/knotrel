@@ -2463,8 +2463,9 @@ matches), 409 `graph_not_served`, `graph_not_durable`, `graph_not_movable`,
 the destination copies again) or `move_ended` (the move was aborted or committed, or the
 source no longer owns the graph; from the image route, also while the move
 is still copying), and 503 `transfer_unavailable` (also while the cutover
-position is not recorded yet, or the snapshot cannot be read now). No
-route or command starts a move yet (planned).
+position is not recorded yet, or the snapshot cannot be read now). A move
+starts with `POST /v1/cluster/graphs/{graph_id}/move` or a drain
+([cluster administration](#cluster-administration-cluster-mode-experimental)).
 
 ## Inspection (opt-in)
 

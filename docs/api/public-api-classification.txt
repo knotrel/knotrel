@@ -524,7 +524,7 @@ internal impl core::marker::UnsafeUnpin for knotrel_client::TransportErrorKind
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::TransportErrorKind
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::TransportErrorKind
 
-# knotrel-cluster (Experimental, unreleased: cluster mode, ADR 0025, #161)
+# knotrel-cluster (Experimental, new in 1.5: cluster mode, ADR 0025, #161)
 experimental knotrel_cluster::BoxFuture
 experimental knotrel_cluster::CREATION_WINDOW_MS
 experimental knotrel_cluster::CatalogEntry
