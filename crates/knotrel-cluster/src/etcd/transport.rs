@@ -13,12 +13,31 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
 use tokio_rustls::TlsConnector;
 
 use crate::error::ControlPlaneError;
 
-/// Idle connections kept for reuse.
-const MAX_IDLE: usize = 4;
+/// Connections open at once for catalog calls: one request each at a time
+/// (HTTP/1.1), kept open for reuse. More concurrent calls wait for one of
+/// them instead of opening new connections, so a burst of requests cannot
+/// turn into a storm of TLS handshakes that etcd, or a proxy in front of
+/// it, refuses.
+pub(crate) const CATALOG_CONNECTIONS: usize = 32;
+
+/// Connections reserved for the lease calls (grant, keep-alive, revoke),
+/// which catalog calls never use: a node keeps its lease however busy its
+/// catalog traffic is.
+pub(crate) const LEASE_CONNECTIONS: usize = 2;
+
+/// Which connections a call uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Catalog reads and writes.
+    Catalog,
+    /// Lease grants, keep-alives and revocations.
+    Lease,
+}
 
 /// Why a request failed, by whether it may have reached etcd.
 #[derive(Debug, PartialEq, Eq)]
@@ -159,14 +178,39 @@ fn tls_config(
         .map_err(|error| invalid("key file", key_file, error.to_string()))
 }
 
-/// A connection pool over the configured endpoints.
+/// An open connection and the host it was opened to.
+type Connection = (SendRequest<Full<Bytes>>, String);
+
+/// The connections of one [`Lane`]: at most `permits` in use at once, each
+/// given back to `idle` after a complete answer. A call holds a permit
+/// while it takes an idle connection or opens one, sends and reads, so at
+/// most as many connections are open as there are permits.
+struct Pool {
+    permits: Semaphore,
+    idle: Mutex<Vec<Connection>>,
+    /// Connections opened, for tests.
+    opened: AtomicUsize,
+}
+
+impl Pool {
+    fn new(connections: usize) -> Self {
+        Self {
+            permits: Semaphore::new(connections),
+            idle: Mutex::new(Vec::with_capacity(connections)),
+            opened: AtomicUsize::new(0),
+        }
+    }
+}
+
+/// Connection pools over the configured endpoints, one per [`Lane`].
 pub(crate) struct Transport {
     endpoints: Vec<Endpoint>,
     connector: TlsConnector,
     timeout: Duration,
     /// Index of the endpoint to try first: the last one that answered.
     preferred: AtomicUsize,
-    idle: Mutex<Vec<(SendRequest<Full<Bytes>>, String)>>,
+    catalog: Pool,
+    lease: Pool,
 }
 
 impl std::fmt::Debug for Transport {
@@ -199,8 +243,22 @@ impl Transport {
             connector: TlsConnector::from(Arc::new(config)),
             timeout,
             preferred: AtomicUsize::new(0),
-            idle: Mutex::new(Vec::new()),
+            catalog: Pool::new(CATALOG_CONNECTIONS),
+            lease: Pool::new(LEASE_CONNECTIONS),
         })
+    }
+
+    fn pool(&self, lane: Lane) -> &Pool {
+        match lane {
+            Lane::Catalog => &self.catalog,
+            Lane::Lease => &self.lease,
+        }
+    }
+
+    /// Connections opened so far on `lane`.
+    #[cfg(test)]
+    pub(crate) fn opened(&self, lane: Lane) -> usize {
+        self.pool(lane).opened.load(Ordering::Relaxed)
     }
 
     /// Opens a connection to the first endpoint that accepts one, starting
@@ -246,10 +304,11 @@ impl Transport {
         Ok(sender)
     }
 
-    /// An idle connection that is still open, or a new one.
-    async fn sender(&self) -> Result<(SendRequest<Full<Bytes>>, String), Failure> {
+    /// An idle connection of `pool` that is still open, or a new one.
+    /// The caller holds one of the pool's permits.
+    async fn sender(&self, pool: &Pool) -> Result<Connection, Failure> {
         loop {
-            let idle = self
+            let idle = pool
                 .idle
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -261,16 +320,15 @@ impl Transport {
                 return Ok((sender, host));
             }
         }
+        pool.opened.fetch_add(1, Ordering::Relaxed);
         self.connect().await
     }
 
-    fn give_back(&self, sender: SendRequest<Full<Bytes>>, host: String) {
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        // Keep the newest connections: an old one is the likeliest to be closed.
-        if idle.len() >= MAX_IDLE {
-            idle.remove(0);
-        }
-        idle.push((sender, host));
+    /// Keeps a connection that answered completely for the next call. The
+    /// permits bound the pool: no more connections are open than permits.
+    fn give_back(pool: &Pool, connection: Connection) {
+        let mut idle = pool.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.push(connection);
     }
 
     fn request(path: &str, host: &str, body: Vec<u8>) -> hyper::Request<Full<Bytes>> {
@@ -281,13 +339,25 @@ impl Transport {
             .expect("a gateway request is always well formed")
     }
 
-    /// Posts a JSON body to `path` and returns the JSON answer.
+    /// Posts a JSON body to `path` on a connection of `lane` and returns
+    /// the JSON answer. Waits for a free connection at most the request
+    /// timeout, and nothing is sent if none frees up; the request itself
+    /// then has the request timeout too.
     pub(crate) async fn post(
         &self,
+        lane: Lane,
         path: &str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, Failure> {
-        match tokio::time::timeout(self.timeout, self.post_inner(path, body)).await {
+        let pool = self.pool(lane);
+        let Ok(Ok(_permit)) = tokio::time::timeout(self.timeout, pool.permits.acquire()).await
+        else {
+            return Err(Failure::NotSent(format!(
+                "every etcd connection stayed busy for {} ms",
+                self.timeout.as_millis()
+            )));
+        };
+        match tokio::time::timeout(self.timeout, self.post_inner(pool, path, body)).await {
             Ok(result) => result,
             Err(_) => Err(Failure::Sent(format!(
                 "no answer from etcd within {} ms",
@@ -296,8 +366,13 @@ impl Transport {
         }
     }
 
-    async fn post_inner(&self, path: &str, body: Vec<u8>) -> Result<serde_json::Value, Failure> {
-        let (mut sender, host) = self.sender().await?;
+    async fn post_inner(
+        &self,
+        pool: &Pool,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<serde_json::Value, Failure> {
+        let (mut sender, host) = self.sender(pool).await?;
         let response = sender
             .send_request(Self::request(path, &host, body))
             .await
@@ -309,7 +384,7 @@ impl Transport {
             .await
             .map_err(|error| Failure::Sent(error.to_string()))?
             .to_bytes();
-        self.give_back(sender, host);
+        Self::give_back(pool, (sender, host));
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| Failure::Sent(format!("invalid answer from etcd: {error}")))?;
         if status.is_success() && value.get("error").is_none() {
@@ -454,7 +529,7 @@ mod tests {
         assert!(Transport::new(&[], missing, missing, missing, Duration::from_secs(1)).is_err());
     }
 
-    use super::super::fake::{Reply, fixture, serve};
+    use super::super::fake::{Reply, fixture, serve, serve_gauged};
     use std::io::Write as _;
 
     fn transport(endpoints: Vec<String>, timeout: Duration) -> Transport {
@@ -542,28 +617,52 @@ mod tests {
         })
         .await;
         let client = transport(vec![endpoint], Duration::from_secs(5));
-        let value = client.post("/ok", b"[1]".to_vec()).await.unwrap();
+        let value = client
+            .post(Lane::Catalog, "/ok", b"[1]".to_vec())
+            .await
+            .unwrap();
         assert_eq!(value["echo"], serde_json::json!([1]));
         // The connection went back to the pool and is reused.
-        assert_eq!(client.post("/ok", b"2".to_vec()).await.unwrap()["echo"], 2);
+        assert_eq!(
+            client
+                .post(Lane::Catalog, "/ok", b"2".to_vec())
+                .await
+                .unwrap()["echo"],
+            2
+        );
 
         let status = |code, message: &str| Failure::Status {
             code,
             message: message.into(),
         };
-        let refused = client.post("/refused", b"{}".to_vec()).await.unwrap_err();
+        let refused = client
+            .post(Lane::Catalog, "/refused", b"{}".to_vec())
+            .await
+            .unwrap_err();
         assert_eq!(refused, status(9, "no"));
-        let bare = client.post("/bare", b"{}".to_vec()).await.unwrap_err();
+        let bare = client
+            .post(Lane::Catalog, "/bare", b"{}".to_vec())
+            .await
+            .unwrap_err();
         assert_eq!(bare, status(0, "etcd answered HTTP 500"));
-        let error = client.post("/error", b"{}".to_vec()).await.unwrap_err();
+        let error = client
+            .post(Lane::Catalog, "/error", b"{}".to_vec())
+            .await
+            .unwrap_err();
         assert_eq!(error, status(14, "lost"));
         for path in ["/garbled", "/truncated", "/closed"] {
-            let failure = client.post(path, b"{}".to_vec()).await.unwrap_err();
+            let failure = client
+                .post(Lane::Catalog, path, b"{}".to_vec())
+                .await
+                .unwrap_err();
             assert!(matches!(failure, Failure::Sent(_)), "{path}: {failure:?}");
         }
 
         let impatient = transport(client_endpoints(&client), Duration::from_millis(200));
-        let failure = impatient.post("/hang", b"{}".to_vec()).await.unwrap_err();
+        let failure = impatient
+            .post(Lane::Catalog, "/hang", b"{}".to_vec())
+            .await
+            .unwrap_err();
         assert!(matches!(failure, Failure::Sent(detail) if detail.contains("within")));
     }
 
@@ -576,28 +675,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_pool_keeps_the_newest_connections() {
-        let endpoint = serve(|_, _| Reply::Json(200, "{}".into())).await;
-        let client = transport(vec![endpoint], Duration::from_secs(5));
-        let post = || client.post("/a", b"{}".to_vec());
-        let answers = tokio::join!(post(), post(), post(), post(), post(), post());
-        for answer in [
-            answers.0, answers.1, answers.2, answers.3, answers.4, answers.5,
-        ] {
-            answer.unwrap();
+    async fn concurrent_calls_beyond_the_pool_reuse_its_connections() {
+        let (endpoint, gauge) =
+            serve_gauged(|_, _| Reply::After(Duration::from_millis(20), "{}".into())).await;
+        let client = Arc::new(transport(vec![endpoint], Duration::from_secs(10)));
+        // Ten times as many calls at once as the pool has connections, twice.
+        for _ in 0..2 {
+            let calls: Vec<_> = (0..CATALOG_CONNECTIONS * 10)
+                .map(|_| {
+                    let client = Arc::clone(&client);
+                    tokio::spawn(
+                        async move { client.post(Lane::Catalog, "/a", b"{}".to_vec()).await },
+                    )
+                })
+                .collect();
+            for call in calls {
+                call.await.unwrap().unwrap();
+            }
         }
-        let idle = client.idle.lock().unwrap().len();
-        assert_eq!(idle, MAX_IDLE);
+        // The excess calls waited for a connection instead of opening one.
+        assert!(client.opened(Lane::Catalog) <= CATALOG_CONNECTIONS);
+        assert!(gauge.peak() <= CATALOG_CONNECTIONS);
+        let idle = client.catalog.idle.lock().unwrap().len();
+        assert!(idle <= CATALOG_CONNECTIONS);
+        assert_eq!(client.opened(Lane::Lease), 0);
+    }
+
+    #[tokio::test]
+    async fn lease_calls_go_through_while_the_catalog_connections_are_busy() {
+        let (endpoint, gauge) = serve_gauged(|path, _| match path {
+            "/v3/kv/range" => Reply::Hang,
+            _ => Reply::Json(200, "{}".into()),
+        })
+        .await;
+        let client = Arc::new(transport(vec![endpoint], Duration::from_millis(500)));
+        // Every catalog connection waits for an answer, and more calls
+        // wait for a connection.
+        let busy: Vec<_> = (0..CATALOG_CONNECTIONS + 8)
+            .map(|_| {
+                let client = Arc::clone(&client);
+                tokio::spawn(async move {
+                    client
+                        .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec())
+                        .await
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The keep-alive has connections of its own.
+        client
+            .post(Lane::Lease, "/v3/lease/keepalive", b"{}".to_vec())
+            .await
+            .unwrap();
+        // The catalog calls end without an answer; a call that never got a
+        // connection sent nothing.
+        for call in busy {
+            match call.await.unwrap().unwrap_err() {
+                Failure::NotSent(detail) => assert!(detail.contains("busy"), "{detail}"),
+                Failure::Sent(_) => {}
+                failure => panic!("{failure:?}"),
+            }
+        }
+        // A call that timed out closed its connection, and a waiting call
+        // then opened another: never more than the pool and the lease
+        // lane at once.
+        assert!(gauge.peak() <= CATALOG_CONNECTIONS + LEASE_CONNECTIONS);
     }
 
     #[tokio::test]
     async fn closed_idle_connections_are_replaced() {
         let endpoint = serve(|_, _| Reply::JsonThenClose(200, "{}".into())).await;
         let client = transport(vec![endpoint], Duration::from_secs(5));
-        client.post("/a", b"{}".to_vec()).await.unwrap();
+        client
+            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .await
+            .unwrap();
         // Let the client see the server close the pooled connection.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        client.post("/b", b"{}".to_vec()).await.unwrap();
+        client
+            .post(Lane::Catalog, "/b", b"{}".to_vec())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -616,13 +774,19 @@ mod tests {
         });
         let endpoint = serve(|_, _| Reply::Json(200, "{}".into())).await;
         let client = transport(vec![plain.clone(), endpoint], Duration::from_secs(5));
-        client.post("/a", b"{}".to_vec()).await.unwrap();
+        client
+            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .await
+            .unwrap();
         // Port 1 refuses connections.
         let alone = transport(
             vec!["https://127.0.0.1:1".into(), plain],
             Duration::from_secs(5),
         );
-        let failure = alone.post("/a", b"{}".to_vec()).await.unwrap_err();
+        let failure = alone
+            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .await
+            .unwrap_err();
         assert!(matches!(failure, Failure::NotSent(_)), "{failure:?}");
     }
 
