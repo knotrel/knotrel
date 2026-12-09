@@ -528,7 +528,15 @@ range. Console 1.4.0 was verified on 2026-12-04 against the server built from
 the release branch (version 1.4.0) and against server 1.3.0 built from tag
 `v1.3.0` (`3db99e5`): browser tests, Chromium and Firefox, 38 of 38 against
 each server. Server 1.2 was not tested again with console 1.4, so it is
-outside the 1.4 range; console 1.3 keeps its range.
+outside the 1.4 range; console 1.3 keeps its range. Console 1.5.0 was
+verified on 2026-12-09 against the server built from the release branch
+(version 1.5.0 in `knotrel_build_info`) and against server 1.4.0 built from
+tag `v1.4.0` (`b9f8bb6`): browser tests, Chromium and Firefox, 38 of 38
+against server 1.5.0. Against server 1.4.0, 37 of 38 passed in the first
+run; the remaining keyboard test (focus in a node's action menu, Chromium)
+passed in each of three reruns, and on Firefox in the same run. Server 1.3
+was not tested again with console 1.5, so it is outside the 1.5 range;
+console 1.4 keeps its range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
