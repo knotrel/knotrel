@@ -8,7 +8,7 @@ Engine-neutral graph snapshots for Knotrel.
 classified Experimental and may change in a minor release
 ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
 `knotrel-server` uses it for the opt-in snapshots of its default graph and,
-from 1.4.0, for the catalog, logs, checkpoints and backups of its persisted
+from 1.4, for the catalog, logs, checkpoints and backups of its persisted
 and durable graphs.
 
 `knotrel-storage` writes and reads *logical images* of a Knotrel graph
@@ -35,7 +35,7 @@ deduplication window or readiness: a restored graph is never ready by itself.
   retention of the newest two valid snapshots by default, applied only after
   the new snapshot is durable. A failed or interrupted publication keeps the
   previous snapshots.
-- **Durable storage (new in 1.4.0):** the
+- **Durable storage (new in 1.4):** the
   write-ahead log of a durable graph (`wal`: log store interface, commit
   positions, segments, truncation holds, retention rule, idempotency window,
   and a local store with CRC-32C framed segments, torn-tail truncation and
@@ -44,7 +44,7 @@ deduplication window or readiness: a restored graph is never ready by itself.
   snapshots stay readable) and the persistent catalog of graphs with creation
   idempotency (`catalog`: atomic publication in the data directory). The log
   and the catalog also come with in-memory implementations for tests.
-- **Moving a durable graph (planned, unreleased):** the storage side of
+- **Moving a durable graph (new in 1.5):** the storage side of
   moving a durable graph to another node (`transfer`): the newest checkpoint
   and the later log records are copied under a truncation hold, received as
   a migration copy that is never adopted as a graph, checked for gaps and

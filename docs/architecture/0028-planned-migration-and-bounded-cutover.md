@@ -9,7 +9,10 @@ that the expiry alone never assigns the graph to another node. Issue:
 it for the operator. Amended again on 2026-12-08 (decision 6): the source
 deletes its copy only once the destination claimed the graph, and a
 destination that cannot hold the graph refuses the move before the
-cutover.
+cutover. The maintainer approved decision 6 as amended on 2026-12-09:
+the source deletes its copy only after it has verified that the new owner
+claimed the graph for that migration, and keeps the copy quarantined
+whenever that outcome is uncertain.
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (movable graphs),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (fencing),
@@ -106,7 +109,8 @@ control plane, must never leave two owners or lose a confirmed write.
    same claim. When the record is gone, the source cannot tell a commit
    from any other change of owner, so its copy stays quarantined until the
    operator removes it; so does it when the graph is deleted before the
-   claim. A destination that cannot hold one more graph of the tenant
+   claim. While the source cannot read the claim, it keeps its copy and
+   reads again. A destination that cannot hold one more graph of the tenant
    refuses the move before it starts, so the source never stops its writes
    for a move that cannot complete. Otherwise it reserves the graph's place
    before the move starts and keeps it until the graph is installed or the

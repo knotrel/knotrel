@@ -4,8 +4,8 @@ The cluster control plane of Knotrel.
 
 [![License: ELv2](https://img.shields.io/badge/License-Elastic%202.0-blue.svg)](LICENSE.md)
 
-**Experimental and unreleased.** This crate is part of cluster mode, which
-is designed and not yet available in a release. Its whole public API is
+**Experimental, new in 1.5.** This crate is part of cluster mode, which is
+off by default and experimental. Its whole public API is
 classified Experimental and may change in a minor release
 ([stability](https://github.com/knotrel/knotrel/blob/main/docs/stability.md)).
 
