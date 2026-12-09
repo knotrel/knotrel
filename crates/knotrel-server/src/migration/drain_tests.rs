@@ -222,8 +222,10 @@ async fn the_drained_node_moves_its_graphs_on_its_own() {
         ..Build::default()
     };
     let n0 = node_built(&plane, "n0", background()).await;
-    let n1 = node_built(&plane, "n1", background()).await;
+    // Created while n0 is alone, so it is created there and nothing else
+    // runs meanwhile.
     let id = create(&n0, json!({"mode": "durable"})).await;
+    let n1 = node_built(&plane, "n1", background()).await;
     drain(&n0, "n0", false).await;
     // Generous for slow runners: a drain round runs every five seconds.
     for _ in 0..600 {

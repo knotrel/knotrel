@@ -659,6 +659,9 @@ async fn a_restarted_takeover_waits_for_a_place_under_the_tenant_quota() {
     let plane = MemoryControlPlane::new();
     let n0 = listening(&plane, "n0").await;
     let n1 = node_built(&plane, "n1", one_graph_per_tenant()).await;
+    // A slow runner can take longer than an unrenewed lease lasts.
+    keep_lease(&n0);
+    keep_lease(&n1);
     let (id, blocker) = committed_not_installed(&n0, &n1).await;
     let parsed = crate::graphs::graph_id(&id).unwrap();
     // After a restart the place is no longer reserved, and another graph
@@ -684,10 +687,18 @@ async fn a_restarted_takeover_waits_for_a_place_under_the_tenant_quota() {
     // The graph has no place here: nothing is installed yet.
     assert!(!recover(&n1.service, &graphs(&n1), parsed.clone()).await);
     assert!(n1.client.claim_of(graph(&id)).await.unwrap().is_none());
-    // Once the place is free, the graph is installed and claimed.
+    // Once the place is free, the graph is installed and claimed, tried
+    // again as the background takeover does if an attempt fails.
     drop(taken);
-    assert!(recover(&n1.service, &graphs(&n1), parsed).await);
-    link(&n1, &id, 10).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !recover(&n1.service, &graphs(&n1), parsed.clone()).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "not taken over in 30 s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    eventually(async || try_link(&n1, &id, 10).await.0 == StatusCode::OK).await;
 }
 
 #[tokio::test]

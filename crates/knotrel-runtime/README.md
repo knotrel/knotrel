@@ -43,22 +43,29 @@ run several graphs without the HTTP server. Design:
   `Runtime::list_page`, never under a graph lock.
 - **Tenant quotas.** Graphs, pending jobs and executing jobs per tenant
   (`TenantQuotas`); only the default graph is exempt.
-- **Memory budgets and residency (new in 1.4.0).** With
+- **Memory budgets and residency (new in 1.4).** With
   `Runtime::with_residency` and `MemoryBudgets`, memory is bounded in
   accounted bytes over the graph, tenant and global budgets, with
   reservations taken before work that adds memory; inactive
   `Residency::Bounded` graphs are unloaded and loaded again on demand through
   a `GraphLoader`. Accounted bytes are not RSS
   ([ADR 0020](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0020-memory-budgets-and-whole-graph-residency.md)).
-- **Persistent catalog (new in 1.4.0).** With a data directory, a
+- **Persistent catalog (new in 1.4).** With a data directory, a
   `GraphCatalog` keeps the record of every persisted graph, published
   atomically on every change
   ([ADR 0022](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0022-persistent-catalog-and-idempotent-creation.md)).
-- **Durable graphs (new in 1.4.0).** A `DurableLog` appends and syncs each
+- **Durable graphs (new in 1.4).** A `DurableLog` appends and syncs each
   write's record while the graph lock is held, before the write is
   acknowledged; `Job::write_group` shares one sync among queued writes, and
   `recover` rebuilds a graph from its newest checkpoint and the log
   ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md)).
+- **Ownership fencing (new in 1.5, experimental).** For cluster mode,
+  `Runtime::enable_fencing` binds the work on each created graph to its
+  owner's lease and epoch: a node that loses ownership stops serving the
+  graph, and a write whose outcome cannot be confirmed is reported as
+  `FencedError::Unconfirmed`, never as not applied. Without fencing nothing
+  changes
+  ([ADR 0026](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md)).
 
 The crate spawns no thread and needs no executor: jobs are synchronous
 closures run on the caller's thread, and the only `async` functions wait for

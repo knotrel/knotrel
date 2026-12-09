@@ -17,19 +17,21 @@ Add or remove connections, take nodes offline and restore them, then check
 whether two endpoints remain connected. Use it as a Rust library or an HTTP
 service alongside your existing database.
 
-**Latest release: [v1.4.0](https://github.com/knotrel/knotrel/releases/tag/v1.4.0)**
+**Latest release: [v1.5.0](https://github.com/knotrel/knotrel/releases/tag/v1.5.0)**
 (stable contract: the public Rust API, the `/v1` HTTP API and feeder protocol,
 the stable variables and metrics follow the [compatibility
 policy](docs/compatibility.md) for the whole 1.x series). Node/edge lifecycle
 is opt-in and supported on `compact-bfs` (and, since 1.1, on the
-experimental `cluster-forest`). v1.4.0 adds, all experimental and opt-in,
-data and feeder routes for the graphs created through `/v1/graphs`, persisted
+experimental `cluster-forest`). v1.5.0 adds, both experimental and opt-in,
+cluster mode, which spreads created graphs over several nodes that agree on
+ownership through etcd, with planned moves, drains and the recovery of a lost
+node's graphs, and `knotrel-client`, the official Rust client of the HTTP API
+([release notes](docs/releases/v1.5.0-release-notes.md)). v1.4.0 added data
+and feeder routes for the graphs created through `/v1/graphs`, persisted
 graphs in a data directory, durable graphs with their own write-ahead log,
 backup and restore, memory budgets with on-demand loading, and rate limits and
 audit output for gateway-verified identity
-([release notes](docs/releases/v1.4.0-release-notes.md)). v1.3.0 added
-tenant-owned graph resources, gateway-verified identity and snapshots of the
-default graph ([v1.3.0 notes](docs/releases/v1.3.0-release-notes.md)).
+([v1.4.0 notes](docs/releases/v1.4.0-release-notes.md)).
 
 ## Architecture
 
@@ -58,8 +60,8 @@ Take A offline: B keeps the endpoints connected. Take B offline too: the
 connection is lost. Restore A: the connection returns without recreating its
 configured edges.
 
-Download and extract the **v1.4.0** server for your platform from the
-[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.4.0),
+Download and extract the **v1.5.0** server for your platform from the
+[release assets](https://github.com/knotrel/knotrel/releases/tag/v1.5.0),
 [verify its checksum](#installing-a-release), and clone this repository for the
 example. With Python 3.9 or newer, run from the repository root:
 
@@ -112,7 +114,7 @@ persistent graph storage, directed reachability or electrical simulation.
 
 ```toml
 [dependencies]
-knotrel-core = "1.4"
+knotrel-core = "1.5"
 ```
 
 ```rust
@@ -228,7 +230,7 @@ regression qualification, engine/competitor comparisons and algorithm
 experiments, each labelled with the version and host it actually measured.
 [Performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) summarizes, for
 users, the comparison of the current release with the previous qualified
-release (v1.4.0 against v1.3.0), with its limits, and the
+release (v1.5.0 against v1.4.0), with its limits, and the
 [performance site](https://knotrel.github.io/knotrel-benchmarks/) publishes
 the release reports from 1.0.0. Earlier comparisons are
 kept separately in the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md);
@@ -330,6 +332,22 @@ up to 1.1 %; how long it takes to reclaim write-ahead log space is not yet
 measured
 ([release notes](docs/releases/v1.4.0-release-notes.md#performance-qualification),
 [decision record](https://github.com/knotrel/knotrel-benchmarks/blob/06dc7704bc819b3c2f4074cb36fdc75a6eacbf85/results/v1.4.0-qualification/DECISION.md)).
+v1.5.0 was measured against v1.4.0 and its qualification is complete with one
+declared exception. No comparison with v1.4.0 is a regression and no
+correctness check failed. 1 000 empty graphs take 39.7 MiB of RSS against
+881.5 MiB with v1.4.0, and write-ahead log segments are now removed after
+checkpoints. The declared exception: with 16 query clients the feeder kept
+47.3 % of its unloaded rate, below the 50 % target, so under this load it can
+fall below half of its own rate (v1.4.0 kept 61.4 % in its own qualification;
+run side by side, both versions kept 53.6 %, an inconclusive diagnostic
+result). Durable write throughput, the request p99 of single-operation HTTP
+batches and small-graph time to ready are not resolved; durable write p99
+with 1 MiB checkpoints rose from 52.9 to 63.2 ms. In the new cluster mode,
+ownership of a moving graph passes in 41–88 ms (100 000 nodes), while a writer
+waits the 5 s of `Retry-After` before its retry
+([release notes](docs/releases/v1.5.0-release-notes.md#performance-qualification),
+[report](https://github.com/knotrel/knotrel-benchmarks/blob/cf8add132f7b7915f9f7b0a1f53bdb2d0a581217/results/v1.5.0-qualification/REPORT.md),
+[campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.5.0-qualification.html)).
 
 ## Installing a release
 
@@ -344,28 +362,28 @@ the SHA-256 checksum before running.
 
 ```sh
 # Verify checksum on Linux:
-sha256sum -c knotrel-server-v1.4.0-x86_64-unknown-linux-gnu.tar.gz.sha256
+sha256sum -c knotrel-server-v1.5.0-x86_64-unknown-linux-gnu.tar.gz.sha256
 # Or on macOS:
-# shasum -a 256 -c knotrel-server-v1.4.0-aarch64-apple-darwin.tar.gz.sha256
+# shasum -a 256 -c knotrel-server-v1.5.0-aarch64-apple-darwin.tar.gz.sha256
 
 # Extract and start on Linux (x86_64):
-tar -xzf knotrel-server-v1.4.0-x86_64-unknown-linux-gnu.tar.gz
-cd knotrel-server-v1.4.0-x86_64-unknown-linux-gnu
+tar -xzf knotrel-server-v1.5.0-x86_64-unknown-linux-gnu.tar.gz
+cd knotrel-server-v1.5.0-x86_64-unknown-linux-gnu
 ./knotrel-server
 
 # Or on macOS (Apple Silicon):
-# tar -xzf knotrel-server-v1.4.0-aarch64-apple-darwin.tar.gz
-# cd knotrel-server-v1.4.0-aarch64-apple-darwin
+# tar -xzf knotrel-server-v1.5.0-aarch64-apple-darwin.tar.gz
+# cd knotrel-server-v1.5.0-aarch64-apple-darwin
 # ./knotrel-server
 ```
 
 On Windows (PowerShell):
 ```powershell
 # Compare the displayed hash with the downloaded .sha256 file before extracting.
-Get-FileHash -Algorithm SHA256 knotrel-server-v1.4.0-x86_64-pc-windows-msvc.zip
-Get-Content knotrel-server-v1.4.0-x86_64-pc-windows-msvc.zip.sha256
-Expand-Archive knotrel-server-v1.4.0-x86_64-pc-windows-msvc.zip -DestinationPath .
-cd knotrel-server-v1.4.0-x86_64-pc-windows-msvc
+Get-FileHash -Algorithm SHA256 knotrel-server-v1.5.0-x86_64-pc-windows-msvc.zip
+Get-Content knotrel-server-v1.5.0-x86_64-pc-windows-msvc.zip.sha256
+Expand-Archive knotrel-server-v1.5.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+cd knotrel-server-v1.5.0-x86_64-pc-windows-msvc
 .\knotrel-server.exe
 ```
 
@@ -389,8 +407,8 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | `KNOTREL_SNAPSHOT_DIR` | unset | Experimental (new in 1.3), source-managed mode only: enables `POST /v1/snapshots` and restore of the newest snapshot at startup ([snapshots](docs/http-api.md#snapshots-opt-in)) |
 | `KNOTREL_DATA_DIR` | unset | Experimental (new in 1.4): data directory for [persisted](docs/http-api.md#persisted-graphs-experimental-new-in-14) and [durable](docs/http-api.md#durable-graphs-experimental-new-in-14) graphs; `KNOTREL_MODE=durable` makes the default graph durable |
 | `KNOTREL_BACKUP_DIR` | unset | Experimental (new in 1.4): backup directory, outside the data directory ([backup and restore](docs/http-api.md#backup-and-restore-experimental-new-in-14)) |
-| `KNOTREL_STORAGE_FORMAT_UPGRADE` | `false` | Experimental (new in 1.5, unreleased): `true` allows rewriting a data directory into a newer storage format; without it, a directory that needs one refuses to start. Back up first: the previous release cannot open an upgraded directory ([storage format versions](docs/compatibility.md#71-storage-format-versions)) |
-| `KNOTREL_CLUSTER` | `false` | Experimental (new in 1.5, unreleased): `true` turns cluster mode on, with the `KNOTREL_CLUSTER_*` settings for this node's identity, advertised URL, internal listener and etcd control plane; it requires `KNOTREL_DATA_DIR` and `KNOTREL_STORAGE_FORMAT_UPGRADE=true` ([cluster mode](docs/http-api.md#cluster-mode-experimental-new-in-15)) |
+| `KNOTREL_STORAGE_FORMAT_UPGRADE` | `false` | Experimental (new in 1.5): `true` allows rewriting a data directory into a newer storage format; without it, a directory that needs one refuses to start. Back up first: the previous release cannot open an upgraded directory ([storage format versions](docs/compatibility.md#71-storage-format-versions)) |
+| `KNOTREL_CLUSTER` | `false` | Experimental (new in 1.5): `true` turns cluster mode on, with the `KNOTREL_CLUSTER_*` settings for this node's identity, advertised URL, internal listener and etcd control plane; it requires `KNOTREL_DATA_DIR` and `KNOTREL_STORAGE_FORMAT_UPGRADE=true` ([cluster mode](docs/http-api.md#cluster-mode-experimental-new-in-15)) |
 | `KNOTREL_MEMORY_BUDGET` | unset | Experimental (new in 1.4): global budget of accounted bytes, not an RSS limit; unset turns memory accounting off ([memory budgets and residency](docs/http-api.md#memory-budgets-and-residency-experimental-new-in-14)) |
 | `KNOTREL_RATE_LIMIT` | `off` | Experimental (new in 1.4): requests per authenticated identity, `<n>/s` or `<n>/min`; requires `KNOTREL_AUTH=gateway-identity` ([rate limits](docs/http-api.md#rate-limits)); see also `KNOTREL_AUDIT` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | `4` | Source-managed mode: admission permits reserved for feeder events, barriers and gaps, which queries never use (since v0.9.0) |
@@ -459,7 +477,7 @@ metrics. See [the console documentation](docs/console.md).
 - [Threat model](docs/threat-model.md) (since v1.0.0): threats per trust boundary for the supported exposure, each mitigation with the test that validates it, and residual risks. Vulnerability reporting: [SECURITY.md](SECURITY.md).
 - [Reproducible release builds](docs/releases/reproducible-build.md) (since v1.0.0): how to rebuild a release binary from its tag and compare it, Linux and macOS only.
 - [Architecture decisions](docs/architecture/0001-foundation.md): contracts, costs and scope, starting with ADR 0001.
-- [v1.4.0 release notes](docs/releases/v1.4.0-release-notes.md), [v1.3.0](docs/releases/v1.3.0-release-notes.md), [v1.2.0](docs/releases/v1.2.0-release-notes.md), [v1.1.0](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
+- [v1.5.0 release notes](docs/releases/v1.5.0-release-notes.md), [v1.4.0](docs/releases/v1.4.0-release-notes.md), [v1.3.0](docs/releases/v1.3.0-release-notes.md), [v1.2.0](docs/releases/v1.2.0-release-notes.md), [v1.1.0](docs/releases/v1.1.0-release-notes.md), [v1.0.0](docs/releases/v1.0.0-release-notes.md), [v0.9.0](docs/releases/v0.9.0-release-notes.md), [v0.8.0](docs/releases/v0.8.0-release-notes.md), [v0.7.0](docs/releases/v0.7.0-release-notes.md), [v0.6.0](docs/releases/v0.6.0-release-notes.md), [v0.5.0](docs/releases/v0.5.0-release-notes.md), [v0.4.0](docs/releases/v0.4.0-release-notes.md) and [v0.3.0](docs/releases/v0.3.0-release-notes.md) release notes: scope, qualification outcomes, platform coverage and limitations.
 - [v0.2.0](docs/releases/v0.2.0-release-notes.md) and [v0.1.0](docs/releases/v0.1.0-release-notes.md) release notes, and the [v0.1.0 scope](docs/releases/v0.1.0-scope.md).
 - [Release procedure](docs/releases/release-procedure.md): verification, packaging and authorized publication.
 - [Contributing](CONTRIBUTING.md): quality and documentation requirements.
