@@ -2573,11 +2573,9 @@ mod node_tests {
     async fn eventually(mut done: impl AsyncFnMut() -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            if done().await {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return done().await;
+            let finished = done().await;
+            if finished || tokio::time::Instant::now() >= deadline {
+                return finished;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
