@@ -2565,15 +2565,20 @@ mod node_tests {
         assert_eq!(reused["code"], "idempotency_key_reused");
     }
 
-    /// Waits up to two seconds for `done`.
+    /// Waits for `done`, checking every 10 ms, for at most ten seconds of
+    /// wall-clock time: the work waited for (a creation or deletion an
+    /// owner finishes, with its disk syncs) takes milliseconds on an idle
+    /// machine and can take seconds on a loaded CI runner, so the bound is
+    /// generous. A passing test only waits as long as the work takes.
     async fn eventually(mut done: impl AsyncFnMut() -> bool) -> bool {
-        let mut attempts = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let finished = done().await;
-            if finished || attempts == 200 {
-                return finished;
+            if done().await {
+                return true;
             }
-            attempts += 1;
+            if tokio::time::Instant::now() >= deadline {
+                return done().await;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
