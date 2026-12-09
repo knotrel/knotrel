@@ -29,7 +29,7 @@ use crate::rules::{self, Plan, TenantState, View, Write};
 use crate::token::TransferToken;
 
 use codec::{Key, Layout, base64_decode, base64_encode, prefix_end};
-use transport::{Failure, Transport};
+use transport::{Failure, Lane, Transport};
 
 /// How often a transaction is retried when a value it read changed before
 /// it was applied. Each retry re-reads and re-checks every precondition.
@@ -172,7 +172,14 @@ impl EtcdControlPlane {
 
     async fn call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
         let body = serde_json::to_vec(body).expect("a JSON value always encodes");
-        self.transport.post(path, body).await
+        self.transport.post(Lane::Catalog, path, body).await
+    }
+
+    /// A lease call, on the connections reserved for them
+    /// ([`Lane::Lease`]): catalog traffic cannot hold up a keep-alive.
+    async fn lease_call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
+        let body = serde_json::to_vec(body).expect("a JSON value always encodes");
+        self.transport.post(Lane::Lease, path, body).await
     }
 
     async fn range(&self, body: Json) -> ControlPlaneResult<(u64, Vec<Kv>)> {
@@ -737,7 +744,7 @@ impl ControlPlane for EtcdControlPlane {
         Box::pin(async move {
             let request = json!({"TTL": ttl.as_secs().to_string(), "ID": "0"});
             let answer = self
-                .call("/v3/lease/grant", &request)
+                .lease_call("/v3/lease/grant", &request)
                 .await
                 .map_err(Failure::for_write)?;
             granted(&answer, ttl)
@@ -748,7 +755,7 @@ impl ControlPlane for EtcdControlPlane {
         Box::pin(async move {
             let request = json!({"ID": lease.get().to_string()});
             let answer = self
-                .call("/v3/lease/keepalive", &request)
+                .lease_call("/v3/lease/keepalive", &request)
                 .await
                 .map_err(Failure::for_read)?;
             kept_alive(&answer, lease)
@@ -758,7 +765,7 @@ impl ControlPlane for EtcdControlPlane {
     fn revoke_lease(&self, lease: LeaseId) -> BoxFuture<'_, ControlPlaneResult<()>> {
         Box::pin(async move {
             let request = json!({"ID": lease.get().to_string()});
-            match self.call("/v3/lease/revoke", &request).await {
+            match self.lease_call("/v3/lease/revoke", &request).await {
                 Err(failure) if !failure.is_lease_not_found() => Err(failure.for_write()),
                 _ => Ok(()),
             }
