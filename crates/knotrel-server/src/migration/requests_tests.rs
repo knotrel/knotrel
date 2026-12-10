@@ -296,6 +296,17 @@ fn a_failure_reason_is_cut_at_a_character_boundary() {
     assert_eq!(reason(&short), short.to_string());
 }
 
+/// Logs every event to nowhere for the current thread, so the fields of
+/// log statements are evaluated.
+fn quiet_logs() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::Level::TRACE)
+            .finish(),
+    )
+}
+
 /// Catalogues, through the plane of `node`, an active graph `id` on n0
 /// whose identifier is a valid cluster one but no local one, and requests
 /// its move to n1.
@@ -354,6 +365,7 @@ async fn malformed_request(node: &Node, id: &str) -> knotrel_cluster::Versioned<
 
 #[tokio::test]
 async fn a_request_naming_no_local_graph_is_failed_and_the_next_one_is_carried_out() {
+    let _logs = quiet_logs();
     let plane = MemoryControlPlane::new();
     let (n0, n1, id) = pair(&plane).await;
     // Sorted before the valid identifier: read first.
@@ -375,6 +387,7 @@ async fn a_request_naming_no_local_graph_is_failed_and_the_next_one_is_carried_o
 
 #[tokio::test]
 async fn an_unsettled_move_naming_no_local_graph_is_failed_not_settled() {
+    let _logs = quiet_logs();
     let plane = MemoryControlPlane::new();
     let n0 = node(&plane, "n0").await;
     let n1 = node(&plane, "n1").await;
