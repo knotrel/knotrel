@@ -87,6 +87,51 @@ async fn a_drain_passes_over_a_node_at_its_tenant_quota() {
     assert_eq!(owner(&n0, &durable).await, "n2");
 }
 
+/// Nodes that each take at most `quota` graphs of a tenant.
+fn tenant_quota(quota: usize, listening: bool) -> Build {
+    Build {
+        server: Some(Box::new(move |config: crate::ServerConfig| {
+            config.with_tenant_quotas(quota, 64, 4).unwrap()
+        })),
+        listening,
+        ..Build::default()
+    }
+}
+
+#[tokio::test]
+async fn a_drain_round_counts_each_requested_move_once_against_the_tenant_quota() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node_built(&plane, "n0", tenant_quota(4, true)).await;
+    let n1 = node_built(&plane, "n1", tenant_quota(4, false)).await;
+    let n2 = node_built(&plane, "n2", tenant_quota(4, false)).await;
+    for node in [&n0, &n1, &n2] {
+        keep_lease(node);
+    }
+    let mut drained = Vec::new();
+    for _ in 0..4 {
+        let id = create(&n0, json!({"mode": "durable"})).await;
+        assert_eq!(owner(&n0, &id).await, "n0");
+        drained.push(id);
+    }
+    for node in [&n1, &n2] {
+        for _ in 0..2 {
+            let id = create(node, json!({"mode": "durable"})).await;
+            assert_eq!(owner(&n0, &id).await, node.cluster().node_id().as_str());
+        }
+        node.cluster().advertise().await.unwrap();
+    }
+    // n1 and n2 each take two more of the tenant's graphs: one round
+    // requests the move of all four, the moves it requests counted once.
+    drain(&n0, "n0", false).await;
+    round(n0.cluster()).await;
+    let mut destinations = Vec::new();
+    for id in &drained {
+        destinations.push(destination(&n0, id).await.expect("a move is requested"));
+    }
+    destinations.sort();
+    assert_eq!(destinations, ["n1", "n1", "n2", "n2"]);
+}
+
 #[tokio::test]
 async fn a_drained_node_moves_its_graphs_away() {
     let plane = MemoryControlPlane::new();
