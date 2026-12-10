@@ -117,16 +117,15 @@ impl OwnerCache {
         *round
             .answer
             .get_or_init(|| async {
-                let previous = {
-                    let mut open = self.open.lock();
-                    if Arc::ptr_eq(&open, &round) {
-                        *open = Arc::new(Round {
-                            answer: tokio::sync::OnceCell::new(),
-                            previous: Mutex::new(Some(Arc::clone(&round))),
-                        });
-                    }
-                    round.previous.lock().take()
-                };
+                // Requests arriving from now on join the next round. (When
+                // this read runs again because its first caller gave up,
+                // the open round is replaced once more; its callers still
+                // read, each after it arrived.)
+                *self.open.lock() = Arc::new(Round {
+                    answer: tokio::sync::OnceCell::new(),
+                    previous: Mutex::new(Some(Arc::clone(&round))),
+                });
+                let previous = round.previous.lock().take();
                 if let Some(previous) = previous {
                     // Under way: wait for its answer. Abandoned by its
                     // callers: read in its place.
@@ -369,6 +368,8 @@ mod tests {
         let cache = OwnerCache::default();
         let g = graph("g");
         // Not watched: nothing is kept or used.
+        cache.applied(Revision::new(20));
+        assert_eq!(cache.applied_revision(), None);
         cache.insert(&g, Revision::new(20), &elsewhere("n1", URL));
         assert_eq!(cache.len(), 0);
 

@@ -14,25 +14,28 @@ async fn cluster(test: &str) -> (MemoryControlPlane, [Node; 3]) {
         node(&plane, "n2", test).await,
         node(&plane, "n3", test).await,
     ];
-    nodes[1].cluster().watch_owners();
+    nodes[1]
+        .cluster()
+        .watch_owners(&tokio::runtime::Handle::current());
     (plane, nodes)
 }
 
 /// Lets `node`'s watch apply every change made so far.
 async fn caught_up(plane: &MemoryControlPlane, node: &Node) {
     let current = plane.connect().current_revision().await.unwrap();
-    for _ in 0..10_000 {
-        if node
-            .cluster()
+    let reached = || {
+        node.cluster()
             .owners()
             .applied_revision()
             .is_some_and(|applied| applied >= current)
-        {
-            return;
+    };
+    for _ in 0..10_000 {
+        if reached() {
+            break;
         }
         tokio::task::yield_now().await;
     }
-    panic!("the watch did not reach {current:?}");
+    assert!(reached(), "the watch did not reach {current:?}");
 }
 
 /// A write to `id` on `node`.
@@ -172,4 +175,40 @@ async fn a_cached_hint_follows_a_change_of_owner() {
     assert_hint(&write(&n2, &id).await, "n3", "1");
     assert_eq!(n2.cluster().owners().len(), 1);
     drop((n1, n3));
+}
+
+#[tokio::test]
+async fn the_watch_starts_once_the_control_plane_answers_and_ends_with_its_node() {
+    let plane = MemoryControlPlane::new();
+    let n1 = node(&plane, "n1", "owners-task").await;
+    let n2 = node(&plane, "n2", "owners-task").await;
+    n2.client.set_reachable(false);
+    n2.cluster()
+        .watch_owners(&tokio::runtime::Handle::current());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!n2.cluster().owners().is_watched());
+    // It watches again a second later.
+    n2.client.set_reachable(true);
+    for _ in 0..50 {
+        if n2.cluster().owners().is_watched() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    caught_up(&plane, &n2).await;
+
+    // Gone with its node, at the next change.
+    let cache = Arc::clone(n2.cluster().owners());
+    drop(n2);
+    create(&n1, json!({})).await;
+    for _ in 0..1_000 {
+        if Arc::strong_count(&cache) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(Arc::strong_count(&cache), 1);
+    assert!(!cache.is_watched());
 }

@@ -456,7 +456,7 @@ impl ClusterNode {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        self.watch_owners();
+        self.watch_owners(&handle);
         let weak = Arc::downgrade(&self.inner);
         let every = self.inner.link.timing.renew_every;
         handle.spawn(async move {
@@ -475,14 +475,11 @@ impl ClusterNode {
     }
 
     /// Starts the task that keeps the owner hints of 421 answers current
-    /// ([`owners`]), when built inside a Tokio runtime. [`Self::start`]
-    /// starts it with the other background tasks. It watches the whole
+    /// ([`owners`]) on `handle`. [`Self::start`] starts it with the other
+    /// background tasks. It watches the whole
     /// store, watches again a second after the watch breaks, and ends with
     /// the node.
-    pub(crate) fn watch_owners(&self) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
+    pub(crate) fn watch_owners(&self, handle: &tokio::runtime::Handle) {
         let weak = Arc::downgrade(&self.inner);
         let plane = Arc::clone(&self.inner.link.plane);
         let cache = Arc::clone(&self.inner.owners);
@@ -500,7 +497,7 @@ impl ClusterNode {
 
     /// The owner hints of 421 answers ([`owners`]).
     #[cfg(test)]
-    pub(crate) fn owners(&self) -> &owners::OwnerCache {
+    pub(crate) fn owners(&self) -> &Arc<owners::OwnerCache> {
         &self.inner.owners
     }
 
