@@ -99,7 +99,8 @@ nothing, and keeps the HTTP status and the Knotrel error code
 (`Error::server_error`, `Error::code`). The client retries on its own only
 where the previous attempt applied nothing: a followed owner hint,
 `503 graph_moving` after `Retry-After`, and an endpoint it could not connect
-to. A write that was sent and got no clear answer is an
+to or that answered `503 shutting_down` while draining for a restart (the
+next endpoint is tried, each at most once). A write that was sent and got no clear answer is an
 `Error::OutcomeUnknown`; with an `IdempotencyKey` on a durable graph, or on a
 graph creation, the client resends it with the same key and content and the
 server answers with the original outcome, so it applies at most once.

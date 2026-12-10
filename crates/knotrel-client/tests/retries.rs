@@ -97,7 +97,6 @@ async fn other_503_answers_are_not_retried() {
         "graph_owner_unavailable",
         "busy",
         "memory_busy",
-        "shutting_down",
         "unavailable",
     ] {
         let a = node(move |_, _| fail(503, code)).await;
