@@ -178,7 +178,14 @@ async fn a_bounded_graph_moves_and_stays_bounded() {
         "n0",
         Build {
             server: budget(),
+            // The move commits under the bound however slow the runner.
+            settings: Some(Box::new(|settings: crate::ClusterSettings| {
+                settings
+                    .with_cutover_timeout(crate::ClusterSettings::MAX_CUTOVER_TIMEOUT)
+                    .unwrap()
+            })),
             listening: true,
+            keep_lease: true,
             ..Build::default()
         },
     )
@@ -188,6 +195,7 @@ async fn a_bounded_graph_moves_and_stays_bounded() {
         "n1",
         Build {
             server: budget(),
+            keep_lease: true,
             ..Build::default()
         },
     )
@@ -372,6 +380,9 @@ async fn a_gap_starts_the_copy_over_a_few_times() {
     let plane = MemoryControlPlane::new();
     let n0 = listening(&plane, "n0").await;
     let n1 = node(&plane, "n1").await;
+    // Its copies run long on a slow runner: n0 must serve the graph until
+    // the last one.
+    keep_lease(&n0);
     let (graphs, root) = (graphs(&n1), root(&n1));
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;

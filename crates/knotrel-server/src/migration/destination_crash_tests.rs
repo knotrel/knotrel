@@ -136,10 +136,9 @@ async fn connected(node: &Node, id: &str) -> bool {
 #[tokio::test]
 async fn a_destination_crash_at_any_step_ends_with_one_owner() {
     let plane = MemoryControlPlane::new();
-    let n0 = listening(&plane, "n0").await;
-    // The steps, each with a crash and a restart, may outlast n0's lease.
-    keep_lease(&n0);
-    let mut n1 = Process::start(&plane, "n1", Build::default).await;
+    // The steps commit under the bound however slow the runner is.
+    let n0 = node_built(&plane, "n0", patient_source()).await;
+    let mut n1 = Process::start(&plane, "n1", destination).await;
     for stop in STEPS {
         let id = create(&n0, json!({"mode": "durable"})).await;
         link(&n0, &id, 0).await;
@@ -182,6 +181,14 @@ async fn a_destination_crash_at_any_step_ends_with_one_owner() {
     }
 }
 
+/// A destination that keeps its lease (see [`Build::keep_lease`]).
+fn destination() -> Build {
+    Build {
+        keep_lease: true,
+        ..Build::default()
+    }
+}
+
 /// A source whose cutover bound is short, serving its internal routes: for
 /// the tests whose move must end by the bound passing.
 fn source() -> Build {
@@ -196,13 +203,17 @@ fn patient_source() -> Build {
     source_bounded(crate::ClusterSettings::MAX_CUTOVER_TIMEOUT)
 }
 
-/// A source with cutover bound `bound`, serving its internal routes.
+/// A source with cutover bound `bound`, serving its internal routes and
+/// keeping its lease: a test that runs for long on a slow runner would
+/// otherwise see it stop serving its graphs (409 `graph_not_served` to the
+/// destination's cutover).
 fn source_bounded(bound: Duration) -> Build {
     Build {
         settings: Some(Box::new(move |settings: crate::ClusterSettings| {
             settings.with_cutover_timeout(bound).unwrap()
         })),
         listening: true,
+        keep_lease: true,
         ..Build::default()
     }
 }
@@ -310,10 +321,24 @@ async fn a_source_crash_while_copying_aborts_the_move() {
     link(n0.node(), &id, 10).await;
 }
 
+/// The lease clock of [`tripped_source`], kept across its restarts.
+static SOURCE_CLOCK: std::sync::LazyLock<Arc<TripClock>> = std::sync::LazyLock::new(TripClock::new);
+
+/// A patient source whose bound passes when a test trips its clock,
+/// [`SOURCE_CLOCK`], an hour ahead: for the tests that must see the source
+/// before and after its bound passed, however slow the runner. Only one
+/// test uses it.
+fn tripped_source() -> Build {
+    Build {
+        clock: Some(Arc::clone(&SOURCE_CLOCK) as Arc<dyn knotrel_runtime::LeaseClock>),
+        ..patient_source()
+    }
+}
+
 #[tokio::test]
 async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
     let plane = MemoryControlPlane::new();
-    let mut n0 = Process::start(&plane, "n0", source).await;
+    let mut n0 = Process::start(&plane, "n0", tripped_source).await;
     let n1 = node(&plane, "n1").await;
     // n1 outlives the source's crashes and restarts: keep its lease.
     keep_lease(&n1);
@@ -345,6 +370,7 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
         // the destination commits; it cannot claim the graph meanwhile.
         let mut recovery = recover_source(&n0).await;
         assert!(!recovery.is_done());
+        SOURCE_CLOCK.arm(0);
         eventually(async || {
             let record = n1.client.migration(graph(&id)).await.unwrap();
             record.is_some_and(|record| record.value.state == MigrationState::Aborted)
@@ -358,7 +384,10 @@ async fn a_source_crash_after_p_ends_with_one_owner_whoever_wins() {
         assert!(!quarantined(n0.node(), &id));
         let entry = n1.client.graph(graph(&id)).await.unwrap().unwrap().value;
         assert_eq!(entry.owner, ClusterNodeId::new("n0").unwrap());
-        // After the abort the source adopts the graph again.
+        assert!(SOURCE_CLOCK.disarm(), "the source's clock jumped");
+        // After the abort the source adopts the graph again, under a lease
+        // renewed after the jump.
+        n0.node().cluster().renew().await.unwrap();
         let graphs0 = Graphs::new(&n0.node().config);
         assert!(recovery.round(&n0.node().service, &graphs0).await);
         assert!(connected(n0.node(), &id).await);
@@ -449,21 +478,37 @@ async fn a_copy_quarantined_at_the_handover_is_deleted_after_a_crash() {
 #[tokio::test]
 async fn an_abort_racing_a_commit_whose_answer_was_lost_finds_the_commit() {
     let plane = MemoryControlPlane::new();
-    let n0 = node_built(&plane, "n0", source()).await;
+    // The source's bound passes when the test says, once the commit is
+    // applied, however slow the runner: its clock jumps an hour ahead then.
+    // Under a short bound, a slow publish would let the source abort the
+    // move before the commit, and keep the graph.
+    let clock = TripClock::new();
+    let source = Build {
+        clock: Some(Arc::clone(&clock) as Arc<dyn knotrel_runtime::LeaseClock>),
+        ..patient_source()
+    };
+    let n0 = node_built(&plane, "n0", source).await;
     let n1 = node(&plane, "n1").await;
+    let renewal = keep_lease(&n1);
     let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;
     let mut move_ = cut_over(&n1, &graphs, &id, &root).await;
     publish(&mut move_).await;
     move_.mv.observe(&n1.client).await.unwrap();
-    // The commit is applied, but its answer is lost; the source's bound
-    // passes meanwhile, and its abort finds the commit.
+    // The commit is applied, but its answer is lost. n1's renewal would
+    // take the fault: it stops meanwhile.
+    renewal.abort();
+    let _ = renewal.await;
     n1.client.inject(knotrel_cluster::Fault::LostAnswer);
     let status = move_.mv.commit(&n1.client, move_.position).await;
     assert!(status.is_err() || status == Ok(DestinationStatus::Uncertain));
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(n1.client.pending_faults(), 0);
+    keep_lease(&n1);
+    // The source's bound passes, and its abort finds the commit.
+    clock.arm(0);
     eventually(async || n0.client.claim_of(graph(&id)).await.unwrap().is_none()).await;
+    assert!(clock.disarm(), "the source's clock jumped");
     // The claim is released; the copy stays quarantined until the
     // destination claims the graph.
     assert!(quarantined(&n0, &id));
@@ -486,7 +531,7 @@ async fn an_abort_racing_a_commit_whose_answer_was_lost_finds_the_commit() {
 #[tokio::test]
 async fn a_restarted_node_recovers_its_moves_by_itself() {
     let plane = MemoryControlPlane::new();
-    let n0 = listening(&plane, "n0").await;
+    let n0 = node_built(&plane, "n0", patient_source()).await;
     let background = || Build {
         background: true,
         ..Build::default()
@@ -509,8 +554,9 @@ async fn a_restarted_node_recovers_its_moves_by_itself() {
 #[tokio::test]
 async fn an_installation_starts_over_after_an_earlier_attempt() {
     let plane = MemoryControlPlane::new();
-    let n0 = listening(&plane, "n0").await;
+    let n0 = node_built(&plane, "n0", patient_source()).await;
     let n1 = node(&plane, "n1").await;
+    keep_lease(&n1);
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;
     // An earlier attempt linked the copy's files, and failed to publish.
@@ -549,10 +595,10 @@ async fn commit_image(n1: &Node, id: &str, linked: bool) {
 #[tokio::test]
 async fn a_committed_image_move_is_installed_after_a_destination_crash() {
     let plane = MemoryControlPlane::new();
-    let n0 = listening(&plane, "n0").await;
-    // The rounds, each with a crash and a restart, may outlast n0's lease.
-    keep_lease(&n0);
-    let mut n1 = Process::start(&plane, "n1", Build::default).await;
+    // The image is copied and published after the cutover: under a short
+    // bound a slow runner lets the source abort the move before the commit.
+    let n0 = node_built(&plane, "n0", patient_source()).await;
+    let mut n1 = Process::start(&plane, "n1", destination).await;
     for linked in [false, true] {
         let id = fed(&n0, 1).await;
         let before = stats(&n0, &id).await;
