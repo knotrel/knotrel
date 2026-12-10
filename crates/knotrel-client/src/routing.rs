@@ -8,6 +8,16 @@
 //! that gave it, names the previous hint's node without a higher epoch, or
 //! repeats an earlier hint; it follows only trusted origins and never an
 //! `https://` origin to `http://`.
+//!
+//! A `503 shutting_down` answer (the node drains before a restart and
+//! admitted nothing) sends the same request to the next endpoint that has
+//! not answered `shutting_down` during this attempt, for every route except
+//! a node route: each node is tried at most once, so a cluster whose nodes
+//! all drain ends the attempt with the last `shutting_down` answer. The
+//! hints start again from the new node, and a hint to a node that answered
+//! `shutting_down` ends the attempt with that answer. An attempt therefore
+//! sends at most `(MAX_HOPS + 1)` requests per configured start, plus the
+//! `graph_moving` retries.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
@@ -259,6 +269,10 @@ impl Router {
         let mut target = starts[0].clone();
         let mut hints: Vec<OwnerHint> = Vec::new();
         let mut moving_retries = 0;
+        // The origins that answered `shutting_down` during this attempt:
+        // never sent to again, so at most one per node.
+        let mut draining: Vec<Origin> = Vec::new();
+        let mut last_shutting_down: Option<ServerError> = None;
         loop {
             let answer = match self
                 .transport
@@ -267,11 +281,12 @@ impl Router {
             {
                 Ok(answer) => answer,
                 Err(failure) if !failure.sent => {
-                    if hints.is_empty() && next_start < starts.len() {
+                    if hints.is_empty()
+                        && let Some(next) = next_endpoint(&starts, &mut next_start, &draining)
+                    {
                         self.forget_owner(&call.scope);
                         tracing::debug!(origin = %target, "endpoint unreachable, trying the next one");
-                        target = starts[next_start].clone();
-                        next_start += 1;
+                        target = next;
                         continue;
                     }
                     return Err(Failed::NotApplied(Error::Transport(failure.error)));
@@ -296,6 +311,13 @@ impl Router {
                 && !matches!(call.scope, Scope::Node)
             {
                 match next_hop(&target, &error, &hints, &self.settings) {
+                    // The owner drains: its answer is the last
+                    // `shutting_down`, which ends the attempt below.
+                    Ok((_, origin)) if draining.contains(&origin) => {
+                        tracing::debug!(origin = %origin, "the owner hinted at is shutting down");
+                        let last = last_shutting_down.take().unwrap_or(error);
+                        return Err(Failed::NotApplied(Error::Server(Box::new(last))));
+                    }
                     Ok((hint, origin)) => {
                         tracing::debug!(
                             owner = %hint.node,
@@ -337,6 +359,25 @@ impl Router {
                     continue;
                 }
             }
+            if error.status == 503
+                && error.is("shutting_down")
+                && !matches!(call.scope, Scope::Node)
+            {
+                draining.push(target.clone());
+                last_shutting_down = Some(error.clone());
+                if let Some(next) = next_endpoint(&starts, &mut next_start, &draining) {
+                    self.forget_owner(&call.scope);
+                    tracing::debug!(
+                        origin = %target,
+                        next = %next,
+                        "the node is shutting down; trying the next endpoint"
+                    );
+                    // A fresh start: the next node gives its own hints.
+                    hints.clear();
+                    target = next;
+                    continue;
+                }
+            }
             let unknown = call.is_write() && may_have_applied(&error, &call.dedup);
             let error = Error::Server(Box::new(error));
             return Err(if unknown {
@@ -346,6 +387,18 @@ impl Router {
             });
         }
     }
+}
+
+/// The next origin of `starts`, from `*next` on, that has not answered
+/// `shutting_down`; advances `*next` past it. `None` when none is left.
+fn next_endpoint(starts: &[Origin], next: &mut usize, draining: &[Origin]) -> Option<Origin> {
+    while let Some(origin) = starts.get(*next) {
+        *next += 1;
+        if !draining.contains(origin) {
+            return Some(origin.clone());
+        }
+    }
+    None
 }
 
 /// The server error of a non-success answer.
