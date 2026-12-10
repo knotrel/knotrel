@@ -973,6 +973,29 @@ fn ownership_stamps_and_quarantines_survive_a_restart() {
             txn.graph(&first.id).unwrap().ownership,
             Some(stamp("n1", 2))
         );
+        // Several stamps at once, all or none; no stamp publishes nothing.
+        txn.publish_ownerships(&[]).unwrap();
+        txn.publish_ownerships(&[
+            (second.id.clone(), stamp("n1", 4)),
+            (first.id.clone(), stamp("n1", 3)),
+        ])
+        .unwrap();
+        assert_eq!(
+            txn.graph(&second.id).unwrap().ownership,
+            Some(stamp("n1", 4))
+        );
+        assert!(matches!(
+            txn.publish_ownerships(&[
+                (second.id.clone(), stamp("n1", 5)),
+                (first.id.clone(), stamp("n1", 0))
+            ]),
+            Err(CatalogWriteError::Invalid(_))
+        ));
+        assert_eq!(
+            txn.graph(&second.id).unwrap().ownership,
+            Some(stamp("n1", 4))
+        );
+        txn.publish_ownership(&first.id, stamp("n1", 2)).unwrap();
         assert!(matches!(
             txn.publish_ownership(&first.id, stamp("n1", 0)),
             Err(CatalogWriteError::Invalid(_))

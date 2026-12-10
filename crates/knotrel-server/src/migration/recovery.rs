@@ -178,9 +178,9 @@ impl Recovery {
         for (id, tenant, stamp, entry) in read {
             let adopted = match (stamp.as_ref(), entry) {
                 (Some(stamp), Some(entry)) => {
-                    adopt(service, graphs, &id, &tenant, Some(stamp), Some(entry)).await
+                    adopt(service, graphs, &id, &tenant, Some((stamp, entry))).await
                 }
-                (None, _) => adopt(service, graphs, &id, &tenant, None, None).await,
+                (None, _) => adopt(service, graphs, &id, &tenant, None).await,
                 // A graph whose move was not read yet waits for it.
                 (Some(_), None) => false,
             };
@@ -272,35 +272,32 @@ async fn recover_source(service: &Service, id: &GraphId, tenant: &TenantId, kept
     }
 }
 
-/// Adopts the local graph `id` of `tenant`, recorded with `stamp`, whose
-/// catalog entry was read as `entry` ([`ClusterNode::adopt_read`]), and returns
-/// whether that is settled.
+/// A graph's catalog entry as read, or the error reading it.
+type ReadEntry = Result<
+    Option<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>,
+    knotrel_cluster::ControlPlaneError,
+>;
+
+/// Adopts the local graph `id` of `tenant`, recorded with a stamp whose
+/// catalog entry was read already (`stamped`, the stamp and the entry or
+/// the error reading it; [`ClusterNode::adopt_read`]), and returns whether
+/// that is settled.
 async fn adopt(
     service: &Service,
     graphs: &Graphs,
     id: &GraphId,
     tenant: &TenantId,
-    stamp: Option<&OwnershipStamp>,
-    entry: Option<
-        Result<
-            Option<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>,
-            knotrel_cluster::ControlPlaneError,
-        >,
-    >,
+    stamped: Option<(&OwnershipStamp, ReadEntry)>,
 ) -> bool {
     let cluster = service.cluster().expect("recovery runs in cluster mode");
     let graph = crate::cluster::cluster_graph(id);
-    let Some(stamp) = stamp else {
+    let Some((stamp, entry)) = stamped else {
         // Never claimed here: a move's installed copy (its recovery claims
         // it), or a graph created before the node joined a cluster.
         if let Ok(None) = cluster.entry(graph).await {
             tracing::warn!(graph = %id.as_str(), "the local graph is not in the cluster catalog; it is not served");
         }
         return true;
-    };
-    let entry = match entry {
-        Some(entry) => entry,
-        None => cluster.entry(graph.clone()).await,
     };
     match cluster.adopt_read(tenant, &graph, stamp, entry).await {
         Adoption::Retry => false,

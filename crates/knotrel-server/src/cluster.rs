@@ -945,11 +945,10 @@ impl ClusterNode {
         let mut stamps = Vec::with_capacity(graphs.len());
         let mut recorded = Vec::with_capacity(graphs.len());
         for (tenant, graph, epoch) in graphs {
-            let Ok(local) = knotrel_runtime::GraphId::parse(graph.as_str()) else {
-                continue;
-            };
-            stamps.push((local, self.stamp(epoch)));
-            recorded.push((Arc::<str>::from(graph.as_str()), (tenant, epoch)));
+            if let Ok(local) = knotrel_runtime::GraphId::parse(graph.as_str()) {
+                stamps.push((local, self.stamp(epoch)));
+                recorded.push((Arc::<str>::from(graph.as_str()), (tenant, epoch)));
+            }
         }
         if stamps.is_empty() {
             return;
@@ -2387,6 +2386,7 @@ mod node_tests {
 
         // The end of a graceful shutdown: n1 stops serving, and its claim
         // is released without waiting for its lease to expire.
+        assert!(format!("{:?}", n1.lifecycle).contains("WeakClusterNode"));
         n1.lifecycle.drained().await;
         assert!(n1.cluster().lease().is_none());
         let ops = format!("/v1/graphs/{id}/operations");
