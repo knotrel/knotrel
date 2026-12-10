@@ -6261,6 +6261,7 @@ internal impl core::marker::UnsafeUnpin for knotrel_storage::catalog::OwnershipS
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::OwnershipStamp
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::OwnershipStamp
 experimental knotrel_runtime::CatalogTxn::publish_ownership
+experimental knotrel_runtime::CatalogTxn::publish_ownerships
 experimental knotrel_runtime::CatalogTxn::etcd_cluster_id
 experimental knotrel_runtime::CatalogTxn::publish_etcd_cluster_id
 experimental knotrel_runtime::CatalogTxn::publish_quarantine

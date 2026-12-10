@@ -177,6 +177,9 @@ struct LifecycleInner {
     jobs: AtomicUsize,
     // Woken each time `jobs` drops to zero; the drain loop waits on it.
     jobs_idle: Notify,
+    // The cluster node that leaves the cluster once a graceful shutdown
+    // drained (cluster mode).
+    cluster: std::sync::OnceLock<crate::cluster::WeakClusterNode>,
     // Lets unit tests hold job releases at the decrement boundary.
     #[cfg(all(test, feature = "test-support"))]
     job_release_gate: parking_lot::Mutex<()>,
@@ -238,6 +241,7 @@ impl Lifecycle {
             phase: AtomicU8::new(phase as u8),
             jobs: AtomicUsize::new(0),
             jobs_idle: Notify::new(),
+            cluster: std::sync::OnceLock::new(),
             #[cfg(all(test, feature = "test-support"))]
             job_release_gate: parking_lot::Mutex::new(()),
             #[cfg(feature = "test-support")]
@@ -273,6 +277,27 @@ impl Lifecycle {
     /// Moves any phase to `Draining`; this is irreversible.
     pub fn begin_draining(&self) {
         self.0.phase.store(Phase::Draining as u8, Ordering::Release);
+    }
+
+    /// Has `node` leave its cluster once a graceful shutdown drained
+    /// ([`Self::drained`]). Only the first node given is kept: one
+    /// lifecycle serves one node.
+    pub(crate) fn leave_cluster_when_drained(&self, node: crate::cluster::WeakClusterNode) {
+        let _ = self.0.cluster.set(node);
+    }
+
+    /// Called once a graceful shutdown drained, with no connection or
+    /// graph job left: the cluster node, if any, leaves its cluster, which
+    /// releases its claims ([`crate::cluster::ClusterNode::leave`]).
+    pub(crate) async fn drained(&self) {
+        let node = self
+            .0
+            .cluster
+            .get()
+            .and_then(crate::cluster::WeakClusterNode::upgrade);
+        if let Some(node) = node {
+            node.leave().await;
+        }
     }
 
     /// Tracks an outstanding graph worker job.

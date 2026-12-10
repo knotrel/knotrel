@@ -109,6 +109,7 @@ pub async fn serve(
         let jobs_idle = lifecycle.jobs_idle();
         let active_jobs = lifecycle.outstanding_jobs();
         if draining && tasks.is_empty() && active_jobs == 0 {
+            lifecycle.drained().await;
             return ShutdownOutcome::Drained;
         }
 

@@ -201,9 +201,17 @@ nothing:
   `Retry-After` and retries, up to `max_moving_retries`, if the wait fits in
   the deadline;
 - a connection that could not be opened, for a created graph: it tries the
-  next endpoint.
+  next endpoint;
+- a `503 shutting_down`, from a node draining for a planned restart, for a
+  created graph or a graph creation: it sends the same request to the next
+  endpoint that has not answered `shutting_down` during the call. Each node
+  is tried at most once, and the call ends with the `shutting_down` answer
+  when every endpoint drains, or when the next node points back at the
+  draining owner. The default graph and `GET /v1/info` belong to the primary
+  endpoint, so their `shutting_down` comes back to you. List more than one
+  endpoint for this retry to help.
 
-Every other `503` (`busy`, `graph_owner_unavailable`, `shutting_down`, ...)
+Every other `503` (`busy`, `graph_owner_unavailable`, ...)
 and every transport failure after a request was sent goes back to you,
 because the client cannot tell whether a retry is safe for your
 application. `ServerError::retry_after` gives the server's advice when there
