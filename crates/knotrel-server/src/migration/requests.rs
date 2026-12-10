@@ -22,7 +22,8 @@
 //! too) is left to finish: its own recovery settles it, and the next round
 //! finds the graph here or the record closed. A request whose graph is
 //! already here (the move committed, then the node stopped before removing
-//! it) is removed.
+//! it) is removed. A request naming a graph identifier that is not a
+//! local one is failed, with a warning, and the other requests go on.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -92,6 +93,9 @@ async fn carry_out(
     cluster: &ClusterNode,
     request: Versioned<MoveRequest>,
 ) {
+    let Some(id) = local_id(cluster, &request).await else {
+        return;
+    };
     let graph = request.value.graph.clone();
     let read = async {
         let entry = cluster.entry(graph.clone()).await?;
@@ -108,11 +112,39 @@ async fn carry_out(
     if migration.is_some_and(|record| !record.value.state.is_terminal()) {
         return;
     }
-    let Err(error) = migrate(service, graphs, graph.as_str()).await else {
+    let Err(error) = migrate(service, graphs, id.as_str()).await else {
         return finish(cluster, &request).await;
     };
     failed(service, graphs, &request, error).await;
 }
+
+/// The local identifier of the graph of `request`. The catalog holds any
+/// valid cluster identifier, so a request may name one that no node
+/// creates: it is failed, with a warning naming the identifier, and `None`
+/// is returned, so the task goes on with the other requests.
+async fn local_id(
+    cluster: &ClusterNode,
+    request: &Versioned<MoveRequest>,
+) -> Option<knotrel_runtime::GraphId> {
+    let graph = &request.value.graph;
+    let id = crate::graphs::graph_id(graph.as_str());
+    if id.is_none() {
+        tracing::warn!(
+            graph_id = graph.as_str(),
+            "a move request names a graph identifier that is not a local one; the request is failed"
+        );
+        let failed = cluster
+            .plane()
+            .fail_move(graph.clone(), request.revision, NOT_LOCAL.to_owned())
+            .await;
+        logged(failed, "a failed move request was not marked");
+    }
+    id
+}
+
+/// The reason a request naming a graph identifier that is not a local one
+/// fails with.
+const NOT_LOCAL: &str = "not a graph identifier";
 
 /// Settles the request of a move that failed with `error`. A committed move
 /// only goes forward, and one whose outcome is unknown is resolved: both
@@ -130,12 +162,15 @@ pub(super) async fn failed(
     let cluster = service
         .cluster()
         .expect("move requests exist in cluster mode");
+    let Some(id) = local_id(cluster, request).await else {
+        return;
+    };
     let graph = request.value.graph.clone();
     let here = cluster.entry(graph.clone()).await;
     let committed = matches!(&here, Ok(Some(entry)) if cluster.owns_entry(&entry.value));
     if committed || here.is_err() || matches!(error, MoveError::Unsettled) {
         tracing::warn!(%error, graph_id = graph.as_str(), "a move is not settled yet; it is settled in the background");
-        return settle_later(service, graphs, graph.as_str());
+        return settle_later(service, graphs, id);
     }
     tracing::warn!(%error, graph_id = graph.as_str(), "a requested move failed");
     let failed = cluster
@@ -145,12 +180,10 @@ pub(super) async fn failed(
     logged(failed, "a failed move request was not marked");
 }
 
-/// Resolves, in a task of its own, the move of graph `graph_id` to this
+/// Resolves, in a task of its own, the move of graph `id` to this
 /// node as a restarted node does ([`super::destination::take_over_committed`]):
 /// takes the graph over if the move committed, else ends the move.
-fn settle_later(service: &Service, graphs: &Graphs, graph_id: &str) {
-    let id = knotrel_runtime::GraphId::parse(graph_id);
-    let id = id.expect("cluster graph identifiers are local ones");
+fn settle_later(service: &Service, graphs: &Graphs, id: knotrel_runtime::GraphId) {
     drop(super::destination::take_over_committed(
         service,
         &graphs.config,
