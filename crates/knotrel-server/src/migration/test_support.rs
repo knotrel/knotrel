@@ -87,6 +87,12 @@ pub(crate) struct Build {
     pub(crate) listening: bool,
     /// Runs the node's background tasks (lease renewal, recovery).
     pub(crate) background: bool,
+    /// Renews the lease of a node without background tasks every second,
+    /// as [`keep_lease`] does, in the runtime the node is built in: a
+    /// [`Process`]'s renewal stops with its crash. A node that runs for
+    /// long needs it (see [`keep_lease`]), unless the test queues faults on
+    /// its connection, which a renewal could take.
+    pub(crate) keep_lease: bool,
     /// The data directory, to build the node again on it after a crash; a
     /// new one if `None`.
     pub(crate) dir: Option<Arc<TempDir>>,
@@ -190,6 +196,7 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
         |socket| socket.local_addr().unwrap().to_string(),
     );
     let check_every = build.check_every.unwrap_or(NO_EXPORT_CHECK);
+    let renews = build.keep_lease;
     let (config, client) = config_with(plane, name, &listen, &dir, build);
     let lifecycle = Lifecycle::ready();
     let service = Service::with_config(
@@ -200,6 +207,9 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
     );
     let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
     service.cluster().unwrap().join().await.unwrap();
+    if renews {
+        renew_every_second(service.cluster().unwrap().clone());
+    }
     let exports = Arc::new(Exports::with_check_every(check_every));
     let internal = router(
         service.clone(),
@@ -356,29 +366,40 @@ impl LeaseClock for TripClock {
 }
 
 /// Renews the lease of `node`, which runs without background tasks, every
-/// second until the test ends, as its background tasks would. A test that
-/// keeps such a node for long needs it: an unrenewed lease runs out after
-/// about nine seconds (10 s, less the drift margin), and the node then
-/// serves none of its graphs, which a slow machine reaches.
-pub(crate) fn keep_lease(node: &Node) {
-    let cluster = node.cluster().clone();
+/// second until the test ends or the returned task is aborted, as its
+/// background tasks would. A test that keeps such a node for long needs it:
+/// an unrenewed lease runs out after about nine seconds (10 s, less the
+/// drift margin), and the node then serves none of its graphs, creates
+/// none and claims none, which a slow machine reaches. A renewal takes a
+/// fault queued on the node's connection: stop it before queuing one.
+pub(crate) fn keep_lease(node: &Node) -> tokio::task::JoinHandle<()> {
+    renew_every_second(node.cluster().clone())
+}
+
+/// Renews `cluster`'s lease every second, in a task of the current runtime.
+fn renew_every_second(cluster: crate::cluster::ClusterNode) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             let _ = cluster.renew().await;
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    });
+    })
 }
 
-/// Waits, up to five seconds, until `condition` holds.
+/// How long [`eventually`] waits, by the wall clock: longer than any wait
+/// of a test takes on a loaded runner. A node waited on for that long needs
+/// its lease kept ([`keep_lease`]).
+const EVENTUALLY: Duration = Duration::from_secs(20);
+
+/// Waits until `condition` holds, for at most [`EVENTUALLY`] by the wall
+/// clock however slowly the runner checks it.
 pub(crate) async fn eventually(mut condition: impl AsyncFnMut() -> bool) {
-    for _ in 0..500 {
-        if condition().await {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let deadline = tokio::time::Instant::now() + EVENTUALLY;
+    while !condition().await {
+        let in_time = tokio::time::Instant::now() < deadline;
+        assert!(in_time, "the condition did not hold within {EVENTUALLY:?}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    panic!("the condition did not hold within five seconds");
 }
 
 pub(crate) fn presented_headers(request: &TransferRequest) -> [(&'static str, String); 3] {

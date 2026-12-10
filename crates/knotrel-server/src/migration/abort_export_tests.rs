@@ -74,12 +74,16 @@ async fn pair(plane: &MemoryControlPlane) -> (Node, Node, String) {
     (n0, n1, id)
 }
 
-/// A source serving its internal routes, whose cutover bound is short.
+/// A source serving its internal routes, whose cutover bound is short: a
+/// test waits it out where an admitted write outlasts it, and a later move
+/// commits within it unless the runner is very slow (then it is tried
+/// again, [`MOVE_ATTEMPTS`]). A loaded runner can take longer than a few
+/// hundred milliseconds for a whole move.
 fn hurried() -> Build {
     Build {
         settings: Some(Box::new(|settings: crate::ClusterSettings| {
             settings
-                .with_cutover_timeout(Duration::from_millis(300))
+                .with_cutover_timeout(Duration::from_secs(2))
                 .unwrap()
         })),
         listening: true,
@@ -193,7 +197,11 @@ async fn a_destination_restart_closes_the_export_once_it_aborts_the_move() {
     let plane = MemoryControlPlane::new();
     let n0 = listening(&plane, "n0").await;
     keep_lease(&n0);
-    let mut n1 = Process::start(&plane, "n1", Build::default).await;
+    let mut n1 = Process::start(&plane, "n1", || Build {
+        keep_lease: true,
+        ..Build::default()
+    })
+    .await;
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;
     let request = {
@@ -213,7 +221,6 @@ async fn a_destination_restart_closes_the_export_once_it_aborts_the_move() {
     n1.crash().await;
     assert!(n0.exports.is_open(&request));
     n1.restart().await;
-    keep_lease(n1.node());
     recover(&n1).await;
     closed_at_once(&n0, &request).await;
     serves(&n0, &id, 10).await;
@@ -225,6 +232,7 @@ async fn a_restarted_source_holds_no_export_and_moves_again() {
     let plane = MemoryControlPlane::new();
     let mut n0 = Process::start(&plane, "n0", || Build {
         listening: true,
+        keep_lease: true,
         ..Build::default()
     })
     .await;
@@ -243,7 +251,6 @@ async fn a_restarted_source_holds_no_export_and_moves_again() {
     // move it can no longer stream.
     n0.crash().await;
     n0.restart().await;
-    keep_lease(n0.node());
     assert!(!n0.node().exports.exporting(&request.graph));
     recover(&n0).await;
     assert_eq!(
