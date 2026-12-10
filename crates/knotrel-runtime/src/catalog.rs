@@ -1165,6 +1165,29 @@ impl CatalogTxn<'_> {
         self.publish(next)
     }
 
+    /// Records each of `stamps` as [`Self::publish_ownership`] does, in one
+    /// publication: a node about to claim many graphs again, after a
+    /// restart, records their epochs at once. Recording no stamp publishes
+    /// nothing (cluster mode, Experimental).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish_ownership`], for the first stamp refused; nothing
+    /// is recorded then.
+    pub fn publish_ownerships(
+        &mut self,
+        stamps: &[(GraphId, OwnershipStamp)],
+    ) -> Result<(), CatalogWriteError> {
+        if stamps.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.published.clone();
+        for (id, stamp) in stamps {
+            next.set_ownership(id.as_str(), stamp.clone())?;
+        }
+        self.publish(next)
+    }
+
     /// The ID of the etcd cluster the data directory belongs to, if
     /// recorded ([`Catalog::etcd_cluster_id`]).
     #[must_use]

@@ -19,7 +19,7 @@
 //!   commit, once the same claim is made; any other record leaves it
 //!   quarantined.
 //!
-//! Then each local graph is adopted ([`ClusterNode::adopt`], ADR 0026
+//! Then each local graph is adopted ([`ClusterNode::adopt_read`], ADR 0026
 //! decision 5), once its own move, if any, was read: the node claims it
 //! again when the catalog names this node at the epoch recorded in the
 //! local catalog, or one less, quarantines it when the catalog names
@@ -41,7 +41,9 @@
 //! The first round reads one migration record per catalogued local graph and
 //! one per move found as a destination; later rounds only those left. That is
 //! O(graphs on this node) control plane reads, nothing proportional to the
-//! cluster.
+//! cluster. The epochs a round claims are recorded in one publication of
+//! the local catalog ([`ClusterNode::record_all`]), not one per graph: each
+//! publication rewrites and syncs the whole catalog.
 //!
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
 //! [ADR 0031]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0031-owner-loss-and-catalog-cleanup.md
@@ -148,10 +150,41 @@ impl Recovery {
                 self.destinations.insert(name);
             }
         }
+        let cluster = service.cluster().expect("recovery runs in cluster mode");
+        // Each catalog entry is read first, and the epochs the node claims
+        // are recorded at once: one publication of the local catalog for
+        // all the graphs, not one per graph.
+        let mut read = Vec::with_capacity(self.adoptions.len());
+        let mut epochs = Vec::new();
         for (id, tenant, stamp) in std::mem::take(&mut self.adoptions) {
             // A graph whose move was not read yet waits for it.
             let pending = self.sources.iter().any(|(source, ..)| *source == id);
-            if pending || !adopt(service, graphs, &id, &tenant, stamp.as_ref()).await {
+            let entry = match (&stamp, pending) {
+                (Some(stamp), false) => {
+                    let graph = crate::cluster::cluster_graph(&id);
+                    let entry = cluster.entry(graph.clone()).await;
+                    if let Ok(Some(entry)) = &entry
+                        && let Some(epoch) = cluster.readoption_epoch(stamp, &entry.value)
+                    {
+                        epochs.push((tenant.clone(), graph, epoch));
+                    }
+                    Some(entry)
+                }
+                _ => None,
+            };
+            read.push((id, tenant, stamp, entry));
+        }
+        cluster.record_all(epochs).await;
+        for (id, tenant, stamp, entry) in read {
+            let adopted = match (stamp.as_ref(), entry) {
+                (Some(stamp), Some(entry)) => {
+                    adopt(service, graphs, &id, &tenant, Some(stamp), Some(entry)).await
+                }
+                (None, _) => adopt(service, graphs, &id, &tenant, None, None).await,
+                // A graph whose move was not read yet waits for it.
+                (Some(_), None) => false,
+            };
+            if !adopted {
                 self.adoptions.push((id, tenant, stamp));
             }
         }
@@ -239,14 +272,21 @@ async fn recover_source(service: &Service, id: &GraphId, tenant: &TenantId, kept
     }
 }
 
-/// Adopts the local graph `id` of `tenant`, recorded with `stamp`
-/// ([`ClusterNode::adopt`]), and returns whether that is settled.
+/// Adopts the local graph `id` of `tenant`, recorded with `stamp`, whose
+/// catalog entry was read as `entry` ([`ClusterNode::adopt_read`]), and returns
+/// whether that is settled.
 async fn adopt(
     service: &Service,
     graphs: &Graphs,
     id: &GraphId,
     tenant: &TenantId,
     stamp: Option<&OwnershipStamp>,
+    entry: Option<
+        Result<
+            Option<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>,
+            knotrel_cluster::ControlPlaneError,
+        >,
+    >,
 ) -> bool {
     let cluster = service.cluster().expect("recovery runs in cluster mode");
     let graph = crate::cluster::cluster_graph(id);
@@ -258,7 +298,11 @@ async fn adopt(
         }
         return true;
     };
-    match cluster.adopt(tenant, &graph, stamp).await {
+    let entry = match entry {
+        Some(entry) => entry,
+        None => cluster.entry(graph.clone()).await,
+    };
+    match cluster.adopt_read(tenant, &graph, stamp, entry).await {
         Adoption::Retry => false,
         Adoption::Deleting(entry) => {
             crate::graphs::complete_cluster_deletion(service, graphs, &entry).await;

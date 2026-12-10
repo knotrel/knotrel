@@ -40,6 +40,11 @@
 //! epoch is quarantined. Any other failure leaves the lease as it is: the
 //! deadline passes by itself if renewals keep failing.
 //!
+//! Once a graceful shutdown drained, the node leaves the cluster
+//! ([`ClusterNode::leave`]): it stops serving, then revokes its lease, so a
+//! restart on the same data directory claims its graphs again at once
+//! instead of waiting for the lease to expire.
+//!
 //! # Epoch records and restarts
 //!
 //! Before each claim the node records the epoch it is about to claim, with
@@ -52,7 +57,7 @@
 //!
 //! A restarted node holds no claim. [`crate::migration::recovery`] first
 //! resolves the planned moves it took part in, then adopts each local graph
-//! with [`ClusterNode::adopt`]: the node claims it again when the catalog names
+//! with [`ClusterNode::adopt_read`]: the node claims it again when the catalog names
 //! this node at the stamped epoch, or one less, and quarantines its copy
 //! when the catalog names another owner or epoch, or has no entry for the
 //! graph ([ADR 0026] decision 5, [ADR 0031]). A local copy is deleted only
@@ -248,6 +253,30 @@ pub(crate) struct ClusterNode {
     inner: Arc<Inner>,
 }
 
+/// A [`ClusterNode`] that does not keep it alive
+/// ([`ClusterNode::downgrade`]).
+#[derive(Clone)]
+pub(crate) struct WeakClusterNode(std::sync::Weak<Inner>);
+
+impl std::fmt::Debug for WeakClusterNode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WeakClusterNode").finish_non_exhaustive()
+    }
+}
+
+// The public `Lifecycle` holds a `WeakClusterNode` and must stay unwind
+// safe, as it was in 1.5.0. The handle only upgrades to the node, whose
+// state stays consistent under its own locks, as for `ControlPlaneLink`.
+impl std::panic::UnwindSafe for WeakClusterNode {}
+impl std::panic::RefUnwindSafe for WeakClusterNode {}
+
+impl WeakClusterNode {
+    /// The node, while it lives.
+    pub(crate) fn upgrade(&self) -> Option<ClusterNode> {
+        self.0.upgrade().map(|inner| ClusterNode { inner })
+    }
+}
+
 struct Inner {
     node: ClusterNodeId,
     client_url: String,
@@ -265,6 +294,9 @@ struct Inner {
     state: Arc<Ownerships>,
     /// Serializes joining and renewing, so a renewal never races a rejoin.
     membership: tokio::sync::Mutex<()>,
+    /// Set once this node left the cluster at the end of a graceful
+    /// shutdown ([`ClusterNode::leave`]): it never joins again.
+    left: std::sync::atomic::AtomicBool,
     /// The revision and advertised capacity of this node's latest
     /// registration ([`placement`]).
     registration: Mutex<(knotrel_cluster::Revision, String)>,
@@ -354,7 +386,7 @@ pub(crate) async fn pin_etcd_cluster(
     )
 }
 
-/// What [`ClusterNode::adopt`] did with a local graph after a restart.
+/// What [`ClusterNode::adopt_read`] did with a local graph after a restart.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Adoption {
     /// Claimed again at this epoch.
@@ -432,6 +464,7 @@ impl ClusterNode {
                     claims: Mutex::new(Claims::default()),
                 }),
                 membership: tokio::sync::Mutex::new(()),
+                left: std::sync::atomic::AtomicBool::new(false),
                 registration: Mutex::new((knotrel_cluster::Revision::ZERO, String::new())),
                 creating: Mutex::default(),
                 move_slots: Mutex::default(),
@@ -470,6 +503,9 @@ impl ClusterNode {
 
     /// One maintenance step: join when there is no lease, else renew.
     pub(crate) async fn maintain(&self) -> Result<(), ControlPlaneError> {
+        if self.has_left() {
+            return Ok(());
+        }
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
         if held {
             self.renew().await?;
@@ -595,6 +631,11 @@ impl ClusterNode {
         if matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. }) {
             return Ok(());
         }
+        if self.has_left() {
+            return Err(ControlPlaneError::Unavailable(
+                "this node left the cluster".into(),
+            ));
+        }
         let plane = &self.inner.link.plane;
         // Nothing is joined, so nothing is claimed, without the check.
         if let Err(error) = pin_etcd_cluster(plane.as_ref(), &self.inner.persistence).await {
@@ -662,6 +703,47 @@ impl ClusterNode {
             Err(error) => {
                 tracing::warn!(node = %self.inner.node, %error, "lease renewal failed");
                 Err(error)
+            }
+        }
+    }
+
+    /// A handle on this node that does not keep it alive.
+    pub(crate) fn downgrade(&self) -> WeakClusterNode {
+        WeakClusterNode(Arc::downgrade(&self.inner))
+    }
+
+    /// Whether this node left the cluster ([`Self::leave`]).
+    fn has_left(&self) -> bool {
+        self.inner.left.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Leaves the cluster at the end of a graceful shutdown, once no
+    /// request or graph job is left: this node stops serving its graphs
+    /// (it forgets its lease and claims) and never joins again, then it
+    /// revokes its lease, which releases every claim bound to it. A node
+    /// restarted on the same data directory then claims its graphs again
+    /// at once instead of waiting for the lease to expire.
+    ///
+    /// Revoking is to the control plane what the lease's expiry is, only
+    /// sooner, and this node stopped serving first: no other node can own
+    /// one of its graphs while it still serves it. When the revocation
+    /// fails, the lease expires by itself.
+    pub(crate) async fn leave(&self) {
+        let _membership = self.inner.membership.lock().await;
+        self.inner
+            .left
+            .store(true, std::sync::atomic::Ordering::Release);
+        let previous = std::mem::replace(&mut *self.inner.state.lease.lock(), LeaseState::None);
+        self.inner.state.claims.lock().held.clear();
+        let LeaseState::Held { lease, .. } = previous else {
+            return;
+        };
+        match self.inner.link.plane.revoke_lease(lease).await {
+            Ok(()) => {
+                tracing::info!(node = %self.inner.node, "left the cluster; the node's claims are released")
+            }
+            Err(error) => {
+                tracing::warn!(node = %self.inner.node, %error, "left the cluster; the node's claims are released when its lease expires")
             }
         }
     }
@@ -826,9 +908,16 @@ impl ClusterNode {
         let stamp = self.stamp(epoch);
         let published = crate::graphs::joined(
             tokio::task::spawn_blocking(move || {
-                persistence
-                    .catalog()
-                    .transaction()
+                let catalog = persistence.catalog();
+                let mut transaction = catalog.transaction();
+                // Already recorded durably ([`Self::record_all`]).
+                let ownership = transaction
+                    .graph(&local)
+                    .and_then(|graph| graph.ownership.as_ref());
+                if ownership == Some(&stamp) {
+                    return Ok(());
+                }
+                transaction
                     .publish_ownership(&local, stamp)
                     .map_err(|error| error.to_string())
             })
@@ -840,6 +929,48 @@ impl ClusterNode {
                 "the epoch to claim could not be recorded in the data directory: {error}"
             ))
         })
+    }
+
+    /// Records, in one publication of the local catalog, the epoch this
+    /// node is about to claim for each of `graphs` (tenant, graph, epoch),
+    /// so that each claim that follows finds its epoch recorded already
+    /// ([`Self::record`]) instead of publishing the catalog once per graph.
+    /// A node restarted with many graphs claims them all again this way.
+    /// When the publication fails, nothing is recorded, and each claim
+    /// records its own epoch.
+    pub(crate) async fn record_all(
+        &self,
+        graphs: Vec<(knotrel_runtime::TenantId, knotrel_cluster::GraphId, Epoch)>,
+    ) {
+        let mut stamps = Vec::with_capacity(graphs.len());
+        let mut recorded = Vec::with_capacity(graphs.len());
+        for (tenant, graph, epoch) in graphs {
+            let Ok(local) = knotrel_runtime::GraphId::parse(graph.as_str()) else {
+                continue;
+            };
+            stamps.push((local, self.stamp(epoch)));
+            recorded.push((Arc::<str>::from(graph.as_str()), (tenant, epoch)));
+        }
+        if stamps.is_empty() {
+            return;
+        }
+        let persistence = Arc::clone(&self.inner.persistence);
+        let published = crate::graphs::joined(
+            tokio::task::spawn_blocking(move || {
+                persistence
+                    .catalog()
+                    .transaction()
+                    .publish_ownerships(&stamps)
+                    .map_err(|error| error.to_string())
+            })
+            .await,
+        );
+        match published {
+            Ok(()) => self.inner.state.claims.lock().recorded.extend(recorded),
+            Err(error) => {
+                tracing::warn!(%error, "the epochs to claim could not be recorded at once; each claim records its own");
+            }
+        }
     }
 
     /// The ownership stamp of `epoch` claimed by this node.
@@ -928,7 +1059,7 @@ impl ClusterNode {
     /// Quarantines the local copy of `graph` ([`Self::quarantine`]), then
     /// records the quarantine in the local catalog, so no later startup
     /// loads the copy ([ADR 0026] decision 5). A failed publication is
-    /// logged: after a restart, [`Self::adopt`] quarantines the copy again.
+    /// logged: after a restart, [`Self::adopt_read`] quarantines the copy again.
     pub(crate) async fn quarantine_durably(&self, tenant: &knotrel_runtime::TenantId, graph: &str) {
         self.quarantine(tenant, graph);
         let Ok(local) = knotrel_runtime::GraphId::parse(graph) else {
@@ -953,8 +1084,39 @@ impl ClusterNode {
         }
     }
 
+    /// [`Self::adopt_read`], reading the graph's catalog entry first.
+    #[cfg(test)]
+    pub(crate) async fn adopt(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        graph: &knotrel_cluster::GraphId,
+        stamp: &knotrel_storage::catalog::OwnershipStamp,
+    ) -> Adoption {
+        let entry = self.inner.link.plane.graph(graph.clone()).await;
+        self.adopt_read(tenant, graph, stamp, entry).await
+    }
+
+    /// The epoch [`Self::adopt_read`] claims for a local graph recorded with
+    /// `stamp` whose catalog entry is `entry`, if it claims it: the entry
+    /// names this node, is not being deleted, and is at the stamped epoch
+    /// or one less.
+    pub(crate) fn readoption_epoch(
+        &self,
+        stamp: &knotrel_storage::catalog::OwnershipStamp,
+        entry: &CatalogEntry,
+    ) -> Option<Epoch> {
+        let stamped = Epoch::new(stamp.epoch);
+        let current = entry.epoch;
+        let claimed = stamp.node == self.inner.node.as_str()
+            && entry.owner == self.inner.node
+            && entry.state != CatalogState::Deleting
+            && (current == stamped || current.next() == Some(stamped));
+        claimed.then(|| current.next()).flatten()
+    }
+
     /// Adopts, after a restart, the local graph `graph` of `tenant`, whose
-    /// local catalog entry carries `stamp` ([ADR 0026] decision 5,
+    /// local catalog entry carries `stamp` and whose cluster catalog entry
+    /// was read as `entry` (or the error reading it) ([ADR 0026] decision 5,
     /// [ADR 0031] decision 2):
     ///
     /// - a stamp of another node is left to the operator
@@ -978,11 +1140,12 @@ impl ClusterNode {
     /// Run it after the graph's planned move, if any, was resolved: a move
     /// that committed changed the owner, so the copy is quarantined, never
     /// claimed.
-    pub(crate) async fn adopt(
+    pub(crate) async fn adopt_read(
         &self,
         tenant: &knotrel_runtime::TenantId,
         graph: &knotrel_cluster::GraphId,
         stamp: &knotrel_storage::catalog::OwnershipStamp,
+        entry: Result<Option<knotrel_cluster::Versioned<CatalogEntry>>, ControlPlaneError>,
     ) -> Adoption {
         let held = self
             .inner
@@ -999,7 +1162,7 @@ impl ClusterNode {
             tracing::warn!(%graph, recorded_by = %stamp.node, "the local copy was recorded by another node; only the operator may adopt it");
             return Adoption::Foreign;
         }
-        let entry = match self.inner.link.plane.graph(graph.clone()).await {
+        let entry = match entry {
             Ok(Some(entry)) => entry,
             Ok(None) => {
                 tracing::error!(%graph, "the cluster catalog has no entry for this node's graph; quarantining this copy, not deleting it");
@@ -1814,6 +1977,7 @@ mod node_tests {
         config: ServerConfig,
         clock: Arc<TripClock>,
         dir: std::path::PathBuf,
+        lifecycle: Lifecycle,
     }
 
     impl Drop for Node {
@@ -1888,7 +2052,11 @@ mod node_tests {
                 lifecycle.clone(),
                 &config,
             );
-            let app = crate::build_router_from_service(service.clone(), config.clone(), lifecycle);
+            let app = crate::build_router_from_service(
+                service.clone(),
+                config.clone(),
+                lifecycle.clone(),
+            );
             Node {
                 service,
                 app,
@@ -1897,6 +2065,7 @@ mod node_tests {
                 config,
                 clock,
                 dir,
+                lifecycle,
             }
         }
 
@@ -2189,6 +2358,59 @@ mod node_tests {
         let twin = build("n1", "membership-twin").service(&plane);
         assert!(twin.cluster().join().await.is_err());
         assert!(twin.cluster().lease().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_drained_node_leaves_the_cluster_and_releases_its_claims_at_once() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "leave").await;
+        let n2 = node(&plane, "n2", "leave").await;
+        let id = create(&n1, json!({})).await;
+        let client = plane.connect();
+        let adopt = || {
+            client.adopt(
+                ClaimRequest {
+                    graph: graph(&id),
+                    node: node_id("n2"),
+                    lease: n2.cluster().lease().unwrap().0,
+                    expected_epoch: Epoch::new(1),
+                },
+                node_id("n1"),
+            )
+        };
+        // n1's claim holds the graph while its lease lives.
+        assert!(matches!(
+            adopt().await,
+            Err(ControlPlaneError::Conflict(Conflict::ClaimHeld { .. }))
+        ));
+
+        // The end of a graceful shutdown: n1 stops serving, and its claim
+        // is released without waiting for its lease to expire.
+        n1.lifecycle.drained().await;
+        assert!(n1.cluster().lease().is_none());
+        let ops = format!("/v1/graphs/{id}/operations");
+        let (status, _, body) = send(&n1, "POST", &ops, &[], Some(link())).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let nodes = plane.connect().nodes().await.unwrap();
+        assert!(nodes.iter().all(|node| node.value.node != node_id("n1")));
+        assert_eq!(adopt().await.unwrap().value.epoch.get(), 2);
+        // A node that left never joins again; leaving again does nothing.
+        n1.cluster().maintain().await.unwrap();
+        assert!(n1.cluster().join().await.is_err());
+        n1.cluster().leave().await;
+        assert!(n1.cluster().lease().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_node_whose_revocation_fails_still_stops_serving_when_it_leaves() {
+        let _logs = quiet_logs();
+        let plane = MemoryControlPlane::new();
+        let n1 = node(&plane, "n1", "leave-fails").await;
+        n1.client.inject(Fault::Unavailable);
+        n1.cluster().leave().await;
+        assert!(n1.cluster().lease().is_none());
+        assert!(!n1.cluster().has_valid_lease());
     }
 
     #[tokio::test]

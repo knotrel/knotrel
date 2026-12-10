@@ -335,8 +335,10 @@ fn build_router_from_service(
         routing::{get, post},
     };
     let graph_resources = std::sync::Arc::new(graphs::Graphs::new(&config));
-    // In cluster mode the owner completes the deletions other nodes mark.
+    // In cluster mode the owner completes the deletions other nodes mark,
+    // and the node leaves the cluster once a graceful shutdown drained.
     if let Some(cluster) = service.cluster() {
+        lifecycle.leave_cluster_when_drained(cluster.downgrade());
         cluster.start_deletions(service.downgrade(), std::sync::Arc::clone(&graph_resources));
     }
     // In cluster mode a restarted node resolves the moves it took part in.

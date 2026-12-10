@@ -136,6 +136,78 @@ async fn a_restarted_node_serves_its_graphs_again() {
     }
 }
 
+/// The sequence number of `node`'s latest local catalog publication.
+fn publication(node: &Node) -> u64 {
+    let persistence = node.config.persistence().unwrap();
+    let root = persistence.catalog().layout().root().to_owned();
+    std::fs::read_dir(root)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            name.strip_prefix("catalog-")?
+                .strip_suffix(".knrc")?
+                .parse()
+                .ok()
+        })
+        .max()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_restarted_node_records_the_epochs_it_claims_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let plane = MemoryControlPlane::new();
+    let mut n1 = Process::start(&plane, "n1", Build::default).await;
+    let mut ids = Vec::new();
+    for _ in 0..3 {
+        ids.push(create(n1.node(), json!({"mode": "source_managed"})).await);
+    }
+    n1.crash().await;
+    n1.restart().await;
+    let node = n1.node();
+    let _logs = quiet_logs();
+    let graphs = Graphs::new(&node.config);
+    let mut recovery = Recovery::scan(&graphs);
+    // Nothing can be recorded: nothing is claimed, and the next round
+    // tries again.
+    let root = node
+        .config
+        .persistence()
+        .unwrap()
+        .catalog()
+        .layout()
+        .root()
+        .to_owned();
+    let mode = std::fs::metadata(&root).unwrap().permissions();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let done = recovery.round(&node.service, &graphs).await;
+    std::fs::set_permissions(&root, mode).unwrap();
+    assert!(!done);
+    for id in &ids {
+        assert!(node.client.claim_of(graph(id)).await.unwrap().is_none());
+    }
+    assert!(recovery.round(&node.service, &graphs).await);
+    drop((recovery, graphs));
+    // After the next restart, one publication records the three epochs,
+    // then each is claimed.
+    n1.crash().await;
+    n1.restart().await;
+    let node = n1.node();
+    let graphs = Graphs::new(&node.config);
+    let mut recovery = Recovery::scan(&graphs);
+    let before = publication(node);
+    assert!(recovery.round(&node.service, &graphs).await);
+    assert_eq!(publication(node), before + 1);
+    for id in &ids {
+        assert_eq!(entry(node, id).await.unwrap().epoch, Epoch::new(3));
+        assert_eq!(
+            recorded(node, id),
+            Some((GraphLifecycle::Active, Some(stamp("n1", 3))))
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_copy_the_catalog_gave_away_is_quarantined_for_good() {
     let plane = MemoryControlPlane::new();

@@ -214,6 +214,7 @@ pub fn knotrel_runtime::CatalogTxn::publish_creation(&mut self, graph: &knotrel_
 pub fn knotrel_runtime::CatalogTxn::publish_deleting(&mut self, id: &knotrel_runtime::GraphId) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_etcd_cluster_id(&mut self, id: u64) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_ownership(&mut self, id: &knotrel_runtime::GraphId, stamp: knotrel_storage::catalog::OwnershipStamp) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
+pub fn knotrel_runtime::CatalogTxn::publish_ownerships(&mut self, stamps: &[(knotrel_runtime::GraphId, knotrel_storage::catalog::OwnershipStamp)]) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_quarantine(&mut self, id: &knotrel_runtime::GraphId) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CatalogTxn::publish_record(&mut self, id: &knotrel_runtime::GraphId, record: &knotrel_runtime::GraphRecord) -> core::result::Result<(), knotrel_runtime::CatalogWriteError>
 #[non_exhaustive] pub enum knotrel_runtime::CatalogWriteError
