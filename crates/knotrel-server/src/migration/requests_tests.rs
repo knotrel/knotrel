@@ -295,3 +295,95 @@ fn a_failure_reason_is_cut_at_a_character_boundary() {
     let short = MoveError::Ended;
     assert_eq!(reason(&short), short.to_string());
 }
+
+/// Catalogues, through the plane of `node`, an active graph `id` on n0
+/// whose identifier is a valid cluster one but no local one, and requests
+/// its move to n1.
+async fn malformed_request(node: &Node, id: &str) -> knotrel_cluster::Versioned<MoveRequest> {
+    use knotrel_cluster::{
+        ClaimRequest, Epoch, NewGraph, NewMoveRequest, ReservationRequest, Room, TenantId,
+    };
+    let n0 = ClusterNodeId::new("n0").unwrap();
+    let n1 = ClusterNodeId::new("n1").unwrap();
+    let source = node.client.node(n0.clone()).await.unwrap().unwrap();
+    node.client
+        .create_graph(NewGraph {
+            graph: graph(id),
+            tenant: TenantId::local_default(),
+            record: "{}".into(),
+            owner: n0.clone(),
+            creation: None,
+            tenant_max_graphs: None,
+            reservation: ReservationRequest {
+                bytes: 0,
+                registration: source.revision,
+                room: Room::UNBOUNDED,
+            },
+            now_ms: 0,
+        })
+        .await
+        .unwrap();
+    node.client
+        .claim(ClaimRequest {
+            graph: graph(id),
+            node: n0.clone(),
+            lease: source.value.lease,
+            expected_epoch: Epoch::ZERO,
+        })
+        .await
+        .unwrap();
+    node.client
+        .activate_graph(graph(id), n0, Epoch::new(1))
+        .await
+        .unwrap();
+    let destination = node.client.node(n1.clone()).await.unwrap().unwrap();
+    node.client
+        .request_move(NewMoveRequest {
+            graph: graph(id),
+            destination: n1,
+            reservation: ReservationRequest {
+                bytes: 0,
+                registration: destination.revision,
+                room: Room::UNBOUNDED,
+            },
+            now_ms: 0,
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_request_naming_no_local_graph_is_failed_and_the_next_one_is_carried_out() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    // Sorted before the valid identifier: read first.
+    let bad = "bad-graph";
+    malformed_request(&n0, bad).await;
+    request(&n0, &id, "n1").await;
+    round(&n1.service, &graphs(&n1)).await;
+    let Some(MoveRequestState::Failed { reason }) = state(&n0, bad).await else {
+        panic!("the request naming no local graph did not fail");
+    };
+    assert_eq!(reason, NOT_LOCAL);
+    assert_eq!(owner(&n0, bad).await, "n0");
+    // The valid request after it is carried out in the same round.
+    assert_eq!(owner(&n0, &id).await, "n1");
+    assert_eq!(state(&n0, &id).await, None);
+    assert_eq!(reserved(&n0, "n1").await, 0);
+    link(&n1, &id, 10).await;
+}
+
+#[tokio::test]
+async fn an_unsettled_move_naming_no_local_graph_is_failed_not_settled() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    keep_lease(&n0);
+    let pending = malformed_request(&n0, "bad-graph").await;
+    failed(&n1.service, &graphs(&n1), &pending, MoveError::Unsettled).await;
+    assert!(matches!(
+        state(&n0, "bad-graph").await,
+        Some(MoveRequestState::Failed { .. })
+    ));
+    assert_eq!(reserved(&n0, "n1").await, 0);
+}
