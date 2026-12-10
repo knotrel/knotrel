@@ -24,7 +24,8 @@
 //!   answers once it sees the activation ([ADR 0030] decisions 1 and 2).
 //! - **Routing.** [`ClusterNode::locate`] reads a graph's catalog entry and
 //!   its owner's registration, so the HTTP layer can answer a request for a
-//!   graph this node does not serve ([ADR 0027]).
+//!   graph this node does not serve ([ADR 0027]). The owner hints are cached
+//!   while a catalog watch proves them current ([`owners`]).
 //!
 //! # Lease maintenance
 //!
@@ -96,6 +97,7 @@ use crate::service::GraphState;
 
 pub(crate) mod admin;
 pub(crate) mod copies;
+pub(crate) mod owners;
 pub(crate) mod placement;
 
 /// The lease time-to-live and renewal pacing of a node.
@@ -279,6 +281,8 @@ struct Inner {
     /// The data directory, whose catalog records the epochs and the
     /// quarantined copies, and whose graphs this node's capacity counts.
     persistence: Arc<crate::persistence::Persistence>,
+    /// The owner hints of the graphs other nodes own ([`owners`]).
+    owners: Arc<owners::OwnerCache>,
 }
 
 /// Why [`pin_etcd_cluster`] refused the etcd cluster.
@@ -437,6 +441,7 @@ impl ClusterNode {
                 move_slots: Mutex::default(),
                 gates: Arc::default(),
                 persistence,
+                owners: Arc::default(),
             }),
         }
     }
@@ -451,6 +456,7 @@ impl ClusterNode {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
+        self.watch_owners(&handle);
         let weak = Arc::downgrade(&self.inner);
         let every = self.inner.link.timing.renew_every;
         handle.spawn(async move {
@@ -466,6 +472,33 @@ impl ClusterNode {
                 tokio::time::sleep(pause).await;
             }
         });
+    }
+
+    /// Starts the task that keeps the owner hints of 421 answers current
+    /// ([`owners`]) on `handle`. [`Self::start`] starts it with the other
+    /// background tasks. It watches the whole
+    /// store, watches again a second after the watch breaks, and ends with
+    /// the node.
+    pub(crate) fn watch_owners(&self, handle: &tokio::runtime::Handle) {
+        let weak = Arc::downgrade(&self.inner);
+        let plane = Arc::clone(&self.inner.link.plane);
+        let cache = Arc::clone(&self.inner.owners);
+        handle.spawn(async move {
+            let live = || weak.strong_count() > 0;
+            while live() {
+                match owners::follow(plane.as_ref(), &cache, live).await {
+                    Ok(false) => return,
+                    Ok(true) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
+                }
+            }
+        });
+    }
+
+    /// The owner hints of 421 answers ([`owners`]).
+    #[cfg(test)]
+    pub(crate) fn owners(&self) -> &Arc<owners::OwnerCache> {
+        &self.inner.owners
     }
 
     /// One maintenance step: join when there is no lease, else renew.
@@ -1226,11 +1259,33 @@ impl ClusterNode {
     /// Reads where `graph` lives, for a request this node does not serve.
     ///
     /// Two linearizable reads at most: the catalog entry, then the owner's
-    /// registration when another node owns it.
+    /// registration when another node owns it. While the owner hints are
+    /// watched ([`owners`]), one shared read of the current revision comes
+    /// first, and a hint the cache proves current at that revision replaces
+    /// the two reads.
     pub(crate) async fn locate(&self, graph: &knotrel_cluster::GraphId) -> Located {
-        self.read_location(graph)
+        let cache = &self.inner.owners;
+        let confirmed = if cache.is_watched() {
+            match cache.confirm(self.inner.link.plane.as_ref()).await {
+                Ok(revision) => Some(revision),
+                Err(()) => return Located::Unreachable,
+            }
+        } else {
+            None
+        };
+        if let Some(revision) = confirmed
+            && let Some(located) = cache.lookup(graph, revision)
+        {
+            return located;
+        }
+        let located = self
+            .read_location(graph)
             .await
-            .unwrap_or(Located::Unreachable)
+            .unwrap_or(Located::Unreachable);
+        if let Some(revision) = confirmed {
+            cache.insert(graph, revision, &located);
+        }
+        located
     }
 
     /// The reads of [`Self::locate`]; an error means the catalog cannot be
@@ -2582,6 +2637,7 @@ mod node_tests {
     }
 
     mod contract;
+    mod owners;
     mod placement;
 
     /// The deletion task's inputs for `node`.
