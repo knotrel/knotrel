@@ -31,6 +31,11 @@ pub enum Outcome {
 ///   client waits `Retry-After` and resends, within the call's deadline,
 ///   and reaches the caller as [`Error::Server`] only when the deadline
 ///   leaves no room for another attempt;
+/// - `503 shutting_down` means the node drains for a restart and admitted
+///   nothing; the client sends the request to the next endpoint, and it
+///   reaches the caller as [`Error::Server`] only when no endpoint is left
+///   that has not drained (or for the default graph, which belongs to the
+///   primary endpoint);
 /// - a write whose answer was lost after it was sent (timeout, closed
 ///   connection, `503 commit_unconfirmed`) may have been applied:
 ///   [`Error::OutcomeUnknown`].

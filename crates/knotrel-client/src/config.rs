@@ -277,8 +277,10 @@ impl fmt::Debug for Settings {
 /// - **Endpoints** ([`Self::endpoint`]): the nodes the client sends a
 ///   request to first, the first one primary. The default graph and
 ///   `GET /v1/info` belong to one node, so they always go to the primary
-///   endpoint. A request for a created graph that cannot reach an endpoint
-///   (nothing was sent) goes to the next one.
+///   endpoint. A request for a created graph, or a graph creation, that
+///   cannot reach an endpoint (nothing was sent), or that an endpoint
+///   refuses with `503 shutting_down` while it drains for a restart, goes
+///   to the next one; each node is tried at most once per call.
 /// - **Trusted endpoints** ([`Self::trusted_endpoint`]): further origins
 ///   the client accepts in an owner hint. Every endpoint is trusted too. An
 ///   owner hint to any other origin is not followed, and the call fails

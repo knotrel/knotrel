@@ -289,11 +289,47 @@ async fn secrets_stay_out_of_debug_and_logs() {
         .await
         .unwrap();
 
+    // A drain: the entry hints at a node that is shutting down, which is
+    // also the next endpoint, so the one after it answers.
+    let draining = node(|_, _| {
+        Reply::Json(
+            503,
+            serde_json::json!({"result": "error", "code": "shutting_down", "message": "m"}),
+        )
+    })
+    .await;
+    let draining_url = draining.url.clone();
+    let hinting = node(move |_, _| not_owned("n1", &draining_url, 1)).await;
+    let serving = node(|_, _| changed()).await;
+    Client::builder()
+        .endpoint(&hinting.url)
+        .unwrap()
+        .endpoint(&draining.url)
+        .unwrap()
+        .endpoint(&serving.url)
+        .unwrap()
+        .credentials(Credentials::basic("app", "pa55word-secret"))
+        .build()
+        .unwrap()
+        .graph(GraphId::new("g_4").unwrap())
+        .batch(&batch)
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            hinting.seen().len(),
+            draining.seen().len(),
+            serving.seen().len()
+        ),
+        (1, 1, 1)
+    );
+
     let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     assert!(logs.contains("following an owner hint"), "{logs}");
     assert!(logs.contains("resending a write"), "{logs}");
     assert!(logs.contains("owner hint not followed"), "{logs}");
     assert!(logs.contains("the graph is moving"), "{logs}");
+    assert!(logs.contains("the node is shutting down"), "{logs}");
     for secret in [
         "pa55word-secret",
         "api-key-secret",
