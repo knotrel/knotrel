@@ -78,7 +78,12 @@
 //!   waits `Retry-After` and retries, a bounded number of times
 //!   ([`ClientBuilder::max_moving_retries`]);
 //! - a connection that could not be opened, for a created graph: the next
-//!   endpoint is tried.
+//!   endpoint is tried;
+//! - `503 shutting_down`, from a node draining for a planned restart, for a
+//!   created graph or a graph creation: the next endpoint that has not
+//!   answered `shutting_down` is tried, each at most once, so the call ends
+//!   with that answer when every endpoint drains. The default graph and
+//!   `GET /v1/info` belong to the primary endpoint and are not retried.
 //!
 //! Every other `503`, and every transport error after the request was sent,
 //! goes back to the caller. A write that was sent and got no answer saying
