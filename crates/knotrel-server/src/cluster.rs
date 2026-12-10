@@ -942,14 +942,14 @@ impl ClusterNode {
         &self,
         graphs: Vec<(knotrel_runtime::TenantId, knotrel_cluster::GraphId, Epoch)>,
     ) {
-        let mut stamps = Vec::with_capacity(graphs.len());
-        let mut recorded = Vec::with_capacity(graphs.len());
-        for (tenant, graph, epoch) in graphs {
-            if let Ok(local) = knotrel_runtime::GraphId::parse(graph.as_str()) {
-                stamps.push((local, self.stamp(epoch)));
-                recorded.push((Arc::<str>::from(graph.as_str()), (tenant, epoch)));
-            }
-        }
+        let (stamps, recorded): (Vec<_>, Vec<_>) = graphs
+            .into_iter()
+            .filter_map(|(tenant, graph, epoch)| {
+                let local = knotrel_runtime::GraphId::parse(graph.as_str()).ok()?;
+                let key = Arc::<str>::from(graph.as_str());
+                Some(((local, self.stamp(epoch)), (key, (tenant, epoch))))
+            })
+            .unzip();
         if stamps.is_empty() {
             return;
         }
