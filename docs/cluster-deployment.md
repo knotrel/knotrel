@@ -281,12 +281,18 @@ Restart one node at a time:
 
 1. Stop the node with the usual graceful shutdown. Its created graphs answer
    503 `graph_owner_unavailable` on every node from then on; other nodes'
-   graphs are not affected.
+   graphs are not affected. Once the node has finished its requests, it
+   leaves the cluster and gives up its lease and its claims.
 2. Start it again with the same `KNOTREL_CLUSTER_NODE_ID` and data directory.
    It joins the cluster with a new lease, completes or aborts any move it
-   took part in, and claims its graphs again under new epochs. A graceful
-   stop does not release the node's claims, so they are claimed again once
-   the previous lease has expired: up to 10 seconds after the stop.
+   took part in, and claims its graphs again under new epochs.
+   - After a graceful stop, the node joins and claims its graphs right away.
+     The time this takes grows with the number of graphs on the node: a few
+     seconds for about 1,000 graphs.
+   - After a crash, a forced stop, or a graceful stop that did not finish
+     within `KNOTREL_SHUTDOWN_TIMEOUT_MS`, the node could not give up its
+     lease. The restarted node joins only once that lease has expired, up to
+     10 seconds after the stop, and then claims its graphs.
 3. Wait until the node serves its graphs again before restarting the next
    one. `/ready` describes the node and its default graph as in 1.4 and does
    not wait for the cluster: check instead that an owner-only read of one of
