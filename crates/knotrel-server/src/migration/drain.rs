@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use knotrel_cluster::{
     ClusterNodeId, Conflict, ControlPlaneError, Drain, GraphId, GraphState, NewMoveRequest,
-    NodeRegistration, ReservationRequest, TenantId, Versioned,
+    NodeRegistration, ReservationRequest, Room, TenantId, Versioned,
 };
 
 use crate::cluster::ClusterNode;
@@ -88,12 +88,41 @@ pub(crate) async fn round(cluster: &ClusterNode) {
 }
 
 /// The registrations read in a round, the nodes found full, and each
-/// tenant's graphs per node, counting the moves requested in the round.
+/// tenant's graphs per node: as catalogued when first counted in the round,
+/// and with the moves requested in the round.
 #[derive(Default)]
 struct Targets {
     nodes: Option<Vec<Versioned<NodeRegistration>>>,
     full: Vec<ClusterNodeId>,
-    tenants: BTreeMap<TenantId, TenantGraphs>,
+    tenants: BTreeMap<TenantId, Counted>,
+}
+
+/// One tenant's graphs per node: `catalogued` as read from the catalog,
+/// `placing` with the moves requested in the round added.
+struct Counted {
+    catalogued: TenantGraphs,
+    placing: TenantGraphs,
+}
+
+/// The room a move to `node` reserves in: `node`'s advertised room for a
+/// tenant with `catalogued` graphs there, or `chosen` when its
+/// advertisement cannot be read.
+///
+/// The moves requested earlier in the round each hold a reservation on
+/// their destination, which the control plane counts against this room;
+/// counting them in the tenant's graphs too would count each twice, and
+/// refuse a node that still has room.
+fn reservation_room(
+    nodes: &[Versioned<NodeRegistration>],
+    node: &ClusterNodeId,
+    catalogued: u64,
+    chosen: Room,
+) -> Room {
+    nodes
+        .iter()
+        .find(|registration| registration.value.node == *node)
+        .and_then(|registration| Capacity::decode(&registration.value.advertised))
+        .map_or(chosen, |capacity| capacity.room_for(catalogued))
 }
 
 /// Requests the move of `graph` away from this node, or deletes it under a
@@ -131,6 +160,10 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
         let Some(counted) = logged(counted, "the tenant's graphs cannot be counted") else {
             return;
         };
+        let counted = Counted {
+            placing: counted.clone(),
+            catalogued: counted,
+        };
         targets.tenants.insert(tenant.clone(), counted);
     }
     for _ in 0..ATTEMPTS {
@@ -157,7 +190,7 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             nodes,
             &targets.full,
             0,
-            &targets.tenants[tenant],
+            &targets.tenants[tenant].placing,
         )
         else {
             let id = graph.as_str();
@@ -170,7 +203,12 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             reservation: ReservationRequest {
                 bytes: 0,
                 registration,
-                room,
+                room: reservation_room(
+                    nodes,
+                    &node,
+                    targets.tenants[tenant].catalogued.on(&node),
+                    room,
+                ),
             },
             now_ms: wall_clock_ms(),
         };
@@ -188,7 +226,7 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
                     .get_mut(tenant)
                     .filter(|_| requested.is_some())
                 {
-                    counted.add(node);
+                    counted.placing.add(node);
                 }
                 return;
             }
