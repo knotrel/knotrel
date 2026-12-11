@@ -520,6 +520,57 @@ mod tests {
         assert_eq!(reads.load(Ordering::SeqCst), 2);
     }
 
+    /// When a round's first caller gives up during its read, another caller
+    /// of the round reads in its place, and the round that opened meanwhile
+    /// stays open.
+    #[tokio::test]
+    async fn an_abandoned_read_is_made_again_for_the_rounds_other_callers() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::task::Poll;
+
+        async fn poll_once<F: Future>(future: Pin<&mut F>) -> Option<F::Output> {
+            let mut future = Some(future);
+            std::future::poll_fn(|cx| {
+                Poll::Ready(match future.take().unwrap().poll(cx) {
+                    Poll::Ready(output) => Some(output),
+                    Poll::Pending => None,
+                })
+            })
+            .await
+        }
+
+        let cache = OwnerCache::default();
+        let reads = AtomicU64::new(0);
+        let gate = tokio::sync::Semaphore::new(0);
+        let read = || async {
+            let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.acquire().await.unwrap().forget();
+            Ok(Revision::new(n))
+        };
+        let mut first = Box::pin(cache.confirm_with(read));
+        let mut leader = Box::pin(cache.confirm_with(read));
+        let mut follower = Box::pin(cache.confirm_with(read));
+        assert_eq!(poll_once(first.as_mut()).await, None);
+        // The second round: its leader waits for the first read, and the
+        // follower joins it.
+        assert_eq!(poll_once(leader.as_mut()).await, None);
+        assert_eq!(poll_once(follower.as_mut()).await, None);
+        gate.add_permits(1);
+        assert_eq!(poll_once(first.as_mut()).await, Some(Ok(Revision::new(1))));
+        // The leader starts the second read, then gives up.
+        assert_eq!(poll_once(leader.as_mut()).await, None);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        drop(leader);
+        gate.add_permits(1);
+        assert_eq!(follower.await, Ok(Revision::new(3)));
+        // A later request joins the round that opened when the second read
+        // started.
+        gate.add_permits(1);
+        assert_eq!(cache.confirm_with(read).await, Ok(Revision::new(4)));
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
+    }
+
     #[tokio::test]
     async fn concurrent_confirmations_share_a_read_started_after_them() {
         let plane = knotrel_cluster::MemoryControlPlane::new();
