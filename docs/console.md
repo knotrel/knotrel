@@ -536,7 +536,12 @@ against server 1.5.0. Against server 1.4.0, 37 of 38 passed in the first
 run; the remaining keyboard test (focus in a node's action menu, Chromium)
 passed in each of three reruns, and on Firefox in the same run. Server 1.3
 was not tested again with console 1.5, so it is outside the 1.5 range;
-console 1.4 keeps its range.
+console 1.4 keeps its range. Console 1.6.0 was verified on 2026-12-11
+against the server built from the release branch (version 1.6.0, `833d07a`)
+and against server 1.5.0 built from tag `v1.5.0` (`0eba04d`): browser tests,
+Chromium and Firefox, 38 of 38 against each server. Server 1.4 was not tested
+again with console 1.6, so it is outside the 1.6 range; console 1.5 keeps its
+range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
