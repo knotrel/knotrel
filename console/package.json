@@ -1,6 +1,6 @@
 {
   "name": "@knotrel/console",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "private": true,
   "description": "Knotrel operational console: a static React application distributed as a container image and a versioned static archive.",
   "license": "Elastic-2.0",
@@ -30,8 +30,8 @@
     "archive": "node scripts/package-static.mjs"
   },
   "knotrel": {
-    "supportedServer": ">=1.4.0 <1.6.0",
-    "openapiSha256": "9caa43e99fa1184b93c4e2d84d41642ed4161091d87c823489ca16a3fdc41029"
+    "supportedServer": ">=1.5.0 <1.7.0",
+    "openapiSha256": "7b39d665d2ee11754c4e316847fa693679ec546941bbc3e9ecf15e9a378dedba"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
