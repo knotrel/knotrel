@@ -113,25 +113,44 @@ impl OwnerCache {
     ///
     /// When the control plane cannot be read.
     pub(crate) async fn confirm(&self, plane: &dyn ControlPlane) -> Result<Revision, ()> {
+        self.confirm_with(|| read_revision(plane)).await
+    }
+
+    /// [`Self::confirm`] with `read` as the revision read.
+    ///
+    /// A round stays open, so that requests arriving join it, until its own
+    /// read starts: first it waits for the round before it, which may be
+    /// under way. Its read therefore starts after every request it serves
+    /// arrived, and at most one read is in flight.
+    async fn confirm_with<F, Fut>(&self, read: F) -> Result<Revision, ()>
+    where
+        F: Fn() -> Fut,
+        Fut: Future<Output = Result<Revision, ()>>,
+    {
         let round = Arc::clone(&*self.open.lock());
         *round
             .answer
             .get_or_init(|| async {
-                // Requests arriving from now on join the next round. (When
-                // this read runs again because its first caller gave up,
-                // the open round is replaced once more; its callers still
-                // read, each after it arrived.)
-                *self.open.lock() = Arc::new(Round {
-                    answer: tokio::sync::OnceCell::new(),
-                    previous: Mutex::new(Some(Arc::clone(&round))),
-                });
                 let previous = round.previous.lock().take();
                 if let Some(previous) = previous {
                     // Under way: wait for its answer. Abandoned by its
                     // callers: read in its place.
-                    let _ = previous.answer.get_or_init(|| read_revision(plane)).await;
+                    let _ = previous.answer.get_or_init(&read).await;
                 }
-                read_revision(plane).await
+                // This round's read starts now: requests arriving from now
+                // on join the next round, which waits for this one. (When
+                // this read runs again because its first caller gave up,
+                // the next round is already open.)
+                {
+                    let mut open = self.open.lock();
+                    if Arc::ptr_eq(&open, &round) {
+                        *open = Arc::new(Round {
+                            answer: tokio::sync::OnceCell::new(),
+                            previous: Mutex::new(Some(Arc::clone(&round))),
+                        });
+                    }
+                }
+                read().await
             })
             .await
     }
@@ -458,6 +477,98 @@ mod tests {
             &elsewhere("n1", URL),
         );
         assert_eq!(cache.len(), 1);
+    }
+
+    /// Requests that arrive while a read is under way all share the next
+    /// read (knotrel/knotrel#190: each of them used to start its own round,
+    /// so 421 answers queued behind one read each).
+    #[tokio::test]
+    async fn requests_arriving_during_a_read_share_the_next_one() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let cache = OwnerCache::default();
+        let reads = AtomicU64::new(0);
+        let gate = tokio::sync::Semaphore::new(0);
+        let read = || async {
+            let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.acquire().await.unwrap().forget();
+            Ok(Revision::new(n))
+        };
+        let driver = async {
+            // Let the first request start its read and the others arrive.
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(reads.load(Ordering::SeqCst), 1);
+            gate.add_permits(1);
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            // Enough for every read a faulty round structure would start, so
+            // that it fails on the count below instead of waiting forever.
+            gate.add_permits(8);
+        };
+        let (first, a, b, c, d, ()) = tokio::join!(
+            cache.confirm_with(read),
+            cache.confirm_with(read),
+            cache.confirm_with(read),
+            cache.confirm_with(read),
+            cache.confirm_with(read),
+            driver,
+        );
+        assert_eq!(first, Ok(Revision::new(1)));
+        assert_eq!([a, b, c, d], [Ok(Revision::new(2)); 4]);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    /// When a round's first caller gives up during its read, another caller
+    /// of the round reads in its place, and the round that opened meanwhile
+    /// stays open.
+    #[tokio::test]
+    async fn an_abandoned_read_is_made_again_for_the_rounds_other_callers() {
+        use std::pin::Pin;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::task::Poll;
+
+        async fn poll_once<F: Future>(future: Pin<&mut F>) -> Option<F::Output> {
+            let mut future = Some(future);
+            std::future::poll_fn(|cx| {
+                Poll::Ready(match future.take().unwrap().poll(cx) {
+                    Poll::Ready(output) => Some(output),
+                    Poll::Pending => None,
+                })
+            })
+            .await
+        }
+
+        let cache = OwnerCache::default();
+        let reads = AtomicU64::new(0);
+        let gate = tokio::sync::Semaphore::new(0);
+        let read = || async {
+            let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.acquire().await.unwrap().forget();
+            Ok(Revision::new(n))
+        };
+        let mut first = Box::pin(cache.confirm_with(read));
+        let mut leader = Box::pin(cache.confirm_with(read));
+        let mut follower = Box::pin(cache.confirm_with(read));
+        assert_eq!(poll_once(first.as_mut()).await, None);
+        // The second round: its leader waits for the first read, and the
+        // follower joins it.
+        assert_eq!(poll_once(leader.as_mut()).await, None);
+        assert_eq!(poll_once(follower.as_mut()).await, None);
+        gate.add_permits(1);
+        assert_eq!(poll_once(first.as_mut()).await, Some(Ok(Revision::new(1))));
+        // The leader starts the second read, then gives up.
+        assert_eq!(poll_once(leader.as_mut()).await, None);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        drop(leader);
+        gate.add_permits(1);
+        assert_eq!(follower.await, Ok(Revision::new(3)));
+        // A later request joins the round that opened when the second read
+        // started.
+        gate.add_permits(1);
+        assert_eq!(cache.confirm_with(read).await, Ok(Revision::new(4)));
+        assert_eq!(reads.load(Ordering::SeqCst), 4);
     }
 
     #[tokio::test]
