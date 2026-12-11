@@ -230,7 +230,7 @@ regression qualification, engine/competitor comparisons and algorithm
 experiments, each labelled with the version and host it actually measured.
 [Performance by version](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-by-version.md) summarizes, for
 users, the comparison of the current release with the previous qualified
-release (v1.5.0 against v1.4.0), with its limits, and the
+release (v1.6.0 against v1.5.0), with its limits, and the
 [performance site](https://knotrel.github.io/knotrel-benchmarks/) publishes
 the release reports from 1.0.0. Earlier comparisons are
 kept separately in the [performance history](https://github.com/knotrel/knotrel-benchmarks/blob/main/history/performance-history.md);
@@ -348,6 +348,15 @@ waits the 5 s of `Retry-After` before its retry
 ([release notes](docs/releases/v1.5.0-release-notes.md#performance-qualification),
 [report](https://github.com/knotrel/knotrel-benchmarks/blob/cf8add132f7b7915f9f7b0a1f53bdb2d0a581217/results/v1.5.0-qualification/REPORT.md),
 [campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.5.0-qualification.html)).
+v1.6.0 was measured against v1.5.0 on the paths that changed. The default
+request and feeder paths pass (12 of 12 measurements within 1.5 %). Feeder
+catch-up under 16 query clients could not be measured in conforming
+conditions, so the v1.5.0 exception still applies. In cluster mode, a request
+sent to a node that does not own the graph costs etcd about half the CPU of
+v1.5.0, but with 16 concurrent clients such requests are answered more slowly
+than in v1.5.0
+([release notes](docs/releases/v1.6.0-release-notes.md#performance-qualification),
+[report](https://github.com/knotrel/knotrel-benchmarks/blob/e9a794f7b53b77163d472ae25c04838617cf2eaf/results/v1.6.0-qualification/REPORT.md)).
 
 ## Installing a release
 
