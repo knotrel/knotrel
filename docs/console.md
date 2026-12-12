@@ -17,7 +17,7 @@ Insight:
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
 
-> **Status: released (1.6.0, 2026-12-11)**, together with server 1.6.0.
+> **Status: released (1.6.0, 2026-12-12)**, together with server 1.6.0.
 > Image `ghcr.io/knotrel/knotrel-console:1.6.0`; archive on the
 > [GitHub Release v1.6.0](https://github.com/knotrel/knotrel/releases/tag/v1.6.0).
 
