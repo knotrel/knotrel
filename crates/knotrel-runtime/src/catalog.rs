@@ -32,7 +32,9 @@
 //!     [`CatalogTxn::finish_deletion`] then removes the files and the entry.
 //!   - In cluster mode (new in 1.5.0, Experimental),
 //!     [`CatalogTxn::publish_ownership`] records the epoch a node is about
-//!     to claim, before it claims ([ADR 0026] decision 3), and
+//!     to claim, before it claims ([ADR 0026] decision 3);
+//!     [`CatalogTxn::publish_ownerships`] (new in 1.6.0) records the epochs
+//!     of many graphs in one publication, and
 //!     [`CatalogTxn::publish_quarantine`] keeps a copy the cluster gave to
 //!     another node out of every later startup (decision 5). A quarantined
 //!     graph is reported in [`StartupReport::quarantined`], never in
@@ -1168,7 +1170,7 @@ impl CatalogTxn<'_> {
     /// Records each of `stamps` as [`Self::publish_ownership`] does, in one
     /// publication: a node about to claim many graphs again, after a
     /// restart, records their epochs at once. Recording no stamp publishes
-    /// nothing (cluster mode, Experimental).
+    /// nothing (cluster mode, Experimental, new in 1.6.0).
     ///
     /// # Errors
     ///

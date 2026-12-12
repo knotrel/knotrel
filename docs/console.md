@@ -17,9 +17,9 @@ Insight:
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
 
-> **Status: released (1.5.0, 2026-12-09)**, together with server 1.5.0.
-> Image `ghcr.io/knotrel/knotrel-console:1.5.0`; archive on the
-> [GitHub Release v1.5.0](https://github.com/knotrel/knotrel/releases/tag/v1.5.0).
+> **Status: released (1.6.0, 2026-12-11)**, together with server 1.6.0.
+> Image `ghcr.io/knotrel/knotrel-console:1.6.0`; archive on the
+> [GitHub Release v1.6.0](https://github.com/knotrel/knotrel/releases/tag/v1.6.0).
 
 The console is a static React application, released as its own artifacts
 (never inside the Rust crates or binary) and distributed in two forms:
@@ -536,14 +536,19 @@ against server 1.5.0. Against server 1.4.0, 37 of 38 passed in the first
 run; the remaining keyboard test (focus in a node's action menu, Chromium)
 passed in each of three reruns, and on Firefox in the same run. Server 1.3
 was not tested again with console 1.5, so it is outside the 1.5 range;
-console 1.4 keeps its range.
+console 1.4 keeps its range. Console 1.6.0 was verified on 2026-12-11
+against the server built from the release branch (version 1.6.0, `833d07a`)
+and against server 1.5.0 built from tag `v1.5.0` (`0eba04d`): browser tests,
+Chromium and Firefox, 38 of 38 against each server. Server 1.4 was not tested
+again with console 1.6, so it is outside the 1.6 range; console 1.5 keeps its
+range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
 
 The console declares the server versions it supports in
 `console/package.json` (`knotrel.supportedServer`, currently
-`>=1.4.0 <1.6.0`): servers 1.4.x and 1.5.x, the same and the previous
+`>=1.5.0 <1.7.0`): servers 1.5.x and 1.6.x, the same and the previous
 minor. The range is read with npm (node-semver) rules, under which it admits
 no prerelease.
 It also records the SHA-256 of the `docs/openapi.yaml` revision it was
