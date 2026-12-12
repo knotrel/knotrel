@@ -349,7 +349,8 @@ waits the 5 s of `Retry-After` before its retry
 [report](https://github.com/knotrel/knotrel-benchmarks/blob/cf8add132f7b7915f9f7b0a1f53bdb2d0a581217/results/v1.5.0-qualification/REPORT.md),
 [campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.5.0-qualification.html)).
 v1.6.0 was measured against v1.5.0 on the paths that changed. The default
-request and feeder paths pass (12 of 12 measurements within 1.5 %). With 16
+request and feeder paths pass (12 of 12 measurements, all within 1.5 % except one p99 that improved by
+2.9 %). With 16
 query clients the feeder kept 49.5 % of its unloaded rate, below the 50 %
 target, so the v1.5.0 exception still applies (v1.5.0 kept 56.5 % in the same
 run; the difference is not resolved). In cluster mode, with 16 concurrent
