@@ -349,14 +349,15 @@ waits the 5 s of `Retry-After` before its retry
 [report](https://github.com/knotrel/knotrel-benchmarks/blob/cf8add132f7b7915f9f7b0a1f53bdb2d0a581217/results/v1.5.0-qualification/REPORT.md),
 [campaign](https://knotrel.github.io/knotrel-benchmarks/campaigns/v1.5.0-qualification.html)).
 v1.6.0 was measured against v1.5.0 on the paths that changed. The default
-request and feeder paths pass (12 of 12 measurements within 1.5 %). Feeder
-catch-up under 16 query clients could not be measured in conforming
-conditions, so the v1.5.0 exception still applies. In cluster mode, a request
-sent to a node that does not own the graph costs etcd about half the CPU of
-v1.5.0, but with 16 concurrent clients such requests are answered more slowly
-than in v1.5.0
+request and feeder paths pass (12 of 12 measurements within 1.5 %). With 16
+query clients the feeder kept 49.5 % of its unloaded rate, below the 50 %
+target, so the v1.5.0 exception still applies (v1.5.0 kept 56.5 % in the same
+run; the difference is not resolved). In cluster mode, with 16 concurrent
+clients, a node that does not own the graph serves about four times as many
+421 answers per second as v1.5.0, at about one sixteenth of the etcd CPU per
+answer
 ([release notes](docs/releases/v1.6.0-release-notes.md#performance-qualification),
-[report](https://github.com/knotrel/knotrel-benchmarks/blob/e9a794f7b53b77163d472ae25c04838617cf2eaf/results/v1.6.0-qualification/REPORT.md)).
+[report](https://github.com/knotrel/knotrel-benchmarks/blob/19b8d000d91825b8f4abc0ac9668ce699583ac22/results/v1.6.0-qualification/REPORT.md)).
 
 ## Installing a release
 
