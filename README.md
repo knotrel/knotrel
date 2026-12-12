@@ -357,7 +357,7 @@ clients, a node that does not own the graph serves about four times as many
 421 answers per second as v1.5.0, at about one sixteenth of the etcd CPU per
 answer
 ([release notes](docs/releases/v1.6.0-release-notes.md#performance-qualification),
-[report](https://github.com/knotrel/knotrel-benchmarks/blob/19b8d000d91825b8f4abc0ac9668ce699583ac22/results/v1.6.0-qualification/REPORT.md)).
+[report](https://github.com/knotrel/knotrel-benchmarks/blob/0c2d6da9b1fc2b9f1a026efaa2e3ee8cf60f563f/results/v1.6.0-qualification/REPORT.md)).
 
 ## Installing a release
 
