@@ -32,27 +32,52 @@ pub enum GraphOp {
 }
 
 impl GraphOp {
-    /// The operation fields of a Knotrel feeder event.
-    pub fn json_fields(&self, event: &mut serde_json::Map<String, serde_json::Value>) {
-        use serde_json::Value::{Bool, String as S};
-        let id = |n: &u64| S(n.to_string());
-        let (op, fields): (&str, Vec<(&str, serde_json::Value)>) = match self {
-            Self::AddNode(n) => ("add_node", vec![("node", id(n))]),
-            Self::RemoveNode(n) => ("remove_node", vec![("node", id(n))]),
-            Self::SetNodeActive(n, a) => (
-                "set_node_active",
-                vec![("node", id(n)), ("active", Bool(*a))],
-            ),
-            Self::Link(s, t) => ("link", vec![("source", id(s)), ("target", id(t))]),
-            Self::Cut(s, t) => ("cut", vec![("source", id(s)), ("target", id(t))]),
-            Self::SetEdgeEnabled(s, t, e) => (
-                "set_edge_enabled",
-                vec![("source", id(s)), ("target", id(t)), ("enabled", Bool(*e))],
-            ),
-        };
-        event.insert("op".into(), S(op.into()));
-        for (k, v) in fields {
-            event.insert(k.into(), v);
+    /// Number of entries [`GraphOp::serialize_fields`] writes.
+    pub(crate) fn field_count(&self) -> usize {
+        match self {
+            Self::AddNode(_) | Self::RemoveNode(_) => 2,
+            Self::SetNodeActive(..) | Self::Link(..) | Self::Cut(..) => 3,
+            Self::SetEdgeEnabled(..) => 4,
+        }
+    }
+
+    /// Writes the operation fields of a Knotrel feeder event (`op` and its
+    /// arguments) into `map`. Node IDs are decimal strings, so the full `u64`
+    /// range survives JSON readers that use doubles.
+    pub(crate) fn serialize_fields<M: serde::ser::SerializeMap>(
+        &self,
+        map: &mut M,
+    ) -> Result<(), M::Error> {
+        match self {
+            Self::AddNode(n) => {
+                map.serialize_entry("op", "add_node")?;
+                map.serialize_entry("node", &n.to_string())
+            }
+            Self::RemoveNode(n) => {
+                map.serialize_entry("op", "remove_node")?;
+                map.serialize_entry("node", &n.to_string())
+            }
+            Self::SetNodeActive(n, active) => {
+                map.serialize_entry("op", "set_node_active")?;
+                map.serialize_entry("node", &n.to_string())?;
+                map.serialize_entry("active", active)
+            }
+            Self::Link(s, t) => {
+                map.serialize_entry("op", "link")?;
+                map.serialize_entry("source", &s.to_string())?;
+                map.serialize_entry("target", &t.to_string())
+            }
+            Self::Cut(s, t) => {
+                map.serialize_entry("op", "cut")?;
+                map.serialize_entry("source", &s.to_string())?;
+                map.serialize_entry("target", &t.to_string())
+            }
+            Self::SetEdgeEnabled(s, t, enabled) => {
+                map.serialize_entry("op", "set_edge_enabled")?;
+                map.serialize_entry("source", &s.to_string())?;
+                map.serialize_entry("target", &t.to_string())?;
+                map.serialize_entry("enabled", enabled)
+            }
         }
     }
 }
@@ -693,21 +718,5 @@ mod tests {
                 "relation {relation}"
             );
         }
-    }
-
-    #[test]
-    fn json_fields_match_the_knotrel_event_schema() {
-        let mut m = serde_json::Map::new();
-        GraphOp::SetEdgeEnabled(18446744073709551615, 2, false).json_fields(&mut m);
-        assert_eq!(
-            serde_json::Value::Object(m),
-            serde_json::json!({"op":"set_edge_enabled","source":"18446744073709551615","target":"2","enabled":false})
-        );
-        let mut m = serde_json::Map::new();
-        GraphOp::RemoveNode(7).json_fields(&mut m);
-        assert_eq!(
-            serde_json::Value::Object(m),
-            serde_json::json!({"op":"remove_node","node":"7"})
-        );
     }
 }
