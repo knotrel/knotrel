@@ -157,6 +157,84 @@ async fn feeder_crash_at_each_fault_point() {
     env.cleanup().await;
 }
 
+/// C1, C4, C5 with a request in flight (section 8.1). With batches of 20
+/// events the feeder keeps reading the stream while one events request is in
+/// flight. A crash with a request in flight, lost answers, a request held
+/// back while the stream is read, and a Knotrel restart must neither lose nor
+/// duplicate a change, must keep the delivery order (the writers toggle the
+/// same rows, so a reordered batch would diverge or force a rebuild) and must
+/// never confirm past Knotrel's frontier.
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelined_delivery_under_faults() {
+    let Some(mut env) = Env::new("pipeline").await else {
+        return;
+    };
+    env.extra_env
+        .push(("KNOTREL_FEEDER_MAX_BATCH".into(), "20".into()));
+    preload(&env, 300, 600).await;
+    env.start_feeder(None);
+    env.converge().await;
+    env.kill_feeder().await;
+    // Crashes while a request is in flight, at different batches.
+    for (round, point) in ["events_in_flight:2", "events_in_flight:7"]
+        .into_iter()
+        .enumerate()
+    {
+        let writers = Writers::start(&env, 3, 350, 200 + round as u64).await;
+        env.start_feeder(Some(point));
+        let code = env.wait_feeder(Duration::from_secs(60)).await;
+        writers.stop().await;
+        assert_eq!(code, None, "{point}: the feeder must abort, not exit");
+        assert!(
+            env.log()
+                .contains("fault injection: aborting at events_in_flight"),
+            "{point}: fault not reached"
+        );
+        assert_confirmed_within_frontier(&env).await;
+        env.start_feeder(None);
+        env.converge().await;
+        env.kill_feeder().await;
+    }
+    // Lost answers (retry after reconciling, no duplicate) and a request held
+    // back for two seconds while later events are read, under writes.
+    for (round, point) in [
+        "lose_events_response:3",
+        "lose_events_response:9",
+        "delay_events_request:4",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let writers = Writers::start(&env, 3, 350, 300 + round as u64).await;
+        env.start_feeder(Some(point));
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        writers.stop().await;
+        env.converge().await;
+        env.kill_feeder().await;
+    }
+    let log = env.log();
+    assert!(
+        log.contains("discarding the answer at lose_events_response"),
+        "lost answer not injected"
+    );
+    assert!(log.contains("reconciling"), "lost answer not reconciled");
+    assert!(
+        log.contains("delaying the request at delay_events_request"),
+        "held request not injected"
+    );
+    assert_eq!(env.stats().await["generation"], 1, "no rebuild needed");
+    // Knotrel restarts while batches are in flight.
+    let writers = Writers::start(&env, 3, 350, 400).await;
+    env.start_feeder(None);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    env.restart_server().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    writers.stop().await;
+    env.converge().await;
+    assert!(env.log().contains("rebuilding on the new instance"));
+    env.cleanup().await;
+}
+
 /// Rule R1 as observed after a crash: if Knotrel stopped inside a transaction
 /// with commit LSN C, the slot has not confirmed past C.
 async fn assert_confirmed_within_frontier(env: &Env) {

@@ -237,6 +237,11 @@ graph change produce no event. The feeder sends events in batches of at most
 1024 (and under Knotrel's 1 MiB request limit), each event carrying its
 predecessor's position, so Knotrel can verify continuity across batches.
 
+At most one batch request is in flight. While Knotrel applies it, the feeder
+keeps reading and decoding the replication stream; it sends the next batch
+only after it has handled the previous answer. Batches therefore reach Knotrel
+in delivery order, as if they were sent one after the other.
+
 ### 6.3 What a reader can rely on
 
 Knotrel applies events one at a time under its graph lock. Every response
@@ -288,6 +293,13 @@ and epoch (idempotent), whose response reports Knotrel's applied delivery
 sequence and position, and resends only the events after that frontier. An
 exact resend of an applied batch would also be answered `duplicate` by
 Knotrel's window; the feeder does not rely on that.
+
+The request in flight (§6.2) is handled the same way. The feeder waits for its
+answer before anything that depends on Knotrel's frontier: the next batch, a
+heartbeat answer, a barrier, a gap declaration, an idle flush, a shutdown or a
+reconnection. Any answer other than a full success puts its batch back at the
+front of the pending events and continues with the synchronous retries in the
+table below.
 
 | Knotrel answer | Feeder action |
 | --- | --- |
@@ -469,8 +481,9 @@ PostgreSQL server provided by the environment (a container in CI and in the
 local script). They connect as an administrator to create the schema, the
 roles and the publication, and run the feeder with the least-privileged role.
 Fault points are injected with an environment variable that makes the feeder
-abort at a named point, or discard a Knotrel answer as if the connection had
-dropped (compiled in all builds, inert unless set).
+abort at a named point (including while a request is in flight), discard a
+Knotrel answer as if the connection had dropped, or hold a request back
+(compiled in all builds, inert unless set).
 
 | Test (`tests/`) | Criteria |
 | --- | --- |
@@ -479,6 +492,7 @@ dropped (compiled in all builds, inert unless set).
 | `steady_streaming_with_concurrent_writers`: six writers with lifecycle changes, cascades, node and edge key updates; deferred foreign keys | C1 |
 | `feeder_crash_at_each_fault_point`: crash after slot creation, after the snapshot read, after the import, before a batch, after a batch was applied, after a confirmation, and inside a transaction; then restart | C1, C4 |
 | `disconnections_and_lost_answers`: replication connection terminated three times under writes; a Knotrel answer discarded | C1, C5 |
+| `pipelined_delivery_under_faults`: batches of 20 under writes; crashes with a request in flight, lost answers, a request held back while the stream is read, and a Knotrel restart | C1, C4, C5 |
 | `knotrel_restart_rebuilds`: Knotrel killed and restarted under writes | C1, C6, C8 |
 | `slot_invalidated_declares_gap_and_rebuilds`: 200 MB of WAL with a 64 MB bound while the feeder is stopped | C7, C1 |
 | `truncate_rebuilds` | C1 |

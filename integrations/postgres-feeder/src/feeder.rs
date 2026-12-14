@@ -15,6 +15,7 @@ use pgwire_replication::{Lsn, ReplicationClient, ReplicationConfig, ReplicationE
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, Hasher};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -834,6 +835,27 @@ struct Txn {
     index: u32,
 }
 
+/// An events request in flight and the batch it carries, taken from the
+/// front of the stream's pending events.
+struct InFlight {
+    task: JoinHandle<Result<Reply, Uncertain>>,
+    batch: Arc<Vec<Event>>,
+}
+
+/// The applied frontier a successful events answer reports; `last_sent` when
+/// it reports none.
+fn applied_frontier(r: &Reply, last_sent: u64) -> (u64, Option<String>) {
+    let applied = r
+        .u64("applied_delivery_sequence")
+        .or_else(|| r.u64("current_applied_delivery_sequence"))
+        .unwrap_or(last_sent);
+    let position = r
+        .str("applied_source_position")
+        .or_else(|| r.str("current_applied_source_position"))
+        .map(str::to_string);
+    (applied, position)
+}
+
 struct StreamStart {
     generation: u64,
     lineage: Lineage,
@@ -878,9 +900,12 @@ struct Stream {
     /// The latest event of the open transaction, kept back until it is known
     /// whether it is the transaction's last.
     held: Option<Event>,
-    /// Events ready to send, contiguous after `applied_seq`.
+    /// Events ready to send, contiguous after `applied_seq` and, while a
+    /// request is in flight, after its batch.
     pending: Vec<Event>,
     pending_since: Option<Instant>,
+    /// The events request in flight, if any (section 8.1): at most one.
+    in_flight: Option<InFlight>,
     /// Finished transactions not yet confirmed: (commit end LSN, last sequence).
     commits: VecDeque<(Lsn, u64)>,
     needs_barrier: bool,
@@ -930,6 +955,7 @@ impl Stream {
             held: None,
             pending: Vec::new(),
             pending_since: None,
+            in_flight: None,
             commits: VecDeque::new(),
             needs_barrier: start.needs_barrier,
             barrier_target: None,
@@ -948,12 +974,15 @@ impl Stream {
     }
 
     fn idle(&self) -> bool {
-        self.txn.is_none() && self.held.is_none() && self.pending.is_empty()
+        self.txn.is_none()
+            && self.held.is_none()
+            && self.pending.is_empty()
+            && self.in_flight.is_none()
     }
 
     async fn run(&mut self, clock: &mut EpochClock, shutdown: &mut watch::Receiver<bool>) -> Exit {
         loop {
-            let wait = if !self.pending.is_empty() {
+            let wait = if !self.pending.is_empty() || self.in_flight.is_some() {
                 FLUSH_IDLE
             } else if self.needs_barrier {
                 self.catch_up_idle
@@ -970,7 +999,7 @@ impl Stream {
                 }
                 changed = self.beats.changed() => {
                     if changed.is_err() {
-                        return reconnect("heartbeat task ended");
+                        return self.leave(reconnect("heartbeat task ended")).await;
                     }
                     let (epoch, beat) = self.beats.borrow_and_update().clone();
                     if epoch < self.session.epoch {
@@ -980,36 +1009,74 @@ impl Stream {
                         tracing::debug!(epoch, ?beat, "ignoring a heartbeat answer for an earlier epoch");
                         Ok(())
                     } else {
-                        self.on_beat(beat, clock).await
+                        // A beat can reconcile the frontier: settle the
+                        // request in flight first.
+                        match self.settle(clock).await {
+                            Ok(_) => self.on_beat(beat, clock).await,
+                            Err(exit) => Err(exit),
+                        }
                     }
                 }
                 received = tokio::time::timeout(wait, self.repl.recv()) => match received {
                     Err(_) => self.on_idle(clock).await,
                     Ok(Ok(Some(event))) => self.on_event(event).await,
                     Ok(Ok(None)) => Err(reconnect("replication stream ended")),
-                    Ok(Err(e)) => Err(self.on_replication_error(e.to_string()).await),
+                    Ok(Err(e)) => match self.settle(clock).await {
+                        // A gap is declared after Knotrel's frontier: settle
+                        // the request in flight first.
+                        Ok(_) => Err(self.on_replication_error(e.to_string()).await),
+                        Err(exit) => Err(exit),
+                    },
                 }
             };
             if let Err(exit) = step {
-                return exit;
+                return self.leave(exit).await;
+            }
+            if self
+                .in_flight
+                .as_ref()
+                .is_some_and(|f| f.task.is_finished())
+                && let Err(exit) = self.settle_or_flush(clock).await
+            {
+                return self.leave(exit).await;
             }
             let due = self
                 .pending_since
                 .is_some_and(|t| t.elapsed() >= MAX_BATCH_DELAY);
-            if (self.pending.len() >= self.max_batch || due)
-                && let Err(exit) = self.flush(clock).await
+            if (self.pending.len() >= self.max_batch || (due && !self.pending.is_empty()))
+                && let Err(exit) = self.send_next(clock).await
             {
-                return exit;
+                return self.leave(exit).await;
             }
             if self.last_slot_check.elapsed() >= self.slot_check_interval
                 && let Err(exit) = self.check_slot().await
             {
-                return exit;
+                return self.leave(exit).await;
             }
             if let Err(exit) = self.maybe_barrier(clock, false).await {
-                return exit;
+                return self.leave(exit).await;
             }
         }
+    }
+
+    /// Leaves the stream with `exit`, after the request in flight has ended,
+    /// so that it cannot reach Knotrel after the next stream reconciled. Its
+    /// answer is applied only if it is a full success.
+    async fn leave(&mut self, exit: Exit) -> Exit {
+        if let Some(flight) = self.in_flight.take() {
+            let sent = flight.task.await;
+            let n = flight.batch.len();
+            self.restore(flight.batch);
+            if let Ok(Ok(r)) = sent
+                && r.ok()
+            {
+                let (applied, position) = applied_frontier(&r, self.pending[n - 1].sequence);
+                if self.advance(applied, position).is_ok() {
+                    self.confirm();
+                }
+            }
+        }
+        exit
     }
 
     async fn graceful_stop(&mut self) {
@@ -1137,9 +1204,86 @@ impl Stream {
         }
     }
 
-    /// Sends every pending event (section 8.1).
+    /// Sends the next batch without waiting for its answer (section 8.1),
+    /// so the stream is read while Knotrel applies it. The request in flight,
+    /// if any, is settled first: at most one request is in flight, and the
+    /// batches reach Knotrel in order.
+    async fn send_next(&mut self, clock: &mut EpochClock) -> Result<(), Exit> {
+        if self.in_flight.is_some() {
+            self.settle_or_flush(clock).await?;
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let n = self.pending.len().min(self.max_batch);
+        fault::hit("before_events");
+        let batch = Arc::new(self.pending.drain(..n).collect::<Vec<_>>());
+        if self.pending.is_empty() {
+            self.pending_since = None;
+        }
+        let (knotrel, session, generation) =
+            (self.knotrel.clone(), self.session.clone(), self.generation);
+        let (source_id, source_epoch) = (self.source_id.clone(), self.source_epoch.clone());
+        let events = Arc::clone(&batch);
+        let task = tokio::spawn(async move {
+            if fault::delay("delay_events_request") {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            knotrel
+                .events(&session, generation, &source_id, &source_epoch, &events)
+                .await
+        });
+        self.in_flight = Some(InFlight { task, batch });
+        fault::hit("events_in_flight");
+        Ok(())
+    }
+
+    /// Settles the request in flight; if its batch was not fully applied,
+    /// sends every pending event synchronously, with the usual retries.
+    async fn settle_or_flush(&mut self, clock: &mut EpochClock) -> Result<(), Exit> {
+        if self.settle(clock).await? {
+            Ok(())
+        } else {
+            self.flush(clock).await
+        }
+    }
+
+    /// Waits for the request in flight, puts its batch back at the front of
+    /// `pending` and handles the answer as [`Stream::flush`] does. Returns
+    /// whether the batch was fully applied (`true` when nothing was in
+    /// flight).
+    async fn settle(&mut self, clock: &mut EpochClock) -> Result<bool, Exit> {
+        let Some(flight) = self.in_flight.take() else {
+            return Ok(true);
+        };
+        let sent = flight
+            .task
+            .await
+            .unwrap_or_else(|e| Err(Uncertain(format!("events request task: {e}"))));
+        let n = flight.batch.len();
+        self.restore(flight.batch);
+        let mut attempts = 0;
+        self.on_events_answer(sent, n, clock, &mut attempts).await
+    }
+
+    /// Puts a batch taken by [`Stream::send_next`] back at the front of
+    /// `pending`, ahead of the events received since.
+    fn restore(&mut self, batch: Arc<Vec<Event>>) {
+        let mut events = Arc::try_unwrap(batch).unwrap_or_else(|shared| (*shared).clone());
+        events.append(&mut self.pending);
+        self.pending = events;
+        if !self.pending.is_empty() {
+            self.pending_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Sends every pending event and waits for each answer (section 8.1),
+    /// after settling the request in flight.
     async fn flush(&mut self, clock: &mut EpochClock) -> Result<(), Exit> {
         let mut attempts = 0_u32;
+        if self.in_flight.is_some() && !self.settle(clock).await? {
+            attempts = 1;
+        }
         while !self.pending.is_empty() {
             let n = self.pending.len().min(self.max_batch);
             fault::hit("before_events");
@@ -1153,51 +1297,61 @@ impl Stream {
                     &self.pending[..n],
                 )
                 .await;
-            let sent = match sent {
-                Ok(r) if r.ok() && fault::lose("lose_events_response") => {
-                    Err(Uncertain("injected loss of the answer".into()))
-                }
-                other => other,
-            };
-            match sent {
-                Ok(r) if r.ok() => {
-                    let applied = r
-                        .u64("applied_delivery_sequence")
-                        .or_else(|| r.u64("current_applied_delivery_sequence"))
-                        .unwrap_or(self.pending[n - 1].sequence);
-                    let position = r
-                        .str("applied_source_position")
-                        .or_else(|| r.str("current_applied_source_position"))
-                        .map(str::to_string);
-                    self.advance(applied, position)?;
-                    fault::hit("after_events_applied");
-                    self.confirm();
-                    attempts = 0;
-                }
-                Ok(r) => {
-                    // A partial failure still reports the applied prefix.
-                    if let Some(applied) = r.u64("applied_delivery_sequence") {
-                        let position = r.str("applied_source_position").map(str::to_string);
-                        self.advance(applied, position)?;
-                        self.confirm();
-                    }
-                    self.events_failure(&r, clock).await?;
-                    attempts += 1;
-                }
-                Err(Uncertain(e)) => {
-                    tracing::warn!(error = %e, "events request outcome unknown; reconciling");
-                    attempts += 1;
-                    tokio::time::sleep(Duration::from_millis(50 * u64::from(attempts.min(40))))
-                        .await;
-                    self.reconcile(false, clock).await?;
-                }
-            }
+            self.on_events_answer(sent, n, clock, &mut attempts).await?;
             if attempts > 60 {
                 return Err(reconnect("Knotrel keeps refusing events"));
             }
         }
         self.pending_since = None;
         Ok(())
+    }
+
+    /// Handles the answer to an events request for the first `n` pending
+    /// events. Returns whether they were all applied; otherwise the frontier
+    /// was advanced to what Knotrel reported, or reconciled, and the rest
+    /// stays pending. `attempts` counts consecutive failures.
+    async fn on_events_answer(
+        &mut self,
+        sent: Result<Reply, Uncertain>,
+        n: usize,
+        clock: &mut EpochClock,
+        attempts: &mut u32,
+    ) -> Result<bool, Exit> {
+        let sent = match sent {
+            Ok(r) if r.ok() && fault::lose("lose_events_response") => {
+                Err(Uncertain("injected loss of the answer".into()))
+            }
+            other => other,
+        };
+        match sent {
+            Ok(r) if r.ok() => {
+                let (applied, position) = applied_frontier(&r, self.pending[n - 1].sequence);
+                self.advance(applied, position)?;
+                fault::hit("after_events_applied");
+                self.confirm();
+                *attempts = 0;
+                Ok(true)
+            }
+            Ok(r) => {
+                // A partial failure still reports the applied prefix.
+                if let Some(applied) = r.u64("applied_delivery_sequence") {
+                    let position = r.str("applied_source_position").map(str::to_string);
+                    self.advance(applied, position)?;
+                    self.confirm();
+                }
+                self.events_failure(&r, clock).await?;
+                *attempts += 1;
+                Ok(false)
+            }
+            Err(Uncertain(e)) => {
+                tracing::warn!(error = %e, "events request outcome unknown; reconciling");
+                *attempts += 1;
+                tokio::time::sleep(Duration::from_millis(50 * u64::from((*attempts).min(40))))
+                    .await;
+                self.reconcile(false, clock).await?;
+                Ok(false)
+            }
+        }
     }
 
     /// Records Knotrel's frontier and drops the events it holds.
@@ -1384,7 +1538,7 @@ impl Stream {
 
     /// The stream was idle for the chosen wait.
     async fn on_idle(&mut self, clock: &mut EpochClock) -> Result<(), Exit> {
-        if !self.pending.is_empty() {
+        if !self.pending.is_empty() || self.in_flight.is_some() {
             return self.flush(clock).await;
         }
         self.maybe_barrier(clock, true).await

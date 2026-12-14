@@ -7,6 +7,10 @@
 //!   acknowledgement;
 //! - `lose_events_response` discards a successful Knotrel answer, as if the
 //!   connection had dropped after Knotrel applied the events;
+//! - `events_in_flight` is a crash point reached right after an events
+//!   request was started and before its answer is read;
+//! - `delay_events_request` holds an events request for two seconds before
+//!   it is sent, while the feeder keeps reading the replication stream;
 //! - `slow_bootstrap` pauses the bootstrap after the image is read for three
 //!   lease durations, as a large image would.
 //!
@@ -21,6 +25,8 @@ pub const POINTS: &[&str] = &[
     "after_snapshot_read",
     "after_import",
     "before_events",
+    "events_in_flight",
+    "delay_events_request",
     "after_events_applied",
     "after_ack",
     "lose_events_response",
@@ -89,4 +95,13 @@ pub async fn pause(point: &str, duration: std::time::Duration) {
         );
         tokio::time::sleep(duration).await;
     }
+}
+
+/// Whether the request at `point` must be held back this time.
+pub fn delay(point: &str) -> bool {
+    let delayed = triggered(point);
+    if delayed {
+        eprintln!("fault injection: delaying the request at {point}");
+    }
+    delayed
 }
