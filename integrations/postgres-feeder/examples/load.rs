@@ -18,6 +18,19 @@
 //! for smoke runs of the tool; a protocol run leaves them unset, and every
 //! observation records the values it used.
 //!
+//! `LOAD_FIXED_SECS=<s>` adds a fixed interval to every L2 observation. The
+//! query clients keep running for `s` seconds from the feeder's start, through
+//! the catch-up and after `ready`. The observation then also reports, under
+//! `metrics.fixed_interval`:
+//! - the queries completed in that interval, during the catch-up and after it,
+//!   and per second, with their latency percentiles;
+//! - the CPU seconds of the server, the feeder and this tool;
+//! - the peak resident memory of the server and the feeder.
+//!
+//! Unset, L2 observations are unchanged; the catch-up figures (events/s, time
+//! to `ready`, query statistics during the catch-up) are computed the same way
+//! in both modes.
+//!
 //! `LOAD_ENGINE` (`compact-bfs`, the default, or `cluster-forest`) selects the
 //! local server's engine for the CF5 qualification of v1.1.0 (both run with
 //! lifecycle support, as the protocol requires); every observation records it.
@@ -66,6 +79,16 @@ use tokio_postgres::{Client, NoTls};
 const EXTRA_BASE: i64 = 10_000_000;
 const MARKER_BASE: i64 = 20_000_000;
 const MARKERS: i64 = 100;
+/// Connectivity queries in each request of a query client.
+const OPS_PER_BATCH: usize = 8;
+/// Executables counted as `postgres` in the fixed interval's CPU breakdown:
+/// a local server, or the container's virtual machine and Docker's network
+/// proxy, through which the replication stream passes on macOS.
+const FIXED_POSTGRES_PATTERNS: [&str; 3] = [
+    "postgres",
+    "com.apple.Virtualization.VirtualMachine",
+    "com.docker.backend",
+];
 const WARMUP_L1: Duration = Duration::from_secs(15);
 const WARMUP_L2: Duration = Duration::from_secs(5);
 const WRITER_TXNS_PER_SEC: u64 = 200;
@@ -133,6 +156,8 @@ struct Settings {
     reps: usize,
     window: Duration,
     backlog: u64,
+    /// `LOAD_FIXED_SECS`: length of the fixed interval of L2 observations.
+    fixed: Option<Duration>,
     cells: Option<Vec<String>>,
     /// The R2 variant's settings; `None` keeps the approved single-host tool.
     r2: Option<R2>,
@@ -489,6 +514,17 @@ struct QueryStats {
     latencies_ms: Vec<f64>,
     refused: u64,
     errors: u64,
+    /// Requests completed (200) in the fixed interval: (seconds from its
+    /// start to the completion, latency in ms).
+    fixed: Vec<(f64, f64)>,
+}
+
+/// The fixed interval of an L2 observation (`LOAD_FIXED_SECS`): set when
+/// the feeder starts, cleared when the interval ends.
+#[derive(Default)]
+struct FixedClock {
+    start: std::sync::OnceLock<Instant>,
+    on: AtomicBool,
 }
 
 fn backoff(attempt: u32, start_ms: f64, rng: &mut Rng) -> Duration {
@@ -503,12 +539,14 @@ fn spawn_clients(
     n: i64,
     stop: Arc<AtomicBool>,
     record: Arc<AtomicBool>,
+    fixed: Arc<FixedClock>,
 ) -> Vec<tokio::task::JoinHandle<QueryStats>> {
     (0..clients)
         .map(|c| {
             let url = format!("{base}/v1/batch");
             let stop = stop.clone();
             let record = record.clone();
+            let fixed = fixed.clone();
             tokio::spawn(async move {
                 let http = reqwest::Client::builder()
                     .pool_max_idle_per_host(1)
@@ -519,7 +557,7 @@ fn spawn_clients(
                 let mut stats = QueryStats::default();
                 let mut attempt = 0;
                 while !stop.load(Ordering::Relaxed) {
-                    let ops: Vec<Value> = (0..8)
+                    let ops: Vec<Value> = (0..OPS_PER_BATCH)
                         .map(|_| {
                             json!({"op": "connected", "source": rng.below(n).to_string(),
                                    "target": rng.below(n).to_string()})
@@ -538,6 +576,11 @@ fn spawn_clients(
                             attempt = 0;
                             if on {
                                 stats.latencies_ms.push(ms);
+                            }
+                            if fixed.on.load(Ordering::Relaxed)
+                                && let Some(start) = fixed.start.get()
+                            {
+                                stats.fixed.push((start.elapsed().as_secs_f64(), ms));
                             }
                         }
                         Ok(503) => {
@@ -570,10 +613,119 @@ fn summarize_queries(all: Vec<QueryStats>, window: Duration) -> Value {
         "completed": lat.len(),
         "requests_per_sec": lat.len() as f64 / window.as_secs_f64(),
         "p50_ms": percentile(&lat, 50.0),
+        "p95_ms": percentile(&lat, 95.0),
         "p99_ms": percentile(&lat, 99.0),
         "refused_503": refused,
         "errors": errors,
     })
+}
+
+/// Summary of the queries completed in the fixed interval of an L2
+/// observation (`LOAD_FIXED_SECS`). `completions` holds (seconds from the
+/// feeder's start, latency in ms) for each 200 answer; `ready_s` is the time
+/// to `ready` (`None` if not reached); `measured_s` is when the interval
+/// actually ended. A query counts in the catch-up if it completed at or
+/// before `ready_s`, or at any time when `ready` was not reached. Cost:
+/// O(q log q) for q queries.
+fn summarize_fixed(
+    completions: &[(f64, f64)],
+    secs: f64,
+    ready_s: Option<f64>,
+    measured_s: f64,
+) -> Value {
+    let in_interval: Vec<&(f64, f64)> = completions.iter().filter(|(t, _)| *t <= secs).collect();
+    let during = in_interval
+        .iter()
+        .filter(|(t, _)| ready_s.is_none_or(|r| *t <= r))
+        .count();
+    let mut per_second = vec![0_u64; secs.ceil() as usize];
+    for (t, _) in &in_interval {
+        let bin = (*t as usize).min(per_second.len().saturating_sub(1));
+        if let Some(b) = per_second.get_mut(bin) {
+            *b += 1;
+        }
+    }
+    let mut lat: Vec<f64> = in_interval.iter().map(|(_, ms)| *ms).collect();
+    lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    json!({
+        "secs": secs,
+        "measured_secs": measured_s,
+        "ready_within_interval": ready_s.is_some_and(|r| r <= secs),
+        "queries_completed": in_interval.len(),
+        "operations_completed": in_interval.len() * OPS_PER_BATCH,
+        "queries_completed_during_catch_up": during,
+        "queries_completed_after_ready": in_interval.len() - during,
+        "queries_per_second": per_second,
+        "latency_ms": {
+            "p50": percentile(&lat, 50.0),
+            "p95": percentile(&lat, 95.0),
+            "p99": percentile(&lat, 99.0),
+        },
+    })
+}
+
+/// One `ps` snapshot of this host, with the time it was taken.
+async fn local_ps_snapshot() -> (Instant, PsMap) {
+    let out = Command::new("sh")
+        .args(["-c", PS_COMMAND])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .await;
+    let map = out
+        .map(|o| parse_ps(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    (Instant::now(), map)
+}
+
+/// Peak resident memory per process over the fixed interval.
+#[derive(Default)]
+struct RssPeaks {
+    max_kib: BTreeMap<u32, u64>,
+    samples: u64,
+}
+
+/// Samples the resident memory of `pids` every 200 ms while the fixed
+/// interval runs, and once more when it ends.
+fn spawn_rss_sampler(pids: Vec<u32>, clock: Arc<FixedClock>) -> tokio::task::JoinHandle<RssPeaks> {
+    tokio::spawn(async move {
+        let mut peaks = RssPeaks::default();
+        let list = pids
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        loop {
+            let running = clock.on.load(Ordering::Relaxed);
+            let out = Command::new("ps")
+                .args(["-o", "pid=,rss=", "-p", &list])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .await;
+            if let Ok(o) = out {
+                for (pid, kib) in parse_rss(&String::from_utf8_lossy(&o.stdout)) {
+                    let max = peaks.max_kib.entry(pid).or_default();
+                    *max = (*max).max(kib);
+                }
+                peaks.samples += 1;
+            }
+            if !running {
+                return peaks;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+}
+
+/// Parses `ps -o pid=,rss=` (resident memory in KiB).
+fn parse_rss(text: &str) -> Vec<(u32, u64)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut f = line.split_whitespace();
+            Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+        })
+        .collect()
 }
 
 /// Marker: flip a marker node, then poll Knotrel until it reflects the flip.
@@ -782,7 +934,14 @@ async fn run_l1(s: &Settings, cell: Cell, obs: &Obs) -> Value {
     let (n, _) = graph_size(cell.graph);
     let stop = Arc::new(AtomicBool::new(false));
     let record = Arc::new(AtomicBool::new(false));
-    let clients = spawn_clients(&obs.base, cell.clients, n, stop.clone(), record.clone());
+    let clients = spawn_clients(
+        &obs.base,
+        cell.clients,
+        n,
+        stop.clone(),
+        record.clone(),
+        Arc::default(),
+    );
 
     // Writer: 200 transactions/s.
     let writer_pg = connect(&with_database(&s.admin_url, &obs.db)).await;
@@ -945,7 +1104,15 @@ async fn run_l2(s: &Settings, cell: Cell, obs: &mut Obs) -> Value {
         s.r2.as_ref()
             .and_then(|r| r.remote.as_ref())
             .map(|remote| spawn_cpu_sampler_with(cpu_stop.clone(), remote_top_command(remote)));
-    let clients = spawn_clients(&obs.base, cell.clients, n, stop.clone(), record.clone());
+    let fixed_clock = Arc::new(FixedClock::default());
+    let clients = spawn_clients(
+        &obs.base,
+        cell.clients,
+        n,
+        stop.clone(),
+        record.clone(),
+        fixed_clock.clone(),
+    );
     tokio::time::sleep(WARMUP_L2).await;
     record.store(true, Ordering::Relaxed);
     let ps_before = match &s.r2 {
@@ -953,9 +1120,24 @@ async fn run_l2(s: &Settings, cell: Cell, obs: &mut Obs) -> Value {
         None => None,
     };
     let metrics_before = phase_metrics(&obs.base).await;
+    let fixed_ps_start = match s.fixed {
+        Some(_) => Some(local_ps_snapshot().await),
+        None => None,
+    };
     let start = Instant::now();
+    if s.fixed.is_some() {
+        let _ = fixed_clock.start.set(start);
+        fixed_clock.on.store(true, Ordering::Relaxed);
+    }
     obs.start_feeder(s, &s.admin_url);
     let feeder_pid = obs.feeder.as_ref().and_then(|c| c.id());
+    let rss = s.fixed.map(|_| {
+        let pids: Vec<u32> = [obs.server.pid(), feeder_pid]
+            .into_iter()
+            .flatten()
+            .collect();
+        spawn_rss_sampler(pids, fixed_clock.clone())
+    });
     // Ready is reached when the restarted feeder's barrier is accepted.
     let mut to_ready = None;
     while start.elapsed() < READY_TIMEOUT_L2 {
@@ -973,6 +1155,10 @@ async fn run_l2(s: &Settings, cell: Cell, obs: &mut Obs) -> Value {
     let elapsed = start.elapsed();
     record.store(false, Ordering::Relaxed);
     let metrics_after = phase_metrics(&obs.base).await;
+    let fixed_ps_ready = match s.fixed {
+        Some(_) => Some(local_ps_snapshot().await),
+        None => None,
+    };
     let ps_after = match &s.r2 {
         Some(r2) => Some(ps_snapshots(r2).await),
         None => None,
@@ -1000,11 +1186,26 @@ async fn run_l2(s: &Settings, cell: Cell, obs: &mut Obs) -> Value {
         .filter(|(t, _)| *t > start && *t <= start + elapsed + Duration::from_millis(1100))
         .map(|(_, v)| *v)
         .collect();
+    // Fixed interval: the clients run until it ends, measured from the
+    // feeder's start, whether or not the catch-up finished inside it.
+    let fixed_ps_end = match s.fixed {
+        Some(fixed) => {
+            tokio::time::sleep_until((start + fixed).into()).await;
+            fixed_clock.on.store(false, Ordering::Relaxed);
+            Some(local_ps_snapshot().await)
+        }
+        None => None,
+    };
+    let fixed_end = Instant::now();
     stop.store(true, Ordering::Relaxed);
     let mut query_stats = Vec::new();
     for c in clients {
         query_stats.push(c.await.unwrap());
     }
+    let fixed_completions: Vec<(f64, f64)> = query_stats
+        .iter_mut()
+        .flat_map(|q| std::mem::take(&mut q.fixed))
+        .collect();
     let log = std::fs::read_to_string(&obs.feeder_log).unwrap_or_default();
     let tail = &log[log_before.min(log.len())..];
     let events = tail
@@ -1035,6 +1236,56 @@ async fn run_l2(s: &Settings, cell: Cell, obs: &mut Obs) -> Value {
             "max": cpu_samples.iter().cloned().fold(None, |m: Option<f64>, v| Some(m.map_or(v, |m| m.max(v)))),
         },
     });
+    if let (Some(fixed), Some(obj)) = (s.fixed, out.as_object_mut()) {
+        let peak = match rss {
+            Some(handle) => handle.await.unwrap_or_default(),
+            None => RssPeaks::default(),
+        };
+        let roles = Roles {
+            knotrel: obs.server.pid(),
+            feeder: feeder_pid,
+            load_tool: Some(std::process::id()),
+            burners: Vec::new(),
+            postgres_patterns: FIXED_POSTGRES_PATTERNS
+                .iter()
+                .map(|p| p.to_string())
+                .collect(),
+        };
+        let cpu = |a: &Option<(Instant, PsMap)>, b: &Option<(Instant, PsMap)>| match (a, b) {
+            (Some((ta, a)), Some((tb, b))) => {
+                process_cpu(a, b, &roles, tb.duration_since(*ta).as_secs_f64()).to_json()
+            }
+            _ => Value::Null,
+        };
+        let mut summary = summarize_fixed(
+            &fixed_completions,
+            fixed.as_secs_f64(),
+            secs,
+            fixed_end.duration_since(start).as_secs_f64(),
+        );
+        let entry = summary.as_object_mut().unwrap();
+        entry.insert(
+            "process_cpu".into(),
+            json!({
+                "catch_up": cpu(&fixed_ps_start, &fixed_ps_ready),
+                "after_ready": cpu(&fixed_ps_ready, &fixed_ps_end),
+                "interval": cpu(&fixed_ps_start, &fixed_ps_end),
+            }),
+        );
+        let mib = |pid: Option<u32>| {
+            pid.and_then(|p| peak.max_kib.get(&p))
+                .map(|k| *k as f64 / 1024.0)
+        };
+        entry.insert(
+            "peak_rss_mib".into(),
+            json!({
+                "knotrel": mib(obs.server.pid()),
+                "feeder": mib(feeder_pid),
+                "samples": peak.samples,
+            }),
+        );
+        obj.insert("fixed_interval".into(), summary);
+    }
     if let (Some(r2), Some(obj)) = (&s.r2, out.as_object_mut()) {
         let end = start + elapsed + Duration::from_millis(1100);
         if let Some(remote) = &remote_cpu {
@@ -1232,6 +1483,13 @@ async fn main() {
         backlog: env("LOAD_BACKLOG")
             .map(|v| v.parse().unwrap())
             .unwrap_or(100_000),
+        fixed: env("LOAD_FIXED_SECS").map(|v| {
+            let secs: u64 = v
+                .parse()
+                .expect("LOAD_FIXED_SECS is a whole number of seconds");
+            assert!(secs > 0, "LOAD_FIXED_SECS must be positive");
+            Duration::from_secs(secs)
+        }),
         cells: env("LOAD_CELLS").map(|v| v.split(',').map(str::to_string).collect()),
         r2: parse_r2(&env).unwrap_or_else(|e| panic!("{e}")),
     };
@@ -1284,6 +1542,7 @@ async fn main() {
             let mut record = json!({
                 "scenario": cell.scenario, "graph": cell.graph, "clients": cell.clients, "rep": rep,
                 "window_secs": s.window.as_secs(), "backlog": s.backlog,
+                "fixed_secs": s.fixed.map(|d| d.as_secs()),
                 "engine": load_engine(),
                 "server_engine": server_engine,
                 "metrics": metrics,
@@ -2774,6 +3033,49 @@ mod tests {
                 60.25,
                 "/Applications/Docker.app/Contents/My App".to_string()
             )
+        );
+    }
+
+    #[test]
+    fn fixed_interval_splits_catch_up_and_steady_state() {
+        // (seconds from the feeder's start, latency ms); ready at 1.5 s.
+        let completions = [
+            (0.2, 4.0),
+            (1.0, 2.0),
+            (1.5, 3.0),
+            (1.6, 1.0),
+            (4.9, 1.0),
+            (5.0, 1.0),
+            (5.2, 9.0),
+        ];
+        let v = summarize_fixed(&completions, 5.0, Some(1.5), 5.01);
+        assert_eq!(v["queries_completed"], 6, "5.2 s is outside the interval");
+        assert_eq!(v["operations_completed"], 6 * OPS_PER_BATCH);
+        assert_eq!(v["queries_completed_during_catch_up"], 3);
+        assert_eq!(v["queries_completed_after_ready"], 3);
+        assert_eq!(v["ready_within_interval"], true);
+        // The last bin holds the completion at exactly 5.0 s.
+        assert_eq!(v["queries_per_second"], json!([1, 3, 0, 0, 2]));
+        assert_eq!(v["latency_ms"]["p50"], json!(1.0));
+        assert_eq!(v["latency_ms"]["p99"], json!(4.0));
+    }
+
+    #[test]
+    fn fixed_interval_without_ready_counts_nothing_after_it() {
+        let v = summarize_fixed(&[(0.5, 1.0), (2.5, 1.0)], 3.0, None, 3.0);
+        assert_eq!(v["ready_within_interval"], false);
+        assert_eq!(v["queries_completed_during_catch_up"], 2);
+        assert_eq!(v["queries_completed_after_ready"], 0);
+        let late = summarize_fixed(&[(0.5, 1.0)], 3.0, Some(7.0), 3.0);
+        assert_eq!(late["ready_within_interval"], false);
+        assert_eq!(late["queries_completed_during_catch_up"], 1);
+    }
+
+    #[test]
+    fn rss_lines_parse_and_skip_garbage() {
+        assert_eq!(
+            parse_rss("  123  20480\n 77 512\nbad line\n9\n"),
+            vec![(123, 20480), (77, 512)]
         );
     }
 
