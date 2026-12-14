@@ -464,8 +464,10 @@ compete for the same CPUs and the same graph lock, so a source-managed feeder
 that drains a backlog while many clients query can fall behind.
 
 **Recommended configuration.** Leave `KNOTREL_MAX_CONCURRENT_QUERIES` unset.
-In v1.4.0 the feeder keeps up under the measured query load without it
-(below). The bound can reduce query throughput and add latency; if you set
+In v1.7.0 the feeder keeps 82.4 % of its no-load rate with 16 query clients
+and 67.6 % with 64 without it, measured in 12 pairs side by side with v1.6.0
+([v1.7.0 qualification](releases/v1.7.0-release-notes.md#performance-qualification));
+the bound was not measured on 1.7.0. Earlier qualifications are below. The bound can reduce query throughput and add latency; if you set
 it, evaluate it on your own deployment first.
 
 `KNOTREL_MAX_CONCURRENT_QUERIES` (unset by default) bounds how many all-query

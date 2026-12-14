@@ -20,7 +20,7 @@ compares the two and covers configuration, retries and errors.
 
 ```toml
 [dependencies]
-knotrel-client = "1.6"
+knotrel-client = "1.7"
 tokio = { version = "1", features = ["macros", "rt"] }
 ```
 
