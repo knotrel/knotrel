@@ -22,8 +22,10 @@
 //! query clients keep running for `s` seconds from the feeder's start, through
 //! the catch-up and after `ready`. The observation then also reports, under
 //! `metrics.fixed_interval`:
-//! - the queries completed in that interval, during the catch-up and after it,
-//!   and per second, with their latency percentiles;
+//! - the query requests completed in that interval, and the query operations
+//!   they carried (8 per request): in total, during the catch-up, after it,
+//!   cumulatively at 2 s and 5 s, and per second, with the requests' latency
+//!   percentiles;
 //! - the CPU seconds of the server, the feeder and this tool;
 //! - the peak resident memory of the server and the feeder.
 //!
@@ -81,6 +83,10 @@ const MARKER_BASE: i64 = 20_000_000;
 const MARKERS: i64 = 100;
 /// Connectivity queries in each request of a query client.
 const OPS_PER_BATCH: usize = 8;
+/// Seconds from the feeder's start at which the fixed interval also reports
+/// the cumulative completed requests, to show the immediate effect of the
+/// catch-up.
+const FIXED_CHECKPOINTS_S: [f64; 2] = [2.0, 5.0];
 /// Executables counted as `postgres` in the fixed interval's CPU breakdown:
 /// a local server, or the container's virtual machine and Docker's network
 /// proxy, through which the replication stream passes on macOS.
@@ -620,13 +626,21 @@ fn summarize_queries(all: Vec<QueryStats>, window: Duration) -> Value {
     })
 }
 
-/// Summary of the queries completed in the fixed interval of an L2
-/// observation (`LOAD_FIXED_SECS`). `completions` holds (seconds from the
-/// feeder's start, latency in ms) for each 200 answer; `ready_s` is the time
-/// to `ready` (`None` if not reached); `measured_s` is when the interval
-/// actually ended. A query counts in the catch-up if it completed at or
-/// before `ready_s`, or at any time when `ready` was not reached. Cost:
-/// O(q log q) for q queries.
+/// Summary of the query requests completed in the fixed interval of an L2
+/// observation (`LOAD_FIXED_SECS`).
+///
+/// Every count is given twice: HTTP requests (`/v1/batch` calls answered
+/// 200) and query operations, [`OPS_PER_BATCH`] connectivity queries per
+/// request. Latencies are per request.
+///
+/// `completions` holds (seconds from the feeder's start, latency in ms) for
+/// each 200 answer; `ready_s` is the time to `ready` (`None` if not
+/// reached); `measured_s` is when the interval actually ended. A request
+/// counts in the catch-up if it completed at or before `ready_s`, or at any
+/// time when `ready` was not reached. `cumulative` gives the requests
+/// completed from the feeder's start up to each of [`FIXED_CHECKPOINTS_S`]
+/// that lies inside the interval, and up to its end. Cost: O(q log q) for q
+/// requests.
 fn summarize_fixed(
     completions: &[(f64, f64)],
     secs: f64,
@@ -647,16 +661,25 @@ fn summarize_fixed(
     }
     let mut lat: Vec<f64> = in_interval.iter().map(|(_, ms)| *ms).collect();
     lat.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let counts =
+        |requests: usize| json!({"requests": requests, "operations": requests * OPS_PER_BATCH});
+    let mut cumulative = serde_json::Map::new();
+    for at in FIXED_CHECKPOINTS_S.iter().copied().filter(|at| *at < secs) {
+        let n = in_interval.iter().filter(|(t, _)| *t <= at).count();
+        cumulative.insert(format!("{at}"), counts(n));
+    }
+    cumulative.insert(format!("{secs}"), counts(in_interval.len()));
     json!({
         "secs": secs,
         "measured_secs": measured_s,
         "ready_within_interval": ready_s.is_some_and(|r| r <= secs),
-        "queries_completed": in_interval.len(),
-        "operations_completed": in_interval.len() * OPS_PER_BATCH,
-        "queries_completed_during_catch_up": during,
-        "queries_completed_after_ready": in_interval.len() - during,
-        "queries_per_second": per_second,
-        "latency_ms": {
+        "operations_per_request": OPS_PER_BATCH,
+        "completed": counts(in_interval.len()),
+        "completed_during_catch_up": counts(during),
+        "completed_after_ready": counts(in_interval.len() - during),
+        "cumulative": cumulative,
+        "requests_per_second": per_second,
+        "request_latency_ms": {
             "p50": percentile(&lat, 50.0),
             "p95": percentile(&lat, 95.0),
             "p99": percentile(&lat, 99.0),
@@ -3045,30 +3068,45 @@ mod tests {
             (1.5, 3.0),
             (1.6, 1.0),
             (4.9, 1.0),
-            (5.0, 1.0),
-            (5.2, 9.0),
+            (5.2, 1.0),
+            (6.4, 9.0),
         ];
-        let v = summarize_fixed(&completions, 5.0, Some(1.5), 5.01);
-        assert_eq!(v["queries_completed"], 6, "5.2 s is outside the interval");
-        assert_eq!(v["operations_completed"], 6 * OPS_PER_BATCH);
-        assert_eq!(v["queries_completed_during_catch_up"], 3);
-        assert_eq!(v["queries_completed_after_ready"], 3);
+        let v = summarize_fixed(&completions, 6.0, Some(1.5), 6.01);
+        assert_eq!(
+            v["completed"]["requests"], 6,
+            "5.2 s is inside, 6.4 s outside"
+        );
+        assert_eq!(v["completed"]["operations"], 6 * OPS_PER_BATCH);
+        assert_eq!(v["completed_during_catch_up"]["requests"], 3);
+        assert_eq!(v["completed_after_ready"]["requests"], 3);
+        assert_eq!(v["completed_after_ready"]["operations"], 3 * OPS_PER_BATCH);
         assert_eq!(v["ready_within_interval"], true);
-        // The last bin holds the completion at exactly 5.0 s.
-        assert_eq!(v["queries_per_second"], json!([1, 3, 0, 0, 2]));
-        assert_eq!(v["latency_ms"]["p50"], json!(1.0));
-        assert_eq!(v["latency_ms"]["p99"], json!(4.0));
+        assert_eq!(v["cumulative"]["2"]["requests"], 4);
+        assert_eq!(
+            v["cumulative"]["5"]["requests"], 5,
+            "4.9 s counts, 5.2 s does not"
+        );
+        assert_eq!(v["cumulative"]["6"]["requests"], 6);
+        assert_eq!(v["cumulative"]["6"]["operations"], 6 * OPS_PER_BATCH);
+        assert_eq!(v["requests_per_second"], json!([1, 3, 0, 0, 1, 1]));
+        assert_eq!(v["request_latency_ms"]["p50"], json!(1.0));
+        assert_eq!(v["request_latency_ms"]["p99"], json!(4.0));
     }
 
     #[test]
     fn fixed_interval_without_ready_counts_nothing_after_it() {
         let v = summarize_fixed(&[(0.5, 1.0), (2.5, 1.0)], 3.0, None, 3.0);
         assert_eq!(v["ready_within_interval"], false);
-        assert_eq!(v["queries_completed_during_catch_up"], 2);
-        assert_eq!(v["queries_completed_after_ready"], 0);
+        assert_eq!(v["completed_during_catch_up"]["requests"], 2);
+        assert_eq!(v["completed_after_ready"]["requests"], 0);
+        assert_eq!(v["cumulative"]["2"]["requests"], 1);
+        assert!(
+            v["cumulative"].get("5").is_none(),
+            "5 s is past a 3 s interval"
+        );
         let late = summarize_fixed(&[(0.5, 1.0)], 3.0, Some(7.0), 3.0);
         assert_eq!(late["ready_within_interval"], false);
-        assert_eq!(late["queries_completed_during_catch_up"], 1);
+        assert_eq!(late["completed_during_catch_up"]["requests"], 1);
     }
 
     #[test]
