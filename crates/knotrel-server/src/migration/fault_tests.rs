@@ -273,6 +273,11 @@ async fn membership_churn_keeps_one_owner_per_graph_and_every_write() {
         node(&plane, "n3").await,
     ];
     let all: Vec<&Node> = nodes.iter().collect();
+    // The nodes renew their leases as their background tasks would: the
+    // creations and durable writes of a round take longer than an
+    // unrenewed lease lasts (about nine seconds) on a slow runner. Only
+    // the node that leaves stops renewing, until it comes back.
+    let mut renewing: Vec<_> = nodes.iter().map(keep_lease).collect();
     let mut graphs = Vec::new();
     let mut ledgers: std::collections::BTreeMap<String, Ledger> = Default::default();
     for round in 0..6 {
@@ -292,6 +297,9 @@ async fn membership_churn_keeps_one_owner_per_graph_and_every_write() {
             assert_eq!(status, StatusCode::OK, "{body}");
         }
         let gone = &nodes[round % nodes.len()];
+        let renewal = &mut renewing[round % nodes.len()];
+        renewal.abort();
+        let _ = renewal.await;
         let staying: Vec<_> = all
             .iter()
             .copied()
@@ -336,6 +344,7 @@ async fn membership_churn_keeps_one_owner_per_graph_and_every_write() {
         graphs.push((placed, placed_owner));
         // The node comes back and serves its graphs at the next epoch.
         gone.cluster().join().await.unwrap();
+        renewing[round % nodes.len()] = keep_lease(gone);
     }
     for (id, home) in &graphs {
         let served = serving(&all, id);
