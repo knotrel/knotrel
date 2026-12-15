@@ -27,7 +27,7 @@ command -v docker >/dev/null || { echo "docker not found" >&2; exit 1; }
 
 name="knotrel-pg-test-$major"
 password="$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
-docker rm -f "$name" >/dev/null 2>&1 || true
+docker rm -f -v "$name" >/dev/null 2>&1 || true
 docker run -d --name "$name" -p "127.0.0.1:$port:5432" \
   -e POSTGRES_PASSWORD="$password" \
   "$image" \
