@@ -45,6 +45,7 @@ fn exempt(request: &Request) -> bool {
     let path = matched.as_str();
     path == Route::Health.as_str()
         || path == Route::Ready.as_str()
+        || path == Route::ClusterReady.as_str()
         || path == Route::Metrics.as_str()
         || path.contains("/feeder/")
 }
