@@ -100,10 +100,12 @@ and writes anything under its own name.
   today (ADR 0042 decision 5).
 - **PO6. Invariants kept.** INV-1 to INV-6 of ADR 0038 hold unchanged, with
   "claim exists" read as "a claim at epoch E exists".
-- **PO7. Revocation outcomes.** Revoking a node's etcd user stops its
-  liveness writes. Its graphs then become promotable after T_live, with no
-  root lease revoke. This separates "stopping service" and "revoking
-  ownership" from lease expiry.
+- **PO7. Revocation outcomes.** "Revoke ownership" in ADR 0033 decision 6
+  removes the node's write role. That stops its liveness writes, so its
+  graphs become promotable after T_live, with no root lease revoke and
+  whatever keep-alives others send. "Stop service" alone (a lease revoke)
+  does not stop liveness writes, so it does not authorize a promotion
+  through the second path. This keeps the three outcomes apart.
 
 ## Costs to evaluate
 

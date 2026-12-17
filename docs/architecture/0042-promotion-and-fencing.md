@@ -191,19 +191,29 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
 7. **Fencing the old leader, and the three outcomes of a revocation.**
    The maintainer required revoking ownership, stopping service and full
    exclusion to be kept apart, without time guarantees that tests have not
-   shown. For a leader:
-   - **Stopping service** is the old leader's own act: it stops at its
-     local deadline, which depends only on its own successful renewals
-     (ADR 0026 decision 4). Revoking its etcd user ends its renewals, so it
-     stops serving even if someone else keeps its lease alive.
-   - **Revoking ownership** is the end of its claim: release, expiry of its
-     lease, or a root `etcdctl lease revoke`. Only then can a replica be
-     promoted. Because keep-alives are not authorized (decision 5), expiry
-     alone is not guaranteed under attack, and the runbook uses the root
-     revoke.
-   - **Full exclusion** adds the node revocation of ADR 0033 decision 6, and
-     its removal from every replica set by the new leaders
-     ([ADR 0038](0038-per-graph-replication-protocol.md) decision 8).
+   shown. ADR 0033 decision 6 defines the three operator procedures. For a
+   leader:
+   - **Stop service** (a root lease revoke only). Its claims end with the
+     lease, and it stops at its local deadline, which depends only on its
+     own renewals (ADR 0026 decision 4). The outcome is temporary: while its
+     etcd user can still write, it can register again and claim its graphs
+     again at a new epoch, because the catalog still names it.
+   - **Revoke ownership** (removing its write role, then a lease revoke).
+     It can no longer register or claim, so its claims are gone for good.
+   - **Full exclusion** is revoke ownership plus ADR 0033's remaining steps
+     (user deleted, etcd members restarted to cut its open watches,
+     certificates and network removed), and its removal from every replica
+     set ([ADR 0038](0038-per-graph-replication-protocol.md) decision 8).
+
+   **A promotion after a revocation requires "revoke ownership", not only
+   "stop service".** After stop service alone, the old leader may claim
+   again first. The promotion is then refused for a live claim, or it
+   races the old leader's re-claim; the transaction stays safe, but the
+   operator's intent fails. The promotion runbook therefore revokes
+   ownership first, then promotes. An operator who does not intend to
+   revoke the node waits instead for the lease to end, as decision 1
+   requires. Expiry alone is not guaranteed under attack, because
+   keep-alives are not authorized (decision 5).
 
    The fencing rules:
    - **It stops serving before anyone else can claim.** It stops at its

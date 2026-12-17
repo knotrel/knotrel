@@ -208,17 +208,30 @@ Facts this ADR builds on:
      keep-alives (ADR 0033 decision 6), so a revoked node's registration can
      be kept live by anyone holding an accepted client certificate. The
      registration check above is a second condition, not the one that
-     excludes. The three outcomes of a revocation that the maintainer
-     required to keep apart are, for replication:
-     - *revoking ownership* does not apply to a replica, which owns nothing.
-       For a leader it is the end of its lease ([ADR 0042](0042-promotion-and-fencing.md)
-       decision 7);
-     - *stopping service to the node* means removing it from `replicas` and
-       `in_sync` in one transaction by the leader. Its next fetch is refused,
-       whatever its lease;
-     - *full exclusion* means that removal from every replica set, plus the
-       node revocation of ADR 0033 decision 6: its etcd user deleted, its
-       lease revoked by root, its certificates no longer issued.
+     excludes.
+
+     **The three revocation outcomes of ADR 0033 decision 6.** All three
+     were verified on a 3-member etcd; none carries a time guarantee. For a
+     node that is a replica:
+     - *stop service* (a root lease revoke only) is temporary: its
+       registration lapses, so the leader removes it from `in_sync`. It may
+       register again while its etcd user exists, and catch up again
+       while it is still in `replicas`;
+     - *revoke ownership* (removing its write role, then a lease revoke)
+       stops it from registering or claiming. A replica owns nothing, and
+       its data stream still stops only through the next step;
+     - *removal from the data stream* is the replication-specific step: the
+       leader, or the operator through the leader, removes it from
+       `replicas` and `in_sync` in one transaction (event `replica_remove`).
+       Its next fetch is refused, whatever its lease or registration. The
+       admin routes list the replica sets that name a node, so the operator
+       can remove it from all of them;
+     - *full exclusion* is ADR 0033's: user deleted, lease revoked, the
+       etcd members restarted to cut its open watches, then its
+       certificates and network access removed. It comes together with
+       removal from every replica set. Until the members restart, an open
+       watch keeps showing it control-plane changes. That is a read-only
+       exposure, which does not affect fencing.
 9. **etcd keys (depends on ADRs 0035 and 0037, #409).**
    - **1.5 layout** (in use until #409 lands). The record is
      `/knotrel/replicas/<graph>`, written only by the leader, inside the
@@ -235,11 +248,13 @@ Facts this ADR builds on:
      count needs one more justification, defined in
      [ADR 0042](0042-promotion-and-fencing.md) decision 6.
 
-   - **Which layout ships.** The maintainer is considering moving #409
-     (ADR 0037) into 1.8.0, subject to an impact analysis by the #414 work.
-     - *If #409 ships in 1.8.0, or in 1.9.0 before replication,*
-       replication uses only the #409 layout. The 1.5-layout risk above
-       never ships, and #409's offline rewrite needs no replica keys.
+   - **Which layout ships.** The maintainer wants #409 (ADR 0037) in
+     1.8.0, as a priority. Replication writes no control-plane key in
+     1.8.0: its 1.8.0 deliverable is this design.
+     - *Planned: #409 ships in 1.8.0, or in 1.9.0 before replication.*
+       Replication then uses only the #409 layout: the replica set is a
+       field of `n/<owner>/graphs/<graph>`. The 1.5-layout risk above never
+       ships, and #409's offline rewrite needs no replica keys.
      - *If replication ships on the 1.5 layout first,* #409's offline
        rewrite carries each `/knotrel/replicas/<graph>` into its owner's
        record, with the backup, integrity checks and rollback order that
@@ -252,23 +267,30 @@ Facts this ADR builds on:
     ([ADR 0024](0024-whole-graph-distribution.md) decision 2).
 11. **Audit events for replication transitions.** The maintainer chose
     Knotrel audit events for control-plane transitions (Q8 = B on #414).
-    Replication emits them through `KNOTREL_AUDIT`, in the same
-    control-plane category and shape that ADR 0035 defines. Each event is
-    written by the node that performs the transition, with the graph,
-    tenant, epoch, the etcd revision of the transaction, and the result.
-    - **Replica-set changes:** replication enabled, changed or disabled;
-      a replica added or removed; a member removed from or added back to
-      `in_sync`, with the reason (lag timeout, expired registration, caught
-      up).
-    - **Commits blocked below `min_in_sync`** and their resolution
-      ([ADR 0039](0039-replication-acknowledgement-levels.md) decision 4).
-    - **Truncations of divergent suffixes** (decision 7), with the range
-      truncated. At rejoin, any acknowledged writes found lost, counted
-      ([ADR 0041](0041-replica-lifecycle-and-placement.md) decision 7).
-    - **Promotions and switchovers**
-      ([ADR 0042](0042-promotion-and-fencing.md)).
-    - **Refused fetches**, aggregated per peer and reason, so a peer that
-      keeps knocking does not flood the log.
+    Replication emits them on the log target that the identity ADRs define
+    for cluster mode, `knotrel::audit::cluster`. That target is separate
+    from `KNOTREL_AUDIT`, because the actor is the node's etcd identity,
+    not a gateway subject.
+
+    **Fields.** Events use that target's fields: `node`, `graph`, `epoch`,
+    `revision` (the etcd revision of the transaction), `outcome` and
+    `reason`. Replication adds fields only where an event needs them:
+    `peer`, `from` and `to` positions, `consent`, `lag`. Each event is
+    written by the node that performs the transition.
+
+    | Event | Written by | When |
+    | --- | --- | --- |
+    | `replication_enable`, `replication_change`, `replication_disable` | leader | the `replication` setting is applied |
+    | `replica_add`, `replica_remove` | leader | a member joins or leaves `replicas` |
+    | `in_sync_shrink`, `in_sync_expand` | leader | a member leaves or rejoins `in_sync`, with `reason`: lag timeout, expired registration, caught up |
+    | `commit_blocked`, `commit_unblocked` | leader | ADR 0039 decision 4 |
+    | `lag_refusal_start`, `lag_refusal_end` | leader | ADR 0039 decision 6 |
+    | `truncate` | replica | decision 7, with `from` and `to` |
+    | `lost_acknowledged_writes` | rejoining old leader | ADR 0041 decision 7, with the count |
+    | `promote_request`, `promote` | receiving node, candidate | ADR 0042 decisions 1, 2 and 5, with `consent` |
+    | `demote` | old leader | it rejoins as a replica of a later epoch |
+    | `switchover_start`, `switchover_commit`, `switchover_abort` | leader, target | ADR 0042 decision 4 |
+    | `peer_refused` | leader | a fetch refused on the internal listener, aggregated per peer and reason, the same event the identity ADRs define |
 
     **What the audit cannot do.** A compromised node can omit or falsify
     its own events. The events of the other nodes, and etcd's own record
