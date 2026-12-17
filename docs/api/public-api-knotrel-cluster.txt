@@ -563,6 +563,59 @@ impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
 impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
 pub fn knotrel_cluster::EtcdControlPlane::connect(config: knotrel_cluster::EtcdConfig) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
 pub fn knotrel_cluster::EtcdControlPlane::connect_with_auth(config: knotrel_cluster::EtcdConfig, auth: knotrel_cluster::EtcdAuth) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
+pub fn knotrel_cluster::EtcdControlPlane::with_observer(self, observer: alloc::sync::Arc<dyn knotrel_cluster::EtcdObserver>) -> Self
+pub trait knotrel_cluster::EtcdObserver: core::marker::Send + core::marker::Sync + core::fmt::Debug
+pub fn knotrel_cluster::EtcdObserver::request(&self, rpc: knotrel_cluster::EtcdRpc, outcome: knotrel_cluster::EtcdOutcome, elapsed: core::time::Duration)
+pub enum knotrel_cluster::EtcdOutcome
+impl core::clone::Clone for knotrel_cluster::EtcdOutcome
+impl core::clone::TrivialClone for knotrel_cluster::EtcdOutcome
+impl core::cmp::Eq for knotrel_cluster::EtcdOutcome
+impl core::cmp::PartialEq for knotrel_cluster::EtcdOutcome
+impl core::fmt::Debug for knotrel_cluster::EtcdOutcome
+impl core::hash::Hash for knotrel_cluster::EtcdOutcome
+impl core::marker::Copy for knotrel_cluster::EtcdOutcome
+impl core::marker::Freeze for knotrel_cluster::EtcdOutcome
+impl core::marker::Send for knotrel_cluster::EtcdOutcome
+impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdOutcome
+impl core::marker::Sync for knotrel_cluster::EtcdOutcome
+impl core::marker::Unpin for knotrel_cluster::EtcdOutcome
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdOutcome
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdOutcome
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdOutcome
+pub const knotrel_cluster::EtcdOutcome::ALL: [Self; 4]
+pub knotrel_cluster::EtcdOutcome::Error
+pub knotrel_cluster::EtcdOutcome::NoAnswer
+pub knotrel_cluster::EtcdOutcome::NotSent
+pub knotrel_cluster::EtcdOutcome::Success
+pub fn knotrel_cluster::EtcdOutcome::as_str(self) -> &'static str
+pub enum knotrel_cluster::EtcdRpc
+impl core::clone::Clone for knotrel_cluster::EtcdRpc
+impl core::clone::TrivialClone for knotrel_cluster::EtcdRpc
+impl core::cmp::Eq for knotrel_cluster::EtcdRpc
+impl core::cmp::PartialEq for knotrel_cluster::EtcdRpc
+impl core::fmt::Debug for knotrel_cluster::EtcdRpc
+impl core::hash::Hash for knotrel_cluster::EtcdRpc
+impl core::marker::Copy for knotrel_cluster::EtcdRpc
+impl core::marker::Freeze for knotrel_cluster::EtcdRpc
+impl core::marker::Send for knotrel_cluster::EtcdRpc
+impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdRpc
+impl core::marker::Sync for knotrel_cluster::EtcdRpc
+impl core::marker::Unpin for knotrel_cluster::EtcdRpc
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdRpc
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdRpc
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdRpc
+pub const knotrel_cluster::EtcdRpc::ALL: [Self; 9]
+pub knotrel_cluster::EtcdRpc::Authenticate
+pub knotrel_cluster::EtcdRpc::LeaseGrant
+pub knotrel_cluster::EtcdRpc::LeaseKeepAlive
+pub knotrel_cluster::EtcdRpc::LeaseRevoke
+pub knotrel_cluster::EtcdRpc::LeaseTimeToLive
+pub knotrel_cluster::EtcdRpc::Other
+pub knotrel_cluster::EtcdRpc::Range
+pub knotrel_cluster::EtcdRpc::Txn
+pub knotrel_cluster::EtcdRpc::Watch
+pub fn knotrel_cluster::EtcdRpc::as_str(self) -> &'static str
+pub fn knotrel_cluster::EtcdRpc::of_path(path: &str) -> Self
 pub enum knotrel_cluster::Fault
 impl core::clone::Clone for knotrel_cluster::Fault
 impl core::clone::TrivialClone for knotrel_cluster::Fault

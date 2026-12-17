@@ -246,6 +246,11 @@ them; the resource routes answer the same while the catalog cannot be read.
 Every node's default graph keeps serving. When etcd returns, each node claims
 its graphs again and serves them.
 
+**Monitoring.** With `KNOTREL_METRICS_ENABLED=true`, each node also exposes
+its requests to etcd, its claims and its lease
+([observability contract, section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
+Suggested alerts for them are in [alerting](alerting.md#cluster-mode).
+
 ## etcd authentication
 
 **Experimental, new in 1.8.** Without etcd authentication, every node that

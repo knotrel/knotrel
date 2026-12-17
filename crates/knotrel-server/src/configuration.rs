@@ -2613,6 +2613,7 @@ impl ClusterSettings {
             timing: crate::cluster::LeaseTiming::standard(),
             background,
             etcd_auth: EtcdAuthMode::None,
+            telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
         });
         self
     }

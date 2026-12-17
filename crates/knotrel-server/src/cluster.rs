@@ -107,6 +107,7 @@ pub(crate) mod copies;
 pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
+pub(crate) mod telemetry;
 
 /// The lease time-to-live and renewal pacing of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +150,8 @@ pub(crate) struct ControlPlaneLink {
     /// a `transition` node records in its data directory that it saw
     /// authentication on.
     pub(crate) etcd_auth: crate::EtcdAuthMode,
+    /// The cluster metrics, which the etcd client reports its requests to.
+    pub(crate) telemetry: telemetry::ClusterTelemetry,
 }
 
 impl std::fmt::Debug for ControlPlaneLink {
@@ -214,14 +217,16 @@ impl ControlPlaneLink {
             }
             _ => knotrel_cluster::EtcdAuth::none(),
         };
+        let telemetry = telemetry::ClusterTelemetry::new();
+        let plane = knotrel_cluster::EtcdControlPlane::connect_with_auth(config, auth)?
+            .with_observer(Arc::new(telemetry.clone()));
         Ok(Self {
-            plane: Arc::new(knotrel_cluster::EtcdControlPlane::connect_with_auth(
-                config, auth,
-            )?),
+            plane: Arc::new(plane),
             clock: Arc::new(SystemClock),
             timing: LeaseTiming::standard(),
             background: true,
             etcd_auth: settings.etcd_auth(),
+            telemetry,
         })
     }
 }
@@ -994,6 +999,11 @@ impl ClusterNode {
         }
     }
 
+    /// The cluster metrics of this node.
+    pub(crate) fn telemetry(&self) -> &telemetry::ClusterTelemetry {
+        &self.inner.link.telemetry
+    }
+
     /// The control plane, for the migration transfer's checks (ADR 0029).
     pub(crate) fn plane(&self) -> &Arc<dyn ControlPlane> {
         &self.inner.link.plane
@@ -1114,7 +1124,20 @@ impl ClusterNode {
             return Ok(());
         };
         let sent = self.inner.link.clock.now();
-        match self.inner.link.plane.keep_alive(lease).await {
+        let started = std::time::Instant::now();
+        let renewed = self.inner.link.plane.keep_alive(lease).await;
+        let outcome = match &renewed {
+            Ok(_) => telemetry::RenewalOutcome::Success,
+            Err(ControlPlaneError::Conflict(Conflict::LeaseNotFound { .. })) => {
+                telemetry::RenewalOutcome::Lost
+            }
+            Err(_) => telemetry::RenewalOutcome::Error,
+        };
+        self.inner
+            .link
+            .telemetry
+            .renewal(outcome, started.elapsed());
+        match renewed {
             Ok(ttl) => {
                 let deadline = self.deadline_from(sent, ttl);
                 let mut state = self.inner.state.lease.lock();
@@ -1192,6 +1215,7 @@ impl ClusterNode {
             *state = LeaseState::None;
             drop(state);
             self.inner.state.claims.lock().held.clear();
+            self.inner.link.telemetry.lease_lost();
             tracing::warn!(node = %self.inner.node, "node lease expired; claims dropped");
             audit::Event::new("lease_lost", &self.inner.node).lost("the node lease expired");
         }
@@ -1247,6 +1271,7 @@ impl ClusterNode {
             .ok_or(ControlPlaneError::Conflict(Conflict::EpochExhausted))?;
         let key: Arc<str> = graph.as_str().into();
         self.record(tenant, &key, next).await?;
+        let started = std::time::Instant::now();
         let claimed = self
             .inner
             .link
@@ -1257,13 +1282,17 @@ impl ClusterNode {
                 lease,
                 expected_epoch: expected,
             })
-            .await
-            .inspect_err(|error| {
-                audit::Event::new("claim", &self.inner.node)
-                    .graph(graph)
-                    .epoch(next)
-                    .failed(error);
-            })?;
+            .await;
+        self.inner
+            .link
+            .telemetry
+            .claim(telemetry::ClaimOutcome::of(&claimed), started.elapsed());
+        let claimed = claimed.inspect_err(|error| {
+            audit::Event::new("claim", &self.inner.node)
+                .graph(graph)
+                .epoch(next)
+                .failed(error);
+        })?;
         let epoch = claimed.value.epoch;
         audit::Event::new("claim", &self.inner.node)
             .graph(graph)
@@ -1312,7 +1341,15 @@ impl ClusterNode {
             TakeOver::AlreadyOwner { epoch } => epoch,
             TakeOver::Ready(ticket) => {
                 self.record(tenant, &key, ticket.epoch()).await?;
-                let DestinationStatus::Owner { epoch } = mv.claim(plane, ticket).await? else {
+                let started = std::time::Instant::now();
+                let claimed = mv.claim(plane, ticket).await;
+                let outcome = telemetry::ClaimOutcome::granted(
+                    &claimed
+                        .as_ref()
+                        .map(|status| matches!(status, DestinationStatus::Owner { .. })),
+                );
+                self.inner.link.telemetry.claim(outcome, started.elapsed());
+                let DestinationStatus::Owner { epoch } = claimed? else {
                     return Ok(None);
                 };
                 epoch
@@ -3314,6 +3351,7 @@ mod node_tests {
 
     mod auth;
     mod contract;
+    mod metrics;
     mod owners;
     mod placement;
     mod readiness;

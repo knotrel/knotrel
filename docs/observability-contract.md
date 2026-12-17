@@ -1969,3 +1969,67 @@ resource routes.
 backups, restores and refused restores. No performance claim is made for
 backups.
 
+
+## 27. Cluster metrics (experimental, new in 1.8)
+
+Registered only in cluster mode (`KNOTREL_CLUSTER=true`) with
+`KNOTREL_METRICS_ENABLED=true`
+([cluster deployment](cluster-deployment.md),
+[#405](https://github.com/knotrel/knotrel/issues/405)); they are not among
+the stable families. Every series is created at startup, so a dashboard
+sees zeros before the node's first request to etcd. They describe one node:
+its requests to etcd, its claims and its lease. Suggested alerts are in
+[alerting.md](alerting.md#cluster-mode).
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `knotrel_cluster_etcd_requests_total{rpc, outcome}` | counter | requests this node sent to etcd's gateway. `rpc` is the gateway call (below). `outcome` is `success` when etcd answered, `error` when etcd answered with an error (for example "request timed out", "permission denied" or "requested lease not found"), `not_sent` when nothing was sent (no endpoint accepted a connection, or every connection stayed busy for the request timeout), and `no_answer` when the request may have been delivered but no complete answer arrived within the request timeout. A transaction whose comparisons failed was answered: it is a `success` |
+| `knotrel_cluster_etcd_request_duration_seconds{rpc}` | histogram, s | time from sending a request (waiting for a free connection included) to its complete answer or its failure; for `watch`, to the answer's head, as a watch then stays open |
+| `knotrel_cluster_claim_duration_seconds{outcome}` | histogram, s | time of each claim of a graph this node asks the control plane for: when it joins and claims its graphs again, creates or adopts a graph, or takes a moved graph over. `outcome` is `success`, `conflict` (refused: another claim, another epoch, a move that ended elsewhere) or `error` (etcd unreachable, or the outcome is unknown) |
+| `knotrel_cluster_lease_renewal_duration_seconds{outcome}` | histogram, s | time of each renewal of the node lease. `outcome` is `success`, `lost` (etcd no longer knows the lease: it expired) or `error` (etcd unreachable; the node retries while its deadline lasts) |
+| `knotrel_cluster_lease_losses_total` | counter | times the node found its lease expired and dropped every claim. The node then joins again with a new lease and claims its graphs again; joining again is not counted |
+| `knotrel_cluster_lease_valid` | gauge | `1` while the node holds a lease whose local deadline has not passed, so it may serve the graphs it claims; `0` before it joins, after a loss, while renewals fail past the deadline, and after it left the cluster at shutdown. Read at each scrape |
+
+**Calls.** `rpc` is one of `range`, `txn`, `lease_grant`,
+`lease_keepalive`, `lease_revoke`, `lease_timetolive`, `watch`,
+`authenticate` and `other` (any other gateway call). One control-plane
+operation may send several requests: a write reads what its preconditions
+depend on and sends a transaction, and starts again when the transaction's
+comparisons fail. Each request counts on its own.
+
+**Labels.** `rpc` has nine values and `outcome` four for the etcd series,
+three for claims and three for renewals, fixed at compile time; no series
+carries a graph, tenant or node identifier. The bound grows by 36 counters,
+15 histograms of 14 buckets (plus `+Inf`, a sum and a count each), one
+counter and one gauge: 293 series, and only in cluster mode. The buckets run
+from 1 ms to 30 s, past the 5 s etcd request timeout, as a claim may send
+several requests.
+
+**Timing.** Claims and renewals are timed with the process's monotonic
+clock around the control-plane call; the lease deadline itself is kept
+with the node's lease clock and a drift margin
+([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)
+condition 5), so a renewal slower than the margin shortens the time the
+node may serve.
+
+**Logs.** A lost lease logs `node lease expired; claims dropped` (`warn`),
+a failed renewal `lease renewal failed` (`warn`) with the error; neither
+names a graph.
+
+**Not here yet.** Placement pressure and rejections, reservations,
+quarantined copies and moves by outcome come with
+[#417](https://github.com/knotrel/knotrel/issues/417). Signals of etcd
+authentication come with its own work
+([ADR 0035](architecture/0035-per-node-etcd-authentication.md)).
+
+**Tests.** `cluster/node_tests/metrics.rs` checks that every series exists
+from startup with exactly its closed label values and nothing else, that
+claims, renewals, lease losses and the lease gauge move with the events
+they count, that requests reported by the etcd client reach the
+exposition, and that every series and label value named by the cluster
+alert rules exists. `etcd/transport.rs` in `knotrel-cluster` checks that
+each request is reported with its call and outcome.
+
+**Overhead.** One counter and one histogram update per etcd request, one
+histogram update per claim and renewal, and one lease read per scrape; not
+measured, and no performance claim is made.
