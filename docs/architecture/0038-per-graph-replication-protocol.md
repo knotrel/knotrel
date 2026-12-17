@@ -218,16 +218,22 @@ Facts this ADR builds on:
        leader removes it from `in_sync` after the lag timeout, like any
        unreachable member.
 
-     The 30-second check is an interval, not a proven bound. The
-     end-to-end test that ADR 0035 requires, from `auth disable` to the
-     node stopping, includes a leader with replicas. It measures the time
-     to the leader's last commit and last fetch answer, and to a replica's
-     last replica read.
+     ADR 0035 bounds detection at 10 s after etcd applies the disable (a
+     5 s probe plus a 5 s request timeout), plus the drift margin, on the
+     node's own monotonic clock. On detection the node fails closed: it
+     stops serving and stops every etcd write, keep-alives included. This
+     is a second stop trigger beside the lease deadline; it does not
+     change the clock arguments of ADRs 0043 and 0044. The end-to-end test
+     that ADR 0035 requires, from `auth disable` to the node stopping,
+     includes a leader with replicas. It measures the time to the leader's
+     last commit and last fetch answer, and to a replica's last replica
+     read.
    - **No replication token; what every node can read.** Every node can
      read every Knotrel key: the `knotrel-read` role of ADR 0035
      decision 3, and a compromised node in ADR 0037 decision 6. That
-     includes the replica-set records and the migration transfer tokens
-     of [ADR 0028](0028-planned-migration-and-bounded-cutover.md).
+     includes the replica-set records and the transfer token of any move in
+     progress ([ADR 0028](0028-planned-migration-and-bounded-cutover.md)),
+     the only secret a node can read (ADR 0033 decision 7).
      Replication therefore uses no bearer token. A fetch is authorized only
      by three things:
      - the peer's certificate (ADR 0034);
@@ -249,10 +255,16 @@ Facts this ADR builds on:
      user can register again with a new lease. The registration check above
      is therefore a condition, not the mechanism that excludes.
 
-     **What a compromised leader can do to its own replicas.** As the
-     owner it can already disrupt the graphs it owns (ADR 0037
-     decision 6). Toward their replicas it can:
-     - send arbitrary records, or report a false commit position or epoch.
+     **What a compromised leader can do to its own replicas.** Under the
+     trust assumptions of ADR 0037 decision 6 (etcd, root, the PKI and
+     operator records trusted; the attacker holds one node's credentials
+     and runs arbitrary code), the guarantees of this ADR hold only for
+     honest leaders. As the owner, a compromised node can already falsely
+     acknowledge, corrupt, lose or fabricate the data of the graphs it
+     owns, and every graph it replicates is disclosed to it. Toward the
+     replicas of its graphs it can:
+     - send arbitrary records, or report false commit positions, epochs or
+       in-sync sets.
        Replicas trust the leader's content, as clients trust the owner's.
        A replica read then serves what that leader would serve, and its
        freshness proof (ADR 0044) rests on the leader's honesty;
@@ -379,7 +391,9 @@ Facts this ADR builds on:
 ## Invariants
 
 These are the properties that the implementation must keep and that the
-history checker tests (Verification). They are stated for one replicated
+history checker tests (Verification). They hold for honest nodes. A
+compromised leader can break them for the graphs it owns, and only those
+(decision 8; ADR 0037 decision 6). They are stated for one replicated
 graph g.
 
 **Notation.**

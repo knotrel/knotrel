@@ -181,7 +181,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    | What shows the old owner can no longer commit | its claim is gone: released, or expired by etcd's clock | the same |
    | Candidates outside the in-sync set | only if the previous owner's record carries the graph's automatic-loss consent (decision 8), set by a record update the owner applied | only if the operator record carries `accept_data_loss` |
    | Who writes the new owner's record | X, under its own name | X, under its own name |
-   | What a compromised node can do | as the owner, list an accomplice, or set the consent, for graphs it owns, which it can already disrupt | nothing without the operator's credentials |
+   | What a compromised node can do | as the owner, list an accomplice, report false positions or in-sync sets, or set the consent, for graphs it owns, which it can already disrupt | nothing without the operator's credentials |
 
    In both cases, readers check the justification from records written by
    others: the previous owner's record, and for a manual promotion the
