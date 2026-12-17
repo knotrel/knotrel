@@ -56,7 +56,9 @@ only.
 7. **Compatibility.** Turning it on changes the listener's scheme. The
    gateway, the probes, the console (`KNOTREL_CONSOLE_UPSTREAM=https://...`)
    and clients switch to `https://` at the same time. `KNOTREL_TLS` is
-   Experimental in 1.8.0.
+   Experimental in 1.8.0. Like cluster mode, it becomes Stable only after
+   [#413](https://github.com/knotrel/knotrel/issues/413) has actually
+   passed and the maintainer decides so explicitly.
 
 ## Alternatives considered
 

@@ -313,6 +313,11 @@ transition.**
 
 ## Consequences
 
+- **Status of cluster mode.** None of ADRs 0033 to 0037, and no release
+  that implements them, makes cluster mode Stable. Promotion to Stable
+  requires the production gate
+  ([#413](https://github.com/knotrel/knotrel/issues/413)) to have
+  actually passed, plus an explicit maintainer decision.
 - With #409, threat model C2 is closed and T8.10 shrinks to the node's own
   graphs.
 - ADRs 0026, 0028, 0030 and 0031 are amended by #409 when it is decided.
