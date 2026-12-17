@@ -6,6 +6,10 @@ in v1.5.0, leaving native mTLS to
 [#223](https://github.com/knotrel/knotrel/issues/223) (Q5). The same decision
 requires the infrastructure's guarantees to be stated. Condition 4 amended
 by the maintainer on 2026-12-07 ([amendment](#amendment-of-2026-12-07)).
+Decision 1 amended for backup discovery, following the maintainer's decision
+of 2026-12-17 on [#406](https://github.com/knotrel/knotrel/issues/406) that
+discovery uses the internal listener
+([amendment](#amendment-of-2026-12-17-backup-discovery)).
 Further amendments are proposed in
 [ADR 0034](0034-internal-listener-mutual-tls.md) (conditions 2 and 3) and
 [ADR 0035](0035-per-node-etcd-authentication.md) (condition 4), pending approval
@@ -74,6 +78,31 @@ node certificates, and states that any node holding such a certificate can
 write any Knotrel key. Per-node key isolation is deferred to
 [#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
 ([#223](https://github.com/knotrel/knotrel/issues/223)).
+
+## Amendment of 2026-12-17 (backup discovery)
+
+Follows the maintainer's decision of 2026-12-17 on
+[#406](https://github.com/knotrel/knotrel/issues/406). Decision 1 said the
+internal listener serves only migration traffic. It now also serves one
+read-only route for cross-node backup discovery: a node lists the backups of
+one tenant in its own backup directory, optionally of one graph, for another
+node that answers a client's `GET /v1/backups?scope=cluster`.
+
+- The route answers backup metadata only (identifier, graph, tenant, kind,
+  positions, completion time, size), never a backup file or graph data.
+- The node that received the client request authorizes the principal
+  (`graph-admin` on the tenant) before it reads anything or asks any node,
+  and drops any entry outside the request from an answer.
+- The route carries no transfer token: there is no move to bind it to.
+  Conditions 1 to 3 of decision 3 cover it as they cover transfers. A party
+  that reaches the listener could read every tenant's backup metadata, which
+  condition 1 limits to cluster nodes; they already read every tenant's graph
+  identifiers in the catalog.
+- If [ADR 0034](0034-internal-listener-mutual-tls.md) is accepted, its
+  client-certificate check on the listener applies to this route too.
+- The route and its answers are specified in the internal API contract
+  (`docs/openapi-internal.yaml`). Restoring from a backup another node holds
+  is not part of it ([#418](https://github.com/knotrel/knotrel/issues/418)).
 
 ## Pending amendments (ADR 0034 and ADR 0035, proposed on 2026-12-17)
 

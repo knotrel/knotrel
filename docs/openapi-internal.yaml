@@ -9,8 +9,9 @@ info:
 
     In cluster mode each node listens on `KNOTREL_CLUSTER_INTERNAL_LISTEN` for the data of
     planned moves between nodes
-    ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)). The listener serves
-    only the routes below, never a client route. Other nodes reach it at
+    ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)), and, new in 1.8, for
+    the backup listings of cross-node backup discovery (ADR 0029 as amended on 2026-12-17). The
+    listener serves only the routes below, never a client route. Other nodes reach it at
     `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, over plain HTTP.
 
     **Deployment conditions.** The listener does not authenticate its peers. A supported
@@ -19,7 +20,7 @@ info:
     against modification (for example a service mesh's mutual TLS, or an encrypted overlay such
     as WireGuard or IPsec). See [http-api.md](http-api.md#internal-listener-cluster-mode-experimental).
 
-    **Checks.** Every request names the move's epoch, its destination and its transfer token in
+    **Checks.** Every transfer request names the move's epoch, its destination and its transfer token in
     the `X-Knotrel-Transfer-*` headers. Opening a transfer checks them with the cluster catalog
     before anything about the graph is read: the catalog must record an open move of that graph,
     at that epoch, to that destination, with that token. Every later request must repeat the
@@ -283,6 +284,66 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /internal/v1/backups:
+    get:
+      operationId: listNodeBackups
+      summary: This node's backups of one tenant (new in 1.8)
+      description: |
+        The complete backups of one tenant in this node's `KNOTREL_BACKUP_DIR`, newest first,
+        read from their manifests: metadata only, never a backup file. A node sends it to every
+        other registered node to answer a client's `GET /v1/backups?scope=cluster`, after it has
+        authorized the client's principal on the tenant. It carries no transfer header. One
+        manifest read per backup set in the directory.
+      parameters:
+        - name: tenant
+          in: query
+          required: false
+          description: The tenant. Absent, the local tenant (backups whose manifest records none).
+          schema:
+            type: string
+            minLength: 1
+        - name: graph_id
+          in: query
+          required: false
+          description: Only the backups of this graph identifier (current or deleted).
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of backups.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+      responses:
+        '200':
+          description: The backups, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NodeBackups'
+        '400':
+          description: |
+            `invalid_backup_listing`: an unknown or repeated parameter, an invalid tenant or a
+            `limit` out of range.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: '`backups_disabled`: this node has no `KNOTREL_BACKUP_DIR`.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          description: '`listing_failed`: the backup directory cannot be listed.'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 components:
   parameters:
     GraphId:
@@ -362,6 +423,73 @@ components:
           description: |
             The final position P, as a decimal string: a durable graph's commit position, or
             the identifier of the snapshot a `source_managed` graph moves as.
+    NodeBackups:
+      type: object
+      required: [backups, truncated]
+      additionalProperties: false
+      properties:
+        backups:
+          type: array
+          items:
+            $ref: '#/components/schemas/NodeBackup'
+        truncated:
+          type: boolean
+          description: More backups matched than `limit`.
+    NodeBackup:
+      type: object
+      description: |
+        The client API's backup resource (`Backup` in openapi.yaml), without `node`, and the
+        completion time in milliseconds, which orders the merged listing.
+      required:
+        - object
+        - backup_id
+        - graph_id
+        - tenant
+        - kind
+        - engine
+        - checkpoint_position
+        - end_position
+        - completed_at
+        - writer_version
+        - files
+        - size_bytes
+        - completed_at_ms
+      properties:
+        object:
+          type: string
+          const: backup
+        backup_id:
+          type: string
+        graph_id:
+          type: string
+        tenant:
+          type: [string, 'null']
+        kind:
+          type: string
+          enum: [durable, external_snapshot]
+        engine:
+          type: string
+        checkpoint_position:
+          type: string
+          pattern: '^[0-9]+$'
+        end_position:
+          type: string
+          pattern: '^[0-9]+$'
+        completed_at:
+          type: string
+          format: date-time
+        writer_version:
+          type: string
+        files:
+          type: integer
+          minimum: 0
+        size_bytes:
+          type: integer
+          minimum: 0
+        completed_at_ms:
+          type: string
+          pattern: '^[0-9]+$'
+          description: Unix time in milliseconds at which the backup completed, as a decimal string.
     Error:
       type: object
       required: [error]
@@ -387,3 +515,6 @@ components:
         - transfer_gap
         - move_ended
         - transfer_unavailable
+        - invalid_backup_listing
+        - backups_disabled
+        - listing_failed
