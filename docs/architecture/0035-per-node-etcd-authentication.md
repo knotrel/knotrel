@@ -53,7 +53,7 @@ digests are on #414.
 | --- | --- |
 | A client certificate **with a common name**, any gateway request | Refused while authentication is on: "CommonName of client sending a request against gateway will be ignored" |
 | A certificate without a common name, plus a token in `Authorization` | Works |
-| No token, permission denied, both branches of a transaction | Codes 3 `user name is empty` and 7 `permission denied`. etcd checks both branches of a transaction |
+| No token, permission denied, both branches of a transaction | Codes 3 `user name is empty` and 7 `permission denied`. etcd checks both branches of a transaction. A transaction may compare keys the user can only read, such as another node's registration |
 | The token or the certificate: which one decides the user? | The token. Over gRPC, a common name logs in as that user with no password |
 | Lease grant and keep-alive with any token, an expired token or none, and after the user is deleted | Allowed. etcd does not authorize keep-alives |
 | Revoking another user's lease that holds `nodes/n1` | Refused |
