@@ -18,6 +18,10 @@ whatever identity they forward (threat model T7.2), and Knotrel verifies no
 credential of its own. Native TLS/mTLS stays in #223. The M8 acceptance is recorded in the
 [threat model](../threat-model.md), section 1.
 
+An amendment of decision 4 is proposed in
+[ADR 0036](0036-client-listener-tls.md), pending approval
+([pending amendment](#pending-amendment-adr-0036-proposed-on-2026-12-17)).
+
 Related: [threat model](../threat-model.md), [ADR 0015](0015-graph-runtime-and-registry.md)
 (runtime and registry).
 
@@ -63,6 +67,17 @@ trusted source, never from what the client claims.
    are evaluated in [#223](https://github.com/knotrel/knotrel/issues/223).
 5. **E4 stays unsupported** even with an extension installed, until the abuse
    tests of #185 (rate limits, resource bounds, audit) exist.
+
+## Pending amendment (ADR 0036, proposed on 2026-12-17)
+
+Not approved. It applies only if [ADR 0036](0036-client-listener-tls.md)
+is accepted. Decision 4 would add:
+
+- With `KNOTREL_TLS=server` (default `off`), the server terminates TLS on
+  the client listener itself, with no plain listener next to it.
+- The gateway-identity authenticator of decision 2 is refused at startup on
+  such a listener. A client certificate that authorizes a gateway to forward
+  identities is [#410](https://github.com/knotrel/knotrel/issues/410).
 
 ## Alternatives considered
 

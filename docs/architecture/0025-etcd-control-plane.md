@@ -5,9 +5,9 @@ etcd v3 on 2026-12-05 (Q1). Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161).
 Decision 3 amended by the maintainer on 2026-12-07
 ([amendment](#amendment-of-2026-12-07)).
-A further amendment is proposed in
-[ADR 0033](0033-node-identity-and-control-plane-authorization.md),
-pending approval ([pending amendment](#pending-amendment-adr-0033-proposed-on-2026-12-17)).
+A further amendment of decision 3 is proposed in
+[ADR 0035](0035-per-node-etcd-authentication.md), pending approval
+([pending amendment](#pending-amendment-adr-0035-proposed-on-2026-12-17)).
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (what the control plane
@@ -70,26 +70,33 @@ write any Knotrel key. Per-node key isolation is deferred to
 [#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
 ([#223](https://github.com/knotrel/knotrel/issues/223)).
 
-## Pending amendment (ADR 0033, proposed on 2026-12-17)
+## Pending amendment (ADR 0035, proposed on 2026-12-17)
 
-Not approved. Applies only if [ADR 0033](0033-node-identity-and-control-plane-authorization.md)
+Not approved. It applies only if [ADR 0035](0035-per-node-etcd-authentication.md)
 is accepted. Decision 3 would read:
 
-3. **Access to etcd** uses TLS with client certificates and, optionally
-   (`KNOTREL_CLUSTER_ETCD_AUTH=password`), etcd's user authentication with
-   one etcd user per node, named by its node ID. The node authenticates on
-   etcd's JSON gateway with a password and sends the token on every request.
-   The roles `knotrel-read` (read the prefix), `knotrel-write` (write the
-   prefix except node registrations) and `knotrel-node-<id>` (write the
-   node's own registration) let a node write every Knotrel key except other
-   nodes' registrations. The supported deployment keeps a dedicated etcd
-   whose client CA signs only Knotrel node certificates. Isolation of
-   claims, entries and moves per node is [#409](https://github.com/knotrel/knotrel/issues/409).
+3. **Access to etcd** uses TLS with client certificates. Optionally
+   (`KNOTREL_CLUSTER_ETCD_AUTH=password`), it also uses etcd's user
+   authentication, with one etcd user per node named by its node ID:
+   - The node authenticates on etcd's JSON gateway with a password and sends
+     the token on every request.
+   - Its etcd client certificate has no common name, because the gateway
+     refuses certificates that have one when authentication is on.
+   - The roles `knotrel-read` (read the prefix), `knotrel-write` (write the
+     prefix except node registrations) and `knotrel-node-<id>` (write the
+     node's own registration) let a node write every Knotrel key except other
+     nodes' registrations.
+   - etcd does not authorize lease keep-alives, so revoking a node also
+     revokes its lease as root
+     ([ADR 0033](0033-node-identity-and-certificate-binding.md) decision 6).
+   - The supported deployment keeps a dedicated etcd whose client CA signs
+     only Knotrel node certificates.
+   - Isolating claims, entries and moves per node is
+     [ADR 0037](0037-per-node-write-isolation.md)
+     ([#409](https://github.com/knotrel/knotrel/issues/409)).
 
-The JSON gateway stays; a gRPC client is the fallback if the gateway does
-not accept tokens with client certificates
-([ADR 0033](0033-node-identity-and-control-plane-authorization.md)
-decision 3).
+The JSON gateway stays. A gRPC client is the alternative recorded in ADR 0035
+decision 2.
 
 ## Alternatives considered
 
