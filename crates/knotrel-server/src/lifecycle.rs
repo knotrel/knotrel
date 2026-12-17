@@ -594,10 +594,69 @@ struct Status {
 
 /// Reports whether the server can currently accept graph work.
 ///
-/// A failed graph worker wins over every other state, then draining, then
-/// starting. It never takes the graph lock or a worker permit.
+/// A failed graph worker, or a cluster node stopped because etcd
+/// authentication was turned off unexpectedly, wins over every other state,
+/// then draining, then starting. It never takes the graph lock or a worker permit.
 pub(crate) async fn readiness(lifecycle: &Lifecycle, service: &Service) -> Response {
-    let (status, state) = if service.is_unavailable() {
+    let (status, state) = readiness_answer(lifecycle, service).await;
+    no_store((status, Json(Status { status: state })).into_response())
+}
+
+/// The body of `GET /ready/cluster`.
+#[derive(serde::Serialize)]
+struct ClusterStatus {
+    /// `/ready`'s state when it is not ready, else the first cluster cause,
+    /// else `ready`.
+    status: &'static str,
+    /// Every cluster cause that holds, in reporting order; empty outside
+    /// cluster mode.
+    reasons: Vec<crate::cluster::readiness::Cause>,
+}
+
+/// Reports whether this node serves its graphs (`GET /ready/cluster`,
+/// [`crate::cluster::readiness`]): 200 only when [`readiness`] answers 200
+/// and, in cluster mode, no cluster cause holds. A state of `/ready` that is
+/// not ready wins over the causes, which are listed in `reasons` either way.
+/// Outside cluster mode it answers as `/ready`, with no reasons. Like
+/// `/ready`, it never takes the graph lock or a worker permit, and never
+/// calls the control plane.
+pub(crate) async fn cluster_readiness(lifecycle: &Lifecycle, service: &Service) -> Response {
+    let (status, state) = readiness_answer(lifecycle, service).await;
+    let reasons = service
+        .cluster()
+        .map_or_else(Vec::new, crate::cluster::ClusterNode::readiness_causes);
+    let (status, word) = match reasons.first() {
+        Some(cause) if status == StatusCode::OK => {
+            (StatusCode::SERVICE_UNAVAILABLE, cause.as_str())
+        }
+        _ => (status, state.as_str()),
+    };
+    no_store(
+        (
+            status,
+            Json(ClusterStatus {
+                status: word,
+                reasons,
+            }),
+        )
+            .into_response(),
+    )
+}
+
+/// Marks a probe answer as never cacheable.
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+/// The status code and state [`readiness`] answers.
+async fn readiness_answer(
+    lifecycle: &Lifecycle,
+    service: &Service,
+) -> (StatusCode, ReadinessState) {
+    if service.is_unavailable() || cluster_fenced(service) {
         (StatusCode::SERVICE_UNAVAILABLE, ReadinessState::Unavailable)
     } else {
         match lifecycle.phase() {
@@ -667,12 +726,16 @@ pub(crate) async fn readiness(lifecycle: &Lifecycle, service: &Service) -> Respo
                 }
             }
         }
-    };
-    let mut response = (status, Json(Status { status: state })).into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    }
+}
+
+/// Whether this cluster node stopped serving because etcd authentication
+/// was turned off without a rollback record (ADR 0035): `/ready` answers
+/// 503 `unavailable` until a probe finds it on again.
+fn cluster_fenced(service: &Service) -> bool {
+    service
+        .cluster()
+        .is_some_and(crate::cluster::ClusterNode::auth_fenced)
 }
 
 /// Returns the label `/ready` would report, without changing any state.
@@ -686,7 +749,7 @@ pub(crate) async fn readiness(lifecycle: &Lifecycle, service: &Service) -> Respo
 pub(crate) fn readiness_state(lifecycle: &Lifecycle, service: &Service) -> ReadinessState {
     use crate::service::{PublishedReadiness, SyncStatus, now_to_millis};
 
-    if service.is_unavailable() {
+    if service.is_unavailable() || cluster_fenced(service) {
         return ReadinessState::Unavailable;
     }
     match lifecycle.phase() {
@@ -709,7 +772,10 @@ pub(crate) fn readiness_state(lifecycle: &Lifecycle, service: &Service) -> Readi
 /// method on those paths is new work and gets `503 shutting_down` while
 /// draining, like every other non-probe request.
 fn is_probe(method: &Method, path: &str) -> bool {
-    is_read_method(method) && (path == Route::Health.as_str() || path == Route::Ready.as_str())
+    is_read_method(method)
+        && (path == Route::Health.as_str()
+            || path == Route::Ready.as_str()
+            || path == Route::ClusterReady.as_str())
 }
 
 /// True for the methods a probe or scrape may use: `GET` and `HEAD`.
@@ -991,6 +1057,45 @@ mod tests {
         service.mark_unavailable_for_test();
         let resp = readiness(&lifecycle, &service).await;
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Outside cluster mode, `/ready/cluster` answers as `/ready`, with no
+    /// reasons.
+    #[tokio::test]
+    async fn cluster_readiness_outside_cluster_mode_answers_as_ready() {
+        use crate::service::Service;
+        use knotrel_core::ConnectivityGraph;
+
+        async fn answer(response: Response) -> (StatusCode, serde_json::Value) {
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            (status, serde_json::from_slice(&bytes).unwrap())
+        }
+        let lifecycle = Lifecycle::new();
+        let config = crate::ServerConfig::default();
+        let service =
+            Service::with_config(ConnectivityGraph::default(), 2, lifecycle.clone(), &config);
+        for (step, word) in [(0, "starting"), (1, "ready"), (2, "draining")] {
+            match step {
+                1 => lifecycle.mark_ready(),
+                2 => lifecycle.begin_draining(),
+                _ => {}
+            }
+            let ready = answer(readiness(&lifecycle, &service).await).await;
+            let cluster = cluster_readiness(&lifecycle, &service).await;
+            assert_eq!(cluster.headers()[header::CACHE_CONTROL], "no-store");
+            let cluster = answer(cluster).await;
+            assert_eq!(cluster.0, ready.0);
+            assert_eq!(ready.1, serde_json::json!({"status": word}));
+            assert_eq!(
+                cluster.1,
+                serde_json::json!({"status": word, "reasons": []})
+            );
+        }
+        assert!(is_probe(&Method::GET, "/ready/cluster"));
+        assert!(!is_probe(&Method::POST, "/ready/cluster"));
     }
 
     async fn probe_label(lifecycle: &Lifecycle, service: &Service) -> String {

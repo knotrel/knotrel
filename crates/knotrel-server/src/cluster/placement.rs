@@ -458,7 +458,10 @@ impl ClusterNode {
             registration: self.inner.registration.lock().0,
             room: Room::UNBOUNDED,
         });
-        self.inner
+        let event = super::audit::Event::new("create_place", &self.inner.node).graph(&graph);
+        let target = owner.node.clone();
+        let placed = self
+            .inner
             .link
             .plane
             .create_graph(knotrel_cluster::NewGraph {
@@ -475,7 +478,15 @@ impl ClusterNode {
                 },
                 now_ms,
             })
-            .await
+            .await;
+        match &placed {
+            Ok(CreateOutcome::Created(entry)) => event
+                .revision(entry.revision)
+                .applied(&format!("catalog entry created, owner {target}")),
+            Ok(_) => event.applied("creation key replayed"),
+            Err(error) => event.failed(error),
+        }
+        placed
     }
 
     /// Confirms a creation this node holds at `epoch`: advertises its new

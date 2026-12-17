@@ -137,7 +137,9 @@ mod scripted_plane;
 mod serve;
 mod service;
 mod snapshot;
-pub use configuration::{AntiAffinity, ClusterSettings, ConfigError, ServerConfig, ServerMode};
+pub use configuration::{
+    AntiAffinity, ClusterSettings, ConfigError, EtcdAuthMode, ServerConfig, ServerMode,
+};
 #[cfg(feature = "test-support")]
 pub use lifecycle::{GateDecision, WorkerPauseHandle};
 pub use lifecycle::{Lifecycle, Phase};
@@ -350,6 +352,7 @@ fn build_router_from_service(
     migration::listener::start(&service, std::sync::Arc::default(), &config);
     let backups = std::sync::Arc::new(backup::Backups::new(&config));
     let ready_lifecycle = lifecycle.clone();
+    let cluster_ready_lifecycle = lifecycle.clone();
     let request_timeout = config.request_timeout();
     let metrics = config
         .metrics_enabled()
@@ -363,6 +366,12 @@ fn build_router_from_service(
             api::Route::Ready.as_str(),
             get(move |State(service): State<service::Service>| async move {
                 lifecycle::readiness(&ready_lifecycle, &service).await
+            }),
+        )
+        .route(
+            api::Route::ClusterReady.as_str(),
+            get(move |State(service): State<service::Service>| async move {
+                lifecycle::cluster_readiness(&cluster_ready_lifecycle, &service).await
             }),
         )
         .route(api::Route::Info.as_str(), get(api::info))

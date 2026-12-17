@@ -2,7 +2,11 @@
 # Runs crates/knotrel-cluster/tests/etcd_stall.rs against a three-member etcd
 # that requires TLS client certificates: once with no leader change, once
 # with a leader move, and once with a leader kill (and restart) while the
-# test holds a write's answer or request.
+# test holds a write's answer or request. Then runs the detection bound of an
+# unexpected etcd authentication disable (knotrel-server
+# cluster/etcd_auth_tests.rs, ADR 0035) on the same members, with a leader
+# move after each disable; that test turns authentication on and off, so it
+# runs last.
 #
 # Usage: scripts/etcd-stall-check.sh <directory> [etcd image tag] [base port]
 #
@@ -117,4 +121,18 @@ for name in none move kill; do
     KNOTREL_TEST_ETCD_STALL_HOOK="$hook" cargo test -p knotrel-cluster --locked --test etcd_stall \
         -- --test-threads=1 --nocapture 2>&1 | grep -E '^(test |stall hook|hook:|LoseAnswer|HoldRequest|exchange|late original|test result|thread|  left|  right)' || status=1
 done
+# The authentication stage: leader.sh and move.sh again, as etcd's root
+# user (the test's), because with authentication on, moving the leader
+# needs root.
+sed 's|--key /tls/client-key.pem|--key /tls/client-key.pem --user root:root-test-password|' \
+    "$dir/leader.sh" > "$dir/auth-leader.sh"
+sed -e 's|--key /tls/client-key.pem|--key /tls/client-key.pem --user root:root-test-password|' \
+    -e "s|$dir/leader.sh|$dir/auth-leader.sh|" "$dir/move.sh" > "$dir/auth-move.sh"
+chmod +x "$dir/auth-leader.sh" "$dir/auth-move.sh"
+echo "## etcd $tag, three members, authentication disabled 20 times, leader move after each"
+KNOTREL_TEST_ETCD_AUTH_ENDPOINTS="$KNOTREL_TEST_ETCD_ENDPOINTS" \
+    KNOTREL_TEST_ETCD_AUTH_CERT="$dir/client.pem" KNOTREL_TEST_ETCD_AUTH_KEY="$dir/client-key.pem" \
+    KNOTREL_TEST_ETCD_AUTH_HOOK="$dir/auth-move.sh" \
+    cargo test -p knotrel-server --locked --features test-support --lib cluster::etcd_auth_tests \
+    -- --nocapture 2>&1 | grep -E '^(  run|worst|offset|hook:|test |test result|thread|  left|  right)' || status=1
 exit $status

@@ -136,8 +136,9 @@ impl Recovery {
     }
 
     /// Tries once to resolve every move left, on `service` with `graphs`,
-    /// and returns whether nothing is left. The node must hold a lease for
-    /// a committed move to be claimed.
+    /// and returns whether nothing is left, which it then records on the
+    /// node for `GET /ready/cluster` ([`ClusterNode::claims_settled`]). The
+    /// node must hold a lease for a committed move to be claimed.
     pub(crate) async fn round(&mut self, service: &Service, graphs: &Graphs) -> bool {
         for (id, tenant, kept) in std::mem::take(&mut self.sources) {
             if !recover_source(service, &id, &tenant, kept).await {
@@ -188,7 +189,11 @@ impl Recovery {
                 self.adoptions.push((id, tenant, stamp));
             }
         }
-        self.is_done()
+        let done = self.is_done();
+        if done {
+            cluster.claims_settled();
+        }
+        done
     }
 }
 

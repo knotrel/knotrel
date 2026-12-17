@@ -136,6 +136,59 @@ async fn a_restarted_node_serves_its_graphs_again() {
     }
 }
 
+/// `GET /ready/cluster` on `node`: its status and body.
+async fn cluster_ready(node: &Node) -> (StatusCode, serde_json::Value) {
+    let request = Request::builder()
+        .uri("/ready/cluster")
+        .body(Body::empty())
+        .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn cluster_readiness_waits_until_the_graphs_are_claimed_again() {
+    let plane = MemoryControlPlane::new();
+    let mut n1 = Process::start(&plane, "n1", Build::default).await;
+    let id = create(n1.node(), json!({"mode": "durable"})).await;
+    n1.crash().await;
+    n1.restart().await;
+    let node = n1.node();
+    // `/ready` keeps its single-node meaning; the cluster signal waits for
+    // the graph, which nobody serves yet.
+    assert_eq!(status_of(node, "GET", "/ready").await, StatusCode::OK);
+    let claiming = json!({"status": "claiming", "reasons": ["claiming"]});
+    assert_eq!(
+        cluster_ready(node).await,
+        (StatusCode::SERVICE_UNAVAILABLE, claiming.clone())
+    );
+    // A round that cannot read the catalog leaves the graph unclaimed.
+    let _logs = quiet_logs();
+    let graphs = Graphs::new(&node.config);
+    let mut recovery = Recovery::scan(&graphs);
+    node.client.set_reachable(false);
+    assert!(!recovery.round(&node.service, &graphs).await);
+    node.client.set_reachable(true);
+    assert_eq!(
+        cluster_ready(node).await,
+        (StatusCode::SERVICE_UNAVAILABLE, claiming)
+    );
+    // Once the graph is claimed again, the node is ready, and serves it.
+    assert!(recovery.round(&node.service, &graphs).await);
+    assert_eq!(
+        cluster_ready(node).await,
+        (StatusCode::OK, json!({"status": "ready", "reasons": []}))
+    );
+    assert_eq!(
+        status_of(node, "GET", &format!("/v1/graphs/{id}")).await,
+        StatusCode::OK
+    );
+}
+
 /// The sequence number of `node`'s latest local catalog publication.
 fn publication(node: &Node) -> u64 {
     let persistence = node.config.persistence().unwrap();
