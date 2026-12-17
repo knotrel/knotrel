@@ -41,6 +41,17 @@
 //! client certificate per node ([`EtcdConfig`]); its operations need a Tokio
 //! runtime. Both check the preconditions with the same code.
 //!
+//! **etcd authentication (new in 1.8, unreleased).** With
+//! [`EtcdControlPlane::connect_with_auth`] and an [`EtcdAuth`], each node
+//! also signs in to etcd as a user of its own, with a password file, and
+//! sends its token with every request
+//! ([ADR 0035](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md)).
+//! etcd roles then keep node registrations and operator records apart.
+//! [`ControlPlane::probe_auth`] detects authentication turned off
+//! ([`AuthProbe`]); after an unexpected disable the client refuses every
+//! other request, lease keep-alives included, until authentication is on
+//! again.
+//!
 //! The crate depends on no other Knotrel crate: identifiers are plain
 //! validated text, and graph records are opaque to it.
 //!
@@ -132,6 +143,7 @@
 //! # Ok::<(), ControlPlaneError>(())
 //! ```
 
+mod auth;
 mod error;
 mod etcd;
 mod ids;
@@ -145,6 +157,7 @@ mod token;
 #[cfg(test)]
 mod tests;
 
+pub use auth::{AuthProbe, EtcdAuth, EtcdAuthMode};
 pub use error::{Conflict, ControlPlaneError};
 pub use etcd::{EtcdConfig, EtcdControlPlane, EtcdObserver, EtcdOutcome, EtcdRpc};
 pub use ids::{

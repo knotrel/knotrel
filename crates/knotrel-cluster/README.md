@@ -56,6 +56,14 @@ live in one external authority, an etcd v3 cluster
   `EtcdControlPlane::with_observer` reports each request it sends to an
   `EtcdObserver`: the gateway call (`EtcdRpc`), how it ended
   (`EtcdOutcome`) and how long it took, for metrics.
+- `EtcdAuth` and `EtcdControlPlane::connect_with_auth` (new in 1.8,
+  unreleased): per-node etcd authentication. Each node signs in as its own
+  etcd user with a password file and sends a token with every request;
+  etcd roles keep node registrations and operator records apart. The client
+  certificate must then have no common name. `ControlPlane::probe_auth`
+  reports whether authentication is still on (`AuthProbe`); after it finds
+  authentication turned off without the operator's rollback record, the
+  client refuses every other request until it is on again.
 - `DestinationMove`, `SourceMove` and `MigrationObserver`: the coordinator
   of a planned move. The destination opens the move, commits once its copy
   reaches the source's final position, and claims the next epoch only after

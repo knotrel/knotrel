@@ -56,7 +56,8 @@ client listener to untrusted clients.
 4. **A protected control plane.** etcd is a dedicated cluster, reachable
    only over TLS with a client certificate, and its client CA signs only
    Knotrel node certificates. Any node holding such a certificate can write
-   any Knotrel key ([etcd](#etcd)).
+   any Knotrel key, except what [etcd authentication](#etcd-authentication)
+   isolates when it is on ([etcd](#etcd)).
 5. **Bounded clock rate.** Node clocks may show different times, but their
    rates stay within 10 % of etcd's. Any machine that keeps its clock with NTP
    or a similar service meets this; a paused or migrated virtual machine is
@@ -130,6 +131,8 @@ can no longer open the data directory.
 | `KNOTREL_CLUSTER_ETCD_CA_FILE` | The PEM file of the certificate authorities that sign etcd's server certificates | yes |
 | `KNOTREL_CLUSTER_ETCD_CERT_FILE` | This node's client certificate chain (PEM) | no |
 | `KNOTREL_CLUSTER_ETCD_KEY_FILE` | This node's private key (PEM: PKCS #8, PKCS #1 or SEC 1) | no |
+| `KNOTREL_CLUSTER_ETCD_AUTH` | `none`, `password` or `transition` ([etcd authentication](#etcd-authentication)) | yes, except during a change of mode (default `none`) |
+| `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` | This node's etcd password file, with `password` or `transition` | no |
 | `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | How long writes to a moving graph may stay suspended before the move may be aborted: 1 to 60000 | recommended (default `5000`) |
 | `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` | The most created graphs a tenant may have in the whole cluster | yes (default: no limit) |
 | `KNOTREL_CLUSTER_ANTI_AFFINITY` | `none`, or `tenant` to spread each tenant's new persisted graphs over the nodes | yes (default `none`) |
@@ -184,11 +187,10 @@ treat it as critical state.
   connections use their own CA (`--peer-trusted-ca-file`). Any node holding
   an accepted certificate can read and write every Knotrel key, the claims
   and transfer tokens of other nodes' graphs included: etcd does not isolate
-  one node's keys from another's. Do not turn on etcd's user authentication
-  (`etcdctl auth enable`): Knotrel 1.5 does not support it, and etcd then
-  refuses every request from Knotrel nodes. Per-node key isolation is planned
-  in [#333](https://github.com/knotrel/knotrel/issues/333), together with native mutual TLS
-  ([#223](https://github.com/knotrel/knotrel/issues/223)).
+  one node's keys from another's unless you turn on
+  [etcd authentication](#etcd-authentication) (new in 1.8), which keeps node
+  registrations and operator records apart. Before 1.8, do not turn on etcd's
+  user authentication: etcd then refuses every request from Knotrel nodes.
 - **Network.** Only the Knotrel nodes and etcd's own members need to reach
   etcd's client port.
 - **Maintenance.** Turn on etcd's automatic compaction (for example
@@ -248,6 +250,229 @@ its graphs again and serves them.
 its requests to etcd, its claims and its lease
 ([observability contract, section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
 Suggested alerts for them are in [alerting](alerting.md#cluster-mode).
+
+## etcd authentication
+
+**Experimental, new in 1.8.** Without etcd authentication, every node that
+holds an accepted client certificate can write every Knotrel key. With it,
+each node signs in to etcd as a user of its own, and etcd roles keep two
+kinds of keys apart:
+
+- **Node registrations.** A node can write only its own registration, and
+  cannot revoke another node's lease. A compromised node therefore cannot
+  register in another node's place or end another node's membership.
+- **Operator records** under `/knotrel/admin/`. Only etcd's root user can
+  write them; no node can.
+
+It does not isolate everything yet:
+
+- Every node can still write the ownership claims, catalog entries, moves
+  and transfer tokens of any graph. Isolating those needs a new key layout,
+  planned for a later release.
+- etcd does not check credentials on lease keep-alives, so any client with
+  an accepted certificate can keep any lease alive. Only root ending the
+  lease (`etcdctl lease revoke`) stops it.
+
+### Settings
+
+`KNOTREL_CLUSTER_ETCD_AUTH` chooses the mode, and
+`KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` names the file that holds the node's
+password ([startup settings](http-api.md#startup-configuration-and-engine-selection)).
+The node's etcd user name is its `KNOTREL_CLUSTER_NODE_ID`.
+
+| Mode | When to use it | What the node does |
+| --- | --- | --- |
+| `none` (default) | Authentication off, as before 1.8 | Sends no credentials |
+| `transition` | While turning authentication on | Works without credentials while etcd has authentication off, and logs a warning every 5 seconds. Once it has signed in, it records this in its data directory and behaves as `password` from then on, also after a restart. `none` deletes the record |
+| `password` | Normal operation with authentication on | Signs in with its password and sends its token with every request. Refuses to start while etcd has authentication off |
+
+Keep the password file readable by the Knotrel process only. The node reads
+it again each time it signs in, so a new password applies without a
+restart.
+
+### Before you turn it on
+
+- **Client certificates without a common name.** With authentication on,
+  etcd refuses every request from Knotrel whose client certificate has a
+  common name: Knotrel reaches etcd through etcd's HTTP gateway, and etcd
+  does not accept a common name there. Issue each node a certificate whose
+  subject has no `CN`, for example `/O=knotrel-node`, with extended key usage
+  `clientAuth`. A node that is refused for this reason logs the cause and
+  this fix.
+- **Token type.** etcd issues either simple tokens or JWTs; Knotrel works
+  with both. Prefer JWT (`--auth-token jwt,...` on every member): a JWT stays
+  valid when an etcd member restarts, while a member that restarts refuses
+  every simple token, and every node then signs in again.
+- **etcd root.** Every step below that changes users, roles or the
+  authentication state runs as etcd's root user (`etcdctl --user root`).
+
+### Users and roles
+
+Each node's user gets three roles:
+
+- `knotrel-read`: read access to everything under `/knotrel/`;
+- `knotrel-write`: write access to everything under `/knotrel/` except
+  `/knotrel/admin/` and `/knotrel/nodes/`;
+- `knotrel-node-<id>`: write access to the single key `/knotrel/nodes/<id>`,
+  the node's own registration.
+
+Create the shared roles once:
+
+```sh
+etcdctl role add knotrel-read
+etcdctl role grant-permission knotrel-read --prefix read /knotrel/
+etcdctl role add knotrel-write
+etcdctl role grant-permission knotrel-write write /knotrel/ /knotrel/admin/
+etcdctl role grant-permission knotrel-write write /knotrel/admin0 /knotrel/nodes/
+etcdctl role grant-permission knotrel-write write /knotrel/nodes0 /knotrel0
+```
+
+The three ranges of `knotrel-write` cover every key under `/knotrel/`
+except the two prefixes, so key kinds added in later releases need no new
+grant.
+
+Then, for each node (here `n1`, whose password is in `n1-password`):
+
+```sh
+etcdctl user add n1 --interactive=false --new-user-password="$(cat n1-password)"
+etcdctl role add knotrel-node-n1
+etcdctl role grant-permission knotrel-node-n1 write /knotrel/nodes/n1
+etcdctl user grant-role n1 knotrel-read
+etcdctl user grant-role n1 knotrel-write
+etcdctl user grant-role n1 knotrel-node-n1
+```
+
+Leases need no grant.
+
+### Turning authentication on in a running cluster
+
+1. Run 1.8 or later on every node, with the default `none`.
+2. While authentication is still off, create etcd's root user
+   (`etcdctl user add root`, `etcdctl user grant-role root root`), the shared
+   roles, and each node's user and roles (above). Give every node a client
+   certificate without a common name, and its password file.
+3. Restart the nodes one at a time with `KNOTREL_CLUSTER_ETCD_AUTH=transition`
+   and `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`, as in a
+   [rolling restart](#rolling-restarts-and-upgrades).
+4. Turn authentication on: `etcdctl auth enable`. Each node signs in at its
+   next request. Check that every node still serves its graphs.
+5. Restart the nodes one at a time with `KNOTREL_CLUSTER_ETCD_AUTH=password`.
+
+### Turning it off on purpose
+
+A node that finds authentication turned off stops serving (next section),
+unless root announced the change first with a rollback record. Only root can
+write that record, because no node's role reaches `/knotrel/admin/`.
+
+1. While authentication is still on, write the record as root:
+   `etcdctl put /knotrel/admin/etcd-auth rollback`.
+2. Wait at least 5 seconds, and check that every node logged the audit event
+   `etcd_auth_rollback_record` (see [audit events](#control-plane-audit-events)).
+3. `etcdctl auth disable`. The nodes continue without credentials, and each
+   logs `etcd_auth_disabled` with the outcome `applied`.
+4. Restart the nodes one at a time with `KNOTREL_CLUSTER_ETCD_AUTH=none`,
+   then delete the record: `etcdctl del /knotrel/admin/etcd-auth`.
+
+Deleting the record before step 3 cancels the rollback. A record written
+while authentication is off is never trusted, because then anyone could
+have written it.
+
+### When authentication is turned off unexpectedly
+
+A node in `password` mode, or in `transition` mode once it has signed in,
+checks every 5 seconds whether etcd still requires authentication. When it
+finds authentication off without a rollback record, which can be an
+operator mistake or someone holding etcd's root credentials:
+
+- it stops serving every created graph at once, as when it loses its lease,
+  without waiting for its lease to run out;
+- it stops writing to etcd, its lease renewals included, so its lease and
+  its claims expire;
+- `/ready` answers 503 `unavailable`;
+- it logs an error and the audit event `etcd_auth_disabled` with the outcome
+  `refused`;
+- it keeps checking every 5 seconds.
+
+While etcd is reachable, this happens at most 10 seconds after etcd turns
+authentication off (5 seconds between checks plus the 5 second request
+timeout); a node whose clock runs fast or slow may take slightly longer.
+While etcd is unreachable no check completes, but no lease renewal does
+either, so the node stops serving when its lease runs out.
+
+To recover, turn authentication on again (`etcdctl auth enable`). Each node
+notices within 5 seconds, joins the cluster again with a new lease, and
+claims its graphs again; `/ready` answers 200 again.
+
+### Changing a node's password
+
+1. Write the new password to the node's password file.
+2. Change it in etcd: `etcdctl user passwd n1`.
+
+The node keeps the last password etcd accepted, so it is never locked out
+between the two steps. Do not restart the node between them: after a
+restart it knows only the file's password. A node whose password etcd
+refuses logs an error and the audit event `etcd_auth_refused`, and keeps
+trying every 5 seconds.
+
+### Revoking a node
+
+Each procedure needs etcd's root user. A node's lease ID is in its
+registration: `etcdctl get /knotrel/nodes/n1 --write-out=json` shows it as a
+decimal `lease`, and `etcdctl lease revoke` takes it in hexadecimal
+(`printf '%x\n' <lease>`).
+
+- **Stop its service for now:** `etcdctl lease revoke <lease>`. etcd deletes
+  the node's registration and claims at once; the node stops serving its
+  graphs at its next lease renewal. This is temporary: the node still has
+  its user, so it joins again and claims its graphs again.
+- **Take its graphs away:** `etcdctl user revoke-role n1 knotrel-write`, then
+  revoke its lease. The node can no longer write claims, so it serves no
+  graph. It keeps read access and can still register. Its graphs can be
+  [adopted](#when-a-node-is-lost) once you have confirmed that it stopped.
+- **Exclude it completely:** `etcdctl user delete n1`, then revoke its lease.
+  Then restart the etcd members it was connected to, one at a time: a watch
+  the node opened before keeps receiving changes until the member serving it
+  restarts. Stop issuing and renewing its certificates, and remove it from
+  the network rules of etcd and of the internal listener.
+
+In every case, only revoking the lease ends it: etcd does not check
+credentials on lease keep-alives.
+
+### Control-plane audit events
+
+In cluster mode every node writes a structured log event for each change to
+the cluster it makes or is refused, on the log target
+**`knotrel::audit::cluster`** at level INFO (for example
+`RUST_LOG=info,knotrel::audit::cluster=info`). This is separate from
+`KNOTREL_AUDIT`, which records client requests by gateway identity, and does
+not depend on `KNOTREL_AUTH`. The node writes these events with or without
+etcd authentication.
+
+| Field | Meaning |
+| --- | --- |
+| `event` | What happened, for example `claim` or `move_commit` (list below) |
+| `node` | The node that wrote the event; with etcd authentication, also its etcd user |
+| `graph` | The graph concerned, when there is one |
+| `epoch` | The graph's ownership epoch, when there is one |
+| `revision` | The etcd revision of the change, when known; compare it with etcd's history until etcd compacts it |
+| `outcome` | `applied`; `refused` (nothing changed); or `lost` (the answer was lost and the change may or may not have been applied, or the node lost its lease) |
+| `reason` | A short explanation |
+
+Events: `register`, `lease_lost`, `lease_revoked`, `claim`, `release`,
+`create_place`, `create`, `delete_start`, `delete`, `move_request`,
+`move_start`, `move_takeover`, `move_commit`, `move_abort`, `drain`,
+`drain_end`, `adoption`, `etcd_auth_enabled`, `etcd_auth_disabled`,
+`etcd_auth_rollback_record` and `etcd_auth_refused`.
+
+What these events can and cannot show:
+
+- They record what an honest node does. A compromised node can leave out,
+  change or invent its own events.
+- etcd logs refused requests by user, but not successful ones. A change that
+  a compromised node made successfully shows in other nodes' events only
+  when one of them acts on it.
+- Like every log line, they are not tamper-evident. Retention and integrity
+  belong to your log pipeline.
 
 ## Sizing
 
@@ -312,7 +537,9 @@ Restart one node at a time:
    ```
 
    `/ready` still describes the node and its default graph as in 1.4 and
-   does not wait for the cluster. If the node stays at 503 for long, look at
+   does not wait for the cluster (it answers 503 only while etcd
+   authentication is
+   [unexpectedly off](#when-authentication-is-turned-off-unexpectedly)). If the node stays at 503 for long, look at
    its `reasons` and its log before you go on.
 
 A restart of a node that owns `standalone` graphs removes them, as in 1.4: their

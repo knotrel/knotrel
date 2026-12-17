@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
+use crate::auth::{AuthGuard, AuthProbe, EtcdAuth, EtcdAuthMode, Phase};
 use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{
     ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
@@ -194,16 +195,70 @@ impl MemoryControlPlane {
     }
 
     /// A new connection, as one simulated node would hold. It starts
-    /// reachable and without faults.
+    /// reachable and without faults, and uses no authentication.
     #[must_use]
     pub fn connect(&self) -> MemoryClient {
+        self.connect_with_auth(&EtcdAuth::none())
+    }
+
+    /// A new connection that authenticates as `auth` says (its mode, and
+    /// whether a transition node already authenticated once; the password
+    /// is not used), simulating etcd's authentication
+    /// ([ADR 0035](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md)):
+    ///
+    /// - while authentication is on ([`Self::set_auth_enabled`]), a
+    ///   connection without authentication is refused;
+    /// - [`ControlPlane::probe_auth`] observes it like the etcd probe, and
+    ///   the rollback record set by [`Self::set_rollback_record`];
+    /// - after a probe answers [`AuthProbe::Disabled`], every other
+    ///   operation on this connection fails with
+    ///   [`ControlPlaneError::Unavailable`] and changes nothing, and open
+    ///   watches fail the same way, until a probe finds authentication on.
+    ///
+    /// ```
+    /// use knotrel_cluster::{
+    ///     AuthProbe, ControlPlane, EtcdAuth, LeaseTtl, MemoryControlPlane,
+    /// };
+    /// # fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+    /// #     let mut future = std::pin::pin!(future);
+    /// #     match future.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+    /// #         std::task::Poll::Ready(value) => value,
+    /// #         std::task::Poll::Pending => unreachable!("in-memory operations complete at once"),
+    /// #     }
+    /// # }
+    ///
+    /// let plane = MemoryControlPlane::new();
+    /// plane.set_auth_enabled(true);
+    /// let node = plane.connect_with_auth(&EtcdAuth::password("n1", "/unused"));
+    /// assert_eq!(ready(node.probe_auth())?, AuthProbe::Enabled { rollback: false });
+    /// // Turned off without a rollback record: the node writes nothing.
+    /// plane.set_auth_enabled(false);
+    /// assert_eq!(ready(node.probe_auth())?, AuthProbe::Disabled);
+    /// assert!(ready(node.grant_lease(LeaseTtl::from_secs(10)?)).is_err());
+    /// # Ok::<(), knotrel_cluster::ControlPlaneError>(())
+    /// ```
+    #[must_use]
+    pub fn connect_with_auth(&self, auth: &EtcdAuth) -> MemoryClient {
         MemoryClient {
             shared: Arc::clone(&self.shared),
             link: Arc::new(Link {
                 reachable: AtomicBool::new(true),
                 faults: Mutex::new(VecDeque::new()),
+                auth: Mutex::new(AuthGuard::new(auth.mode(), auth.seen_enabled())),
             }),
         }
+    }
+
+    /// Turns the simulated etcd authentication on or off (`etcdctl auth
+    /// enable` and `auth disable`). Off by default.
+    pub fn set_auth_enabled(&self, enabled: bool) {
+        lock(&self.shared.state).auth_enabled = enabled;
+    }
+
+    /// Writes (`true`) or deletes (`false`) the rollback record, as root
+    /// would (`<prefix>admin/etcd-auth` = `rollback`).
+    pub fn set_rollback_record(&self, rollback: bool) {
+        lock(&self.shared.state).rollback_record = rollback;
     }
 
     /// Moves the clock forward by `by`, then expires the leases that are due,
@@ -244,7 +299,11 @@ impl MemoryControlPlane {
 struct Link {
     reachable: AtomicBool,
     faults: Mutex<VecDeque<Fault>>,
+    auth: Mutex<AuthGuard>,
 }
+
+/// The refusal of a fenced connection.
+const FENCED: &str = "etcd authentication was turned off without a rollback record";
 
 /// One node's connection to a [`MemoryControlPlane`]; it implements
 /// [`ControlPlane`].
@@ -307,6 +366,7 @@ impl MemoryClient {
         let now = self.shared.clock.now_ms();
         let result = {
             let mut state = lock(&self.shared.state);
+            self.admit(&state)?;
             state.expire(now);
             let result = operation(&mut state, now);
             state.wake();
@@ -318,6 +378,44 @@ impl MemoryClient {
             )),
             _ => result,
         }
+    }
+}
+
+impl MemoryClient {
+    /// Applies the simulated authentication to an operation, as etcd and
+    /// the etcd client would: a fenced connection sends nothing; with
+    /// authentication on, a connection without it is refused, and one
+    /// that worked without a token authenticates first; with it off, a
+    /// connection that never authenticated learns it from its
+    /// authentication ("authentication is not enabled"). A token is never
+    /// checked once issued: etcd ignores tokens when authentication is off.
+    fn admit(&self, state: &State) -> ControlPlaneResult<()> {
+        let mut guard = lock(&self.link.auth);
+        if guard.fenced() {
+            return Err(ControlPlaneError::Unavailable(FENCED.to_owned()));
+        }
+        if guard.mode() == EtcdAuthMode::None {
+            return if state.auth_enabled {
+                Err(ControlPlaneError::Unavailable(
+                    "etcdserver: user name is empty".to_owned(),
+                ))
+            } else {
+                Ok(())
+            };
+        }
+        match (state.auth_enabled, guard.phase()) {
+            (true, Phase::On) | (false, Phase::On | Phase::Migrating | Phase::RolledBack) => {}
+            (true, _) => {
+                guard.observe_enabled(None);
+            }
+            (false, _) => {
+                guard.observe_disabled();
+                if guard.fenced() {
+                    return Err(ControlPlaneError::Unavailable(FENCED.to_owned()));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -366,6 +464,10 @@ struct State {
     /// Watch history: (sequence number, event).
     events: Vec<(u64, WatchEvent)>,
     wakers: Vec<Waker>,
+    /// Simulated etcd authentication ([`MemoryControlPlane::set_auth_enabled`]).
+    auth_enabled: bool,
+    /// Whether root wrote the rollback record.
+    rollback_record: bool,
 }
 
 impl State {
@@ -648,6 +750,36 @@ impl ControlPlane for MemoryClient {
     fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>> {
         let cluster = self.shared.cluster;
         self.run(move |_, _| Ok(cluster))
+    }
+
+    /// The probe passes the fence. Reachability and an
+    /// [`Fault::Unavailable`] apply to it like to any operation.
+    fn probe_auth(&self) -> BoxFuture<'_, ControlPlaneResult<AuthProbe>> {
+        let result = (|| {
+            if lock(&self.link.auth).mode() == EtcdAuthMode::None {
+                return Ok(AuthProbe::NotUsed);
+            }
+            if !self.link.reachable.load(Ordering::SeqCst) {
+                return Err(ControlPlaneError::Unavailable(
+                    "connection cut off".to_owned(),
+                ));
+            }
+            if lock(&self.link.faults).front() == Some(&Fault::Unavailable) {
+                lock(&self.link.faults).pop_front();
+                return Err(ControlPlaneError::Unavailable("injected fault".to_owned()));
+            }
+            let mut state = lock(&self.shared.state);
+            let mut guard = lock(&self.link.auth);
+            let outcome = if state.auth_enabled {
+                guard.observe_enabled(Some(state.rollback_record))
+            } else {
+                guard.observe_disabled()
+            };
+            // Open watches of a fenced connection fail at once.
+            state.wake();
+            Ok(outcome)
+        })();
+        Box::pin(std::future::ready(result))
     }
 
     fn grant_lease(&self, ttl: LeaseTtl) -> BoxFuture<'_, ControlPlaneResult<LeaseGrant>> {
@@ -979,6 +1111,9 @@ impl MemoryWatcher {
             return Poll::Ready(Err(ControlPlaneError::Unavailable(
                 "connection cut off".to_owned(),
             )));
+        }
+        if lock(&self.client.link.auth).fenced() {
+            return Poll::Ready(Err(ControlPlaneError::Unavailable(FENCED.to_owned())));
         }
         let mut state = lock(&self.client.shared.state);
         if first_sequence(&state) > self.cursor + 1 {

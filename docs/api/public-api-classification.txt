@@ -525,6 +525,29 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_client::Tr
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_client::TransportErrorKind
 
 # knotrel-cluster (Experimental, new in 1.5: cluster mode, ADR 0025, #161)
+experimental knotrel_cluster::AuthProbe
+experimental impl core::clone::Clone for knotrel_cluster::AuthProbe
+internal     impl core::clone::TrivialClone for knotrel_cluster::AuthProbe
+experimental impl core::cmp::Eq for knotrel_cluster::AuthProbe
+experimental impl core::cmp::PartialEq for knotrel_cluster::AuthProbe
+experimental impl core::fmt::Debug for knotrel_cluster::AuthProbe
+experimental impl core::marker::Copy for knotrel_cluster::AuthProbe
+internal     impl core::marker::Freeze for knotrel_cluster::AuthProbe
+experimental impl core::marker::Send for knotrel_cluster::AuthProbe
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::AuthProbe
+experimental impl core::marker::Sync for knotrel_cluster::AuthProbe
+experimental impl core::marker::Unpin for knotrel_cluster::AuthProbe
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::AuthProbe
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::AuthProbe
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::AuthProbe
+experimental knotrel_cluster::AuthProbe::Disabled
+experimental knotrel_cluster::AuthProbe::Enabled
+experimental knotrel_cluster::AuthProbe::Enabled::rollback
+experimental knotrel_cluster::AuthProbe::Migrating
+experimental knotrel_cluster::AuthProbe::NotUsed
+experimental knotrel_cluster::AuthProbe::Refused
+experimental knotrel_cluster::AuthProbe::RolledBack
+experimental knotrel_cluster::AuthProbe::stops_the_node
 experimental knotrel_cluster::BoxFuture
 experimental knotrel_cluster::CREATION_WINDOW_MS
 experimental knotrel_cluster::CatalogEntry
@@ -962,6 +985,50 @@ experimental impl core::marker::Unpin for knotrel_cluster::Epoch
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Epoch
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Epoch
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Epoch
+experimental knotrel_cluster::EtcdAuth
+experimental impl core::clone::Clone for knotrel_cluster::EtcdAuth
+experimental impl core::cmp::Eq for knotrel_cluster::EtcdAuth
+experimental impl core::cmp::PartialEq for knotrel_cluster::EtcdAuth
+experimental impl core::default::Default for knotrel_cluster::EtcdAuth
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdAuth
+internal     impl core::marker::Freeze for knotrel_cluster::EtcdAuth
+experimental impl core::marker::Send for knotrel_cluster::EtcdAuth
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdAuth
+experimental impl core::marker::Sync for knotrel_cluster::EtcdAuth
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdAuth
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdAuth
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdAuth
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdAuth
+experimental knotrel_cluster::EtcdAuth::mode
+experimental knotrel_cluster::EtcdAuth::none
+experimental knotrel_cluster::EtcdAuth::password
+experimental knotrel_cluster::EtcdAuth::password_file
+experimental knotrel_cluster::EtcdAuth::seen_enabled
+experimental knotrel_cluster::EtcdAuth::transition
+experimental knotrel_cluster::EtcdAuth::user
+experimental knotrel_cluster::EtcdAuthMode
+experimental impl core::clone::Clone for knotrel_cluster::EtcdAuthMode
+internal     impl core::clone::TrivialClone for knotrel_cluster::EtcdAuthMode
+experimental impl core::cmp::Eq for knotrel_cluster::EtcdAuthMode
+experimental impl core::cmp::PartialEq for knotrel_cluster::EtcdAuthMode
+experimental impl core::default::Default for knotrel_cluster::EtcdAuthMode
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdAuthMode
+experimental impl core::fmt::Display for knotrel_cluster::EtcdAuthMode
+experimental impl core::hash::Hash for knotrel_cluster::EtcdAuthMode
+experimental impl core::marker::Copy for knotrel_cluster::EtcdAuthMode
+internal     impl core::marker::Freeze for knotrel_cluster::EtcdAuthMode
+experimental impl core::marker::Send for knotrel_cluster::EtcdAuthMode
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdAuthMode
+experimental impl core::marker::Sync for knotrel_cluster::EtcdAuthMode
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdAuthMode
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdAuthMode
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdAuthMode
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdAuthMode
+experimental impl core::str::traits::FromStr for knotrel_cluster::EtcdAuthMode
+experimental knotrel_cluster::EtcdAuthMode::None
+experimental knotrel_cluster::EtcdAuthMode::Password
+experimental knotrel_cluster::EtcdAuthMode::Transition
+experimental knotrel_cluster::EtcdAuthMode::as_str
 experimental knotrel_cluster::EtcdConfig
 experimental knotrel_cluster::EtcdConfig::DEFAULT_PREFIX
 experimental knotrel_cluster::EtcdConfig::DEFAULT_REQUEST_TIMEOUT
@@ -986,6 +1053,7 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::E
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdConfig
 experimental knotrel_cluster::EtcdControlPlane
 experimental knotrel_cluster::EtcdControlPlane::connect
+experimental knotrel_cluster::EtcdControlPlane::connect_with_auth
 experimental knotrel_cluster::EtcdControlPlane::with_observer
 experimental impl core::fmt::Debug for knotrel_cluster::EtcdControlPlane
 internal     impl !core::marker::Freeze for knotrel_cluster::EtcdControlPlane
@@ -1221,6 +1289,9 @@ experimental knotrel_cluster::MemoryControlPlane::connect
 experimental knotrel_cluster::MemoryControlPlane::expire_leases
 experimental knotrel_cluster::MemoryControlPlane::new
 experimental knotrel_cluster::MemoryControlPlane::with_clock
+experimental knotrel_cluster::MemoryControlPlane::connect_with_auth
+experimental knotrel_cluster::MemoryControlPlane::set_auth_enabled
+experimental knotrel_cluster::MemoryControlPlane::set_rollback_record
 experimental impl core::clone::Clone for knotrel_cluster::MemoryControlPlane
 experimental impl core::default::Default for knotrel_cluster::MemoryControlPlane
 experimental impl core::fmt::Debug for knotrel_cluster::MemoryControlPlane
@@ -1665,6 +1736,7 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Writ
 experimental knotrel_cluster::Conflict::CapacityExceeded
 experimental knotrel_cluster::Conflict::CapacityExceeded::reservations
 experimental knotrel_cluster::ControlPlane::reservations
+experimental knotrel_cluster::ControlPlane::probe_auth
 experimental knotrel_cluster::MAX_RESERVATIONS_PER_NODE
 experimental knotrel_cluster::NewGraph::reservation
 experimental knotrel_cluster::Reservation
@@ -3093,6 +3165,9 @@ internal     knotrel_server::ClusterSettings::with_control_plane_for_test
 experimental knotrel_server::ClusterSettings::with_cutover_timeout
 experimental knotrel_server::ClusterSettings::with_etcd
 experimental knotrel_server::ClusterSettings::with_internal_advertise_url
+experimental knotrel_server::ClusterSettings::etcd_auth
+experimental knotrel_server::ClusterSettings::etcd_password_file
+experimental knotrel_server::ClusterSettings::with_etcd_auth
 stable       knotrel_server::ConfigError
 stable       impl core::clone::Clone for knotrel_server::ConfigError
 stable       impl core::cmp::Eq for knotrel_server::ConfigError
@@ -3108,6 +3183,27 @@ stable       impl core::marker::Unpin for knotrel_server::ConfigError
 internal     impl core::marker::UnsafeUnpin for knotrel_server::ConfigError
 stable       impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::ConfigError
 stable       impl core::panic::unwind_safe::UnwindSafe for knotrel_server::ConfigError
+experimental knotrel_server::EtcdAuthMode
+experimental impl core::clone::Clone for knotrel_server::EtcdAuthMode
+internal     impl core::clone::TrivialClone for knotrel_server::EtcdAuthMode
+experimental impl core::cmp::Eq for knotrel_server::EtcdAuthMode
+experimental impl core::cmp::PartialEq for knotrel_server::EtcdAuthMode
+experimental impl core::default::Default for knotrel_server::EtcdAuthMode
+experimental impl core::fmt::Debug for knotrel_server::EtcdAuthMode
+experimental impl core::marker::Copy for knotrel_server::EtcdAuthMode
+internal     impl core::marker::Freeze for knotrel_server::EtcdAuthMode
+experimental impl core::marker::Send for knotrel_server::EtcdAuthMode
+internal     impl core::marker::StructuralPartialEq for knotrel_server::EtcdAuthMode
+experimental impl core::marker::Sync for knotrel_server::EtcdAuthMode
+experimental impl core::marker::Unpin for knotrel_server::EtcdAuthMode
+internal     impl core::marker::UnsafeUnpin for knotrel_server::EtcdAuthMode
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::EtcdAuthMode
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::EtcdAuthMode
+experimental knotrel_server::EtcdAuthMode::None
+experimental knotrel_server::EtcdAuthMode::Password
+experimental knotrel_server::EtcdAuthMode::Transition
+experimental knotrel_server::EtcdAuthMode::as_str
+experimental knotrel_server::EtcdAuthMode::parse
 internal     knotrel_server::GateDecision
 internal     impl core::clone::Clone for knotrel_server::GateDecision
 internal     impl core::clone::TrivialClone for knotrel_server::GateDecision

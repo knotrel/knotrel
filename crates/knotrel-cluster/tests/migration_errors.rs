@@ -116,6 +116,16 @@ fn raw_abort(h: &Harness, clear: bool) -> impl FnOnce() + Send + 'static {
 // ----- The bound ---------------------------------------------------------------
 
 #[test]
+fn a_control_plane_without_authentication_has_nothing_to_probe() {
+    // `Scripted` does not implement `probe_auth`: the trait's default.
+    let plane = Scripted::new(knotrel_cluster::MemoryControlPlane::new().connect());
+    assert_eq!(
+        ready(plane.probe_auth()).unwrap(),
+        knotrel_cluster::AuthProbe::NotUsed
+    );
+}
+
+#[test]
 fn the_cutover_bound_accepts_1_to_600000_ms() {
     for millis in [0, CutoverBound::MAX_MS + 1] {
         assert!(matches!(

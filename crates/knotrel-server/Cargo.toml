@@ -45,7 +45,9 @@ prometheus-client.workspace = true
 # client_tests.rs). knotrel-client is published before knotrel-server, so the
 # published server's tests build too.
 knotrel-client.workspace = true
-tokio = { workspace = true, features = ["io-util"] }
+# test-util: the paused clock of the deterministic etcd authentication
+# bound test (ADR 0035).
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 knotrel-runtime = { workspace = true, features = ["test-support"] }
 tower.workspace = true
 
