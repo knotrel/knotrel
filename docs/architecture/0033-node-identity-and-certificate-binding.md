@@ -23,7 +23,7 @@ Related: [ADR 0026](0026-ownership-epochs-and-fencing.md),
 [ADR 0029](0029-migration-transport-trust-boundary.md),
 [ADR 0031](0031-owner-loss-and-catalog-cleanup.md),
 [ADR 0038](0038-per-graph-replication-protocol.md) to ADR 0042
-(replication).
+(replication), [ADR 0043](0043-leader-liveness-key-for-fencing.md) (proposed liveness key).
 
 ## Context
 
@@ -76,6 +76,16 @@ results are on #414.
    - it is not valid for the host of any other live registration.
 
    When two live registrations name one host, the older one keeps it.
+
+   **A live registration is a condition, not an exclusion mechanism.**
+   - A node with "stop service" or "revoke ownership" can register again
+     while its etcd user exists (decision 6).
+   - Until a root `lease revoke`, anyone holding an accepted client
+     certificate can keep its existing lease alive.
+
+   What excludes a node from a graph is the control-plane record that
+   authorizes it: the migration record, or the leader-written replica set
+   of ADR 0038 decision 8, checked on every request.
 
    The binding is only as strong as `nodes/<id>`, so ADR 0034 requires
    ADR 0035.
@@ -146,8 +156,10 @@ results are on #414.
        ([ADR 0026](0026-ownership-epochs-and-fencing.md) decision 5).
        Re-registering was verified against etcd.
      - Watches and open connections are unaffected.
-   - **Revoke its ownership.** Revoke its write role
-     (`etcdctl user revoke-role <id> knotrel-write`), then its lease.
+   - **Revoke its ownership.** Revoke its write role, then its lease. On the
+     1.5 layout that is `etcdctl user revoke-role <id> knotrel-write`. With
+     ADR 0037 it is the node's role on `/knotrel/n/<id>/`, which also stops
+     it from registering.
      - The node can no longer write claims, so it cannot claim its graphs
        again, and it serves none.
      - It keeps read access, open watches and its registration role.
@@ -165,6 +177,9 @@ results are on #414.
      Other nodes refuse its internal certificate as soon as no live
      registration names its host (ADR 0034).
 
+   **Removal from replica sets.** For a node that is a replica, each outcome
+   also needs its removal from every replica set (ADR 0038 decision 8).
+
    **No figure is given for how long a stopped node keeps serving.** It
    depends on its renewal period and on whether its renewals fail or answer
    "no TTL". The implementation adds an end-to-end test against etcd that
@@ -179,7 +194,9 @@ results are on #414.
      - writing `nodes/M`, or revoking M's lease.
    - **Still possible:**
      - keeping M's lease alive. That delays expiry, which costs
-       availability but never creates a second owner;
+       availability but never creates a second owner. The pending design of
+       [ADR 0043](0043-leader-liveness-key-for-fencing.md) would make
+       failover independent of it;
      - until ADR 0037: writing claims, entries, moves and tokens of any
        graph, and naming itself as a move's destination or a replica.
    - **Closed only by the PKI** (point 3): certificates issued for M's host,

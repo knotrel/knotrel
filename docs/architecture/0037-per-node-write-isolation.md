@@ -19,7 +19,7 @@ kept), [ADR 0028](0028-planned-migration-and-bounded-cutover.md),
 [ADR 0033](0033-node-identity-and-certificate-binding.md),
 [ADR 0034](0034-internal-listener-mutual-tls.md),
 [ADR 0035](0035-per-node-etcd-authentication.md),
-[ADR 0038](0038-per-graph-replication-protocol.md) to ADR 0042.
+[ADR 0038](0038-per-graph-replication-protocol.md) to ADR 0042, [ADR 0043](0043-leader-liveness-key-for-fencing.md) (proposed liveness key).
 
 ## Context
 
@@ -106,6 +106,15 @@ transition.**
      4 is unchanged. Keep-alives by another node (ADR 0035, case 11) can delay
      an expiry, but cannot extend the owner's own deadline. They cost
      availability, never a second owner.
+   - **Pending: [ADR 0043](0043-leader-liveness-key-for-fencing.md)**
+     (proposed design, not approved; with #409 and #412) would remove that
+     availability cost. If it is approved, it amends this point in three
+     ways:
+     - a node's local deadline also ends with its last confirmed write of
+       `n/<id>/alive`;
+     - a promotion may proceed when that key has stopped changing, even
+       while the old claim still exists;
+     - a claim counts only at the current epoch.
    - **Epochs only grow.** The destination's epoch is the handed epoch plus
      one, compared in the same transaction.
    - **Confirmed commits are kept.** P is in the source's handing record, and
@@ -132,6 +141,13 @@ transition.**
    - A watch over every `n/*/graphs/` key for routing.
    - The roles of ADR 0035 become one role per node, `readwrite` on
      `/knotrel/n/<id>/`, plus `knotrel-read`.
+   - **Room for the liveness key of ADR 0043.** The layout reserves
+     `n/<id>/alive`, a plain key that is not bound to a lease and is written
+     only by node `<id>`. The node's own role already covers it, so the key
+     needs no new grant and no upgrade step: layout 2 nodes ignore it until
+     ADR 0043 is approved and implemented. The upgrade tool of decision 9
+     neither writes it nor checks it. ADR 0043 evaluates its cost, one etcd
+     write per node per renewal interval.
 8. **Replication and promotion** ([#403](https://github.com/knotrel/knotrel/issues/403),
    [ADR 0038](0038-per-graph-replication-protocol.md) to [ADR 0042](0042-promotion-and-fencing.md)).
    - **Replicas write nothing.** They hold no claim and write no key. The
@@ -139,25 +155,34 @@ transition.**
      `n/<owner>/graphs/<graph>`, written only by the owner.
    - **A promotion is a handover without the old owner.** Readers accept
      node X's record at epoch e + 1 as justified when all of these hold:
-     1. the previous owner's record at epoch e lists X in its in-sync set,
-        or in its replica set for a promotion that accepts data loss;
-     2. the previous owner holds no claim: released, or expired by etcd's
-        clock;
-     3. for a manual promotion, an operator record
-        `/knotrel/admin/promotions/<graph>` names X and e.
-   - An automatic promotion (planned for 1.10) needs no operator record.
-     Points 1 and 2 are its authorization.
-   - Point 3 mirrors adoption (point 3 of decision 3, Q11). A compromised
-     owner can list another node as in sync for its own graphs only. A
-     compromised node that is not listed cannot be promoted.
-   - Point 2 inherits the keep-alive residual: a compromised node can keep a
-     failed owner's lease alive and so delay an automatic promotion. That
-     costs availability, never a second owner, and a root `lease revoke`
-     ends it ([ADR 0033](0033-node-identity-and-certificate-binding.md)
-     decision 6).
-   - The audit events of ADR 0035 decision 4 record each promotion, demotion
-     and change to a replica set, under the owner's or the promoted node's
-     name.
+     1. **Candidate.** The previous owner's record at epoch e lists X in its
+        in-sync set. A candidate that is only in the replica set may lose
+        acknowledged data, so it counts only with the consent of point 3.
+     2. **Fencing.** The previous owner holds no claim: released, or expired
+        by etcd's clock. ADR 0043, if approved, adds a second path.
+     3. **Authorization and consent.** Who authorizes the promotion depends
+        on how it is made:
+
+        | | Manual promotion (1.9.0) | Automatic failover (1.10.0, #412) |
+        | --- | --- | --- |
+        | Who decides that X may take over | The operator, at the time: the record `/knotrel/admin/promotions/<graph>`, written with operator credentials, names X and e | The previous owner, in advance: its record at e lists X, and the old claim is gone |
+        | A candidate outside the in-sync set (may lose data) | Only if the operator record carries `accept_data_loss` | Only if the previous owner's record at e carries the graph's consent, `replication.failover = "automatic_lossy"`, set by a record update the owner applied |
+        | What a compromised node can do | Nothing without the operator's credentials | As the owner, list an accomplice or set the consent, for graphs it owns, which it can already disrupt |
+
+     A promotion that may lose data is never justified without one of these
+     two explicit consents. Each consent is recorded by an audit event.
+   - **Manual promotion mirrors adoption** (point 3 of decision 3, Q11).
+     Neither an automatic promotion nor a node's own record can stand in
+     for the operator record.
+   - **Fencing (point 2) inherits the keep-alive residual.** A compromised
+     node can keep a failed owner's lease alive and so delay an automatic
+     promotion. That costs availability, never a second owner. A root
+     `lease revoke` ends it ([ADR 0033](0033-node-identity-and-certificate-binding.md)
+     decision 6), and ADR 0043 proposes a design that removes the need.
+   - The audit events of ADR 0035 decision 4 record each promotion,
+     demotion, consent and change to a replica set, under the name of the
+     node that performs it. Their names and extra fields are in ADR 0038
+     decision 11.
 
 9. **The data upgrade** (Q10, option A). It is offline: every node is
    stopped. It uses one operator tool that runs with etcd's root user and
