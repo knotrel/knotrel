@@ -22,6 +22,17 @@ use crate::migration::test_support::{
     Build, Node, TempDir, create, keep_lease, link, node_built, post_json,
 };
 
+/// Logs every event to nowhere for the current thread, so the fields of
+/// log statements are evaluated.
+fn quiet_logs() -> tracing::subscriber::DefaultGuard {
+    tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .with_max_level(tracing::Level::TRACE)
+            .finish(),
+    )
+}
+
 /// Node `name`, serving its internal routes, with a backup directory
 /// unless `backups` is `None`, and gateway-verified identity if `gateway`.
 async fn backup_node(
@@ -240,6 +251,7 @@ async fn backups_taken_before_a_move_are_listed_from_every_node() {
 
 #[tokio::test]
 async fn nodes_that_are_down_hang_or_answer_wrongly_make_the_listing_partial() {
+    let _logs = quiet_logs();
     let plane = MemoryControlPlane::new();
     let b0 = TempDir::new("partial-n0");
     let n0 = backup_node(&plane, "n0", Some(&b0), false).await;
@@ -270,6 +282,15 @@ async fn nodes_that_are_down_hang_or_answer_wrongly_make_the_listing_partial() {
     // n5 answers something that is not a listing.
     let (garbled, _) = fake(StatusCode::OK, json!({"backups": "none"})).await;
     let _n5 = node_at(&plane, "n5", garbled).await;
+    // n6 lists a backup without a valid completion time.
+    let untimed = json!({"backups": [{
+        "object": "backup", "backup_id": "late", "graph_id": id, "tenant": null,
+        "kind": "durable", "engine": "e", "checkpoint_position": "0", "end_position": "0",
+        "completed_at": "2026-12-17T00:00:00Z", "writer_version": "1.8.0", "files": 1,
+        "size_bytes": 1, "completed_at_ms": "soon"
+    }], "truncated": false});
+    let (untimed, _) = fake(StatusCode::OK, untimed).await;
+    let _n6 = node_at(&plane, "n6", untimed).await;
 
     let started = std::time::Instant::now();
     let (status, body) = get(&n0, &format!("/v1/backups?scope=cluster&graph_id={id}")).await;
@@ -291,6 +312,7 @@ async fn nodes_that_are_down_hang_or_answer_wrongly_make_the_listing_partial() {
             pair("n3", "failed"),
             pair("n4", "failed"),
             pair("n5", "failed"),
+            pair("n6", "failed"),
         ],
         "{body}"
     );
@@ -460,6 +482,7 @@ fn internal_paths_encode_their_values() {
 
 #[test]
 fn a_node_with_an_unusable_internal_url_is_unreachable() {
+    let _logs = quiet_logs();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -468,4 +491,60 @@ fn a_node_with_an_unusable_internal_url_is_unreachable() {
         let part = runtime.block_on(remote_part("n1", url, "/".into()));
         assert_eq!(part.status, NodeStatus::Unreachable, "{url}");
     }
+}
+
+#[tokio::test]
+async fn a_backup_directory_that_cannot_be_listed_fails_that_node_only() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let (b0, b1) = (TempDir::new("unlisted-n0"), TempDir::new("unlisted-n1"));
+    let n0 = backup_node(&plane, "n0", Some(&b0), false).await;
+    let n1 = backup_node(&plane, "n1", Some(&b1), false).await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let backup = back_up(&n1, &id).await;
+    std::fs::remove_dir_all(&b0.0).unwrap();
+
+    // The internal route answers 503 for its directory.
+    let request = axum::http::Request::get("/internal/v1/backups")
+        .body(Body::empty())
+        .unwrap();
+    let response = n0.internal.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], "listing_failed", "{body}");
+
+    // A cluster listing from n0 marks n0 failed and still lists n1's;
+    // from n1, n0 is failed the same way.
+    for node in [&n0, &n1] {
+        let (status, body) = get(node, "/v1/backups?scope=cluster").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(listed(&body), vec![pair(&backup, "n1")], "{body}");
+        assert_eq!(body["partial"], true, "{body}");
+        assert_eq!(
+            statuses(&body),
+            vec![pair("n0", "failed"), pair("n1", "listed")],
+            "{body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_cluster_catalog_answers_503() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let script = Arc::new(crate::scripted_plane::ScriptedPlane::new(plane.connect()));
+    let build = Build {
+        plane: Some(Arc::clone(&script) as Arc<dyn knotrel_cluster::ControlPlane>),
+        ..Build::default()
+    };
+    let n0 = node_built(&plane, "n0", build).await;
+    script.fail(
+        "nodes",
+        knotrel_cluster::ControlPlaneError::Unavailable("down".into()),
+        1,
+    );
+    let (status, body) = get(&n0, "/v1/backups?scope=cluster").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], "cluster_unavailable", "{body}");
 }
