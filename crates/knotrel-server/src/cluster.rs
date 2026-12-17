@@ -930,11 +930,11 @@ impl ClusterNode {
                 self.record(tenant, &key, ticket.epoch()).await?;
                 let started = std::time::Instant::now();
                 let claimed = mv.claim(plane, ticket).await;
-                let outcome = match &claimed {
-                    Ok(DestinationStatus::Owner { .. }) => telemetry::ClaimOutcome::Success,
-                    Ok(_) => telemetry::ClaimOutcome::Conflict,
-                    Err(_) => telemetry::ClaimOutcome::of(&claimed),
-                };
+                let outcome = telemetry::ClaimOutcome::granted(
+                    &claimed
+                        .as_ref()
+                        .map(|status| matches!(status, DestinationStatus::Owner { .. })),
+                );
                 self.inner.link.telemetry.claim(outcome, started.elapsed());
                 let DestinationStatus::Owner { epoch } = claimed? else {
                     return Ok(None);

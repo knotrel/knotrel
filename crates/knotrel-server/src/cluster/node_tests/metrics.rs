@@ -38,13 +38,11 @@ fn label_values(
     family: &str,
 ) -> BTreeMap<String, BTreeSet<String>> {
     let mut labels: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for series in samples.keys() {
-        let Some(rest) = series.strip_prefix(family) else {
-            continue;
-        };
-        let Some(inner) = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')) else {
-            continue;
-        };
+    let prefix = format!("{family}{{");
+    let labelled = samples
+        .keys()
+        .filter_map(|series| series.strip_prefix(&prefix)?.strip_suffix('}'));
+    for inner in labelled {
         for pair in inner.split(',') {
             let (name, value) = pair.split_once('=').unwrap();
             if name != "le" {
@@ -290,11 +288,12 @@ async fn cluster_alert_rules_reference_only_exported_series() {
         assert!(names > 0, "{expr}");
         // Every positive matcher names a label value some series carries.
         let quoted: Vec<usize> = expr.match_indices('"').map(|(at, _)| at).collect();
-        for pair in quoted.chunks(2) {
-            let [open, close] = pair else {
-                panic!("unbalanced quotes in {expr}");
-            };
-            let before = &expr[..*open];
+        assert!(
+            quoted.len().is_multiple_of(2),
+            "unbalanced quotes in {expr}"
+        );
+        for &[open, close] in quoted.as_chunks::<2>().0 {
+            let before = &expr[..open];
             if before.ends_with("!=") {
                 continue;
             }
@@ -302,7 +301,7 @@ async fn cluster_alert_rules_reference_only_exported_series() {
             let label_start = before[..before.len() - 1]
                 .rfind(|c: char| !is_ident(c))
                 .map_or(0, |at| at + 1);
-            let matcher = &expr[label_start..=*close];
+            let matcher = &expr[label_start..=close];
             assert!(
                 samples.keys().any(|series| series.contains(matcher)),
                 "no series carries {matcher}"

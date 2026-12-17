@@ -131,24 +131,24 @@ mod tests {
 
     #[test]
     fn paths_map_to_a_closed_set_of_names() {
-        for rpc in EtcdRpc::ALL {
-            if rpc != EtcdRpc::Other {
-                let path = match rpc {
-                    EtcdRpc::Range => "/v3/kv/range",
-                    EtcdRpc::Txn => "/v3/kv/txn",
-                    EtcdRpc::LeaseGrant => "/v3/lease/grant",
-                    EtcdRpc::LeaseKeepAlive => "/v3/lease/keepalive",
-                    EtcdRpc::LeaseRevoke => "/v3/lease/revoke",
-                    EtcdRpc::LeaseTimeToLive => "/v3/lease/timetolive",
-                    EtcdRpc::Watch => "/v3/watch",
-                    EtcdRpc::Authenticate => "/v3/auth/authenticate",
-                    EtcdRpc::Other => unreachable!(),
-                };
-                assert_eq!(EtcdRpc::of_path(path), rpc);
-            }
+        let paths = [
+            ("/v3/kv/range", EtcdRpc::Range),
+            ("/v3/kv/txn", EtcdRpc::Txn),
+            ("/v3/lease/grant", EtcdRpc::LeaseGrant),
+            ("/v3/lease/keepalive", EtcdRpc::LeaseKeepAlive),
+            ("/v3/lease/revoke", EtcdRpc::LeaseRevoke),
+            ("/v3/lease/timetolive", EtcdRpc::LeaseTimeToLive),
+            ("/v3/watch", EtcdRpc::Watch),
+            ("/v3/auth/authenticate", EtcdRpc::Authenticate),
+            ("/v3/auth/user/add", EtcdRpc::Other),
+            ("/v3/kv/range/x", EtcdRpc::Other),
+        ];
+        for (path, rpc) in paths {
+            assert_eq!(EtcdRpc::of_path(path), rpc, "{path}");
         }
-        assert_eq!(EtcdRpc::of_path("/v3/auth/user/add"), EtcdRpc::Other);
-        assert_eq!(EtcdRpc::of_path("/v3/kv/range/x"), EtcdRpc::Other);
+        // Every call but `Other` has exactly one path.
+        let mapped: std::collections::HashSet<_> = paths.iter().map(|(_, rpc)| *rpc).collect();
+        assert_eq!(mapped.len(), EtcdRpc::ALL.len());
         let names: std::collections::HashSet<_> =
             EtcdRpc::ALL.iter().map(|rpc| rpc.as_str()).collect();
         assert_eq!(names.len(), EtcdRpc::ALL.len());

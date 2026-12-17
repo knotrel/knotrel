@@ -64,9 +64,15 @@ impl ClaimOutcome {
 
     /// The outcome of a claim that answered `result`.
     pub(crate) fn of<T>(result: &Result<T, ControlPlaneError>) -> Self {
+        Self::granted(&result.as_ref().map(|_| true))
+    }
+
+    /// The outcome of a claim that answered whether it was granted: a move's
+    /// claim may answer that the move ended elsewhere, a refusal.
+    pub(crate) fn granted(result: &Result<bool, &ControlPlaneError>) -> Self {
         match result {
-            Ok(_) => Self::Success,
-            Err(ControlPlaneError::Conflict(_)) => Self::Conflict,
+            Ok(true) => Self::Success,
+            Ok(false) | Err(ControlPlaneError::Conflict(_)) => Self::Conflict,
             Err(_) => Self::Error,
         }
     }
@@ -107,12 +113,6 @@ pub(crate) struct ClusterTelemetry {
     claims: HistogramFamily<Labels1>,
     renewals: HistogramFamily<Labels1>,
     lease_losses: Counter,
-}
-
-impl Default for ClusterTelemetry {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl ClusterTelemetry {
@@ -229,5 +229,26 @@ impl Collector for LeaseCollector {
             MetricType::Gauge,
         )?;
         ConstGauge::new(i64::from(valid)).encode(gauge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use knotrel_cluster::Conflict;
+
+    #[test]
+    fn claim_outcomes_follow_the_answer() {
+        let conflict = ControlPlaneError::Conflict(Conflict::ClaimNotHeld);
+        let down = ControlPlaneError::OutcomeUnknown("lost".into());
+        assert_eq!(ClaimOutcome::granted(&Ok(true)), ClaimOutcome::Success);
+        assert_eq!(ClaimOutcome::granted(&Ok(false)), ClaimOutcome::Conflict);
+        assert_eq!(
+            ClaimOutcome::granted(&Err(&conflict)),
+            ClaimOutcome::Conflict
+        );
+        assert_eq!(ClaimOutcome::granted(&Err(&down)), ClaimOutcome::Error);
+        assert_eq!(ClaimOutcome::of(&Ok::<(), _>(())), ClaimOutcome::Success);
+        assert_eq!(ClaimOutcome::of::<()>(&Err(down)), ClaimOutcome::Error);
     }
 }

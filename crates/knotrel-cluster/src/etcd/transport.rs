@@ -742,7 +742,9 @@ mod tests {
         let _ = client.stream("/v3/watch", b"{}".to_vec()).await;
         let mut unreachable = transport(
             vec!["https://127.0.0.1:1".to_owned()],
-            Duration::from_secs(1),
+            // Long enough for a refused connection on every platform:
+            // Windows retries a refused connection for about 2 seconds.
+            Duration::from_secs(10),
         );
         unreachable.set_observer(Arc::clone(&recorder) as Arc<dyn EtcdObserver>);
         let _ = unreachable
