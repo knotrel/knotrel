@@ -210,11 +210,12 @@ Facts this ADR builds on:
    - **What excludes a replica from the data stream.** It is membership in
      `replicas` and `in_sync`, a record that only the leader writes and
      that every fetch checks. The certificate binding to a live
-     registration is a second check, not an exclusion mechanism. It is never lease expiry: etcd does not authorize lease
-     keep-alives (ADR 0033 decision 6), so a revoked node's registration can
-     be kept live by anyone holding an accepted client certificate. The
-     registration check above is a second condition, not the one that
-     excludes.
+     registration is a second check, not an exclusion mechanism. It is never lease expiry. etcd does not authorize lease
+     keep-alives (ADR 0033 decision 6), so a registration can stay live
+     after a user delete, until a root lease revoke. A keep-alive cannot
+     revive a lease that root has revoked, but a node that keeps its etcd
+     user can register again with a new lease. The registration check above
+     is therefore a condition, not the mechanism that excludes.
 
      **The three revocation outcomes of ADR 0033 decision 6.** All three
      were verified on a 3-member etcd; none carries a time guarantee. For a
@@ -224,8 +225,10 @@ Facts this ADR builds on:
        register again while its etcd user exists, and catch up again
        while it is still in `replicas`;
      - *revoke ownership* (removing its `knotrel-write` role, then a lease
-       revoke) stops it from claiming. It keeps `knotrel-node-<id>`, so it
-       can still register. A replica owns nothing, and its data stream
+       revoke) stops it from claiming. On the 1.8.0 roles it keeps
+       `knotrel-node-<id>`, so it can still register. Under #409, revoking
+       ownership removes its `n/<id>/` role, which also stops its
+       registration and, with ADR 0043, its liveness writes. A replica owns nothing, and its data stream
        still stops only through the next step;
      - *removal from the data stream* is the replication-specific step: the
        leader, or the operator through the leader, removes it from
@@ -289,8 +292,8 @@ Facts this ADR builds on:
     - `reason`.
 
     The target is the category, so there is no category field.
-    Replication adds fields only where an event needs them: `peer`, `from`
-    and `to` positions, `mode` (`manual` or `automatic`),
+    Replication adds fields only where an event needs them: `tenant`,
+    `peer`, `from` and `to` positions, `mode` (`manual` or `automatic`),
     `accept_data_loss`, `lag`. Each event is written by the node that
     performs the transition.
 

@@ -199,8 +199,10 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      etcd user can still write, it can register again and claim its graphs
      again at a new epoch, because the catalog still names it.
    - **Revoke ownership** (removing its `knotrel-write` role, then a lease
-     revoke). It keeps `knotrel-node-<id>`, so it can register again, but
-     it can no longer claim, so its claims are gone for good.
+     revoke). It can no longer claim, so its claims are gone for good. On
+     the 1.8.0 roles it keeps `knotrel-node-<id>` and can still register.
+     Under #409, removing its `n/<id>/` role also stops its registration
+     (ADR 0033 decision 6).
    - **Full exclusion** is revoke ownership plus ADR 0033's remaining steps
      (user deleted, etcd members restarted to cut its open watches,
      certificates and network removed), and its removal from every replica

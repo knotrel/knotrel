@@ -26,7 +26,7 @@ the node's local deadline on its own successful renewals, and a promotion
 needs the old claim gone.
 
 etcd does not authorize lease keep-alives: they succeed with another
-user's token, an expired token, or none (ADR 0035, cases 11 and 17).
+user's token, an expired token, or none (ADR 0035, Verification).
 Anyone holding an accepted client certificate can therefore keep a failed
 leader's lease alive.
 
