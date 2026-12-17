@@ -437,32 +437,32 @@ impl ChildLifecycleCoordinator {
         // Deterministic test hook: allows test to observe termination transition
         test_hooks::trigger_test_hook("KNOTREL_TEST_HOOK_TERMINATING", pid);
 
-        // A child that has already exited was not stopped by the driver: keep its
-        // status and diagnostics for the run error before they are discarded.
-        let termination = match child.try_wait() {
+        // Whether the child was still running or had already exited (which the driver
+        // did not cause) decides how a failed run is read, so keep it, with the
+        // child's last stderr lines, before both are discarded.
+        let status = match child.try_wait() {
             Ok(Some(status)) => {
-                // The child has exited, so its stderr reaches EOF: give the drainer a
-                // brief, bounded window to read the trailing output.
-                std::thread::sleep(Duration::from_millis(15));
-                let diag = stderr_drain
-                    .as_ref()
-                    .map(StderrDrainHandle::get_lossy)
-                    .unwrap_or_default();
-                Some(format!(
-                    "owned server (PID {pid}) had already exited with {status} before the driver stopped it. Stderr diagnostics: {}",
-                    diag.trim()
-                ))
+                format!("had already exited with {status} before the driver stopped it")
             }
-            Ok(None) => Some(format!(
-                "owned server (PID {pid}) was still running when the driver stopped it"
-            )),
-            Err(e) => Some(format!(
-                "owned server (PID {pid}) status could not be queried: {e}"
-            )),
+            Ok(None) => "was still running when the driver stopped it".to_string(),
+            Err(e) => format!("had a status that could not be queried ({e})"),
         };
 
         let _ = child.kill();
         let _ = child.wait();
+
+        // The child has exited, so its stderr reaches EOF: give the drainer a brief,
+        // bounded window to read the trailing output.
+        std::thread::sleep(Duration::from_millis(15));
+        let diag = stderr_drain
+            .as_ref()
+            .map(StderrDrainHandle::get_lossy)
+            .unwrap_or_default();
+        let lines: Vec<&str> = diag.trim().lines().collect();
+        let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+        let termination = Some(format!(
+            "owned server (PID {pid}) {status}. Last stderr lines:\n{tail}"
+        ));
 
         let mut state = self.state.lock().unwrap();
         state.last_termination = termination;
