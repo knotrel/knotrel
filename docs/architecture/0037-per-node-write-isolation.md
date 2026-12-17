@@ -50,7 +50,7 @@ transition.**
    - An operator user, not a node, writes `/knotrel/admin/`.
 2. **Cross-namespace transactions.** An etcd transaction may compare keys
    the user may only read, and write the keys it may write (checked for
-   1.8.0: ADR 0035, "Verification", case 5). Each transition is therefore
+   1.8.0: the etcd results in the context of ADR 0035). Each transition is therefore
    one transaction by one node, written under its own name and guarded by
    comparisons on other nodes' keys.
 3. **Who writes each transition.**
@@ -103,7 +103,7 @@ transition.**
    - **At most one owner serving.** The claim transaction requires that the
      previous owner's claim is gone, released or expired by etcd's clock, as
      today. Claims stay lease-bound, and the local deadline rule of decision
-     4 is unchanged. Keep-alives by another node (ADR 0035, case 11) can delay
+     4 is unchanged. Keep-alives by another node (unauthorized in etcd, ADR 0035) can delay
      an expiry, but cannot extend the owner's own deadline. They cost
      availability, never a second owner.
    - **Pending: [ADR 0043](0043-leader-liveness-key-for-fencing.md)**
