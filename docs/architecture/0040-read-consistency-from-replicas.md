@@ -1,10 +1,18 @@
 # ADR 0040: read consistency on leaders and replicas
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
-Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
+Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
+the general direction, chose option A for Q1 (replica reads in 1.10.0) and
+Q4, and kept linearizable reads as the default, with possibly stale reads
+only by explicit opt-in. The maintainer asked for Q2 and Q3 to be revised:
+time since the last contact with the leader does not, on its own,
+guarantee freshness. The freshness mechanism is now a separate decision,
+proposed in
+[ADR 0044](0044-verifiable-freshness-of-replica-reads.md). This ADR stays
+Proposed until final approval. Issue:
+[#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) and
 [#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
-is implemented. Open questions at the end, Q1 to Q4.
+is implemented.
 
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0039](0039-replication-acknowledgement-levels.md) (visibility after
@@ -35,8 +43,9 @@ of the leader's history, possibly an older one.
 
    So a read on the leader observes every write acknowledged before it
    began. This rests on the bounded clock rate of ADR 0029 condition 5,
-   like the rest of fencing. It is the default, and it is the only
-   consistency level in 1.9.0.
+   like the rest of fencing. It is the default in every release, and the
+   only consistency level in 1.9.0. A read is never served stale unless
+   the request opts in (decision 3).
 2. **1.9.0: replicas serve no client reads.** A data route of a replicated
    graph sent to a replica answers 421 `graph_not_owned` with the leader's
    hint, as any non-owner does today (ADR 0027).
@@ -47,10 +56,12 @@ of the leader's history, possibly an older one.
    - it is listed in `replicas` at the catalog's current epoch;
    - it has applied state, which excludes a replica that is bootstrapping
      or unloaded;
-   - its last accepted fetch answer from the leader of the current epoch is
-     younger than `max_staleness_ms`, measured on its own monotonic clock.
-     The request may set that value, and it defaults to a per-node setting
-     (Q2);
+   - it holds a **freshness proof** for the request's bound
+     `max_staleness_ms`, as defined in
+     [ADR 0044](0044-verifiable-freshness-of-replica-reads.md). The proof
+     ties three things together: the leader's epoch, the commit position
+     that leader reported, and the replica's applied position. The request
+     may set the bound, which otherwise defaults to a per-node setting;
    - if the request carries `X-Knotrel-Min-State-Version: v`, its applied
      `state_version` is at least v. Otherwise it waits for at most a short,
      configured time, then refuses.
@@ -61,9 +72,11 @@ of the leader's history, possibly an older one.
    - **A committed state.** The answer is a state the leader committed at
      the returned `state_version`: never an uncommitted or divergent state,
      never a mix of two positions.
-   - **Bounded staleness.** The replica had heard from the current leader
-     within `max_staleness_ms` before it answered. The answer may miss
-     writes acknowledged after that contact.
+   - **Bounded staleness, demonstrated.** The answer contains every write
+     acknowledged before its own time minus `max_staleness_ms`, as proven
+     by ADR 0044. It may miss writes acknowledged after that point. When
+     the replica cannot demonstrate the bound, during a partition for
+     example, it does not serve the read.
    - **Read-your-writes and monotonic reads.** These hold when the client
      sends the highest `state_version` it has seen as
      `X-Knotrel-Min-State-Version`. A write's answer already returns it.
@@ -90,10 +103,10 @@ of the leader's history, possibly an older one.
     committed prefix, but its staleness bound restarts.
   - A replica that truncates (ADR 0038 decision 7) never served the
     truncated records, because they were not committed.
-- **Owner loss.** While no leader serves, replicas keep answering replica
-  reads until `max_staleness_ms` passes, then answer 421 with the last
-  known leader's hint. That is a stale-read window bounded by the setting
-  (Q3).
+- **Owner loss and partitions.** A replica serves replica reads only while
+  its freshness proof covers the request's bound (ADR 0044). Without
+  answers from a leader, the proof ages out and the replica answers 421.
+  Nothing is served whose guarantee cannot be demonstrated.
 - **Backups (ADR 0021).** Unchanged: backups stay leader routes.
 - **Feeder (ADR 0012).** Not applicable. The `X-Knotrel-Sync-Status` header
   of `source_managed` graphs is not involved.
@@ -118,9 +131,9 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
   `state_version`:
   - no state the leader did not commit;
   - no state older than the request's `X-Knotrel-Min-State-Version`;
-  - no answer after more than `max_staleness_ms` without contact from the
-    current leader. The simulated clock checks this at the edge of the
-    drift margin.
+  - no answer that misses a write acknowledged more than
+    `max_staleness_ms` before it, which is the property of ADR 0044. The
+    simulated clock checks it at the edge of the drift margin.
 - **Partitions.** Partitions between a replica and its leader turn replica
   reads into 421 within the bound.
 
@@ -137,9 +150,11 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 - **Replica reads in 1.9.0.** They would widen 1.9.0, whose purpose is safe
   replication and manual promotion. Deferred to #412 (Q1).
+- **Staleness from the time since the last contact alone.** A contact does
+  not show that the replica has applied what the leader had committed.
+  Rejected by the maintainer, and replaced by the proof of ADR 0044.
 - **Staleness from the leader's wall-clock timestamp.** It needs
-  synchronized clocks, which ADR 0026 explicitly does not assume. Rejected
-  in favour of the replica's own monotonic clock.
+  synchronized clocks, which ADR 0026 explicitly does not assume. Rejected.
 - **Session tokens issued by the server.** They duplicate what
   `state_version` already provides. Rejected.
 - **Replicas forward to the leader when they are too stale.** That would
@@ -158,56 +173,18 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
   their node can write. That keeps a node from advertising
   another node's URL as a replica endpoint.
 
-## Open questions for the maintainer
+## Decided and moved questions
 
-Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+Decided by the maintainer on 2026-12-17. The alternatives and their
+consequences are in the history of
+[#415](https://github.com/knotrel/knotrel/pull/415).
 
-- **Q1. When replica reads arrive.**
-  - **Alternatives:**
-    - (a) 1.10.0, with #412;
-    - (b) 1.9.0.
-  - **Recommendation:** (a). It keeps 1.9.0 focused on safe replication and manual promotion.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no read scaling in 1.9.0 | one read path to verify in 1.9.0 | replicas only add failover in 1.9.0 | none |
-    | (b) | read scaling earlier | more read paths to verify and qualify in 1.9.0 | reads available from replicas during an outage | none |
-
-- **Q2. The staleness bound.**
-  - **Alternatives:**
-    - (a) time since the last contact with the current leader, on the replica's monotonic clock; a node default of 5 s and a per-request value;
-    - (b) a lag in records;
-    - (c) no bound.
-  - **Recommendation:** (a). It gives an upper bound without synchronized clocks.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | a tight bound sends more reads back to the leader | an answer at most the bound old, within the drift margin | replica reads continue up to the bound during an outage | none: reads only |
-    | (b) | the replica must learn the leader's position | meaningless when the leader is unreachable | undefined during partitions | none |
-    | (c) | no fallback traffic | unbounded staleness | always available | none |
-
-- **Q3. Replica reads while the leader is lost.**
-  - **Alternatives:**
-    - (a) serve until the staleness bound passes;
-    - (b) stop at once when the leader's claim disappears.
-  - **Recommendation:** (a). The bound already limits staleness, and reads that stay available add nothing to failover risk.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no effect | at most the bound stale | a few seconds of read availability into an outage | none |
-    | (b) | no effect | stricter | reads stop at once | none |
-
-- **Q4. Replica reads on an unloaded `bounded` replica.**
-  - **Alternatives:**
-    - (a) answer 421 to the leader;
-    - (b) load the replica.
-  - **Recommendation:** (a). Replica reads then never evict graphs on the replica node.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | the leader takes the read | no difference | replica reads unavailable until the replica is loaded for another reason | none |
-    | (b) | load latency, and eviction churn on the replica node | no difference | replica reads warm the replica, but can evict other graphs | none |
+- **Q1. When replica reads arrive: (a).** In 1.10.0, with #412.
+- **Q2. The staleness bound: revised.** Contact age alone was not
+  accepted. The mechanism is proposed in
+  [ADR 0044](0044-verifiable-freshness-of-replica-reads.md), with its own
+  questions.
+- **Q3. Replica reads while the leader is lost: revised.** A replica
+  serves them only while it can demonstrate the bound (ADR 0044).
+- **Q4. An unloaded `bounded` replica: (a).** It answers 421 to the
+  leader.

@@ -1,10 +1,15 @@
 # ADR 0039: acknowledgement levels, visibility, RPO and RTO of replicated graphs
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
-Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
-[#162](https://github.com/knotrel/knotrel/issues/162) and
+Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
+the general direction and chose option A for Q1 to Q6. The same decision
+made `in_sync` the default, with `min_in_sync` = 2 counting the leader,
+required an explicit operator choice for `leader`, and asked for separate
+durability and availability guarantees and a stated enforcement of the
+loss bound (decisions 1, 5 and 6). The ADR stays Proposed until final
+approval. Issue: [#403](https://github.com/knotrel/knotrel/issues/403),
+design for [#162](https://github.com/knotrel/knotrel/issues/162) and
 [#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
-is implemented. Open questions at the end, Q1 to Q6.
+is implemented.
 
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0040](0040-read-consistency-from-replicas.md) (reads),
@@ -31,18 +36,28 @@ and a 10 % drift margin.
 
 ## Decision
 
-1. **Two acknowledgement levels per graph**, set in the graph's
-   `replication` setting (ADR 0041 decision 1) and changed only by a record
-   update:
-   - **`in_sync`** (the default when replication is enabled): a write
-     succeeds only after the leader and every member of the in-sync set
-     have synced its record, and the set has at least `min_in_sync` members
-     ([ADR 0038](0038-per-graph-replication-protocol.md) decision 6).
-     `min_in_sync` defaults to 2: the leader and one replica (Q4).
-   - **`leader`**: a write succeeds after the leader's own sync, as for an
-     unreplicated durable graph. Replicas follow asynchronously.
+1. **Two acknowledgement levels per graph.** The level is part of the
+   graph's `replication` setting
+   ([ADR 0041](0041-replica-lifecycle-and-placement.md) decision 1), and
+   only a record update changes it. Each change emits an audit event
+   ([ADR 0038](0038-per-graph-replication-protocol.md) decision 11).
+   - **`in_sync` is the default.** Enabling replication without naming a
+     level gives `in_sync`. A write succeeds only after every member of the
+     in-sync set has synced its record, the leader included. The set must
+     also have at least `min_in_sync` members (ADR 0038 decision 6 and
+     INV-1).
+   - **`min_in_sync` counts the leader.** It is the number of copies,
+     leader included, that must have synced each acknowledged write. The
+     default and the minimum is 2: the leader and at least one replica. A
+     value of 1 is refused, because it would make `in_sync` acknowledge on
+     the leader alone. That is level `leader`, which must be chosen by
+     name.
+   - **`leader` needs an explicit operator choice.** It is set only by
+     naming `ack: "leader"` in the setting, never by default and never as
+     a fallback. A write succeeds after the leader's own sync, and replicas
+     follow asynchronously, within the limits of decision 6.
 
-   There is no per-request override in 1.9.0 (Q5).
+   There is no per-request override.
 2. **Visible only after commit at the graph's level.** This extends
    ADR 0019 decision 3. The order becomes:
    1. the record is committed at the graph's level;
@@ -52,67 +67,131 @@ and a 10 % drift margin.
    The leader keeps the graph's write lock until the commit. Group commit
    (ADR 0019 decision 4) carries over: the jobs queued on the graph are
    applied in order, each with its own record, and one replication round
-   commits them all. For `leader` this is exactly ADR 0019. For `in_sync`,
-   reads and writes of that graph wait for the slowest in-sync member, until
-   the lag timeout removes it (Q2).
+   commits them all. For `leader`, this is exactly ADR 0019. For `in_sync`,
+   reads and writes of the graph wait for the slowest in-sync member, until
+   the lag timeout removes it.
 3. **A replica acknowledges after its own sync.** It reports a synced
    position, never a received one. The `always` policy of ADR 0019
-   decision 4 applies on every copy (Q3).
+   decision 4 applies on every copy.
 4. **When a commit cannot complete.** This can happen at level `in_sync`.
    - **Trigger.** The in-sync set falls below `min_in_sync` while records
      are applied and synced on the leader but not committed. The applied
      state cannot be rolled back: engines have no undo.
-   - **What the graph answers.** Until the commit completes, the graph
-     answers new writes, and the reads behind them, with 503
-     `replication_unavailable` and `Retry-After`. These requests are
-     refused before admission, so nothing is applied (ADR 0027
-     decision 4). The writes already waiting get 503 `commit_unconfirmed`
-     when their deadline passes. Their outcome is unknown, and a client
-     retries them with the same `Idempotency-Key`.
+   - **What the graph answers.** Until the commit completes, it answers new
+     writes, and the reads behind them, with 503 `replication_unavailable`
+     and `Retry-After`. They are refused before admission, so nothing is
+     applied (ADR 0027 decision 4). Writes already waiting get 503
+     `commit_unconfirmed` when their deadline passes. Their outcome is
+     unknown, and a client retries them with the same `Idempotency-Key`.
    - **How it ends.** The commit completes when a replica catches up and is
      added back. Otherwise the leader loses its claim, and the next leader
-     decides (ADR 0042).
+     decides ([ADR 0042](0042-promotion-and-fencing.md)).
    - **Outside a blocked commit.** When no commit is pending and the set is
      below `min_in_sync`, new writes are refused with the same 503, and
      reads keep being served.
-5. **What is promised, per level.** The RPO below counts acknowledged
-   writes lost. The RTO runs until the first acknowledged write on the new
-   leader.
+5. **Guarantees, stated separately for durability and availability.**
 
-   | Level | Acknowledged when | RPO if an in-sync replica is promoted | RPO if every in-sync copy is lost | RTO, manual (1.9.0) | RTO, automatic (1.10.0) |
-   | --- | --- | --- | --- | --- | --- |
-   | none (durable, 1.4–1.8) | leader synced | — | 0 if the owner's disk survives and is adopted; else back to the last backup | the owner's return or an adoption, both operator-driven | — |
-   | `leader` | leader synced | **not zero**: the writes acknowledged and not yet synced on the promoted replica, at most the lag bound of ADR 0041 decision 6 | back to the last backup, or adoption of a surviving disk | operator time + the end of the old lease (its expiry after a crash, at once after a graceful release, or a root `lease revoke`) + promotion | only with the opt-in of ADR 0042 Q2; then as `in_sync`, with the same RPO as manual |
-   | `in_sync` | leader and every in-sync member synced, at least `min_in_sync` copies | **0** | back to the last backup, or adoption of a surviving disk | operator time + the end of the old lease + promotion | the end of the old lease (normally its expiry, one time-to-live after the last keep-alive) + promotion and re-replication; measured in #190, no time promised |
+   **Durability:** acknowledged writes lost, per failure.
 
-   - **The RTO depends on clients too.** In every row, clients still have
-     to follow the hint to the new leader (ADR 0027 decision 7).
-   - **What "0" means for `in_sync`.** At least one in-sync copy survives
-     with its disk, and the faults stay within the deployment conditions
-     (synced writes reach the disk; clock rates within the drift margin;
-     ADR 0029).
+   | Level, copies | One node lost, disk included | Leader lost, a replica promoted | Every copy that holds a write lost |
+   | --- | --- | --- | --- |
+   | unreplicated durable (1 copy) | everything since the last backup, unless the disk is recovered and adopted (ADR 0031) | — | the same |
+   | `leader`, 2 or 3 copies | 0 if a replica was lost; if the leader was lost, see the next column | **not zero**: the acknowledged writes beyond the promoted replica's synced position, at most the bound of decision 6, and only with consent (ADR 0042 decision 8) | everything since the last backup |
+   | `in_sync`, 2 or 3 copies | 0 | **0**: an in-sync replica holds every acknowledged write (INV-2) | everything since the last backup |
+
+   - **What "0" assumes.** At least one in-sync copy survives with its
+     disk, and the faults stay within the deployment conditions: synced
+     writes reach the disk, and clock rates stay within the drift margin
+     (ADR 0029).
    - **`leader` is never zero-loss.** The documentation, the API reference
      and the admin routes never describe it so.
-   - **No time is promised.** As in ADR 0021 decision 8, and following
-     the maintainer's rule against time guarantees that tests have not
-     shown, the table gives the terms the RTO is made of. Measured values
-     come from #190, with criteria declared before collection.
-   - **The old lease can outlive its leader.** etcd does not authorize
-     lease keep-alives (ADR 0033 decision 6), so any holder of an accepted
-     client certificate can keep a failed leader's lease alive. Until a
-     root `lease revoke`, that blocks promotion in both columns. Safety is
-     unaffected (ADR 0042 decision 5).
-6. **What the operator sees.** Each replicated graph exposes:
+
+   **Availability:** what keeps being served, per failure.
+   [ADR 0041](0041-replica-lifecycle-and-placement.md) decision 10 gives
+   the same matrix by copy count.
+
+   | Level, copies | One replica lost | Every replica lost | Leader lost |
+   | --- | --- | --- | --- |
+   | `leader`, 2 copies | writes continue until a lag limit is reached, then they are refused (decision 6); reads continue | same | unavailable until a promotion (with consent) or the leader's return |
+   | `leader`, 3 copies | writes and reads continue while the other replica keeps up | writes continue until a lag limit is reached, then they are refused; reads continue | same |
+   | `in_sync`, 2 copies | writes refused (below `min_in_sync`); reads continue | same | unavailable until a promotion of the in-sync replica |
+   | `in_sync`, 3 copies | writes continue after the lag timeout removes the lost replica; reads continue | writes refused; reads continue | unavailable until a promotion |
+
+   **Recovery time (RTO).** It is made of these terms, each measured in #190:
+   - *Manual promotion (1.9.0):* the operator's decision, plus the end of
+     the old lease, plus the promotion transaction, plus re-replication up
+     to `min_in_sync`.
+   - *Automatic failover (1.10.0):* the end of the old lease, plus the
+     promotion transaction, plus re-replication.
+   - *The end of the old lease:* at once after a graceful release;
+     normally its expiry, one time-to-live after the last keep-alive; or a
+     root `lease revoke`.
+
+   No time is promised (ADR 0021 decision 8, and the maintainer's rule
+   against time guarantees that tests have not shown). etcd does not
+   authorize lease keep-alives (ADR 0033 decision 6), so a failed leader's
+   lease can be kept alive by any holder of an accepted client
+   certificate. That blocks promotion until a root `lease revoke`. Safety
+   is unaffected (ADR 0042 decision 5;
+   [ADR 0043](0043-leader-liveness-key-for-fencing.md) proposes a design
+   that removes this dependency). Clients also have to follow the hint to
+   the new leader (ADR 0027 decision 7).
+6. **How the loss bound of level `leader` is enforced.**
+   - **What is measured.** The leader measures, under the graph's write
+     lock, the lag of its most advanced replica. Let S* be the highest
+     synced position that any member of `replicas` has reported in a fetch
+     of the current epoch, or the epoch's start if none has. Three
+     measures:
+     - *records:* the number of log records in (S*, S_ℓ];
+     - *bytes:* the log bytes of those records;
+     - *time:* the time, on the leader's monotonic clock, since the oldest
+       of those records was synced on the leader. It is zero when there are
+       none.
+   - **Three limits,** with initial values to be checked in qualification:
+     `KNOTREL_CLUSTER_REPLICA_MAX_LAG_RECORDS` (10 000),
+     `KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES` (64 MiB) and
+     `KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS` (5 000).
+   - **When a limit is reached.** If any measure is at or above its limit,
+     the leader refuses the write before admission with 503
+     `replication_lagging` and `Retry-After`. Nothing is applied, as in
+     ADR 0027 decision 4. Reads continue, and writes are admitted again as
+     soon as the measures fall below the limits. A refusal and the end of
+     a refusal period each emit an audit event.
+   - **The resulting bound.** Limits are checked at admission, and a group
+     commit can add the jobs already admitted. So the acknowledged writes
+     that no replica holds are at most:
+     - the record limit plus one group commit's records;
+     - the byte limit plus one group commit's bytes;
+     - the writes of the time limit plus one commit duration.
+
+     This bound is the RPO of level `leader` at a promotion with consent,
+     whichever replica is promoted, provided it is the most advanced one.
+     The admin route of ADR 0042 decision 2 shows each candidate's
+     position, so the operator can choose it.
+   - **When every replica is unavailable.** No replica fetches, so S*
+     stops. The time measure reaches its limit within the time limit, and
+     writes are refused from then on. The RPO stays at the bound above.
+     The graph never continues on the leader alone by itself.
+   - **Continuing alone takes a choice.** To keep writing on the leader
+     alone, the operator disables replication (`replicas: 0`), which
+     emits an audit event. The graph is then an unreplicated durable
+     graph. Its RPO is the leader's disk: the writes since the last backup
+     if that disk is lost. Re-enabling replication bootstraps new replicas
+     ([ADR 0041](0041-replica-lifecycle-and-placement.md) decision 3).
+   - **Level `in_sync` needs no lag limit for its bound.** Its commit rule
+     already gives RPO 0. When every replica is unavailable, writes are
+     refused because the set is below `min_in_sync` (decision 4).
+7. **What the operator sees.** Each replicated graph exposes:
    - its level, `min_in_sync` and the in-sync set;
    - per replica, the synced and applied positions, the lag in records and
      bytes, and the time since the replica's last acknowledgement;
    - counters of commits blocked under decision 4.
 
    At a manual promotion, the admin route shows the candidate's position
-   and whether it is in the in-sync set. When the leader is lost, the loss
-   for level `leader` is unknown to Knotrel. It is bounded only by the lag
-   limits, and the admin answer says so.
-7. **Idempotency across a promotion.** The idempotency window travels in
+   and whether it is in the in-sync set. When the leader is lost, the exact
+   loss at level `leader` is unknown to Knotrel. It is bounded by
+   decision 6, and the admin answer says so.
+8. **Idempotency across a promotion.** The idempotency window travels in
    the log, so it is the same on every replica.
    - **At `in_sync`**, a write answered `commit_unconfirmed` or timed out
      and retried with the same key on the new leader returns its original
@@ -202,80 +281,15 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 - The API contract gains the levels, the replication fields and
   `replication_unavailable`, Experimental.
 
-## Open questions for the maintainer
+## Decided questions
 
-Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+Decided by the maintainer on 2026-12-17, all option (a). The alternatives
+and their consequences are in the history of
+[#415](https://github.com/knotrel/knotrel/pull/415).
 
-- **Q1. Acknowledgement levels in 1.9.0.**
-  - **Alternatives:**
-    - (a) `leader` and `in_sync`;
-    - (b) `in_sync` only;
-    - (c) `leader`, `in_sync` and a majority quorum.
-  - **Recommendation:** (a). Operators get an explicit choice between RPO 0 and the latency of an unreplicated graph. A quorum level would need another protocol (ADR 0038 Q1).
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | `leader`: the latency of ADR 0019; `in_sync`: plus a round trip and a remote fsync | `leader`: a reader can see a write that a promotion later loses; `in_sync`: linearizable, nothing lost | `leader` keeps writing while replicas are down, up to the lag bound; `in_sync` stops below `min_in_sync` | `leader`: up to the lag bound; `in_sync`: 0 |
-    | (b) | always plus a round trip | linearizable | stops below `min_in_sync` | 0 |
-    | (c) | a quorum waits for the fastest majority | needs elections, which conflicts with ADR 0038 | survives a minority loss | 0, if the protocol supported it |
-
-- **Q2. Visibility at `in_sync`.**
-  - **Alternatives:**
-    - (a) visible only after commit, holding the write lock;
-    - (b) visible after the leader's local sync.
-  - **Recommendation:** (a). RPO 0 then covers what readers saw, not only what writers were told. It follows the maintainer's ADR 0019 decision Q3 (visibility after durability).
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | reads wait for the replication round of the writes queued ahead; writers are serialized with the round trip | linearizable, reads included | a blocked commit makes the graph refuse reads (ADR 0039 decision 4) | nothing seen and then lost |
-    | (b) | reads are not delayed | a read can observe a write that a promotion rolls back | reads keep being served | acknowledged writes are kept, but observed unacknowledged ones can vanish |
-
-- **Q3. When a replica acknowledges.**
-  - **Alternatives:**
-    - (a) after its fsync;
-    - (b) on receipt, before its sync.
-  - **Recommendation:** (a). An acknowledged write survives a correlated power loss. It is the `always` policy of ADR 0019 on every copy.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | adds the replica's fsync latency to every `in_sync` write | no difference | slow disks remove members from the in-sync set more often | 0 under a correlated power loss |
-    | (b) | lower latency | no difference | no difference | acknowledged writes are lost if the leader and its replicas lose power together |
-
-- **Q4. Default `min_in_sync`.**
-  - **Alternatives:**
-    - (a) 2;
-    - (b) 1, as Kafka's default.
-  - **Recommendation:** (a). Every acknowledged write then has at least two copies on disk.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no difference | no difference | with one replica, a replica outage stops writes; R = 2 keeps them going through one loss | 0 while one copy survives |
-    | (b) | no difference | no difference | writes continue on the leader alone | while the leader is alone, the loss of its disk loses acknowledged writes |
-
-- **Q5. A per-request override of the level.**
-  - **Alternatives:**
-    - (a) none in 1.9.0;
-    - (b) a request header that may only strengthen the level.
-  - **Recommendation:** (a). One level per graph is easy to reason about and to qualify.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | one latency profile per graph | one rule per graph | no difference | one RPO per graph |
-    | (b) | a `leader` graph pays the `in_sync` cost only on the requests that ask for it | a strong write also commits every weaker write before it | strengthened writes are refused below `min_in_sync` | an RPO per write, and more cells to qualify |
-
-- **Q6. How the RTO is stated.**
-  - **Alternatives:**
-    - (a) a formula, with the values measured in #190;
-    - (b) a target promised in the API contract.
-  - **Recommendation:** (a). It matches ADR 0021 decision 8, and the maintainer's rule against time guarantees that tests have not shown.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no effect | no effect | operators size from measurements | no effect |
-    | (b) | no effect | no effect | a promise that depends on etcd and the network, which Knotrel does not control | no effect |
+- **Q1. Levels:** `leader` and `in_sync`, with `in_sync` the default.
+- **Q2. Visibility:** only after commit at the graph's level.
+- **Q3. Replica acknowledgement:** after the replica's fsync.
+- **Q4. `min_in_sync`:** 2, counting the leader.
+- **Q5. Per-request override:** none.
+- **Q6. RTO:** given as terms, with the values measured in #190.

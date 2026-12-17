@@ -1,11 +1,22 @@
 # ADR 0042: promotion of a replica and fencing of the old leader
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
-Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
+Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
+the general direction and chose option A for Q1 to Q6. The same decision
+asked for three things:
+- an explanation of how automatic failover is authorized under #409, as
+  opposed to a manual promotion (decision 6);
+- explicit consent, and an audit event, for every promotion that may lose
+  data (decision 8);
+- option B of Q7 (a leader-written liveness key on which fencing depends)
+  to be designed with #409 and #412. That design is a separate decision,
+  [ADR 0043](0043-leader-liveness-key-for-fencing.md), and is not
+  approved.
+
+The ADR stays Proposed until final approval. Issue:
+[#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) (manual promotion,
 1.9.0) and [#412](https://github.com/knotrel/knotrel/issues/412) (automatic
-failover, 1.10.0). Nothing in this ADR is implemented. Open questions at
-the end, Q1 to Q7.
+failover, 1.10.0). Nothing in this ADR is implemented.
 
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0039](0039-replication-acknowledgement-levels.md) (RPO and RTO),
@@ -66,7 +77,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      - the epoch is not e;
      - X is not a live replica;
      - X is not in `in_sync`, unless the body has `"accept_data_loss": true`
-       (Q1).
+       (decision 8).
    - **With `accept_data_loss`.** The node may be any replica with applied
      state. The answer reports its synced position, and the audit log
      records the request. At level `leader` every promotion is of this kind,
@@ -120,16 +131,17 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
        `in_sync` times 200 ms.
      - **One winner.** etcd lets only one transaction succeed. The others
        see the new epoch and fetch from the winner.
-   - **Which graphs.** Only graphs at level `in_sync` fail over
-     automatically. Level `leader` needs a per-graph opt-in that accepts
-     data loss (Q2).
+   - **Which graphs.** Graphs at level `in_sync` fail over automatically,
+     and only to a member of the in-sync set, which loses nothing. A graph
+     at level `leader` fails over automatically only with the per-graph
+     consent of decision 8.
    - **What never triggers a promotion:**
      - a candidate past its own lease deadline, or one that cannot reach
        etcd;
      - a graph that has a migration record in `cutover`;
      - a graceful release that is part of a switchover;
      - a graph whose deletion is marked in the catalog.
-   - **Failure detection is the lease, nothing else** (Q5). The lease
+   - **Failure detection is the lease, nothing else.** The lease
      decides only that the old leader can no longer produce a valid commit.
      Commit safety comes from the in-sync membership recorded in etcd before
      every acknowledgement (ADR 0038 decision 6). No timeout alone ever
@@ -143,8 +155,10 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      holds: the old leader's local deadline depends only on its own
      renewals (ADR 0026 decision 4), so it stops serving anyway. The
      result is a denial of failover. Only a root `etcdctl lease revoke`
-     ends it, and the runbook for #413 must say so. The 1.10.0 design of
-     #412 revisits this (Q7).
+     ends it, and the runbook for #413 must say so.
+     [ADR 0043](0043-leader-liveness-key-for-fencing.md) proposes a design
+     that removes this dependency. It is to be evaluated with #409 and
+     #412 before any approval of its implementation.
 6. **Under the #409 layout (depends on ADR 0037).** In ADR 0037's
    sketch, a node's record for a graph at epoch k counts only when the
    previous owner's record hands the graph to it, or when it is the creation
@@ -157,11 +171,23 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    - for a manual promotion, an operator record
      `/knotrel/admin/promotions/<graph>` names X and e.
 
-   Automatic promotion needs no operator record: the in-sync listing,
-   written by the old leader while it was the owner, plus the expired
-   claim, authorize it. A compromised node can still list an accomplice
-   in `in_sync` for a graph it owns, which it can disrupt anyway. It
-   cannot take a graph it never owned and was never listed for.
+   **How automatic failover is authorized, compared with a manual
+   promotion:**
+
+   | | Automatic failover (1.10.0) | Manual promotion (1.9.0) |
+   | --- | --- | --- |
+   | Who decided that X may take over | the previous owner, in advance: it listed X in `in_sync`, in its own record, while it owned the graph | the operator, at the time: the record `/knotrel/admin/promotions/<graph>`, written with operator etcd credentials |
+   | What shows the old owner can no longer commit | its claim is gone: released, or expired by etcd's clock | the same |
+   | Candidates outside the in-sync set | only if the previous owner's record carries the graph's automatic-loss consent (decision 8), set by a record update the owner applied | only if the operator record carries `accept_data_loss` |
+   | Who writes the new owner's record | X, under its own name | X, under its own name |
+   | What a compromised node can do | as the owner, list an accomplice, or set the consent, for graphs it owns, which it can already disrupt | nothing without the operator's credentials |
+
+   In both cases, readers check the justification from records written by
+   others: the previous owner's record, and for a manual promotion the
+   operator's. Nothing X writes about itself makes it the owner. Automatic
+   failover adds no new authority: it uses authority that the previous
+   owner granted while it owned the graph, and that ADR 0037 already
+   trusts for handovers.
 7. **Fencing the old leader, and the three outcomes of a revocation.**
    The maintainer required revoking ownership, stopping service and full
    exclusion to be kept apart, without time guarantees that tests have not
@@ -193,7 +219,25 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    - **When it returns,** it rejoins as a replica (ADR 0041 decision 7). It
      never resumes as a leader, because the catalog names another owner at
      a higher epoch (ADR 0026 decision 5).
-8. **Owner loss and adoption.**
+8. **Consent for every promotion that may lose data.** A promotion may lose
+   acknowledged writes when the candidate is outside the in-sync set, or
+   when the graph's level is `leader`. Such a promotion always has
+   explicit consent, given either way:
+   - **beforehand:** a per-graph opt-in for automatic failover with
+     possible loss (`replication.failover: "automatic_lossy"`). It is set
+     only by a record update that names it, and it is never a default;
+   - **at the time:** `"accept_data_loss": true` in a manual promotion
+     request, and under #409 in the operator record.
+
+   **Audit.** Every such promotion emits an audit event that records:
+   - the consent used;
+   - the candidate's synced position;
+   - the old leader's last known commit position, if any;
+   - the epochs;
+   - the bound of ADR 0039 decision 6.
+
+   Without consent, no node and no operator request can perform it.
+9. **Owner loss and adoption.**
    - **ADR 0031 still applies** to graphs without replication, and to a
      replicated graph when no replica can be promoted.
    - **Adopting a replicated graph.** The operator may adopt the lost
@@ -302,98 +346,22 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
   fetches.
 - #409 for the layout in which decision 6 applies.
 
-## Open questions for the maintainer
+## Decided and moved questions
 
-Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+Decided by the maintainer on 2026-12-17. The alternatives and their
+consequences are in the history of
+[#415](https://github.com/knotrel/knotrel/pull/415).
 
-- **Q1. Manual promotion with data loss.**
-  - **Alternatives:**
-    - (a) allowed with an explicit `accept_data_loss`, an audit event and the gap reported;
-    - (b) never: only in-sync replicas.
-  - **Recommendation:** (a). Level `leader` graphs, and graphs whose in-sync set shrank, can be recovered without an adoption.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no effect | the promoted state may lack acknowledged writes, explicitly and reported | recovery without the lost node's disk | the reported gap, accepted by the operator |
-    | (b) | no effect | only states with every acknowledged write | such graphs need an adoption or a restore | adoption loses nothing if the disk survives; a restore loses what came after the backup |
-
-- **Q2. Automatic failover at level `leader`.**
-  - **Alternatives:**
-    - (a) only with a per-graph opt-in;
-    - (b) never;
-    - (c) by default.
-  - **Recommendation:** (a). Choosing availability over loss must be explicit.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no effect | lost writes and their idempotency keys disappear, by choice | automatic where chosen | the lag at failover, accepted |
-    | (b) | no effect | nothing lost silently | asynchronous graphs always need an operator | none until the operator decides |
-    | (c) | no effect | silent loss | automatic everywhere | silent loss up to the lag bound |
-
-- **Q3. Graceful shutdown of a node that leads replicated graphs.**
-  - **Alternatives:**
-    - (a) switch each graph over to an in-sync replica first, within `KNOTREL_SHUTDOWN_TIMEOUT_MS`;
-    - (b) release the claims and let the replicas be promoted;
-    - (c) release and wait for the node to return, as in 1.8.
-  - **Recommendation:** (a). Rolling restarts happen without an outage.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | a longer shutdown; one switchover write stop per graph | safe | a short write stop | 0 |
-    | (b) | no switchover cost | safe | a brief outage and a promotion on every restart | 0 at `in_sync`; the lag at `leader` |
-    | (c) | none | safe | an outage for every restart | 0 |
-
-- **Q4. The in-sync set right after a promotion.**
-  - **Alternatives:**
-    - (a) the new leader alone; others rejoin after one matching fetch;
-    - (b) keep every in-sync member.
-  - **Recommendation:** (a). A member with a divergent suffix must never count towards a commit.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | with `min_in_sync` = 2, writes resume after one replication round | commits count only members proven to match | a short write pause after promotion | none |
-    | (b) | writes resume at once | a member with a divergent suffix could be counted | no pause | acknowledged writes could be lost at a later promotion |
-
-- **Q5. Failure detection.**
-  - **Alternatives:**
-    - (a) the node lease only;
-    - (b) a shorter per-graph lease;
-    - (c) a separate health probe.
-  - **Recommendation:** (a). No second failure detector: the lease already fences the old leader.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no extra etcd traffic | promotion only after the old lease ended | RTO of about one lease time-to-live, to be measured | none at `in_sync` |
-    | (b) | etcd traffic per graph (rejected in ADR 0026) | same fencing | a shorter RTO per graph | none at `in_sync` |
-    | (c) | probe traffic | a probe can fire while the old leader is alive, so fencing still decides | faster, with false positives | a false promotion at `leader` loses writes |
-
-- **Q6. Who authorizes a manual promotion under #409.**
-  - **Alternatives:**
-    - (a) an operator record under `/knotrel/admin/`, as ADR 0037 requires for adoption (the maintainer chose A for Q11 of #414, which covers adoption and manual promotion);
-    - (b) the node acts on the HTTP request alone.
-  - **Recommendation:** (a). It follows the maintainer's decision on #414 Q11. It is kept here only for confirmation.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no effect | no effect | manual promotion needs the operator's etcd credentials, or a tool that holds them | a compromised node cannot promote itself |
-    | (b) | no effect | no effect | easier operation | a compromised replica could promote itself with `accept_data_loss` |
-
-- **Q7. Lease keep-alives that block automatic failover.**
-  - **Alternatives:**
-    - (a) accept the risk in 1.10.0: document it, alert when a leader serves no fetch while its lease stays alive, and publish a runbook with a root `etcdctl lease revoke`;
-    - (b) under #409, also require a liveness key that only the leader writes, and base the leader's local deadline on its last successful write of that key;
-    - (c) a per-graph lease.
-  - **Recommendation:** (a). (b) changes the fencing rule of ADR 0026 decision 4, which needs its own proof, so it should be designed with #412 and #409. (c) has the same weakness.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no effect | no effect: safety holds | a compromised node or a stolen certificate can hold a graph unavailable until a root lease revoke | none |
-    | (b) | one etcd write per node per renewal | a changed fencing rule to prove | failover no longer depends on keep-alives | none, if proven |
-    | (c) | more etcd traffic | no effect | the same weakness | none |
+- **Q1. Manual promotion with data loss: (a).** Allowed with
+  `accept_data_loss` and an audit event (decision 8).
+- **Q2. Automatic failover at level `leader`: (a).** Only with a
+  per-graph opt-in (decision 8).
+- **Q3. Graceful shutdown: (a).** Switch over first.
+- **Q4. The in-sync set after a promotion: (a).** The new leader alone.
+- **Q5. Failure detection: (a).** The node lease only. ADR 0043 proposes a
+  liveness key that would change what the lease decides.
+- **Q6. Manual promotion under #409: (a).** An operator record, as #414
+  Q11 decided.
+- **Q7. Lease keep-alives: moved.** The maintainer prefers to design
+  option B with #409 and #412. It is proposed as
+  [ADR 0043](0043-leader-liveness-key-for-fencing.md), not approved.

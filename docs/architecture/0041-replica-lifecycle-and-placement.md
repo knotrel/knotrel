@@ -1,9 +1,14 @@
 # ADR 0041: replica lifecycle, placement and memory cost
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
+Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
+the general direction and chose option A for all questions, with at most
+two replicas besides the leader. The maintainer also asked for a matrix of
+memory and tolerated failures per copy count and level (decision 10), and
+for every proposed timeout and limit to be marked as an initial value to
+check in qualification. The ADR stays Proposed until final approval.
 Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162). Nothing in this ADR
-is implemented. Open questions at the end, Q1 to Q6.
+is implemented.
 
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0039](0039-replication-acknowledgement-levels.md) (levels),
@@ -35,7 +40,8 @@ leader.
 
 1. **Enabling replication.**
    - **The setting.** A durable graph's record gains a `replication`
-     setting: `replicas` (R, from 0 to 2 in 1.9.0, Q1), `ack` and
+     setting: `replicas` (R, the number of replicas besides the leader,
+     from 0 to 2), `ack` and
      `min_in_sync` ([ADR 0039](0039-replication-acknowledgement-levels.md)).
      It can be set at creation or by a record update (`PATCH`), and the
      leader applies it.
@@ -90,7 +96,7 @@ leader.
    when its synced position reaches the commit position, under the graph's
    write lock (ADR 0038 decision 6).
    - Until then it is a candidate only for a promotion that accepts data
-     loss ([ADR 0042](0042-promotion-and-fencing.md) decision 2).
+     loss ([ADR 0042](0042-promotion-and-fencing.md) decision 8).
    - Until then it does not count towards `min_in_sync`.
 5. **Hot replicas, counted under the budgets.**
    - **Hot by default.** A replica keeps its applied state in memory, so a
@@ -118,16 +124,15 @@ leader.
      its leader.
 6. **Lag and backpressure.**
    - **Level `in_sync`.** A member that has not acknowledged the leader's
-     durable position within `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS`
-     (proposed default 5 s, below the 10 s lease time-to-live, Q6) is
-     removed from `in_sync` (ADR 0038 decision 6). Writes then continue,
-     or stop under ADR 0039 decision 4.
-   - **Level `leader`.** The leader bounds the lag of its most advanced
-     replica by records, by bytes, and by the time since its last
-     acknowledgement, with three settings. Past any bound, the leader
-     refuses new writes with 503 `replication_lagging` and `Retry-After`.
-     They are refused before admission, so nothing is applied. This bounds
-     the RPO of ADR 0039 decision 5 (Q5).
+     durable position within `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS` is
+     removed from `in_sync` (ADR 0038 decision 6 and INV-5). The initial
+     value is 5 s, below the 10 s lease time-to-live, to be checked in
+     qualification. Writes then continue, or stop under ADR 0039
+     decision 4.
+   - **Level `leader`.** The lag limits, how they are measured, what
+     happens when one is reached, and the case where every replica is
+     unavailable are specified in
+     [ADR 0039](0039-replication-acknowledgement-levels.md) decision 6.
    - **Retention.** The leader keeps every segment that a member of
      `replicas` has not synced, up to
      `KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES`. Past that limit,
@@ -166,6 +171,33 @@ leader.
      The number of in-sync copies therefore never drops during a drain.
    - **Draining a leader's node** switches the leader over
      ([ADR 0042](0042-promotion-and-fencing.md) decision 4).
+10. **Memory, durability and availability by copy count and level.** G is
+    the graph's accounted bytes (ADR 0020), plus the fixed per-graph
+    amount, on each node that holds a copy. RSS is higher and is measured
+    in #190. "Node losses" means losses of whole nodes, with their disks.
+
+    | Copies | Level | Accounted memory, all nodes | Node losses with no acknowledged write lost | Node losses with writes still accepted |
+    | --- | --- | --- | --- | --- |
+    | 1 (no replica) | — | 1 × G | 0. A crash that keeps the disk loses nothing, but the graph waits for its node or an adoption | 0 |
+    | 2 (R = 1) | `in_sync`, `min_in_sync` = 2 | 2 × G | 1 | 0: any loss drops below `min_in_sync`. After a promotion, writes return once a new replica has joined |
+    | 2 (R = 1) | `leader` | 2 × G | 0 guaranteed. Losing the replica loses nothing; losing the leader loses up to the bound of ADR 0039 decision 6, with consent | 0 lasting: after the replica's loss, writes continue until a lag limit, then stop |
+    | 3 (R = 2) | `in_sync`, `min_in_sync` = 2 | 3 × G | 1 guaranteed; 2 while all three copies are in sync | 1: after the lag timeout removes the lost replica, or after a promotion |
+    | 3 (R = 2) | `leader` | 3 × G | 0 guaranteed, as for 2 copies | 1, while the remaining replica keeps within the lag limits. A leader loss needs a promotion with consent |
+
+    - **Disk.** Each copy stores the checkpoint and its retained log. The
+      leader may retain up to `KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES`
+      more for a lagging replica.
+    - **Network.** The leader sends (copies − 1) times the log volume.
+    - **Write capacity.** Replication never raises one graph's write
+      capacity, and it does not split a large graph.
+11. **Initial values.** Every default this ADR and ADR 0039 propose is an
+    initial value, to be checked in the qualification of #190 before it is
+    documented as a recommendation:
+    - `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS` (5 s);
+    - the lag limits of ADR 0039 decision 6;
+    - `KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES`;
+    - `KNOTREL_CLUSTER_MAX_REPLICAS`;
+    - the stagger of ADR 0042 decision 5.
 
 ## Interactions
 
@@ -253,86 +285,17 @@ deterministic tests:
   node's own registration, writable only by that node.
 - ADRs 0033 and 0034 (#414): peer authentication for bootstrap and fetch.
 
-## Open questions for the maintainer
+## Decided questions
 
-Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+Decided by the maintainer on 2026-12-17, all option (a). The alternatives
+and their consequences are in the history of
+[#415](https://github.com/knotrel/knotrel/pull/415).
 
-- **Q1. Maximum replicas per graph in 1.9.0.**
-  - **Alternatives:**
-    - (a) 2, so three copies;
-    - (b) 1;
-    - (c) unbounded.
-  - **Recommendation:** (a). With `min_in_sync` = 2, writes survive the loss of one copy.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | up to three times the RAM and two streams per graph | no difference | writes continue through one loss | survives two losses |
-    | (b) | twice the RAM | no difference | at `in_sync` with `min_in_sync` = 2, one loss stops writes | survives one loss |
-    | (c) | unbounded RAM and leader CPU | no difference | more cells to qualify, for little gain | survives more losses |
-
-- **Q2. Failure domains (zones).**
-  - **Alternatives:**
-    - (a) preferred by default, required by a setting;
-    - (b) always required when zones are set;
-    - (c) no zones in 1.9.0.
-  - **Recommendation:** (a). Placement succeeds in small clusters and can be made strict.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | cross-zone round trips in `in_sync` commits when zones are far apart | no difference | placement succeeds wherever a node has room | correlated loss only when the preferred placement failed |
-    | (b) | same as (a), always | no difference | replication is refused when there are fewer zones than copies | lowest correlated-loss risk |
-    | (c) | no cross-zone cost | no difference | a zone failure can take every copy | correlated loss of every copy |
-
-- **Q3. Hot or warm replicas.**
-  - **Alternatives:**
-    - (a) hot, with eviction of `bounded` replicas under memory pressure;
-    - (b) warm only: log on disk, state built at promotion;
-    - (c) a per-graph choice.
-  - **Recommendation:** (a). A short RTO is the reason replication exists.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | RAM ×(1 + R) for resident graphs, plus CPU to apply records | no difference | RTO in seconds; an evicted replica needs a load first | no difference |
-    | (b) | little RAM | no difference | RTO is a full replay: minutes for large graphs | no difference |
-    | (c) | one more setting | no difference | both, chosen per graph | no difference |
-
-- **Q4. How replicas count against limits.**
-  - **Alternatives:**
-    - (a) memory budgets as for any graph, plus a separate `KNOTREL_CLUSTER_MAX_REPLICAS` outside the graph counts;
-    - (b) count replicas in `KNOTREL_MAX_GRAPHS` and the tenant counts.
-  - **Recommendation:** (a). Replication never reduces how many graphs a tenant may create, and memory stays bounded.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no difference | no difference | creations are unaffected by replication | no difference |
-    | (b) | no difference | no difference | enabling replication can refuse creations | no difference |
-
-- **Q5. Backpressure at level `leader`.**
-  - **Alternatives:**
-    - (a) refuse writes past the lag bounds;
-    - (b) let the lag grow and only alert.
-  - **Recommendation:** (a). The RPO stays bounded.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | writes are refused (503, retryable) while replicas stall | no difference | writes stop while every replica is past the bounds | bounded by the lag limits |
-    | (b) | never refuses | no difference | writes never stop | unbounded |
-
-- **Q6. Default lag timeout at `in_sync`.**
-  - **Alternatives:**
-    - (a) 5 s;
-    - (b) 30 s, as Kafka's default;
-    - (c) 1 s.
-  - **Recommendation:** (a). It is below the lease time-to-live and limits write stalls, without flapping on a busy network.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | a stalled member holds writes for about 5 s plus an etcd transaction | no difference: commits always wait for the recorded set | short stalls | no direct effect |
-    | (b) | stalls up to 30 s | no difference | long write stalls | no direct effect |
-    | (c) | short stalls | no difference | membership flaps, and writes stop more often below `min_in_sync` | more time near the minimum number of copies |
+- **Q1. Replicas per graph:** at most two besides the leader.
+- **Q2. Zones:** preferred by default, required by a setting.
+- **Q3. Replicas:** hot, with eviction of `bounded` replicas.
+- **Q4. Limits:** memory budgets plus a separate
+  `KNOTREL_CLUSTER_MAX_REPLICAS`.
+- **Q5. Level `leader`:** writes refused past the lag limits (ADR 0039
+  decision 6).
+- **Q6. Lag timeout:** 5 s, as an initial value.

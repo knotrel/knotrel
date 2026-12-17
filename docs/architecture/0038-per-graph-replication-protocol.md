@@ -1,14 +1,21 @@
 # ADR 0038: per-graph replication by log shipping, with membership in etcd
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
-Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
-[#162](https://github.com/knotrel/knotrel/issues/162) (1.9.0) and
-[#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0). Scope
-approved by the maintainer on 2026-12-17 (milestone 1.8.0: design only).
-Nothing in this ADR is implemented. The open questions are listed at the
-end, as Q1 to Q5.
+Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
+the general direction and chose option A for Q1 to Q5, and asked for the
+formal invariants added below. The ADR stays Proposed until final
+approval. Issue: [#403](https://github.com/knotrel/knotrel/issues/403),
+design for [#162](https://github.com/knotrel/knotrel/issues/162) (1.9.0)
+and [#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0).
+Nothing in this ADR is implemented.
 
-This is the first of five ADRs on replication, one decision each:
+Roadmap set by the maintainer:
+
+- **1.8.0:** security and control-plane isolation (ADRs 0033 to 0037; #409
+  likely);
+- **1.9.0:** replication of durable graphs, with manual promotion;
+- **1.10.0:** automatic failover and replica reads.
+
+This is the first of seven ADRs on replication, one decision each:
 
 - **0038, this ADR:** the protocol;
 - [ADR 0039](0039-replication-acknowledgement-levels.md): acknowledgement
@@ -16,7 +23,11 @@ This is the first of five ADRs on replication, one decision each:
 - [ADR 0040](0040-read-consistency-from-replicas.md): read consistency;
 - [ADR 0041](0041-replica-lifecycle-and-placement.md): replica lifecycle
   and placement;
-- [ADR 0042](0042-promotion-and-fencing.md): promotion and fencing.
+- [ADR 0042](0042-promotion-and-fencing.md): promotion and fencing;
+- [ADR 0043](0043-leader-liveness-key-for-fencing.md): a leader-written
+  liveness key for fencing (proposed design only, with #409 and #412);
+- [ADR 0044](0044-verifiable-freshness-of-replica-reads.md): verifiable
+  freshness of replica reads.
 
 Related: [ADR 0019](0019-durable-writes.md) (log and checkpoints),
 [ADR 0024](0024-whole-graph-distribution.md) (scope),
@@ -264,6 +275,139 @@ Facts this ADR builds on:
     of each transaction's revision, are the cross-check. With #409, every
     transition is also a key under its author's name.
 
+## Invariants
+
+These are the properties that the implementation must keep and that the
+history checker tests (Verification). They are stated for one replicated
+graph g.
+
+**Notation.**
+
+| Symbol | Meaning | Where it lives |
+| --- | --- | --- |
+| E | the catalog epoch of g | etcd: catalog entry (1.5 layout) or the owner's record `n/<owner>/graphs/<g>` (#409) |
+| claim(n, e) | node n's ownership claim at epoch e, bound to n's lease | etcd: `claims/<g>` or `n/<n>/claims/<g>` |
+| RS^r | the replica-set record at etcd revision r: `replicas`, `in_sync` (written I^r), `ack`, `min_in_sync`, `epoch` | etcd: `replicas/<g>` or a field of the owner's record |
+| L_n | node n's log: records with a position and an epoch tag | n's data directory |
+| S_n, A_n | n's synced position and applied position | n, reported to the leader on each fetch |
+| K_e | the commit position of epoch e, known to the leader ℓ_e | ℓ_e's memory, sent in every fetch answer |
+| D_n | n's local lease deadline (ADR 0026 decision 4) | n's monotonic clock |
+| ack(w, p) | the client received success for write w, committed at position p | the client's history |
+
+`min_in_sync` counts the leader: with `min_in_sync` = 2, a commit needs the
+leader and at least one replica
+([ADR 0039](0039-replication-acknowledgement-levels.md) decision 1).
+
+**INV-1. Commit.** The leader ℓ of epoch e makes position p committed, and
+then visible and acknowledged, only when all of these hold at the moment
+of the decision:
+
+- *Ownership:* claim(ℓ, e) exists in ℓ's last successful renewal, E = e,
+  and now < D_ℓ. The deadline is checked again before each answer.
+- *At `in_sync`:* let r be the newest revision of RS that ℓ has confirmed
+  in epoch e (INV-5). Then |I^r| ≥ `min_in_sync`, and every member m of
+  W = I^r ∪ pending additions (INV-5) has reported, in a fetch at epoch e,
+  S_m ≥ p, with its record at p carrying the same epoch tag as ℓ's.
+- *At `leader`:* S_ℓ ≥ p, and the write was admitted under the lag limits
+  of [ADR 0039](0039-replication-acknowledgement-levels.md) decision 6.
+
+Postconditions: K_e := p, and K_e only grows within epoch e. The leader
+sends K_e in every fetch answer. A replica applies records only up to the
+K_e it has learned, so A_n ≤ K_e.
+
+**INV-2. Preservation of acknowledged writes.** At level `in_sync`: if
+ack(w, p) happened in epoch e, then for every epoch e' ≥ e, the leader of
+e' holds w at position p with its original epoch tag, and no node ever
+serves a state at a position ≥ p without w. At level `leader`: an
+acknowledged write can be lost only through a promotion with consent
+([ADR 0042](0042-promotion-and-fencing.md) decision 8). The lost writes
+are exactly those with positions in (S_X, p_max], where X is the promoted
+replica and p_max the old leader's last acknowledged position. Their
+number is bounded by ADR 0039 decision 6. INV-2 follows from INV-1, INV-3
+and INV-5.
+
+**INV-3. Promotion.** Node X becomes the leader of epoch e + 1 only by one
+etcd transaction T_p with these preconditions:
+
+1. E = e;
+2. no claim exists for g (the old leader released it, or etcd expired its
+   lease);
+3. RS is at the revision r compared in T_p, and X ∈ I^r. Alternatively,
+   the promotion has the consent of [ADR 0042](0042-promotion-and-fencing.md)
+   decision 8, and X ∈ `replicas`^r;
+4. no migration of g is in `cutover`;
+5. X recorded epoch e + 1 in its data directory before T_p;
+6. under #409, the justification of ADR 0042 decision 6.
+
+Postconditions: E = e + 1, the owner is X, claim(X, e + 1) exists,
+I = {X}, and `replicas` holds the old set without X, plus the old leader.
+
+Serving condition: at `in_sync`, X acknowledges nothing until
+|I| ≥ `min_in_sync` in epoch e + 1, and K_{e+1} ≥ S_X, which re-commits
+every record X holds.
+
+Why T_p is safe:
+
+- *No two leaders.* ℓ_e serves only while now < D_ℓ. D_ℓ ends before etcd
+  expires ℓ_e's lease, by the drift margin (ADR 0026, ADR 0029 condition
+  5). T_p needs that lease gone.
+- *Completeness.* Once claim(ℓ_e, e) is gone, ℓ_e can no longer write RS,
+  so I^r is the final in-sync set of epoch e. By INV-1 and INV-5, every
+  record committed in epoch e was synced on a superset of I^r, so X holds
+  it. Earlier epochs follow by induction: ℓ_e started epoch e from a log
+  that held every earlier commit.
+
+**INV-4. Truncation of divergent logs.** A replica m truncates only on a
+`diverged(p)` answer from the leader ℓ of its current epoch e', and only
+when all of these hold:
+
+1. m has learned e' and refuses every older epoch;
+2. ℓ's log holds a record at p with epoch tag t, and no record after p
+   with tag t;
+3. m's record at p also has tag t, and m's next record has tag t' ≠ the
+   tag of ℓ's next record;
+4. K_m ≤ p, where K_m is the highest commit position m has learned.
+
+Postconditions: L_m ends at p. The truncated records are in the quarantine
+file, never applied and never replayed, and an audit event records the
+range. A_m is unchanged, because A_m ≤ K_m ≤ p.
+
+If condition 4 fails, m stops and keeps its files: an invariant was
+broken. Why a truncated record was never committed: a record committed in
+epoch t is on every member of the in-sync set at its commit. By INV-3,
+that includes ℓ, at the same position and with tag t. That contradicts
+condition 3.
+
+**INV-5. Concurrent changes of the in-sync set.** Only ℓ_e writes RS during
+epoch e. Each write is a transaction that compares RS's revision, E = e
+and the existence of claim(ℓ_e, e).
+
+- *Shrink:* removing m (I^r → I^{r+1}). ℓ stops waiting for m only after
+  the transaction is confirmed. If its outcome is unknown, ℓ keeps waiting
+  for m until it reads RS again.
+- *Expand:* adding m. ℓ holds g's write lock from the check S_m ≥ K_e
+  (with matching epoch tags) until the transaction's outcome is known. No
+  commit is decided in between. From the moment ℓ sends the transaction,
+  ℓ waits for m, a pending addition, whatever the outcome, until it reads
+  RS again.
+- *Hence:* the set W that a commit waits for is always a superset of
+  I^r', for the newest revision r' that etcd might hold.
+- *Shrink or expand racing a promotion:* T_p requires that no claim
+  exists, and every RS write requires claim(ℓ_e, e). etcd orders the two
+  transactions, so either the RS write lands first and T_p compares its
+  revision, or T_p lands first and the RS write fails.
+- *Racing a commit:* a commit decided on W before a shrink is confirmed
+  waited for the removed member too.
+- *Expand racing a commit:* excluded by the write lock.
+
+**INV-6. Epochs.**
+
+- Every message carries its epoch. A node refuses messages from an epoch
+  older than one it has learned.
+- E only grows.
+- Each record's epoch tag is the epoch of the leader that appended it.
+- A leader never appends below K_e, and never rewrites its own log.
+
 ## Interactions
 
 - **Migration (ADR 0028).** Moving the leader of a replicated graph is a
@@ -348,6 +492,14 @@ shared by ADRs 0038 to 0042.
   - clock rates at the edge of the drift margin.
 - **Unit level.** Decision 7's truncation is also tested on its own, against
   logs built with every combination of epoch histories.
+- **Invariants.** The checker tests INV-1 to INV-6 on every history.
+  - Audit events carry each etcd revision of RS and of the catalog, so the
+    checker reconstructs RS^r and E.
+  - Fetch traces give S_n, K_e and the epoch tags.
+  - Client histories give ack(w, p).
+  - INV-5 has dedicated schedules: a shrink, an expand and a promotion
+    interleaved with commits at every step, with the transaction outcome
+    lost.
 - **Audit.** Every transition listed in decision 11 emits its event once,
   with the transaction's revision. A transition whose transaction fails
   emits a refusal, never a success.
@@ -421,70 +573,15 @@ The latency, lag, failover and memory cells are in ADRs 0039, 0041 and
   decision 6. Replicas write no key and hold no claim, so ADR 0037 needs no
   replica namespace.
 
-## Open questions for the maintainer
+## Decided questions
 
-Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+Decided by the maintainer on 2026-12-17. The alternatives and their
+consequences are in the history of
+[#415](https://github.com/knotrel/knotrel/pull/415).
 
-- **Q1. Replication protocol.**
-  - **Alternatives:**
-    - (a) log shipping of the per-graph WAL, with the leader and the in-sync set in etcd (PacificA / Kafka);
-    - (b) an embedded Raft library per graph (openraft, raft-rs);
-    - (c) chain replication with an external master.
-  - **Recommendation:** (a). f + 1 in-memory copies survive f losses, against 2f + 1 for Raft. Leadership stays in one authority, etcd's claims and epochs, instead of two to reconcile. It reuses the WAL and the migration copy. Both designs it follows are established and published.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | one network round trip and one remote fsync per commit at `in_sync`, amortized by group commit; leader CPU per replica | linearizable on the leader; membership and leadership decided only by etcd transactions | writes continue after a slow member is removed from the in-sync set, which needs one etcd transaction; nothing changes leader without etcd | 0 at `in_sync` while one in-sync copy survives |
-    | (b) | a commit waits for the fastest majority, not the slowest member; per-graph heartbeats and elections, multiplied by thousands of graphs; three copies in RAM to survive one loss | linearizable, but Raft's elections and etcd's epochs are two authorities that must agree | the data path survives a minority loss without etcd, but the catalog and routing still need etcd | 0 with 2f + 1 copies |
-    | (c) | write latency grows with the chain's length | strong; reads from the tail | any slow node stalls every write until the master reconfigures the chain | 0 while one copy survives |
-
-- **Q2. Where the epoch is recorded.**
-  - **Alternatives:**
-    - (a) in every log record (a new segment format version);
-    - (b) an epoch-marker record at each new epoch;
-    - (c) a side file of epoch boundaries next to the log.
-  - **Recommendation:** (a). It gives the log matching property record by record. It changes no cursor that clients see, and it stays crash-consistent because it is part of the record itself.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | about 8 bytes per record | exact divergence detection | needs the opt-in format upgrade before replication is enabled | none |
-    | (b) | one extra record per epoch | advances `state_version` without a change to the graph, which breaks its contract | same upgrade | none |
-    | (c) | an extra file sync at each change of epoch | the file and the log can disagree after a crash | same upgrade | a stale side file can truncate the wrong suffix, including committed records |
-
-- **Q3. Internal TLS for replicated graphs.**
-  - **Alternatives:**
-    - (a) require `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`, which ADR 0034 ties to `KNOTREL_CLUSTER_ETCD_AUTH=password`;
-    - (b) also allow `off`, under conditions 2 and 3 of ADR 0029, with a per-graph token as in migrations.
-  - **Recommendation:** (a). The stream carries the full graph continuously. mTLS binds each peer to its live registration. The maintainer accepted ADR 0034 with `mutual`.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | TLS 1.3 encryption of the stream (AES-GCM or ChaCha20); session resumption | no effect | replication needs the PKI and etcd authentication first; an expired certificate drops a replica from the in-sync set | none added |
-    | (b) | no TLS cost in Knotrel; the mesh pays it instead | no effect | fewer prerequisites | a spoofed leader on an unprotected network could feed false records to a replica that is later promoted |
-
-- **Q4. `source_managed` graphs.**
-  - **Alternatives:**
-    - (a) out of scope: the source is their replica;
-    - (b) replicate `external/snapshot` graphs by shipping snapshots and the feeder's deliveries.
-  - **Recommendation:** (a). The source is already authoritative. Replicating these graphs would need a second replication path and fencing of feeder sessions across nodes.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no effect | unchanged | after an owner loss the graph is unavailable until it is rebuilt from its source; the rebuild time grows with its size | none: the source is authoritative |
-    | (b) | snapshot shipping plus a second delivery stream | feeder sessions must be fenced across nodes, a new protocol to verify | fast takeover | none: the source is authoritative |
-
-- **Q5. Checker tooling.**
-  - **Alternatives:**
-    - (a) a history checker in Rust, run on a deterministic simulation and a small real-process suite;
-    - (b) Jepsen with Elle (Clojure, on the JVM) against real processes.
-  - **Recommendation:** (a). It reproduces a failure from its seed, needs no JVM in CI, and runs fast enough for every PR. Histories can be exported in Elle's format later, as a cross-check.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | fast CI runs | verification power depends on a checker we write: a bug in it can hide a bug in the code, which the Elle export mitigates | no runtime effect | no runtime effect |
-    | (b) | slow runs in real time | a mature checker | no runtime effect | no runtime effect |
+- **Q1. Protocol: (a).** Log shipping of the per-graph WAL, with the
+  leader and the in-sync set in etcd.
+- **Q2. Epoch: (a).** An epoch tag in every record.
+- **Q3. Internal TLS: (a).** `mutual` is required for replicated graphs.
+- **Q4. `source_managed` graphs: (a).** Out of scope.
+- **Q5. Checker: (a).** A Rust checker, with the deterministic simulation.
