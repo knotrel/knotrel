@@ -1,6 +1,7 @@
 //! Watches over etcd's streamed `/v3/watch` answers.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -11,6 +12,7 @@ use crate::ids::{LeaseId, Revision};
 use crate::model::{Change, Versioned, WatchEvent, WatchScope};
 use crate::plane::{BoxFuture, ControlPlaneResult, Watcher};
 
+use super::auth::{Authenticator, FENCED};
 use super::codec::{self, Key, Layout};
 use super::transport::{Failure, status_failure};
 use super::{Kv, gateway_error, int, kv, uint};
@@ -33,18 +35,31 @@ pub(super) fn prefix(layout: &Layout, scope: &WatchScope) -> String {
 pub(super) struct EtcdWatcher {
     body: Incoming,
     decoder: Decoder,
+    /// The connection's authentication: a watch delivers nothing while
+    /// the node is fenced, since anyone may write to an etcd whose
+    /// authentication was turned off.
+    auth: Arc<Authenticator>,
 }
 
 impl EtcdWatcher {
-    pub(super) fn new(body: Incoming, layout: Layout, scope: WatchScope) -> Self {
+    pub(super) fn new(
+        body: Incoming,
+        layout: Layout,
+        scope: WatchScope,
+        auth: Arc<Authenticator>,
+    ) -> Self {
         Self {
             body,
             decoder: Decoder::new(layout, scope),
+            auth,
         }
     }
 
     async fn next_event(&mut self) -> ControlPlaneResult<WatchEvent> {
         loop {
+            if self.auth.fenced() {
+                return Err(ControlPlaneError::Unavailable(FENCED.to_owned()));
+            }
             if let Some(event) = self.decoder.next()? {
                 return Ok(event);
             }

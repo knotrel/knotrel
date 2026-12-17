@@ -55,6 +55,7 @@ macro_rules! scripted {
 scripted! {
     current_revision() -> kc::Revision;
     cluster_id() -> kc::EtcdClusterId;
+    probe_auth() -> kc::AuthProbe;
     grant_lease(ttl: LeaseTtl) -> kc::LeaseGrant;
     keep_alive(lease: LeaseId) -> LeaseTtl;
     revoke_lease(lease: LeaseId) -> ();

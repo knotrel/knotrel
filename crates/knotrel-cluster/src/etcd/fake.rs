@@ -71,6 +71,20 @@ pub(super) async fn serve(handler: impl Fn(&str, &str) -> Reply + Send + Sync + 
 pub(super) async fn serve_gauged(
     handler: impl Fn(&str, &str) -> Reply + Send + Sync + 'static,
 ) -> (String, Arc<Gauge>) {
+    serve_inner(move |path, body, _| handler(path, body)).await
+}
+
+/// [`serve`], with the request's `Authorization` header passed to
+/// `handler(path, body, token)`.
+pub(super) async fn serve_with_token(
+    handler: impl Fn(&str, &str, Option<&str>) -> Reply + Send + Sync + 'static,
+) -> String {
+    serve_inner(handler).await.0
+}
+
+async fn serve_inner(
+    handler: impl Fn(&str, &str, Option<&str>) -> Reply + Send + Sync + 'static,
+) -> (String, Arc<Gauge>) {
     let chain = CertificateDer::pem_file_iter(fixture("server.pem"))
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
@@ -103,8 +117,8 @@ pub(super) async fn serve_gauged(
                 };
                 gauge.opened();
                 let _closed = Closed(&gauge);
-                while let Some((path, body)) = read_request(&mut tls).await {
-                    let (bytes, close) = match handler(&path, &body) {
+                while let Some((path, body, token)) = read_request(&mut tls).await {
+                    let (bytes, close) = match handler(&path, &body, token.as_deref()) {
                         Reply::Json(status, body) => (answer(status, &body), false),
                         Reply::JsonThenClose(status, body) => (answer(status, &body), true),
                         Reply::Close => return,
@@ -159,14 +173,18 @@ fn answer(status: u16, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Reads one request: its path and body, or `None` at the end.
-async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> Option<(String, String)> {
+/// A request: its path, body and `Authorization` header.
+type Request = (String, String, Option<String>);
+
+/// Reads one request, or `None` at the end.
+async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> Option<Request> {
     let mut data = Vec::new();
     let mut buffer = [0_u8; 4096];
     loop {
         if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
             let head_end = end + 4;
-            let head = String::from_utf8_lossy(&data[..head_end]).to_lowercase();
+            let original = String::from_utf8_lossy(&data[..head_end]).into_owned();
+            let head = original.to_lowercase();
             let length: usize = head
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length:"))
@@ -175,7 +193,12 @@ async fn read_request(stream: &mut (impl AsyncReadExt + Unpin)) -> Option<(Strin
             if data.len() >= head_end + length {
                 let path = head.split_whitespace().nth(1)?.to_owned();
                 let body = String::from_utf8_lossy(&data[head_end..head_end + length]);
-                return Some((path, body.into_owned()));
+                let token = original.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim().to_owned())
+                });
+                return Some((path, body.into_owned(), token));
             }
         }
         let read = stream

@@ -105,6 +105,7 @@ impl ControlPlane for Scripted {
     scripted! {
         current_revision() -> Revision;
         cluster_id() -> EtcdClusterId;
+        probe_auth() -> knotrel_cluster::AuthProbe;
         grant_lease(ttl: LeaseTtl) -> LeaseGrant;
         keep_alive(lease: LeaseId) -> LeaseTtl;
         revoke_lease(lease: LeaseId) -> ();

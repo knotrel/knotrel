@@ -132,6 +132,7 @@
 //! # Ok::<(), ControlPlaneError>(())
 //! ```
 
+mod auth;
 mod error;
 mod etcd;
 mod ids;
@@ -145,6 +146,7 @@ mod token;
 #[cfg(test)]
 mod tests;
 
+pub use auth::{AuthProbe, EtcdAuth, EtcdAuthMode};
 pub use error::{Conflict, ControlPlaneError};
 pub use etcd::{EtcdConfig, EtcdControlPlane};
 pub use ids::{

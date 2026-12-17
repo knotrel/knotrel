@@ -331,23 +331,40 @@ impl Transport {
         idle.push(connection);
     }
 
-    fn request(path: &str, host: &str, body: Vec<u8>) -> hyper::Request<Full<Bytes>> {
-        hyper::Request::post(path)
+    /// A gateway request. `token` is the etcd authentication token, sent
+    /// in the `Authorization` header as etcd's gateway expects it (the bare
+    /// token, no scheme).
+    fn request(
+        path: &str,
+        host: &str,
+        body: Vec<u8>,
+        token: Option<&str>,
+    ) -> Result<hyper::Request<Full<Bytes>>, Failure> {
+        let mut request = hyper::Request::post(path)
             .header(hyper::header::HOST, host)
-            .header(hyper::header::CONTENT_TYPE, "application/json")
+            .header(hyper::header::CONTENT_TYPE, "application/json");
+        if let Some(token) = token {
+            let value = hyper::header::HeaderValue::from_str(token).map_err(|_| {
+                Failure::NotSent("etcd issued a token that is not a valid header value".into())
+            })?;
+            request = request.header(hyper::header::AUTHORIZATION, value);
+        }
+        Ok(request
             .body(Full::new(Bytes::from(body)))
-            .expect("a gateway request is always well formed")
+            .expect("a gateway request is always well formed"))
     }
 
-    /// Posts a JSON body to `path` on a connection of `lane` and returns
-    /// the JSON answer. Waits for a free connection at most the request
-    /// timeout, and nothing is sent if none frees up; the request itself
-    /// then has the request timeout too.
+    /// Posts a JSON body to `path` on a connection of `lane`, with the
+    /// authentication `token` if any, and returns the JSON answer. Waits for
+    /// a free connection at most the request timeout, and nothing is sent
+    /// if none frees up; the request itself then has the request timeout
+    /// too.
     pub(crate) async fn post(
         &self,
         lane: Lane,
         path: &str,
         body: Vec<u8>,
+        token: Option<&str>,
     ) -> Result<serde_json::Value, Failure> {
         let pool = self.pool(lane);
         let Ok(Ok(_permit)) = tokio::time::timeout(self.timeout, pool.permits.acquire()).await
@@ -357,7 +374,7 @@ impl Transport {
                 self.timeout.as_millis()
             )));
         };
-        match tokio::time::timeout(self.timeout, self.post_inner(pool, path, body)).await {
+        match tokio::time::timeout(self.timeout, self.post_inner(pool, path, body, token)).await {
             Ok(result) => result,
             Err(_) => Err(Failure::Sent(format!(
                 "no answer from etcd within {} ms",
@@ -371,10 +388,12 @@ impl Transport {
         pool: &Pool,
         path: &str,
         body: Vec<u8>,
+        token: Option<&str>,
     ) -> Result<serde_json::Value, Failure> {
         let (mut sender, host) = self.sender(pool).await?;
+        let request = Self::request(path, &host, body, token)?;
         let response = sender
-            .send_request(Self::request(path, &host, body))
+            .send_request(request)
             .await
             .map_err(|error| Failure::Sent(error.to_string()))?;
         let status = response.status();
@@ -394,14 +413,21 @@ impl Transport {
         }
     }
 
-    /// Posts a JSON body to `path` on a connection of its own and returns
-    /// the streamed answer, for watches. Only connecting and the response
-    /// head are bounded by the timeout.
-    pub(crate) async fn stream(&self, path: &str, body: Vec<u8>) -> Result<Incoming, Failure> {
+    /// Posts a JSON body to `path` on a connection of its own, with the
+    /// authentication `token` if any, and returns the streamed answer, for
+    /// watches. Only connecting and the response head are bounded by the
+    /// timeout.
+    pub(crate) async fn stream(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        token: Option<&str>,
+    ) -> Result<Incoming, Failure> {
         let open = async {
             let (mut sender, host) = self.connect().await?;
+            let request = Self::request(path, &host, body, token)?;
             let response = sender
-                .send_request(Self::request(path, &host, body))
+                .send_request(request)
                 .await
                 .map_err(|error| Failure::Sent(error.to_string()))?;
             let status = response.status();
@@ -618,14 +644,14 @@ mod tests {
         .await;
         let client = transport(vec![endpoint], Duration::from_secs(5));
         let value = client
-            .post(Lane::Catalog, "/ok", b"[1]".to_vec())
+            .post(Lane::Catalog, "/ok", b"[1]".to_vec(), None)
             .await
             .unwrap();
         assert_eq!(value["echo"], serde_json::json!([1]));
         // The connection went back to the pool and is reused.
         assert_eq!(
             client
-                .post(Lane::Catalog, "/ok", b"2".to_vec())
+                .post(Lane::Catalog, "/ok", b"2".to_vec(), None)
                 .await
                 .unwrap()["echo"],
             2
@@ -636,23 +662,23 @@ mod tests {
             message: message.into(),
         };
         let refused = client
-            .post(Lane::Catalog, "/refused", b"{}".to_vec())
+            .post(Lane::Catalog, "/refused", b"{}".to_vec(), None)
             .await
             .unwrap_err();
         assert_eq!(refused, status(9, "no"));
         let bare = client
-            .post(Lane::Catalog, "/bare", b"{}".to_vec())
+            .post(Lane::Catalog, "/bare", b"{}".to_vec(), None)
             .await
             .unwrap_err();
         assert_eq!(bare, status(0, "etcd answered HTTP 500"));
         let error = client
-            .post(Lane::Catalog, "/error", b"{}".to_vec())
+            .post(Lane::Catalog, "/error", b"{}".to_vec(), None)
             .await
             .unwrap_err();
         assert_eq!(error, status(14, "lost"));
         for path in ["/garbled", "/truncated", "/closed"] {
             let failure = client
-                .post(Lane::Catalog, path, b"{}".to_vec())
+                .post(Lane::Catalog, path, b"{}".to_vec(), None)
                 .await
                 .unwrap_err();
             assert!(matches!(failure, Failure::Sent(_)), "{path}: {failure:?}");
@@ -660,7 +686,7 @@ mod tests {
 
         let impatient = transport(client_endpoints(&client), Duration::from_millis(200));
         let failure = impatient
-            .post(Lane::Catalog, "/hang", b"{}".to_vec())
+            .post(Lane::Catalog, "/hang", b"{}".to_vec(), None)
             .await
             .unwrap_err();
         assert!(matches!(failure, Failure::Sent(detail) if detail.contains("within")));
@@ -685,7 +711,7 @@ mod tests {
                 .map(|_| {
                     let client = Arc::clone(&client);
                     tokio::spawn(
-                        async move { client.post(Lane::Catalog, "/a", b"{}".to_vec()).await },
+                        async move { client.post(Lane::Catalog, "/a", b"{}".to_vec(), None).await },
                     )
                 })
                 .collect();
@@ -716,7 +742,7 @@ mod tests {
                 let client = Arc::clone(&client);
                 tokio::spawn(async move {
                     client
-                        .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec())
+                        .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
                         .await
                 })
             })
@@ -724,7 +750,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(100)).await;
         // The keep-alive has connections of its own.
         client
-            .post(Lane::Lease, "/v3/lease/keepalive", b"{}".to_vec())
+            .post(Lane::Lease, "/v3/lease/keepalive", b"{}".to_vec(), None)
             .await
             .unwrap();
         // The catalog calls end without an answer; a call that never got a
@@ -754,7 +780,7 @@ mod tests {
             .await
             .unwrap();
         let failure = client
-            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .post(Lane::Catalog, "/a", b"{}".to_vec(), None)
             .await
             .unwrap_err();
         assert!(
@@ -764,12 +790,12 @@ mod tests {
         assert_eq!(client.opened(Lane::Catalog), 0);
         // The lease lane is not affected, and a freed connection is used.
         client
-            .post(Lane::Lease, "/a", b"{}".to_vec())
+            .post(Lane::Lease, "/a", b"{}".to_vec(), None)
             .await
             .unwrap();
         drop(busy);
         client
-            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .post(Lane::Catalog, "/a", b"{}".to_vec(), None)
             .await
             .unwrap();
     }
@@ -779,13 +805,13 @@ mod tests {
         let endpoint = serve(|_, _| Reply::JsonThenClose(200, "{}".into())).await;
         let client = transport(vec![endpoint], Duration::from_secs(5));
         client
-            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .post(Lane::Catalog, "/a", b"{}".to_vec(), None)
             .await
             .unwrap();
         // Let the client see the server close the pooled connection.
         tokio::time::sleep(Duration::from_millis(200)).await;
         client
-            .post(Lane::Catalog, "/b", b"{}".to_vec())
+            .post(Lane::Catalog, "/b", b"{}".to_vec(), None)
             .await
             .unwrap();
     }
@@ -807,7 +833,7 @@ mod tests {
         let endpoint = serve(|_, _| Reply::Json(200, "{}".into())).await;
         let client = transport(vec![plain.clone(), endpoint], Duration::from_secs(5));
         client
-            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .post(Lane::Catalog, "/a", b"{}".to_vec(), None)
             .await
             .unwrap();
         // Port 1 refuses connections.
@@ -816,7 +842,7 @@ mod tests {
             Duration::from_secs(5),
         );
         let failure = alone
-            .post(Lane::Catalog, "/a", b"{}".to_vec())
+            .post(Lane::Catalog, "/a", b"{}".to_vec(), None)
             .await
             .unwrap_err();
         assert!(matches!(failure, Failure::NotSent(_)), "{failure:?}");
@@ -831,14 +857,14 @@ mod tests {
         })
         .await;
         let client = transport(vec![endpoint], Duration::from_millis(300));
-        let refused = client.stream("/refused", b"{}".to_vec()).await.unwrap_err();
+        let refused = client.stream("/refused", b"{}".to_vec(), None).await.unwrap_err();
         assert!(
             matches!(refused, Failure::Status { code: 3, .. }),
             "{refused:?}"
         );
-        let closed = client.stream("/closed", b"{}".to_vec()).await.unwrap_err();
+        let closed = client.stream("/closed", b"{}".to_vec(), None).await.unwrap_err();
         assert!(matches!(closed, Failure::Sent(_)), "{closed:?}");
-        let hung = client.stream("/hang", b"{}".to_vec()).await.unwrap_err();
+        let hung = client.stream("/hang", b"{}".to_vec(), None).await.unwrap_err();
         assert!(matches!(hung, Failure::Sent(_)), "{hung:?}");
     }
 }
