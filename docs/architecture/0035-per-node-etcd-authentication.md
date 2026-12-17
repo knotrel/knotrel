@@ -183,8 +183,14 @@ digests are on #414.
      - etcd authentication refused;
      - unexpected disable detected, rollback record seen;
      - a peer refused on the internal listener (ADR 0034).
-   - **Fields:** node, graph, epoch, the etcd revision of the transaction,
-     outcome and reason. The revision lets an operator compare an event
+   - **Fields:**
+     - `event`, a snake_case name such as `claim`, `move_commit` or
+       `replica_add`;
+     - node, graph, epoch, the etcd revision of the transaction;
+     - `outcome`: `applied`, `refused` or `lost`;
+     - `reason`.
+
+     Replication adds its own fields where needed (ADR 0042). The revision lets an operator compare an event
      with etcd's history until compaction.
    - **Limits, stated in the guide:**
      - The events record what an honest node does. A compromised node can
