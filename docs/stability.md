@@ -279,6 +279,7 @@ because the class is Experimental.
 | `DestinationMove`, `SourceMove`, `MigrationObserver`, `CutoverBound`, `WriteGate`, `DestinationStatus`, `SourceStatus`, `Observed`, `TakeOver`, `ClaimTicket` | Experimental | Coordinator of a planned migration with the bounded write cutover of [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md): each party's next transaction, and the answer its node gives for the graph during the move |
 | `MemoryControlPlane`, `MemoryClient`, `ManualClock`, `Fault` | Experimental | Deterministic in-memory implementation with a controllable clock and fault injection, for tests |
 | `EtcdControlPlane`, `EtcdConfig` | Experimental | Implementation on an etcd v3 cluster over TLS with a client certificate per node; the key layout under the prefix is internal and may change |
+| `EtcdObserver`, `EtcdRpc`, `EtcdOutcome` | Experimental | Observation of each request the etcd client sends: its gateway call and outcome, closed sets for metric labels, and its duration (new in 1.8) |
 
 ## Rust: `knotrel-client`
 

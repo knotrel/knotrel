@@ -152,6 +152,106 @@ or a feeder lost its lease. `out_of_order_sequence` or
 `event_failed`: the source emits events that violate graph rules or limits.
 The integration contract's retry table gives the expected feeder reaction.
 
+## Cluster mode
+
+**New in 1.8, experimental.** Rules:
+[`examples/observability/prometheus-alerts-cluster.yml`](../examples/observability/prometheus-alerts-cluster.yml).
+Load them next to the rules above, which apply to every node of a cluster
+too. They use the cluster metrics of
+[contract section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18),
+which exist only with `KNOTREL_CLUSTER=true`, so these rules never fire on
+a single-node server. Every series describes one node: an alert names the
+node through your scrape target labels.
+
+The thresholds fit the default node lease of 10 seconds, renewed every
+3 seconds, and the 5 second etcd request timeout. A node that cannot renew
+its lease for about 9 seconds stops serving its graphs, and another node
+may claim them about 10 seconds after its last renewal
+([cluster deployment](cluster-deployment.md)).
+
+| Alert | Severity | Condition |
+| --- | --- | --- |
+| `KnotrelClusterLeaseInvalid` | critical | the node holds no valid lease for 1 min |
+| `KnotrelClusterLeaseLost` | warning | the node's lease expired in the last 15 min |
+| `KnotrelClusterLeaseRenewalFailing` | warning | 3 or more failed renewals in 5 min |
+| `KnotrelClusterLeaseRenewalSlow` | warning | 99th percentile of successful renewals above 1 s for 10 min |
+| `KnotrelClusterEtcdErrors` | warning | over 5% of the node's etcd requests fail for 10 min |
+| `KnotrelClusterEtcdSlow` | warning | 99th percentile of the node's etcd requests (watches excluded) above 500 ms for 10 min |
+| `KnotrelClusterClaimErrors` | warning | a claim failed because etcd was unreachable or did not answer, in the last 10 min |
+
+### KnotrelClusterLeaseInvalid
+
+The node has no valid lease: it answers 503 `graph_owner_unavailable` for
+the created graphs it owns (its default graph keeps serving), and they stay
+unavailable until it joins again or another node takes them over. Expected for a few seconds while a node
+starts or after a loss; the alert waits a minute. Check the node's logs for
+`lease renewal failed` and `not joining the cluster`, then its connectivity
+to etcd and the etcd members' health. A node that cannot join because its
+data directory belongs to another etcd cluster logs `not joining the
+cluster` with the reason. After a graceful shutdown the node has left the
+cluster and reports `0` until it stops.
+
+### KnotrelClusterLeaseLost
+
+The node found its lease expired and dropped every claim; it joined again
+with a new lease and claimed its graphs again, unless another node took
+them over in the meantime. Logs: `node lease expired; claims dropped`. The
+usual causes are a network partition from etcd, an overloaded etcd, or a
+process paused longer than the lease (long garbage collection in a sidecar,
+a frozen virtual machine, CPU throttling). Look at
+`KnotrelClusterLeaseRenewalFailing` and `KnotrelClusterEtcdSlow` around the
+same time. Requests to the affected graphs were answered 503 while the
+lease was invalid; clients retry them.
+
+### KnotrelClusterLeaseRenewalFailing
+
+Renewals keep failing: two in a row can be absorbed, but the lease expires
+if they fail for about 9 seconds. Logs: `lease renewal failed` with the
+error. `knotrel_cluster_etcd_requests_total{rpc="lease_keepalive"}` by
+`outcome` says why: `not_sent` means no etcd endpoint accepts a connection
+(network, DNS, certificates, etcd down), `no_answer` that etcd is too slow
+or partitioned, `error` that etcd refused the request. Fix the path to
+etcd before the lease expires.
+
+### KnotrelClusterLeaseRenewalSlow
+
+Renewals succeed but slowly. A renewal is a single small etcd request, so a
+slow one means etcd or the network is slow: check the etcd members' disk
+latency (etcd needs fast `fsync`), their leader changes and the network.
+The lease deadline is counted from when the renewal was sent, so slow
+renewals do not lose the lease by themselves, but they leave less room
+before a missed renewal does.
+
+### KnotrelClusterEtcdErrors
+
+More than 5% of the node's requests to etcd fail. Break
+`knotrel_cluster_etcd_requests_total` down by `rpc` and `outcome`:
+`not_sent` points to connectivity or to every connection staying busy
+(a very slow etcd), `no_answer` to timeouts, `error` to refusals that etcd
+explains in the node's logs, such as "permission denied" (check the node's
+certificate and etcd's access rules) or "request timed out" (an overloaded
+etcd). A burst of `error` on `lease_keepalive` right after a loss is
+expected: the old lease is gone.
+
+### KnotrelClusterEtcdSlow
+
+The node's etcd requests are slow. Watches are excluded: one stays open for
+as long as it lasts. Break `knotrel_cluster_etcd_request_duration_seconds`
+down by `rpc`: slow `txn` requests point to etcd's disk or to contention on
+the catalog, slow `lease_keepalive` requests to etcd's leader or to the
+network. Creations, moves and claims slow down with them, and a request
+that reaches the 5 second timeout fails.
+
+### KnotrelClusterClaimErrors
+
+A claim failed because etcd was unreachable or did not answer. A claim
+with an unknown outcome is resolved by the next attempt, which accepts
+either epoch. Until a claim succeeds, the graph is unavailable on this
+node: right after joining, its graphs come back one by one as their claims
+succeed. Refused claims (`outcome="conflict"`) are not alerted: they are
+part of moves and takeovers. Check etcd as for
+`KnotrelClusterEtcdErrors`.
+
 ## Not alerted
 
 - **Feeder inactivity.** `knotrel_feeder_last_applied_age_seconds` grows when
@@ -174,3 +274,9 @@ numerator paired with its own capacity) and checks that
 `KnotrelRequestsRejectedBusy` keeps `lane` and the target labels (`sum without (reason)`); the per-lane tests
 evaluate it while lanes fill. The file is not validated with `promtool` in CI; validate
 it with `promtool check rules` before loading it.
+
+`cluster/node_tests/metrics.rs`
+(`cluster_alert_rules_reference_only_exported_series`) checks the cluster
+rules file the same way against the exposition of a cluster node: every
+metric name and every exact label value it uses exists. It is not
+validated with `promtool` in CI either.

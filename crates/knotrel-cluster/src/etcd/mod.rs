@@ -3,6 +3,7 @@
 mod codec;
 #[cfg(test)]
 mod fake;
+mod observer;
 mod transport;
 mod watch;
 
@@ -27,6 +28,8 @@ use crate::model::{
 use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
 use crate::token::TransferToken;
+
+pub use observer::{EtcdObserver, EtcdOutcome, EtcdRpc};
 
 use codec::{Key, Layout, base64_decode, base64_encode, prefix_end};
 use transport::{Failure, Lane, Transport};
@@ -166,6 +169,15 @@ impl EtcdControlPlane {
             transport,
             layout: Layout::new(&config.prefix),
         })
+    }
+
+    /// Tells `observer` of every request this client sends to etcd: which
+    /// gateway call, how it ended and how long it took. A server uses it for
+    /// its etcd metrics.
+    #[must_use]
+    pub fn with_observer(mut self, observer: std::sync::Arc<dyn EtcdObserver>) -> Self {
+        self.transport.set_observer(observer);
+        self
     }
 
     // ----- Gateway calls ------------------------------------------------------
