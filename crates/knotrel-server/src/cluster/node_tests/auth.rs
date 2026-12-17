@@ -379,6 +379,11 @@ async fn a_node_fenced_before_it_joined_does_not_join() {
     // Authentication off and no lease: fenced, with nothing to abandon.
     assert_eq!(node.cluster().probe_auth().await, Some(AuthProbe::Disabled));
     assert!(node.cluster().auth_fenced());
+    // `/ready` answers `unavailable`, and so does `/ready/cluster`.
+    assert_eq!(ready(&node).await, StatusCode::SERVICE_UNAVAILABLE);
+    let (status, _, body) = send(&node, "GET", "/ready/cluster", &[], None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["status"], "unavailable", "{body}");
     let error = node.cluster().join().await.unwrap_err();
     assert!(
         error.to_string().contains("authentication is off"),

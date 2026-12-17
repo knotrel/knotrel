@@ -106,6 +106,7 @@ pub(crate) mod audit;
 pub(crate) mod copies;
 pub(crate) mod owners;
 pub(crate) mod placement;
+pub(crate) mod readiness;
 
 /// The lease time-to-live and renewal pacing of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +493,9 @@ struct Inner {
     owners: Arc<owners::OwnerCache>,
     /// Etcd authentication, as the probe found it.
     auth: Mutex<AuthState>,
+    /// What the background tasks report for `GET /ready/cluster`
+    /// ([`readiness`]).
+    readiness: readiness::Signals,
 }
 
 /// Why [`pin_etcd_cluster`] refused the etcd cluster.
@@ -653,6 +657,7 @@ impl ClusterNode {
                 persistence,
                 owners: Arc::default(),
                 auth: Mutex::default(),
+                readiness: readiness::Signals::default(),
             }),
         }
     }
@@ -892,12 +897,29 @@ impl ClusterNode {
             ));
         }
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
-        if held {
-            self.renew().await?;
-            self.advertise().await
+        let outcome = if held {
+            match self.renew().await {
+                Ok(()) => self.advertise().await,
+                Err(error) => Err(error),
+            }
         } else {
             self.join().await
-        }
+        };
+        self.inner.readiness.lease_step(&outcome);
+        outcome
+    }
+
+    /// Why this node does not serve its graphs now, in reporting order;
+    /// empty when it does ([`readiness`]). Lock-free of the control plane.
+    pub(crate) fn readiness_causes(&self) -> Vec<readiness::Cause> {
+        let stuck = self.inner.gates.stuck(self.now());
+        self.inner.readiness.causes(self.has_valid_lease(), stuck)
+    }
+
+    /// Records that the recovery after the start has nothing left: its
+    /// moves are resolved and its graphs claimed again or set aside.
+    pub(crate) fn claims_settled(&self) {
+        self.inner.readiness.claimed();
     }
 
     /// The runtime fencing of this node: its claims and lease, on its
@@ -3294,6 +3316,7 @@ mod node_tests {
     mod contract;
     mod owners;
     mod placement;
+    mod readiness;
     mod tenant_scope;
 
     /// The deletion task's inputs for `node`.
