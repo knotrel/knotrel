@@ -986,6 +986,7 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::E
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdConfig
 experimental knotrel_cluster::EtcdControlPlane
 experimental knotrel_cluster::EtcdControlPlane::connect
+experimental knotrel_cluster::EtcdControlPlane::with_observer
 experimental impl core::fmt::Debug for knotrel_cluster::EtcdControlPlane
 internal     impl !core::marker::Freeze for knotrel_cluster::EtcdControlPlane
 experimental impl core::marker::Send for knotrel_cluster::EtcdControlPlane
@@ -995,6 +996,58 @@ internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdControlPlan
 experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdControlPlane
 experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
 experimental impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
+experimental knotrel_cluster::EtcdObserver
+experimental knotrel_cluster::EtcdObserver::request
+experimental knotrel_cluster::EtcdOutcome
+experimental knotrel_cluster::EtcdOutcome::ALL
+experimental knotrel_cluster::EtcdOutcome::Error
+experimental knotrel_cluster::EtcdOutcome::NoAnswer
+experimental knotrel_cluster::EtcdOutcome::NotSent
+experimental knotrel_cluster::EtcdOutcome::Success
+experimental knotrel_cluster::EtcdOutcome::as_str
+experimental impl core::clone::Clone for knotrel_cluster::EtcdOutcome
+internal     impl core::clone::TrivialClone for knotrel_cluster::EtcdOutcome
+experimental impl core::cmp::Eq for knotrel_cluster::EtcdOutcome
+experimental impl core::cmp::PartialEq for knotrel_cluster::EtcdOutcome
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdOutcome
+experimental impl core::hash::Hash for knotrel_cluster::EtcdOutcome
+experimental impl core::marker::Copy for knotrel_cluster::EtcdOutcome
+internal     impl core::marker::Freeze for knotrel_cluster::EtcdOutcome
+experimental impl core::marker::Send for knotrel_cluster::EtcdOutcome
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdOutcome
+experimental impl core::marker::Sync for knotrel_cluster::EtcdOutcome
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdOutcome
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdOutcome
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdOutcome
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdOutcome
+experimental knotrel_cluster::EtcdRpc
+experimental knotrel_cluster::EtcdRpc::ALL
+experimental knotrel_cluster::EtcdRpc::Authenticate
+experimental knotrel_cluster::EtcdRpc::LeaseGrant
+experimental knotrel_cluster::EtcdRpc::LeaseKeepAlive
+experimental knotrel_cluster::EtcdRpc::LeaseRevoke
+experimental knotrel_cluster::EtcdRpc::LeaseTimeToLive
+experimental knotrel_cluster::EtcdRpc::Other
+experimental knotrel_cluster::EtcdRpc::Range
+experimental knotrel_cluster::EtcdRpc::Txn
+experimental knotrel_cluster::EtcdRpc::Watch
+experimental knotrel_cluster::EtcdRpc::as_str
+experimental knotrel_cluster::EtcdRpc::of_path
+experimental impl core::clone::Clone for knotrel_cluster::EtcdRpc
+internal     impl core::clone::TrivialClone for knotrel_cluster::EtcdRpc
+experimental impl core::cmp::Eq for knotrel_cluster::EtcdRpc
+experimental impl core::cmp::PartialEq for knotrel_cluster::EtcdRpc
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdRpc
+experimental impl core::hash::Hash for knotrel_cluster::EtcdRpc
+experimental impl core::marker::Copy for knotrel_cluster::EtcdRpc
+internal     impl core::marker::Freeze for knotrel_cluster::EtcdRpc
+experimental impl core::marker::Send for knotrel_cluster::EtcdRpc
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdRpc
+experimental impl core::marker::Sync for knotrel_cluster::EtcdRpc
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdRpc
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdRpc
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdRpc
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdRpc
 experimental knotrel_cluster::Fault
 experimental knotrel_cluster::Fault::LostAnswer
 experimental knotrel_cluster::Fault::Unavailable

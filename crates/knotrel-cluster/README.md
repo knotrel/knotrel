@@ -53,6 +53,9 @@ live in one external authority, an etcd v3 cluster
   Buffers compiler. When etcd requires client certificates, its server
   certificate must allow client authentication too, because the gateway
   uses it to call etcd itself.
+  `EtcdControlPlane::with_observer` reports each request it sends to an
+  `EtcdObserver`: the gateway call (`EtcdRpc`), how it ended
+  (`EtcdOutcome`) and how long it took, for metrics.
 - `DestinationMove`, `SourceMove` and `MigrationObserver`: the coordinator
   of a planned move. The destination opens the move, commits once its copy
   reaches the source's final position, and claims the next epoch only after
