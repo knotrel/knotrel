@@ -5,7 +5,7 @@ Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) (manual promotion,
 1.9.0) and [#412](https://github.com/knotrel/knotrel/issues/412) (automatic
 failover, 1.10.0). Nothing in this ADR is implemented. Open questions at
-the end, Q1 to Q6.
+the end, Q1 to Q7.
 
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0039](0039-replication-acknowledgement-levels.md) (RPO and RTO),
@@ -128,6 +128,17 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      Commit safety comes from the in-sync membership recorded in etcd before
      every acknowledgement (ADR 0038 decision 6). No timeout alone ever
      decides it.
+   - **A kept-alive lease blocks failover, but not safety.** etcd does not
+     authorize lease keep-alives: they succeed with any token, an expired
+     one, or none (checked on etcd 3.5.21 and 3.6.5, evidence on #414).
+     Any holder of an accepted client certificate, such as a compromised
+     node, can therefore keep a failed leader's lease alive. Its claim
+     then never disappears, and automatic promotion never starts. Safety
+     holds: the old leader's local deadline depends only on its own
+     renewals (ADR 0026 decision 4), so it stops serving anyway. The
+     result is a denial of failover. Only a root `etcdctl lease revoke`
+     ends it, and the runbook for #413 must say so. The 1.10.0 design of
+     #412 revisits this (Q7).
 6. **Under the #409 layout (depends on ADR 0037).** In ADR 0037's
    sketch, a node's record for a graph at epoch k counts only when the
    previous owner's record hands the graph to it, or when it is the creation
@@ -254,7 +265,9 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 - Rolling restarts of nodes that lead replicated graphs become switchovers,
   so those graphs see a short write stop instead of an outage.
 - The threat model gains promotion as a route to ownership (T8.4 extended).
-  With #409 it is limited by decision 6.
+  With #409 it is limited by decision 6. It also gains a denial of failover
+  through lease keep-alives by any holder of an accepted client
+  certificate (decision 5).
 
 ## Dependencies
 
@@ -329,3 +342,24 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
       tool that holds it.
     - (b): weaker isolation, since a compromised node could promote itself
       wherever it is a replica.
+- **Q7. Lease keep-alives that block automatic failover** (decision 5).
+  - **Alternatives:**
+    - (a) accept the risk in 1.10.0: document it, alert when a graph's
+      leader serves no fetch while its lease stays alive, and give a
+      runbook with a root `etcdctl lease revoke`;
+    - (b) under #409, also require a liveness key written only by the
+      leader, under its own namespace, and base the leader's local
+      deadline on its last successful write of that key, so the
+      condition no longer depends on etcd's unauthenticated keep-alive;
+    - (c) a per-graph lease, which has the same weakness.
+  - **Recommendation:** (a) for 1.10.0. Design (b) with #412 and #409,
+    since it changes the fencing rule of ADR 0026 decision 4 and needs its
+    own proof.
+  - **Operational consequences:**
+    - (a): a compromised node or a stolen certificate can hold a graph
+      unavailable until the operator revokes the lease with root
+      credentials.
+    - (b): failover no longer depends on keep-alives, at the cost of one
+      more etcd write per node per renewal, and a change to the fencing
+      rule.
+    - (c): more etcd traffic, with no gain.

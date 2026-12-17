@@ -179,12 +179,22 @@ Facts this ADR builds on:
 
    A fetch is one request on a kept-alive connection. Every request is
    checked, so removing a member or revoking a node does not depend on
-   the connection being closed.
+   the connection being closed. TLS does not check a certificate again on
+   an open connection, so after a certificate or CA reload both ends close
+   their kept-alive replication connections and reopen them within one
+   reload poll, as ADR 0033 decision 5 requires. ADR 0034 requires
+   `KNOTREL_CLUSTER_ETCD_AUTH=password` with `mutual`, so replication
+   inherits that requirement too.
 9. **etcd keys (depends on ADRs 0035 and 0037, #409).**
    - **1.5 layout** (in use until #409 lands). The record is
      `/knotrel/replicas/<graph>`, written only by the leader, inside the
      `knotrel-write` grant of ADR 0035. Replicas write no key
-     for replication.
+     for replication. **Open risk until #409 (ADR 0037):** `knotrel-write`
+     covers this key for every node, so a compromised node can add itself
+     to any graph's replica set. It then receives the graph's data stream
+     and becomes a promotion candidate. This is the same class of risk as
+     a self-chosen migration destination (ADR 0033 decision 7, threat
+     T8.17), and it closes with the same change.
    - **#409 layout.** The replica set is part of the owner's record
      `n/<owner>/graphs/<graph>`. A promotion is then a change of owner
      without the old owner's cooperation, so #409's rule on whose records
@@ -335,7 +345,9 @@ The latency, lag, failover and memory cells are in ADRs 0039, 0041 and
   stay Experimental.
 - The threat model gains the replication stream on boundary B8 and the
   replica-set record in asset A9. A compromised node listed in `replicas`
-  can read the whole graph, as an owner can.
+  can read the whole graph, as an owner can. On the 1.5 layout a
+  compromised node can list itself (decision 9). That stays an open
+  finding until #409.
 
 ## Dependencies
 
