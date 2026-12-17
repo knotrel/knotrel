@@ -4312,6 +4312,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn etcd_authentication_is_off_by_default_and_needs_a_readable_password_file() {
+        let (config, dir) = load_cluster("etcd-auth-default", &cluster_variables());
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(cluster.etcd_auth(), EtcdAuthMode::None);
+        assert_eq!(cluster.etcd_password_file(), None);
+        assert_eq!(
+            cluster.control_plane_link().unwrap().etcd_auth,
+            EtcdAuthMode::None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let password = data_dir_for("etcd-auth-password-file").with_extension("pw");
+        std::fs::write(&password, "secret\n").unwrap();
+        let empty = data_dir_for("etcd-auth-empty-file").with_extension("pw");
+        std::fs::write(&empty, "\n").unwrap();
+        let path = password.to_str().unwrap();
+        for mode in ["password", "transition"] {
+            let mut pairs = cluster_variables();
+            pairs.push(("KNOTREL_CLUSTER_ETCD_AUTH", mode));
+            pairs.push(("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", path));
+            let (config, dir) = load_cluster(&format!("etcd-auth-{mode}"), &pairs);
+            let cluster = config.unwrap().cluster().unwrap().clone();
+            assert_eq!(cluster.etcd_auth().as_str(), mode);
+            assert_eq!(EtcdAuthMode::parse(mode), Some(cluster.etcd_auth()));
+            assert_eq!(cluster.etcd_password_file(), Some(password.as_path()));
+            assert_eq!(
+                cluster.control_plane_link().unwrap().etcd_auth,
+                cluster.etcd_auth()
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        let refusals: [(&[(&str, &str)], &str); 6] = [
+            (
+                &[("KNOTREL_CLUSTER_ETCD_AUTH", "token")],
+                "KNOTREL_CLUSTER_ETCD_AUTH must be none, password or transition",
+            ),
+            (
+                &[("KNOTREL_CLUSTER_ETCD_AUTH", "password")],
+                "KNOTREL_CLUSTER_ETCD_AUTH=password needs KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+            ),
+            (
+                &[("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", path)],
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE requires KNOTREL_CLUSTER_ETCD_AUTH",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_ETCD_AUTH", "transition"),
+                    ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", ""),
+                ],
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE must be a nonempty file path",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
+                    ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", "/nonexistent/knotrel-pw"),
+                ],
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE: /nonexistent/knotrel-pw cannot be used",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
+                    ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", empty.to_str().unwrap()),
+                ],
+                "the file is empty",
+            ),
+        ];
+        for (extra, expected) in refusals {
+            let mut pairs = cluster_variables();
+            pairs.extend_from_slice(extra);
+            let (config, dir) = load_cluster("etcd-auth-refused", &pairs);
+            let message = config.unwrap_err().to_string();
+            assert!(message.contains(expected), "{message}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(EtcdAuthMode::parse("Password"), None);
+        assert_eq!(EtcdAuthMode::default().as_str(), "none");
+        for path in [password, empty] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn cluster_settings_are_refused_without_cluster_mode() {
         for (key, value) in cluster_variables()
             .into_iter()
@@ -4319,6 +4402,8 @@ pub(crate) mod tests {
                 ("KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS", "5000"),
                 ("KNOTREL_CLUSTER_TENANT_MAX_GRAPHS", "10"),
                 ("KNOTREL_CLUSTER_ANTI_AFFINITY", "tenant"),
+                ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
+                ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", "/etc/knotrel/etcd-password"),
             ])
             .filter(|(key, _)| key.starts_with("KNOTREL_CLUSTER_"))
         {
