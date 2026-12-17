@@ -1601,9 +1601,11 @@ async fn send_http_request_inner(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    let started = Instant::now();
     let mut stream = TcpStream::connect(address)
         .await
         .map_err(|e| format!("failed to connect to server at {address}: {e}"))?;
+    let connected = started.elapsed();
 
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n");
     for (k, v) in headers {
@@ -1616,26 +1618,38 @@ async fn send_http_request_inner(
     req.push_str("Connection: close\r\n\r\n");
     req.push_str(body);
 
-    // The local port tells which client connection failed (macOS assigns
-    // ephemeral ports sequentially, so it also dates the connection).
+    // The local port tells which client connection failed, and the timings tell a
+    // server-side timeout (such as the header read timeout) from an immediate close.
     let local = stream
         .local_addr()
         .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let failure = |error: &dyn std::fmt::Display, stage: &str, sent: Option<Duration>| {
+        let sent = sent.map_or_else(String::new, |d| format!(", sent at {:.1} ms", ms(d)));
+        format!(
+            "{error}: {method} {path} from {local} to {address} (connected at {:.1} ms{sent}, {stage} at {:.1} ms)",
+            ms(connected),
+            ms(started.elapsed())
+        )
+    };
 
     stream
         .write_all(req.as_bytes())
         .await
-        .map_err(|e| format!("{e}: sending {method} {path} from {local} to {address}"))?;
+        .map_err(|e| failure(&e, "send failed", None))?;
+    let sent = started.elapsed();
 
     let mut response_bytes = Vec::new();
     stream
         .read_to_end(&mut response_bytes)
         .await
-        .map_err(|e| format!("{e}: reading {method} {path} response from {address} on {local}"))?;
+        .map_err(|e| failure(&e, "read failed", Some(sent)))?;
 
     if response_bytes.is_empty() {
-        return Err(format!(
-            "connection closed without HTTP response: {method} {path} from {local} to {address}"
+        return Err(failure(
+            &"connection closed without HTTP response",
+            "closed",
+            Some(sent),
         )
         .into());
     }
