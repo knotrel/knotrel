@@ -247,6 +247,10 @@ struct CoordinatorState {
     cancelled: bool,
     /// Detailed phase of child process ownership.
     phase: ChildPhase,
+    /// State of the last owned child when the driver came to terminate it: still
+    /// running, or already exited with its status and stderr tail. A run error
+    /// then names whether the server had died instead of only the failed request.
+    last_termination: Option<String>,
 }
 
 /// Coordinated lifecycle manager ensuring cancellation cannot exit while an owned
@@ -260,6 +264,7 @@ static COORDINATOR: ChildLifecycleCoordinator = ChildLifecycleCoordinator {
     state: Mutex::new(CoordinatorState {
         cancelled: false,
         phase: ChildPhase::Idle,
+        last_termination: None,
     }),
     condvar: Condvar::new(),
 };
@@ -412,7 +417,7 @@ impl ChildLifecycleCoordinator {
         let mut state = self.state.lock().unwrap();
 
         // Extract active child, if any
-        let (mut child, _stderr_drain) = match std::mem::replace(&mut state.phase, ChildPhase::Idle)
+        let (mut child, stderr_drain) = match std::mem::replace(&mut state.phase, ChildPhase::Idle)
         {
             ChildPhase::Active {
                 child,
@@ -432,10 +437,35 @@ impl ChildLifecycleCoordinator {
         // Deterministic test hook: allows test to observe termination transition
         test_hooks::trigger_test_hook("KNOTREL_TEST_HOOK_TERMINATING", pid);
 
+        // Whether the child was still running or had already exited (which the driver
+        // did not cause) decides how a failed run is read, so keep it, with the
+        // child's last stderr lines, before both are discarded.
+        let status = match child.try_wait() {
+            Ok(Some(status)) => {
+                format!("had already exited with {status} before the driver stopped it")
+            }
+            Ok(None) => "was still running when the driver stopped it".to_string(),
+            Err(e) => format!("had a status that could not be queried ({e})"),
+        };
+
         let _ = child.kill();
         let _ = child.wait();
 
+        // The child has exited, so its stderr reaches EOF: give the drainer a brief,
+        // bounded window to read the trailing output.
+        std::thread::sleep(Duration::from_millis(15));
+        let diag = stderr_drain
+            .as_ref()
+            .map(StderrDrainHandle::get_lossy)
+            .unwrap_or_default();
+        let lines: Vec<&str> = diag.trim().lines().collect();
+        let tail = lines[lines.len().saturating_sub(40)..].join("\n");
+        let termination = Some(format!(
+            "owned server (PID {pid}) {status}. Last stderr lines:\n{tail}"
+        ));
+
         let mut state = self.state.lock().unwrap();
+        state.last_termination = termination;
         state.phase = ChildPhase::Idle;
         self.condvar.notify_all();
     }
@@ -472,6 +502,12 @@ impl ChildLifecycleCoordinator {
             ChildPhase::Spawning { pid: Some(pid) } => Some(*pid),
             _ => None,
         }
+    }
+
+    /// Takes the recorded state of the last owned child at termination, if any
+    /// (see [`CoordinatorState::last_termination`]).
+    fn take_last_termination(&self) -> Option<String> {
+        self.state.lock().unwrap().last_termination.take()
     }
 
     /// Returns whether cancellation has been received and accepted.
@@ -1535,6 +1571,11 @@ struct JsonBatchSummaryRecord {
 /// Finite deadline applied to all standalone HTTP requests, covering TCP connect, request transmission, and response read.
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The server's default header read timeout: a request whose headers arrive later is
+/// closed without a response.
+const DEFAULT_SERVER_HEADER_READ_TIMEOUT: Duration =
+    knotrel_server::ServerConfig::DEFAULT_HEADER_READ_TIMEOUT;
+
 /// Sends a direct HTTP request to a server over loopback TCP using sequential Connection: close, bounded by a finite deadline.
 async fn send_http_request(
     address: SocketAddr,
@@ -1565,9 +1606,11 @@ async fn send_http_request_inner(
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    let started = Instant::now();
     let mut stream = TcpStream::connect(address)
         .await
         .map_err(|e| format!("failed to connect to server at {address}: {e}"))?;
+    let connected = started.elapsed();
 
     let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n");
     for (k, v) in headers {
@@ -1580,14 +1623,49 @@ async fn send_http_request_inner(
     req.push_str("Connection: close\r\n\r\n");
     req.push_str(body);
 
-    stream.write_all(req.as_bytes()).await?;
+    // The local port tells which client connection failed, and the timings tell a
+    // server-side timeout (such as the header read timeout) from an immediate close.
+    let local = stream
+        .local_addr()
+        .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    let failure = |error: &dyn std::fmt::Display, stage: &str, sent: Option<Duration>| {
+        // A request that reaches the server later than its header read timeout is
+        // closed unanswered: name that cause when the timings show it.
+        let late = sent.unwrap_or(connected) >= DEFAULT_SERVER_HEADER_READ_TIMEOUT;
+        let hint = if late {
+            format!(
+                "; the request was sent later than the server's default {} s header read timeout, which closes such a connection without a response: the driver was stalled",
+                DEFAULT_SERVER_HEADER_READ_TIMEOUT.as_secs()
+            )
+        } else {
+            String::new()
+        };
+        let sent = sent.map_or_else(String::new, |d| format!(", sent at {:.1} ms", ms(d)));
+        format!(
+            "{error}: {method} {path} from {local} to {address} (connected at {:.1} ms{sent}, {stage} at {:.1} ms{hint})",
+            ms(connected),
+            ms(started.elapsed())
+        )
+    };
+
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| failure(&e, "send failed", None))?;
+    let sent = started.elapsed();
 
     let mut response_bytes = Vec::new();
-    stream.read_to_end(&mut response_bytes).await?;
+    stream
+        .read_to_end(&mut response_bytes)
+        .await
+        .map_err(|e| failure(&e, "read failed", Some(sent)))?;
 
     if response_bytes.is_empty() {
-        return Err(format!(
-            "connection closed without HTTP response: {method} {path} to {address}"
+        return Err(failure(
+            &"connection closed without HTTP response",
+            "closed",
+            Some(sent),
         )
         .into());
     }
@@ -3282,6 +3360,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(e) => {
                     eprintln!("\n❌ Standalone batch measurement run {r} failed: {e}");
+                    if let Some(note) = COORDINATOR.take_last_termination() {
+                        eprintln!("   Server: {note}");
+                    }
                     std::process::exit(1);
                 }
             }
