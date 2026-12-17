@@ -2031,3 +2031,35 @@ fn each_plane_is_another_etcd_cluster() {
         Err(ControlPlaneError::Unavailable(_))
     ));
 }
+
+#[test]
+fn simulated_authentication_refuses_what_etcd_would() {
+    let plane = MemoryControlPlane::new();
+    // A connection that does not authenticate, while authentication is on.
+    plane.set_auth_enabled(true);
+    let plain = plane.connect();
+    assert_eq!(
+        ready(plain.current_revision()).unwrap_err(),
+        ControlPlaneError::Unavailable("etcdserver: user name is empty".into())
+    );
+    // A password node that never saw authentication on finds it off at
+    // its first operation: fenced.
+    plane.set_auth_enabled(false);
+    let node = plane.connect_with_auth(&EtcdAuth::password("n1", "/unused"));
+    assert_eq!(
+        ready(node.current_revision()).unwrap_err(),
+        ControlPlaneError::Unavailable(FENCED.into())
+    );
+    // A probe without an answer proves nothing.
+    node.set_reachable(false);
+    assert!(matches!(
+        ready(node.probe_auth()),
+        Err(ControlPlaneError::Unavailable(_))
+    ));
+    node.set_reachable(true);
+    node.inject(Fault::Unavailable);
+    assert!(matches!(
+        ready(node.probe_auth()),
+        Err(ControlPlaneError::Unavailable(_))
+    ));
+}

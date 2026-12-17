@@ -453,6 +453,10 @@ mod tests {
         /// token.
         refusals: VecDeque<(u32, String)>,
         record: Option<String>,
+        /// Authentications answered "not enabled" while requests are
+        /// still refused without a token: etcd between a disable and the
+        /// next request.
+        authentication_off: bool,
         /// (path, token) of every request.
         log: Vec<(String, Option<String>)>,
     }
@@ -467,7 +471,7 @@ mod tests {
         let mut fake = lock(fake);
         fake.log.push((path.to_owned(), token.map(str::to_owned)));
         if path == "/v3/auth/authenticate" {
-            if !fake.enabled {
+            if !fake.enabled || fake.authentication_off {
                 return refusal(9, "etcdserver: authentication is not enabled");
             }
             let body: Json = serde_json::from_str(body).unwrap();
@@ -762,11 +766,19 @@ mod tests {
         cp.auth.token.lock().await.as_mut().unwrap().refresh_after = Duration::ZERO;
         cp.probe_auth().await.unwrap();
         assert_eq!(lock(&fake).issued.len(), 2);
-        // A refresh that finds authentication off is a disable.
+        // A refresh that fails keeps the token, which may still be valid.
         cp.auth.token.lock().await.as_mut().unwrap().refresh_after = Duration::ZERO;
-        lock(&fake).passwords.clear();
+        std::fs::remove_file(&file).unwrap();
         cp.probe_auth().await.unwrap();
         assert_eq!(lock(&fake).issued.len(), 2);
+        assert!(cp.auth.token.lock().await.is_some());
+        std::fs::write(&file, "secret").unwrap();
+        // A refresh that finds authentication off is a disable.
+        cp.auth.token.lock().await.as_mut().unwrap().refresh_after = Duration::ZERO;
+        lock(&fake).authentication_off = true;
+        let _ = cp.probe_auth().await;
+        assert_eq!(lock(&fake).issued.len(), 2);
+        assert!(cp.auth.fenced());
         let _ = std::fs::remove_file(file);
     }
 
@@ -791,11 +803,8 @@ mod tests {
 
     #[tokio::test]
     async fn probes_without_an_answer_prove_nothing() {
-        let endpoint = serve_with_token(|path, _, _| match path {
-            "/v3/kv/range" => refusal(14, "etcdserver: no leader"),
-            _ => Reply::Close,
-        })
-        .await;
+        // Only the tokenless read is sent: it gets no useful answer.
+        let endpoint = serve_with_token(|_, _, _| refusal(14, "etcdserver: no leader")).await;
         let file = password_file("unknown", "secret");
         let cp = client(&endpoint, EtcdAuth::password("n1", &file));
         assert!(cp.probe_auth().await.is_err());
@@ -803,6 +812,84 @@ mod tests {
         // Without authentication there is nothing to probe.
         let none = client(&endpoint, EtcdAuth::none());
         assert_eq!(none.probe_auth().await.unwrap(), AuthProbe::NotUsed);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn watches_retry_with_a_new_token_and_deliver_nothing_once_fenced() {
+        let (fake, endpoint) = fake(true, &["secret"]).await;
+        let file = password_file("watch", "secret");
+        let cp = client(&endpoint, EtcdAuth::password("n1", &file));
+        cp.current_revision().await.unwrap();
+        let first = lock(&fake).issued[0].clone();
+        lock(&fake).revoked.push(first);
+        let mut watch = cp
+            .watch(crate::WatchScope::Catalog, crate::Revision::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(
+            sent(&fake, "/v3/watch"),
+            [Some("token0.0".to_owned()), Some("token1.1".to_owned())]
+        );
+        // Authentication goes off: the probe fences the node, and the
+        // open watch delivers nothing more.
+        lock(&fake).enabled = false;
+        assert_eq!(cp.probe_auth().await.unwrap(), AuthProbe::Disabled);
+        assert_eq!(
+            watch.next().await.unwrap_err(),
+            ControlPlaneError::Unavailable(FENCED.to_owned())
+        );
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn a_tokenless_request_retries_only_when_authentication_is_on() {
+        let (_fake, endpoint) = fake(false, &["secret"]).await;
+        let file = password_file("tokenless", "secret");
+        let cp = client(&endpoint, EtcdAuth::transition("n1", &file, false));
+        let stale = Failure::Status {
+            code: 16,
+            message: "etcdserver: invalid auth token".into(),
+        };
+        assert!(!cp.auth.retries(&stale, None));
+        assert!(cp.auth.retries(&stale, Some("token")));
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn failed_authentications_are_reported() {
+        let file = password_file("failures", "secret");
+        // An answer without a token.
+        // Only the authentication is sent: it fails.
+        let endpoint = serve_with_token(|_, _, _| Reply::Json(200, "{}".into())).await;
+        let cp = client(&endpoint, EtcdAuth::password("n1", &file));
+        let error = cp.current_revision().await.unwrap_err().to_string();
+        assert!(error.contains("without a token"), "{error}");
+        // No answer at all.
+        let endpoint = serve_with_token(|_, _, _| Reply::Close).await;
+        let cp = client(&endpoint, EtcdAuth::password("n1", &file));
+        assert!(cp.current_revision().await.is_err());
+        // A token that cannot be sent in a header.
+        let endpoint = serve_with_token(|_, _, _| {
+            Reply::Json(200, json!({"token": "bad\ntoken"}).to_string())
+        })
+        .await;
+        let cp = client(&endpoint, EtcdAuth::password("n1", &file));
+        let error = cp.current_revision().await.unwrap_err().to_string();
+        assert!(error.contains("not a valid header value"), "{error}");
+        // A password file that went away.
+        let (_fake, endpoint) = fake(true, &["secret"]).await;
+        let gone = password_file("gone", "secret");
+        let cp = client(&endpoint, EtcdAuth::password("n1", &gone));
+        std::fs::remove_file(&gone).unwrap();
+        let error = cp.current_revision().await.unwrap_err().to_string();
+        assert!(
+            error.contains("cannot read the etcd password file"),
+            "{error}"
+        );
+        // Without a password file there is nothing to read.
+        let error = read_password(&EtcdAuth::none()).unwrap_err().to_string();
+        assert!(error.contains("needs a password file"), "{error}");
         let _ = std::fs::remove_file(file);
     }
 

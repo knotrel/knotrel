@@ -9,12 +9,29 @@ use knotrel_cluster::{
 };
 use parking_lot::Mutex;
 
+/// A step a test runs before a method passes a call on.
+type Step = Box<dyn FnOnce() + Send>;
+
 /// A control plane that answers scripted errors, per method, and
 /// passes every other call on to the in-memory client.
-#[derive(Debug)]
 pub(crate) struct ScriptedPlane {
     inner: MemoryClient,
     script: Mutex<Vec<(&'static str, ControlPlaneError)>>,
+    /// Answers of the next authentication probes: `Some` answers with it,
+    /// `None` never answers.
+    probes: Mutex<std::collections::VecDeque<Option<kc::AuthProbe>>>,
+    /// Steps run once, before the next call of their method.
+    steps: Mutex<Vec<(&'static str, Step)>>,
+}
+
+impl std::fmt::Debug for ScriptedPlane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScriptedPlane")
+            .field("inner", &self.inner)
+            .field("script", &self.script)
+            .field("probes", &self.probes)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ScriptedPlane {
@@ -23,6 +40,30 @@ impl ScriptedPlane {
         Self {
             inner,
             script: Mutex::new(Vec::new()),
+            probes: Mutex::new(std::collections::VecDeque::new()),
+            steps: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Answers the next authentication probe with `outcome`, or never
+    /// with `None`.
+    pub(crate) fn probe(&self, outcome: Option<kc::AuthProbe>) {
+        self.probes.lock().push_back(outcome);
+    }
+
+    /// Runs `step` once, before the next call of `method` passes on.
+    pub(crate) fn before(&self, method: &'static str, step: impl FnOnce() + Send + 'static) {
+        self.steps.lock().push((method, Box::new(step)));
+    }
+
+    fn step(&self, method: &str) {
+        let step = {
+            let mut steps = self.steps.lock();
+            let at = steps.iter().position(|(name, _)| *name == method);
+            at.map(|at| steps.remove(at).1)
+        };
+        if let Some(step) = step {
+            step();
         }
     }
 
@@ -42,7 +83,19 @@ impl ScriptedPlane {
 macro_rules! scripted {
     ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
         impl ControlPlane for ScriptedPlane {
+            fn probe_auth(&self) -> kc::BoxFuture<'_, kc::ControlPlaneResult<kc::AuthProbe>> {
+                match self.probes.lock().pop_front() {
+                    Some(Some(outcome)) => Box::pin(std::future::ready(Ok(outcome))),
+                    Some(None) => Box::pin(std::future::pending()),
+                    None => match self.scripted("probe_auth") {
+                        Some(error) => Box::pin(std::future::ready(Err(error))),
+                        None => self.inner.probe_auth(),
+                    },
+                }
+            }
+
             $(fn $name(&self, $($arg: $ty),*) -> kc::BoxFuture<'_, kc::ControlPlaneResult<$out>> {
+                self.step(stringify!($name));
                 match self.scripted(stringify!($name)) {
                     Some(error) => Box::pin(std::future::ready(Err(error))),
                     None => self.inner.$name($($arg),*),
@@ -55,7 +108,6 @@ macro_rules! scripted {
 scripted! {
     current_revision() -> kc::Revision;
     cluster_id() -> kc::EtcdClusterId;
-    probe_auth() -> kc::AuthProbe;
     grant_lease(ttl: LeaseTtl) -> kc::LeaseGrant;
     keep_alive(lease: LeaseId) -> LeaseTtl;
     revoke_lease(lease: LeaseId) -> ();

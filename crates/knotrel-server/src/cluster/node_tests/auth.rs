@@ -230,6 +230,11 @@ async fn a_transition_node_records_that_it_saw_authentication_on() {
         Some(AuthProbe::Enabled { rollback: false })
     );
     assert!(auth_seen(&node.dir));
+    // Recorded once.
+    assert_eq!(
+        node.cluster().probe_auth().await,
+        Some(AuthProbe::Enabled { rollback: false })
+    );
     // From now on it behaves as `password`: a disable fences it...
     plane.set_auth_enabled(false);
     assert_eq!(node.cluster().probe_auth().await, Some(AuthProbe::Disabled));
@@ -281,4 +286,155 @@ async fn a_node_without_authentication_probes_nothing() {
     password.client.set_reachable(false);
     assert_eq!(password.cluster().probe_auth().await, None);
     assert!(!password.cluster().auth_fenced());
+}
+
+/// A link to `plane` for the startup check, as a node in mode `mode`.
+fn link_to(plane: Arc<ScriptedPlane>, mode: EtcdAuthMode) -> ControlPlaneLink {
+    ControlPlaneLink {
+        plane,
+        clock: Arc::new(SystemClock),
+        timing: LeaseTiming::standard(),
+        background: false,
+        etcd_auth: mode,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_startup_check_waits_for_an_answer_and_tolerates_a_refused_password() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    plane.set_auth_enabled(true);
+    let script = Arc::new(ScriptedPlane::new(
+        plane.connect_with_auth(&kc::EtcdAuth::password("n1", "/unused")),
+    ));
+    assert!(format!("{script:?}").contains("ScriptedPlane"));
+    let link = link_to(Arc::clone(&script), EtcdAuthMode::Password);
+    let dir = std::env::temp_dir().join(format!("knotrel-auth-startup-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // A refused password does not stop the startup: during a password
+    // change the file may hold the new password before etcd does.
+    script.probe(Some(AuthProbe::Refused));
+    verify_etcd_auth(&link, &dir).await.unwrap();
+    // No answer, or no answer in time, proves nothing.
+    script.fail(
+        "probe_auth",
+        ControlPlaneError::Unavailable("no leader".into()),
+        1,
+    );
+    verify_etcd_auth(&link, &dir).await.unwrap();
+    script.probe(None);
+    verify_etcd_auth(&link, &dir).await.unwrap();
+    // A rolled-back etcd lets the node start.
+    script.probe(Some(AuthProbe::RolledBack));
+    verify_etcd_auth(&link, &dir).await.unwrap();
+
+    // A transition node that cannot record that it saw authentication on
+    // does not start.
+    let transition = link_to(Arc::clone(&script), EtcdAuthMode::Transition);
+    let missing = dir.join("missing");
+    let error = verify_etcd_auth(&transition, &missing).await.unwrap_err();
+    assert!(error.contains("cannot be written"), "{error}");
+    // Nor does a `none` node that cannot delete that record.
+    let none = link_to(script, EtcdAuthMode::None);
+    std::fs::create_dir_all(dir.join(AUTH_SEEN_FILE)).unwrap();
+    let error = verify_etcd_auth(&none, &dir).await.unwrap_err();
+    assert!(error.contains("cannot be deleted"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_password_is_reported_once_and_stops_nothing() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let (node, id) = serving(&plane, "auth-refused").await;
+    let cluster = node.cluster();
+    for _ in 0..2 {
+        node.script.probe(Some(AuthProbe::Refused));
+        assert_eq!(cluster.probe_auth().await, Some(AuthProbe::Refused));
+        assert!(cluster.inner.auth.lock().refused);
+    }
+    assert!(!cluster.auth_fenced());
+    assert!(writes(&node, &id).await);
+    // Accepted again: the next refusal is reported again.
+    assert_eq!(
+        cluster.probe_auth().await,
+        Some(AuthProbe::Enabled { rollback: false })
+    );
+    assert!(!cluster.inner.auth.lock().refused);
+    // A probe without an answer in time proves nothing.
+    node.script.probe(None);
+    assert_eq!(cluster.probe_auth().await, None);
+    assert!(!cluster.auth_fenced());
+}
+
+#[tokio::test]
+async fn a_node_fenced_before_it_joined_does_not_join() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let node = Build {
+        auth: kc::EtcdAuth::password("n1", "/unused"),
+        ..build("n1", "auth-fenced-unjoined")
+    }
+    .service(&plane);
+    // Authentication off and no lease: fenced, with nothing to abandon.
+    assert_eq!(node.cluster().probe_auth().await, Some(AuthProbe::Disabled));
+    assert!(node.cluster().auth_fenced());
+    let error = node.cluster().join().await.unwrap_err();
+    assert!(
+        error.to_string().contains("authentication is off"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_disable_during_a_join_never_serves_under_its_lease() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    plane.set_auth_enabled(true);
+    let node = Build {
+        auth: kc::EtcdAuth::password("n1", "/unused"),
+        ..build("n1", "auth-join-race")
+    }
+    .service(&plane);
+    assert_eq!(
+        node.cluster().probe_auth().await,
+        Some(AuthProbe::Enabled { rollback: false })
+    );
+    // The probe fences the node after the registration was sent.
+    let cluster = node.cluster().clone();
+    node.script.before("register_node", move || cluster.fence());
+    let error = node.cluster().join().await.unwrap_err();
+    assert!(
+        error.to_string().contains("authentication is off"),
+        "{error}"
+    );
+    assert!(!node.cluster().has_valid_lease());
+    assert!(node.cluster().inner.auth.lock().abandoned.is_some());
+}
+
+#[tokio::test]
+async fn a_transition_node_that_cannot_record_authentication_keeps_working() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let node = Build {
+        auth: kc::EtcdAuth::transition("n1", "/unused", false),
+        settings: |settings| {
+            settings
+                .with_etcd_auth(EtcdAuthMode::Transition, Some(password_file()))
+                .unwrap()
+        },
+        ..build("n1", "auth-transition-unrecorded")
+    }
+    .service(&plane);
+    node.cluster().join().await.unwrap();
+    // The data directory goes away before authentication is turned on.
+    std::fs::remove_dir_all(&node.dir).unwrap();
+    plane.set_auth_enabled(true);
+    assert_eq!(
+        node.cluster().probe_auth().await,
+        Some(AuthProbe::Enabled { rollback: false })
+    );
+    assert!(!auth_seen(&node.dir));
+    assert!(!node.cluster().auth_fenced());
+    std::fs::create_dir_all(&node.dir).unwrap();
 }

@@ -534,11 +534,9 @@ impl Cutover {
             let event = crate::cluster::audit::Event::new("release", self.cluster.node_id())
                 .graph(&self.graph)
                 .epoch(self.epoch);
+            // From `HandedOver`, a release answers `Ok` only once released.
             match &released {
-                Ok(SourceStatus::Released) => {
-                    event.applied("handed over to the move's destination");
-                }
-                Ok(_) => {}
+                Ok(_) => event.applied("handed over to the move's destination"),
                 Err(error) => event.failed(error),
             }
             warn_failed(self.graph.as_str(), "releasing the claim", released);

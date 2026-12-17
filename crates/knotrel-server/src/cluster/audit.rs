@@ -169,5 +169,6 @@ mod tests {
             .map(|event| event["fields"]["outcome"].as_str().unwrap())
             .collect();
         assert_eq!(outcomes, ["applied", "refused", "lost", "lost", "refused"]);
+        std::io::Write::flush(&mut captured.clone()).unwrap();
     }
 }

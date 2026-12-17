@@ -1316,22 +1316,22 @@ impl ServerConfig {
                 )));
             }
         }
-        if settings.link.is_none() {
-            let data_dir = self
-                .data_dir()
-                .expect("cluster_prerequisite requires a data directory");
-            let link =
+        let mut link = match settings.link.take() {
+            Some(link) => link,
+            None => {
+                let data_dir = self
+                    .data_dir()
+                    .expect("cluster_prerequisite requires a data directory");
                 crate::cluster::ControlPlaneLink::etcd(&settings, data_dir).map_err(|error| {
                     ConfigError(format!(
                         "{}: the etcd TLS credentials cannot be loaded: {error}",
                         Setting::ClusterEtcdEndpoints
                     ))
-                })?;
-            settings.link = Some(link);
-        }
-        if let Some(link) = settings.link.as_mut() {
-            link.etcd_auth = settings.etcd_auth;
-        }
+                })?
+            }
+        };
+        link.etcd_auth = settings.etcd_auth;
+        settings.link = Some(link);
         self.cluster = Some(settings);
         Ok(self)
     }

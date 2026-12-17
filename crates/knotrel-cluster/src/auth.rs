@@ -444,6 +444,10 @@ mod tests {
         // Clamped: an expired or far-future claim.
         assert_eq!(token_lifetime_secs(&jwt, 2000), 10);
         assert_eq!(token_lifetime_secs(&jwt, 0), 1000);
+        // base64url digits that differ from standard base64: `-` and `_`.
+        // {"exp":1000000100,"k":"~~~?"}
+        let url_safe = "eyJhbGciOiJub25lIn0.eyJleHAiOjEwMDAwMDAxMDAsImsiOiJ-fn4_In0.c2ln";
+        assert_eq!(token_lifetime_secs(url_safe, 1_000_000_000), 100);
         // A simple token: `<random>.<index>`.
         assert_eq!(
             token_lifetime_secs("AbCdEf.42", 0),
