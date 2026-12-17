@@ -105,6 +105,10 @@ struct State {
     /// Bytes etcd answered to a held request after its release.
     late_answer: Option<usize>,
     hook: Option<std::thread::JoinHandle<()>>,
+    /// Incremented by each [`Proxy::arm`]. A plan applies only to
+    /// connections accepted after it was armed, never to an older one that
+    /// is still closing.
+    generation: u64,
 }
 
 /// A TCP proxy in front of one etcd endpoint.
@@ -148,6 +152,7 @@ impl Proxy {
         let mut state = self.state();
         *state = State {
             plan: Some(plan),
+            generation: state.generation + 1,
             ..State::default()
         };
     }
@@ -184,8 +189,11 @@ impl Proxy {
     }
 
     /// Counts a new exchange and returns what to do with it.
-    fn next_exchange(&self) -> (bool, bool) {
+    fn next_exchange(&self, generation: u64) -> (bool, bool) {
         let mut state = self.state();
+        if state.generation != generation {
+            return (false, false);
+        }
         state.exchanges += 1;
         let n = state.exchanges;
         let (lose, hold) = match state.plan {
@@ -201,6 +209,7 @@ impl Proxy {
     }
 
     async fn serve(self, client: TcpStream, upstream: String) {
+        let generation = self.state().generation;
         let Ok(server) = TcpStream::connect(&upstream).await else {
             return;
         };
@@ -214,6 +223,11 @@ impl Proxy {
         let mut held: Option<Vec<u8>> = None;
         let mut client_open = true;
         let mut awaiting_late_answer = false;
+        // Whether the etcd member closed the connection while a request was
+        // held or an answer withheld (the hook killed it). The client connection then stays open,
+        // so the node waits for its timeout as it would for a member that
+        // stops answering, instead of resending the request elsewhere.
+        let mut server_gone = false;
         loop {
             tokio::select! {
                 read = client_read.read(&mut cbuf), if client_open => match read {
@@ -226,7 +240,7 @@ impl Proxy {
                     Ok(n) => {
                         if !from_client {
                             from_client = true;
-                            let (lose, hold) = self.next_exchange();
+                            let (lose, hold) = self.next_exchange(generation);
                             lose_this = lose;
                             if hold {
                                 held = Some(Vec::new());
@@ -244,12 +258,14 @@ impl Proxy {
                         continue;
                     }
                     let buffer = held.take().unwrap_or_default();
-                    if server_write.write_all(&buffer).await.is_err() {
+                    if server_gone || server_write.write_all(&buffer).await.is_err() {
+                        eprintln!("late original not delivered: the member closed the connection");
                         break;
                     }
                     awaiting_late_answer = true;
                 },
-                read = server_read.read(&mut sbuf) => match read {
+                read = server_read.read(&mut sbuf), if !server_gone => match read {
+                    Ok(0) | Err(_) if held.is_some() || lose_this => server_gone = true,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         from_client = false;
@@ -330,6 +346,7 @@ where
     T: std::fmt::Debug,
 {
     for exchange in 1..=MAX_EXCHANGES {
+        proxy_ready(etcd, proxy).await;
         proxy.arm(plan(exchange));
         let started = Instant::now();
         let (cp, result) = op(through(etcd, proxy)).await;
@@ -360,6 +377,25 @@ where
         }
     }
     panic!("no exchange of the operation ended in OutcomeUnknown");
+}
+
+/// Waits until the etcd member behind the proxy answers through it. After
+/// the hook killed and restarted that member, a fresh connection would
+/// otherwise fall back to another endpoint and miss the planned fault.
+async fn proxy_ready(etcd: &Etcd, proxy: &Proxy) {
+    proxy.arm(Plan::Pass);
+    let until = Instant::now() + SETTLE;
+    loop {
+        let cp = etcd.connect_to(vec![proxy.url.clone()], Duration::from_secs(1));
+        match cp.current_revision().await {
+            Ok(_) => return,
+            Err(error) if Instant::now() < until => {
+                eprintln!("waiting for the member behind the proxy: {error}");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(error) => panic!("the member behind the proxy stays unavailable: {error}"),
+        }
+    }
 }
 
 /// Creates `graph` owned by `node`, unclaimed.
@@ -514,7 +550,7 @@ async fn a_claim_delivered_after_its_retry_changes_nothing() {
     // The original reaches etcd late and fails its guards.
     proxy.release();
     let late = proxy.late_answer().await;
-    eprintln!("late original delivered; etcd answered {late:?} bytes");
+    eprintln!("late original released; etcd answered {late:?} bytes");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(claim_of(&n1.cp, &g).await, after_retry);
     assert_eq!(owner_of(&n1.cp, &g).await, ("n0".to_owned(), Epoch::new(1)));
