@@ -323,7 +323,16 @@ pub(crate) async fn verify_etcd_auth(
             }
             Ok(())
         }
-        Ok(Ok(_)) => Ok(()),
+        Ok(Ok(AuthProbe::Refused)) => {
+            // Not a startup failure: during a password change the file may
+            // hold the new password before etcd does.
+            tracing::error!(
+                "etcd refused this node's user name and password; the node retries every \
+                 5 seconds. Check KNOTREL_CLUSTER_ETCD_PASSWORD_FILE and the node's etcd user"
+            );
+            Ok(())
+        }
+        Ok(Ok(AuthProbe::NotUsed | AuthProbe::RolledBack)) => Ok(()),
         Ok(Err(error)) => {
             tracing::warn!(%error, "etcd authentication cannot be checked yet; the node checks it every 5 seconds");
             Ok(())
@@ -350,6 +359,8 @@ struct AuthState {
     rollback_record: bool,
     /// Authentication was turned off after a rollback record.
     rolled_back: bool,
+    /// etcd refuses this node's user name and password.
+    refused: bool,
 }
 
 /// The node lease, as this node knows it.
@@ -742,7 +753,22 @@ impl ClusterNode {
                         .applied("rollback record");
                 }
             }
+            AuthProbe::Refused => {
+                let first = !std::mem::replace(&mut self.inner.auth.lock().refused, true);
+                if first {
+                    tracing::error!(
+                        node = %self.inner.node,
+                        "etcd refused this node's user name and password: check \
+                         KNOTREL_CLUSTER_ETCD_PASSWORD_FILE and the node's etcd user"
+                    );
+                    audit::Event::new("etcd_auth_refused", &self.inner.node)
+                        .refused("etcd refused the node's user name and password");
+                }
+            }
             AuthProbe::NotUsed => {}
+        }
+        if outcome != AuthProbe::Refused {
+            self.inner.auth.lock().refused = false;
         }
         Some(outcome)
     }
@@ -2338,6 +2364,9 @@ mod tests {
 }
 
 /// In-process nodes on one in-memory control plane.
+#[cfg(test)]
+mod etcd_auth_tests;
+
 #[cfg(test)]
 mod node_tests {
     use super::*;

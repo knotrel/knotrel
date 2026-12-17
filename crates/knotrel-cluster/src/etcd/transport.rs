@@ -340,8 +340,15 @@ impl Transport {
         body: Vec<u8>,
         token: Option<&str>,
     ) -> Result<hyper::Request<Full<Bytes>>, Failure> {
+        // etcd's gateway passes a request on to etcd over a connection
+        // that presents etcd's own server certificate. etcd ignores that
+        // certificate's common name only when the request carries an
+        // `Accept` header, which the gateway forwards; without one, a
+        // request with no token would run as the user the server
+        // certificate names, and be refused while authentication is on.
         let mut request = hyper::Request::post(path)
             .header(hyper::header::HOST, host)
+            .header(hyper::header::ACCEPT, "application/json")
             .header(hyper::header::CONTENT_TYPE, "application/json");
         if let Some(token) = token {
             let value = hyper::header::HeaderValue::from_str(token).map_err(|_| {

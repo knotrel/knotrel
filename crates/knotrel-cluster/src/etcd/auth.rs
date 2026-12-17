@@ -365,6 +365,8 @@ impl Authenticator {
     /// of the rollback record without a token, then, if etcd refuses it
     /// because authentication is on, the same read with the token, which
     /// updates the node's copy of the record. Both go on the lease lane.
+    /// A node whose user name and password etcd refuses gets
+    /// [`AuthProbe::Refused`].
     ///
     /// # Errors
     ///
@@ -388,10 +390,15 @@ impl Authenticator {
         lock(&self.guard).expect_token();
         let read = json!({"key": self.record_key});
         let read = serde_json::to_vec(&read).expect("a JSON value always encodes");
-        let answer = self
+        // An authentication etcd refuses, for the first token or after the
+        // current one was refused, reports the refusal.
+        let answer = match self
             .send(transport, Lane::Lease, "/v3/kv/range", read, true)
             .await
-            .map_err(Failure::for_read)?;
+        {
+            Err(failure) if bad_password(&failure) => return Ok(AuthProbe::Refused),
+            other => other.map_err(Failure::for_read)?,
+        };
         let rollback = kvs(&answer)?
             .first()
             .is_some_and(|kv| kv.value == ROLLBACK);
@@ -762,6 +769,25 @@ mod tests {
         lock(&fake).passwords.clear();
         cp.probe_auth().await.unwrap();
         assert_eq!(lock(&fake).issued.len(), 2);
+        let _ = std::fs::remove_file(file);
+    }
+
+    #[tokio::test]
+    async fn a_probe_reports_a_refused_password_and_changes_nothing() {
+        let (fake, endpoint) = fake(true, &["right"]).await;
+        let file = password_file("refused", "wrong\n");
+        let cp = client(&endpoint, EtcdAuth::password("n1", &file));
+        assert_eq!(cp.probe_auth().await.unwrap(), AuthProbe::Refused);
+        assert!(!AuthProbe::Refused.stops_the_node());
+        assert!(!cp.auth.fenced());
+        // The tokened read is not sent without a token.
+        assert_eq!(sent(&fake, "/v3/kv/range"), [None]);
+        // Once the file holds the right password, the next probe passes.
+        std::fs::write(&file, "right\n").unwrap();
+        assert_eq!(
+            cp.probe_auth().await.unwrap(),
+            AuthProbe::Enabled { rollback: false }
+        );
         let _ = std::fs::remove_file(file);
     }
 

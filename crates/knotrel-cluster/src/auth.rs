@@ -196,6 +196,11 @@ pub enum AuthProbe {
     /// plane refuses every request except probes until a probe finds
     /// authentication on again: the node must stop serving.
     Disabled,
+    /// Authentication is on, but etcd refused the node's user name and
+    /// password: a wrong password file, or a user that root deleted or
+    /// whose password root changed. The node's requests fail until it
+    /// authenticates again; the cluster's authentication did not change.
+    Refused,
 }
 
 impl AuthProbe {

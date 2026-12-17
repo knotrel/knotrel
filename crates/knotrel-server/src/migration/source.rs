@@ -531,6 +531,16 @@ impl Cutover {
             self.exports.close(&self.graph);
             let plane = Arc::clone(self.cluster.plane());
             let released = source.release(plane.as_ref()).await;
+            let event = crate::cluster::audit::Event::new("release", self.cluster.node_id())
+                .graph(&self.graph)
+                .epoch(self.epoch);
+            match &released {
+                Ok(SourceStatus::Released) => {
+                    event.applied("handed over to the move's destination");
+                }
+                Ok(_) => {}
+                Err(error) => event.failed(error),
+            }
             warn_failed(self.graph.as_str(), "releasing the claim", released);
             if source.status() == SourceStatus::Released {
                 self.remove_copy();
