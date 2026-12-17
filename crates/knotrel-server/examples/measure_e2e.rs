@@ -247,6 +247,10 @@ struct CoordinatorState {
     cancelled: bool,
     /// Detailed phase of child process ownership.
     phase: ChildPhase,
+    /// State of the last owned child when the driver came to terminate it: still
+    /// running, or already exited with its status and stderr tail. A run error
+    /// then names whether the server had died instead of only the failed request.
+    last_termination: Option<String>,
 }
 
 /// Coordinated lifecycle manager ensuring cancellation cannot exit while an owned
@@ -260,6 +264,7 @@ static COORDINATOR: ChildLifecycleCoordinator = ChildLifecycleCoordinator {
     state: Mutex::new(CoordinatorState {
         cancelled: false,
         phase: ChildPhase::Idle,
+        last_termination: None,
     }),
     condvar: Condvar::new(),
 };
@@ -412,7 +417,7 @@ impl ChildLifecycleCoordinator {
         let mut state = self.state.lock().unwrap();
 
         // Extract active child, if any
-        let (mut child, _stderr_drain) = match std::mem::replace(&mut state.phase, ChildPhase::Idle)
+        let (mut child, stderr_drain) = match std::mem::replace(&mut state.phase, ChildPhase::Idle)
         {
             ChildPhase::Active {
                 child,
@@ -432,10 +437,35 @@ impl ChildLifecycleCoordinator {
         // Deterministic test hook: allows test to observe termination transition
         test_hooks::trigger_test_hook("KNOTREL_TEST_HOOK_TERMINATING", pid);
 
+        // A child that has already exited was not stopped by the driver: keep its
+        // status and diagnostics for the run error before they are discarded.
+        let termination = match child.try_wait() {
+            Ok(Some(status)) => {
+                // The child has exited, so its stderr reaches EOF: give the drainer a
+                // brief, bounded window to read the trailing output.
+                std::thread::sleep(Duration::from_millis(15));
+                let diag = stderr_drain
+                    .as_ref()
+                    .map(StderrDrainHandle::get_lossy)
+                    .unwrap_or_default();
+                Some(format!(
+                    "owned server (PID {pid}) had already exited with {status} before the driver stopped it. Stderr diagnostics: {}",
+                    diag.trim()
+                ))
+            }
+            Ok(None) => Some(format!(
+                "owned server (PID {pid}) was still running when the driver stopped it"
+            )),
+            Err(e) => Some(format!(
+                "owned server (PID {pid}) status could not be queried: {e}"
+            )),
+        };
+
         let _ = child.kill();
         let _ = child.wait();
 
         let mut state = self.state.lock().unwrap();
+        state.last_termination = termination;
         state.phase = ChildPhase::Idle;
         self.condvar.notify_all();
     }
@@ -472,6 +502,12 @@ impl ChildLifecycleCoordinator {
             ChildPhase::Spawning { pid: Some(pid) } => Some(*pid),
             _ => None,
         }
+    }
+
+    /// Takes the recorded state of the last owned child at termination, if any
+    /// (see [`CoordinatorState::last_termination`]).
+    fn take_last_termination(&self) -> Option<String> {
+        self.state.lock().unwrap().last_termination.take()
     }
 
     /// Returns whether cancellation has been received and accepted.
@@ -1580,14 +1616,26 @@ async fn send_http_request_inner(
     req.push_str("Connection: close\r\n\r\n");
     req.push_str(body);
 
-    stream.write_all(req.as_bytes()).await?;
+    // The local port tells which client connection failed (macOS assigns
+    // ephemeral ports sequentially, so it also dates the connection).
+    let local = stream
+        .local_addr()
+        .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
+
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("{e}: sending {method} {path} from {local} to {address}"))?;
 
     let mut response_bytes = Vec::new();
-    stream.read_to_end(&mut response_bytes).await?;
+    stream
+        .read_to_end(&mut response_bytes)
+        .await
+        .map_err(|e| format!("{e}: reading {method} {path} response from {address} on {local}"))?;
 
     if response_bytes.is_empty() {
         return Err(format!(
-            "connection closed without HTTP response: {method} {path} to {address}"
+            "connection closed without HTTP response: {method} {path} from {local} to {address}"
         )
         .into());
     }
@@ -3282,6 +3330,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 Err(e) => {
                     eprintln!("\n❌ Standalone batch measurement run {r} failed: {e}");
+                    if let Some(note) = COORDINATOR.take_last_termination() {
+                        eprintln!("   Server: {note}");
+                    }
                     std::process::exit(1);
                 }
             }
