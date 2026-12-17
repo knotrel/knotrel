@@ -41,18 +41,21 @@ fn principal(tenant: &str) -> [(&'static str, &str); 3] {
 /// Three joined nodes that trust gateway-verified identity.
 async fn gateway_cluster(test: &str) -> (MemoryControlPlane, [Node; 3]) {
     let plane = MemoryControlPlane::new();
-    let mut nodes = Vec::new();
-    for name in ["n1", "n2", "n3"] {
-        let mut node = build(name, test);
-        node.configure = |config| {
-            config.with_authentication(Authentication::gateway_identity(GatewayIdentity::new()))
-        };
-        nodes.push(node.join(&plane).await);
-    }
-    let Ok(nodes) = nodes.try_into() else {
-        unreachable!("three nodes")
-    };
+    let nodes = [
+        gateway_node(&plane, "n1", test).await,
+        gateway_node(&plane, "n2", test).await,
+        gateway_node(&plane, "n3", test).await,
+    ];
     (plane, nodes)
+}
+
+/// One joined node that trusts gateway-verified identity.
+async fn gateway_node(plane: &MemoryControlPlane, name: &str, test: &str) -> Node {
+    let mut node = build(name, test);
+    node.configure = |config| {
+        config.with_authentication(Authentication::gateway_identity(GatewayIdentity::new()))
+    };
+    node.join(plane).await
 }
 
 /// Who serves a per-graph route in cluster mode ([ADR 0027] decision 6).
