@@ -535,6 +535,7 @@ exactly-once delivery guarantee.
 | `GET /ready` | 503 | `{"status":"catching_up"}` | Source-managed mode: baseline or replacement image published; streaming updates toward barrier. |
 | `GET /ready` | 503 | `{"status":"stale"}` | Source-managed mode: feeder lease expired against host monotonic clock without heartbeat. |
 | `GET /ready` | 503 | `{"status":"desynchronized"}` | Source-managed mode: unrepairable source gap, conflicting duplicate, predecessor mismatch, or source epoch reset. |
+| `GET /ready/cluster` | 200 or 503 | `{"status":"ready","reasons":[]}` | Experimental, new in 1.8: whether this node serves its graphs. In cluster mode it adds the cluster's conditions to `/ready`; otherwise it answers as `/ready`. See [cluster readiness](#cluster-readiness-cluster-mode-experimental). |
 
 #### Readiness evaluation precedence
 
@@ -558,8 +559,8 @@ rather than `starting` before readiness. Embedded routers created with `router(.
 `unavailable` if a graph worker fails or panics. `router_with_lifecycle(config, lifecycle)` exposes all
 lifecycle phases, and `serve(...)` drives them: `starting` before `serve` marks the lifecycle ready,
 then the states above, and `503 draining` from the moment the drain begins, whatever the
-synchronization status, while `GET`/`HEAD` on `/health` and `/ready` (and on `/metrics` when
-enabled) stay answerable and every other request, including another method on those paths, gets
+synchronization status, while `GET`/`HEAD` on `/health`, `/ready` and `/ready/cluster` (and on
+`/metrics` when enabled) stay answerable and every other request, including another method on those paths, gets
 `503 shutting_down` with `Connection: close`. This behavior is stable
 ([stability.md](stability.md)).
 
@@ -2162,6 +2163,44 @@ the internal listener is never shown:
 ```
 
 Without cluster mode the `cluster` object is absent.
+
+### Cluster readiness (cluster mode, Experimental)
+
+New in 1.8. `/ready` describes the node and its default graph, as in 1.4,
+and does not look at the cluster. `GET /ready/cluster` answers whether the
+node serves its graphs: 200 `{"status":"ready","reasons":[]}` only when
+`/ready` answers 200 and none of these reasons holds:
+
+| Reason | Meaning |
+| --- | --- |
+| `no_lease` | The node holds no valid node lease, so it serves no graph: it has not joined the cluster yet, its lease expired, or it left the cluster at the end of a graceful shutdown. |
+| `etcd_unreachable` | The node's last join or lease renewal did not reach etcd. The node may still serve its graphs until its lease ends, but it can neither renew the lease nor claim graphs, and it cannot find the owners of other graphs. |
+| `claiming` | Since it started, the node has not finished completing or aborting its moves and claiming its graphs again. |
+| `cutover_stuck` | A move from this node is in a write cutover that outlasted `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet, so the graph's writes keep getting 503 `graph_moving`. |
+
+Otherwise it answers 503. `status` is then the state `/ready` reports when
+`/ready` is not ready (`draining`, for example), and otherwise the first
+reason; `reasons` lists every reason that holds, in the order of the table:
+
+```json
+{"status":"claiming","reasons":["claiming"]}
+{"status":"no_lease","reasons":["no_lease","etcd_unreachable"]}
+{"status":"draining","reasons":["no_lease"]}
+```
+
+Treat any `status` other than `ready`, and any reason not in the table, as
+not ready: later releases may add reasons. No reason names a graph or a
+tenant.
+
+The route is a probe, like `/ready`: it needs no role beyond the probe's,
+takes no graph lock or admission permit, never calls etcd (the reasons are
+what the node last learned, at most one lease renewal old), carries
+`Cache-Control: no-store`, is not rate limited, and is answered while the
+node drains. Outside cluster mode it answers as `/ready`, with an empty
+`reasons` list. Use it to wait for a restarted node in a
+[rolling restart](cluster-deployment.md#rolling-restarts-and-upgrades), and as
+the readiness probe of an orchestrator in cluster mode. Keep `/ready` where a
+probe must not depend on etcd.
 
 ### Cluster administration (cluster mode, Experimental)
 

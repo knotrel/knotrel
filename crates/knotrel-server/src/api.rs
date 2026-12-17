@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub(crate) enum Route {
     Health,
     Ready,
+    ClusterReady,
     Metrics,
     Info,
     Stats,
@@ -49,9 +50,10 @@ pub(crate) enum Route {
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 31] = [
+    pub(crate) const ALL: [Self; 32] = [
         Self::Health,
         Self::Ready,
+        Self::ClusterReady,
         Self::Metrics,
         Self::Info,
         Self::Stats,
@@ -87,6 +89,7 @@ impl Route {
         match self {
             Self::Health => "/health",
             Self::Ready => "/ready",
+            Self::ClusterReady => "/ready/cluster",
             Self::Metrics => "/metrics",
             Self::Info => "/v1/info",
             Self::Stats => "/v1/stats",
@@ -1425,6 +1428,7 @@ pub(crate) async fn logging_middleware(
     };
     let probe = route == Some(Route::Health.as_str())
         || route == Some(Route::Ready.as_str())
+        || route == Some(Route::ClusterReady.as_str())
         || crate::lifecycle::is_metrics_scrape(&request);
     let route_label = route.unwrap_or("unmatched");
     let request_id = crate::logging::next_request_id();
@@ -3306,6 +3310,7 @@ mod tests {
             [
                 "/health",
                 "/ready",
+                "/ready/cluster",
                 "/metrics",
                 "/v1/info",
                 "/v1/stats",
