@@ -30,7 +30,7 @@ jobs:
           tool: cargo-llvm-cov
       # The tests that need a real etcd run against it here, so the etcd
       # control plane counts toward coverage: knotrel-cluster's
-      # tests/etcd.rs and the cluster fault-injection set of #161
+      # tests/etcd.rs, tests/etcd_stall.rs and the cluster fault-injection set of #161
       # (knotrel-cluster tests/etcd_faults.rs and knotrel-server
       # migration/etcd_tests.rs, which --all-features builds with
       # test-support). KNOTREL_TEST_ETCD_REQUIRED makes a missing etcd fail

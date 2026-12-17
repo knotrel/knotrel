@@ -6,6 +6,10 @@ excluding the previous owner, and the handover invariant of decision 1.
 Issue: [#161](https://github.com/knotrel/knotrel/issues/161).
 Decision 2 amended by the maintainer on 2026-12-07
 ([amendment](#amendment-of-2026-12-07)).
+Further amendments of decision 2 are proposed in
+[ADR 0035](0035-per-node-etcd-authentication.md) and
+[ADR 0034](0034-internal-listener-mutual-tls.md), pending approval
+([pending amendments](#pending-amendments-adr-0034-and-adr-0035-proposed-on-2026-12-17)).
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0025](0025-etcd-control-plane.md) (control plane),
@@ -98,6 +102,27 @@ accepted certificate can therefore write any claim. The handover invariant
 still holds among nodes that run Knotrel's code; a compromised node is
 outside it. Per-node key isolation is deferred to [#333](https://github.com/knotrel/knotrel/issues/333),
 together with native mTLS ([#223](https://github.com/knotrel/knotrel/issues/223)).
+
+## Pending amendments (ADR 0034 and ADR 0035, proposed on 2026-12-17)
+
+Not approved.
+
+- **From [ADR 0035](0035-per-node-etcd-authentication.md)**, if accepted, the
+  second paragraph of decision 2 would read: "With etcd's user
+  authentication on, etcd lets only node N write its registration `nodes/N`.
+  Any node can still write any claim, catalog entry or migration record:
+  nodes create and delete only their own claims because the code does so.
+  etcd does not authorize lease keep-alives, so another node can delay the
+  expiry of a lease. That costs availability, never a second owner, because
+  an owner's local deadline (decision 4) is extended only by its own
+  renewals."
+- **From [ADR 0034](0034-internal-listener-mutual-tls.md)**, if accepted, it
+  would add: "With internal mutual TLS on, a message between nodes comes from
+  the node whose registered internal URL the peer's certificate names."
+- [ADR 0037](0037-per-node-write-isolation.md) proposes, for
+  [#409](https://github.com/knotrel/knotrel/issues/409), how every claim and
+  handover can move under the writing node's own keys while keeping
+  decisions 1, 3 and 4. It amends this ADR only when #409 decides it.
 
 ## Alternatives considered
 
