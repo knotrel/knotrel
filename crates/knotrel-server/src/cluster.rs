@@ -2427,12 +2427,15 @@ mod node_tests {
         timing: Option<LeaseTiming>,
         configure: fn(ServerConfig) -> ServerConfig,
         settings: fn(ClusterSettings) -> ClusterSettings,
+        /// How the node's connection authenticates (ADR 0035).
+        auth: kc::EtcdAuth,
     }
 
     fn build<'a>(name: &'a str, test: &'a str) -> Build<'a> {
         Build {
             name,
             test,
+            auth: kc::EtcdAuth::none(),
             timing: None,
             configure: |config| config,
             settings: |settings| settings,
@@ -2449,7 +2452,7 @@ mod node_tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            let client = plane.connect();
+            let client = plane.connect_with_auth(&self.auth);
             let script = Arc::new(ScriptedPlane::new(client.clone()));
             let clock = TripClock::new();
             let mut settings = ClusterSettings::new(
@@ -3232,6 +3235,7 @@ mod node_tests {
         }
     }
 
+    mod auth;
     mod contract;
     mod owners;
     mod placement;
