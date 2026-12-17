@@ -1327,6 +1327,17 @@ export interface paths {
      *     `KNOTREL_BACKUP_DIR`, newest first, read from their manifests. Sets without a manifest
      *     or with an unreadable one are skipped. Another tenant's backups are never listed.
      *     `O(sets)` manifest reads per request.
+     *
+     *     **Cluster scope (new in 1.8, cluster mode).** With `scope=cluster`, any node lists the
+     *     tenant's backups on every registered node, each with the `node` that holds it, and
+     *     adds `partial` and `nodes` to the answer. The role and the tenant are checked first: a refused
+     *     request reads nothing and asks no node. The node asks the others over their internal
+     *     listeners, all at once, each within 5 seconds. A node that does not answer, or answers
+     *     something unusable, is named `unreachable` or `failed` and makes the listing `partial`:
+     *     its backups may be missing. A node whose cluster lease has expired is not registered,
+     *     so it is neither asked nor named. `limit` applies to the merged listing. A node without
+     *     `KNOTREL_BACKUP_DIR` answers in this scope too, its own status `backups_disabled`.
+     *     `O(sets)` manifest reads on each node and one request per other registered node.
      */
     get: operations['list_backups'];
     put?: never;
@@ -2597,6 +2608,8 @@ export interface components {
       files: number;
       /** @description Total size of those files. */
       size_bytes: number;
+      /** @description New in 1.8, in a `scope=cluster` listing only: the cluster node whose backup directory holds the set. Restore it on that node. */
+      node?: string;
     };
     /** @description A backup just written, with what the copy did. */
     BackupCreated: components['schemas']['Backup'] & {
@@ -2608,6 +2621,19 @@ export interface components {
       backups: components['schemas']['Backup'][];
       /** @description More backups match than `limit`. */
       truncated: boolean;
+      /** @description New in 1.8, with `scope=cluster` only: at least one node is `unreachable` or `failed`, so its backups may be missing from `backups`. */
+      partial?: boolean;
+      /** @description New in 1.8, with `scope=cluster` only: every node asked, in identifier order, this node included. */
+      nodes?: components['schemas']['ClusterBackupNode'][];
+    };
+    ClusterBackupNode: {
+      /** @description The cluster node's identifier. */
+      node: string;
+      /**
+       * @description `listed`: its backups are in the listing. `backups_disabled`: it has no `KNOTREL_BACKUP_DIR`, so no backups. `unreachable`: no answer from its internal listener (refused connection, no answer within 5 seconds, or an internal URL that is not `http://`). `failed`: an error (for this node: its backup directory cannot be listed), an answer that is not a listing, or a listing with an entry of another tenant or graph (none of its entries is kept).
+       * @enum {string}
+       */
+      status: 'listed' | 'backups_disabled' | 'unreachable' | 'failed';
     };
     /** @description Optional body of `POST /v1/backups/{backup_id}/restore`. */
     RestoreRequest: {
@@ -6310,6 +6336,8 @@ export interface operations {
         graph_id?: string;
         /** @description Maximum number of backups. */
         limit?: number;
+        /** @description `node`: this node's backup directory. `cluster` (new in 1.8, cluster mode only): the backup directories of every registered node. */
+        scope?: 'node' | 'cluster';
       };
       header?: never;
       path?: never;
@@ -6317,7 +6345,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description The tenant's backups, newest first */
+      /** @description The tenant's backups, newest first; with `scope=cluster`, also `partial` and `nodes`, and `node` on every backup */
       200: {
         headers: {
           'Cache-Control'?: 'no-store';
@@ -6329,7 +6357,7 @@ export interface operations {
       };
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
-      /** @description `backups_disabled`: no `KNOTREL_BACKUP_DIR`. */
+      /** @description `backups_disabled`: no `KNOTREL_BACKUP_DIR` (node scope only). */
       409: {
         headers: {
           [name: string]: unknown;
@@ -6338,9 +6366,25 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      422: components['responses']['GraphInvalid'];
+      /** @description `invalid_request`: an unknown or repeated parameter, a `limit` out of range, an unknown `scope`, or `scope=cluster` without cluster mode; a malformed `tenant`. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
       429: components['responses']['RateLimited'];
-      503: components['responses']['DrainingOrTimeout'];
+      /** @description `cluster_unavailable` (`scope=cluster`): the node registrations cannot be read from the cluster catalog. `unavailable` (node scope): this node's backup directory cannot be listed. Also draining or request timeout, as on every route. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
     };
   };
   get_backup: {
