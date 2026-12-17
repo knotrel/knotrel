@@ -1,12 +1,11 @@
 # ADR 0041: replica lifecycle, placement and memory cost
 
-Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
-the general direction and chose option A for all questions, with at most
-two replicas besides the leader. The maintainer also asked for a matrix of
-memory and tolerated failures per copy count and level (decision 10), and
-for every proposed timeout and limit to be marked as an initial value to
-check in qualification. The ADR stays Proposed until final approval.
-Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
+Status: Accepted on 2026-12-17 (knotrel/knotrel#415). The maintainer
+chose option A for all questions, with at most two replicas besides the
+leader, and asked for a matrix of memory and tolerated failures per copy
+count and level (decision 10). Every proposed timeout and limit is an
+initial value to check in qualification. Issue:
+[#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162). Nothing in this ADR
 is implemented.
 

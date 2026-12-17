@@ -1,15 +1,15 @@
-# ADR 0043: a leader-written liveness key for fencing (proposed design)
+# ADR 0043: a leader-written liveness key for fencing (design to evaluate)
 
-Status: **Proposed design** on 2026-12-17, **not approved**. On 2026-12-17
-the maintainer preferred to design option B of
-[ADR 0042](0042-promotion-and-fencing.md) Q7 together with
+Status: **Approved as a design to evaluate in the #409 model** on
+2026-12-17 (knotrel/knotrel#415). The maintainer chose option A for Q1 to
+Q3. Its implementation depends on the outcome of that evaluation: proof
+obligations PO1 to PO11 discharged in the deterministic control plane, and
+the costs measured. Implementing it needs a further maintainer decision.
+Until then, option A of
+[ADR 0042](0042-promotion-and-fencing.md) Q7 is the state. Issue:
+[#403](https://github.com/knotrel/knotrel/issues/403), with
 [#409](https://github.com/knotrel/knotrel/issues/409) and
-[#412](https://github.com/knotrel/knotrel/issues/412). Its costs and
-invariants are to be evaluated before any approval of its
-implementation. This ADR states the design and its proof obligations; it
-decides nothing yet. Issue:
-[#403](https://github.com/knotrel/knotrel/issues/403). Open questions at
-the end, Q1 to Q3.
+[#412](https://github.com/knotrel/knotrel/issues/412).
 
 Related: [ADR 0026](0026-ownership-epochs-and-fencing.md) (claims and
 local deadlines), [ADR 0038](0038-per-graph-replication-protocol.md)
@@ -37,7 +37,7 @@ leader's lease alive.
 Key writes, unlike keep-alives, are authorized. Under #409, only node n
 can write under `/knotrel/n/<n>/`.
 
-## Proposed design
+## Design
 
 1. **The liveness key.** Each node n writes `n/<n>/alive` every renewal
    interval: a plain put, authorized by n's own etcd user under the #409
@@ -47,7 +47,7 @@ can write under `/knotrel/n/<n>/`.
    `D = min(D_lease, D_alive)`:
    - D_lease is the deadline of ADR 0026 decision 4;
    - D_alive is the send time of n's last *confirmed* write of
-     `n/<n>/alive`, plus T_live, minus the drift margin.
+     `n/<n>/alive`, plus T_live, minus the drift margin ρ × T_live.
 
    A node serves only before D. A write whose answer was lost does not
    extend D_alive.
@@ -71,13 +71,15 @@ can write under `/knotrel/n/<n>/`.
 ## Proof obligations
 
 Each must be shown in the deterministic in-memory control plane before
-approval. The tests include an attacker actor that keeps any lease alive
-and writes anything under its own name.
+any implementation is approved. The tests include an attacker actor that
+keeps any lease alive and writes anything under its own name. PO1 to PO7
+cover the design; PO8 to PO11 state the clock assumptions it rests on.
 
 - **PO1. No two leaders.**
-  - Let W be ℓ's last confirmed liveness write, sent at real time s_W. With
-    clock rates bounded by ρ, D_alive ends in real time no later than
-    s_W + T_live.
+  - Let W be ℓ's last confirmed liveness write, sent at real time s_W.
+    Every clock runs at a rate between 1 − ρ and 1 + ρ of real time
+    (PO9). ℓ's local time from s_W to D_alive is (1 − ρ) × T_live, so
+    D_alive ends in real time no later than s_W + T_live.
   - T_p's comparison succeeds only if no write of `n/<ℓ>/alive` was applied
     after r_obs. So s_W precedes X's observation, which precedes t_obs in
     real time.
@@ -107,6 +109,123 @@ and writes anything under its own name.
   does not stop liveness writes, so it does not authorize a promotion
   through the second path. This keeps the three outcomes apart.
 
+### Clock assumptions
+
+PO1 is a statement about real time, proved from local clocks. These four
+obligations say which clocks, and what happens when a clock or a process
+does not behave. Each comes with cases for the history checker of
+[ADR 0038](0038-per-graph-replication-protocol.md).
+
+- **PO8. One monotonic clock that counts suspension; never wall-clock
+  time.**
+  - Every deadline (D_lease, D_alive), every send time (s_W, the renewal
+    send time of ADR 0026 decision 4), the candidate's t_obs and its
+    T_live × (1 + ρ) wait are read from one clock per process. It is
+    monotonic and keeps counting while the host is suspended:
+    `CLOCK_BOOTTIME` on Linux and `mach_continuous_time` on macOS. On
+    Windows, the implementation names the clock it uses and tests that it
+    counts sleep.
+  - Wall-clock time (`SystemTime`) is never used, for a deadline, a wait,
+    or a comparison between nodes. It can step backwards or forwards
+    (NTP, an operator, a VM restore). No node compares its clock with
+    another node's: each compares two readings of its own clock.
+  - **Why suspension matters.** A clock that stops while the host sleeps
+    errs in opposite directions on the two sides:
+    - a candidate whose clock stopped waits longer in real time, which is
+      safe;
+    - a leader whose clock stopped resumes with its deadline apparently
+      still ahead, while real time, and etcd's lease clock, moved on. It
+      would serve after another node was promoted.
+  - **Known gap in the 1.5 implementation.** The lease clock of ADR 0026
+    (`SystemClock` in `knotrel-runtime`) reads Rust's `std::time::Instant`.
+    That is `CLOCK_MONOTONIC` on Linux and `CLOCK_UPTIME_RAW` on macOS,
+    and neither counts host suspension. The gap exists today, with or
+    without this design. It was reported to the maintainer with this ADR.
+    It is not changed here, and this design cannot be implemented before
+    it is closed.
+  - **Checker cases.** A suspension of the leader's host longer than
+    T_live, with a clock that counts it and with one that does not. The
+    first must never give two leaders; the second must show the gap.
+- **PO9. Drift is bounded by ρ, a deployment condition.**
+  - ρ is the drift margin of
+    [ADR 0026](0026-ownership-epochs-and-fencing.md) decision 4: 10 %, so
+    1 s on the 10 s lease. Every node's clock runs at a rate between
+    1 − ρ and 1 + ρ of real time. This is condition 5 of
+    [ADR 0029](0029-migration-transport-trust-boundary.md).
+  - The design uses ρ on both sides of PO1. The leader shortens D_alive by
+    ρ × T_live; the candidate waits T_live × (1 + ρ). Q3 = A keeps T_live
+    equal to the lease time-to-live, so the margin is the same 1 s as the
+    lease's.
+  - **When ρ is exceeded,** the deployment is unsupported, as ADR 0029
+    states. PO1 then no longer holds. A leader running slower than 1 − ρ,
+    or a candidate running faster than 1 + ρ, can overlap by at most the
+    excess rate error times T_live. During that overlap, the old leader
+    may serve linearizable reads that miss the new leader's writes, and
+    may acknowledge writes at the `leader` level that are then lost.
+    Writes at the `in_sync` level still need replicas, which stop fetching
+    from the old leader once they learn the new epoch.
+  - A VM pause that the guest's clock does not count is, for this proof,
+    an unbounded rate error. The deployment guide states that hypervisors
+    must keep the guest's boot-time clock advancing across pauses and live
+    migrations. Qualification checks it on the supported platforms.
+  - **Checker cases.** Clock rates at 1 − ρ and 1 + ρ on every pair of
+    nodes, which must pass. Rates past the bound, which must show the
+    overlap, so the limit of the proof is tested and not assumed.
+- **PO10. A suspension between a check and an action.** A process can
+  stop at any instruction: a GC pause, `SIGSTOP`, a VM pause, or laptop
+  sleep. The design keeps the order of ADR 0026 decision 4, so each check
+  follows the action it guards, and the clock of PO8 counts the pause.
+  - **The leader checks after the work.** The deadline
+    D = min(D_lease, D_alive) is checked again after the log sync, the
+    apply or the read, and before the answer.
+    - A suspension before that check: on resume, the check sees D passed.
+      A write then gets the unknown-outcome answer of
+      [ADR 0027](0027-owner-routing-and-no-effect-answers.md); a read is
+      not served.
+    - A suspension after that check: the answer was decided before D, when
+      no later leader existed (PO1). It leaves late, like an answer
+      delayed by the network. A read's linearization point stays before D.
+    - So a suspended leader never serves after its deadline. A write that
+      was acknowledged at the `leader` level and then delayed is in the
+      old leader's log only. That is the loss the `leader` level accepts
+      ([ADR 0039](0039-replication-acknowledgement-levels.md)).
+  - **The liveness write takes its send time first.** s_W is read before
+    the put is sent, as the renewal send time is in ADR 0026.
+    - A suspension between reading s_W and sending only moves D_alive
+      earlier in real time.
+    - A suspension after etcd applied the put but before its answer leaves
+      D_alive unextended until the answer arrives. D_alive still counts
+      from s_W, which precedes the apply.
+  - **The candidate reads t_obs after the observation.** t_obs is read
+    once etcd's answer with r_obs has arrived, so it follows the
+    observation in real time.
+    - A suspension of X before T_p only lengthens its wait.
+    - T_p's comparison on `mod_revision` still catches any liveness write
+      made meanwhile.
+  - **Checker cases.** A pause injected at each of these points:
+    - the leader between the work and the check;
+    - the leader between the check and the answer;
+    - the leader between reading s_W and the put;
+    - the leader between the put's apply and its answer;
+    - the candidate between its observation and T_p.
+- **PO11. An epoch change between a liveness write and its use.**
+  - The liveness key belongs to a node, not to a graph, and carries no
+    epoch. T_p always uses it together with the epoch comparison of
+    [ADR 0042](0042-promotion-and-fencing.md) decision 1: the catalog
+    still names ℓ at epoch e.
+  - Suppose the graph moves to e + 1 after X observed r_obs and before
+    T_p: by a switchover, a manual promotion, a migration cutover, or
+    another candidate's promotion. T_p then fails on the epoch comparison,
+    whatever the liveness key says. X starts again from the new leader's
+    key at e + 1.
+  - If ℓ wins the graph back at a later epoch, its liveness writes since
+    r_obs have changed `mod_revision`, so a stale observation fails.
+  - A claim left over from an earlier epoch is void by decision 4.
+  - **Checker cases.** Between X's observation and T_p:
+    - a switchover commits;
+    - another candidate is promoted;
+    - ℓ regains the graph at e + 2.
+
 ## Costs to evaluate
 
 - **etcd write load.** One put per node per renewal interval, replicated
@@ -133,8 +252,9 @@ writes liveness keys.
 ## Verification and qualification
 
 - **Verification.** The history checker of ADR 0038, with the attacker
-  actor, over partitions, pauses past T_live, lost write answers, and clock
-  rates at the edge of ρ.
+  actor, over partitions, process pauses and host suspensions past T_live
+  at each point of PO10, lost write answers, epoch changes during a
+  promotion (PO11), and clock rates at and past the edge of ρ (PO9).
 - **Qualification.** Control-plane write latency, and failover time with
   an attacker keeping the old lease alive, with and without the liveness
   key.
@@ -149,42 +269,19 @@ writes liveness keys.
   (Q13 = A).
 - **A per-graph lease.** It has the same keep-alive weakness. Rejected.
 
-## Open questions for the maintainer
+## Decided questions
 
-Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+Decided by the maintainer on 2026-12-17. The alternatives and their
+consequences are in the history of
+[#415](https://github.com/knotrel/knotrel/pull/415).
 
-- **Q1. Whether to pursue the design.**
-  - **Alternatives:**
-    - (a) evaluate it with #409 and #412: discharge PO1 to PO7 in the deterministic control plane and measure the costs, then decide on implementation for 1.10.0;
-    - (b) drop it and keep option A of ADR 0042 Q7: the residual, an alert and the root-revoke runbook.
-  - **Recommendation:** (a). It is the maintainer's stated preference, and it is the only design found that removes the keep-alive denial of failover without a root credential in the cluster.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | one etcd put per node per interval once implemented; none before | a second deadline and void-by-epoch claims to prove | failover no longer blocked by keep-alives | none: safety holds either way |
-    | (b) | none | unchanged | a compromised node or a stolen certificate can block failover until a root revoke | none |
-
-- **Q2. Scope of the second promotion path.**
-  - **Alternatives:**
-    - (a) promotion of replicated graphs only;
-    - (b) also adoption of a lost owner's graph (ADR 0031).
-  - **Recommendation:** (a). Adoption already needs the operator, who can run a root revoke. Promotion is where an automatic decision is blocked.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | no difference | fewer rules changed | adoption still waits for the old lease | none |
-    | (b) | no difference | ADR 0031 also amended | adoption no longer waits for the old lease | none |
-
-- **Q3. Liveness interval and T_live.**
-  - **Alternatives:**
-    - (a) the lease's own renewal interval (3 s) and time-to-live (10 s), both initial values to measure;
-    - (b) a longer interval (5 s) with T_live of 15 s.
-  - **Recommendation:** (a). Same detection time as today, and no new tuning dimension.
-  - **Consequences:**
-
-    | | Performance | Consistency | Availability | Data-loss risk |
-    | --- | --- | --- | --- | --- |
-    | (a) | about N/3 etcd writes per second | same proof either way | RTO as with leases | none |
-    | (b) | about N/5 etcd writes per second | same proof | a longer RTO | none |
+- **Q1. Whether to pursue the design: (a).** Evaluate it with #409 and
+  #412: discharge PO1 to PO11 in the deterministic control plane and
+  measure the costs, then decide on implementation for 1.10.0. Until
+  then, option A of ADR 0042 Q7 holds: the residual, an alert and the
+  root-revoke runbook.
+- **Q2. Scope of the second promotion path: (a).** Promotion of
+  replicated graphs only. Adoption (ADR 0031) keeps waiting for the old
+  lease, or a root revoke.
+- **Q3. Liveness interval and T_live: (a).** The lease's renewal interval
+  (3 s) and time-to-live (10 s), both initial values to measure.

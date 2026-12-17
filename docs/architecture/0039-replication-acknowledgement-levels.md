@@ -1,12 +1,11 @@
 # ADR 0039: acknowledgement levels, visibility, RPO and RTO of replicated graphs
 
-Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
-the general direction and chose option A for Q1 to Q6. The same decision
-made `in_sync` the default, with `min_in_sync` = 2 counting the leader,
-required an explicit operator choice for `leader`, and asked for separate
-durability and availability guarantees and a stated enforcement of the
-loss bound (decisions 1, 5 and 6). The ADR stays Proposed until final
-approval. Issue: [#403](https://github.com/knotrel/knotrel/issues/403),
+Status: Accepted on 2026-12-17 (knotrel/knotrel#415). The maintainer
+chose option A for Q1 to Q6. The same decision made `in_sync` the default,
+with `min_in_sync` = 2 counting the leader, required an explicit operator
+choice for `leader`, and asked for separate durability and availability
+guarantees and a stated enforcement of the loss bound (decisions 1, 5
+and 6). Issue: [#403](https://github.com/knotrel/knotrel/issues/403),
 design for [#162](https://github.com/knotrel/knotrel/issues/162) and
 [#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
 is implemented.

@@ -1,16 +1,14 @@
 # ADR 0040: read consistency on leaders and replicas
 
-Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
-the general direction, chose option A for Q1 (replica reads in 1.10.0) and
-Q4, and kept linearizable reads as the default, with possibly stale reads
-only by explicit opt-in. The maintainer asked for Q2 and Q3 to be revised:
-time since the last contact with the leader does not, on its own,
-guarantee freshness. The freshness mechanism is now a separate decision,
-proposed in
-[ADR 0044](0044-verifiable-freshness-of-replica-reads.md). This ADR stays
-Proposed until final approval. Issue:
-[#403](https://github.com/knotrel/knotrel/issues/403), design for
-[#162](https://github.com/knotrel/knotrel/issues/162) and
+Status: Accepted on 2026-12-17 (knotrel/knotrel#415). The maintainer
+chose option A for Q1 (replica reads in 1.10.0) and Q4, and kept
+linearizable reads as the default, with possibly stale reads only by
+explicit opt-in. Q2 and Q3 were revised at the maintainer's request: time
+since the last contact with the leader does not, on its own, guarantee
+freshness. The freshness mechanism is a separate decision,
+[ADR 0044](0044-verifiable-freshness-of-replica-reads.md), accepted on the
+same day. Issue: [#403](https://github.com/knotrel/knotrel/issues/403),
+design for [#162](https://github.com/knotrel/knotrel/issues/162) and
 [#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
 is implemented.
 
@@ -73,8 +71,8 @@ of the leader's history, possibly an older one.
      the returned `state_version`: never an uncommitted or divergent state,
      never a mix of two positions.
    - **Bounded staleness, demonstrated.** The answer contains every write
-     acknowledged before its own time minus `max_staleness_ms`, as proven
-     by ADR 0044. It may miss writes acknowledged after that point. When
+     acknowledged more than `max_staleness_ms` before the instant the
+     replica decided to serve it, as proven by ADR 0044 decision 3. It may miss writes acknowledged after that point. When
      the replica cannot demonstrate the bound, during a partition for
      example, it does not serve the read.
    - **Read-your-writes and monotonic reads.** These hold when the client
@@ -181,9 +179,9 @@ consequences are in the history of
 
 - **Q1. When replica reads arrive: (a).** In 1.10.0, with #412.
 - **Q2. The staleness bound: revised.** Contact age alone was not
-  accepted. The mechanism is proposed in
-  [ADR 0044](0044-verifiable-freshness-of-replica-reads.md), with its own
-  questions.
+  accepted. The mechanism is
+  [ADR 0044](0044-verifiable-freshness-of-replica-reads.md), accepted with
+  option A for its questions.
 - **Q3. Replica reads while the leader is lost: revised.** A replica
   serves them only while it can demonstrate the bound (ADR 0044).
 - **Q4. An unloaded `bounded` replica: (a).** It answers 421 to the

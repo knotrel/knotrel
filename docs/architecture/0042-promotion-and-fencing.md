@@ -1,18 +1,18 @@
 # ADR 0042: promotion of a replica and fencing of the old leader
 
-Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
-the general direction and chose option A for Q1 to Q6. The same decision
-asked for three things:
+Status: Accepted on 2026-12-17 (knotrel/knotrel#415). The maintainer
+chose option A for Q1 to Q6, and asked for three things:
 - an explanation of how automatic failover is authorized under #409, as
   opposed to a manual promotion (decision 6);
 - explicit consent, and an audit event, for every promotion that may lose
   data (decision 8);
 - option B of Q7 (a leader-written liveness key on which fencing depends)
   to be designed with #409 and #412. That design is a separate decision,
-  [ADR 0043](0043-leader-liveness-key-for-fencing.md), and is not
-  approved.
+  [ADR 0043](0043-leader-liveness-key-for-fencing.md). It is approved as a
+  design to evaluate in the #409 model, not for implementation. Until that
+  evaluation ends, option A of Q7 (decision 7) is the state.
 
-The ADR stays Proposed until final approval. Issue:
+Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) (manual promotion,
 1.9.0) and [#412](https://github.com/knotrel/knotrel/issues/412) (automatic
@@ -155,7 +155,8 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      holds: the old leader's local deadline depends only on its own
      renewals (ADR 0026 decision 4), so it stops serving anyway. The
      result is a denial of failover. Only a root `etcdctl lease revoke`
-     ends it, and the runbook for #413 must say so.
+     ends it, and the runbook written for the production gate
+     ([#413](https://github.com/knotrel/knotrel/issues/413)) must say so.
      [ADR 0043](0043-leader-liveness-key-for-fencing.md) proposes a design
      that removes this dependency. It is to be evaluated with #409 and
      #412 before any approval of its implementation.
@@ -309,7 +310,10 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
   equals the reported gap.
 - **Automatic failover.** Repeated runs of each scenario, over seeds in the
   simulation and over a fixed number of repetitions in the real-process
-  suite, are a gate of #412 and #413.
+  suite, are a gate of #412 and of the production gate #413. Passing them
+  promotes nothing by itself: cluster mode and replication become Stable
+  only once #413 has actually been passed and the maintainer has decided
+  so explicitly.
 
 ## Qualification (#190 cells)
 
@@ -377,5 +381,6 @@ consequences are in the history of
 - **Q6. Manual promotion under #409: (a).** An operator record, as #414
   Q11 decided.
 - **Q7. Lease keep-alives: moved.** The maintainer prefers to design
-  option B with #409 and #412. It is proposed as
-  [ADR 0043](0043-leader-liveness-key-for-fencing.md), not approved.
+  option B with #409 and #412. It is
+  [ADR 0043](0043-leader-liveness-key-for-fencing.md), approved as a design
+  to evaluate in the #409 model, not for implementation.

@@ -1,12 +1,12 @@
 # ADR 0038: per-graph replication by log shipping, with membership in etcd
 
-Status: **Proposed** on 2026-12-17. On 2026-12-17 the maintainer approved
-the general direction and chose option A for Q1 to Q5, and asked for the
-formal invariants added below. The ADR stays Proposed until final
-approval. Issue: [#403](https://github.com/knotrel/knotrel/issues/403),
-design for [#162](https://github.com/knotrel/knotrel/issues/162) (1.9.0)
-and [#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0).
-Nothing in this ADR is implemented.
+Status: Accepted on 2026-12-17 (knotrel/knotrel#415). The maintainer
+approved the direction with option A for Q1 to Q5, then approved the
+decision with the formal invariants below. Issue:
+[#403](https://github.com/knotrel/knotrel/issues/403), design for
+[#162](https://github.com/knotrel/knotrel/issues/162) (1.9.0) and
+[#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0). Nothing in
+this ADR is implemented.
 
 Roadmap set by the maintainer:
 
@@ -25,7 +25,8 @@ This is the first of seven ADRs on replication, one decision each:
   and placement;
 - [ADR 0042](0042-promotion-and-fencing.md): promotion and fencing;
 - [ADR 0043](0043-leader-liveness-key-for-fencing.md): a leader-written
-  liveness key for fencing (proposed design only, with #409 and #412);
+  liveness key for fencing (a design to evaluate in the #409 model, with
+  #412; not approved for implementation);
 - [ADR 0044](0044-verifiable-freshness-of-replica-reads.md): verifiable
   freshness of replica reads.
 
@@ -207,6 +208,37 @@ Facts this ADR builds on:
      field is self-reported, so it guards against operator error, not
      against a compromised node; the etcd roles are the control against
      the latter.
+   - **An unexpected `auth disable` at runtime** (ADR 0035 decision 1). A
+     node that finds etcd authentication turned off without the
+     operator's rollback record stops as on a lost lease. For replication:
+     - a leader stops committing and stops answering fetches. Its
+       replicas get no new freshness points, so their replica reads stop
+       within their bound (ADR 0044);
+     - a replica stops fetching and stops serving replica reads. The
+       leader removes it from `in_sync` after the lag timeout, like any
+       unreachable member.
+
+     The 30-second check is an interval, not a proven bound. The
+     end-to-end test that ADR 0035 requires, from `auth disable` to the
+     node stopping, includes a leader with replicas. It measures the time
+     to the leader's last commit and last fetch answer, and to a replica's
+     last replica read.
+   - **No replication token; what every node can read.** Every node can
+     read every Knotrel key: the `knotrel-read` role of ADR 0035
+     decision 3, and a compromised node in ADR 0037 decision 6. That
+     includes the replica-set records and the migration transfer tokens
+     of [ADR 0028](0028-planned-migration-and-bounded-cutover.md).
+     Replication therefore uses no bearer token. A fetch is authorized only
+     by three things:
+     - the peer's certificate (ADR 0034);
+     - the certificate's binding to the peer's live registration
+       (ADR 0033);
+     - the peer's membership in `replicas`, a record that only the leader
+       writes.
+
+     Reading a replica-set record or a transfer token gives no access to a
+     replication stream. No later change may add a replication secret
+     stored in etcd.
    - **What excludes a replica from the data stream.** It is membership in
      `replicas` and `in_sync`, a record that only the leader writes and
      that every fetch checks. The certificate binding to a live
@@ -216,6 +248,34 @@ Facts this ADR builds on:
      revive a lease that root has revoked, but a node that keeps its etcd
      user can register again with a new lease. The registration check above
      is therefore a condition, not the mechanism that excludes.
+
+     **What a compromised leader can do to its own replicas.** As the
+     owner it can already disrupt the graphs it owns (ADR 0037
+     decision 6). Toward their replicas it can:
+     - send arbitrary records, or report a false commit position or epoch.
+       Replicas trust the leader's content, as clients trust the owner's.
+       A replica read then serves what that leader would serve, and its
+       freshness proof (ADR 0044) rests on the leader's honesty;
+     - make a replica truncate records above the commit position the
+       replica learned. A truncation below it is refused (decision 7,
+       INV-4): the replica stops and keeps its files;
+     - remove replicas from `replicas` or `in_sync`, list an accomplice,
+       or set the lossy-failover consent, for the graphs it owns (ADR 0042
+       decision 6);
+     - send large answers. The replica's resources for the graph are
+       bounded as for any replica (ADR 0041), and the implementation
+       bounds the size of a fetch answer it accepts.
+
+     It cannot:
+     - touch the replica node's other graphs: an answer applies only to the
+       graph it names, at the epoch the replica learned;
+     - make the replica claim, serve as owner, or write any etcd key;
+     - act as the leader of a graph it does not own. The replica connects
+       only to the internal URL in the current owner's registration, and
+       checks the certificate against it.
+
+     On the 1.5 layout, until #409, any compromised node can also add
+     itself to any replica set (decision 9).
 
      **The three revocation outcomes of ADR 0033 decision 6.** All three
      were verified on a 3-member etcd; none carries a time guarantee. For a
@@ -592,7 +652,9 @@ The latency, lag, failover and memory cells are in ADRs 0039, 0041 and
 - `knotrel-storage` gains the epoch field and a log truncation operation
   for replicas. `knotrel-cluster` gains the replica-set record.
   `knotrel-server` gains the fetch endpoint on the internal listener. All
-  stay Experimental.
+  stay Experimental. They become Stable only once the production gate
+  ([#413](https://github.com/knotrel/knotrel/issues/413)) has actually been
+  passed and the maintainer has decided so explicitly.
 - The threat model gains the replication stream on boundary B8 and the
   replica-set record in asset A9. A compromised node listed in `replicas`
   can read the whole graph, as an owner can. On the 1.5 layout a
