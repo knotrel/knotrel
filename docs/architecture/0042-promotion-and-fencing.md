@@ -198,8 +198,9 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      own renewals (ADR 0026 decision 4). The outcome is temporary: while its
      etcd user can still write, it can register again and claim its graphs
      again at a new epoch, because the catalog still names it.
-   - **Revoke ownership** (removing its write role, then a lease revoke).
-     It can no longer register or claim, so its claims are gone for good.
+   - **Revoke ownership** (removing its `knotrel-write` role, then a lease
+     revoke). It keeps `knotrel-node-<id>`, so it can register again, but
+     it can no longer claim, so its claims are gone for good.
    - **Full exclusion** is revoke ownership plus ADR 0033's remaining steps
      (user deleted, etcd members restarted to cut its open watches,
      certificates and network removed), and its removal from every replica
@@ -239,8 +240,9 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    - **at the time:** `"accept_data_loss": true` in a manual promotion
      request, and under #409 in the operator record.
 
-   **Audit.** Every such promotion emits an audit event that records:
-   - the consent used;
+   **Audit.** Every such promotion emits a `promote` event with
+   `accept_data_loss: true` and `mode` (`manual` or `automatic`). It
+   records:
    - the candidate's synced position;
    - the old leader's last known commit position, if any;
    - the epochs;

@@ -202,9 +202,15 @@ Facts this ADR builds on:
      mode of ADR 0035. A node that finds etcd authentication unexpectedly
      disabled refuses to continue (maintainer's decision on #414), and its
      replicas leave the in-sync set like any unreachable member.
+   - **How the leader knows a node's mode.** Each node states in its own
+     registration whether it runs in the token-less migration mode. That
+     field is self-reported, so it guards against operator error, not
+     against a compromised node; the etcd roles are the control against
+     the latter.
    - **What excludes a replica from the data stream.** It is membership in
-     `replicas`, a record that only the leader writes and that every fetch
-     checks. It is never lease expiry: etcd does not authorize lease
+     `replicas` and `in_sync`, a record that only the leader writes and
+     that every fetch checks. The certificate binding to a live
+     registration is a second check, not an exclusion mechanism. It is never lease expiry: etcd does not authorize lease
      keep-alives (ADR 0033 decision 6), so a revoked node's registration can
      be kept live by anyone holding an accepted client certificate. The
      registration check above is a second condition, not the one that
@@ -217,16 +223,19 @@ Facts this ADR builds on:
        registration lapses, so the leader removes it from `in_sync`. It may
        register again while its etcd user exists, and catch up again
        while it is still in `replicas`;
-     - *revoke ownership* (removing its write role, then a lease revoke)
-       stops it from registering or claiming. A replica owns nothing, and
-       its data stream still stops only through the next step;
+     - *revoke ownership* (removing its `knotrel-write` role, then a lease
+       revoke) stops it from claiming. It keeps `knotrel-node-<id>`, so it
+       can still register. A replica owns nothing, and its data stream
+       still stops only through the next step;
      - *removal from the data stream* is the replication-specific step: the
        leader, or the operator through the leader, removes it from
        `replicas` and `in_sync` in one transaction (event `replica_remove`).
        Its next fetch is refused, whatever its lease or registration. The
        admin routes list the replica sets that name a node, so the operator
        can remove it from all of them;
-     - *full exclusion* is ADR 0033's: user deleted, lease revoked, the
+     - *full exclusion* is ADR 0033's, and only it stops the node from
+       registering, since a revoked lease cannot be revived by keep-alives:
+       user deleted, lease revoked, the
        etcd members restarted to cut its open watches, then its
        certificates and network access removed. It comes together with
        removal from every replica set. Until the members restart, an open
@@ -272,11 +281,18 @@ Facts this ADR builds on:
     from `KNOTREL_AUDIT`, because the actor is the node's etcd identity,
     not a gateway subject.
 
-    **Fields.** Events use that target's fields: `node`, `graph`, `epoch`,
-    `revision` (the etcd revision of the transaction), `outcome` and
-    `reason`. Replication adds fields only where an event needs them:
-    `peer`, `from` and `to` positions, `consent`, `lag`. Each event is
-    written by the node that performs the transition.
+    **Fields.** Events use that target's fields, at INFO level:
+    - `event`, in snake_case;
+    - `node`, `graph`, `epoch`;
+    - `revision`, the etcd revision of the transaction;
+    - `outcome`: `applied`, `refused` or `lost`;
+    - `reason`.
+
+    The target is the category, so there is no category field.
+    Replication adds fields only where an event needs them: `peer`, `from`
+    and `to` positions, `mode` (`manual` or `automatic`),
+    `accept_data_loss`, `lag`. Each event is written by the node that
+    performs the transition.
 
     | Event | Written by | When |
     | --- | --- | --- |
@@ -286,8 +302,8 @@ Facts this ADR builds on:
     | `commit_blocked`, `commit_unblocked` | leader | ADR 0039 decision 4 |
     | `lag_refusal_start`, `lag_refusal_end` | leader | ADR 0039 decision 6 |
     | `truncate` | replica | decision 7, with `from` and `to` |
-    | `lost_acknowledged_writes` | rejoining old leader | ADR 0041 decision 7, with the count |
-    | `promote_request`, `promote` | receiving node, candidate | ADR 0042 decisions 1, 2 and 5, with `consent` |
+    | `lost_acknowledged_write` | rejoining old leader | ADR 0041 decision 7, one event per range, with the count |
+    | `promote_request`, `promote` | receiving node, candidate | ADR 0042 decisions 1, 2 and 5, with `mode` and `accept_data_loss` |
     | `demote` | old leader | it rejoins as a replica of a later epoch |
     | `switchover_start`, `switchover_commit`, `switchover_abort` | leader, target | ADR 0042 decision 4 |
     | `peer_refused` | leader | a fetch refused on the internal listener, aggregated per peer and reason, the same event the identity ADRs define |
