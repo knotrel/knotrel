@@ -12,6 +12,11 @@ final decision comes with #409, after the protocol is checked on the
 deterministic in-memory control plane and before any etcd change. Nothing is
 implemented.
 
+Decision 4 (who readers believe) is superseded by
+[ADR 0045](0045-signed-handover-receipts.md) (signed handover receipts),
+which also amends the handover, deletion and tenant-count points of
+decision 3 and the parts of decision 6 that depend on decision 4.
+
 Related: [ADR 0026](0026-ownership-epochs-and-fencing.md) (the invariants
 kept), [ADR 0028](0028-planned-migration-and-bounded-cutover.md),
 [ADR 0030](0030-graph-creation-in-cluster-mode.md),
