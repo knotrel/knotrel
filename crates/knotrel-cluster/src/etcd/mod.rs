@@ -31,8 +31,8 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
 use crate::token::TransferToken;
 
-pub(crate) use codec::{base64_decode, base64_encode};
 use codec::{Key, Layout, prefix_end};
+pub(crate) use codec::{base64_decode, base64_encode};
 use transport::{Failure, Lane, Transport};
 
 /// How often a transaction is retried when a value it read changed before
@@ -234,7 +234,9 @@ impl EtcdControlPlane {
     /// ([`Lane::Lease`]): catalog traffic cannot hold up a keep-alive.
     async fn lease_call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
         let body = serde_json::to_vec(body).expect("a JSON value always encodes");
-        self.auth.post(&self.transport, Lane::Lease, path, body).await
+        self.auth
+            .post(&self.transport, Lane::Lease, path, body)
+            .await
     }
 
     async fn range(&self, body: Json) -> ControlPlaneResult<(u64, Vec<Kv>)> {

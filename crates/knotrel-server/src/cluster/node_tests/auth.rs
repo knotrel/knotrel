@@ -16,10 +16,13 @@ use crate::EtcdAuthMode;
 /// The bound of ADR 0035: one probe interval plus one request timeout.
 const BOUND: Duration = Duration::from_secs(10);
 
-/// A password file that every node of these tests reads.
+/// A password file of its own for each call: tests run in parallel, and a
+/// file rewritten by one test could be read empty by another.
 fn password_file() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path =
-        std::env::temp_dir().join(format!("knotrel-etcd-password-{}", std::process::id()));
+        std::env::temp_dir().join(format!("knotrel-etcd-password-{}-{n}", std::process::id()));
     std::fs::write(&path, "secret\n").unwrap();
     path
 }
@@ -213,7 +216,10 @@ async fn a_transition_node_records_that_it_saw_authentication_on() {
     let node = transition(&plane, false);
     node.config.verify_etcd_cluster().await.unwrap();
     assert!(!auth_seen(&node.dir));
-    assert_eq!(node.cluster().probe_auth().await, Some(AuthProbe::Migrating));
+    assert_eq!(
+        node.cluster().probe_auth().await,
+        Some(AuthProbe::Migrating)
+    );
     node.cluster().join().await.unwrap();
     assert!(!node.cluster().auth_fenced());
 

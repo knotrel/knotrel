@@ -1320,14 +1320,13 @@ impl ServerConfig {
             let data_dir = self
                 .data_dir()
                 .expect("cluster_prerequisite requires a data directory");
-            let link = crate::cluster::ControlPlaneLink::etcd(&settings, data_dir).map_err(
-                |error| {
+            let link =
+                crate::cluster::ControlPlaneLink::etcd(&settings, data_dir).map_err(|error| {
                     ConfigError(format!(
                         "{}: the etcd TLS credentials cannot be loaded: {error}",
                         Setting::ClusterEtcdEndpoints
                     ))
-                },
-            )?;
+                })?;
             settings.link = Some(link);
         }
         if let Some(link) = settings.link.as_mut() {
@@ -4367,14 +4366,20 @@ pub(crate) mod tests {
             (
                 &[
                     ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
-                    ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", "/nonexistent/knotrel-pw"),
+                    (
+                        "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                        "/nonexistent/knotrel-pw",
+                    ),
                 ],
                 "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE: /nonexistent/knotrel-pw cannot be used",
             ),
             (
                 &[
                     ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
-                    ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", empty.to_str().unwrap()),
+                    (
+                        "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                        empty.to_str().unwrap(),
+                    ),
                 ],
                 "the file is empty",
             ),
@@ -4403,7 +4408,10 @@ pub(crate) mod tests {
                 ("KNOTREL_CLUSTER_TENANT_MAX_GRAPHS", "10"),
                 ("KNOTREL_CLUSTER_ANTI_AFFINITY", "tenant"),
                 ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
-                ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", "/etc/knotrel/etcd-password"),
+                (
+                    "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                    "/etc/knotrel/etcd-password",
+                ),
             ])
             .filter(|(key, _)| key.starts_with("KNOTREL_CLUSTER_"))
         {

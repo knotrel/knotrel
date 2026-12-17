@@ -254,7 +254,9 @@ fn record_auth_seen(data_dir: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write as _;
     let path = data_dir.join(AUTH_SEEN_FILE);
     let mut file = std::fs::File::create(&path)?;
-    file.write_all(b"this node authenticated to etcd; KNOTREL_CLUSTER_ETCD_AUTH=none removes this file\n")?;
+    file.write_all(
+        b"this node authenticated to etcd; KNOTREL_CLUSTER_ETCD_AUTH=none removes this file\n",
+    )?;
     file.sync_all()?;
     #[cfg(unix)]
     std::fs::File::open(data_dir)?.sync_all()?;
@@ -294,7 +296,9 @@ pub(crate) async fn verify_etcd_auth(
     if link.etcd_auth == crate::EtcdAuthMode::None {
         return match forget_auth_seen(data_dir) {
             Ok(true) => {
-                tracing::info!("etcd authentication is off; the record that it was seen on is deleted");
+                tracing::info!(
+                    "etcd authentication is off; the record that it was seen on is deleted"
+                );
                 Ok(())
             }
             Ok(false) => Ok(()),
@@ -312,13 +316,17 @@ pub(crate) async fn verify_etcd_auth(
             link.etcd_auth.as_str()
         )),
         Ok(Ok(AuthProbe::Migrating)) => {
-            tracing::warn!("etcd has authentication off; this transition node works without a token until it is on");
+            tracing::warn!(
+                "etcd has authentication off; this transition node works without a token until it is on"
+            );
             Ok(())
         }
         Ok(Ok(AuthProbe::Enabled { .. })) => {
             if link.etcd_auth == crate::EtcdAuthMode::Transition && !auth_seen(data_dir) {
                 record_auth_seen(data_dir).map_err(|error| {
-                    format!("the record that etcd authentication was seen on cannot be written: {error}")
+                    format!(
+                        "the record that etcd authentication was seen on cannot be written: {error}"
+                    )
                 })?;
             }
             Ok(())
@@ -338,7 +346,9 @@ pub(crate) async fn verify_etcd_auth(
             Ok(())
         }
         Err(_) => {
-            tracing::warn!("etcd authentication cannot be checked yet; the node checks it every 5 seconds");
+            tracing::warn!(
+                "etcd authentication cannot be checked yet; the node checks it every 5 seconds"
+            );
             Ok(())
         }
     }
@@ -822,24 +832,38 @@ impl ClusterNode {
         };
         if was_fenced {
             tracing::info!(node = %self.inner.node, "etcd authentication is on again; rejoining the cluster");
-            audit::Event::new("etcd_auth_enabled", &self.inner.node).applied("authentication on again");
+            audit::Event::new("etcd_auth_enabled", &self.inner.node)
+                .applied("authentication on again");
         }
         if record_changed {
             if rollback {
                 tracing::warn!(node = %self.inner.node, "the etcd rollback record is set: turning etcd authentication off will not stop this node");
-                audit::Event::new("etcd_auth_rollback_record", &self.inner.node).applied("rollback record set");
+                audit::Event::new("etcd_auth_rollback_record", &self.inner.node)
+                    .applied("rollback record set");
             } else {
-                audit::Event::new("etcd_auth_rollback_record", &self.inner.node).applied("rollback record deleted");
+                audit::Event::new("etcd_auth_rollback_record", &self.inner.node)
+                    .applied("rollback record deleted");
             }
         }
         if self.inner.link.etcd_auth == crate::EtcdAuthMode::Transition {
-            let dir = self.inner.persistence.catalog().layout().root().to_path_buf();
+            let dir = self
+                .inner
+                .persistence
+                .catalog()
+                .layout()
+                .root()
+                .to_path_buf();
             if !auth_seen(&dir) {
-                let recorded =
-                    crate::graphs::joined(tokio::task::spawn_blocking(move || record_auth_seen(&dir)).await);
+                let recorded = crate::graphs::joined(
+                    tokio::task::spawn_blocking(move || record_auth_seen(&dir)).await,
+                );
                 match recorded {
-                    Ok(()) => tracing::info!(node = %self.inner.node, "authenticated to etcd; this transition node now behaves as password"),
-                    Err(error) => tracing::warn!(node = %self.inner.node, %error, "the record that etcd authentication was seen on cannot be written"),
+                    Ok(()) => {
+                        tracing::info!(node = %self.inner.node, "authenticated to etcd; this transition node now behaves as password")
+                    }
+                    Err(error) => {
+                        tracing::warn!(node = %self.inner.node, %error, "the record that etcd authentication was seen on cannot be written")
+                    }
                 }
             }
         }
@@ -1655,7 +1679,9 @@ impl ClusterNode {
             .await
         {
             Ok(entry) => {
-                event.revision(entry.revision).applied("creation confirmed by its owner");
+                event
+                    .revision(entry.revision)
+                    .applied("creation confirmed by its owner");
                 Ok(())
             }
             Err(error) => {

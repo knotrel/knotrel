@@ -34,10 +34,10 @@ use std::process::Command;
 use std::time::Duration;
 
 use knotrel_cluster::{
-    AuthProbe, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, CutoverPosition,
-    Drain, EtcdAuth, EtcdConfig, EtcdControlPlane, Epoch, GraphId, LeaseId, LeaseTtl,
-    MigrationState, NewGraph, NewMigration, NewMoveRequest, NodeRegistration, ReservationRequest,
-    Room, TenantId, TransferRequest, TransferToken, WatchScope,
+    AuthProbe, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError,
+    CutoverPosition, Drain, Epoch, EtcdAuth, EtcdConfig, EtcdControlPlane, GraphId, LeaseId,
+    LeaseTtl, MigrationState, NewGraph, NewMigration, NewMoveRequest, NodeRegistration,
+    ReservationRequest, Room, TenantId, TransferRequest, TransferToken, WatchScope,
 };
 use serde_json::{Value, json};
 
@@ -99,8 +99,7 @@ impl Settings {
 }
 
 fn b64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in bytes.chunks(3) {
         let n = chunk
@@ -254,10 +253,7 @@ impl<'a> Root<'a> {
         if let Some(end) = end {
             perm["range_end"] = json!(b64(end.as_bytes()));
         }
-        self.call(
-            "/v3/auth/role/grant",
-            &json!({"name": role, "perm": perm}),
-        );
+        self.call("/v3/auth/role/grant", &json!({"name": role, "perm": perm}));
     }
 
     /// The shared roles of decision 3.
@@ -270,7 +266,12 @@ impl<'a> Root<'a> {
         let nodes = format!("{p}nodes/");
         self.grant("knotrel-write", "WRITE", p, Some(&admin));
         self.grant("knotrel-write", "WRITE", &prefix_end(&admin), Some(&nodes));
-        self.grant("knotrel-write", "WRITE", &prefix_end(&nodes), Some(&prefix_end(p)));
+        self.grant(
+            "knotrel-write",
+            "WRITE",
+            &prefix_end(&nodes),
+            Some(&prefix_end(p)),
+        );
     }
 
     /// Node `id`'s user, with the three roles of decision 3.
@@ -289,10 +290,7 @@ impl<'a> Root<'a> {
 
     /// `etcdctl user revoke-role`.
     fn revoke_role(&self, user: &str, role: &str) {
-        self.call(
-            "/v3/auth/user/revoke",
-            &json!({"name": user, "role": role}),
-        );
+        self.call("/v3/auth/user/revoke", &json!({"name": user, "role": role}));
     }
 
     /// `etcdctl put`.
@@ -320,10 +318,7 @@ impl<'a> Root<'a> {
 
 /// A password file for node `id`.
 fn password_file(id: &str, password: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "knotrel-etcd-auth-{id}-{}",
-        std::process::id()
-    ));
+    let path = std::env::temp_dir().join(format!("knotrel-etcd-auth-{id}-{}", std::process::id()));
     std::fs::write(&path, format!("{password}\n")).unwrap();
     path
 }
@@ -580,7 +575,11 @@ async fn per_node_roles_allow_every_node_operation_and_isolate_registrations() {
     let n0 = Node::join(n0.cp, "n0").await;
     for id in [&g, &adopted_graph] {
         let entry = n1.cp.graph(id.clone()).await.unwrap().unwrap();
-        let deleting = n1.cp.mark_deleting(id.clone(), entry.revision).await.unwrap();
+        let deleting = n1
+            .cp
+            .mark_deleting(id.clone(), entry.revision)
+            .await
+            .unwrap();
         n1.cp
             .remove_graph(id.clone(), deleting.revision, n1.id.clone())
             .await

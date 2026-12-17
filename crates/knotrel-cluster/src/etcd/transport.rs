@@ -717,9 +717,9 @@ mod tests {
             let calls: Vec<_> = (0..CATALOG_CONNECTIONS * 10)
                 .map(|_| {
                     let client = Arc::clone(&client);
-                    tokio::spawn(
-                        async move { client.post(Lane::Catalog, "/a", b"{}".to_vec(), None).await },
-                    )
+                    tokio::spawn(async move {
+                        client.post(Lane::Catalog, "/a", b"{}".to_vec(), None).await
+                    })
                 })
                 .collect();
             for call in calls {
@@ -864,14 +864,23 @@ mod tests {
         })
         .await;
         let client = transport(vec![endpoint], Duration::from_millis(300));
-        let refused = client.stream("/refused", b"{}".to_vec(), None).await.unwrap_err();
+        let refused = client
+            .stream("/refused", b"{}".to_vec(), None)
+            .await
+            .unwrap_err();
         assert!(
             matches!(refused, Failure::Status { code: 3, .. }),
             "{refused:?}"
         );
-        let closed = client.stream("/closed", b"{}".to_vec(), None).await.unwrap_err();
+        let closed = client
+            .stream("/closed", b"{}".to_vec(), None)
+            .await
+            .unwrap_err();
         assert!(matches!(closed, Failure::Sent(_)), "{closed:?}");
-        let hung = client.stream("/hang", b"{}".to_vec(), None).await.unwrap_err();
+        let hung = client
+            .stream("/hang", b"{}".to_vec(), None)
+            .await
+            .unwrap_err();
         assert!(matches!(hung, Failure::Sent(_)), "{hung:?}");
     }
 }

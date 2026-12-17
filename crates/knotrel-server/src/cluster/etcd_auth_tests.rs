@@ -10,6 +10,11 @@
 //! The deterministic check of the same bound, at every phase of the probe
 //! interval, is `node_tests::auth` on the in-memory control plane.
 //!
+//! **Leader changes.** When `KNOTREL_TEST_ETCD_AUTH_HOOK` is set, the test
+//! runs it with `sh -c` right after each disable, while it measures, for
+//! example a command that moves the etcd leader. `scripts/etcd-stall-check.sh`
+//! runs this test against a three-member etcd with a leader move.
+//!
 //! The test runs only against the authentication etcd of
 //! `scripts/start-test-etcd.sh`: `KNOTREL_TEST_ETCD_AUTH_ENDPOINTS`, with
 //! `KNOTREL_TEST_ETCD_CA` and a client certificate without a common name in
@@ -26,9 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::http::StatusCode;
-use knotrel_cluster::{
-    ControlPlane, EtcdAuth, EtcdConfig, EtcdControlPlane, MemoryControlPlane,
-};
+use knotrel_cluster::{ControlPlane, EtcdAuth, EtcdConfig, EtcdControlPlane, MemoryControlPlane};
 use serde_json::{Value, json};
 
 use crate::EtcdAuthMode;
@@ -78,8 +81,7 @@ impl Settings {
 }
 
 fn b64(text: &str) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     for chunk in text.as_bytes().chunks(3) {
         let n = chunk
@@ -187,7 +189,11 @@ impl Root {
         );
         for (user, password, roles) in [
             ("root", ROOT_PASSWORD, &["root"][..]),
-            ("n1", PASSWORD, &["knotrel-read", "knotrel-write", "knotrel-node-n1"]),
+            (
+                "n1",
+                PASSWORD,
+                &["knotrel-read", "knotrel-write", "knotrel-node-n1"],
+            ),
         ] {
             root.call(
                 "/v3/auth/user/add",
@@ -203,8 +209,18 @@ impl Root {
         let end = prefix_end(PREFIX);
         let grants = [
             ("knotrel-read", "READ", PREFIX.to_owned(), Some(end.clone())),
-            ("knotrel-write", "WRITE", PREFIX.to_owned(), Some(admin.clone())),
-            ("knotrel-write", "WRITE", prefix_end(&admin), Some(nodes.clone())),
+            (
+                "knotrel-write",
+                "WRITE",
+                PREFIX.to_owned(),
+                Some(admin.clone()),
+            ),
+            (
+                "knotrel-write",
+                "WRITE",
+                prefix_end(&admin),
+                Some(nodes.clone()),
+            ),
             ("knotrel-write", "WRITE", prefix_end(&nodes), Some(end)),
             ("knotrel-node-n1", "WRITE", format!("{nodes}n1"), None),
         ];
@@ -256,10 +272,7 @@ async fn on_etcd_an_unexpected_disable_turns_ready_to_503_within_the_bound() {
     };
     let mut root = Root::reset(settings.clone());
     root.enable();
-    let file = std::env::temp_dir().join(format!(
-        "knotrel-etcd-auth-bound-{}",
-        std::process::id()
-    ));
+    let file = std::env::temp_dir().join(format!("knotrel-etcd-auth-bound-{}", std::process::id()));
     std::fs::write(&file, format!("{PASSWORD}\n")).unwrap();
     let mut config = EtcdConfig::new(
         settings.endpoints.clone(),
@@ -305,6 +318,12 @@ async fn on_etcd_an_unexpected_disable_turns_ready_to_503_within_the_bound() {
         tokio::time::sleep(offset).await;
         root.disable();
         let answered = Instant::now();
+        let hook = setting("KNOTREL_TEST_ETCD_AUTH_HOOK").map(|hook| {
+            std::thread::spawn(move || {
+                let status = Command::new("sh").args(["-c", &hook]).status();
+                assert!(status.is_ok_and(|status| status.success()), "{hook}");
+            })
+        });
         while ready(&node).await == StatusCode::OK {
             assert!(
                 answered.elapsed() <= LIMIT,
@@ -313,6 +332,9 @@ async fn on_etcd_an_unexpected_disable_turns_ready_to_503_within_the_bound() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let detected = answered.elapsed();
+        if let Some(hook) = hook {
+            hook.join().expect("the hook ran");
+        }
         assert!(!node.cluster().has_valid_lease(), "run {run}");
         measured.push((offset, detected));
         root.enable();
@@ -321,7 +343,11 @@ async fn on_etcd_an_unexpected_disable_turns_ready_to_503_within_the_bound() {
     for (run, (offset, detected)) in measured.iter().enumerate() {
         eprintln!("  run {run:2}: {offset:>6.3?} -> {detected:.3?}");
     }
-    let worst = measured.iter().map(|(_, detected)| *detected).max().unwrap();
+    let worst = measured
+        .iter()
+        .map(|(_, detected)| *detected)
+        .max()
+        .unwrap();
     eprintln!("worst: {worst:.3?} (limit {LIMIT:?})");
     assert!(worst <= LIMIT);
     root.disable();

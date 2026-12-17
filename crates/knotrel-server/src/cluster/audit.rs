@@ -146,8 +146,7 @@ mod tests {
                 .applied("claimed");
             Event::new("register", &node).refused("no lease");
             Event::new("lease_lost", &node).lost("expired");
-            Event::new("claim", &node)
-                .failed(&ControlPlaneError::OutcomeUnknown("timeout".into()));
+            Event::new("claim", &node).failed(&ControlPlaneError::OutcomeUnknown("timeout".into()));
             Event::new("claim", &node).failed(&ControlPlaneError::Unavailable("down".into()));
         });
         let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();

@@ -399,9 +399,7 @@ impl Authenticator {
             Err(failure) if bad_password(&failure) => return Ok(AuthProbe::Refused),
             other => other.map_err(Failure::for_read)?,
         };
-        let rollback = kvs(&answer)?
-            .first()
-            .is_some_and(|kv| kv.value == ROLLBACK);
+        let rollback = kvs(&answer)?.first().is_some_and(|kv| kv.value == ROLLBACK);
         let outcome = lock(&self.guard).observe_enabled(Some(rollback));
         self.refresh_if_due(transport).await;
         Ok(outcome)
@@ -832,7 +830,10 @@ mod tests {
         );
         let empty = password_file("empty", "\n");
         for (auth, what) in [
-            (EtcdAuth::password("n1", "/nonexistent/knotrel-pw"), "cannot read"),
+            (
+                EtcdAuth::password("n1", "/nonexistent/knotrel-pw"),
+                "cannot read",
+            ),
             (EtcdAuth::password("n1", &empty), "is empty"),
             (EtcdAuth::password("", &empty), "user name"),
         ] {
@@ -842,7 +843,10 @@ mod tests {
         let file = password_file("debug", "hunter2");
         let auth = Authenticator::new(EtcdAuth::password("n1", &file), "/k/").unwrap();
         let debug = format!("{auth:?}");
-        assert!(debug.contains("n1") && !debug.contains("hunter2"), "{debug}");
+        assert!(
+            debug.contains("n1") && !debug.contains("hunter2"),
+            "{debug}"
+        );
         for path in [empty, file] {
             let _ = std::fs::remove_file(path);
         }

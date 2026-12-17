@@ -3414,7 +3414,11 @@ export interface operations {
       /**
        * @description Server is not ready: starting up, draining for shutdown or graph worker failed
        *     (both modes); in source-managed mode also uninitialized, loading, catching up,
-       *     stale (expired feeder lease) or desynchronized. A probe that exceeded
+       *     stale (expired feeder lease) or desynchronized. In cluster mode (Experimental,
+       *     new in 1.8) also `unavailable` while the node is stopped because etcd
+       *     authentication was turned off without the rollback record
+       *     (`KNOTREL_CLUSTER_ETCD_AUTH=password`, or `transition` once authentication was
+       *     seen on); it becomes ready again by itself once authentication is on. A probe that exceeded
        *     `KNOTREL_REQUEST_TIMEOUT_MS` would instead get an `ErrorOutcome` with
        *     `request_timeout`; the probe takes no lock, so this does not happen in practice.
        */

@@ -333,8 +333,10 @@ pub(crate) const SIMPLE_TOKEN_LIFETIME_SECS: u64 = 300;
 /// etcd can neither make the node refresh in a loop nor never.
 pub(crate) fn token_lifetime_secs(token: &str, now_unix: u64) -> u64 {
     let exp = jwt_exp(token);
-    exp.map_or(SIMPLE_TOKEN_LIFETIME_SECS, |exp| exp.saturating_sub(now_unix))
-        .clamp(10, 86_400)
+    exp.map_or(SIMPLE_TOKEN_LIFETIME_SECS, |exp| {
+        exp.saturating_sub(now_unix)
+    })
+    .clamp(10, 86_400)
 }
 
 /// The `exp` claim of a JWT (`header.payload.signature`, base64url), if
@@ -443,8 +445,17 @@ mod tests {
         assert_eq!(token_lifetime_secs(&jwt, 2000), 10);
         assert_eq!(token_lifetime_secs(&jwt, 0), 1000);
         // A simple token: `<random>.<index>`.
-        assert_eq!(token_lifetime_secs("AbCdEf.42", 0), SIMPLE_TOKEN_LIFETIME_SECS);
-        assert_eq!(token_lifetime_secs("a.!!!.c", 0), SIMPLE_TOKEN_LIFETIME_SECS);
-        assert_eq!(token_lifetime_secs("a.b.c.d", 0), SIMPLE_TOKEN_LIFETIME_SECS);
+        assert_eq!(
+            token_lifetime_secs("AbCdEf.42", 0),
+            SIMPLE_TOKEN_LIFETIME_SECS
+        );
+        assert_eq!(
+            token_lifetime_secs("a.!!!.c", 0),
+            SIMPLE_TOKEN_LIFETIME_SECS
+        );
+        assert_eq!(
+            token_lifetime_secs("a.b.c.d", 0),
+            SIMPLE_TOKEN_LIFETIME_SECS
+        );
     }
 }
