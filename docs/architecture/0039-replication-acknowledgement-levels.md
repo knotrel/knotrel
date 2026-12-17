@@ -82,8 +82,8 @@ and a 10 % drift margin.
    | Level | Acknowledged when | RPO if an in-sync replica is promoted | RPO if every in-sync copy is lost | RTO, manual (1.9.0) | RTO, automatic (1.10.0) |
    | --- | --- | --- | --- | --- | --- |
    | none (durable, 1.4–1.8) | leader synced | — | 0 if the owner's disk survives and is adopted; else back to the last backup | the owner's return or an adoption, both operator-driven | — |
-   | `leader` | leader synced | **not zero**: the writes acknowledged and not yet synced on the promoted replica, at most the lag bound of ADR 0041 decision 6 | back to the last backup, or adoption of a surviving disk | operator time + lease expiry (≤ 10 s after a crash, 0 after a graceful release) + promotion | only with the opt-in of ADR 0042 Q2; then as `in_sync`, with the same RPO as manual |
-   | `in_sync` | leader and every in-sync member synced, at least `min_in_sync` copies | **0** | back to the last backup, or adoption of a surviving disk | operator time + lease expiry + promotion | lease expiry (≤ 10 s) + promotion and re-replication; expected 10–15 s, measured in #190 |
+   | `leader` | leader synced | **not zero**: the writes acknowledged and not yet synced on the promoted replica, at most the lag bound of ADR 0041 decision 6 | back to the last backup, or adoption of a surviving disk | operator time + the end of the old lease (its expiry after a crash, at once after a graceful release, or a root `lease revoke`) + promotion | only with the opt-in of ADR 0042 Q2; then as `in_sync`, with the same RPO as manual |
+   | `in_sync` | leader and every in-sync member synced, at least `min_in_sync` copies | **0** | back to the last backup, or adoption of a surviving disk | operator time + the end of the old lease + promotion | the end of the old lease (normally its expiry, one time-to-live after the last keep-alive) + promotion and re-replication; measured in #190, no time promised |
 
    - **The RTO depends on clients too.** In every row, clients still have
      to follow the hint to the new leader (ADR 0027 decision 7).
@@ -93,9 +93,15 @@ and a 10 % drift margin.
      ADR 0029).
    - **`leader` is never zero-loss.** The documentation, the API reference
      and the admin routes never describe it so.
-   - **Numbers are criteria, not promises.** As in ADR 0021 decision 8,
-     the RTO figures become criteria declared before collection in #190,
-     not promises in the API contract.
+   - **No time is promised.** As in ADR 0021 decision 8, and following
+     the maintainer's rule against time guarantees that tests have not
+     shown, the table gives the terms the RTO is made of. Measured values
+     come from #190, with criteria declared before collection.
+   - **The old lease can outlive its leader.** etcd does not authorize
+     lease keep-alives (ADR 0033 decision 6), so any holder of an accepted
+     client certificate can keep a failed leader's lease alive. Until a
+     root `lease revoke`, that blocks promotion in both columns. Safety is
+     unaffected (ADR 0042 decision 5).
 6. **What the operator sees.** Each replicated graph exposes:
    - its level, `min_in_sync` and the in-sync set;
    - per replica, the synced and applied positions, the lag in records and
@@ -198,63 +204,78 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 ## Open questions for the maintainer
 
-- **Q1. Which levels in 1.9.0.**
+Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+
+- **Q1. Acknowledgement levels in 1.9.0.**
   - **Alternatives:**
     - (a) `leader` and `in_sync`;
     - (b) `in_sync` only;
-    - (c) also a quorum level.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): operators choose between RPO 0 and lower latency, and `leader`
-      is documented as lossy.
-    - (b): simpler, but there is no asynchronous standby for
-      latency-sensitive graphs.
-    - (c): needs a different protocol (ADR 0038 Q1).
+    - (c) `leader`, `in_sync` and a majority quorum.
+  - **Recommendation:** (a). Operators get an explicit choice between RPO 0 and the latency of an unreplicated graph. A quorum level would need another protocol (ADR 0038 Q1).
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | `leader`: the latency of ADR 0019; `in_sync`: plus a round trip and a remote fsync | `leader`: a reader can see a write that a promotion later loses; `in_sync`: linearizable, nothing lost | `leader` keeps writing while replicas are down, up to the lag bound; `in_sync` stops below `min_in_sync` | `leader`: up to the lag bound; `in_sync`: 0 |
+    | (b) | always plus a round trip | linearizable | stops below `min_in_sync` | 0 |
+    | (c) | a quorum waits for the fastest majority | needs elections, which conflicts with ADR 0038 | survives a minority loss | 0, if the protocol supported it |
+
 - **Q2. Visibility at `in_sync`.**
   - **Alternatives:**
-    - (a) visible only after commit, holding the lock;
+    - (a) visible only after commit, holding the write lock;
     - (b) visible after the leader's local sync.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): reads on a replicated graph wait for the replication round of
-      the writes ahead of them.
-    - (b): faster reads, but a reader can see a write that a promotion
-      later loses, and "RPO 0" would apply to acknowledgements only, not to
-      what readers saw.
+  - **Recommendation:** (a). RPO 0 then covers what readers saw, not only what writers were told. It follows the maintainer's ADR 0019 decision Q3 (visibility after durability).
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | reads wait for the replication round of the writes queued ahead; writers are serialized with the round trip | linearizable, reads included | a blocked commit makes the graph refuse reads (ADR 0039 decision 4) | nothing seen and then lost |
+    | (b) | reads are not delayed | a read can observe a write that a promotion rolls back | reads keep being served | acknowledged writes are kept, but observed unacknowledged ones can vanish |
+
 - **Q3. When a replica acknowledges.**
   - **Alternatives:**
     - (a) after its fsync;
-    - (b) on receipt.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): adds the replica's sync latency to every `in_sync` write.
-    - (b): a power loss of the leader and the replica together loses
-      acknowledged writes.
+    - (b) on receipt, before its sync.
+  - **Recommendation:** (a). An acknowledged write survives a correlated power loss. It is the `always` policy of ADR 0019 on every copy.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | adds the replica's fsync latency to every `in_sync` write | no difference | slow disks remove members from the in-sync set more often | 0 under a correlated power loss |
+    | (b) | lower latency | no difference | no difference | acknowledged writes are lost if the leader and its replicas lose power together |
+
 - **Q4. Default `min_in_sync`.**
   - **Alternatives:**
     - (a) 2;
-    - (b) 1, as Kafka's default: keep writing on the leader alone.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): with one replica, a replica outage stops writes. Operators who
-      want writes to continue choose R = 2.
-    - (b): writes continue on a single copy, and the RPO silently falls to
-      "the leader's disk" until the replica returns.
+    - (b) 1, as Kafka's default.
+  - **Recommendation:** (a). Every acknowledged write then has at least two copies on disk.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no difference | no difference | with one replica, a replica outage stops writes; R = 2 keeps them going through one loss | 0 while one copy survives |
+    | (b) | no difference | no difference | writes continue on the leader alone | while the leader is alone, the loss of its disk loses acknowledged writes |
+
 - **Q5. A per-request override of the level.**
   - **Alternatives:**
     - (a) none in 1.9.0;
     - (b) a request header that may only strengthen the level.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): one level per graph, easy to reason about and to qualify.
-    - (b): more flexible, with more cells to qualify.
-- **Q6. The RTO statement in the documentation.**
+  - **Recommendation:** (a). One level per graph is easy to reason about and to qualify.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | one latency profile per graph | one rule per graph | no difference | one RPO per graph |
+    | (b) | a `leader` graph pays the `in_sync` cost only on the requests that ask for it | a strong write also commits every weaker write before it | strengthened writes are refused below `min_in_sync` | an RPO per write, and more cells to qualify |
+
+- **Q6. How the RTO is stated.**
   - **Alternatives:**
-    - (a) a formula, with the measured values from #190 and no promise;
-    - (b) a target, such as "under 15 s at p99", promised in the API
-      contract.
-  - **Recommendation:** (a), consistent with ADR 0021 decision 8.
-  - **Operational consequences:**
-    - (a): operators size from measurements.
-    - (b): a promise that depends on etcd and the network, which Knotrel
-      does not control.
+    - (a) a formula, with the values measured in #190;
+    - (b) a target promised in the API contract.
+  - **Recommendation:** (a). It matches ADR 0021 decision 8, and the maintainer's rule against time guarantees that tests have not shown.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no effect | no effect | operators size from measurements | no effect |
+    | (b) | no effect | no effect | a promise that depends on etcd and the network, which Knotrel does not control | no effect |

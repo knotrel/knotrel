@@ -73,6 +73,12 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      because the in-sync set does not gate acknowledgements there.
    - **Who performs it.** The receiving node writes the request. The
      candidate performs the transaction of decision 1.
+   - **Audit.** The receiving node emits an audit event for the request,
+     and the candidate one for the outcome, with `accept_data_loss`, the
+     candidate's synced position and the epochs
+     ([ADR 0038](0038-per-graph-replication-protocol.md) decision 11).
+     Automatic promotions and switchovers, commits and aborts included,
+     emit the same events.
    - **Under #409.** The request is an operator record (decision 6).
 3. **Before the new leader serves.**
    - **Its starting state.** The new leader's log is the base of epoch
@@ -156,7 +162,24 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    claim, authorize it. A compromised node can still list an accomplice
    in `in_sync` for a graph it owns, which it can disrupt anyway. It
    cannot take a graph it never owned and was never listed for.
-7. **Fencing the old leader.**
+7. **Fencing the old leader, and the three outcomes of a revocation.**
+   The maintainer required revoking ownership, stopping service and full
+   exclusion to be kept apart, without time guarantees that tests have not
+   shown. For a leader:
+   - **Stopping service** is the old leader's own act: it stops at its
+     local deadline, which depends only on its own successful renewals
+     (ADR 0026 decision 4). Revoking its etcd user ends its renewals, so it
+     stops serving even if someone else keeps its lease alive.
+   - **Revoking ownership** is the end of its claim: release, expiry of its
+     lease, or a root `etcdctl lease revoke`. Only then can a replica be
+     promoted. Because keep-alives are not authorized (decision 5), expiry
+     alone is not guaranteed under attack, and the runbook uses the root
+     revoke.
+   - **Full exclusion** adds the node revocation of ADR 0033 decision 6, and
+     its removal from every replica set by the new leaders
+     ([ADR 0038](0038-per-graph-replication-protocol.md) decision 8).
+
+   The fencing rules:
    - **It stops serving before anyone else can claim.** It stops at its
      local lease deadline (ADR 0026 decision 4), which ends before etcd
      expires its lease by the drift margin. A promotion needs that lease
@@ -261,7 +284,8 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 ## Consequences
 
 - 1.9.0: a lost leader's replicated graph is back after lease expiry plus
-  the operator's promotion. 1.10.0: back after lease expiry plus seconds.
+  the operator's promotion. 1.10.0: back after the end of the old lease
+  plus the promotion, with the time measured in #190 and not promised.
 - Rolling restarts of nodes that lead replicated graphs become switchovers,
   so those graphs see a short write stop instead of an outage.
 - The threat model gains promotion as a route to ownership (T8.4 extended).
@@ -280,86 +304,96 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 ## Open questions for the maintainer
 
+Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+
 - **Q1. Manual promotion with data loss.**
   - **Alternatives:**
-    - (a) allowed with an explicit `accept_data_loss` and an audit record;
+    - (a) allowed with an explicit `accept_data_loss`, an audit event and the gap reported;
     - (b) never: only in-sync replicas.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): level `leader` graphs, and graphs whose in-sync set shrank, can
-      be recovered, with the loss reported.
-    - (b): such graphs need an adoption or a backup restore.
+  - **Recommendation:** (a). Level `leader` graphs, and graphs whose in-sync set shrank, can be recovered without an adoption.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no effect | the promoted state may lack acknowledged writes, explicitly and reported | recovery without the lost node's disk | the reported gap, accepted by the operator |
+    | (b) | no effect | only states with every acknowledged write | such graphs need an adoption or a restore | adoption loses nothing if the disk survives; a restore loses what came after the backup |
+
 - **Q2. Automatic failover at level `leader`.**
   - **Alternatives:**
     - (a) only with a per-graph opt-in;
     - (b) never;
     - (c) by default.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): an explicit choice of availability over loss.
-    - (b): asynchronous graphs always need an operator.
-    - (c): silent data loss at failover.
+  - **Recommendation:** (a). Choosing availability over loss must be explicit.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no effect | lost writes and their idempotency keys disappear, by choice | automatic where chosen | the lag at failover, accepted |
+    | (b) | no effect | nothing lost silently | asynchronous graphs always need an operator | none until the operator decides |
+    | (c) | no effect | silent loss | automatic everywhere | silent loss up to the lag bound |
+
 - **Q3. Graceful shutdown of a node that leads replicated graphs.**
   - **Alternatives:**
-    - (a) switch each graph over to an in-sync replica first, within
-      `KNOTREL_SHUTDOWN_TIMEOUT_MS`;
-    - (b) release the claims and let replicas be promoted;
+    - (a) switch each graph over to an in-sync replica first, within `KNOTREL_SHUTDOWN_TIMEOUT_MS`;
+    - (b) release the claims and let the replicas be promoted;
     - (c) release and wait for the node to return, as in 1.8.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): rolling restarts without an outage, and a longer shutdown.
-    - (b): a promotion on every restart, with brief unavailability.
-    - (c): an outage for every restart.
+  - **Recommendation:** (a). Rolling restarts happen without an outage.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | a longer shutdown; one switchover write stop per graph | safe | a short write stop | 0 |
+    | (b) | no switchover cost | safe | a brief outage and a promotion on every restart | 0 at `in_sync`; the lag at `leader` |
+    | (c) | none | safe | an outage for every restart | 0 |
+
 - **Q4. The in-sync set right after a promotion.**
   - **Alternatives:**
-    - (a) the new leader alone; others rejoin after one fetch;
+    - (a) the new leader alone; others rejoin after one matching fetch;
     - (b) keep every in-sync member.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): with `min_in_sync` = 2, writes resume after one replication
-      round.
-    - (b): writes resume at once, but a member with a divergent suffix
-      could be counted.
+  - **Recommendation:** (a). A member with a divergent suffix must never count towards a commit.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | with `min_in_sync` = 2, writes resume after one replication round | commits count only members proven to match | a short write pause after promotion | none |
+    | (b) | writes resume at once | a member with a divergent suffix could be counted | no pause | acknowledged writes could be lost at a later promotion |
+
 - **Q5. Failure detection.**
   - **Alternatives:**
-    - (a) the node lease only (10 s);
+    - (a) the node lease only;
     - (b) a shorter per-graph lease;
     - (c) a separate health probe.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): an RTO of about the lease time-to-live, with no new detector.
-    - (b): more etcd traffic per graph (rejected in ADR 0026).
-    - (c): a second detector, which risks promotions while the old leader
-      is alive.
-- **Q6. The promotion route under #409.**
+  - **Recommendation:** (a). No second failure detector: the lease already fences the old leader.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no extra etcd traffic | promotion only after the old lease ended | RTO of about one lease time-to-live, to be measured | none at `in_sync` |
+    | (b) | etcd traffic per graph (rejected in ADR 0026) | same fencing | a shorter RTO per graph | none at `in_sync` |
+    | (c) | probe traffic | a probe can fire while the old leader is alive, so fencing still decides | faster, with false positives | a false promotion at `leader` loses writes |
+
+- **Q6. Who authorizes a manual promotion under #409.**
   - **Alternatives:**
-    - (a) an operator record under `/knotrel/admin/`, as for adoption in
-      ADR 0037;
-    - (b) a node may promote on the operator's HTTP request alone.
-  - **Recommendation:** (a), consistent with ADR 0037's adoption rule.
-  - **Operational consequences:**
-    - (a): manual promotion needs the operator's etcd credential or a
-      tool that holds it.
-    - (b): weaker isolation, since a compromised node could promote itself
-      wherever it is a replica.
-- **Q7. Lease keep-alives that block automatic failover** (decision 5).
+    - (a) an operator record under `/knotrel/admin/`, as ADR 0037 requires for adoption (the maintainer chose A for Q11 of #414, which covers adoption and manual promotion);
+    - (b) the node acts on the HTTP request alone.
+  - **Recommendation:** (a). It follows the maintainer's decision on #414 Q11. It is kept here only for confirmation.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no effect | no effect | manual promotion needs the operator's etcd credentials, or a tool that holds them | a compromised node cannot promote itself |
+    | (b) | no effect | no effect | easier operation | a compromised replica could promote itself with `accept_data_loss` |
+
+- **Q7. Lease keep-alives that block automatic failover.**
   - **Alternatives:**
-    - (a) accept the risk in 1.10.0: document it, alert when a graph's
-      leader serves no fetch while its lease stays alive, and give a
-      runbook with a root `etcdctl lease revoke`;
-    - (b) under #409, also require a liveness key written only by the
-      leader, under its own namespace, and base the leader's local
-      deadline on its last successful write of that key, so the
-      condition no longer depends on etcd's unauthenticated keep-alive;
-    - (c) a per-graph lease, which has the same weakness.
-  - **Recommendation:** (a) for 1.10.0. Design (b) with #412 and #409,
-    since it changes the fencing rule of ADR 0026 decision 4 and needs its
-    own proof.
-  - **Operational consequences:**
-    - (a): a compromised node or a stolen certificate can hold a graph
-      unavailable until the operator revokes the lease with root
-      credentials.
-    - (b): failover no longer depends on keep-alives, at the cost of one
-      more etcd write per node per renewal, and a change to the fencing
-      rule.
-    - (c): more etcd traffic, with no gain.
+    - (a) accept the risk in 1.10.0: document it, alert when a leader serves no fetch while its lease stays alive, and publish a runbook with a root `etcdctl lease revoke`;
+    - (b) under #409, also require a liveness key that only the leader writes, and base the leader's local deadline on its last successful write of that key;
+    - (c) a per-graph lease.
+  - **Recommendation:** (a). (b) changes the fencing rule of ADR 0026 decision 4, which needs its own proof, so it should be designed with #412 and #409. (c) has the same weakness.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no effect | no effect: safety holds | a compromised node or a stolen certificate can hold a graph unavailable until a root lease revoke | none |
+    | (b) | one etcd write per node per renewal | a changed fencing rule to prove | failover no longer depends on keep-alives | none, if proven |
+    | (c) | more etcd traffic | no effect | the same weakness | none |

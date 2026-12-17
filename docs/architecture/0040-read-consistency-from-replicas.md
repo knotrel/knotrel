@@ -160,40 +160,54 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 ## Open questions for the maintainer
 
+Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+
 - **Q1. When replica reads arrive.**
   - **Alternatives:**
     - (a) 1.10.0, with #412;
     - (b) 1.9.0.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): in 1.9.0 replicas only add availability.
-    - (b): read scaling earlier, with more surface to qualify in 1.9.0.
+  - **Recommendation:** (a). It keeps 1.9.0 focused on safe replication and manual promotion.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no read scaling in 1.9.0 | one read path to verify in 1.9.0 | replicas only add failover in 1.9.0 | none |
+    | (b) | read scaling earlier | more read paths to verify and qualify in 1.9.0 | reads available from replicas during an outage | none |
+
 - **Q2. The staleness bound.**
   - **Alternatives:**
-    - (a) time since the last contact with the current leader, on the
-      replica's monotonic clock, with a node default (proposed 5 s) and a
-      per-request value;
-    - (b) a lag in records only;
-    - (c) no bound, plain eventual consistency.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): a clear upper bound on how old the answer can be, without clock
-      synchronization.
-    - (b): meaningless when the leader is unreachable.
-    - (c): unbounded staleness during partitions.
+    - (a) time since the last contact with the current leader, on the replica's monotonic clock; a node default of 5 s and a per-request value;
+    - (b) a lag in records;
+    - (c) no bound.
+  - **Recommendation:** (a). It gives an upper bound without synchronized clocks.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | a tight bound sends more reads back to the leader | an answer at most the bound old, within the drift margin | replica reads continue up to the bound during an outage | none: reads only |
+    | (b) | the replica must learn the leader's position | meaningless when the leader is unreachable | undefined during partitions | none |
+    | (c) | no fallback traffic | unbounded staleness | always available | none |
+
 - **Q3. Replica reads while the leader is lost.**
   - **Alternatives:**
     - (a) serve until the staleness bound passes;
     - (b) stop at once when the leader's claim disappears.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): reads stay available for a few seconds into an outage.
-    - (b): stricter, but read availability adds nothing to failover.
+  - **Recommendation:** (a). The bound already limits staleness, and reads that stay available add nothing to failover risk.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no effect | at most the bound stale | a few seconds of read availability into an outage | none |
+    | (b) | no effect | stricter | reads stop at once | none |
+
 - **Q4. Replica reads on an unloaded `bounded` replica.**
   - **Alternatives:**
     - (a) answer 421 to the leader;
     - (b) load the replica.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): replica reads never evict graphs on the replica node.
-    - (b): reads warm replicas, but can cause eviction churn.
+  - **Recommendation:** (a). Replica reads then never evict graphs on the replica node.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | the leader takes the read | no difference | replica reads unavailable until the replica is loaded for another reason | none |
+    | (b) | load latency, and eviction churn on the replica node | no difference | replica reads warm the replica, but can evict other graphs | none |

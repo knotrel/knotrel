@@ -185,6 +185,29 @@ Facts this ADR builds on:
    reload poll, as ADR 0033 decision 5 requires. ADR 0034 requires
    `KNOTREL_CLUSTER_ETCD_AUTH=password` with `mutual`, so replication
    inherits that requirement too.
+
+   - **No token-less mode.** Replication cannot be enabled, and no replica
+     is added, while any node runs in the explicit token-less migration
+     mode of ADR 0035. A node that finds etcd authentication unexpectedly
+     disabled refuses to continue (maintainer's decision on #414), and its
+     replicas leave the in-sync set like any unreachable member.
+   - **What excludes a replica from the data stream.** It is membership in
+     `replicas`, a record that only the leader writes and that every fetch
+     checks. It is never lease expiry: etcd does not authorize lease
+     keep-alives (ADR 0033 decision 6), so a revoked node's registration can
+     be kept live by anyone holding an accepted client certificate. The
+     registration check above is a second condition, not the one that
+     excludes. The three outcomes of a revocation that the maintainer
+     required to keep apart are, for replication:
+     - *revoking ownership* does not apply to a replica, which owns nothing.
+       For a leader it is the end of its lease ([ADR 0042](0042-promotion-and-fencing.md)
+       decision 7);
+     - *stopping service to the node* means removing it from `replicas` and
+       `in_sync` in one transaction by the leader. Its next fetch is refused,
+       whatever its lease;
+     - *full exclusion* means that removal from every replica set, plus the
+       node revocation of ADR 0033 decision 6: its etcd user deleted, its
+       lease revoked by root, its certificates no longer issued.
 9. **etcd keys (depends on ADRs 0035 and 0037, #409).**
    - **1.5 layout** (in use until #409 lands). The record is
      `/knotrel/replicas/<graph>`, written only by the leader, inside the
@@ -193,22 +216,53 @@ Facts this ADR builds on:
      covers this key for every node, so a compromised node can add itself
      to any graph's replica set. It then receives the graph's data stream
      and becomes a promotion candidate. This is the same class of risk as
-     a self-chosen migration destination (ADR 0033 decision 7, threat
-     T8.17), and it closes with the same change.
+     a self-chosen migration destination (ADR 0033 decision 7; threat
+     T8.17 in ADR 0034), and it closes with the same change.
    - **#409 layout.** The replica set is part of the owner's record
      `n/<owner>/graphs/<graph>`. A promotion is then a change of owner
      without the old owner's cooperation, so #409's rule on whose records
      count needs one more justification, defined in
      [ADR 0042](0042-promotion-and-fencing.md) decision 6.
 
-   If #409 lands in 1.9.0 before replication, replication uses only the
-   #409 layout.
+   - **Which layout ships.** The maintainer is considering moving #409
+     (ADR 0037) into 1.8.0, subject to an impact analysis by the #414 work.
+     - *If #409 ships in 1.8.0, or in 1.9.0 before replication,*
+       replication uses only the #409 layout. The 1.5-layout risk above
+       never ships, and #409's offline rewrite needs no replica keys.
+     - *If replication ships on the 1.5 layout first,* #409's offline
+       rewrite carries each `/knotrel/replicas/<graph>` into its owner's
+       record, with the backup, integrity checks and rollback order that
+       the maintainer required for that rewrite.
 10. **Scope.** Only `durable` graphs (`knotrel`/`wal`) are replicated, by
     opt-in, Experimental. A `source_managed` graph's source is already its
     replica: after an owner loss, a new owner can rebuild it from the
     feeder. A `standalone` graph has no log. Both are out of scope (Q4).
     The default graph is never replicated
     ([ADR 0024](0024-whole-graph-distribution.md) decision 2).
+11. **Audit events for replication transitions.** The maintainer chose
+    Knotrel audit events for control-plane transitions (Q8 = B on #414).
+    Replication emits them through `KNOTREL_AUDIT`, in the same
+    control-plane category and shape that ADR 0035 defines. Each event is
+    written by the node that performs the transition, with the graph,
+    tenant, epoch, the etcd revision of the transaction, and the result.
+    - **Replica-set changes:** replication enabled, changed or disabled;
+      a replica added or removed; a member removed from or added back to
+      `in_sync`, with the reason (lag timeout, expired registration, caught
+      up).
+    - **Commits blocked below `min_in_sync`** and their resolution
+      ([ADR 0039](0039-replication-acknowledgement-levels.md) decision 4).
+    - **Truncations of divergent suffixes** (decision 7), with the range
+      truncated. At rejoin, any acknowledged writes found lost, counted
+      ([ADR 0041](0041-replica-lifecycle-and-placement.md) decision 7).
+    - **Promotions and switchovers**
+      ([ADR 0042](0042-promotion-and-fencing.md)).
+    - **Refused fetches**, aggregated per peer and reason, so a peer that
+      keeps knocking does not flood the log.
+
+    **What the audit cannot do.** A compromised node can omit or falsify
+    its own events. The events of the other nodes, and etcd's own record
+    of each transaction's revision, are the cross-check. With #409, every
+    transition is also a key under its author's name.
 
 ## Interactions
 
@@ -294,6 +348,9 @@ shared by ADRs 0038 to 0042.
   - clock rates at the edge of the drift margin.
 - **Unit level.** Decision 7's truncation is also tested on its own, against
   logs built with every combination of epoch histories.
+- **Audit.** Every transition listed in decision 11 emits its event once,
+  with the transaction's revision. A transition whose transaction fails
+  emits a refusal, never a success.
 
 ## Qualification (#190 cells)
 
@@ -366,63 +423,68 @@ The latency, lag, failover and memory cells are in ADRs 0039, 0041 and
 
 ## Open questions for the maintainer
 
-- **Q1. Protocol.**
+Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+
+- **Q1. Replication protocol.**
   - **Alternatives:**
-    - (a) primary-backup log shipping with the in-sync set in etcd
-      (PacificA / Kafka);
-    - (b) an embedded Raft library per graph;
-    - (c) chain replication.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): f + 1 copies survive f losses, and leadership stays in etcd.
-      Writes at level `in_sync` wait for the slowest in-sync member until
-      it is removed.
-    - (b): 2f + 1 copies in RAM, a Raft group per graph, and Raft's
-      elections beside etcd's epochs.
-    - (c): latency grows with the chain's length.
+    - (a) log shipping of the per-graph WAL, with the leader and the in-sync set in etcd (PacificA / Kafka);
+    - (b) an embedded Raft library per graph (openraft, raft-rs);
+    - (c) chain replication with an external master.
+  - **Recommendation:** (a). f + 1 in-memory copies survive f losses, against 2f + 1 for Raft. Leadership stays in one authority, etcd's claims and epochs, instead of two to reconcile. It reuses the WAL and the migration copy. Both designs it follows are established and published.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | one network round trip and one remote fsync per commit at `in_sync`, amortized by group commit; leader CPU per replica | linearizable on the leader; membership and leadership decided only by etcd transactions | writes continue after a slow member is removed from the in-sync set, which needs one etcd transaction; nothing changes leader without etcd | 0 at `in_sync` while one in-sync copy survives |
+    | (b) | a commit waits for the fastest majority, not the slowest member; per-graph heartbeats and elections, multiplied by thousands of graphs; three copies in RAM to survive one loss | linearizable, but Raft's elections and etcd's epochs are two authorities that must agree | the data path survives a minority loss without etcd, but the catalog and routing still need etcd | 0 with 2f + 1 copies |
+    | (c) | write latency grows with the chain's length | strong; reads from the tail | any slow node stalls every write until the master reconfigures the chain | 0 while one copy survives |
+
 - **Q2. Where the epoch is recorded.**
   - **Alternatives:**
-    - (a) in every record (new segment version);
-    - (b) an epoch-marker record at each new epoch, which would advance
-      `state_version` without a change visible to clients;
+    - (a) in every log record (a new segment format version);
+    - (b) an epoch-marker record at each new epoch;
     - (c) a side file of epoch boundaries next to the log.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): one storage format upgrade, with the opt-in of ADR 0021.
-    - (b): breaks the rule that `state_version` changes only with the graph.
-    - (c): a second file that must stay consistent with the log after a
-      crash.
+  - **Recommendation:** (a). It gives the log matching property record by record. It changes no cursor that clients see, and it stays crash-consistent because it is part of the record itself.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | about 8 bytes per record | exact divergence detection | needs the opt-in format upgrade before replication is enabled | none |
+    | (b) | one extra record per epoch | advances `state_version` without a change to the graph, which breaks its contract | same upgrade | none |
+    | (c) | an extra file sync at each change of epoch | the file and the log can disagree after a crash | same upgrade | a stale side file can truncate the wrong suffix, including committed records |
+
 - **Q3. Internal TLS for replicated graphs.**
   - **Alternatives:**
-    - (a) require `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`;
-    - (b) also allow `off`, under conditions 2 and 3 of ADR 0029, with a
-      per-graph token as in migrations.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): replication needs node certificates from the operator's PKI.
-    - (b): a continuous stream of full graph data protected only by the
-      infrastructure, which is harder to audit.
+    - (a) require `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`, which ADR 0034 ties to `KNOTREL_CLUSTER_ETCD_AUTH=password`;
+    - (b) also allow `off`, under conditions 2 and 3 of ADR 0029, with a per-graph token as in migrations.
+  - **Recommendation:** (a). The stream carries the full graph continuously. mTLS binds each peer to its live registration. The maintainer accepted ADR 0034 with `mutual`.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | TLS 1.3 encryption of the stream (AES-GCM or ChaCha20); session resumption | no effect | replication needs the PKI and etcd authentication first; an expired certificate drops a replica from the in-sync set | none added |
+    | (b) | no TLS cost in Knotrel; the mesh pays it instead | no effect | fewer prerequisites | a spoofed leader on an unprotected network could feed false records to a replica that is later promoted |
+
 - **Q4. `source_managed` graphs.**
   - **Alternatives:**
-    - (a) out of scope: the source is their replica, and rebuilding on
-      another node can come with #412;
-    - (b) replicate `external/snapshot` graphs by shipping snapshots and the
-      feeder's deliveries.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): such a graph is unavailable after an owner loss until it is
-      rebuilt from its source.
-    - (b): a second replication path, with fencing of the feeder's session
-      across nodes.
+    - (a) out of scope: the source is their replica;
+    - (b) replicate `external/snapshot` graphs by shipping snapshots and the feeder's deliveries.
+  - **Recommendation:** (a). The source is already authoritative. Replicating these graphs would need a second replication path and fencing of feeder sessions across nodes.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no effect | unchanged | after an owner loss the graph is unavailable until it is rebuilt from its source; the rebuild time grows with its size | none: the source is authoritative |
+    | (b) | snapshot shipping plus a second delivery stream | feeder sessions must be fenced across nodes, a new protocol to verify | fast takeover | none: the source is authoritative |
+
 - **Q5. Checker tooling.**
   - **Alternatives:**
-    - (a) a checker written in Rust in the test tree, with the deterministic
-      simulation;
-    - (b) Jepsen and Elle (Clojure, JVM) against real processes.
-  - **Recommendation:** (a), with an option to export histories in Elle's
-    format later.
-  - **Operational consequences:**
-    - (a): no JVM in CI. The simulation runs fast and reproduces failures
-      by seed.
-    - (b): a mature checker, but a separate toolchain and slower runs that
-      are harder to reproduce.
+    - (a) a history checker in Rust, run on a deterministic simulation and a small real-process suite;
+    - (b) Jepsen with Elle (Clojure, on the JVM) against real processes.
+  - **Recommendation:** (a). It reproduces a failure from its seed, needs no JVM in CI, and runs fast enough for every PR. Histories can be exported in Elle's format later, as a cross-check.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | fast CI runs | verification power depends on a checker we write: a bug in it can hide a bug in the code, which the Elle export mitigates | no runtime effect | no runtime effect |
+    | (b) | slow runs in real time | a mature checker | no runtime effect | no runtime effect |

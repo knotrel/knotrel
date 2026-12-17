@@ -151,7 +151,9 @@ leader.
      that cannot be matched (a gap, a corrupt record, a truncation below its
      checkpoint) is quarantined as in ADR 0026 decision 5, and a fresh
      replica copy is bootstrapped.
-8. **Removing replicas, disabling, deleting.**
+8. **Removing replicas, disabling, deleting.** Each of these transitions
+   emits an audit event ([ADR 0038](0038-per-graph-replication-protocol.md)
+   decision 11).
    - **Removing a replica.** The leader removes it from `replicas` and
      `in_sync` in one transaction. The replica deletes its copy after it
      reads that change, or the next time it starts.
@@ -253,63 +255,84 @@ deterministic tests:
 
 ## Open questions for the maintainer
 
+Each question gives its alternatives, the recommendation with its reasons, and the consequences of each alternative for performance, consistency, availability and data-loss risk.
+
 - **Q1. Maximum replicas per graph in 1.9.0.**
   - **Alternatives:**
     - (a) 2, so three copies;
     - (b) 1;
     - (c) unbounded.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): with `min_in_sync` = 2, writes survive one loss.
-    - (b): one loss stops writes at `in_sync`.
-    - (c): more cells to qualify, for little gain.
-- **Q2. Zones.**
+  - **Recommendation:** (a). With `min_in_sync` = 2, writes survive the loss of one copy.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | up to three times the RAM and two streams per graph | no difference | writes continue through one loss | survives two losses |
+    | (b) | twice the RAM | no difference | at `in_sync` with `min_in_sync` = 2, one loss stops writes | survives one loss |
+    | (c) | unbounded RAM and leader CPU | no difference | more cells to qualify, for little gain | survives more losses |
+
+- **Q2. Failure domains (zones).**
   - **Alternatives:**
     - (a) preferred by default, required by a setting;
     - (b) always required when zones are set;
     - (c) no zones in 1.9.0.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): placement succeeds in small clusters and can be made strict.
-    - (b): a cluster with fewer zones than copies refuses replication.
-    - (c): correlated failures are invisible to placement.
+  - **Recommendation:** (a). Placement succeeds in small clusters and can be made strict.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | cross-zone round trips in `in_sync` commits when zones are far apart | no difference | placement succeeds wherever a node has room | correlated loss only when the preferred placement failed |
+    | (b) | same as (a), always | no difference | replication is refused when there are fewer zones than copies | lowest correlated-loss risk |
+    | (c) | no cross-zone cost | no difference | a zone failure can take every copy | correlated loss of every copy |
+
 - **Q3. Hot or warm replicas.**
   - **Alternatives:**
-    - (a) hot, with eviction of `bounded` replicas under pressure;
-    - (b) warm only;
+    - (a) hot, with eviction of `bounded` replicas under memory pressure;
+    - (b) warm only: log on disk, state built at promotion;
     - (c) a per-graph choice.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): RAM ×(1 + R) for resident graphs, and the fastest RTO.
-    - (b): little RAM, but an RTO in minutes for large graphs.
-    - (c): one more setting to qualify.
+  - **Recommendation:** (a). A short RTO is the reason replication exists.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | RAM ×(1 + R) for resident graphs, plus CPU to apply records | no difference | RTO in seconds; an evicted replica needs a load first | no difference |
+    | (b) | little RAM | no difference | RTO is a full replay: minutes for large graphs | no difference |
+    | (c) | one more setting | no difference | both, chosen per graph | no difference |
+
 - **Q4. How replicas count against limits.**
   - **Alternatives:**
-    - (a) memory budgets as for any graph, plus a separate
-      `KNOTREL_CLUSTER_MAX_REPLICAS`, outside the graph counts;
-    - (b) count them in `KNOTREL_MAX_GRAPHS` and the tenant counts.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): replication never reduces how many graphs a tenant may create.
-      Memory stays bounded.
-    - (b): simpler, but enabling replication can refuse creations.
+    - (a) memory budgets as for any graph, plus a separate `KNOTREL_CLUSTER_MAX_REPLICAS` outside the graph counts;
+    - (b) count replicas in `KNOTREL_MAX_GRAPHS` and the tenant counts.
+  - **Recommendation:** (a). Replication never reduces how many graphs a tenant may create, and memory stays bounded.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | no difference | no difference | creations are unaffected by replication | no difference |
+    | (b) | no difference | no difference | enabling replication can refuse creations | no difference |
+
 - **Q5. Backpressure at level `leader`.**
   - **Alternatives:**
     - (a) refuse writes past the lag bounds;
     - (b) let the lag grow and only alert.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): a bounded RPO, at the price of write refusals when replicas
-      stall.
-    - (b): writes never stop, and the RPO is unbounded.
-- **Q6. Default lag timeout for `in_sync`.**
+  - **Recommendation:** (a). The RPO stays bounded.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | writes are refused (503, retryable) while replicas stall | no difference | writes stop while every replica is past the bounds | bounded by the lag limits |
+    | (b) | never refuses | no difference | writes never stop | unbounded |
+
+- **Q6. Default lag timeout at `in_sync`.**
   - **Alternatives:**
     - (a) 5 s;
     - (b) 30 s, as Kafka's default;
     - (c) 1 s.
-  - **Recommendation:** (a).
-  - **Operational consequences:**
-    - (a): one stalled replica holds writes for at most about 5 s plus an
-      etcd transaction.
-    - (b): long write stalls.
-    - (c): `in_sync` membership flaps on a busy network.
+  - **Recommendation:** (a). It is below the lease time-to-live and limits write stalls, without flapping on a busy network.
+  - **Consequences:**
+
+    | | Performance | Consistency | Availability | Data-loss risk |
+    | --- | --- | --- | --- | --- |
+    | (a) | a stalled member holds writes for about 5 s plus an etcd transaction | no difference: commits always wait for the recorded set | short stalls | no direct effect |
+    | (b) | stalls up to 30 s | no difference | long write stalls | no direct effect |
+    | (c) | short stalls | no difference | membership flaps, and writes stop more often below `min_in_sync` | more time near the minimum number of copies |
