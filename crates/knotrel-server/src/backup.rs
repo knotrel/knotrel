@@ -89,6 +89,7 @@ use crate::graphs::{
 };
 use crate::service::{GraphState, Service};
 
+pub(crate) mod discovery;
 mod replace;
 pub(crate) use replace::replace;
 
@@ -312,14 +313,15 @@ impl Drop for JobMark {
     }
 }
 
-/// The wire form of a backup.
-#[derive(Serialize)]
+/// The wire form of a backup. Also read back from another node's
+/// internal listing ([`discovery`]).
+#[derive(Serialize, Deserialize)]
 pub(crate) struct BackupResource {
-    object: &'static str,
+    object: String,
     backup_id: String,
     graph_id: String,
     tenant: Option<String>,
-    kind: &'static str,
+    kind: String,
     engine: String,
     checkpoint_position: String,
     end_position: String,
@@ -327,16 +329,20 @@ pub(crate) struct BackupResource {
     writer_version: String,
     files: usize,
     size_bytes: u64,
+    /// The cluster node that holds the backup, in a cluster listing only
+    /// (`GET /v1/backups?scope=cluster`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node: Option<String>,
 }
 
 impl BackupResource {
     pub(crate) fn new(manifest: &BackupManifest) -> Self {
         Self {
-            object: "backup",
+            object: "backup".into(),
             backup_id: manifest.backup_id.clone(),
             graph_id: manifest.record.graph_id.clone(),
             tenant: manifest.record.tenant_id.clone(),
-            kind: kind_name(manifest.kind),
+            kind: kind_name(manifest.kind).into(),
             engine: manifest.record.engine.clone(),
             checkpoint_position: manifest.checkpoint_position.to_string(),
             end_position: manifest.end_position.to_string(),
@@ -344,6 +350,7 @@ impl BackupResource {
             writer_version: manifest.writer_version.clone(),
             files: manifest.files.len(),
             size_bytes: manifest.files.iter().map(|file| file.length).sum(),
+            node: None,
         }
     }
 }
@@ -741,6 +748,8 @@ pub(crate) struct ListQuery {
     tenant: Option<String>,
     graph_id: Option<String>,
     limit: Option<String>,
+    /// `node` (default) or `cluster` ([`discovery`]).
+    scope: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -751,19 +760,40 @@ struct BackupList {
 
 /// `GET /v1/backups`: the tenant's complete backups, newest first, read
 /// from the manifests in the backup directory. Incomplete and invalid sets
-/// are skipped. `O(sets)` manifest reads per request.
+/// are skipped. `O(sets)` manifest reads per request. With `scope=cluster`
+/// (cluster mode), the backups on every node ([`discovery`]).
 pub(crate) async fn list(
+    State(service): State<Service>,
     Extension(backups): Extension<Arc<Backups>>,
     grant: Option<Extension<Grant>>,
     query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
-    list_backups(&backups, grant.as_deref(), query)
+    list_backups(&service, &backups, grant.as_deref(), query)
         .await
         .unwrap_or_else(std::convert::identity)
 }
 
-/// [`list`].
+/// The `limit` of a backup listing: [`DEFAULT_LIMIT`] when absent, `None`
+/// outside 1..=[`MAX_LIMIT`].
+fn parse_limit(limit: Option<&str>) -> Option<usize> {
+    match limit.map(str::parse::<usize>) {
+        None => Some(DEFAULT_LIMIT),
+        Some(Ok(limit)) if (1..=MAX_LIMIT).contains(&limit) => Some(limit),
+        Some(_) => None,
+    }
+}
+
+/// Sorts manifests newest first: by completion time, then backup ID, both
+/// descending.
+fn sort_newest_first(manifests: &mut [BackupManifest]) {
+    manifests
+        .sort_by(|a, b| (b.completed_at_ms, &b.backup_id).cmp(&(a.completed_at_ms, &a.backup_id)));
+}
+
+/// [`list`]. The tenant scope and the role are checked before anything is
+/// read, in either scope.
 async fn list_backups(
+    service: &Service,
     backups: &Backups,
     grant: Option<&Grant>,
     query: Result<Query<ListQuery>, axum::extract::rejection::QueryRejection>,
@@ -771,19 +801,22 @@ async fn list_backups(
     let Query(query) = query.map_err(list_query_invalid)?;
     let tenant =
         graph_scope(grant, query.tenant.as_deref(), Action::GraphAdmin).map_err(scope_error)?;
-    let limit = match query.limit.as_deref().map(str::parse::<usize>) {
-        None => DEFAULT_LIMIT,
-        Some(Ok(limit)) if (1..=MAX_LIMIT).contains(&limit) => limit,
-        Some(_) => return Err(invalid(format!("limit must be between 1 and {MAX_LIMIT}"))),
-    };
+    let limit = parse_limit(query.limit.as_deref())
+        .ok_or_else(|| invalid(format!("limit must be between 1 and {MAX_LIMIT}")))?;
+    match query.scope.as_deref() {
+        None | Some("node") => {}
+        Some("cluster") => {
+            return discovery::cluster_list(service, backups, tenant, query.graph_id, limit).await;
+        }
+        Some(_) => return Err(invalid("scope must be node or cluster")),
+    }
     let root = backups.dir()?.to_path_buf();
     let graph = query.graph_id;
     let mut manifests = joined(
         tokio::task::spawn_blocking(move || list_manifests(&root, &tenant, graph.as_deref())).await,
     )
     .map_err(listing_failed)?;
-    manifests
-        .sort_by(|a, b| (b.completed_at_ms, &b.backup_id).cmp(&(a.completed_at_ms, &a.backup_id)));
+    sort_newest_first(&mut manifests);
     let truncated = manifests.len() > limit;
     manifests.truncate(limit);
     Ok(no_store(Json(BackupList {
@@ -794,7 +827,7 @@ async fn list_backups(
 
 /// 422 for a `GET /v1/backups` query with other parameters.
 fn list_query_invalid<E>(_: E) -> Response {
-    invalid("the query parameters are tenant, graph_id and limit, each at most once")
+    invalid("the query parameters are tenant, graph_id, limit and scope, each at most once")
 }
 
 /// 503 when the backup directory cannot be listed, logged.
