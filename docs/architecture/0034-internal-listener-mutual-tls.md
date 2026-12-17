@@ -58,11 +58,19 @@ The TLS stack is already in `Cargo.lock`, used by `knotrel-cluster` and
    - **The destination** connects only to the migration source's
      `https://` internal URL, read from the source's live registration, and
      checks the server certificate against that URL's host.
-   - **The source**, before reading anything, checks that the client
-     certificate is valid for the host of the registered internal URL of
-     the destination named in the migration record, and passes the rest of
-     ADR 0033 decision 3. A mismatch answers 403 `transfer_refused`, like a
-     wrong token today.
+   - **The source**, before reading anything, checks the client
+     certificate. It must be valid for the host of the live registered
+     internal URL of a node the control plane authorizes for this graph at
+     this epoch, and pass the rest of ADR 0033 decision 3. Two kinds of node
+     are authorized:
+     - the destination named in the migration record;
+     - a member of the graph's replica set, for replication
+       ([ADR 0038](0038-per-graph-replication-protocol.md) to ADR 0042,
+       [#403](https://github.com/knotrel/knotrel/issues/403)).
+
+     A mismatch answers 403 `transfer_refused`, like a wrong token today.
+     The check runs on every request, also on kept-alive connections, so it
+     never depends on a connection closing.
    - The epoch, destination and token checks of ADR 0029 decision 2 stay.
      The token becomes a second factor instead of the only credential.
 4. **No downgrade.**

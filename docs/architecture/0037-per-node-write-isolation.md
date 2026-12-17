@@ -126,12 +126,29 @@ transition.**
    - A watch over every `n/*/graphs/` key for routing.
    - The roles of ADR 0035 become one role per node, `readwrite` on
      `/knotrel/n/<id>/`, plus `knotrel-read`.
-8. **Room for replication** ([#403](https://github.com/knotrel/knotrel/issues/403)).
-   Any per-graph state a replica holds, such as its position or its own
-   claim, lives under the replica's own namespace (for example
-   `n/<id>/replicas/<graph>`). The same rule applies: a replica's promotion
-   is justified only by a record of the current owner, or by an operator
-   record. The replication ADRs, numbered from 0038, define those records.
+8. **Replication and promotion** ([#403](https://github.com/knotrel/knotrel/issues/403),
+   [ADR 0038](0038-per-graph-replication-protocol.md) to [ADR 0042](0042-promotion-and-fencing.md)).
+   - **Replicas write nothing.** They hold no claim and write no key. The
+     replica set and its in-sync subset are fields of the owner's record
+     `n/<owner>/graphs/<graph>`, written only by the owner.
+   - **A promotion is a handover without the old owner.** Readers accept
+     node X's record at epoch e + 1 as justified when all of these hold:
+     1. the previous owner's record at epoch e lists X in its in-sync set,
+        or in its replica set for a promotion that accepts data loss;
+     2. the previous owner holds no claim: released, or expired by etcd's
+        clock;
+     3. for a manual promotion, an operator record
+        `/knotrel/admin/promotions/<graph>` names X and e.
+   - An automatic promotion (planned for 1.10) needs no operator record.
+     Points 1 and 2 are its authorization.
+   - Point 3 mirrors adoption (point 3 of decision 3, Q11). A compromised
+     owner can list another node as in sync for its own graphs only. A
+     compromised node that is not listed cannot be promoted.
+   - Point 2 inherits the keep-alive residual: a compromised node can keep a
+     failed owner's lease alive and so delay an automatic promotion. That
+     costs availability, never a second owner, and a root `lease revoke`
+     ends it ([ADR 0033](0033-node-identity-and-certificate-binding.md)
+     decision 6).
 
 ## What #409 must deliver before this direction becomes a decision
 
@@ -164,7 +181,7 @@ transition.**
 | Q | Alternatives | Recommended |
 | --- | --- | --- |
 | Q10 | Data upgrade: an offline rewrite with every node stopped, or an online period in which nodes read both layouts | Offline rewrite |
-| Q11 | Adoption: through an operator etcd user writing `/knotrel/admin/`, or a node keeps the right to adopt | Operator user |
+| Q11 | Adoption and manual promotion: through an operator etcd user writing `/knotrel/admin/`, or a node keeps the right to adopt or promote | Operator user |
 
 The reasons and the operational consequences of each alternative are in the
 PR description of [#414](https://github.com/knotrel/knotrel/pull/414).
