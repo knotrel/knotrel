@@ -1,13 +1,13 @@
-# ADR 0037: replica lifecycle, placement and memory cost
+# ADR 0041: replica lifecycle, placement and memory cost
 
 Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
 Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162). Nothing in this ADR
 is implemented. Open questions at the end, Q1 to Q6.
 
-Related: [ADR 0034](0034-per-graph-replication-protocol.md) (protocol),
-[ADR 0035](0035-replication-acknowledgement-levels.md) (levels),
-[ADR 0038](0038-promotion-and-fencing.md) (promotion),
+Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
+[ADR 0039](0039-replication-acknowledgement-levels.md) (levels),
+[ADR 0042](0042-promotion-and-fencing.md) (promotion),
 [ADR 0019](0019-durable-writes.md) (checkpoints and retention),
 [ADR 0020](0020-memory-budgets-and-whole-graph-residency.md) and
 [ADR 0023](0023-growth-reservation-and-reconciliation.md) (budgets),
@@ -36,13 +36,13 @@ leader.
 1. **Enabling replication.**
    - **The setting.** A durable graph's record gains a `replication`
      setting: `replicas` (R, from 0 to 2 in 1.9.0, Q1), `ack` and
-     `min_in_sync` ([ADR 0035](0035-replication-acknowledgement-levels.md)).
+     `min_in_sync` ([ADR 0039](0039-replication-acknowledgement-levels.md)).
      It can be set at creation or by a record update (`PATCH`), and the
      leader applies it.
    - **When it is refused.** Before anything changes, with 409 and a code
      that names the reason, when:
      - the graph is not durable;
-     - the capability gate of ADR 0034 is not met;
+     - the capability gate of ADR 0038 is not met;
      - internal mTLS is off on the leader;
      - no placement satisfies decision 2.
 2. **Placement.** The leader chooses the replica nodes from the advertised
@@ -53,7 +53,7 @@ leader.
      own registration. Placement prefers replicas in zones other than the
      leader's and each other's. With `KNOTREL_CLUSTER_REPLICA_ZONES=required`
      it refuses a placement that cannot achieve that (Q2). The label is
-     written only by its node (ADR 0033 decision 3.3), so a node can
+     written only by its node (ADR 0035), so a node can
      misstate only its own zone.
    - **Room.** The target must have room for the whole graph:
      - in memory, under its global budget and the tenant's budget on that
@@ -72,14 +72,14 @@ leader.
    1. **Copy the checkpoint.** The new replica copies the leader's newest
       published checkpoint, which carries the idempotency window.
    2. **Fetch the log.** It then fetches the records after it
-      ([ADR 0034](0034-per-graph-replication-protocol.md) decision 5).
+      ([ADR 0038](0038-per-graph-replication-protocol.md) decision 5).
    3. **Mark the copy.** The local catalog marks the copy as a **replica
       copy**, with the graph's epoch and the leader's node ID. A replica
       copy:
       - is never adopted (ADR 0031);
       - is never served as a leader;
       - becomes a leader only by promotion
-        ([ADR 0038](0038-promotion-and-fencing.md)).
+        ([ADR 0042](0042-promotion-and-fencing.md)).
    4. **Build the state.** The replica builds its in-memory state by
       replaying through the recovery path, which checks every recorded
       outcome (ADR 0019 decision 7). A mismatch fails the replica, never
@@ -88,9 +88,9 @@ leader.
 4. **Catch-up and joining the in-sync set.** A new or returning replica is
    in `replicas` but not in `in_sync`. The leader adds it to `in_sync` only
    when its synced position reaches the commit position, under the graph's
-   write lock (ADR 0034 decision 6).
+   write lock (ADR 0038 decision 6).
    - Until then it is a candidate only for a promotion that accepts data
-     loss ([ADR 0038](0038-promotion-and-fencing.md) decision 2).
+     loss ([ADR 0042](0042-promotion-and-fencing.md) decision 2).
    - Until then it does not count towards `min_in_sync`.
 5. **Hot replicas, counted under the budgets.**
    - **Hot by default.** A replica keeps its applied state in memory, so a
@@ -120,14 +120,14 @@ leader.
    - **Level `in_sync`.** A member that has not acknowledged the leader's
      durable position within `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS`
      (proposed default 5 s, below the 10 s lease time-to-live, Q6) is
-     removed from `in_sync` (ADR 0034 decision 6). Writes then continue,
-     or stop under ADR 0035 decision 4.
+     removed from `in_sync` (ADR 0038 decision 6). Writes then continue,
+     or stop under ADR 0039 decision 4.
    - **Level `leader`.** The leader bounds the lag of its most advanced
      replica by records, by bytes, and by the time since its last
      acknowledgement, with three settings. Past any bound, the leader
      refuses new writes with 503 `replication_lagging` and `Retry-After`.
      They are refused before admission, so nothing is applied. This bounds
-     the RPO of ADR 0035 decision 5 (Q5).
+     the RPO of ADR 0039 decision 5 (Q5).
    - **Retention.** The leader keeps every segment that a member of
      `replicas` has not synced, up to
      `KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES`. Past that limit,
@@ -138,11 +138,11 @@ leader.
 7. **Restarts and returns.**
    - **A replica that restarts** keeps its copy. It resumes fetching from
      its synced position under the catalog's current epoch, truncating any
-     divergent suffix first (ADR 0034 decision 7).
+     divergent suffix first (ADR 0038 decision 7).
    - **A replica whose registration expires** is removed from `in_sync` by
      the leader at once, without waiting for the lag timeout.
    - **An old leader that returns after a promotion** finds itself in
-     `replicas`, outside `in_sync` ([ADR 0038](0038-promotion-and-fencing.md)
+     `replicas`, outside `in_sync` ([ADR 0042](0042-promotion-and-fencing.md)
      decision 1). It turns its copy into a replica copy: it truncates the
      suffix it wrote after the new leader's last matching record and
      catches up. At level `leader`, that suffix can hold acknowledged
@@ -163,7 +163,7 @@ leader.
      each new replica is added and catches up, then the old one is removed.
      The number of in-sync copies therefore never drops during a drain.
    - **Draining a leader's node** switches the leader over
-     ([ADR 0038](0038-promotion-and-fencing.md) decision 4).
+     ([ADR 0042](0042-promotion-and-fencing.md) decision 4).
 
 ## Interactions
 
@@ -193,7 +193,7 @@ leader.
 
 ## Verification
 
-With the checker of [ADR 0034](0034-per-graph-replication-protocol.md), and
+With the checker of [ADR 0038](0038-per-graph-replication-protocol.md), and
 deterministic tests:
 
 - **Bootstrap.** A bootstrap that crashes at every step, on either end,
@@ -247,9 +247,9 @@ deterministic tests:
 
 ## Dependencies
 
-- ADR 0033 (#414): the zone label and the capability version live in the
-  node's own registration, writable only by that node (decision 3.3).
-  Peer authentication for bootstrap and fetch uses decision 2.
+- ADR 0035 (#414): the zone label and the capability version live in the
+  node's own registration, writable only by that node.
+- ADRs 0033 and 0034 (#414): peer authentication for bootstrap and fetch.
 
 ## Open questions for the maintainer
 

@@ -1,4 +1,4 @@
-# ADR 0038: promotion of a replica and fencing of the old leader
+# ADR 0042: promotion of a replica and fencing of the old leader
 
 Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
 Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
@@ -7,15 +7,15 @@ Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
 failover, 1.10.0). Nothing in this ADR is implemented. Open questions at
 the end, Q1 to Q6.
 
-Related: [ADR 0034](0034-per-graph-replication-protocol.md) (protocol),
-[ADR 0035](0035-replication-acknowledgement-levels.md) (RPO and RTO),
-[ADR 0036](0036-read-consistency-from-replicas.md) (reads),
-[ADR 0037](0037-replica-lifecycle-and-placement.md) (lifecycle),
+Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
+[ADR 0039](0039-replication-acknowledgement-levels.md) (RPO and RTO),
+[ADR 0040](0040-read-consistency-from-replicas.md) (reads),
+[ADR 0041](0041-replica-lifecycle-and-placement.md) (lifecycle),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (handover invariant,
 claims, deadlines), [ADR 0027](0027-owner-routing-and-no-effect-answers.md)
 (answers), [ADR 0028](0028-planned-migration-and-bounded-cutover.md)
 (migration), [ADR 0031](0031-owner-loss-and-catalog-cleanup.md) (owner
-loss, adoption), and ADR 0033, proposed in
+loss, adoption), and ADRs 0033 to 0037, proposed in
 [#414](https://github.com/knotrel/knotrel/pull/414).
 
 ## Context
@@ -80,11 +80,11 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      holds. Those were never acknowledged, so clients saw an unknown
      outcome or none. They are applied, and they become visible only once
      committed again at the graph's level in epoch e + 1
-     (ADR 0035 decision 2).
+     (ADR 0039 decision 2).
    - **At `in_sync`.** The new leader accepts writes when `min_in_sync`
      members are back in `in_sync`. The other replicas truncate any
-     divergent suffix (ADR 0034 decision 7), catch up, and are added back
-     (ADR 0037 decision 4).
+     divergent suffix (ADR 0038 decision 7), catch up, and are added back
+     (ADR 0041 decision 4).
    - **Feeder sessions.** Durable graphs have none. If replication is later
      extended to `source_managed` graphs, their feeders follow ADR 0028
      decision 7: a 421 from the old leader, then 409 `stale_instance_id` on
@@ -126,9 +126,9 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    - **Failure detection is the lease, nothing else** (Q5). The lease
      decides only that the old leader can no longer produce a valid commit.
      Commit safety comes from the in-sync membership recorded in etcd before
-     every acknowledgement (ADR 0034 decision 6). No timeout alone ever
+     every acknowledgement (ADR 0038 decision 6). No timeout alone ever
      decides it.
-6. **Under the #409 layout (depends on ADR 0033 decision 6).** In ADR 0033's
+6. **Under the #409 layout (depends on ADR 0037).** In ADR 0037's
    sketch, a node's record for a graph at epoch k counts only when the
    previous owner's record hands the graph to it, or when it is the creation
    record. A promotion is a handover that the old owner does not write. One
@@ -156,7 +156,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    - **It cannot commit.** At `in_sync`, an old leader past its deadline
      cannot commit even if a replica still answered it: it no longer
      admits or acknowledges anything.
-   - **When it returns,** it rejoins as a replica (ADR 0037 decision 7). It
+   - **When it returns,** it rejoins as a replica (ADR 0041 decision 7). It
      never resumes as a leader, because the catalog names another owner at
      a higher epoch (ADR 0026 decision 5).
 8. **Owner loss and adoption.**
@@ -181,7 +181,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
   backups are on the new leader's node until #406 and #411 make backups
   follow the graph.
 - **Feeder (ADR 0012).** Decision 3.
-- **Reads (ADR 0036).** Replica reads restart their staleness bound at the
+- **Reads (ADR 0040).** Replica reads restart their staleness bound at the
   new epoch.
 
 ## Compatibility
@@ -191,12 +191,12 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
   automatic failover setting and the promotion metrics are Experimental.
 - An upgrade to 1.10.0 enables automatic failover only for graphs at level
   `in_sync`, and only once every node runs 1.10.0, through the capability
-  gate of ADR 0034. Graphs replicated under 1.9.0 keep manual promotion
+  gate of ADR 0038. Graphs replicated under 1.9.0 keep manual promotion
   until then.
 
 ## Verification
 
-With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
+With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 - **Two leaders.** No two leaders acknowledge in overlapping intervals:
   - with an old leader paused (`SIGSTOP`) across its deadline and resumed
@@ -228,7 +228,7 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
   acknowledged write, once the lease has expired.
 - **Switchover.** The write stop of a switchover, median and p99. To be
   compared with the cutover of an unreplicated move.
-- **Data loss per level** at failover (shared with ADR 0035): 0 at
+- **Data loss per level** at failover (shared with ADR 0039): 0 at
   `in_sync`, reported at `leader`.
 
 ## Alternatives considered
@@ -241,7 +241,7 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
 - **Choose the most advanced replica by comparing positions.** All in-sync
   members have every committed record, so it buys nothing at `in_sync`. At
   `leader` the positions are not in etcd and would need a custom election.
-  Rejected. The operator chooses with the positions shown (ADR 0035
+  Rejected. The operator chooses with the positions shown (ADR 0039
   decision 6).
 - **Keep every replica in `in_sync` after a promotion.** It would need
   proof that each one matches the new leader's log. A fetch gives that
@@ -258,11 +258,11 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
 
 ## Dependencies
 
-- ADR 0033 (#414):
-  - decision 6, and Q11 on operator records under `/knotrel/admin/`, for
-    the authorization rule of decision 6;
-  - decision 1.3 for the identity of the candidate and of the old leader on
-    fetches.
+- ADR 0037 (#414): its rule on whose records count, extended by
+  decision 6, and its operator records under `/knotrel/admin/` (as for
+  adoption).
+- ADR 0033 (#414): the identity of the candidate and of the old leader on
+  fetches.
 - #409 for the layout in which decision 6 applies.
 
 ## Open questions for the maintainer
@@ -321,9 +321,9 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
 - **Q6. The promotion route under #409.**
   - **Alternatives:**
     - (a) an operator record under `/knotrel/admin/`, as for adoption in
-      ADR 0033 Q11;
+      ADR 0037;
     - (b) a node may promote on the operator's HTTP request alone.
-  - **Recommendation:** (a), consistent with ADR 0033 Q11.
+  - **Recommendation:** (a), consistent with ADR 0037's adoption rule.
   - **Operational consequences:**
     - (a): manual promotion needs the operator's etcd credential or a
       tool that holds it.

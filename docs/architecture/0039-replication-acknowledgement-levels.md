@@ -1,4 +1,4 @@
-# ADR 0035: acknowledgement levels, visibility, RPO and RTO of replicated graphs
+# ADR 0039: acknowledgement levels, visibility, RPO and RTO of replicated graphs
 
 Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
 Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
@@ -6,10 +6,10 @@ Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
 is implemented. Open questions at the end, Q1 to Q6.
 
-Related: [ADR 0034](0034-per-graph-replication-protocol.md) (protocol),
-[ADR 0036](0036-read-consistency-from-replicas.md) (reads),
-[ADR 0037](0037-replica-lifecycle-and-placement.md) (lifecycle),
-[ADR 0038](0038-promotion-and-fencing.md) (promotion),
+Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
+[ADR 0040](0040-read-consistency-from-replicas.md) (reads),
+[ADR 0041](0041-replica-lifecycle-and-placement.md) (lifecycle),
+[ADR 0042](0042-promotion-and-fencing.md) (promotion),
 [ADR 0019](0019-durable-writes.md) (visibility after durability,
 idempotency), [ADR 0021](0021-backup-restore-and-format-upgrade.md)
 (RPO and RTO are measured, not promised),
@@ -32,12 +32,12 @@ and a 10 % drift margin.
 ## Decision
 
 1. **Two acknowledgement levels per graph**, set in the graph's
-   `replication` setting (ADR 0037 decision 1) and changed only by a record
+   `replication` setting (ADR 0041 decision 1) and changed only by a record
    update:
    - **`in_sync`** (the default when replication is enabled): a write
      succeeds only after the leader and every member of the in-sync set
      have synced its record, and the set has at least `min_in_sync` members
-     ([ADR 0034](0034-per-graph-replication-protocol.md) decision 6).
+     ([ADR 0038](0038-per-graph-replication-protocol.md) decision 6).
      `min_in_sync` defaults to 2: the leader and one replica (Q4).
    - **`leader`**: a write succeeds after the leader's own sync, as for an
      unreplicated durable graph. Replicas follow asynchronously.
@@ -71,7 +71,7 @@ and a 10 % drift margin.
      retries them with the same `Idempotency-Key`.
    - **How it ends.** The commit completes when a replica catches up and is
      added back. Otherwise the leader loses its claim, and the next leader
-     decides (ADR 0038).
+     decides (ADR 0042).
    - **Outside a blocked commit.** When no commit is pending and the set is
      below `min_in_sync`, new writes are refused with the same 503, and
      reads keep being served.
@@ -82,7 +82,7 @@ and a 10 % drift margin.
    | Level | Acknowledged when | RPO if an in-sync replica is promoted | RPO if every in-sync copy is lost | RTO, manual (1.9.0) | RTO, automatic (1.10.0) |
    | --- | --- | --- | --- | --- | --- |
    | none (durable, 1.4–1.8) | leader synced | — | 0 if the owner's disk survives and is adopted; else back to the last backup | the owner's return or an adoption, both operator-driven | — |
-   | `leader` | leader synced | **not zero**: the writes acknowledged and not yet synced on the promoted replica, at most the lag bound of ADR 0037 decision 6 | back to the last backup, or adoption of a surviving disk | operator time + lease expiry (≤ 10 s after a crash, 0 after a graceful release) + promotion | only with the opt-in of ADR 0038 Q2; then as `in_sync`, with the same RPO as manual |
+   | `leader` | leader synced | **not zero**: the writes acknowledged and not yet synced on the promoted replica, at most the lag bound of ADR 0041 decision 6 | back to the last backup, or adoption of a surviving disk | operator time + lease expiry (≤ 10 s after a crash, 0 after a graceful release) + promotion | only with the opt-in of ADR 0042 Q2; then as `in_sync`, with the same RPO as manual |
    | `in_sync` | leader and every in-sync member synced, at least `min_in_sync` copies | **0** | back to the last backup, or adoption of a surviving disk | operator time + lease expiry + promotion | lease expiry (≤ 10 s) + promotion and re-replication; expected 10–15 s, measured in #190 |
 
    - **The RTO depends on clients too.** In every row, clients still have
@@ -120,7 +120,7 @@ and a 10 % drift margin.
 
 - **Migration (ADR 0028).** A planned switchover waits for the target to
   have synced up to the final position P. It loses nothing at either level
-  ([ADR 0038](0038-promotion-and-fencing.md) decision 4).
+  ([ADR 0042](0042-promotion-and-fencing.md) decision 4).
 - **Owner loss (ADR 0031).** The table above replaces "no availability
   promise" for replicated graphs only.
 - **Backups (ADR 0021).** Unchanged, and still mandatory. They bound the
@@ -142,7 +142,7 @@ and a 10 % drift margin.
 
 ## Verification
 
-With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
+With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 - At `in_sync`:
   - no acknowledged write is lost across any promotion;
@@ -179,7 +179,7 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
   have. Rejected for `in_sync`, like visibility before durability in
   ADR 0019.
 - **A majority-quorum level** (2 of 3 copies). It needs Raft-style
-  elections to be safe, which conflicts with ADR 0034. Rejected.
+  elections to be safe, which conflicts with ADR 0038. Rejected.
 - **Replica acknowledgement on receipt, before its sync.** Lower latency,
   but a correlated power loss could lose an acknowledged write. Rejected
   for 1.9.0 (Q3).
@@ -209,7 +209,7 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
       is documented as lossy.
     - (b): simpler, but there is no asynchronous standby for
       latency-sensitive graphs.
-    - (c): needs a different protocol (ADR 0034 Q1).
+    - (c): needs a different protocol (ADR 0038 Q1).
 - **Q2. Visibility at `in_sync`.**
   - **Alternatives:**
     - (a) visible only after commit, holding the lock;

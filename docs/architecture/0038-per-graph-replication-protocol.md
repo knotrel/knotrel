@@ -1,4 +1,4 @@
-# ADR 0034: per-graph replication by log shipping, with membership in etcd
+# ADR 0038: per-graph replication by log shipping, with membership in etcd
 
 Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
 Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
@@ -10,13 +10,13 @@ end, as Q1 to Q5.
 
 This is the first of five ADRs on replication, one decision each:
 
-- **0034, this ADR:** the protocol;
-- [ADR 0035](0035-replication-acknowledgement-levels.md): acknowledgement
+- **0038, this ADR:** the protocol;
+- [ADR 0039](0039-replication-acknowledgement-levels.md): acknowledgement
   levels, durability, RPO and RTO;
-- [ADR 0036](0036-read-consistency-from-replicas.md): read consistency;
-- [ADR 0037](0037-replica-lifecycle-and-placement.md): replica lifecycle
+- [ADR 0040](0040-read-consistency-from-replicas.md): read consistency;
+- [ADR 0041](0041-replica-lifecycle-and-placement.md): replica lifecycle
   and placement;
-- [ADR 0038](0038-promotion-and-fencing.md): promotion and fencing.
+- [ADR 0042](0042-promotion-and-fencing.md): promotion and fencing.
 
 Related: [ADR 0019](0019-durable-writes.md) (log and checkpoints),
 [ADR 0024](0024-whole-graph-distribution.md) (scope),
@@ -24,9 +24,9 @@ Related: [ADR 0019](0019-durable-writes.md) (log and checkpoints),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (epochs and fencing),
 [ADR 0028](0028-planned-migration-and-bounded-cutover.md) (migration copy),
 [ADR 0029](0029-migration-transport-trust-boundary.md) (internal listener),
-and ADR 0033, proposed in
+and ADRs 0033 to 0037, proposed in
 [#414](https://github.com/knotrel/knotrel/pull/414) (node identity,
-internal mTLS, etcd users).
+internal mTLS, etcd users, client TLS, per-node write isolation).
 
 ## Context
 
@@ -56,7 +56,7 @@ Facts this ADR builds on:
   (ADR 0025). Knotrel implements no voting of its own.
 - **Graphs are whole and live in memory.** A replica that can take over
   quickly holds a full in-memory copy
-  ([ADR 0037](0037-replica-lifecycle-and-placement.md)). Every extra copy
+  ([ADR 0041](0041-replica-lifecycle-and-placement.md)). Every extra copy
   costs the graph's full size in RAM on another node.
 - **Records carry no epoch today.** A follower cannot tell which owner
   wrote a record.
@@ -95,7 +95,7 @@ Facts this ADR builds on:
    - **`in_sync`:** the subset that has every committed record, the leader
      included;
    - **`ack` and `min_in_sync`:** the acknowledgement settings of
-     [ADR 0035](0035-replication-acknowledgement-levels.md);
+     [ADR 0039](0039-replication-acknowledgement-levels.md);
    - **`epoch`:** the epoch at which the record was last written.
 
    During epoch e, only the leader of e changes the record. It does so in a
@@ -113,7 +113,7 @@ Facts this ADR builds on:
      `from_epoch`, and its log matches the leader's only up to p
      (decision 7);
    - **`snapshot_needed`:** `from` is older than the leader's retained log
-     ([ADR 0037](0037-replica-lifecycle-and-placement.md)).
+     ([ADR 0041](0041-replica-lifecycle-and-placement.md)).
 
    Each fetch also reports the replica's synced position. That report is the
    replica's acknowledgement: a record counts as received by a replica only
@@ -122,14 +122,14 @@ Facts this ADR builds on:
    - **Commit position.** A record is committed at level `in_sync` once the
      leader and every member of `in_sync` have synced it, and `in_sync` has
      at least `min_in_sync` members. Level `leader` commits after the
-     leader's own sync ([ADR 0035](0035-replication-acknowledgement-levels.md)).
+     leader's own sync ([ADR 0039](0039-replication-acknowledgement-levels.md)).
      The leader sends the commit position in every fetch answer.
    - **Replicas apply only committed records.** A replica applies records to
      its in-memory state only up to the commit position it has learned.
      Truncation (decision 7) therefore never touches in-memory state.
    - **Removing a member.** The leader removes a member that has not
      acknowledged within the lag timeout
-     ([ADR 0037](0037-replica-lifecycle-and-placement.md)) by a transaction
+     ([ADR 0041](0041-replica-lifecycle-and-placement.md)) by a transaction
      on the replica-set record. Writes that wait for that member stay
      unacknowledged until the transaction succeeds. The timeout only
      *proposes* the removal; commit safety comes from the membership
@@ -147,7 +147,7 @@ Facts this ADR builds on:
    change of leader, a replica can hold records beyond the new leader's log.
    They were written under an older epoch and never committed, because
    every committed record is on every in-sync member and the new leader was
-   one (see [ADR 0038](0038-promotion-and-fencing.md)).
+   one (see [ADR 0042](0042-promotion-and-fencing.md)).
    - **Truncation point.** On `diverged(p)` the replica truncates its log
      after p, the end of its last matching epoch in the leader's log, and
      fetches again.
@@ -160,16 +160,16 @@ Facts this ADR builds on:
      files and reports the error; the graph's leader is unaffected.
    - **Re-bootstrap.** A truncation below the replica's newest checkpoint
      makes the replica bootstrap again
-     ([ADR 0037](0037-replica-lifecycle-and-placement.md)).
-8. **Transport and peer authentication (depends on ADR 0033).** Fetches use
-   the internal listener of
+     ([ADR 0041](0041-replica-lifecycle-and-placement.md)).
+8. **Transport and peer authentication (depends on ADRs 0033 and 0034).**
+   Fetches use the internal listener of
    [ADR 0029](0029-migration-transport-trust-boundary.md) with the native
-   mutual TLS of ADR 0033 decision 2. A replicated graph requires
+   mutual TLS of ADR 0034. A replicated graph requires
    `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` on its leader and on every replica
    (Q3). On every fetch, before reading anything:
    - **The leader** checks that the client certificate is valid for the host
      of the registered internal URL of a node listed in `replicas`, and that
-     this node's registration is live (ADR 0033 decision 1.3). It also
+     this node's registration is live (ADR 0033). It also
      checks that the request's epoch is the catalog epoch and that the
      leader holds its claim and a valid lease deadline (ADR 0026
      decision 4).
@@ -180,16 +180,16 @@ Facts this ADR builds on:
    A fetch is one request on a kept-alive connection. Every request is
    checked, so removing a member or revoking a node does not depend on
    the connection being closed.
-9. **etcd keys (depends on ADR 0033 and #409).**
+9. **etcd keys (depends on ADRs 0035 and 0037, #409).**
    - **1.5 layout** (in use until #409 lands). The record is
      `/knotrel/replicas/<graph>`, written only by the leader, inside the
-     `knotrel-write` grant of ADR 0033 decision 3.3. Replicas write no key
+     `knotrel-write` grant of ADR 0035. Replicas write no key
      for replication.
    - **#409 layout.** The replica set is part of the owner's record
      `n/<owner>/graphs/<graph>`. A promotion is then a change of owner
      without the old owner's cooperation, so #409's rule on whose records
      count needs one more justification, defined in
-     [ADR 0038](0038-promotion-and-fencing.md) decision 6.
+     [ADR 0042](0042-promotion-and-fencing.md) decision 6.
 
    If #409 lands in 1.9.0 before replication, replication uses only the
    #409 layout.
@@ -204,13 +204,13 @@ Facts this ADR builds on:
 
 - **Migration (ADR 0028).** Moving the leader of a replicated graph is a
   planned switchover to an in-sync replica
-  ([ADR 0038](0038-promotion-and-fencing.md) decision 4). Moving a replica
+  ([ADR 0042](0042-promotion-and-fencing.md) decision 4). Moving a replica
   means adding a new one, letting it catch up, then removing the old one
-  ([ADR 0037](0037-replica-lifecycle-and-placement.md)). The copy step of
+  ([ADR 0041](0041-replica-lifecycle-and-placement.md)). The copy step of
   ADR 0028 decision 2 is reused to bootstrap replicas. Graphs without
   replication keep ADR 0028 unchanged.
 - **Owner loss (ADR 0031).** A replicated graph whose leader is lost is
-  promoted ([ADR 0038](0038-promotion-and-fencing.md)). Adoption stays the
+  promoted ([ADR 0042](0042-promotion-and-fencing.md)). Adoption stays the
   only path for an unreplicated graph, and the last resort when no replica
   can be promoted.
 - **Backups (ADR 0021).** Unchanged. Backups are taken on the leader, and
@@ -221,7 +221,7 @@ Facts this ADR builds on:
 - **Feeder (ADR 0012).** Durable graphs accept no feeder (ADR 0019
   decision 1), so nothing changes here.
 - **Residency (ADR 0020, 0023).** Covered in
-  [ADR 0037](0037-replica-lifecycle-and-placement.md).
+  [ADR 0041](0041-replica-lifecycle-and-placement.md).
 
 ## Compatibility
 
@@ -229,7 +229,7 @@ Facts this ADR builds on:
   1.8, and so does a cluster with no replicated graph.
 - **Capability gate.** Each node advertises in its own registration the
   replication protocol version it speaks. The registration is written by
-  that node only, under ADR 0033's `knotrel-node-<id>` role. Replication can
+  that node only, under ADR 0035's `knotrel-node-<id>` role. Replication can
   be enabled on a graph only when every live registration advertises a
   compatible version. During a rolling upgrade from 1.7 or 1.8, nothing can
   be replicated until the last node runs 1.9.
@@ -248,7 +248,7 @@ Facts this ADR builds on:
 ## Verification
 
 A **history-based checker**, developed with the 1.9.0 implementation and
-shared by ADRs 0034 to 0038.
+shared by ADRs 0038 to 0042.
 
 - **Histories.** Clients record each operation's invocation, its answer
   (success, a no-effect refusal, or an unknown outcome) and their real-time
@@ -260,7 +260,7 @@ shared by ADRs 0034 to 0038.
     decide;
   - **durability:** every acknowledged write is present after any
     promotion, at the level's stated RPO
-    ([ADR 0035](0035-replication-acknowledgement-levels.md));
+    ([ADR 0039](0039-replication-acknowledgement-levels.md));
   - **at-most-once application** of writes retried with the same
     `Idempotency-Key`;
   - **no write is visible and later lost** at level `in_sync`;
@@ -294,8 +294,8 @@ Declared before collection, under the policy of #186:
 - **Leader CPU.** The leader's CPU cost per replica at a fixed write rate,
   against the same durable graph without replication.
 
-The latency, lag, failover and memory cells are in ADRs 0035, 0037 and
-0038.
+The latency, lag, failover and memory cells are in ADRs 0039, 0041 and
+0042.
 
 ## Alternatives considered
 
@@ -339,16 +339,18 @@ The latency, lag, failover and memory cells are in ADRs 0035, 0037 and
 
 ## Dependencies
 
-- **ADR 0033 (#414):**
-  - the node identity and the binding of a peer certificate to a live
-    registration (decision 1.3);
-  - internal mTLS (decision 2), with decision 2.2's check widened from "the
-    destination named in the migration record" to "a node that the control
-    plane authorizes for that graph: a migration destination or a member of
-    `replicas`";
-  - the registration written only by its node (decision 3.3), for the
-    capability gate and the zone label of ADR 0037.
-- **#409:** the key layout of decision 9 and ADR 0038 decision 6.
+- **ADR 0033 (#414):** the node identity and the binding of a peer
+  certificate to a live registration.
+- **ADR 0034 (#414):** internal mTLS, with its source-side check widened from
+  "the destination named in the migration record" to "a node that the
+  control plane authorizes for that graph: a migration destination or a
+  member of `replicas`".
+- **ADR 0035 (#414):** the registration written only by its node, for the
+  capability gate and the zone label of ADR 0041; the `knotrel-write` grant
+  for the replica-set key.
+- **ADR 0037 (#414) and #409:** the key layout of decision 9 and ADR 0042
+  decision 6. Replicas write no key and hold no claim, so ADR 0037 needs no
+  replica namespace.
 
 ## Open questions for the maintainer
 

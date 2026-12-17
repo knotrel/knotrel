@@ -1,4 +1,4 @@
-# ADR 0036: read consistency on leaders and replicas
+# ADR 0040: read consistency on leaders and replicas
 
 Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
 Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
@@ -6,8 +6,8 @@ Issue: [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
 is implemented. Open questions at the end, Q1 to Q4.
 
-Related: [ADR 0034](0034-per-graph-replication-protocol.md) (protocol),
-[ADR 0035](0035-replication-acknowledgement-levels.md) (visibility after
+Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
+[ADR 0039](0039-replication-acknowledgement-levels.md) (visibility after
 commit), [ADR 0026](0026-ownership-epochs-and-fencing.md) (lease
 deadline), [ADR 0027](0027-owner-routing-and-no-effect-answers.md) (hints,
 no forwarding), [ADR 0029](0029-migration-transport-trust-boundary.md)
@@ -19,19 +19,19 @@ no forwarding), [ADR 0029](0029-migration-transport-trust-boundary.md)
 guarantees". #412 schedules read consistency levels for replicas in
 1.10.0. Today only the owner serves a created graph's data routes. Every
 answer carries `state_version`, which for a durable graph is the commit
-position (ADR 0034).
+position (ADR 0038).
 
 A replica holds its state in memory and applies only committed records
-(ADR 0034 decision 6). Its state is therefore always a committed prefix
+(ADR 0038 decision 6). Its state is therefore always a committed prefix
 of the leader's history, possibly an older one.
 
 ## Decision
 
 1. **Leader reads are linearizable.**
-   - Changes become visible only after commit (ADR 0035 decision 2).
+   - Changes become visible only after commit (ADR 0039 decision 2).
    - The leader serves only before its local lease deadline (ADR 0026
      decision 4), and a promotion needs the old claim gone by etcd's clock
-     (ADR 0038 decision 1).
+     (ADR 0042 decision 1).
 
    So a read on the leader observes every write acknowledged before it
    began. This rests on the bounded clock rate of ADR 0029 condition 5,
@@ -88,7 +88,7 @@ of the leader's history, possibly an older one.
   - At a change of epoch, a replica stops serving replica reads until it
     has accepted a fetch answer from the new leader. Its earlier state is a
     committed prefix, but its staleness bound restarts.
-  - A replica that truncates (ADR 0034 decision 7) never served the
+  - A replica that truncates (ADR 0038 decision 7) never served the
     truncated records, because they were not committed.
 - **Owner loss.** While no leader serves, replicas keep answering replica
   reads until `max_staleness_ms` passes, then answer 421 with the last
@@ -110,7 +110,7 @@ of the leader's history, possibly an older one.
 
 ## Verification
 
-With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
+With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 - **Leader reads** are linearizable in every history. That includes a
   paused old leader past its deadline, and a promotion during the read.
@@ -130,7 +130,7 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
   alone against the leader plus one and two replicas, under a steady write
   load.
 - The distribution of replica lag in `state_version` and in milliseconds
-  under that load. The lag cells themselves are in ADR 0037.
+  under that load. The lag cells themselves are in ADR 0041.
 - The 421 fallback rate for a given `max_staleness_ms`.
 
 ## Alternatives considered
@@ -150,12 +150,12 @@ With the checker of [ADR 0034](0034-per-graph-replication-protocol.md):
 - Scaling reads needs clients or a gateway that understand the header and
   the replica list.
 - A replica that serves reads uses CPU on its node. Its memory is already
-  counted under ADR 0037.
+  counted under ADR 0041.
 
 ## Dependencies
 
-- ADR 0033 (#414): replica client URLs come from registrations that only
-  their node can write (decision 3.3). That keeps a node from advertising
+- ADR 0035 (#414): replica client URLs come from registrations that only
+  their node can write. That keeps a node from advertising
   another node's URL as a replica endpoint.
 
 ## Open questions for the maintainer
