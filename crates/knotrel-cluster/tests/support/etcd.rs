@@ -60,6 +60,25 @@ impl Etcd {
         EtcdControlPlane::connect(self.config.clone()).expect("valid etcd settings")
     }
 
+    /// The configured endpoints, first one first.
+    pub fn endpoints(&self) -> &[String] {
+        &self.config.endpoints
+    }
+
+    /// A new connection to `endpoints` with request timeout `timeout`,
+    /// under this test's prefix: for example through a proxy that loses
+    /// answers.
+    pub fn connect_to(
+        &self,
+        endpoints: Vec<String>,
+        timeout: std::time::Duration,
+    ) -> EtcdControlPlane {
+        let mut config = self.config.clone();
+        config.endpoints = endpoints;
+        config.request_timeout = timeout;
+        EtcdControlPlane::connect(config).expect("valid etcd settings")
+    }
+
     /// A connection to an endpoint where nothing listens: every request
     /// fails without reaching etcd, as across a partition.
     pub fn unreachable(&self) -> EtcdControlPlane {
