@@ -47,6 +47,35 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/ready/cluster': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Cluster readiness probe (new in 1.8)
+     * @description Reports whether this node serves its graphs. In cluster mode it answers 200 only when
+     *     `/ready` answers 200 and the node holds its node lease, has finished claiming its
+     *     graphs again after it started, last reached etcd, and has no write cutover stuck past
+     *     its bound. Use it to wait for a node before restarting the next one in a rolling
+     *     restart, and as the readiness probe of an orchestrator. Outside cluster mode it
+     *     answers as `/ready`, with an empty `reasons` list. `/ready` itself is unchanged.
+     *
+     *     Like `/ready`, it is a probe: no graph lock, no admission permit, no call to etcd,
+     *     always `Cache-Control: no-store`, and answered while draining. It never names a graph
+     *     or a tenant.
+     */
+    get: operations['get_cluster_ready'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/metrics': {
     parameters: {
       query?: never;
@@ -2330,6 +2359,31 @@ export interface components {
         | 'stale'
         | 'desynchronized';
     };
+    ClusterReadinessResponse: {
+      /**
+       * @description `ready` with 200. With 503, the state `/ready` reports when it is not ready
+       *     (`ReadinessNotReadyResponse`), otherwise the first entry of `reasons`.
+       * @example ready
+       * @example claiming
+       * @example draining
+       */
+      status: string;
+      /**
+       * @description Every cluster reason that holds, in this order; empty outside cluster mode and
+       *     when the node serves its graphs. Treat a value not listed here as not ready.
+       *
+       *     - `no_lease`: the node holds no valid node lease, so it serves no graph: it has
+       *       not joined yet, its lease expired, or it left the cluster during a shutdown.
+       *     - `etcd_unreachable`: the node's last join or lease renewal did not reach etcd.
+       *       It may still serve until its lease ends, but cannot renew, claim or find other
+       *       owners.
+       *     - `claiming`: since it started, the node has not finished resolving its moves and
+       *       claiming its graphs again.
+       *     - `cutover_stuck`: a move from this node is in a write cutover that outlasted
+       *       `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet.
+       */
+      reasons: string[];
+    };
     ServerInfo: {
       /**
        * @description Configured connectivity engine. `cluster-forest` is new in 1.1 (stable value,
@@ -3451,6 +3505,50 @@ export interface operations {
         };
         content: {
           'application/json': components['schemas']['ReadinessNotReadyResponse'];
+        };
+      };
+    };
+  };
+  get_cluster_ready: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The node serves its graphs */
+      200: {
+        headers: {
+          'Cache-Control'?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "status": "ready",
+           *       "reasons": []
+           *     }
+           */
+          'application/json': components['schemas']['ClusterReadinessResponse'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /**
+       * @description The node does not serve its graphs now. `status` is the state `/ready` reports when
+       *     `/ready` is not ready, and otherwise the first cluster reason. `reasons` lists every
+       *     cluster reason that holds, in order: `no_lease`, `etcd_unreachable`, `claiming`,
+       *     `cutover_stuck`. Treat any other value as not ready: reasons may be added.
+       */
+      503: {
+        headers: {
+          'Cache-Control'?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ClusterReadinessResponse'];
         };
       };
     };

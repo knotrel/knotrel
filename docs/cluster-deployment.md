@@ -294,10 +294,21 @@ Restart one node at a time:
      lease. The restarted node joins only once that lease has expired, up to
      10 seconds after the stop, and then claims its graphs.
 3. Wait until the node serves its graphs again before restarting the next
-   one. `/ready` describes the node and its default graph as in 1.4 and does
-   not wait for the cluster: check instead that an owner-only read of one of
-   the node's graphs (for example `GET /v1/graphs/{graph_id}/stats` on the
-   node) answers 200 rather than 503.
+   one: `GET /ready/cluster` on the node answers 200
+   ([cluster readiness](http-api.md#cluster-readiness-cluster-mode-experimental)).
+   While it answers 503, its `reasons` say what the node is waiting for:
+   `no_lease` until it has joined (after a crash, until the old lease has
+   expired), `claiming` while it completes its moves and claims its graphs,
+   `etcd_unreachable` while it cannot reach etcd, and `cutover_stuck` while a
+   move from it is stuck in its write cutover.
+
+   ```sh
+   until curl -fsS http://n1.example:8080/ready/cluster; do sleep 1; done
+   ```
+
+   `/ready` still describes the node and its default graph as in 1.4 and
+   does not wait for the cluster. If the node stays at 503 for long, look at
+   its `reasons` and its log before you go on.
 
 A restart of a node that owns `standalone` graphs removes them, as in 1.4: their
 content does not survive a restart, and their catalog entries go with them.
@@ -310,7 +321,18 @@ nodes first. Graphs that cannot move are unavailable while their node is down.
 **Upgrades.** Read the release notes of the target version for cluster
 changes before a rolling upgrade. During a rolling upgrade nodes of two
 versions share the catalog, so upgrade one node at a time and complete the
-upgrade promptly.
+upgrade promptly. Wait for each upgraded node as in step 3: it answers
+`GET /ready/cluster` once it runs 1.8 or later. To upgrade from a version
+before 1.8, wait for each node still on the old version, as those versions
+require, until an owner-only read of one of its graphs (for example
+`GET /v1/graphs/{graph_id}/stats` on the node) answers 200 rather than 503.
+
+**Orchestrators.** In cluster mode, point the readiness probe at
+`/ready/cluster`, and keep the liveness probe on `/health`. A node then
+receives traffic only while it serves its graphs, and a rolling update waits
+for each node as step 3 does. A loss of etcd makes every node not ready at
+once, which only stops routing to them: their graphs answer 503 then anyway.
+Use `/ready` instead where a probe must not depend on etcd.
 
 ## What clients see
 
@@ -405,9 +427,9 @@ With authentication these routes need the `cluster-admin` role, which sees
 across tenants: give it only to the cluster's operators. The `changes` audit
 level records them. Without authentication they are open, like every other
 route, to whoever reaches the client listener. When the cluster catalog
-cannot be read they answer 503 `cluster_unavailable`. Use them during rolling
-restarts to check that a node is listed again and that its graphs show a
-claim.
+cannot be read they answer 503 `cluster_unavailable`. During rolling
+restarts, `GET /ready/cluster` on each node tells you whether it serves its
+graphs; these routes show which graphs have no claim.
 
 ## When a node is lost
 

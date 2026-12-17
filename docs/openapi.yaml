@@ -129,6 +129,76 @@ paths:
                   value:
                     status: catching_up
 
+  /ready/cluster:
+    get:
+      x-knotrel-stability: experimental
+      operationId: get_cluster_ready
+      x-knotrel-role: probe
+      summary: Cluster readiness probe (new in 1.8)
+      description: |
+        Reports whether this node serves its graphs. In cluster mode it answers 200 only when
+        `/ready` answers 200 and the node holds its node lease, has finished claiming its
+        graphs again after it started, last reached etcd, and has no write cutover stuck past
+        its bound. Use it to wait for a node before restarting the next one in a rolling
+        restart, and as the readiness probe of an orchestrator. Outside cluster mode it
+        answers as `/ready`, with an empty `reasons` list. `/ready` itself is unchanged.
+
+        Like `/ready`, it is a probe: no graph lock, no admission permit, no call to etcd,
+        always `Cache-Control: no-store`, and answered while draining. It never names a graph
+        or a tenant.
+      tags:
+        - Lifecycle
+      responses:
+        '200':
+          description: The node serves its graphs
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterReadinessResponse'
+              example:
+                status: ready
+                reasons: []
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          description: |
+            The node does not serve its graphs now. `status` is the state `/ready` reports when
+            `/ready` is not ready, and otherwise the first cluster reason. `reasons` lists every
+            cluster reason that holds, in order: `no_lease`, `etcd_unreachable`, `claiming`,
+            `cutover_stuck`. Treat any other value as not ready: reasons may be added.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterReadinessResponse'
+              examples:
+                claiming:
+                  summary: Restarted, still claiming its graphs again
+                  value:
+                    status: claiming
+                    reasons: [claiming]
+                no_lease:
+                  summary: Not joined, or its lease expired, while etcd is unreachable
+                  value:
+                    status: no_lease
+                    reasons: [no_lease, etcd_unreachable]
+                draining:
+                  summary: Graceful shutdown in progress, after leaving the cluster
+                  value:
+                    status: draining
+                    reasons: [no_lease]
+
   /metrics:
     get:
       operationId: get_metrics
@@ -6100,6 +6170,38 @@ components:
           description: |
             `starting`, `draining` and `unavailable` occur in both modes. The other values are
             reported only in source-managed mode.
+
+    ClusterReadinessResponse:
+      type: object
+      x-knotrel-stability: experimental
+      required:
+        - status
+        - reasons
+      properties:
+        status:
+          type: string
+          description: |
+            `ready` with 200. With 503, the state `/ready` reports when it is not ready
+            (`ReadinessNotReadyResponse`), otherwise the first entry of `reasons`.
+          examples: [ready, claiming, draining]
+        reasons:
+          type: array
+          description: |
+            Every cluster reason that holds, in this order; empty outside cluster mode and
+            when the node serves its graphs. Treat a value not listed here as not ready.
+
+            - `no_lease`: the node holds no valid node lease, so it serves no graph: it has
+              not joined yet, its lease expired, or it left the cluster during a shutdown.
+            - `etcd_unreachable`: the node's last join or lease renewal did not reach etcd.
+              It may still serve until its lease ends, but cannot renew, claim or find other
+              owners.
+            - `claiming`: since it started, the node has not finished resolving its moves and
+              claiming its graphs again.
+            - `cutover_stuck`: a move from this node is in a write cutover that outlasted
+              `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet.
+          items:
+            type: string
+            examples: [no_lease, etcd_unreachable, claiming, cutover_stuck]
 
     ServerInfo:
       type: object
