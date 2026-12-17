@@ -22,27 +22,147 @@
 
 use knotrel_cluster::{ClusterNodeId, ControlPlaneError, Epoch, Revision};
 
+use super::ClusterNode;
+use super::telemetry::ClusterTelemetry;
+
 /// The log target of control-plane audit events.
 pub(crate) const TARGET: &str = "knotrel::audit::cluster";
+
+/// The name of an audit event: a closed set, so it also labels
+/// `knotrel_cluster_audit_events_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Register,
+    LeaseLost,
+    LeaseRevoked,
+    Claim,
+    Release,
+    CreatePlace,
+    Create,
+    DeleteStart,
+    Delete,
+    MoveRequest,
+    MoveStart,
+    MoveTakeover,
+    MoveCommit,
+    MoveAbort,
+    Drain,
+    DrainEnd,
+    Adoption,
+    EtcdAuthEnabled,
+    EtcdAuthDisabled,
+    EtcdAuthRollbackRecord,
+    EtcdAuthRefused,
+}
+
+impl Kind {
+    /// Every event name.
+    pub(crate) const ALL: [Self; 21] = [
+        Self::Register,
+        Self::LeaseLost,
+        Self::LeaseRevoked,
+        Self::Claim,
+        Self::Release,
+        Self::CreatePlace,
+        Self::Create,
+        Self::DeleteStart,
+        Self::Delete,
+        Self::MoveRequest,
+        Self::MoveStart,
+        Self::MoveTakeover,
+        Self::MoveCommit,
+        Self::MoveAbort,
+        Self::Drain,
+        Self::DrainEnd,
+        Self::Adoption,
+        Self::EtcdAuthEnabled,
+        Self::EtcdAuthDisabled,
+        Self::EtcdAuthRollbackRecord,
+        Self::EtcdAuthRefused,
+    ];
+
+    /// The `event` field and label value.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::LeaseLost => "lease_lost",
+            Self::LeaseRevoked => "lease_revoked",
+            Self::Claim => "claim",
+            Self::Release => "release",
+            Self::CreatePlace => "create_place",
+            Self::Create => "create",
+            Self::DeleteStart => "delete_start",
+            Self::Delete => "delete",
+            Self::MoveRequest => "move_request",
+            Self::MoveStart => "move_start",
+            Self::MoveTakeover => "move_takeover",
+            Self::MoveCommit => "move_commit",
+            Self::MoveAbort => "move_abort",
+            Self::Drain => "drain",
+            Self::DrainEnd => "drain_end",
+            Self::Adoption => "adoption",
+            Self::EtcdAuthEnabled => "etcd_auth_enabled",
+            Self::EtcdAuthDisabled => "etcd_auth_disabled",
+            Self::EtcdAuthRollbackRecord => "etcd_auth_rollback_record",
+            Self::EtcdAuthRefused => "etcd_auth_refused",
+        }
+    }
+}
+
+/// How an audit event ended: the `outcome` field and label value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// The transition was applied.
+    Applied,
+    /// The transition was refused, and changed nothing.
+    Refused,
+    /// The outcome is lost, or the node lost what it held.
+    Lost,
+}
+
+impl Outcome {
+    /// Every outcome.
+    pub(crate) const ALL: [Self; 3] = [Self::Applied, Self::Refused, Self::Lost];
+
+    /// The `outcome` field and label value.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Refused => "refused",
+            Self::Lost => "lost",
+        }
+    }
+}
 
 /// One audit event, written by [`Event::applied`], [`Event::refused`],
 /// [`Event::lost`] or [`Event::failed`].
 #[derive(Debug)]
 #[must_use = "an audit event is written by applied, refused, lost or failed"]
 pub(crate) struct Event<'a> {
-    event: &'static str,
+    event: Kind,
     node: &'a ClusterNodeId,
+    /// Counts the event once written; none in this module's own tests.
+    telemetry: Option<&'a ClusterTelemetry>,
     graph: Option<String>,
     epoch: Option<u64>,
     revision: Option<u64>,
 }
 
 impl<'a> Event<'a> {
-    /// An event named `event` by `node`.
-    pub(crate) fn new(event: &'static str, node: &'a ClusterNodeId) -> Self {
+    /// An event `event` by `cluster`, counted in its metrics once written.
+    pub(crate) fn new(event: Kind, cluster: &'a ClusterNode) -> Self {
+        Self {
+            telemetry: Some(cluster.telemetry()),
+            ..Self::by(event, cluster.node_id())
+        }
+    }
+
+    /// An event `event` by `node`, counted nowhere.
+    fn by(event: Kind, node: &'a ClusterNodeId) -> Self {
         Self {
             event,
             node,
+            telemetry: None,
             graph: None,
             epoch: None,
             revision: None,
@@ -69,18 +189,18 @@ impl<'a> Event<'a> {
 
     /// Writes the event: the transition was applied.
     pub(crate) fn applied(self, reason: &str) {
-        self.write("applied", reason);
+        self.write(Outcome::Applied, reason);
     }
 
     /// Writes the event: the transition was refused, and changed nothing.
     pub(crate) fn refused(self, reason: &str) {
-        self.write("refused", reason);
+        self.write(Outcome::Refused, reason);
     }
 
     /// Writes the event: the transition's outcome is lost, or the node lost
     /// what it held (a lease).
     pub(crate) fn lost(self, reason: &str) {
-        self.write("lost", reason);
+        self.write(Outcome::Lost, reason);
     }
 
     /// Writes the event for a transition that failed with `error`: `lost`
@@ -94,10 +214,14 @@ impl<'a> Event<'a> {
         }
     }
 
-    fn write(self, outcome: &str, reason: &str) {
+    fn write(self, outcome: Outcome, reason: &str) {
+        if let Some(telemetry) = self.telemetry {
+            telemetry.audit_event(self.event, outcome);
+        }
+        let outcome = outcome.as_str();
         tracing::info!(
             target: TARGET,
-            event = self.event,
+            event = self.event.as_str(),
             node = %self.node,
             graph = self.graph,
             epoch = self.epoch,
@@ -139,15 +263,16 @@ mod tests {
             .finish();
         let node = ClusterNodeId::new("n1").unwrap();
         tracing::subscriber::with_default(subscriber, || {
-            Event::new("claim", &node)
+            Event::by(Kind::Claim, &node)
                 .graph("g_1")
                 .epoch(Epoch::new(3))
                 .revision(Revision::new(42))
                 .applied("claimed");
-            Event::new("register", &node).refused("no lease");
-            Event::new("lease_lost", &node).lost("expired");
-            Event::new("claim", &node).failed(&ControlPlaneError::OutcomeUnknown("timeout".into()));
-            Event::new("claim", &node).failed(&ControlPlaneError::Unavailable("down".into()));
+            Event::by(Kind::Register, &node).refused("no lease");
+            Event::by(Kind::LeaseLost, &node).lost("expired");
+            Event::by(Kind::Claim, &node)
+                .failed(&ControlPlaneError::OutcomeUnknown("timeout".into()));
+            Event::by(Kind::Claim, &node).failed(&ControlPlaneError::Unavailable("down".into()));
         });
         let text = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         let events: Vec<serde_json::Value> = text
@@ -170,5 +295,16 @@ mod tests {
             .collect();
         assert_eq!(outcomes, ["applied", "refused", "lost", "lost", "refused"]);
         std::io::Write::flush(&mut captured.clone()).unwrap();
+    }
+
+    #[test]
+    fn event_names_are_distinct_snake_case() {
+        let names: std::collections::BTreeSet<_> = Kind::ALL.iter().map(|k| k.as_str()).collect();
+        assert_eq!(names.len(), Kind::ALL.len());
+        assert!(
+            names
+                .iter()
+                .all(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '_'))
+        );
     }
 }

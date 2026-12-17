@@ -81,3 +81,47 @@ groups:
         annotations:
           summary: "Claims of graphs failed because etcd was unreachable or did not answer"
           runbook: "docs/alerting.md#knotrelclusterclaimerrors"
+
+      - alert: KnotrelClusterEtcdAuthFenced
+        expr: knotrel_cluster_etcd_auth_fenced == 1
+        labels:
+          severity: critical
+        annotations:
+          summary: "etcd authentication was turned off without a rollback record: the node serves and writes nothing"
+          runbook: "docs/alerting.md#knotrelclusteretcdauthfenced"
+
+      - alert: KnotrelClusterEtcdAuthRefused
+        expr: increase(knotrel_cluster_etcd_auth_probes_total{result="refused"}[5m]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "etcd refuses the node's user name and password"
+          runbook: "docs/alerting.md#knotrelclusteretcdauthrefused"
+
+      - alert: KnotrelClusterEtcdStaleTokens
+        expr: increase(knotrel_cluster_etcd_authentications_total{reason="stale_token"}[10m]) > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "etcd keeps refusing the node's tokens, which it replaces and retries"
+          runbook: "docs/alerting.md#knotrelclusteretcdstaletokens"
+
+      - alert: KnotrelClusterRegistrationRefused
+        expr: increase(knotrel_cluster_audit_events_total{event="register",outcome="refused"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The control plane refused this node's registration"
+          runbook: "docs/alerting.md#knotrelclusterregistrationrefused"
+
+      - alert: KnotrelClusterTransitionOutcomeUnknown
+        expr: |
+          sum without (event, outcome) (
+            increase(knotrel_cluster_audit_events_total{outcome="lost",event!="lease_lost"}[15m])
+          ) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A control-plane transition got no answer and may or may not have been applied"
+          runbook: "docs/alerting.md#knotrelclustertransitionoutcomeunknown"

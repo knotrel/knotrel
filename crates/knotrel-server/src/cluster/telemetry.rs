@@ -1,5 +1,5 @@
 //! Metrics of cluster mode (#405): etcd requests, claims, lease renewals
-//! and lease losses.
+//! and lease losses, audit events, and etcd authentication.
 //!
 //! One [`ClusterTelemetry`] lives in each [`super::ControlPlaneLink`], so
 //! it exists before the etcd client sends its first request; the router's
@@ -10,7 +10,10 @@
 //! Every series is created at startup, so dashboards see zeros before the
 //! first event. Semantics are specified in `docs/observability-contract.md`.
 
-use knotrel_cluster::{ControlPlaneError, EtcdObserver, EtcdOutcome, EtcdRpc};
+use knotrel_cluster::{
+    AuthProbe, ControlPlaneError, EtcdAuthOutcome, EtcdAuthReason, EtcdObserver, EtcdOutcome,
+    EtcdRpc,
+};
 use prometheus_client::{
     collector::Collector,
     encoding::{DescriptorEncoder, EncodeMetric},
@@ -22,6 +25,7 @@ use prometheus_client::{
 use std::time::Duration;
 
 use super::WeakClusterNode;
+use super::audit;
 
 /// Upper bounds, in seconds, of the etcd, claim and renewal histograms
 /// (plus `+Inf`): from 1 ms to the 5 s etcd request timeout and beyond, as
@@ -104,6 +108,61 @@ impl RenewalOutcome {
     }
 }
 
+/// What an etcd authentication probe found: the `result` label of
+/// `knotrel_cluster_etcd_auth_probes_total`. A node without etcd
+/// authentication runs no probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeResult {
+    /// Authentication is on.
+    Enabled,
+    /// Authentication is off, and this `transition` node works without a token.
+    Migrating,
+    /// Authentication is off after the rollback record: expected.
+    RolledBack,
+    /// Authentication is off without a rollback record: the node fences.
+    Disabled,
+    /// etcd refused the node's user name and password.
+    Refused,
+    /// No answer within the probe's timeout, or an unexpected one.
+    NoAnswer,
+}
+
+impl ProbeResult {
+    const ALL: [Self; 6] = [
+        Self::Enabled,
+        Self::Migrating,
+        Self::RolledBack,
+        Self::Disabled,
+        Self::Refused,
+        Self::NoAnswer,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Enabled => "enabled",
+            Self::Migrating => "migrating",
+            Self::RolledBack => "rolled_back",
+            Self::Disabled => "disabled",
+            Self::Refused => "refused",
+            Self::NoAnswer => "no_answer",
+        }
+    }
+
+    /// The result of a probe that answered `probe` (`None`: no answer), or
+    /// `None` for a node that does not use authentication.
+    pub(crate) fn of(probe: Option<&AuthProbe>) -> Option<Self> {
+        Some(match probe {
+            None => Self::NoAnswer,
+            Some(AuthProbe::NotUsed) => return None,
+            Some(AuthProbe::Enabled { .. }) => Self::Enabled,
+            Some(AuthProbe::Migrating) => Self::Migrating,
+            Some(AuthProbe::RolledBack) => Self::RolledBack,
+            Some(AuthProbe::Disabled) => Self::Disabled,
+            Some(AuthProbe::Refused) => Self::Refused,
+        })
+    }
+}
+
 /// The cluster metric families of one process; cheap to clone (the
 /// families share their series).
 #[derive(Clone, Debug)]
@@ -113,6 +172,9 @@ pub(crate) struct ClusterTelemetry {
     claims: HistogramFamily<Labels1>,
     renewals: HistogramFamily<Labels1>,
     lease_losses: Counter,
+    audit_events: Family<Labels2, Counter>,
+    authentications: Family<Labels2, Counter>,
+    auth_probes: Family<Labels1, Counter>,
 }
 
 impl ClusterTelemetry {
@@ -124,7 +186,29 @@ impl ClusterTelemetry {
             claims: Family::new_with_constructor(histogram),
             renewals: Family::new_with_constructor(histogram),
             lease_losses: Counter::default(),
+            audit_events: Family::default(),
+            authentications: Family::default(),
+            auth_probes: Family::default(),
         };
+        for event in audit::Kind::ALL {
+            for outcome in audit::Outcome::ALL {
+                let _ = telemetry
+                    .audit_events
+                    .get_or_create(&[("event", event.as_str()), ("outcome", outcome.as_str())]);
+            }
+        }
+        for reason in EtcdAuthReason::ALL {
+            for outcome in EtcdAuthOutcome::ALL {
+                let _ = telemetry
+                    .authentications
+                    .get_or_create(&[("reason", reason.as_str()), ("outcome", outcome.as_str())]);
+            }
+        }
+        for result in ProbeResult::ALL {
+            let _ = telemetry
+                .auth_probes
+                .get_or_create(&[("result", result.label())]);
+        }
         for rpc in EtcdRpc::ALL {
             for outcome in EtcdOutcome::ALL {
                 let _ = telemetry
@@ -176,6 +260,21 @@ impl ClusterTelemetry {
             "Times this node found its lease expired and dropped every claim; it then joins again with a new lease",
             self.lease_losses.clone(),
         );
+        registry.register(
+            "knotrel_cluster_audit_events",
+            "Control-plane audit events this node wrote on the knotrel::audit::cluster log target, by event and outcome (applied, refused, lost)",
+            self.audit_events.clone(),
+        );
+        registry.register(
+            "knotrel_cluster_etcd_authentications",
+            "Tokens this node asked etcd for, by reason (initial, refresh, stale_token: etcd refused the token and the request was retried) and outcome (success, refused, not_enabled, failure); only with etcd authentication",
+            self.authentications.clone(),
+        );
+        registry.register(
+            "knotrel_cluster_etcd_auth_probes",
+            "etcd authentication probes this node ran, by result: enabled, migrating, rolled_back, disabled (unexpected: the node fences), refused (bad user name or password), no_answer; only with etcd authentication",
+            self.auth_probes.clone(),
+        );
         registry.register_collector(Box::new(LeaseCollector { node }));
     }
 
@@ -193,6 +292,20 @@ impl ClusterTelemetry {
             .observe(elapsed.as_secs_f64());
     }
 
+    /// Counts one audit event.
+    pub(crate) fn audit_event(&self, event: audit::Kind, outcome: audit::Outcome) {
+        self.audit_events
+            .get_or_create(&[("event", event.as_str()), ("outcome", outcome.as_str())])
+            .inc();
+    }
+
+    /// Counts one authentication probe.
+    pub(crate) fn auth_probe(&self, result: ProbeResult) {
+        self.auth_probes
+            .get_or_create(&[("result", result.label())])
+            .inc();
+    }
+
     /// Counts one lease loss.
     pub(crate) fn lease_lost(&self) {
         self.lease_losses.inc();
@@ -208,9 +321,16 @@ impl EtcdObserver for ClusterTelemetry {
             .get_or_create(&[("rpc", rpc.as_str())])
             .observe(elapsed.as_secs_f64());
     }
+
+    fn authentication(&self, reason: EtcdAuthReason, outcome: EtcdAuthOutcome) {
+        self.authentications
+            .get_or_create(&[("reason", reason.as_str()), ("outcome", outcome.as_str())])
+            .inc();
+    }
 }
 
-/// Reads `knotrel_cluster_lease_valid` from the node at scrape time.
+/// Reads `knotrel_cluster_lease_valid` and `knotrel_cluster_etcd_auth_fenced`
+/// from the node at scrape time.
 #[derive(Debug)]
 struct LeaseCollector {
     node: WeakClusterNode,
@@ -218,17 +338,25 @@ struct LeaseCollector {
 
 impl Collector for LeaseCollector {
     fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
-        let valid = self
-            .node
-            .upgrade()
-            .is_some_and(|node| node.has_valid_lease());
+        let node = self.node.upgrade();
+        let valid = node
+            .as_ref()
+            .is_some_and(super::ClusterNode::has_valid_lease);
+        let fenced = node.as_ref().is_some_and(super::ClusterNode::auth_fenced);
         let gauge = encoder.encode_descriptor(
             "knotrel_cluster_lease_valid",
             "1 while this node holds a lease whose local deadline has not passed, so it may serve the graphs it claims; 0 before it joins, after a loss, and while renewals fail past the deadline",
             None,
             MetricType::Gauge,
         )?;
-        ConstGauge::new(i64::from(valid)).encode(gauge)
+        ConstGauge::new(i64::from(valid)).encode(gauge)?;
+        let gauge = encoder.encode_descriptor(
+            "knotrel_cluster_etcd_auth_fenced",
+            "1 while this node stopped serving and writing because etcd authentication was turned off without a rollback record; 0 otherwise",
+            None,
+            MetricType::Gauge,
+        )?;
+        ConstGauge::new(i64::from(fenced)).encode(gauge)
     }
 }
 

@@ -458,7 +458,7 @@ impl ClusterNode {
             registration: self.inner.registration.lock().0,
             room: Room::UNBOUNDED,
         });
-        let event = super::audit::Event::new("create_place", &self.inner.node).graph(&graph);
+        let event = super::audit::Event::new(super::audit::Kind::CreatePlace, self).graph(&graph);
         let target = owner.node.clone();
         let placed = self
             .inner

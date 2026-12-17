@@ -25,6 +25,7 @@ use crate::error::ControlPlaneError;
 use crate::plane::ControlPlaneResult;
 
 use super::kvs;
+use super::observer::{EtcdAuthOutcome, EtcdAuthReason};
 use super::transport::{Failure, Lane, Transport};
 
 /// The error of a request refused because this node stopped writing.
@@ -168,14 +169,18 @@ impl Authenticator {
         body: Vec<u8>,
         probe: bool,
     ) -> Result<Json, Failure> {
-        let token = self.token(transport, probe).await?;
+        let token = self
+            .token(transport, probe, EtcdAuthReason::Initial)
+            .await?;
         match transport
             .post(lane, path, body.clone(), token.as_deref())
             .await
         {
             Err(failure) if self.retries(&failure, token.as_deref()) => {
                 self.invalidate(token.as_deref()).await;
-                let token = self.token(transport, probe).await?;
+                let token = self
+                    .token(transport, probe, EtcdAuthReason::StaleToken)
+                    .await?;
                 transport
                     .post(lane, path, body, token.as_deref())
                     .await
@@ -193,11 +198,15 @@ impl Authenticator {
         path: &str,
         body: Vec<u8>,
     ) -> Result<Incoming, Failure> {
-        let token = self.token(transport, false).await?;
+        let token = self
+            .token(transport, false, EtcdAuthReason::Initial)
+            .await?;
         match transport.stream(path, body.clone(), token.as_deref()).await {
             Err(failure) if self.retries(&failure, token.as_deref()) => {
                 self.invalidate(token.as_deref()).await;
-                let token = self.token(transport, false).await?;
+                let token = self
+                    .token(transport, false, EtcdAuthReason::StaleToken)
+                    .await?;
                 transport
                     .stream(path, body, token.as_deref())
                     .await
@@ -239,7 +248,14 @@ impl Authenticator {
     /// The token to send: none in mode `none` or while authentication is
     /// accepted as off, else the current one, authenticating first when
     /// there is none. A probe passes the fence; nothing else does.
-    async fn token(&self, transport: &Transport, probe: bool) -> Result<Option<Arc<str>>, Failure> {
+    /// `reason` says why a token is obtained when none is held, for the
+    /// observer.
+    async fn token(
+        &self,
+        transport: &Transport,
+        probe: bool,
+        reason: EtcdAuthReason,
+    ) -> Result<Option<Arc<str>>, Failure> {
         {
             let guard = lock(&self.guard);
             if guard.fenced() && !probe {
@@ -253,7 +269,7 @@ impl Authenticator {
         if let Some(token) = slot.as_ref() {
             return Ok(Some(Arc::clone(&token.value)));
         }
-        match self.authenticate(transport).await {
+        match self.authenticate_for(transport, reason).await {
             Ok(token) => {
                 let value = Arc::clone(&token.value);
                 *slot = Some(token);
@@ -271,6 +287,26 @@ impl Authenticator {
             }
             Err(Refused::Failure(failure)) => Err(failure),
         }
+    }
+
+    /// [`Self::authenticate`], reported to the transport's observer with
+    /// `reason`.
+    async fn authenticate_for(
+        &self,
+        transport: &Transport,
+        reason: EtcdAuthReason,
+    ) -> Result<Token, Refused> {
+        let result = self.authenticate(transport).await;
+        if let Some(observer) = transport.observer() {
+            let outcome = match &result {
+                Ok(_) => EtcdAuthOutcome::Success,
+                Err(Refused::NotEnabled) => EtcdAuthOutcome::NotEnabled,
+                Err(Refused::Failure(Failure::Status { .. })) => EtcdAuthOutcome::Refused,
+                Err(Refused::Failure(_)) => EtcdAuthOutcome::Failure,
+            };
+            observer.authentication(reason, outcome);
+        }
+        result
     }
 
     /// Authenticates with the password file's password, then with the last
@@ -352,7 +388,10 @@ impl Authenticator {
         if !due {
             return;
         }
-        match self.authenticate(transport).await {
+        match self
+            .authenticate_for(transport, EtcdAuthReason::Refresh)
+            .await
+        {
             Ok(token) => *slot = Some(token),
             Err(Refused::NotEnabled) => {
                 lock(&self.guard).observe_disabled();
@@ -780,6 +819,59 @@ mod tests {
         assert_eq!(lock(&fake).issued.len(), 2);
         assert!(cp.auth.fenced());
         let _ = std::fs::remove_file(file);
+    }
+
+    /// Records every reported authentication.
+    #[derive(Debug, Default)]
+    struct Authentications(Mutex<Vec<(EtcdAuthReason, EtcdAuthOutcome)>>);
+
+    impl crate::EtcdObserver for Authentications {
+        fn request(&self, _: crate::EtcdRpc, _: crate::EtcdOutcome, _: Duration) {}
+
+        fn authentication(&self, reason: EtcdAuthReason, outcome: EtcdAuthOutcome) {
+            lock(&self.0).push((reason, outcome));
+        }
+    }
+
+    #[tokio::test]
+    async fn authentications_are_reported_with_their_reason_and_outcome() {
+        let (fake, endpoint) = fake(true, &["secret"]).await;
+        let file = password_file("observed", "secret");
+        let seen = Arc::new(Authentications::default());
+        let cp = client(&endpoint, EtcdAuth::password("n1", &file))
+            .with_observer(Arc::clone(&seen) as Arc<dyn crate::EtcdObserver>);
+        cp.current_revision().await.unwrap();
+        // A refused token: authenticate again for the retry.
+        lock(&fake).revoked.push("token0.0".into());
+        cp.current_revision().await.unwrap();
+        // Half the lifetime passed: the probe refreshes the token; then
+        // etcd refuses every password, then authentication is off, then
+        // the password file cannot be read.
+        cp.auth.token.lock().await.as_mut().unwrap().refresh_after = Duration::ZERO;
+        cp.probe_auth().await.unwrap();
+        cp.auth.token.lock().await.as_mut().unwrap().refresh_after = Duration::ZERO;
+        lock(&fake).passwords.clear();
+        cp.probe_auth().await.unwrap();
+        cp.auth.token.lock().await.as_mut().unwrap().refresh_after = Duration::ZERO;
+        lock(&fake).authentication_off = true;
+        let _ = cp.probe_auth().await;
+        std::fs::remove_file(&file).unwrap();
+        cp.auth.token.lock().await.take();
+        lock(&fake).authentication_off = false;
+        let _ = cp.auth.refresh_if_due(&cp.transport).await;
+        use EtcdAuthOutcome as O;
+        use EtcdAuthReason as R;
+        assert_eq!(
+            *lock(&seen.0),
+            [
+                (R::Initial, O::Success),
+                (R::StaleToken, O::Success),
+                (R::Refresh, O::Success),
+                (R::Refresh, O::Refused),
+                (R::Refresh, O::NotEnabled),
+                (R::Refresh, O::Failure),
+            ]
+        );
     }
 
     #[tokio::test]

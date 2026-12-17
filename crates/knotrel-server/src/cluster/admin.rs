@@ -386,7 +386,7 @@ async fn request_drain(
     };
     let target = drain.node.clone();
     let marked = cluster.plane().mark_drain(drain).await;
-    let event = super::audit::Event::new("drain", cluster.node_id());
+    let event = super::audit::Event::new(super::audit::Kind::Drain, &cluster);
     match &marked {
         Ok(drain) => event
             .revision(drain.revision)
@@ -416,7 +416,7 @@ async fn end_drain(
     let Ok(node) = ClusterNodeId::new(node) else {
         return node_not_found();
     };
-    let event = super::audit::Event::new("drain_end", cluster.node_id());
+    let event = super::audit::Event::new(super::audit::Kind::DrainEnd, &cluster);
     let target = node.clone();
     match cluster.plane().clear_drain(node).await {
         Ok(()) => {
@@ -601,7 +601,7 @@ async fn request_move(
         now_ms: super::placement::wall_clock_ms(),
     };
     let requested = plane.request_move(request).await;
-    let event = super::audit::Event::new("move_request", cluster.node_id()).graph(&id);
+    let event = super::audit::Event::new(super::audit::Kind::MoveRequest, &cluster).graph(&id);
     match &requested {
         Ok(request) => event.revision(request.revision).applied(&format!(
             "move to node {} requested",

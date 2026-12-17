@@ -749,16 +749,20 @@ impl ClusterNode {
         let probe =
             tokio::time::timeout(AUTH_PROBE_TIMEOUT, self.inner.link.plane.probe_auth()).await;
         let outcome = match probe {
-            Ok(Ok(outcome)) => outcome,
+            Ok(Ok(outcome)) => Some(outcome),
             Ok(Err(error)) => {
                 tracing::debug!(node = %self.inner.node, %error, "the etcd authentication probe got no answer");
-                return None;
+                None
             }
             Err(_) => {
                 tracing::debug!(node = %self.inner.node, "the etcd authentication probe timed out");
-                return None;
+                None
             }
         };
+        if let Some(result) = telemetry::ProbeResult::of(outcome.as_ref()) {
+            self.inner.link.telemetry.auth_probe(result);
+        }
+        let outcome = outcome?;
         match outcome {
             AuthProbe::Disabled => self.fence(),
             AuthProbe::Enabled { rollback } => self.auth_enabled(rollback).await,
@@ -769,7 +773,7 @@ impl ClusterNode {
                 let first = !std::mem::replace(&mut self.inner.auth.lock().rolled_back, true);
                 if first {
                     tracing::warn!(node = %self.inner.node, "etcd authentication was turned off after the rollback record; continuing without a token");
-                    audit::Event::new("etcd_auth_disabled", &self.inner.node)
+                    audit::Event::new(audit::Kind::EtcdAuthDisabled, self)
                         .applied("rollback record");
                 }
             }
@@ -781,7 +785,7 @@ impl ClusterNode {
                         "etcd refused this node's user name and password: check \
                          KNOTREL_CLUSTER_ETCD_PASSWORD_FILE and the node's etcd user"
                     );
-                    audit::Event::new("etcd_auth_refused", &self.inner.node)
+                    audit::Event::new(audit::Kind::EtcdAuthRefused, self)
                         .refused("etcd refused the node's user name and password");
                 }
             }
@@ -824,7 +828,7 @@ impl ClusterNode {
             "etcd authentication was turned off without a rollback record: this node stopped \
              serving and writing to etcd, and reports not ready, until it is on again"
         );
-        audit::Event::new("etcd_auth_disabled", &self.inner.node)
+        audit::Event::new(audit::Kind::EtcdAuthDisabled, self)
             .refused("authentication turned off without a rollback record");
     }
 
@@ -842,16 +846,16 @@ impl ClusterNode {
         };
         if was_fenced {
             tracing::info!(node = %self.inner.node, "etcd authentication is on again; rejoining the cluster");
-            audit::Event::new("etcd_auth_enabled", &self.inner.node)
+            audit::Event::new(audit::Kind::EtcdAuthEnabled, self)
                 .applied("authentication on again");
         }
         if record_changed {
             if rollback {
                 tracing::warn!(node = %self.inner.node, "the etcd rollback record is set: turning etcd authentication off will not stop this node");
-                audit::Event::new("etcd_auth_rollback_record", &self.inner.node)
+                audit::Event::new(audit::Kind::EtcdAuthRollbackRecord, self)
                     .applied("rollback record set");
             } else {
-                audit::Event::new("etcd_auth_rollback_record", &self.inner.node)
+                audit::Event::new(audit::Kind::EtcdAuthRollbackRecord, self)
                     .applied("rollback record deleted");
             }
         }
@@ -1083,7 +1087,7 @@ impl ClusterNode {
                 revision
             }
             Err(error) => {
-                audit::Event::new("register", &self.inner.node).failed(&error);
+                audit::Event::new(audit::Kind::Register, self).failed(&error);
                 let _ = plane.revoke_lease(grant.lease).await;
                 return Err(error);
             }
@@ -1105,7 +1109,7 @@ impl ClusterNode {
             };
         }
         tracing::info!(node = %self.inner.node, lease = grant.lease.get(), "joined the cluster");
-        audit::Event::new("register", &self.inner.node)
+        audit::Event::new(audit::Kind::Register, self)
             .revision(revision)
             .applied("joined with a new lease");
         self.reclaim().await;
@@ -1200,7 +1204,7 @@ impl ClusterNode {
         match self.inner.link.plane.revoke_lease(lease).await {
             Ok(()) => {
                 tracing::info!(node = %self.inner.node, "left the cluster; the node's claims are released");
-                audit::Event::new("lease_revoked", &self.inner.node).applied("left the cluster");
+                audit::Event::new(audit::Kind::LeaseRevoked, self).applied("left the cluster");
             }
             Err(error) => {
                 tracing::warn!(node = %self.inner.node, %error, "left the cluster; the node's claims are released when its lease expires")
@@ -1217,7 +1221,7 @@ impl ClusterNode {
             self.inner.state.claims.lock().held.clear();
             self.inner.link.telemetry.lease_lost();
             tracing::warn!(node = %self.inner.node, "node lease expired; claims dropped");
-            audit::Event::new("lease_lost", &self.inner.node).lost("the node lease expired");
+            audit::Event::new(audit::Kind::LeaseLost, self).lost("the node lease expired");
         }
     }
 
@@ -1288,13 +1292,13 @@ impl ClusterNode {
             .telemetry
             .claim(telemetry::ClaimOutcome::of(&claimed), started.elapsed());
         let claimed = claimed.inspect_err(|error| {
-            audit::Event::new("claim", &self.inner.node)
+            audit::Event::new(audit::Kind::Claim, self)
                 .graph(graph)
                 .epoch(next)
                 .failed(error);
         })?;
         let epoch = claimed.value.epoch;
-        audit::Event::new("claim", &self.inner.node)
+        audit::Event::new(audit::Kind::Claim, self)
             .graph(graph)
             .epoch(epoch)
             .revision(claimed.revision)
@@ -1355,7 +1359,7 @@ impl ClusterNode {
                 epoch
             }
         };
-        audit::Event::new("move_takeover", &self.inner.node)
+        audit::Event::new(audit::Kind::MoveTakeover, self)
             .graph(&key)
             .epoch(epoch)
             .applied("the destination claimed the moved graph");
@@ -1727,7 +1731,7 @@ impl ClusterNode {
         epoch: Epoch,
     ) -> Result<(), ControlPlaneError> {
         self.valid_lease()?;
-        let event = audit::Event::new("create", &self.inner.node)
+        let event = audit::Event::new(audit::Kind::Create, self)
             .graph(&graph)
             .epoch(epoch);
         match self
@@ -1808,7 +1812,7 @@ impl ClusterNode {
         graph: knotrel_cluster::GraphId,
         expected: knotrel_cluster::Revision,
     ) -> Result<knotrel_cluster::Versioned<CatalogEntry>, ControlPlaneError> {
-        let event = audit::Event::new("delete_start", &self.inner.node).graph(&graph);
+        let event = audit::Event::new(audit::Kind::DeleteStart, self).graph(&graph);
         let marked = self.inner.link.plane.mark_deleting(graph, expected).await;
         match &marked {
             Ok(entry) => event
@@ -1836,7 +1840,7 @@ impl ClusterNode {
             .plane
             .remove_graph(graph.clone(), expected, self.inner.node.clone())
             .await;
-        let event = audit::Event::new("delete", &self.inner.node).graph(&graph);
+        let event = audit::Event::new(audit::Kind::Delete, self).graph(&graph);
         match &removed {
             Ok(()) => {
                 event.applied("catalog entry removed");

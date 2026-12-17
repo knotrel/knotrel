@@ -235,7 +235,8 @@ pub(crate) async fn migrate(
         cluster.node_id().clone(),
     )
     .await;
-    let event = crate::cluster::audit::Event::new("move_start", cluster.node_id()).graph(&this.id);
+    let event = crate::cluster::audit::Event::new(crate::cluster::audit::Kind::MoveStart, cluster)
+        .graph(&this.id);
     let mut mv = match begun {
         Ok(mv) => {
             event

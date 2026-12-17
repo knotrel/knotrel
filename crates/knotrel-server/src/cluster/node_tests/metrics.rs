@@ -5,11 +5,13 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-use knotrel_cluster::{EtcdObserver, EtcdOutcome, EtcdRpc};
+use knotrel_cluster::{EtcdAuthOutcome, EtcdAuthReason, EtcdObserver, EtcdOutcome, EtcdRpc};
+
+use crate::cluster::audit;
 
 /// The `knotrel_cluster_*` samples of `node`'s exposition: name with its
 /// labels, as written, to value.
-async fn scrape(node: &Node) -> BTreeMap<String, f64> {
+pub(super) async fn scrape(node: &Node) -> BTreeMap<String, f64> {
     let request = Request::builder()
         .uri("/metrics")
         .body(Body::empty())
@@ -28,12 +30,12 @@ async fn scrape(node: &Node) -> BTreeMap<String, f64> {
 }
 
 /// The value of `series` (name and labels as exposed), or 0 when absent.
-fn value(samples: &BTreeMap<String, f64>, series: &str) -> f64 {
+pub(super) fn value(samples: &BTreeMap<String, f64>, series: &str) -> f64 {
     samples.get(series).copied().unwrap_or_default()
 }
 
 /// The values each label takes in the samples of `family`.
-fn label_values(
+pub(super) fn label_values(
     samples: &BTreeMap<String, f64>,
     family: &str,
 ) -> BTreeMap<String, BTreeSet<String>> {
@@ -56,11 +58,11 @@ fn label_values(
     labels
 }
 
-fn set(values: &[&str]) -> BTreeSet<String> {
+pub(super) fn set(values: &[&str]) -> BTreeSet<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
-fn metrics_node(plane: &MemoryControlPlane, test: &str) -> Node {
+pub(super) fn metrics_node(plane: &MemoryControlPlane, test: &str) -> Node {
     let mut build = build("n1", test);
     build.configure = |config| config.with_metrics_enabled(true);
     build.service(plane)
@@ -98,6 +100,32 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     assert!(samples.contains_key("knotrel_cluster_lease_losses_total"));
     assert_eq!(value(&samples, "knotrel_cluster_lease_valid"), 0.0);
     assert!(samples.contains_key("knotrel_cluster_lease_valid"));
+    let events = label_values(&samples, "knotrel_cluster_audit_events_total");
+    let names: Vec<_> = audit::Kind::ALL.iter().map(|kind| kind.as_str()).collect();
+    assert_eq!(events["event"], set(&names));
+    assert_eq!(events["outcome"], set(&["applied", "refused", "lost"]));
+    assert_eq!(events.len(), 2);
+    let authentications = label_values(&samples, "knotrel_cluster_etcd_authentications_total");
+    let reasons: Vec<_> = EtcdAuthReason::ALL.iter().map(|r| r.as_str()).collect();
+    let outcomes: Vec<_> = EtcdAuthOutcome::ALL.iter().map(|o| o.as_str()).collect();
+    assert_eq!(authentications["reason"], set(&reasons));
+    assert_eq!(authentications["outcome"], set(&outcomes));
+    assert_eq!(authentications.len(), 2);
+    let probes = label_values(&samples, "knotrel_cluster_etcd_auth_probes_total");
+    assert_eq!(
+        probes["result"],
+        set(&[
+            "enabled",
+            "migrating",
+            "rolled_back",
+            "disabled",
+            "refused",
+            "no_answer"
+        ])
+    );
+    assert_eq!(probes.len(), 1);
+    assert_eq!(value(&samples, "knotrel_cluster_etcd_auth_fenced"), 0.0);
+    assert!(samples.contains_key("knotrel_cluster_etcd_auth_fenced"));
 
     // Nothing else: every cluster family is listed here, and no series
     // carries a graph, tenant or node identifier.
@@ -109,6 +137,10 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
         "knotrel_cluster_etcd_requests_total",
         "knotrel_cluster_lease_losses_total",
         "knotrel_cluster_lease_valid",
+        "knotrel_cluster_audit_events_total",
+        "knotrel_cluster_etcd_authentications_total",
+        "knotrel_cluster_etcd_auth_probes_total",
+        "knotrel_cluster_etcd_auth_fenced",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -124,8 +156,9 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     .collect();
     assert_eq!(families, expected);
     // 36 request counters, 9 + 3 + 3 histograms of 15 buckets, a sum and a
-    // count each, the loss counter and the lease gauge.
-    assert_eq!(samples.len(), 36 + (9 + 3 + 3) * 17 + 2);
+    // count each, the loss counter, the lease gauge, 21 x 3 audit counters,
+    // 3 x 4 authentication counters, 6 probe counters and the fence gauge.
+    assert_eq!(samples.len(), 36 + (9 + 3 + 3) * 17 + 2 + 63 + 12 + 6 + 1);
 }
 
 #[tokio::test]
@@ -269,7 +302,7 @@ async fn cluster_alert_rules_reference_only_exported_series() {
             in_block = false;
         }
     }
-    assert_eq!(exprs.len(), 7, "{exprs:#?}");
+    assert_eq!(exprs.len(), 12, "{exprs:#?}");
 
     let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     for expr in &exprs {
@@ -308,4 +341,47 @@ async fn cluster_alert_rules_reference_only_exported_series() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn audit_events_and_authentications_are_counted() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let node = metrics_node(&plane, "metrics-audit");
+    let cluster = node.cluster();
+    cluster.join().await.unwrap();
+    create(&node, json!({})).await;
+    let tenant = knotrel_runtime::TenantId::local_default();
+    let id = graph("g_0123456789abcdef0123456789abcdef");
+    node.script.fail(
+        "claim",
+        ControlPlaneError::Conflict(Conflict::ClaimNotHeld),
+        1,
+    );
+    assert!(cluster.claim(&tenant, &id, Epoch::ZERO).await.is_err());
+    node.script
+        .fail("claim", ControlPlaneError::OutcomeUnknown("lost".into()), 1);
+    assert!(cluster.claim(&tenant, &id, Epoch::ZERO).await.is_err());
+    cluster
+        .telemetry()
+        .authentication(EtcdAuthReason::StaleToken, EtcdAuthOutcome::Success);
+
+    let samples = scrape(&node).await;
+    let events = |event: &str, outcome: &str| {
+        value(
+            &samples,
+            &format!(
+                r#"knotrel_cluster_audit_events_total{{event="{event}",outcome="{outcome}"}}"#
+            ),
+        )
+    };
+    assert_eq!(events("register", "applied"), 1.0);
+    assert_eq!(events("create_place", "applied"), 1.0);
+    assert_eq!(events("claim", "applied"), 1.0);
+    assert_eq!(events("claim", "refused"), 1.0);
+    assert_eq!(events("claim", "lost"), 1.0);
+    assert_eq!(events("lease_lost", "lost"), 0.0);
+    let stale =
+        r#"knotrel_cluster_etcd_authentications_total{reason="stale_token",outcome="success"}"#;
+    assert_eq!(value(&samples, stale), 1.0);
 }

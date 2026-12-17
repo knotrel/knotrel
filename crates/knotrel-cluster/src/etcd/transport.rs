@@ -257,6 +257,11 @@ impl Transport {
         self.observer = Some(observer);
     }
 
+    /// The observer told of every request, if any.
+    pub(crate) fn observer(&self) -> Option<&Arc<dyn EtcdObserver>> {
+        self.observer.as_ref()
+    }
+
     /// Reports a request to `path`, started at `started`, to the observer.
     fn observe<T>(&self, path: &str, started: tokio::time::Instant, result: &Result<T, Failure>) {
         if let Some(observer) = &self.observer {
