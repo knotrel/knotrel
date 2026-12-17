@@ -542,10 +542,18 @@ impl Cutover {
             SourceStatus::Resumed | SourceStatus::Lost => {
                 self.exports.close(&self.graph);
                 tracing::info!(graph = %self.graph, ?status, "the move ended without a commit");
+                crate::cluster::audit::Event::new("move_abort", self.cluster.node_id())
+                    .graph(&self.graph)
+                    .epoch(self.epoch)
+                    .applied("the move ended without a commit; the source keeps or lost the graph");
                 true
             }
             SourceStatus::Released => {
                 tracing::info!(graph = %self.graph, "the move committed; the claim is released");
+                crate::cluster::audit::Event::new("move_commit", self.cluster.node_id())
+                    .graph(&self.graph)
+                    .epoch(self.epoch)
+                    .applied("the move committed; the source released its claim");
                 true
             }
             SourceStatus::Draining

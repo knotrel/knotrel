@@ -125,7 +125,19 @@ impl ClusterNode {
             lease,
             expected_epoch: expected,
         };
-        let claimed = self.inner.link.plane.adopt(request, previous).await?;
+        let event = super::audit::Event::new("adoption", &self.inner.node)
+            .graph(graph)
+            .epoch(next);
+        let claimed = match self.inner.link.plane.adopt(request, previous).await {
+            Ok(claimed) => claimed,
+            Err(error) => {
+                event.failed(&error);
+                return Err(error);
+            }
+        };
+        event
+            .revision(claimed.revision)
+            .applied("adopted a copy of a lost owner's graph");
         let epoch = claimed.value.epoch;
         self.hold(key, lease, epoch);
         if entry.value.state == CatalogState::Loading

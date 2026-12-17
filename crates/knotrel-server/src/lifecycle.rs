@@ -594,10 +594,11 @@ struct Status {
 
 /// Reports whether the server can currently accept graph work.
 ///
-/// A failed graph worker wins over every other state, then draining, then
-/// starting. It never takes the graph lock or a worker permit.
+/// A failed graph worker, or a cluster node stopped because etcd
+/// authentication was turned off unexpectedly, wins over every other state,
+/// then draining, then starting. It never takes the graph lock or a worker permit.
 pub(crate) async fn readiness(lifecycle: &Lifecycle, service: &Service) -> Response {
-    let (status, state) = if service.is_unavailable() {
+    let (status, state) = if service.is_unavailable() || cluster_fenced(service) {
         (StatusCode::SERVICE_UNAVAILABLE, ReadinessState::Unavailable)
     } else {
         match lifecycle.phase() {
@@ -675,6 +676,15 @@ pub(crate) async fn readiness(lifecycle: &Lifecycle, service: &Service) -> Respo
     response
 }
 
+/// Whether this cluster node stopped serving because etcd authentication
+/// was turned off without a rollback record (ADR 0035): `/ready` answers
+/// 503 `unavailable` until a probe finds it on again.
+fn cluster_fenced(service: &Service) -> bool {
+    service
+        .cluster()
+        .is_some_and(crate::cluster::ClusterNode::auth_fenced)
+}
+
 /// Returns the label `/ready` would report, without changing any state.
 ///
 /// Precedence matches [`readiness`]: unavailable, draining, starting, then
@@ -686,7 +696,7 @@ pub(crate) async fn readiness(lifecycle: &Lifecycle, service: &Service) -> Respo
 pub(crate) fn readiness_state(lifecycle: &Lifecycle, service: &Service) -> ReadinessState {
     use crate::service::{PublishedReadiness, SyncStatus, now_to_millis};
 
-    if service.is_unavailable() {
+    if service.is_unavailable() || cluster_fenced(service) {
         return ReadinessState::Unavailable;
     }
     match lifecycle.phase() {

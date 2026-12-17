@@ -137,7 +137,9 @@ mod scripted_plane;
 mod serve;
 mod service;
 mod snapshot;
-pub use configuration::{AntiAffinity, ClusterSettings, ConfigError, ServerConfig, ServerMode};
+pub use configuration::{
+    AntiAffinity, ClusterSettings, ConfigError, EtcdAuthMode, ServerConfig, ServerMode,
+};
 #[cfg(feature = "test-support")]
 pub use lifecycle::{GateDecision, WorkerPauseHandle};
 pub use lifecycle::{Lifecycle, Phase};

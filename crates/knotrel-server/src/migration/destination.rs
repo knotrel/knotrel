@@ -235,9 +235,16 @@ pub(crate) async fn migrate(
         cluster.node_id().clone(),
     )
     .await;
+    let event = crate::cluster::audit::Event::new("move_start", cluster.node_id()).graph(&this.id);
     let mut mv = match begun {
-        Ok(mv) => mv,
+        Ok(mv) => {
+            event
+                .epoch(mv.epoch())
+                .applied("migration record opened by the destination");
+            mv
+        }
         Err(error) => {
+            event.failed(&error);
             // After a lost answer the record may exist: recovery aborts it.
             if !matches!(error, ControlPlaneError::OutcomeUnknown(_)) {
                 this.forget_intent();
