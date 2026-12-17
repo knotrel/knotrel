@@ -211,7 +211,7 @@ Facts this ADR builds on:
      `replicas` and `in_sync`, a record that only the leader writes and
      that every fetch checks. The certificate binding to a live
      registration is a second check, not an exclusion mechanism. It is never lease expiry. etcd does not authorize lease
-     keep-alives (ADR 0033 decision 6), so a registration can stay live
+     keep-alives (ADR 0033 decision 7), so a registration can stay live
      after a user delete, until a root lease revoke. A keep-alive cannot
      revive a lease that root has revoked, but a node that keeps its etcd
      user can register again with a new lease. The registration check above

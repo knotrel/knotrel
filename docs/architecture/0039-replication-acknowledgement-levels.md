@@ -129,7 +129,7 @@ and a 10 % drift margin.
 
    No time is promised (ADR 0021 decision 8, and the maintainer's rule
    against time guarantees that tests have not shown). etcd does not
-   authorize lease keep-alives (ADR 0033 decision 6), so a failed leader's
+   authorize lease keep-alives (ADR 0033 decision 7), so a failed leader's
    lease can be kept alive by any holder of an accepted client
    certificate. That blocks promotion until a root `lease revoke`. Safety
    is unaffected (ADR 0042 decision 5;
