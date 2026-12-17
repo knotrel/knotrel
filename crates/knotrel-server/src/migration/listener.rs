@@ -1,5 +1,7 @@
 //! The internal listener: the source side of a migration transfer over HTTP
-//! ([ADR 0029] decisions 1 and 2).
+//! ([ADR 0029] decisions 1 and 2), and the backup listing of cluster-wide
+//! backup discovery ([`crate::backup::discovery`], ADR 0029 as amended on
+//! 2026-12-17).
 //!
 //! In cluster mode the server binds `KNOTREL_CLUSTER_INTERNAL_LISTEN` and
 //! serves only these routes there, never a client route:
@@ -11,13 +13,14 @@
 //! | `GET /internal/v1/transfers/{graph_id}/records?after=<n>[&up_to=<n>][&max_bytes=<n>]` | one record chunk, `application/octet-stream` |
 //! | `POST /internal/v1/transfers/{graph_id}/cutover` | the write cutover: `{"cutover_position": "<decimal>"}` |
 //! | `GET /internal/v1/transfers/{graph_id}/image` | the image of snapshot P of a `source_managed` graph, `application/octet-stream` |
+//! | `GET /internal/v1/backups?tenant=&graph_id=&limit=` | this node's backups of one tenant, metadata only ([`crate::backup::discovery`]) |
 //!
 //! A durable graph moves as its checkpoint and log records: the first three
 //! routes, then the cutover. A `source_managed` graph persisted as snapshots
 //! moves as one image ([`super::image`]): the cutover takes the snapshot
 //! and answers its identifier as P, then the image route serves it.
 //!
-//! Every request carries the migration's epoch, destination and transfer
+//! Every transfer request carries the migration's epoch, destination and transfer
 //! token in the [`EPOCH_HEADER`], [`DESTINATION_HEADER`] and
 //! [`TOKEN_HEADER`] headers. Opening checks them against the control plane
 //! before anything else is read; later requests must repeat them exactly
@@ -94,11 +97,12 @@ struct Internal {
 }
 
 /// The routes of the internal listener, for a node with data directory
-/// `data_dir`.
+/// `data_dir` and backup directory `backup_dir`.
 pub(crate) fn router(
     service: Service,
     exports: Arc<Exports>,
     data_dir: Option<Arc<crate::persistence::Persistence>>,
+    backup_dir: Option<std::path::PathBuf>,
 ) -> Router {
     Router::new()
         .route(OPEN_ROUTE, post(open))
@@ -111,6 +115,7 @@ pub(crate) fn router(
             exports,
             data_dir,
         })
+        .merge(crate::backup::discovery::internal_routes(backup_dir))
 }
 
 /// Binds the internal listener and serves [`router`] on it, in cluster mode
@@ -128,7 +133,12 @@ pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::Se
         return;
     };
     let address = settings.internal_listen();
-    let app = router(service.clone(), exports, config.persistence().cloned());
+    let app = router(
+        service.clone(),
+        exports,
+        config.persistence().cloned(),
+        config.backup_dir().map(std::path::Path::to_path_buf),
+    );
     // Serves until the runtime stops: accept errors are retried inside.
     handle.spawn(async move { axum::serve(bind(address).await, app).await });
 }
