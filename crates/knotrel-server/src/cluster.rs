@@ -3294,6 +3294,7 @@ mod node_tests {
     mod contract;
     mod owners;
     mod placement;
+    mod tenant_scope;
 
     /// The deletion task's inputs for `node`.
     fn watch_of(node: &Node) -> DeletionWatch {
