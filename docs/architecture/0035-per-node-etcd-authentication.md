@@ -1,296 +1,234 @@
 # ADR 0035: one etcd user per node
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
-Issues: [#402](https://github.com/knotrel/knotrel/issues/402),
-[#333](https://github.com/knotrel/knotrel/issues/333) part 1. Milestone 1.8.0.
-Nothing in this ADR is implemented; the etcd behavior it relies on was
-checked (see "Verification"). It amends
-[ADR 0025](0025-etcd-control-plane.md) decision 3,
-[ADR 0026](0026-ownership-epochs-and-fencing.md) decision 2 and
-[ADR 0029](0029-migration-transport-trust-boundary.md) condition 4 (pending
-amendments in those files). Open questions: Q1, Q5, Q8, Q12 and Q13.
+Status: Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414)
+for [#402](https://github.com/knotrel/knotrel/issues/402) and
+[#333](https://github.com/knotrel/knotrel/issues/333) part 1, milestone 1.8.0.
+The maintainer approved the direction on 2026-12-17:
+- **option A** for Q1 (tokens on the JSON gateway), Q12 (both token types,
+  JWT recommended) and Q13 (keep-alives as a documented residual);
+- **option B** for Q8 (Knotrel audit events for control-plane transitions,
+  decision 4).
+
+For Q5 the maintainer required an explicit migration mode and the refusal of
+an unexpected disable (decision 1). Final approval is pending. Nothing is
+implemented.
+
+It amends:
+- [ADR 0025](0025-etcd-control-plane.md) decision 3;
+- [ADR 0026](0026-ownership-epochs-and-fencing.md) decision 2;
+- [ADR 0029](0029-migration-transport-trust-boundary.md) condition 4.
+
+The pending amendments are noted in those files.
 
 Related: [ADR 0033](0033-node-identity-and-certificate-binding.md) (identity,
-lifecycle, upgrade order), [ADR 0037](0037-per-node-write-isolation.md)
+revocation, order of change), [ADR 0037](0037-per-node-write-isolation.md)
 (#409).
 
 ## Context
 
-- **etcd accepts any client certificate signed by its client CA.** Knotrel
-  does not use etcd's user authentication, so any node, or a stolen node
-  certificate, can read and write every Knotrel key (threat model A11, C2,
-  T8.10).
-- **The JSON gateway.** Knotrel's etcd client talks to etcd's JSON gateway
-  (`/v3/...`) over hyper and rustls with the `ring` provider. WP-C chose the
-  gateway so that no build needs `protoc`. In 1.5 we found that with
-  `etcdctl auth enable`, etcd refuses every request from Knotrel nodes
-  (etcd 3.6.5).
-- **Who writes which keys.** Under `/knotrel/` the client writes `graphs/`,
-  `index/`, `tenants/`, `claims/`, `migrations/`, `tokens/`, `moves/`,
-  `reservations/<node>`, `drains/<node>` and `nodes/<node>`
-  (`crates/knotrel-cluster/src/etcd/codec.rs`). Only `nodes/<node>` is
-  written by one node alone: `register_node`, bound to the node's lease.
-  Every other kind is written by whichever node creates, claims, places or
-  moves a graph, or receives the administration request.
-- **etcd's access model.** A role grants `read`, `write` or `readwrite` on a
-  single key or on a range `[key, range_end)`. Grants only add; there is no
-  deny.
+- **No etcd user authentication today.** etcd accepts any client certificate
+  signed by its client CA. Any node, or a stolen node certificate, can read
+  and write every Knotrel key (threat model A11, C2, T8.10).
+- **The JSON gateway.** Knotrel talks to etcd's JSON gateway over hyper and
+  rustls, so no build needs `protoc`. In 1.5, `etcdctl auth enable` made etcd
+  refuse every Knotrel request.
+- **Who writes which keys.** Only `nodes/<node>` is written by one node
+  alone. Claims, entries, moves, tokens, tenant counts, reservations and
+  drains are written by whichever node acts on a graph.
+- **etcd roles** grant `read`, `write` or `readwrite` on a key or a range.
+  Grants only add.
 
-## Verification
+**What etcd does**, checked on 2026-12-17 with the official images:
+- versions: 3.5.21 and 3.6.5;
+- tokens: simple and JWT;
+- setups: one member, then a three-member cluster with plain-HTTP peers;
+- clients: client certificates without a common name, the roles of
+  decision 3, and requests through curl to the gateway and etcdctl over
+  gRPC.
 
-Run on 2026-12-17 with the official images. The script and the full
-results are on [#414](https://github.com/knotrel/knotrel/pull/414).
+Every result was the same on both versions. Scripts, raw output and image
+digests are on #414.
 
-- **Images:** `gcr.io/etcd-development/etcd:v3.6.5` (`sha256:042ef9c0…`)
-  and `:v3.5.21` (`sha256:fd158fbe…`), single member.
-- **etcd flags:** `--client-cert-auth --trusted-ca-file`, HTTPS client URLs,
-  each version once with simple tokens (`--auth-token-ttl=6`) and once with
-  JWT tokens (`ttl=6s`).
-- **Clients:** throwaway CA and client certificates, the roles of decision
-  3, users `n1` and `n2`, then `etcdctl auth enable`.
-- **Requests:** curl to the gateway, and etcdctl over gRPC.
-
-Every result below was the same on 3.5.21 and 3.6.5, except where token
-types differ.
-
-| # | Case | Result |
-| --- | --- | --- |
-| 1 | Client certificate **with a common name** (`CN=n1`), any gateway request, `/v3/auth/authenticate` included, with or without a token | **Refused**: "CommonName of client sending a request against gateway will be ignored and not used as expected". Token authentication on the gateway is impossible with such certificates |
-| 2 | Client certificate **without a common name** (SAN only), token from `/v3/auth/authenticate` in the `Authorization` header | **Works** (HTTP 200) |
-| 3 | Same certificate, no token | Refused: `user name is empty` (code 3) |
-| 4 | Writes outside `/knotrel/`, to `nodes/n2` as n1, and to `nodes/n10` as n1 | Refused: `permission denied` (code 7) |
-| 5 | n1 writes `nodes/n1`, a claim, a catalog key; reads the prefix; runs a transaction that compares `nodes/n2` and writes `graphs/` | Allowed |
-| 6 | A transaction that writes `nodes/n2` only in its failure branch | Refused: etcd checks both branches |
-| 7 | n1's certificate with n2's token | Acts as n2: the token decides the user, not the certificate |
-| 8 | gRPC with a `CN=n1` certificate and no password | Logs in as user `n1`. With a certificate without a common name: `permission denied` |
-| 9 | n1 grants a lease, binds `nodes/n1` and a claim, keeps it alive, revokes it | Allowed |
-| 10 | n2 revokes a lease that holds `nodes/n1` | Refused: `permission denied` |
-| 11 | **Lease keep-alive** with another user's token, with an expired token, with no token, after the owner's user was deleted | **Allowed in every case.** etcd does not authorize keep-alives. A lease grant without a token is allowed too |
-| 12 | A token used after its lifetime | Refused: `invalid auth token` (code 16). JWT: fixed lifetime, not extended by use. Simple: extended by each use |
-| 13 | Role revoked from n1, n1 reuses its token | Simple: `permission denied`. JWT: `revision of auth store is old` (code 3). After re-authentication: `permission denied` |
-| 14 | Any change to users or roles (here: a role granted to n2), n1 reuses its JWT | JWT: `revision of auth store is old` for n1 too. Simple: still valid |
-| 15 | User deleted, or its password changed: old token | Simple: `invalid auth token`. JWT: `revision of auth store is old`. Authentication as the deleted user fails |
-| 16 | **Watch opened before the user is deleted** | **Keeps delivering events** after the deletion. A new watch without a valid token is canceled at creation |
-| 17 | Lease of a deleted user, kept alive with no token past its TTL | Still alive. `etcdctl lease revoke` as root ends it |
-| 18 | `/v3/auth/authenticate` while authentication is off | `authentication is not enabled` (code 9) |
-| 19 | After `etcdctl auth disable`: requests with a valid, an expired or a garbage token, or none | All accepted: etcd ignores tokens |
-| 20 | `etcdctl user add <id> --interactive=false`, password on standard input with a trailing newline | Works; the newline is not part of the password |
-
-The design holds, with three corrections that the check forced:
-
-- **Node etcd client certificates must have no common name** (case 1). This
-  also closes case 8: a certificate whose common name names a user would
-  log in as that user over gRPC without the password.
-- **Deleting the user does not stop a node** (cases 11, 16, 17). Revocation
-  needs `etcdctl lease revoke` as root
-  ([ADR 0033](0033-node-identity-and-certificate-binding.md) decision 6).
-- **Any change to users or roles invalidates every node's JWT** (case 14).
-  Nodes must re-authenticate on code 3 `revision of auth store is old` as
-  well as on code 16, and all of them do so at the same time.
+| Behavior | Result |
+| --- | --- |
+| A client certificate **with a common name**, any gateway request | Refused while authentication is on: "CommonName of client sending a request against gateway will be ignored" |
+| A certificate without a common name, plus a token in `Authorization` | Works |
+| No token, permission denied, both branches of a transaction | Codes 3 `user name is empty` and 7 `permission denied`. etcd checks both branches of a transaction |
+| The token or the certificate: which one decides the user? | The token. Over gRPC, a common name logs in as that user with no password |
+| Lease grant and keep-alive with any token, an expired token or none, and after the user is deleted | Allowed. etcd does not authorize keep-alives |
+| Revoking another user's lease that holds `nodes/n1` | Refused |
+| Expired token | Code 16. A JWT has a fixed lifetime; a simple token is extended by use |
+| Users or roles changed | **JWT:** any change refuses every JWT of every user on every member, with code 3 `revision of auth store is old`. **Simple:** only the changed user's tokens are refused (code 16) |
+| Member restart | **JWT:** unaffected. **Simple:** every token is refused on the restarted member (code 16) and still accepted on the others |
+| A token issued by one member | Accepted by all members |
+| Leader moved, then the leader killed, under load | **JWT:** no refusal from a surviving member. **Simple:** refusals only from the restarted member. Requests to the killed member got no answer. Keep-alives on surviving members continued: the longest gap was 1.1 to 2.6 s against a 0.5 s interval |
+| All four nodes re-authenticate at once after one role change (JWT) | 83 to 123 ms each, against 71 to 85 ms for one alone |
+| Password changed, user deleted, or role revoked | The old token and the old password are refused at once |
+| A certificate from a new CA | Refused until the member restarts with a bundle that holds the new CA. The trusted CA file is not reloaded |
+| A watch opened before user delete, lease revoke and leader move | Keeps delivering events. It ends when its member restarts, and reopening it is refused |
+| `/v3/auth/status` with authentication on | Needs root: nodes get code 7 |
+| `/v3/auth/authenticate` with authentication off | Code 9 `authentication is not enabled` |
+| After `auth disable` | Every token is ignored: valid, expired, garbage or none |
 
 ## Decision
 
-1. **Token authentication on the JSON gateway** (Q1). New setting
-   `KNOTREL_CLUSTER_ETCD_AUTH`: `none` (default) or `password`. With
-   `password`:
-   - **Credentials.** `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` is required. The
-     etcd user is the node ID; there is no setting for another name.
-   - **Client certificate.** It is still presented, and must have no common
-     name. A node whose authentication is refused with etcd's "CommonName …
-     ignored" message logs an error naming that cause and the fix.
-   - **Token use.** The node calls `/v3/auth/authenticate`, then sends the
-     token in the `Authorization` header of every request and every new
-     watch. At most one authentication is in flight per node. Tokens are
-     refreshed before half their lifetime, on the lease lane, so a refresh
-     never queues behind catalog traffic.
-   - **Refusals that mean "authenticate again".** Code 16
-     (`invalid auth token`), code 3 `revision of auth store is old`, and
-     code 3 `user name is empty`. Each is a refusal with nothing applied: the
-     node authenticates again and retries the request once. They are never
-     reported as an unknown outcome. That matches the current
-     classification, where only codes 1, 2, 4, 10 and 14 may have applied.
-   - **etcd authentication still off.** If etcd answers code 9
-     (`authentication is not enabled`), the node continues without a token,
-     logs a warning, and authenticates when a request is refused with
-     `user name is empty`. This allows step 2 of ADR 0033 decision 8 without
-     downtime (Q5).
-   - **Password rotation.** The node keeps the previous password in memory
-     and tries it when the current file's password is refused, so the order
-     "update the file, then `etcdctl user passwd`" never locks it out.
-   - **Token types.** Both simple and JWT tokens work (cases 12 to 15). The
-     guide recommends JWT, as etcd's documentation does for production
-     (Q12).
-2. **Why the gateway and not gRPC.**
+1. **Token authentication on the JSON gateway** (Q1).
+   `KNOTREL_CLUSTER_ETCD_AUTH` takes one of three values:
+   - `none` (default): no authentication, as in 1.7;
+   - `password`;
+   - `transition`.
 
-   | | Token on the JSON gateway (chosen) | gRPC with the certificate's common name |
-   | --- | --- | --- |
-   | New crates (`deny.toml`) | None | `tonic`, `prost`, `h2` and their transitive crates |
-   | `protoc` | Not needed | Needed by `tonic-build`, unless the generated code is checked in and checked for drift in CI |
-   | Code changed | Authentication, a header, re-authentication on three refusals | Transport (≈840 lines) and codec (≈960 lines) rewritten, and the qualified classification of unknown outcomes requalified |
-   | Per-node secret | A password file as well as the key | None beyond the key |
-   | Certificates | Must have no common name (case 1) | The common name must be the node ID |
-   | Lease keep-alives unauthorized (case 11) | Yes | Yes: it is etcd server behavior, not the gateway's |
-   | Tokens invalidated by role changes (case 14) | Yes, with JWT | No tokens |
-   | Watches | Chunked JSON, as today | Bidirectional streams |
+   `password` and `transition` read the node's password from
+   `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`. The etcd user is the node ID.
+   - **Tokens.**
+     - The node authenticates and sends the token on every request and new
+       watch, with one authentication in flight at a time.
+     - It refreshes the token on the lease lane before half its lifetime.
+     - Codes 16, 3 `revision of auth store is old` and 3
+       `user name is empty` are refusals with nothing applied. The node
+       re-authenticates and retries once; none of them is an unknown
+       outcome.
+     - The 3-member check showed when that happens: after any change to
+       users or roles (JWT), and after a member restart (simple).
+   - **The certificate** must have no common name. A refusal with etcd's
+     "CommonName" message is logged with its cause and the fix.
+   - **Password rotation.** The node keeps its previous password, so "file
+     first, then `etcdctl user passwd`" never locks it out.
+   - **Migration mode (Q5).** Only `transition` runs without a token.
+     - While etcd answers code 9, a `transition` node works without a token
+       and logs a warning on every check.
+     - Once it authenticates, it records in its data directory that it has
+       seen authentication on. From then on it behaves as `password`, even
+       after a restart.
+     - The operator turns migration mode off by setting `password` once
+       every node authenticates.
+     - Setting `none` deletes the record.
+   - **An unexpected disable is refused.**
+     - **Detection.** A `password` node, or a `transition` node that has
+       seen authentication on, calls `/v3/auth/authenticate` at startup,
+       every 30 seconds and before each token refresh. Code 9 means
+       authentication was turned off: a disabled cluster accepts every
+       token, so no ordinary request reveals it, and `/v3/auth/status` needs
+       root.
+     - **Response.** A disable is unexpected unless the operator's rollback
+       record exists (next point). The node then:
+       - stops serving, as on a lost lease;
+       - stops writing to etcd;
+       - reports not ready;
+       - logs an error and an audit event;
+       - checks again every 30 seconds.
 
-   gRPC gives a cleaner identity: the certificate alone, with no password. It
-   costs an HTTP/2 and protobuf stack and a rewrite of a transport whose
-   failure semantics were qualified for 1.5 to 1.7. The gateway keeps every
-   dependency and every qualified error rule. Its price is one secret file
-   per node and certificates without a common name, both of which the same
-   PKI and secret store provide.
-3. **Roles.** The operator creates three roles. Every node's user gets all
-   three:
+       It joins again through the normal claim path once authentication is
+       back. At startup it refuses to start.
+     - **Window.** The 30 seconds are a check interval, not a proven
+       bound. The implementation tests the time from `auth disable` to the
+       node stopping.
+   - **Intended rollback.** Only root can turn authentication off, and only
+     root can write the rollback record.
+     1. Turn mutual TLS off on every node (ADR 0034).
+     2. While authentication is still on, root writes
+        `/knotrel/admin/etcd-auth` = `rollback`. Nodes read it, and they
+        trust it because no node's role can write `/knotrel/admin/`
+        (decision 3).
+     3. `etcdctl auth disable`. Nodes continue without a token and log an
+        audit event.
+     4. Set `KNOTREL_CLUSTER_ETCD_AUTH=none` with a rolling restart, then
+        delete the record.
 
-   | Role | Permission | Keys |
-   | --- | --- | --- |
-   | `knotrel-read` | `read` | the prefix `/knotrel/` |
-   | `knotrel-write` | `write` | `[/knotrel/, /knotrel/nodes/)` and `[/knotrel/nodes0, /knotrel0)`: the whole prefix except node registrations |
-   | `knotrel-node-<id>` | `write` | the single key `/knotrel/nodes/<id>`, not a prefix, so `nodes/n1` does not cover `nodes/n10` |
+     Deleting the record before step 3 cancels the rollback. A record found
+     while authentication is off is never trusted, because anyone could have
+     written it.
+   - **Token types** (Q12). Simple and JWT tokens both work. The guide
+     recommends JWT:
+     - JWT survives member restarts;
+     - a simple token is refused by any member that restarted, which costs a
+       re-authentication on each rolling restart.
+2. **The gateway rather than gRPC.**
+   - **gRPC** gives identity from the certificate alone. It needs `tonic`,
+     `prost`, `h2` and `protoc` or checked-in generated code. It also
+     rewrites a transport (about 840 lines) and a codec (about 960 lines)
+     whose failure semantics were qualified for 1.5 to 1.7.
+   - **The gateway** keeps every dependency and every qualified error rule.
+     Its price is one password file per node, and certificates without a
+     common name.
+   - Lease keep-alives are unauthorized in both, because that is etcd server
+     behavior.
+3. **Roles.** Every node's user gets three roles:
+   - `knotrel-read`: `read` on the prefix `/knotrel/`.
+   - `knotrel-write`: `write` on three ranges, `[/knotrel/, /knotrel/admin/)`,
+     `[/knotrel/admin0, /knotrel/nodes/)` and `[/knotrel/nodes0, /knotrel0)`.
+     That is everything except operator records and node registrations, so
+     a key kind added later needs no new grant.
+   - `knotrel-node-<id>`: `write` on the single key `/knotrel/nodes/<id>`.
 
-   - The two ranges of `knotrel-write` leave out `nodes/` without listing
-     the other kinds, so a kind added later needs no new grant. `0` is the
-     byte after `/`.
-   - Leases need no grant (case 11). A node revoking its own lease needs
-     write permission on the keys bound to it, its registration and its
-     claims, which the roles give (case 9).
-   - The implementation checks two things: that no code path writes another
-     node's registration or revokes another node's lease, even in an
-     unexecuted transaction branch (case 6); and that the etcd test suite
-     passes with authentication on and these roles.
+   Leases need no grant. The implementation runs the etcd suite with these
+   roles and checks that no code path, not even an unexecuted transaction
+   branch, writes another node's registration or revokes another node's
+   lease.
 
-   **What this gives in 1.8.0:**
-   - no node can forge, rewrite or delete another node's registration, and
-     through it the client URL in hints and the internal URL that
-     [ADR 0034](0034-internal-listener-mutual-tls.md) binds;
-   - a single node can be revoked (ADR 0033 decision 6) without reissuing
-     anything for the others.
-
-   **What it does not give:**
-   - a node can still write claims, entries, moves and tokens of any graph,
-     and keep any lease alive. ADR 0037 closes the first; the second is
-     etcd behavior (Q13).
-4. **Audit** (Q8).
-   - Each node acts as its own etcd user, so etcd's log names the node in
-     authentication failures and permission refusals.
-   - etcd does not log successful requests by user. A successful write by a
-     compromised node is attributable in 1.8.0 only through its effects.
-   - With ADR 0037, every key a node writes is under its own name, which
-     makes every record attributable.
+   With ADR 0037 these roles become one role per node on `/knotrel/n/<id>/`.
+   The operator prefix `/knotrel/admin/` stays root-only.
+4. **Audit events** (Q8, option B).
+   - **Target.** In cluster mode every node writes control-plane audit
+     events on the log target `knotrel::audit::cluster`.
+     - This is separate from `KNOTREL_AUDIT`, which records client requests
+       by gateway subject. Here the actor is the node's etcd identity.
+     - It does not depend on `KNOTREL_AUTH`.
+   - **Events.** One for each transition the node performs or refuses:
+     - register, lease lost or revoked;
+     - claim, release, creation, deletion;
+     - move start, commit and abort;
+     - drain, adoption, promotion, a change to a replica set (ADRs 0038 to
+       0042);
+     - etcd authentication refused;
+     - unexpected disable detected, rollback record seen;
+     - a peer refused on the internal listener (ADR 0034).
+   - **Fields:** node, graph, epoch, the etcd revision of the transaction,
+     outcome and reason. The revision lets an operator compare an event
+     with etcd's history until compaction.
+   - **Limits, stated in the guide:**
+     - The events record what an honest node does. A compromised node can
+       omit, falsify or invent its own events.
+     - etcd logs refusals by user but not successful requests. So a
+       successful write by a compromised node shows in another node's events
+       only when that node acts on it, for example by refusing a record it
+       cannot justify (ADR 0037).
+     - Like every Knotrel log line, the events are not a tamper-evident
+       store. Retention and integrity belong to the log pipeline.
 5. **Compatibility.**
-   - With `none`, a 1.8 node behaves as in 1.7.
-   - The roles work on the 1.5 key layout, so 1.8.0 changes no
-     control-plane data and needs no data upgrade.
-   - The order for turning it on, the rollback and what fails if a step is
-     skipped are in ADR 0033 decision 8.
-
-## Qualification
-
-A descriptive cluster cell for 1.8.0, **control-plane latency with etcd
-authentication**:
-
-- median and p99 of a graph creation, of a claim (a node restart that
-  re-claims N graphs) and of a lease renewal round trip, with `none` and
-  with `password` (JWT);
-- the cost of one authentication;
-- renewal latency during token refreshes, and during the herd of
-  re-authentications that follows one `etcdctl role grant-permission`
-  (case 14), in a 30-minute run.
-
-There is no threshold. Correctness is still required: no lease lost and no
-unconfirmed commit.
+   - `none` behaves as 1.7.
+   - The roles work on the 1.5 key layout. ADR 0035 alone needs no data
+     upgrade.
+   - The order of change and of rollback is in ADR 0033 decision 8.
 
 ## Alternatives considered
 
 - **gRPC with certificate common names.** Rejected for 1.8.0 (decision 2).
-  It remains the choice if the maintainer prefers certificate-only identity
-  over avoiding the HTTP/2 and protobuf stack.
-- **Per-node isolation of every key in 1.8.0.** Impossible on the current
-  layout, because claims and entries are keyed by graph. ADR 0037.
-- **A Knotrel command that revokes a node.** A node's own credentials cannot
-  revoke another node's lease (case 10), so such a command would need etcd's
-  root credentials. The documented `etcdctl` procedure does the same without
-  Knotrel holding root (Q13).
+- **Continue without a token whenever etcd answers code 9.** That was the
+  first draft of Q5. A root compromise or an operator error would silently
+  drop every authorization check. Replaced by the explicit `transition` mode
+  and the rollback record.
+- **Audit from etcd's log only** (Q8, option A). It misses every successful
+  write. Not chosen.
+- **A Knotrel command that revokes a node.** It would need root credentials
+  inside Knotrel. The documented `etcdctl` procedures do the same (Q13).
 
 ## Consequences
 
-- etcd's user authentication becomes usable. Node registrations are
-  isolated, and a node can be revoked alone.
-- Operators reissue etcd client certificates without a common name, and
-  distribute one password file per node.
-- Every change to etcd's users or roles makes every node re-authenticate
-  once (JWT).
-
-## Draft amendments, applied with the implementation
-
-**Threat model, section 11:**
-
-- **A11:** "each node's client key and certificate (without a common name)
-  and, with `password`, its etcd password. Without etcd authentication,
-  whoever holds an accepted certificate can read and write the whole
-  catalog. With it, a node's credentials can write every key except other
-  nodes' registrations (until ADR 0037), and can keep any lease alive."
-- **B9:** adds "with `password`, one etcd user per node with the roles
-  `knotrel-read`, `knotrel-write` and `knotrel-node-<id>`".
-- **T8.9:** adds token authentication. **T8.10:** a compromised node can no
-  longer rewrite other nodes' registrations, and is revoked by the procedure
-  of ADR 0033 decision 6.
-- **C2:** "Partly resolved in 1.8.0 (ADR 0035): one etcd user per node, and
-  registrations are isolated. Claims, entries and moves are isolated by
-  ADR 0037."
-- New threats:
-  - **T8.16** a registration rewrite to redirect peers or hints: refused by
-    etcd with `password`.
-  - **T8.18** disclosure of a password file: gives one node's access.
-    Mitigated by file permissions and rotation.
-  - **T8.19** keep-alives of another node's lease: delayed expiry, no second
-    owner. Ended by root revoking the lease. Residual.
-
-**Cluster deployment guide, etcd section:**
-
-- Replace "Do not turn on etcd's user authentication" with:
-  - client certificates without a common name;
-  - JWT tokens (`--auth-token jwt,...`);
-  - the commands below;
-  - the revocation procedure.
-- Keep the dedicated cluster and the client CA that signs only Knotrel
-  nodes.
-
-```sh
-etcdctl user add root                # interactive password
-etcdctl user grant-role root root
-etcdctl role add knotrel-read
-etcdctl role grant-permission knotrel-read read /knotrel/ --prefix
-etcdctl role add knotrel-write
-etcdctl role grant-permission knotrel-write write /knotrel/ /knotrel/nodes/
-etcdctl role grant-permission knotrel-write write /knotrel/nodes0 /knotrel0
-# for each node, here n1:
-etcdctl role add knotrel-node-n1
-etcdctl role grant-permission knotrel-node-n1 write /knotrel/nodes/n1
-etcdctl user add n1 --interactive=false < n1.password
-etcdctl user grant-role n1 knotrel-read
-etcdctl user grant-role n1 knotrel-write
-etcdctl user grant-role n1 knotrel-node-n1
-# once every node runs with KNOTREL_CLUSTER_ETCD_AUTH=password:
-etcdctl auth enable
-```
-
-Revoking node n1 (the lease ID is in n1's registration):
-
-```sh
-etcdctl --user root user delete n1
-etcdctl --user root lease revoke <lease-id-in-hex>
-```
-
-## Open questions for the maintainer
-
-| Q | Alternatives | Recommended |
-| --- | --- | --- |
-| Q1 | Token authentication on the JSON gateway with certificates without a common name, or a gRPC client with the certificate's common name | Gateway |
-| Q5 | With `password` while etcd's authentication is off: continue without a token, or refuse to start | Continue, with a warning |
-| Q8 | Audit per node: etcd's per-user log of refusals in 1.8.0, or also Knotrel audit events for each control-plane transition | etcd's log in 1.8.0; full attribution with ADR 0037 |
-| Q12 | Token type: support both, guide recommends JWT; require JWT; or recommend simple | Support both, recommend JWT |
-| Q13 | Unauthorized lease keep-alives: accept as residual with the root revocation procedure, or add a Knotrel command that holds root credentials | Accept, document the procedure |
-
-The reasons and the operational consequences of each alternative are in the
-PR description of [#414](https://github.com/knotrel/knotrel/pull/414).
+- Node registrations and operator records are isolated, and a node can be
+  revoked alone (ADR 0033 decision 6).
+- Operators reissue etcd client certificates without a common name, keep one
+  password file per node, and restart etcd members to rotate the client CA.
+- Every change to users or roles makes every node re-authenticate once
+  (JWT).
+- A node can still write claims, entries, moves and tokens of any graph
+  until ADR 0037, and keep any lease alive (threat model T8.19, residual).
+- **Planned with the implementation:**
+  - the configuration guide gets the three values of
+    `KNOTREL_CLUSTER_ETCD_AUTH`, the roles, the transition and rollback
+    commands, and the revocation procedures;
+  - the threat model gets A11, B9, C2, T8.9, T8.10 and new threats T8.16,
+    T8.18 and T8.19;
+  - knotrel-benchmarks gets a descriptive cluster cell: control-plane
+    latency with and without authentication, and renewal latency during the
+    re-authentication of all nodes.

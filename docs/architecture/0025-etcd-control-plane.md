@@ -82,12 +82,16 @@ is accepted. Decision 3 would read:
      the token on every request.
    - Its etcd client certificate has no common name, because the gateway
      refuses certificates that have one when authentication is on.
-   - The roles `knotrel-read` (read the prefix), `knotrel-write` (write the
-     prefix except node registrations) and `knotrel-node-<id>` (write the
-     node's own registration) let a node write every Knotrel key except other
-     nodes' registrations.
-   - etcd does not authorize lease keep-alives, so revoking a node also
-     revokes its lease as root
+   - Three roles let a node write every Knotrel key except operator
+     records (`/knotrel/admin/`) and other nodes' registrations:
+     - `knotrel-read`: read the prefix;
+     - `knotrel-write`: write the prefix except `admin/` and `nodes/`;
+     - `knotrel-node-<id>`: write the node's own registration.
+   - Only the explicit migration mode (`transition`) runs without a token.
+     A node that has seen authentication on stops serving if it is turned
+     off, unless root first recorded an intended rollback.
+   - etcd does not authorize lease keep-alives. Stopping, dispossessing or
+     excluding a node therefore also revokes its lease as root
      ([ADR 0033](0033-node-identity-and-certificate-binding.md) decision 6).
    - The supported deployment keeps a dedicated etcd whose client CA signs
      only Knotrel node certificates.

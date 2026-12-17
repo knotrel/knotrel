@@ -1,11 +1,13 @@
 # ADR 0036: optional TLS on the client listener
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
-Issues: [#402](https://github.com/knotrel/knotrel/issues/402),
+Status: Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414)
+for [#402](https://github.com/knotrel/knotrel/issues/402) and
 [#223](https://github.com/knotrel/knotrel/issues/223) part 2, a 1.8.0 stretch
-goal. Nothing in this ADR is implemented. It amends
-[ADR 0017](0017-authentication-and-trust-boundary.md) decision 4 (pending
-amendment in that file). Open question: Q7.
+goal. The maintainer approved the direction on 2026-12-17, choosing option A
+for Q7: gateway identity is refused on a TLS listener until #410. Final
+approval is pending. Nothing is implemented. This ADR amends
+[ADR 0017](0017-authentication-and-trust-boundary.md) decision 4; the pending
+amendment is noted in that file.
 
 Related: [ADR 0033](0033-node-identity-and-certificate-binding.md) (reload
 rules), [ADR 0018](0018-additive-core-api-in-1x.md) (additive API),
@@ -56,14 +58,6 @@ only.
    and clients switch to `https://` at the same time. `KNOTREL_TLS` is
    Experimental in 1.8.0.
 
-## Qualification
-
-A descriptive single-node cell, only if this stretch goal lands: **client TLS
-cost**. It measures requests per second and p99 of a small read and of a
-batch write, plain and with TLS, both with kept-alive connections and with a
-new connection per request. There is no threshold. The other single-node
-cells are carried from 1.7.0, since the default path does not change.
-
 ## Alternatives considered
 
 - **Keep TLS at the gateway only** (ADR 0017 decision 4). It stays the
@@ -79,21 +73,9 @@ cells are carried from 1.7.0, since the default path does not change.
 - Deployments without a gateway can encrypt client traffic.
 - Gateway-verified identity still needs plain HTTP on a listener only the
   gateway reaches, until #410.
-
-## Draft amendments, applied with the implementation
-
-- **Threat model:** E1 to E3 gain "optionally TLS on the listener".
-- **Threat model:** new **T8.20** (in section 5, B7), the header
-  authenticator on a TLS listener: refused at startup.
-- **Deployment guide:** a "TLS on the client listener" section covering the
-  settings, the startup refusal with gateway identity, and the probes over
-  HTTPS.
-
-## Open questions for the maintainer
-
-| Q | Alternatives | Recommended |
-| --- | --- | --- |
-| Q7 | Refuse `KNOTREL_AUTH=gateway-identity` with `KNOTREL_TLS=server` in 1.8.0, or allow it with a startup warning | Refuse, until #410 |
-
-The reasons and the operational consequences of each alternative are in the
-PR description of [#414](https://github.com/knotrel/knotrel/pull/414).
+- **Planned with the implementation:**
+  - if this stretch goal lands, knotrel-benchmarks gets a descriptive
+    single-node cell: client TLS cost, plain against TLS, with kept-alive
+    and per-request connections;
+  - the threat model gets E1 to E3 and a new threat T8.20;
+  - the deployment guide gets a "TLS on the client listener" section.

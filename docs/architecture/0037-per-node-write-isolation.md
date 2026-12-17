@@ -1,19 +1,25 @@
 # ADR 0037: per-node write isolation in the control plane
 
-Status: **Proposed** on 2026-12-17, as the protocol direction for
-[#409](https://github.com/knotrel/knotrel/issues/409) (milestone 1.9.0). The
-maintainer approves the direction now. The final decision comes with #409,
-after the protocol is checked in the deterministic in-memory control plane
-and before any etcd change. Issues: [#402](https://github.com/knotrel/knotrel/issues/402),
-[#333](https://github.com/knotrel/knotrel/issues/333) part 2. Nothing in this
-ADR is implemented. Open questions: Q10 and Q11.
+Status: Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414),
+as the protocol direction for [#409](https://github.com/knotrel/knotrel/issues/409)
+(also [#402](https://github.com/knotrel/knotrel/issues/402) and
+[#333](https://github.com/knotrel/knotrel/issues/333) part 2). On 2026-12-17
+the maintainer approved the direction and made #409 a priority for 1.8.0. The
+maintainer chose option A for Q10 (an offline data upgrade) and Q11 (an
+operator record for adoption and manual promotion), and set the requirements
+of decision 9 for the upgrade. The impact on 1.8.0 is analyzed on #414. The
+final decision comes with #409, after the protocol is checked on the
+deterministic in-memory control plane and before any etcd change. Nothing is
+implemented.
 
 Related: [ADR 0026](0026-ownership-epochs-and-fencing.md) (the invariants
-kept), [ADR 0028](0028-planned-migration-and-bounded-cutover.md) (migration),
-[ADR 0030](0030-graph-creation-in-cluster-mode.md) (creation),
-[ADR 0031](0031-owner-loss-and-catalog-cleanup.md) (adoption),
-[ADR 0035](0035-per-node-etcd-authentication.md) (etcd users),
-[ADR 0033](0033-node-identity-and-certificate-binding.md) (identity).
+kept), [ADR 0028](0028-planned-migration-and-bounded-cutover.md),
+[ADR 0030](0030-graph-creation-in-cluster-mode.md),
+[ADR 0031](0031-owner-loss-and-catalog-cleanup.md),
+[ADR 0033](0033-node-identity-and-certificate-binding.md),
+[ADR 0034](0034-internal-listener-mutual-tls.md),
+[ADR 0035](0035-per-node-etcd-authentication.md),
+[ADR 0038](0038-per-graph-replication-protocol.md) to ADR 0042.
 
 ## Context
 
@@ -31,7 +37,7 @@ compromised node can therefore:
 The question #402 asked: can a protocol in which each node writes only its
 own keys keep the invariants of ADR 0026?
 
-## Decision (proposed direction)
+## Decision
 
 **Yes, with a changed key layout and three rules about who may write a
 transition.**
@@ -121,7 +127,7 @@ transition.**
    a move's destination, or delete another owner's graph.
 7. **Cost.**
    - A new control-plane layout, so an opt-in upgrade of the cluster's etcd
-     data, recorded by a layout version key (Q10).
+     data, recorded by a layout version key (decision 9).
    - Creation and quota checks that grow with the number of nodes.
    - A watch over every `n/*/graphs/` key for routing.
    - The roles of ADR 0035 become one role per node, `readwrite` on
@@ -149,14 +155,79 @@ transition.**
      costs availability, never a second owner, and a root `lease revoke`
      ends it ([ADR 0033](0033-node-identity-and-certificate-binding.md)
      decision 6).
+   - The audit events of ADR 0035 decision 4 record each promotion, demotion
+     and change to a replica set, under the owner's or the promoted node's
+     name.
 
-## What #409 must deliver before this direction becomes a decision
+9. **The data upgrade** (Q10, option A). It is offline: every node is
+   stopped. It uses one operator tool that runs with etcd's root user and
+   writes nothing while any lease is alive. Layout 2 runs only with
+   `KNOTREL_CLUSTER_ETCD_AUTH=password`, because without authentication it
+   isolates nothing. A node reads the layout version from
+   `/knotrel/admin/layout` and refuses to start if it does not support it.
+   1. **Before.**
+      - No move, drain, adoption or promotion is in flight.
+      - Every node is stopped gracefully, and no lease remains.
+   2. **Verified backup.**
+      - `etcdctl snapshot save`, then `etcdutl snapshot status` for its hash
+        and revision.
+      - The snapshot is restored into a throwaway member, and its
+        `/knotrel/` prefix is compared with the live one, key by key, by
+        digest.
+      - The upgrade does not start until the two are equal.
+   3. **Integrity check before.** The tool reads layout 1 and refuses to go
+      on if:
+      - an entry has no owner or epoch;
+      - a claim, move or migration record remains;
+      - an index entry has no graph;
+      - a tenant count differs from the number of the tenant's graphs.
 
-- The protocol on the in-memory control plane, with the existing
-  fault-injection tests plus a compromised-node actor that writes anything
-  under its own name.
-- The data upgrade path (Q10) and its rollback.
-- Measurements of creation and claim latency against the layout of 1.8.0.
+      It then writes a manifest of every graph: owner, epoch, tenant and
+      confirmed commit. The manifest's digest is printed for the operator.
+   4. **Rewrite.**
+      - Each graph is written under its owner: record, creation mark and
+        tenant counter.
+      - Old keys are left in place, read only.
+      - The layout version is written last, in a transaction that compares
+        the old version.
+   5. **Integrity check after.**
+      - The tool rebuilds the manifest from layout 2 with the reader rules
+        of decision 4, so every record must be justified.
+      - It must equal the manifest of step 3, digest included.
+      - On any difference, the snapshot of step 2 is restored. No node has
+        started, so nothing is lost.
+   6. **Roles.**
+      - Each node's three roles are replaced by its role on
+        `/knotrel/n/<id>/` and `knotrel-read`.
+      - Only then do nodes start.
+   7. **Finalize** after an observation period the operator chooses: a
+      second verified backup, then the old keys are deleted.
+
+   **Rollback** before step 7 is the same procedure in reverse:
+   - stop every node;
+   - take a verified backup;
+   - check layout 2 and write the manifest;
+   - rewrite layout 1 from the current state, with no snapshot restore:
+     that would lose graphs created since, and lower epochs that nodes have
+     already seen;
+   - check layout 1 against the manifest;
+   - restore the three roles of ADR 0035 decision 3, then start the nodes.
+
+   Security never drops below the state before the upgrade:
+   - roles are changed only while every node is stopped;
+   - etcd authentication stays on throughout;
+   - layout 2 never runs without it.
+
+   Undoing the security features follows the layout rollback, in the order
+   of ADR 0033 decision 8:
+   1. layout 2 back to layout 1;
+   2. mutual TLS off;
+   3. etcd authentication off, through the rollback record of ADR 0035;
+   4. older binaries.
+
+   The implementation tests the tool on an etcd cluster with a corrupted
+   manifest, an interrupted rewrite and a full rollback. It also measures
+   the downtime against the number of graphs.
 
 ## Alternatives considered
 
@@ -174,14 +245,11 @@ transition.**
 - With #409, threat model C2 is closed and T8.10 shrinks to the node's own
   graphs.
 - ADRs 0026, 0028, 0030 and 0031 are amended by #409 when it is decided.
-  This ADR only proposes the direction.
-
-## Open questions for the maintainer
-
-| Q | Alternatives | Recommended |
-| --- | --- | --- |
-| Q10 | Data upgrade: an offline rewrite with every node stopped, or an online period in which nodes read both layouts | Offline rewrite |
-| Q11 | Adoption and manual promotion: through an operator etcd user writing `/knotrel/admin/`, or a node keeps the right to adopt or promote | Operator user |
-
-The reasons and the operational consequences of each alternative are in the
-PR description of [#414](https://github.com/knotrel/knotrel/pull/414).
+- An upgrade to layout 2 needs a cluster-wide outage, sized by the
+  measurement of decision 9.
+- **#409 must deliver before this direction becomes a decision:**
+  - the protocol on the in-memory control plane, with the existing
+    fault-injection tests plus a compromised-node actor that writes
+    anything under its own name;
+  - the upgrade tool and its rollback, tested;
+  - creation and claim latency measured against layout 1.

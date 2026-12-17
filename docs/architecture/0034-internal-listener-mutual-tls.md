@@ -1,11 +1,17 @@
 # ADR 0034: native mutual TLS on the internal listener
 
-Status: **Proposed** on 2026-12-17, awaiting the maintainer's approval.
-Issues: [#402](https://github.com/knotrel/knotrel/issues/402),
-[#223](https://github.com/knotrel/knotrel/issues/223) part 1. Milestone 1.8.0.
-Nothing in this ADR is implemented. It amends
-[ADR 0029](0029-migration-transport-trust-boundary.md) (pending amendment in
-that file). Open questions: Q3, Q6 and Q14.
+Status: Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414)
+for [#402](https://github.com/knotrel/knotrel/issues/402) and
+[#223](https://github.com/knotrel/knotrel/issues/223) part 1, milestone 1.8.0.
+The maintainer approved the direction on 2026-12-17, choosing option A for:
+- Q3: reachability stays a deployment condition;
+- Q6: `mutual` requires etcd authentication;
+- Q14: wildcard and multi-node certificates are refused. The cases were
+  tested; see ADR 0033 decision 3.
+
+Final approval is pending. Nothing is implemented. This ADR amends
+[ADR 0029](0029-migration-transport-trust-boundary.md); the pending
+amendment is noted in that file.
 
 Related: [ADR 0033](0033-node-identity-and-certificate-binding.md) (identity
 and binding), [ADR 0035](0035-per-node-etcd-authentication.md) (etcd
@@ -61,14 +67,18 @@ The TLS stack is already in `Cargo.lock`, used by `knotrel-cluster` and
    - **The source**, before reading anything, checks the client
      certificate. It must be valid for the host of the live registered
      internal URL of a node the control plane authorizes for this graph at
-     this epoch, and pass the rest of ADR 0033 decision 3. Two kinds of node
+     this epoch, and pass the rest of ADR 0033 decision 3. That rule was
+     tested with `rustls-webpki` 0.103.17. It refuses certificates for
+     several nodes, wildcards, common-name-only certificates, and another
+     node's own certificate. Two kinds of node
      are authorized:
      - the destination named in the migration record;
      - a member of the graph's replica set, for replication
        ([ADR 0038](0038-per-graph-replication-protocol.md) to ADR 0042,
        [#403](https://github.com/knotrel/knotrel/issues/403)).
 
-     A mismatch answers 403 `transfer_refused`, like a wrong token today.
+     A mismatch answers 403 `transfer_refused`, like a wrong token today,
+     and writes an audit event (ADR 0035 decision 4).
      The check runs on every request, also on kept-alive connections, so it
      never depends on a connection closing.
    - The epoch, destination and token checks of ADR 0029 decision 2 stay.
@@ -115,30 +125,6 @@ The TLS stack is already in `Cargo.lock`, used by `knotrel-cluster` and
      (point 4).
    - The order for turning it on is step 3 of ADR 0033 decision 8.
 
-## What it does not close
-
-- **A compromised node as a legitimate destination.** In 1.8.0 any node can
-  record a move request and a migration that name itself as the destination
-  (ADR 0035), and the source then serves it. Mutual TLS proves who the
-  destination is, not that an operator asked for the move.
-  [ADR 0037](0037-per-node-write-isolation.md) closes it: only the source's
-  owner records a move.
-- **Denial of service from inside the cluster.** A node can still open
-  connections to other nodes' internal listeners.
-
-## Qualification
-
-A descriptive cluster cell for 1.8.0, **migration with internal mutual
-TLS**:
-
-- copy throughput (MiB/s) of a durable graph of fixed size;
-- the cutover's write suspension, median and p99 over several moves;
-- each with `off` and with `mutual`, on the same hardware and etcd (three
-  members).
-
-There is no threshold. Correctness is still required: no unconfirmed commit
-and no lost confirmed write.
-
 ## Alternatives considered
 
 - **Keep TLS in a service mesh only.** It stays supported with `off`. It
@@ -159,45 +145,19 @@ and no lost confirmed write.
 - The TLS handshake and encryption cost of moves is measured, not gated.
 - New metrics in the implementation PR: internal TLS refusals by reason, and
   reloads with their failures.
-
-## Draft amendments, applied with the implementation
-
-**Threat model, section 11:**
-
-- New asset **A12**: internal TLS credentials, each node's internal
-  certificate and key. They let their holder act as that node on the
-  internal listener while its registration is live.
-- **B8**: "Node → node: plain HTTP, or with `mutual` TLS 1.3 with a client
-  certificate on both ends; the peer's certificate must be valid for the
-  host of its registered internal URL; conditions 2 and 3 are met by the
-  infrastructure only with `off`."
-- **T8.1** and **T8.2**: with `mutual`, mitigated in Knotrel (the peer is
-  bound to its registration, TLS 1.3); with `off`, unchanged.
-- New threat **T8.15**, a stolen internal certificate: usable only while
-  the node's registration lives, and only for that node's host. Mitigated by
-  short lifetimes and the revocation of ADR 0033 decision 6.
-- New threat **T8.17**, a compromised node as a self-chosen destination:
-  open until ADR 0037.
-- Residual risk: "The internal listener has no authentication of its own"
-  becomes "only with `off`".
-
-**Cluster deployment guide:**
-
-- **Conditions:** with `mutual`, conditions 2 and 3 are met by Knotrel, and
-  a dedicated internal CA is required.
-- **Settings:** the four new variables.
-- **New section "Node certificates":** what the certificate names, the
-  recommended lifetime, rotation by atomic rename, a CA bundle for CA
-  rotation, and the rule against wildcards.
-- **Layout:** "plain HTTP, nodes only" becomes "plain HTTP or mutual TLS".
-
-## Open questions for the maintainer
-
-| Q | Alternatives | Recommended |
-| --- | --- | --- |
-| Q3 | With `mutual`, condition 1 of ADR 0029 (reachability) stays required, or becomes a recommendation | Stays required |
-| Q6 | `mutual` without etcd authentication: startup failure, or a warning | Startup failure |
-| Q14 | Refuse peer certificates with wildcard names or names of other nodes, or only document the rule | Refuse |
-
-The reasons and the operational consequences of each alternative are in the
-PR description of [#414](https://github.com/knotrel/knotrel/pull/414).
+- **What it does not close:**
+  - **A compromised node as a legitimate destination.** Until ADR 0037, any node can
+    record a move request and a migration that name itself as the destination
+    (ADR 0035), and the source then serves it. Mutual TLS proves who the
+    destination is, not that an operator asked for the move.
+    [ADR 0037](0037-per-node-write-isolation.md) closes it: only the source's
+    owner records a move.
+  - **Denial of service from inside the cluster.** A node can still open
+    connections to other nodes' internal listeners.
+- **Planned with the implementation:**
+  - knotrel-benchmarks gets a descriptive cluster cell: migration
+    throughput and cutover write suspension with `off` and `mutual`;
+  - the threat model gets A12, B8, T8.1, T8.2 and new threats T8.15 and
+    T8.17;
+  - the deployment guide gets the four settings and a "Node certificates"
+    section.
