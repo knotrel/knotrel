@@ -1284,7 +1284,7 @@ fn default_graph() -> Resource {
 /// the tenant and authorize through [`graph_scope`].
 pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
     Some(match route {
-        Route::Health | Route::Ready => (Action::Probe, Resource::Server),
+        Route::Health | Route::Ready | Route::ClusterReady => (Action::Probe, Resource::Server),
         Route::Metrics => (Action::Metrics, Resource::Server),
         Route::Info | Route::Stats | Route::Operations | Route::Batch => {
             (Action::Read, default_graph())
@@ -1869,7 +1869,7 @@ mod tests {
                 continue;
             };
             let expected = match route {
-                Route::Health | Route::Ready => Action::Probe,
+                Route::Health | Route::Ready | Route::ClusterReady => Action::Probe,
                 Route::Metrics => Action::Metrics,
                 Route::FeederGap => Action::FeederControl,
                 _ => action,
@@ -1877,7 +1877,10 @@ mod tests {
             assert_eq!(action, expected);
             assert_eq!(
                 resource == Resource::Server,
-                matches!(route, Route::Health | Route::Ready | Route::Metrics)
+                matches!(
+                    route,
+                    Route::Health | Route::Ready | Route::ClusterReady | Route::Metrics
+                )
             );
         }
     }
