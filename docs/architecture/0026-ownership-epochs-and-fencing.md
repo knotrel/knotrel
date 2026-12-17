@@ -6,6 +6,9 @@ excluding the previous owner, and the handover invariant of decision 1.
 Issue: [#161](https://github.com/knotrel/knotrel/issues/161).
 Decision 2 amended by the maintainer on 2026-12-07
 ([amendment](#amendment-of-2026-12-07)).
+A further amendment is proposed in
+[ADR 0033](0033-node-identity-and-control-plane-authorization.md),
+pending approval ([pending amendment](#pending-amendment-adr-0033-proposed-on-2026-12-17)).
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0025](0025-etcd-control-plane.md) (control plane),
@@ -98,6 +101,25 @@ accepted certificate can therefore write any claim. The handover invariant
 still holds among nodes that run Knotrel's code; a compromised node is
 outside it. Per-node key isolation is deferred to [#333](https://github.com/knotrel/knotrel/issues/333),
 together with native mTLS ([#223](https://github.com/knotrel/knotrel/issues/223)).
+
+## Pending amendment (ADR 0033, proposed on 2026-12-17)
+
+Not approved. Applies only if [ADR 0033](0033-node-identity-and-control-plane-authorization.md)
+is accepted. The second paragraph of decision 2 would read:
+
+   With etcd's user authentication on
+   ([ADR 0025](0025-etcd-control-plane.md) decision 3, as amended by
+   ADR 0033), etcd lets only node N write its registration `nodes/N`. Any
+   node can still write any claim, catalog entry or migration record: nodes
+   create and delete only their own claims because the code does so. Every
+   message between nodes about a graph carries the epoch, and a message with
+   an older epoch is refused. With internal mutual TLS on, a message between
+   nodes comes from the node whose registered internal URL the peer's
+   certificate names.
+
+ADR 0033 decision 6 sketches how [#409](https://github.com/knotrel/knotrel/issues/409)
+can move every claim and handover under the writing node's own keys while
+keeping decisions 1, 3 and 4. #409 decides it.
 
 ## Alternatives considered
 

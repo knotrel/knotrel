@@ -5,7 +5,11 @@ maintainer chose a private network or a service mesh for migration traffic
 in v1.5.0, leaving native mTLS to
 [#223](https://github.com/knotrel/knotrel/issues/223) (Q5). The same decision
 requires the infrastructure's guarantees to be stated. Condition 4 amended
-by the maintainer on 2026-12-07 ([amendment](#amendment-of-2026-12-07)). Issue:
+by the maintainer on 2026-12-07 ([amendment](#amendment-of-2026-12-07)).
+A further amendment is proposed in
+[ADR 0033](0033-node-identity-and-control-plane-authorization.md),
+pending approval ([pending amendment](#pending-amendment-adr-0033-proposed-on-2026-12-17)).
+Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161).
 
 Related: [ADR 0017](0017-authentication-and-trust-boundary.md) (trust
@@ -69,6 +73,31 @@ node certificates, and states that any node holding such a certificate can
 write any Knotrel key. Per-node key isolation is deferred to
 [#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
 ([#223](https://github.com/knotrel/knotrel/issues/223)).
+
+## Pending amendment (ADR 0033, proposed on 2026-12-17)
+
+Not approved. Applies only if [ADR 0033](0033-node-identity-and-control-plane-authorization.md)
+is accepted. ADR 0029 is amended, not superseded, because plain HTTP stays
+the default.
+
+- **New setting `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`** (default `off`).
+  The internal listener then accepts only TLS 1.3 with a client certificate
+  verified against `KNOTREL_CLUSTER_INTERNAL_CA_FILE`, the internal
+  advertise URL must be `https://`, and each end checks that the peer's
+  certificate is valid for the host of the peer's registered internal URL:
+  the destination for the source, the source for the destination named in
+  the migration record. A mismatch answers 403 `transfer_refused` before
+  anything is read. The checks of decision 2 stay; the transfer token
+  becomes a second factor.
+- **Condition 2** (peer authentication) and **condition 3**
+  (confidentiality and integrity in transit) are met by Knotrel with
+  `mutual`, and stay infrastructure conditions with `off`.
+- **Condition 1** (reachability) stays a condition of a supported
+  deployment in both modes.
+- **Condition 4** adds, with `KNOTREL_CLUSTER_ETCD_AUTH=password`, one etcd
+  user per node with the roles of ADR 0033 decision 3. Any node can still
+  write any Knotrel key except other nodes' registrations, and read the
+  transfer tokens, until [#409](https://github.com/knotrel/knotrel/issues/409).
 
 ## Alternatives considered
 
