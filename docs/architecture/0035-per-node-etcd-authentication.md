@@ -104,25 +104,54 @@ digests are on #414.
        every node authenticates.
      - Setting `none` deletes the record.
    - **An unexpected disable is refused.**
-     - **Detection.** A `password` node, or a `transition` node that has
-       seen authentication on, calls `/v3/auth/authenticate` at startup,
-       every 30 seconds and before each token refresh. Code 9 means
-       authentication was turned off: a disabled cluster accepts every
-       token, so no ordinary request reveals it, and `/v3/auth/status` needs
-       root.
-     - **Response.** A disable is unexpected unless the operator's rollback
-       record exists (next point). The node then:
-       - stops serving, as on a lost lease;
-       - stops writing to etcd;
-       - reports not ready;
-       - logs an error and an audit event;
-       - checks again every 30 seconds.
+     - **Detection while running.** A `password` node, or a `transition`
+       node that has seen authentication on, runs an **authentication
+       probe** every 5 seconds on the lease lane, separately from its token
+       refreshes and its catalog traffic:
+       1. a count-only range read of `/knotrel/admin/etcd-auth` **without a
+          token**. With authentication on, etcd refuses it (code 3
+          `user name is empty`). An answer means that authentication is off,
+          because a disabled cluster accepts requests with no token;
+       2. on that refusal, the same read **with** the node's token, which
+          keeps the node's copy of the rollback record (next point) no
+          older than one probe.
 
-       It joins again through the normal claim path once authentication is
-       back. At startup it refuses to start.
-     - **Window.** The 30 seconds are a check interval, not a proven
-       bound. The implementation tests the time from `auth disable` to the
-       node stopping.
+       Both reads are cheap: no password hashing, unlike `/v3/auth/authenticate`.
+       A probe that gets no answer within the request timeout proves
+       nothing either way and is repeated at the next interval. Code 9 from
+       `/v3/auth/authenticate` at startup and at each token refresh is a
+       second signal.
+     - **Bound.** While etcd is reachable, a node detects a disable at most
+       **10 seconds** after etcd applies it: one probe interval (5 s) plus
+       one request timeout (5 s, ADR 0025). Clock drift adds at most the
+       drift margin of ADR 0026 decision 4. While etcd is unreachable, no
+       probe completes, but no renewal completes either, so the node stops
+       serving at its local lease deadline (ADR 0026 decision 4).
+     - **Response: fail closed.** A disable is unexpected unless the last
+       rollback record the node read while authentication was on says
+       `rollback` (next point). On an unexpected disable the node, at once
+       and without waiting for its lease deadline:
+       - stops serving every graph, as on a lost lease;
+       - stops writing to etcd, its lease keep-alives included;
+       - reports not ready on `/ready`;
+       - logs an error and writes the audit event `etcd_auth_disabled`;
+       - keeps probing every 5 seconds.
+
+       It joins again through the normal claim path once a probe is refused
+       again. With authentication off at startup, it refuses to start.
+     - **How the bound is verified,** with the implementation:
+       - **Deterministically:** a test on the in-memory control plane with a
+         controllable clock disables authentication at every phase of the
+         probe interval. It asserts that the node stops serving and reports
+         not ready no later than interval plus timeout after the disable,
+         and that it applies no write after detecting it.
+       - **Against etcd:** a test in the gated etcd suite enables
+         authentication, runs a node with `password`, then runs
+         `etcdctl auth disable` 20 times at random offsets. It measures the
+         time from etcd's answer to the node's `/ready` turning 503, and
+         fails on any value above 10 seconds plus 1 second of scheduling
+         slack. It runs on one member in CI, and on three members with a
+         leader move through `scripts/etcd-stall-check.sh`.
    - **Intended rollback.** Only root can turn authentication off, and only
      root can write the rollback record.
      1. Turn mutual TLS off on every node (ADR 0034).

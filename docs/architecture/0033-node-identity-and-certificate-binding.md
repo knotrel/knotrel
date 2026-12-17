@@ -207,6 +207,17 @@ results are on #414.
        graph, and naming itself as a move's destination or a replica.
    - **Closed only by the PKI** (point 3): certificates issued for M's host,
      and IP reuse.
+   - **Secrets N can read,** and what each grants:
+
+     | Secret | Where | Readable by | What it grants |
+     | --- | --- | --- | --- |
+     | Transfer token of a move in progress | the control plane (`tokens/<graph>`; under the destination's prefix with ADR 0037), from the start of the move until it is cleared | every node (`knotrel-read`) | together with the move's epoch and destination, pulling the graph's data from the source's internal listener. With `mutual` (ADR 0034) it is not enough on its own: the source also requires the destination's certificate. With `off` it is the only credential, so N can read the graph's data while the move lasts. It grants no write and no ownership |
+     | Other nodes' etcd tokens and passwords | in each node's memory and password file, never in etcd | only that node | nothing to N |
+     | etcd's JWT signing key | etcd members only | etcd | nothing to N |
+     | Registrations, catalog entries, claims, replica sets, operator records | the control plane | every node | no secret: URLs, owners, epochs and positions. They grant nothing by being read |
+
+     Replication (ADRs 0038 to 0042) uses no bearer token: the leader
+     checks the replica's certificate and its membership on every fetch.
    - **Residual:** watches opened before revocation (read only).
 
 8. **Order of change, and of rollback.**

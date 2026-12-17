@@ -121,19 +121,65 @@ transition.**
      the destination verifies it before it claims (ADR 0028).
    - **Commit and abort exclude each other.** Both are transitions of the
      source's record, guarded by its revision.
-6. **What a compromised node can still do:**
-   - disrupt graphs it owns or previously owned. It can rewrite its handing
-     record, which leaves the current owner's record without justification:
-     unavailability, not a second owner;
-   - lie about its own tenant counts;
-   - read every key;
-   - keep other nodes' leases alive;
-   - bind its own keys to another node's lease. That node's graceful lease
-     revocation then fails, because it lacks write on those keys, and it
-     falls back to expiry.
+6. **Trust assumptions, and what a compromised node can still do.**
+   The #409 model gate checks P1 to P5
+   ([#409](https://github.com/knotrel/knotrel/issues/409)) under these
+   assumptions:
+   - etcd, its members and its root credentials are trusted, and so are
+     the operator's PKI and the operator records under `/knotrel/admin/`;
+   - the attacker holds every credential of **one** node N: its etcd user
+     and password, its etcd client certificate, its internal certificate
+     and its data directory. N runs arbitrary code;
+   - every other node runs Knotrel's code.
 
-   It can no longer take a graph, rewrite another node's claim, make itself
-   a move's destination, or delete another owner's graph.
+   **Graphs N owns.** Here no protocol can help, because N is the only
+   writer and the only server:
+   - P3, no lost acknowledged commit, holds for honest owners only. N can:
+     - acknowledge writes it never persisted;
+     - lose, corrupt or fabricate its graphs' data, and answer reads
+       wrongly;
+     - hand over a corrupted copy in a migration, or report false
+       replication positions and in-sync sets (ADR 0038). The destination
+       checks positions and chunks against what N itself declares;
+     - set the lossy-failover consent of its own graphs (decision 8);
+     - refuse service.
+   - P1 and P2 still hold in the control plane: N cannot create a second
+     owner of its graph elsewhere, or lower its epoch. But N, as that
+     owner, decides what the graph contains.
+   - Its tenants are exposed: N can lie about its own tenant counts.
+
+   **Graphs N owned before,** or was given as destination or replica:
+   - rewriting its old handing record leaves the current owner's record
+     without justification. That is unavailability, not a second owner;
+   - N has read the data of every graph an honest owner or the operator
+     sent it as destination or replica. Isolation does not undo that
+     disclosure.
+
+   **Every other graph and node.** P4 holds, apart from the residuals
+   below:
+   - N cannot change their owner, epoch, entries, claims, moves or replica
+     sets;
+   - N cannot make itself their move destination or promotion candidate;
+   - N cannot impersonate another node on the internal listener
+     (ADR 0034).
+
+   **Residuals**, all about availability or reading, none of them a second
+   owner:
+   - N reads every key (`knotrel-read`), and keeps open watches until the
+     etcd members restart (ADR 0033 decision 6);
+   - N can keep any lease alive, which delays expiry and automatic
+     failover (ADR 0043 proposes the fix);
+   - N can bind its own keys to another node's lease. That node's graceful
+     revocation then fails, and it falls back to expiry;
+   - N can fill etcd's storage quota by writing under its own prefix,
+     because etcd has no per-user quota. etcd then refuses writes from
+     every node until the operator removes N's keys as root. The guide asks
+     for a monitored quota alarm;
+   - N can flood other nodes' internal listeners with connections.
+
+   The tokens N can read, and what each one grants, are listed in
+   [ADR 0033](0033-node-identity-and-certificate-binding.md) decision 7.
+
 7. **Cost.**
    - A new control-plane layout, so an opt-in upgrade of the cluster's etcd
      data, recorded by a layout version key (decision 9).

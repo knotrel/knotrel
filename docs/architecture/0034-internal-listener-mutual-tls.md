@@ -154,6 +154,10 @@ The TLS stack is already in `Cargo.lock`, used by `knotrel-cluster` and
     owner records a move.
   - **Denial of service from inside the cluster.** A node can still open
     connections to other nodes' internal listeners.
+- **Dependent work.** Cross-node backup discovery over the internal
+  listener (part of [#406](https://github.com/knotrel/knotrel/issues/406))
+  relies on this ADR. If internal mutual TLS slips out of 1.8.0, that part
+  of #406 slips with it.
 - **Planned with the implementation:**
   - knotrel-benchmarks gets a descriptive cluster cell: migration
     throughput and cutover write suspension with `off` and `mutual`;
