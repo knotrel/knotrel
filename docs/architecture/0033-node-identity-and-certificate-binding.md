@@ -177,6 +177,12 @@ results are on #414.
      Other nodes refuse its internal certificate as soon as no live
      registration names its host (ADR 0034).
 
+   **Keep-alives.** In all three outcomes, only a root `lease revoke` ends
+   the lease, because etcd does not authorize keep-alives. The pending
+   design of [ADR 0043](0043-leader-liveness-key-for-fencing.md) (a
+   leader-written liveness key, not approved) would make failover
+   independent of the lease.
+
    **Removal from replica sets.** For a node that is a replica, each outcome
    also needs its removal from every replica set (ADR 0038 decision 8).
 
