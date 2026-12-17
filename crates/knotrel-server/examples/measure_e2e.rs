@@ -1571,6 +1571,11 @@ struct JsonBatchSummaryRecord {
 /// Finite deadline applied to all standalone HTTP requests, covering TCP connect, request transmission, and response read.
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The server's default header read timeout: a request whose headers arrive later is
+/// closed without a response.
+const DEFAULT_SERVER_HEADER_READ_TIMEOUT: Duration =
+    knotrel_server::ServerConfig::DEFAULT_HEADER_READ_TIMEOUT;
+
 /// Sends a direct HTTP request to a server over loopback TCP using sequential Connection: close, bounded by a finite deadline.
 async fn send_http_request(
     address: SocketAddr,
@@ -1625,9 +1630,20 @@ async fn send_http_request_inner(
         .map_or_else(|_| "unknown".to_string(), |a| a.to_string());
     let ms = |d: Duration| d.as_secs_f64() * 1e3;
     let failure = |error: &dyn std::fmt::Display, stage: &str, sent: Option<Duration>| {
+        // A request that reaches the server later than its header read timeout is
+        // closed unanswered: name that cause when the timings show it.
+        let late = sent.unwrap_or(connected) >= DEFAULT_SERVER_HEADER_READ_TIMEOUT;
+        let hint = if late {
+            format!(
+                "; the request was sent later than the server's default {} s header read timeout, which closes such a connection without a response: the driver was stalled",
+                DEFAULT_SERVER_HEADER_READ_TIMEOUT.as_secs()
+            )
+        } else {
+            String::new()
+        };
         let sent = sent.map_or_else(String::new, |d| format!(", sent at {:.1} ms", ms(d)));
         format!(
-            "{error}: {method} {path} from {local} to {address} (connected at {:.1} ms{sent}, {stage} at {:.1} ms)",
+            "{error}: {method} {path} from {local} to {address} (connected at {:.1} ms{sent}, {stage} at {:.1} ms{hint})",
             ms(connected),
             ms(started.elapsed())
         )
