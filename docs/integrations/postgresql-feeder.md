@@ -168,7 +168,10 @@ unsupported schema change on knotrel_graph.nodes: column "active" has type integ
 ```
 
 The feeder confirms nothing to PostgreSQL past the last applied change, so
-Knotrel keeps an exact prefix and the slot keeps every later change. Those
+Knotrel keeps an exact prefix and the slot keeps every later change. As
+anywhere in the stream (§6.3), that prefix may end inside the transaction that
+made the change: changes it made before its first change to the changed table
+can already be applied. Those
 later changes cannot simply be resumed, though: logical decoding describes
 each change with the catalog as it was when the change was written, so
 changes made under the unsupported schema decode the same way again. The
