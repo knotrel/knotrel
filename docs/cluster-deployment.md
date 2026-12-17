@@ -244,6 +244,11 @@ them; the resource routes answer the same while the catalog cannot be read.
 Every node's default graph keeps serving. When etcd returns, each node claims
 its graphs again and serves them.
 
+**Monitoring.** With `KNOTREL_METRICS_ENABLED=true`, each node also exposes
+its requests to etcd, its claims and its lease
+([observability contract, section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
+Suggested alerts for them are in [alerting](alerting.md#cluster-mode).
+
 ## Sizing
 
 - **Nodes.** Size each node as a single 1.4 server for the graphs it may own
@@ -443,7 +448,15 @@ Nothing moves a graph on its own. While its owner is down, a graph answers
   with the lost owner's final data
   ([ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)).
 - **Restore a backup** under a new identity, as in 1.4: writes after the
-  backup are not in it. Backup directories are per node.
+  backup are not in it. Backup directories are per node, and a move does not
+  take a graph's backups along. To find them, send
+  `GET /v1/backups?scope=cluster&graph_id=<id>` to any node (new in 1.8): it
+  lists the graph's backups on every node, with the node that holds each,
+  and marks the answer `partial` when a node did not answer. Send the
+  restore to the node that holds the backup
+  ([backups in a cluster](http-api.md#backups-in-a-cluster)). A lost node's
+  backups are listed only once the node is back, or after you copy its
+  backup directory's sets to another node's backup directory.
 - **Delete** the graph from any node, with `graph-admin` on its tenant. If
   the lost node comes back, it quarantines its copy of the deleted graph.
 

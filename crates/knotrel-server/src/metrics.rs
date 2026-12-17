@@ -122,6 +122,11 @@ impl Metrics {
             telemetry.register(&mut registry);
         }
         backups.register(&mut registry);
+        if let Some(cluster) = service.cluster() {
+            cluster
+                .telemetry()
+                .register(&mut registry, cluster.downgrade());
+        }
         registry.register_collector(Box::new(HealthCollector { service, lifecycle }));
         Arc::new(Self {
             registry,

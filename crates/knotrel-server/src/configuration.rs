@@ -2452,6 +2452,7 @@ impl ClusterSettings {
             clock,
             timing: crate::cluster::LeaseTiming::standard(),
             background,
+            telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
         });
         self
     }

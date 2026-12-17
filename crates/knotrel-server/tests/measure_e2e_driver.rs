@@ -20,37 +20,69 @@ use std::{
     time::Duration,
 };
 
-fn find_example_measure_e2e() -> PathBuf {
+/// Builds both `measure_e2e` variants the tests use, once per test process, before
+/// any test runs the driver.
+///
+/// The tests run in parallel and every test that runs the driver waits here. Building
+/// the two variants one after the other, before any measurement starts, keeps compilation
+/// out of the measurement windows. Building the test-support variant on demand while
+/// other tests were measuring compiled the whole dependency graph
+/// into a second target directory concurrently with them. On the 3-core macOS runner that
+/// stalled a driver for over 5 s between `connect` and sending its request, so the
+/// server's header read timeout closed the connection unanswered and the run failed with
+/// "connection closed without HTTP response" or "Connection reset by peer".
+fn build_measure_e2e_examples() -> (PathBuf, PathBuf) {
     static BUILD_ONCE: std::sync::Once = std::sync::Once::new();
     // Locate the built measure_e2e binary relative to knotrel-server or target dir
     let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_knotrel-server"));
-    let target_dir = server_bin
-        .parent()
-        .expect("server binary directory")
-        .parent()
-        .expect("target directory");
+    let profile_dir = server_bin.parent().expect("server binary directory");
+    let target_dir = profile_dir.parent().expect("target directory");
+    let support_target_dir = target_dir.join("test-support-target");
 
     BUILD_ONCE.call_once(|| {
         let mut command = Command::new(env!("CARGO"));
         command
             .args(["build", "--example", "measure_e2e", "--target-dir"])
             .arg(target_dir);
-        if server_bin.parent().unwrap().ends_with("release") {
+        if profile_dir.ends_with("release") {
             command.arg("--release");
         }
         let status = command.status().expect("cargo build --example measure_e2e");
         assert!(status.success(), "Failed to build measure_e2e example");
+
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--example",
+                "measure_e2e",
+                "--features",
+                "test-support",
+                "--target-dir",
+            ])
+            .arg(&support_target_dir)
+            .status()
+            .expect("cargo build --example measure_e2e --features test-support");
+        assert!(
+            status.success(),
+            "Failed to build measure_e2e example with test-support"
+        );
     });
 
+    let exe = if cfg!(windows) {
+        "measure_e2e.exe"
+    } else {
+        "measure_e2e"
+    };
     let example_bin = target_dir
-        .join(server_bin.parent().unwrap().file_name().unwrap())
+        .join(profile_dir.file_name().unwrap())
         .join("examples")
-        .join(if cfg!(windows) {
-            "measure_e2e.exe"
-        } else {
-            "measure_e2e"
-        });
+        .join(exe);
+    let support_bin = support_target_dir.join("debug").join("examples").join(exe);
+    (example_bin, support_bin)
+}
 
+fn find_example_measure_e2e() -> PathBuf {
+    let (example_bin, _) = build_measure_e2e_examples();
     assert!(
         example_bin.exists(),
         "measure_e2e binary must exist at {:?}",
@@ -60,43 +92,7 @@ fn find_example_measure_e2e() -> PathBuf {
 }
 
 fn find_example_measure_e2e_with_test_support() -> PathBuf {
-    static BUILD_SUPPORT_ONCE: std::sync::Once = std::sync::Once::new();
-    let server_bin = PathBuf::from(env!("CARGO_BIN_EXE_knotrel-server"));
-    let target_dir = server_bin
-        .parent()
-        .expect("server binary directory")
-        .parent()
-        .expect("target directory");
-    let support_target_dir = target_dir.join("test-support-target");
-
-    BUILD_SUPPORT_ONCE.call_once(|| {
-        let status = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--example",
-                "measure_e2e",
-                "--features",
-                "test-support",
-                "--target-dir",
-                support_target_dir.to_str().unwrap(),
-            ])
-            .status()
-            .expect("cargo build --example measure_e2e --features test-support");
-        assert!(
-            status.success(),
-            "Failed to build measure_e2e example with test-support"
-        );
-    });
-
-    let example_bin = support_target_dir
-        .join("debug")
-        .join("examples")
-        .join(if cfg!(windows) {
-            "measure_e2e.exe"
-        } else {
-            "measure_e2e"
-        });
-
+    let (_, example_bin) = build_measure_e2e_examples();
     assert!(
         example_bin.exists(),
         "measure_e2e test-support binary must exist at {:?}",
