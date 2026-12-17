@@ -204,6 +204,35 @@ impl Gates {
         }
     }
 
+    /// Whether a graph's write cutover is stuck at `now`: its bound passed
+    /// and writes are still refused, or its outcome is unknown
+    /// (`GET /ready/cluster`). O(graphs with a gate entry): those with
+    /// writes in flight or in a cutover.
+    pub(crate) fn stuck(&self, now: Instant) -> bool {
+        self.graphs.lock().values().any(|gate| match gate.closed {
+            Some(Closed::Until(deadline)) => now >= deadline,
+            Some(Closed::Unsettled) => true,
+            None => false,
+        })
+    }
+
+    /// Starts the cutover of `graph` at `epoch` until `deadline`, or
+    /// records `status` for it, as a move would ([`Self::begin`],
+    /// [`Self::record`]).
+    #[cfg(test)]
+    pub(crate) fn set_for_test(
+        &self,
+        graph: &str,
+        epoch: Epoch,
+        status: Option<SourceStatus>,
+        deadline: Instant,
+    ) {
+        match status {
+            None => self.begin(graph, epoch, deadline).unwrap(),
+            Some(status) => self.record(graph, epoch, status, deadline),
+        }
+    }
+
     /// The number of admitted writes of `graph` still running.
     fn in_flight(&self, graph: &str) -> usize {
         self.graphs

@@ -336,6 +336,7 @@ Experimental before.
 | Route | Class | Notes |
 | --- | --- | --- |
 | `GET /health`, `GET /ready` | Stable | |
+| `GET /ready/cluster` | Experimental | New in 1.8: the [cluster readiness](http-api.md#cluster-readiness-cluster-mode-experimental) probe, in every mode (outside cluster mode it answers as `/ready`); marked `x-knotrel-stability: experimental`. New `reasons` values may be added; clients treat an unknown one as not ready |
 | `GET /v1/info`, `GET /v1/stats` | Stable | Fields `feeder_reserved_jobs` (new in 0.9.0), `inspection`, `authentication` and `persistence` (new in 1.3) of `/v1/info`, and `source_id`, `source_epoch`, `applied_delivery_sequence` and `restored_snapshot` (new in 1.3) of `/v1/stats`: Experimental. The `engine` values `ett`, `hdt` and `cluster-forest` (new in 1.1) are Stable (stable interface, experimental engine); `experimental` reports the engine qualification and may stay `true` for them |
 | `POST /v1/operations`, `POST /v1/batch` | Stable | Including the lifecycle operations |
 | `POST /v1/feeder/session`, `/heartbeat`, `/import`, `/events`, `/barrier`, `/gap` | Stable | The feeder protocol of the [integration contract](integration-contract.md) |
