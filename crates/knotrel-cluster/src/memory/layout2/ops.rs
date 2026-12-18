@@ -908,6 +908,70 @@ pub(crate) fn operator_write_with(
     })
 }
 
+/// The operator tool's cleanup of the operator record of `g` at epoch `e`
+/// (ADR 0047 decision 5). It deletes the record, naming x, only when x's
+/// record of `g` is absent or received at an epoch other than `e + 1`, and
+/// a justified record of `g` received after `e + 1` exists or the graph is
+/// tombstoned. The transaction compares every key the check read, so the
+/// condition holds when it applies. `unconditional` skips the check (a
+/// defect the gate must catch). Cost: one justification per node, O(nodes).
+#[cfg(test)]
+pub(crate) fn operator_cleanup(
+    plane: &Plane,
+    g: &GraphId,
+    e: Epoch,
+    unconditional: bool,
+) -> Result<Txn, &'static str> {
+    let reader = Reader::new(&plane.kv, &plane.ring);
+    let key = operator_record_key(&plane.ring, OperatorKind::Adoption, g, e);
+    let named = match reader.get(&key) {
+        Some(entry) => match &entry.value {
+            Value::Operator(record) => record.node.clone(),
+            _ => return Err("not an operator record"),
+        },
+        None => return Err("no operator record"),
+    };
+    if !unconditional {
+        let next = e.next().ok_or("epoch exhausted")?;
+        if reader
+            .record(&named, g)
+            .is_some_and(|(record, _)| record.received == next)
+        {
+            return Err("the named node's record is received at e + 1");
+        }
+        let later = reader
+            .justified(g)
+            .iter()
+            .any(|(_, received)| *received > next);
+        let tombstoned = matches!(reader.current(g), Current::Holder { record, .. }
+            if record.phase == Phase::Tombstone);
+        if !later && !tombstoned {
+            return Err("no justified record after e + 1");
+        }
+    }
+    Ok(Txn {
+        actor: Principal::Operator,
+        cmps: reader.compares(),
+        ops: vec![Op::Delete { key }],
+    })
+}
+
+/// The largest node count whose layout-2 transactions all fit etcd's
+/// `--max-txn-ops` limit. For n registered nodes the largest transactions
+/// have max(compares, operations) = 3n + 3 (creating a graph), 2n + 7 (a
+/// take-over) and 2n + 1 (an operator record), measured by the gate (design
+/// document section 10); creation binds from a limit of 15 up. At etcd's
+/// default of 128 that is 41 nodes. The preventive check this models
+/// (planned for W2): a node refuses to register when the node count after
+/// its registration would exceed it, and the server checks it at startup.
+#[cfg(test)]
+pub(crate) fn max_nodes_for(max_txn_ops: usize) -> usize {
+    let creation = max_txn_ops.saturating_sub(3) / 3;
+    let take_over = max_txn_ops.saturating_sub(7) / 2;
+    let operator = max_txn_ops.saturating_sub(1) / 2;
+    creation.min(take_over).min(operator)
+}
+
 /// The compares of a transaction under a deliberate mutation (tests only).
 #[cfg(test)]
 fn mutated(

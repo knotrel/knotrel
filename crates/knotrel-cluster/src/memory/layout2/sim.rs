@@ -152,6 +152,16 @@ pub(crate) enum Transition {
     Revoke,
     Alive,
     Promote,
+    /// The operator tool's operator record of an adoption or a promotion,
+    /// before its candidate's transaction.
+    OperatorRecord,
+    /// An administrative exclusion: the operator revokes a node's lease and
+    /// write role (gate document, section 9.1).
+    Exclude,
+    /// The operator restores an excluded node's write role.
+    Readmit,
+    /// The cleanup of an operator record (ADR 0047 decision 5).
+    Cleanup,
 }
 
 /// A fault (or condition) that affected one request.
@@ -170,6 +180,11 @@ pub(crate) enum FaultKind {
     /// A request of several transactions stops after the first: an
     /// operator record lands, its candidate's transaction never does.
     Interrupted,
+    /// A node acted between the operator tool's read and its write.
+    NodeInterleaved,
+    /// A second instance of the operator tool assigned the same graph from
+    /// the same read.
+    ConcurrentOperator,
 }
 
 /// Attempts and applied transactions per transition and fault.
@@ -407,6 +422,90 @@ pub(crate) enum Defect {
     /// ADR 0043 PO1 as written: a liveness write confirmed after D_alive
     /// lapsed lets the leader serve again without a read.
     AliveResumeWithoutRead,
+    /// The exclusion without part (a): the node keeps its write role.
+    ExclusionWithoutRoleRevoke,
+    /// The exclusion without part (b): the node does not stop when it
+    /// detects a revocation, only at its deadline.
+    ExclusionWithoutDetection,
+    /// The exclusion without part (c): a new assignment of the node's
+    /// graphs is allowed as soon as the revocations applied.
+    ExclusionWithoutWait,
+    /// None of the three parts: the lease revoke alone, then a new
+    /// assignment at once (the procedure before section 9.1's fix).
+    ExclusionLeaseOnly,
+    /// ADR 0047 decision 5 without its condition: the operator tool deletes
+    /// any operator record.
+    CleanupWithoutCondition,
+}
+
+/// What one operator request meets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpFault {
+    None,
+    /// Not delivered: nothing applied, and the tool knows it failed.
+    Unavailable,
+    /// Applied, but the answer is lost: the tool does not know.
+    LostAnswer,
+    /// Applied, then the tool crashes and abandons the rest of the
+    /// operation, which it starts again later from a fresh read.
+    Crash,
+    /// The operator is partitioned from etcd: not delivered.
+    Partition,
+}
+
+impl OpFault {
+    fn delivered(self) -> bool {
+        !matches!(self, Self::Unavailable | Self::Partition)
+    }
+
+    fn tag(self) -> Option<FaultKind> {
+        match self {
+            Self::None => None,
+            Self::Unavailable => Some(FaultKind::Unavailable),
+            Self::LostAnswer => Some(FaultKind::LostAnswer),
+            Self::Crash => Some(FaultKind::Crash),
+            Self::Partition => Some(FaultKind::Partition),
+        }
+    }
+}
+
+/// An administrative exclusion of a node: the combined strategy for the
+/// window between a lease revoke and the stop of service (gate document,
+/// section 9.1). The operator revokes the node's lease and its write role
+/// (a); the node stops serving as soon as it detects either (b); and the
+/// exclusion is complete, so a new assignment of its graphs is allowed,
+/// only once the node's last local authorization has expired plus the drift
+/// margin (c).
+///
+/// **The bound.** A node's local deadline is at most `send + TTL·(1 − ρ)`
+/// on its own clock, where `send` is the local send time of its last
+/// confirmed keep-alive, which precedes the revocation. A clock running at
+/// least at rate `1 − ρ` covers `TTL·(1 − ρ)` local in at most one TTL of
+/// real time. So the node stops serving at most one TTL after the
+/// revocation, and the tool waits one TTL plus the margin `ρ·TTL` after it
+/// knows the revocations applied.
+#[derive(Clone, Debug, Default)]
+struct Exclusion {
+    /// When the first revocation applied in etcd: the start of the
+    /// revocation interval (P1c).
+    applied_at: Option<u64>,
+    /// Whether the tool knows the lease revoke applied.
+    lease_done: bool,
+    /// Whether the tool knows the role revoke applied.
+    role_done: bool,
+    /// When the tool may declare the exclusion complete.
+    complete_at: Option<u64>,
+    /// The node's lease when the first revocation applied: serving under
+    /// another lease is a renewal. (A keep-alive sent before the revocation
+    /// and answered after it may still extend the deadline; the bound above
+    /// covers it.)
+    lease_at_revoke: Option<LeaseId>,
+    /// When the node detected a revocation and stopped serving.
+    detected: Option<u64>,
+    /// The last time it was seen serving after the revocation applied.
+    last_served: Option<u64>,
+    /// Recorded in the outcome already.
+    closed: bool,
 }
 
 /// How a leaked key is handled (key-compromise class).
@@ -444,6 +543,24 @@ fn revoke_with_anchors(
     kid: &Kid,
     confirmed: Option<&[Receipt]>,
 ) -> Vec<GraphId> {
+    revoke_with_anchors_under(plane, graphs, node, kid, confirmed, &[]).0
+}
+
+/// [`revoke_with_anchors`], each operator request meeting the fault of the
+/// same index in `faults` (none past its end). The procedure stops at the
+/// first request the tool does not know applied: an anchor or the key state
+/// may have applied, and the tool starts again later from a fresh read
+/// (anchors naming the same holder are rewritten idempotently, ADR 0047
+/// decision 2). Returns the anchored graphs, each request's fault and
+/// whether it applied, and whether the key is known revoked.
+fn revoke_with_anchors_under(
+    plane: &mut Plane,
+    graphs: &[GraphId],
+    node: &ClusterNodeId,
+    kid: &Kid,
+    confirmed: Option<&[Receipt]>,
+    faults: &[OpFault],
+) -> (Vec<GraphId>, Vec<(OpFault, bool)>, bool) {
     let confirmed = confirmed.map(<[Receipt]>::to_vec);
     let mut txns = Vec::new();
     for g in graphs {
@@ -468,26 +585,38 @@ fn revoke_with_anchors(
         }
     }
     let mut anchored = Vec::new();
+    let mut requests = Vec::new();
+    let mut faults = faults.iter().copied();
     for (g, txn) in txns {
+        let fault = faults.next().unwrap_or(OpFault::None);
         // The same operator rule as adoptions and promotions
         // (ADR 0047 decision 4).
-        if plane.kv.apply(&txn).is_ok() {
+        let applied = fault.delivered() && plane.kv.apply(&txn).is_ok();
+        requests.push((fault, applied));
+        if applied {
             anchored.push(g);
         }
+        if fault != OpFault::None {
+            return (anchored, requests, false);
+        }
     }
-    plane
-        .kv
-        .apply(&Txn {
-            actor: Principal::Operator,
-            cmps: Vec::new(),
-            ops: vec![Op::Put {
-                key: signing_key_key(node, kid),
-                value: Value::Key(KeyState::Revoked),
-                lease: None,
-            }],
-        })
-        .expect("the operator writes admin/");
-    anchored
+    let fault = faults.next().unwrap_or(OpFault::None);
+    if fault.delivered() {
+        plane
+            .kv
+            .apply(&Txn {
+                actor: Principal::Operator,
+                cmps: Vec::new(),
+                ops: vec![Op::Put {
+                    key: signing_key_key(node, kid),
+                    value: Value::Key(KeyState::Revoked),
+                    lease: None,
+                }],
+            })
+            .expect("the operator writes admin/");
+    }
+    requests.push((fault, fault.delivered()));
+    (anchored, requests, fault == OpFault::None)
 }
 
 /// The outcome of one run.
@@ -520,6 +649,25 @@ pub(crate) struct Outcome {
     pub(crate) unconfirmed_confirmed: u64,
     pub(crate) unconfirmed_stopped: u64,
     pub(crate) unheld_adopted: u64,
+    /// Graphs of stopped holders that a handover committed before the stop
+    /// moved to a successor, which keeps them at revocation.
+    pub(crate) unheld_moved_on: u64,
+    /// P1a: checks that found a serving node, and acknowledged writes, each
+    /// checked against every other node's service.
+    pub(crate) p1a_checks: u64,
+    pub(crate) p1a_acks: u64,
+    /// P1b: checks inside a revocation interval (a server without its
+    /// claim), and checks of a victim of a leaked key before revocation.
+    pub(crate) p1b_leak_residual: u64,
+    /// P1c: revocation intervals, those ended by the node's detection, those
+    /// in which it served until its deadline, and how long it served after
+    /// the revocation applied (ms), per interval in which it served.
+    pub(crate) p1c_intervals: u64,
+    pub(crate) p1c_detected: u64,
+    pub(crate) p1c_by_deadline: u64,
+    pub(crate) p1c_served_after: Vec<u64>,
+    /// Promotions refused because the leader's exclusion was not complete.
+    pub(crate) promotions_refused_by_exclusion: u64,
     pub(crate) coverage: Coverage,
 }
 
@@ -575,6 +723,18 @@ struct World {
     /// Graphs with no serving holder after the revocation, until an
     /// explicit adoption; with the highest epoch any node served at.
     unheld: BTreeMap<GraphId, Epoch>,
+    /// Administrative exclusions, open or recorded (section 9.1).
+    exclusions: BTreeMap<ClusterNodeId, Exclusion>,
+    /// P1a: the highest epoch at which an honest node served each graph,
+    /// and that node.
+    served_max: BTreeMap<GraphId, (Epoch, ClusterNodeId)>,
+    /// The operator cannot reach etcd before this time.
+    operator_partitioned_until: u64,
+    /// Whether operator requests meet faults (off in scripted tests).
+    operator_faults: bool,
+    /// Key revocations the operator started and must finish: node, key,
+    /// and whether it anchors.
+    pending_revocations: Vec<(ClusterNodeId, Kid, bool)>,
     /// Graphs the compromised node took with the leaked key (residual of
     /// the leak until revocation; see `steal_with_leak`).
     stolen_graphs: BTreeSet<GraphId>,
@@ -624,7 +784,13 @@ impl World {
             plane.provision(x);
             let drift_ppm = match (class, defect) {
                 (_, Some(Defect::DriftPastRho)) => -3 * RHO_PPM as i64,
-                (Class::NodeFaults | Class::LivenessPromotion, _) => {
+                (
+                    Class::NodeFaults
+                    | Class::LivenessPromotion
+                    | Class::Lifecycle
+                    | Class::KeyLifecycle,
+                    _,
+                ) => {
                     // Anywhere in [−ρ, +ρ], edges included.
                     match rng.below(4) {
                         0 => -(RHO_PPM as i64),
@@ -688,6 +854,11 @@ impl World {
             stopped: BTreeSet::new(),
             to_unhold: BTreeSet::new(),
             unheld: BTreeMap::new(),
+            exclusions: BTreeMap::new(),
+            served_max: BTreeMap::new(),
+            operator_partitioned_until: 0,
+            operator_faults: true,
+            pending_revocations: Vec::new(),
             stolen_graphs: BTreeSet::new(),
             to_retire: Vec::new(),
             observations: Vec::new(),
@@ -1034,15 +1205,29 @@ impl World {
         match (class, roll) {
             (_, 0..=2) => node.faults.push(FaultKind::Unavailable),
             (_, 3..=4) => node.faults.push(FaultKind::LostAnswer),
-            (Class::NodeFaults | Class::Adoption | Class::LivenessPromotion, 5) => {
+            (
+                Class::NodeFaults
+                | Class::Adoption
+                | Class::LivenessPromotion
+                | Class::Lifecycle
+                | Class::KeyLifecycle,
+                5,
+            ) => {
                 node.partitioned_until = now + span;
                 node.events += 1;
             }
-            (Class::NodeFaults | Class::LivenessPromotion, 6) => {
+            (
+                Class::NodeFaults
+                | Class::LivenessPromotion
+                | Class::Adoption
+                | Class::Lifecycle
+                | Class::KeyLifecycle,
+                6,
+            ) => {
                 node.paused_until = now + span;
                 node.events += 1;
             }
-            (Class::NodeFaults | Class::Adoption | Class::KeyLifecycle, 7) => {
+            (Class::NodeFaults | Class::Adoption | Class::KeyLifecycle | Class::Lifecycle, 7) => {
                 if node.up {
                     // Crash: volatile state lost, durable logs kept.
                     node.up = false;
@@ -1057,7 +1242,11 @@ impl World {
             }
             (_, 8) if !node.up && restore => node.up = true,
             (
-                Class::NodeFaults | Class::Adoption | Class::Lifecycle | Class::LivenessPromotion,
+                Class::NodeFaults
+                | Class::Adoption
+                | Class::Lifecycle
+                | Class::LivenessPromotion
+                | Class::KeyLifecycle,
                 9,
             ) => {
                 node.faults.push(FaultKind::Interrupted);
@@ -1072,6 +1261,32 @@ impl World {
         let now = self.now;
         if !self.node(x).active(now) {
             return;
+        }
+        // Part (b) of the exclusion: a node that reaches etcd and finds its
+        // lease revoked (its keep-alive fails) or its writes refused (its
+        // write role revoked) stops serving at once. A partitioned or
+        // paused node cannot detect it, and serves until its deadline.
+        if self.exclusion_detection() && self.node(x).reachable(now) {
+            let lease_gone = self
+                .node(x)
+                .lease
+                .is_some_and(|lease| !self.plane.kv.lease_alive(lease));
+            let refused = self.role_revoked.contains(x) && !self.healing;
+            let local = self.node(x).local(now);
+            if (lease_gone || refused) && local < self.node(x).deadline {
+                let node = self.node_mut(x);
+                node.deadline = 0;
+                node.alive_deadline = 0;
+                for belief in node.beliefs.values_mut() {
+                    belief.claimed = false;
+                }
+                if let Some(exclusion) = self.exclusions.get_mut(x)
+                    && exclusion.applied_at.is_some()
+                    && exclusion.detected.is_none()
+                {
+                    exclusion.detected = Some(now);
+                }
+            }
         }
         if self.role_revoked.contains(x) && !self.healing {
             // Its write role is gone: only liveness attempts, which fail.
@@ -1141,6 +1356,19 @@ impl World {
                 self.load_received(x, &g);
                 let write = self.next_write;
                 self.next_write += 1;
+                // P1a: no write is acknowledged once another node served
+                // the graph at this epoch or a higher one.
+                let epoch = self.serving(x, &g).expect("serving");
+                self.outcome.p1a_acks += 1;
+                if self.honest_custody(&g)
+                    && let Some((later, y)) = self.served_max.get(&g).cloned()
+                    && y != *x
+                    && later >= epoch
+                {
+                    self.fail(format!(
+                        "P1a: {x} acknowledged write {write} for {g} at {epoch} after {y} served it at {later}"
+                    ));
+                }
                 self.node_mut(x)
                     .data
                     .entry(g.clone())
@@ -1597,7 +1825,10 @@ impl World {
                 if !self.node(&src).reachable(now) || !self.node(x).reachable(now) {
                     return;
                 }
-                let data = self.node(&src).data.get(g).cloned().unwrap_or_default();
+                // The source's durable state: its received copy if it has
+                // not loaded it yet (it took the graph over, lost the
+                // answer, and has acknowledged nothing since).
+                let data = self.durable(&src, g);
                 let data = match shown.record.value.state {
                     MigrationState::Cutover { position } => {
                         data[..usize::try_from(position.0).unwrap_or(0).min(data.len())].to_vec()
@@ -1616,7 +1847,7 @@ impl World {
                     .entry(g.clone())
                     .or_default()
                     .frozen = true;
-                let position = CutoverPosition(self.node(x).data.get(g).map_or(0, Vec::len) as u64);
+                let position = CutoverPosition(self.durable(x, g).len() as u64);
                 let expected = shown.record.revision;
                 self.send(
                     x,
@@ -1802,19 +2033,347 @@ impl World {
     // ----- The operator -------------------------------------------------------------
 
     fn operator_step(&mut self) {
+        let operates = matches!(
+            self.class,
+            Class::Adoption
+                | Class::NodeFaults
+                | Class::KeyLifecycle
+                | Class::LivenessPromotion
+                | Class::KeyCompromise
+        );
+        if !operates {
+            return;
+        }
+        // The operator may lose its connection to etcd for a while.
+        if !self.healing && self.now >= self.operator_partitioned_until && self.rng.chance(4) {
+            self.operator_partitioned_until = self.now + self.rng.below(2 * TTL_MS);
+        }
+        // Unfinished operations first: the tool retries from a fresh read.
+        let unfinished = self
+            .exclusions
+            .iter()
+            .find(|(_, e)| e.complete_at.is_none())
+            .map(|(x, _)| x.clone());
+        if let Some(y) = unfinished {
+            self.exclude(&y);
+            return;
+        }
+        if let Some((y, kid, anchors)) = self.pending_revocations.first().cloned() {
+            if self.revoke_key(&y, &kid, anchors, None) {
+                self.pending_revocations.remove(0);
+            }
+            return;
+        }
         match self.class {
-            Class::Adoption | Class::NodeFaults => self.adopt_lost(),
+            Class::Adoption | Class::NodeFaults | Class::LivenessPromotion => {
+                let readmit = self
+                    .exclusions
+                    .iter()
+                    .find(|(x, e)| {
+                        !self.stopped.contains(*x) && e.complete_at.is_some_and(|c| self.now >= c)
+                    })
+                    .map(|(x, _)| x.clone());
+                // Readmission when due; otherwise cleanup 10 %, and, in the
+                // adoption classes, an exclusion 15 % and adoption the rest;
+                // in the liveness class, the promotion step the rest.
+                let roll = self.rng.below(100);
+                match readmit {
+                    Some(y) if roll < 20 => self.readmit(&y),
+                    _ if roll >= 90 => self.cleanup(),
+                    _ if self.class == Class::LivenessPromotion => self.promotion_step(),
+                    _ if roll >= 75 => self.exclusion_step(),
+                    _ => self.adopt_lost(),
+                }
+            }
             Class::KeyLifecycle => {
-                if self.rng.chance(50) {
+                let roll = self.rng.below(100);
+                if roll < 10 {
+                    self.cleanup();
+                } else if roll < 55 {
                     self.rotate();
                 } else {
                     self.revoke();
                 }
             }
-            Class::LivenessPromotion => self.promotion_step(),
             Class::KeyCompromise if !self.unheld.is_empty() => self.adopt_lost(),
             _ => {}
         }
+    }
+
+    // ----- Operator requests and exclusions (section 9.1) ---------------------------
+
+    /// The fault the operator's next request meets.
+    fn operator_fault(&mut self) -> OpFault {
+        if self.healing || !self.operator_faults {
+            return OpFault::None;
+        }
+        if self.now < self.operator_partitioned_until {
+            return OpFault::Partition;
+        }
+        match self.rng.below(100) {
+            0..=5 => OpFault::Unavailable,
+            6..=11 => OpFault::LostAnswer,
+            12..=14 => OpFault::Crash,
+            _ => OpFault::None,
+        }
+    }
+
+    /// Sends one operator request under `fault`. Returns whether it applied,
+    /// and whether the tool knows it did (its answer arrived).
+    fn operator_request(
+        &mut self,
+        transition: Transition,
+        fault: OpFault,
+        tags: &BTreeSet<FaultKind>,
+        apply: impl FnOnce(&mut Self) -> bool,
+    ) -> (bool, bool) {
+        let applied = fault.delivered() && apply(self);
+        let mut tags = tags.clone();
+        tags.extend(fault.tag());
+        self.outcome.coverage.record(transition, &tags, applied);
+        if self.trace {
+            eprintln!(
+                "[{} t={}] operator {transition:?} fault={fault:?} applied={applied}",
+                self.step, self.now
+            );
+        }
+        (applied, applied && fault == OpFault::None)
+    }
+
+    fn exclusion_role(&self) -> bool {
+        !matches!(
+            self.defect,
+            Some(Defect::ExclusionWithoutRoleRevoke | Defect::ExclusionLeaseOnly)
+        )
+    }
+
+    fn exclusion_detection(&self) -> bool {
+        !matches!(
+            self.defect,
+            Some(Defect::ExclusionWithoutDetection | Defect::ExclusionLeaseOnly)
+        )
+    }
+
+    fn exclusion_wait(&self) -> bool {
+        !matches!(
+            self.defect,
+            Some(Defect::ExclusionWithoutWait | Defect::ExclusionLeaseOnly)
+        )
+    }
+
+    /// Whether the operator may assign `y`'s graphs to another node: `y`'s
+    /// exclusion is complete (part (c)).
+    fn exclusion_complete(&self, y: &ClusterNodeId) -> bool {
+        self.exclusions
+            .get(y)
+            .and_then(|e| e.complete_at)
+            .is_some_and(|c| self.now >= c)
+    }
+
+    /// Whether `y` is excluded and its exclusion is not complete.
+    fn exclusion_open(&self, y: &ClusterNodeId) -> bool {
+        self.exclusions.contains_key(y) && !self.exclusion_complete(y)
+    }
+
+    /// The operator excludes a node that holds a graph, when no exclusion
+    /// is open.
+    fn exclusion_step(&mut self) {
+        if !self.exclusions.is_empty() {
+            self.adopt_lost();
+            return;
+        }
+        let reader = self.reader();
+        let holders: Vec<ClusterNodeId> = self
+            .graphs()
+            .iter()
+            .filter(|g| !self.attacker_custody.contains(*g))
+            .filter_map(|g| match reader.current(g) {
+                Current::Holder { node, record, .. }
+                    if record.phase == Phase::Holding && self.honest.contains(&node) =>
+                {
+                    Some(node)
+                }
+                _ => None,
+            })
+            .collect();
+        drop(reader);
+        if holders.is_empty() {
+            self.adopt_lost();
+            return;
+        }
+        let y = self.rng.pick(&holders).clone();
+        self.exclude(&y);
+    }
+
+    /// The operator excludes `y`: it revokes the lease of `y`'s registration
+    /// and `y`'s write role (part (a)), each an operator request that may
+    /// fail, and retries what it does not know applied. Once it knows both
+    /// applied, it declares the exclusion complete after one TTL plus the
+    /// drift margin (part (c); see [`Exclusion`]).
+    fn exclude(&mut self, y: &ClusterNodeId) {
+        let mut exclusion = self.exclusions.remove(y).unwrap_or_default();
+        if exclusion.complete_at.is_some() {
+            self.exclusions.insert(y.clone(), exclusion);
+            return;
+        }
+        let none = BTreeSet::new();
+        // The write role first: once it is gone, the node cannot register
+        // or claim again under a new lease, even if the lease revoke fails
+        // and is retried.
+        if !self.exclusion_role() {
+            exclusion.role_done = true;
+        } else if !exclusion.role_done {
+            let fault = self.operator_fault();
+            let (applied, answered) =
+                self.operator_request(Transition::Exclude, fault, &none, |w| {
+                    w.plane.kv.set_write_role(y, false);
+                    true
+                });
+            if applied {
+                self.started_revocation(&mut exclusion, y);
+                self.role_revoked.insert(y.clone());
+            }
+            exclusion.role_done = answered;
+        }
+        // Then the lease, only once the role revoke is known to have
+        // applied (or is skipped).
+        if exclusion.role_done && !exclusion.lease_done {
+            let lease = self
+                .reader()
+                .node(y)
+                .map(|r| r.value.lease)
+                .or(self.node(y).lease);
+            let fault = self.operator_fault();
+            let (applied, answered) =
+                self.operator_request(Transition::Exclude, fault, &none, |w| {
+                    if let Some(lease) = lease {
+                        w.plane.kv.end_lease(lease);
+                    }
+                    true
+                });
+            if applied {
+                self.started_revocation(&mut exclusion, y);
+                self.lease_revoked_only.insert(y.clone());
+            }
+            exclusion.lease_done = answered;
+        }
+        if exclusion.lease_done && exclusion.role_done {
+            let wait = if self.exclusion_wait() {
+                stretch(TTL_MS)
+            } else {
+                0
+            };
+            exclusion.complete_at = Some(self.now + wait);
+        }
+        if self.trace {
+            eprintln!(
+                "[{} t={}] operator excludes {y}: {exclusion:?}",
+                self.step, self.now
+            );
+        }
+        self.exclusions.insert(y.clone(), exclusion);
+        self.after_operator(Transition::Exclude, None);
+    }
+
+    fn started_revocation(&self, exclusion: &mut Exclusion, y: &ClusterNodeId) {
+        if exclusion.applied_at.is_none() {
+            exclusion.applied_at = Some(self.now);
+            exclusion.lease_at_revoke = self.node(y).lease;
+        }
+    }
+
+    /// The operator restores an excluded node's write role; the node joins
+    /// again with a new lease.
+    fn readmit(&mut self, y: &ClusterNodeId) {
+        let fault = self.operator_fault();
+        let (_, answered) =
+            self.operator_request(Transition::Readmit, fault, &BTreeSet::new(), |w| {
+                w.plane.kv.set_write_role(y, true);
+                true
+            });
+        if !answered {
+            return;
+        }
+        self.role_revoked.remove(y);
+        self.close_exclusion(y);
+        self.exclusions.remove(y);
+        self.after_operator(Transition::Readmit, None);
+    }
+
+    /// Records `y`'s revocation interval in the outcome, once.
+    fn close_exclusion(&mut self, y: &ClusterNodeId) {
+        let Some(exclusion) = self.exclusions.get_mut(y) else {
+            return;
+        };
+        let Some(at) = exclusion.applied_at else {
+            return;
+        };
+        if exclusion.closed {
+            return;
+        }
+        exclusion.closed = true;
+        let (detected, served) = (exclusion.detected, exclusion.last_served);
+        self.outcome.p1c_intervals += 1;
+        if detected.is_some() {
+            self.outcome.p1c_detected += 1;
+        } else if served.is_some() {
+            self.outcome.p1c_by_deadline += 1;
+        }
+        if let Some(served) = served {
+            self.outcome.p1c_served_after.push(served - at);
+        }
+    }
+
+    /// Closes the revocation intervals whose bound has passed.
+    fn close_ended_exclusions(&mut self) {
+        let ended: Vec<ClusterNodeId> = self
+            .exclusions
+            .iter()
+            .filter(|(_, e)| {
+                !e.closed
+                    && e.applied_at
+                        .is_some_and(|at| self.now > at + stretch(TTL_MS))
+            })
+            .map(|(x, _)| x.clone())
+            .collect();
+        for x in ended {
+            self.close_exclusion(&x);
+        }
+    }
+
+    /// The operator tool cleans up one stored operator record
+    /// (ADR 0047 decision 5), under its condition.
+    fn cleanup(&mut self) {
+        let records: Vec<(GraphId, Epoch)> = self
+            .plane
+            .kv
+            .range("admin/operator/")
+            .filter_map(|(key, _)| {
+                let rest = key.strip_prefix("admin/operator/")?;
+                let (g, e) = rest.rsplit_once('/')?;
+                Some((gid(g), Epoch::new(e.parse().ok()?)))
+            })
+            .collect();
+        if records.is_empty() {
+            return;
+        }
+        let (g, e) = self.rng.pick(&records).clone();
+        let unconditional = self.defect == Some(Defect::CleanupWithoutCondition);
+        let Ok(txn) = ops::operator_cleanup(&self.plane, &g, e, unconditional) else {
+            return;
+        };
+        let fault = self.operator_fault();
+        let (applied, _) =
+            self.operator_request(Transition::Cleanup, fault, &BTreeSet::new(), |w| {
+                w.plane.kv.apply(&txn).is_ok()
+            });
+        if applied && self.trace {
+            eprintln!(
+                "[{} t={}] operator cleans up ({g}, {e})",
+                self.step, self.now
+            );
+        }
+        self.after_operator(Transition::Cleanup, None);
     }
 
     /// Adopts a graph whose logical owner is down and holds no claim.
@@ -1832,8 +2391,10 @@ impl World {
                 continue;
             }
             let lost = entry.value.owner.clone();
-            // A stopped holder counts as lost (ADR 0047 decision 6).
-            if self.node(&lost).up && !self.stopped.contains(&lost) {
+            // A node whose exclusion is complete counts as lost: a holder
+            // the operator stopped (ADR 0047 decision 6), or excluded
+            // (section 9.1).
+            if self.node(&lost).up && !self.exclusion_complete(&lost) {
                 continue;
             }
             let Current::Holder { node: h, .. } = current else {
@@ -1843,7 +2404,13 @@ impl World {
             let candidates: Vec<ClusterNodeId> = self
                 .honest
                 .iter()
-                .filter(|y| **y != lost && self.node(y).up && self.node(y).lease.is_some())
+                .filter(|y| {
+                    **y != lost
+                        && self.node(y).up
+                        && self.node(y).lease.is_some()
+                        && !self.exclusions.contains_key(*y)
+                        && !self.role_revoked.contains(*y)
+                })
                 .cloned()
                 .collect();
             if candidates.is_empty() {
@@ -1874,10 +2441,73 @@ impl World {
             }
             let interrupted = queued || self.rng.chance(10);
             let mut tags = BTreeSet::new();
+            // Operator vs operator: a second instance of the tool read the
+            // same state and assigns g to another candidate, before or
+            // after this one. ADR 0047 decision 2: one of them fails.
+            let rival = if self.operator_faults && !self.healing && self.rng.chance(10) {
+                candidates.iter().find(|y| **y != x).cloned().and_then(|y| {
+                    let lease = self.node(&y).lease?;
+                    let request = ClaimRequest {
+                        graph: g.clone(),
+                        node: y.clone(),
+                        lease,
+                        expected_epoch: entry.value.epoch,
+                    };
+                    let previous = lost.clone();
+                    ops::prepare(&self.plane, &y, true, &scope, |view| {
+                        rules::claim(view, request, Some(&previous))
+                    })
+                    .ok()
+                })
+            } else {
+                None
+            };
+            let rival_first = rival.is_some() && self.rng.chance(50);
+            let mut rival_applied = false;
+            if let Some(rival) = &rival {
+                tags.insert(FaultKind::ConcurrentOperator);
+                if rival_first {
+                    rival_applied = self.plane.kv.apply(&rival.txns[0]).is_ok();
+                    self.after_operator(Transition::OperatorRecord, None);
+                }
+            }
+            // Operator vs node: a node acts between the tool's read and its
+            // write.
+            if self.operator_faults && !self.healing && self.rng.chance(10) {
+                tags.insert(FaultKind::NodeInterleaved);
+                let y = self.rng.pick(&self.honest).clone();
+                self.honest_step(&y);
+                self.check_event(Some((Transition::Claim, &y)));
+            }
+            let fault = self.operator_fault();
+            let operator_txn = prepared.txns[0].clone();
+            let (applied, answered) =
+                self.operator_request(Transition::OperatorRecord, fault, &tags, |w| {
+                    w.plane.kv.apply(&operator_txn).is_ok()
+                });
+            if let Some(rival) = rival.as_ref().filter(|_| !rival_first)
+                && applied
+            {
+                rival_applied = self.plane.kv.apply(&rival.txns[0]).is_ok();
+            }
+            if applied && rival_applied {
+                self.fail(format!(
+                    "P4: two operator tool instances both wrote an operator record for {g} from one read"
+                ));
+            }
+            self.after_operator(Transition::OperatorRecord, None);
+            if !answered {
+                // The tool does not know its record applied, so its candidate
+                // is never told; a retry replaces the record (decision 2).
+                self.outcome
+                    .coverage
+                    .record(Transition::Adopt, &tags, false);
+                continue;
+            }
+            let candidate_txns = &prepared.txns[1..];
             let mut ok = true;
-            if interrupted && prepared.txns.len() > 1 {
+            if interrupted && !candidate_txns.is_empty() {
                 tags.insert(FaultKind::Interrupted);
-                let _ = self.plane.kv.apply(&prepared.txns[0]);
                 ok = false;
                 if self.rng.chance(50) {
                     tags.insert(FaultKind::Crash);
@@ -1890,7 +2520,7 @@ impl World {
                     node.faults.clear();
                 }
             } else {
-                for txn in &prepared.txns {
+                for txn in candidate_txns {
                     ok &= self.plane.kv.apply(txn).is_ok();
                 }
             }
@@ -1915,7 +2545,15 @@ impl World {
                     );
                 }
                 let data = self.durable(from, &g);
-                let epoch = self.reader().claim(&g).map(|c| c.value.epoch);
+                // As for any claim's answer: the candidate serves only under
+                // the lease it claimed with (it may have taken a new one
+                // while the operator worked).
+                let epoch = self
+                    .reader()
+                    .claim(&g)
+                    .filter(|c| c.value.owner == x && c.value.lease == lease)
+                    .map(|c| c.value.epoch)
+                    .filter(|_| self.node(&x).lease == Some(lease));
                 let node = self.node_mut(&x);
                 node.data.insert(g.clone(), data);
                 if let Some(epoch) = epoch {
@@ -1940,17 +2578,26 @@ impl World {
             if in_flight && self.defect != Some(Defect::RetireInFlight) {
                 return;
             }
-            self.to_retire
-                .remove(usize::try_from(index).expect("small"));
-            self.set_key_state(&node, &kid, KeyState::Retired);
-            self.outcome
-                .coverage
-                .record(Transition::Rotate, &BTreeSet::new(), true);
+            // Retired only once the tool knows it applied; otherwise it
+            // retires again later (idempotent).
+            if self.set_key_state(&node, &kid, KeyState::Retired, Transition::Rotate) {
+                self.to_retire
+                    .remove(usize::try_from(index).expect("small"));
+            }
             self.after_operator(Transition::Rotate, None);
             return;
         }
         let y = self.rng.pick(&self.honest).clone();
-        if let Some(old) = self.plane.new_key(&y) {
+        let fault = self.operator_fault();
+        let mut old = None;
+        let (_, answered) =
+            self.operator_request(Transition::Rotate, fault, &BTreeSet::new(), |w| {
+                old = w.plane.new_key(&y);
+                true
+            });
+        // A new key whose answer was lost leaves the old key active: the
+        // tool does not know to retire it, which is safe.
+        if answered && let Some(old) = old {
             self.to_retire.push((y, old.kid));
         }
         self.after_operator(Transition::Rotate, None);
@@ -1965,7 +2612,15 @@ impl World {
         })
     }
 
-    fn set_key_state(&mut self, node: &ClusterNodeId, kid: &Kid, state: KeyState) {
+    /// Writes a key state as an operator request. Returns whether the tool
+    /// knows it applied.
+    fn set_key_state(
+        &mut self,
+        node: &ClusterNodeId,
+        kid: &Kid,
+        state: KeyState,
+        transition: Transition,
+    ) -> bool {
         let txn = Txn {
             actor: Principal::Operator,
             cmps: Vec::new(),
@@ -1975,10 +2630,12 @@ impl World {
                 lease: None,
             }],
         };
-        self.plane
-            .kv
-            .apply(&txn)
-            .expect("the operator writes admin/");
+        let fault = self.operator_fault();
+        let (_, answered) = self.operator_request(transition, fault, &BTreeSet::new(), |w| {
+            w.plane.kv.apply(&txn).expect("the operator writes admin/");
+            true
+        });
+        answered
     }
 
     /// Revocation (ADR 0045 decision 3): anchors, then the revoked state.
@@ -1987,12 +2644,11 @@ impl World {
         let Some(old) = self.plane.new_key(&y) else {
             return;
         };
-        self.revoke_key(
-            &y,
-            &old.kid,
-            self.defect != Some(Defect::RevokeWithoutAnchors),
-            None,
-        );
+        let anchors = self.defect != Some(Defect::RevokeWithoutAnchors);
+        if !self.revoke_key(&y, &old.kid, anchors, None) {
+            // The tool finishes the revocation at its next steps.
+            self.pending_revocations.push((y, old.kid, anchors));
+        }
     }
 
     /// Anchors, then marks the key revoked (ADR 0047 decision 6). For each
@@ -2009,17 +2665,24 @@ impl World {
         kid: &Kid,
         anchors: bool,
         confirmed: Option<&[Receipt]>,
-    ) {
-        if anchors {
+    ) -> bool {
+        let done = if anchors {
             let graphs = self.graphs();
-            revoke_with_anchors(&mut self.plane, &graphs, node, kid, confirmed);
+            let faults: Vec<OpFault> = (0..=graphs.len()).map(|_| self.operator_fault()).collect();
+            let (_, requests, done) =
+                revoke_with_anchors_under(&mut self.plane, &graphs, node, kid, confirmed, &faults);
+            for (fault, applied) in requests {
+                let tags: BTreeSet<FaultKind> = fault.tag().into_iter().collect();
+                self.outcome
+                    .coverage
+                    .record(Transition::Revoke, &tags, applied);
+            }
+            done
         } else {
-            self.set_key_state(node, kid, KeyState::Revoked);
-        }
-        self.outcome
-            .coverage
-            .record(Transition::Revoke, &BTreeSet::new(), true);
+            self.set_key_state(node, kid, KeyState::Revoked, Transition::Revoke)
+        };
         self.after_operator(Transition::Revoke, None);
+        done
     }
 
     /// One step of the revocation of the leaked key. Returns whether the
@@ -2050,36 +2713,68 @@ impl World {
         }
         let confirmed = self.leak_confirmed.clone().expect("set");
         let Some(log) = confirmed else {
-            self.leak_revoked = true;
-            self.revoke_key(&victim, &kid, true, None);
-            return true;
+            let done = self.revoke_key(&victim, &kid, true, None);
+            self.leak_revoked = done;
+            return done;
         };
         if self.resolve_unconfirmed {
             self.resolve_unconfirmed_graphs(&kid, &log);
-            let graphs = self.graphs();
-            let still_serving = self
-                .stopped
-                .iter()
-                .any(|x| graphs.iter().any(|g| self.serving(x, g).is_some()));
-            if still_serving {
+            // The tool finishes each stop, then waits until every stopped
+            // holder's exclusion is complete (section 9.1, part (c)).
+            for x in self.stopped.clone() {
+                if self
+                    .exclusions
+                    .get(&x)
+                    .is_none_or(|e| e.complete_at.is_none())
+                {
+                    self.exclude(&x);
+                }
+            }
+            if !self.stopped.iter().all(|x| self.exclusion_complete(x)) {
                 return false;
             }
         }
         let mut anchors = log;
         anchors.extend(self.operator_confirmed.iter().cloned());
+        // A stopped holder's graph is unheld unless it moved on before the
+        // stop took effect: a handover the holder committed before its write
+        // role was revoked gives the graph a successor whose record another
+        // (unrevoked) key justifies. The revocation then leaves the current
+        // record as it is, held by a node that was not stopped.
         for g in std::mem::take(&mut self.to_unhold) {
+            let before = self.reader().current(&g);
+            let after = Reader::new(&self.plane.kv, &self.plane.ring)
+                .revoking(kid.clone(), Some(anchors.clone()))
+                .current(&g);
+            let kept = match (&before, &after) {
+                (
+                    Current::Holder {
+                        node, mod_rev: m, ..
+                    },
+                    Current::Holder {
+                        node: same,
+                        mod_rev: n,
+                        ..
+                    },
+                ) => node == same && m == n && !self.stopped.contains(node),
+                _ => false,
+            };
+            if kept {
+                self.outcome.unheld_moved_on += 1;
+                continue;
+            }
             let served = self.last_epoch.get(&g).copied().unwrap_or(Epoch::ZERO);
             self.unheld.insert(g, served);
         }
-        self.leak_revoked = true;
         if self.trace {
             eprintln!(
                 "[{} t={}] operator revokes {victim}'s key; unheld {:?}",
                 self.step, self.now, self.unheld
             );
         }
-        self.revoke_key(&victim, &kid, true, Some(&anchors));
-        true
+        let done = self.revoke_key(&victim, &kid, true, Some(&anchors));
+        self.leak_revoked = done;
+        done
     }
 
     /// Finds the graphs whose current record would lose its justification
@@ -2139,34 +2834,30 @@ impl World {
         }
     }
 
-    /// The operator stops `x`: it revokes its lease and its write role. `x`
-    /// serves until its deadline (the window of the gate's finding 1).
+    /// The operator stops `x` by excluding it (section 9.1): it revokes its
+    /// lease and its write role, and the revocation waits for the
+    /// exclusion to be complete.
     fn stop_holder(&mut self, x: &ClusterNodeId) {
         if self.trace {
             eprintln!("[{} t={}] operator stops {x}", self.step, self.now);
         }
-        if let Some(lease) = self.node(x).lease {
-            self.plane.kv.end_lease(lease);
-        }
-        self.plane.kv.set_write_role(x, false);
-        self.role_revoked.insert(x.clone());
-        self.lease_revoked_only.insert(x.clone());
         self.stopped.insert(x.clone());
         self.outcome.unconfirmed_stopped += 1;
+        self.exclude(x);
     }
 
     // ----- ADR 0043 -------------------------------------------------------------------
 
     fn promotion_step(&mut self) {
-        // Ownership revocation or a lease revoke of a random leader, rarely.
+        // Ownership revocation (the write role alone) or an exclusion
+        // (lease and write role, section 9.1) of a random leader, rarely.
         if !self.healing && self.rng.chance(4) {
             let y = self.rng.pick(&self.honest).clone();
             if self.rng.chance(50) {
                 self.plane.kv.set_write_role(&y, false);
                 self.role_revoked.insert(y);
-            } else if let Some(lease) = self.node(&y).lease {
-                self.plane.kv.end_lease(lease);
-                self.lease_revoked_only.insert(y);
+            } else if self.exclusions.is_empty() {
+                self.exclude(&y);
             }
             return;
         }
@@ -2231,6 +2922,12 @@ impl World {
         if leader != l {
             return;
         }
+        // Part (c): no new assignment of an excluded leader's graphs before
+        // its exclusion is complete.
+        if self.exclusion_open(&l) {
+            self.outcome.promotions_refused_by_exclusion += 1;
+            return;
+        }
         if reader
             .migration(&g)
             .is_some_and(|shown| matches!(shown.record.value.state, MigrationState::Cutover { .. }))
@@ -2285,9 +2982,18 @@ impl World {
                 },
             ],
         };
-        let ok = self.plane.kv.apply(&operator).is_ok();
+        let fault = self.operator_fault();
+        let (applied, ok) =
+            self.operator_request(Transition::OperatorRecord, fault, &BTreeSet::new(), |w| {
+                w.plane.kv.apply(&operator).is_ok()
+            });
         if !ok {
-            if alive_now != r_obs && self.last_alive_ok.get(&l).is_none_or(|t| *t <= self.now) {
+            self.after_operator(Transition::OperatorRecord, None);
+            if fault.delivered()
+                && !applied
+                && alive_now != r_obs
+                && self.last_alive_ok.get(&l).is_none_or(|t| *t <= self.now)
+            {
                 self.outcome.promotions_refused_by_lost_alive += 1;
             }
             self.outcome
@@ -2906,6 +3612,7 @@ impl World {
     }
 
     fn check_common(&mut self) {
+        self.close_ended_exclusions();
         for g in self.graphs() {
             self.check_p1(&g);
             if !self.honest_custody(&g) {
@@ -2964,21 +3671,77 @@ impl World {
         }
     }
 
-    /// P1 for `g`. Returns the node serving in a claim gap after an
-    /// operator lease revoke, if any.
+    /// P1 for `g`, as three properties (gate document, section 6):
+    ///
+    /// - **P1a, service exclusivity:** at most one honest node serves `g`,
+    ///   and no node acknowledges a write once another node served `g` at
+    ///   the same or a higher epoch (checked at each acknowledgement).
+    /// - **P1b, claim validity:** the serving node is the current record's
+    ///   node, holding the claim at the catalog epoch, except inside its
+    ///   revocation interval (P1c), where its claim is gone, and for the
+    ///   victim of a leaked key before revocation (ADR 0047 decision 7).
+    /// - **P1c, the revocation interval:** from the first revocation of an
+    ///   exclusion that applied, for one TTL plus the drift margin. An
+    ///   excluded node serves only inside it, and never under an
+    ///   authorization renewed after the revocation.
+    ///
+    /// Returns the node serving inside its revocation interval, if any.
     fn check_p1_inner(&mut self, g: &GraphId) -> Option<ClusterNodeId> {
+        let gone = matches!(self.reader().current(g), Current::Absent)
+            || matches!(self.reader().current(g), Current::Holder { record, .. }
+                if record.phase == Phase::Tombstone);
+        if gone {
+            // A graph created again starts a new history.
+            self.served_max.remove(g);
+        }
         let serving: Vec<(ClusterNodeId, Epoch)> = self
             .honest
             .iter()
             .filter_map(|x| self.serving(x, g).map(|e| (x.clone(), e)))
             .collect();
+        if serving.is_empty() {
+            return None;
+        }
+        self.outcome.p1a_checks += 1;
         if serving.len() > 1 {
-            self.fail(format!("P1: {g} served by {serving:?}"));
+            self.fail(format!("P1a: {g} served by {serving:?}"));
             return None;
         }
         let (x, epoch) = serving.first().cloned()?;
-        // The victim of a leaked key serves until revocation (residual).
+        if self.honest_custody(g) {
+            let higher = self
+                .served_max
+                .get(g)
+                .is_none_or(|(e, y)| epoch > *e || (epoch == *e && *y == x));
+            if higher {
+                self.served_max.insert(g.clone(), (epoch, x.clone()));
+            }
+        }
+        // P1c.
+        let lease = self.node(&x).lease;
+        let now = self.now;
+        if let Some(exclusion) = self.exclusions.get_mut(&x)
+            && let Some(at) = exclusion.applied_at
+        {
+            exclusion.last_served = Some(now);
+            let renewed = lease != exclusion.lease_at_revoke;
+            if now > at + stretch(TTL_MS) {
+                self.fail(format!(
+                    "P1c: {x} serves {g} at {now}, after its revocation interval [{at}, {}]",
+                    at + stretch(TTL_MS)
+                ));
+                return None;
+            }
+            if renewed {
+                self.fail(format!(
+                    "P1c: {x} serves {g} under an authorization renewed after its exclusion at {at}"
+                ));
+                return None;
+            }
+        }
+        // P1b. The victim of a leaked key serves until revocation (residual).
         if self.stolen_graphs.contains(g) && !self.leak_revoked {
+            self.outcome.p1b_leak_residual += 1;
             return None;
         }
         let reader = self.reader();
@@ -2987,13 +3750,14 @@ impl World {
         let claim_ok = reader
             .claim(g)
             .is_some_and(|c| c.value.owner == x && c.value.epoch == epoch);
+        let no_claim = reader.claim(g).is_none();
         drop(reader);
-        let revoked_by_operator = self.lease_revoked_only.contains(&x)
-            && self
-                .node(&x)
-                .lease
-                .is_none_or(|lease| self.plane.kv.lease(lease).is_none());
-        if current_ok && !claim_ok && revoked_by_operator && self.reader().claim(g).is_none() {
+        let in_interval = self
+            .exclusions
+            .get(&x)
+            .and_then(|e| e.applied_at)
+            .is_some_and(|at| now <= at + stretch(TTL_MS));
+        if current_ok && !claim_ok && in_interval && no_claim {
             self.outcome.claim_gap_after_operator_lease_revoke += 1;
             return Some(x);
         }
@@ -3002,7 +3766,7 @@ impl World {
                 self.outcome.stolen = true;
             }
             self.fail(format!(
-                "P1: {x} serves {g} at {epoch} but is not the current holder with the claim"
+                "P1b: {x} serves {g} at {epoch} but is not the current holder with the claim"
             ));
         }
         None
@@ -3286,8 +4050,17 @@ impl World {
         self.outcome
     }
 
-    /// Closes the claim-gap windows still open at the end of the run.
+    fn close_all_exclusions(&mut self) {
+        let all: Vec<ClusterNodeId> = self.exclusions.keys().cloned().collect();
+        for x in all {
+            self.close_exclusion(&x);
+        }
+    }
+
+    /// Closes the claim-gap windows still open at the end of the run, and
+    /// the revocation intervals.
     fn close_gap_windows(&mut self) {
+        self.close_all_exclusions();
         for (_, (ticks, at)) in std::mem::take(&mut self.gap_open) {
             self.outcome
                 .claim_gap_windows
@@ -3312,14 +4085,35 @@ impl World {
             self.deliver(p);
             self.check_event(Some((transition, &x)));
         }
+        // Write roles revoked alone are restored. An excluded node is
+        // readmitted only once its exclusion is complete, below: its old
+        // authorization may still run.
         for x in self.role_revoked.clone() {
-            self.plane.kv.set_write_role(&x, true);
+            if !self.exclusions.contains_key(&x) {
+                self.plane.kv.set_write_role(&x, true);
+                self.role_revoked.remove(&x);
+            }
         }
-        self.role_revoked.clear();
+        self.operator_partitioned_until = 0;
+        for x in self.exclusions.keys().cloned().collect::<Vec<_>>() {
+            self.exclude(&x);
+        }
         for step in 0..HEAL_STEPS {
             self.step = STEPS + step;
             self.advance(500);
             self.check_event(None);
+            let complete: Vec<ClusterNodeId> = self
+                .exclusions
+                .keys()
+                .filter(|x| self.exclusion_complete(x))
+                // A holder stopped for an unconfirmable receipt comes back
+                // only once its graphs are adopted (ADR 0047 decision 6).
+                .filter(|x| !self.stopped.contains(*x) || self.unheld.is_empty())
+                .cloned()
+                .collect();
+            for x in complete {
+                self.readmit(&x);
+            }
             for x in self.honest.clone() {
                 self.honest_step(&x);
                 // Delayed requests are not used while healing.
@@ -3562,6 +4356,15 @@ pub(crate) struct Sweep {
     pub(crate) unconfirmed_confirmed: u64,
     pub(crate) unconfirmed_stopped: u64,
     pub(crate) unheld_adopted: u64,
+    pub(crate) unheld_moved_on: u64,
+    pub(crate) p1a_checks: u64,
+    pub(crate) p1a_acks: u64,
+    pub(crate) p1b_leak_residual: u64,
+    pub(crate) p1c_intervals: u64,
+    pub(crate) p1c_detected: u64,
+    pub(crate) p1c_by_deadline: u64,
+    pub(crate) p1c_served_after: Vec<u64>,
+    pub(crate) promotions_refused_by_exclusion: u64,
 }
 
 pub(crate) fn sweep(
@@ -3589,12 +4392,43 @@ pub(crate) fn sweep(
         out.unconfirmed_confirmed += outcome.unconfirmed_confirmed;
         out.unconfirmed_stopped += outcome.unconfirmed_stopped;
         out.unheld_adopted += outcome.unheld_adopted;
+        out.unheld_moved_on += outcome.unheld_moved_on;
+        out.p1a_checks += outcome.p1a_checks;
+        out.p1a_acks += outcome.p1a_acks;
+        out.p1b_leak_residual += outcome.p1b_leak_residual;
+        out.p1c_intervals += outcome.p1c_intervals;
+        out.p1c_detected += outcome.p1c_detected;
+        out.p1c_by_deadline += outcome.p1c_by_deadline;
+        out.p1c_served_after
+            .extend_from_slice(&outcome.p1c_served_after);
+        out.promotions_refused_by_exclusion += outcome.promotions_refused_by_exclusion;
         out.coverage.merge(&outcome.coverage);
         if let Some(violation) = outcome.violation {
             out.violations.push((seed, violation));
         }
     }
     out
+}
+
+/// The property a violation message names (P1a, P1b, P1c, P2 to P5, or
+/// the leaked-key check).
+fn property_of(violation: &str) -> &'static str {
+    const NAMES: [&str; 9] = [
+        "P1a:",
+        "P1b:",
+        "P1c:",
+        "P1/P2:",
+        "P2:",
+        "P3:",
+        "P4:",
+        "P5:",
+        "leaked key:",
+    ];
+    NAMES
+        .iter()
+        .filter_map(|name| violation.find(name).map(|at| (at, *name)))
+        .min()
+        .map_or("other", |(_, name)| name.trim_end_matches(':'))
 }
 
 fn report(label: &str, sweep: &Sweep, start: u64) {
@@ -3606,23 +4440,55 @@ fn report(label: &str, sweep: &Sweep, start: u64) {
         sweep.violations.len(),
         sweep.stolen
     );
+    let _ = write!(
+        line,
+        "\tP1a checks {} acks {}\tP1b interval {} leak-residual {}",
+        sweep.p1a_checks,
+        sweep.p1a_acks,
+        sweep.claim_gap_after_operator_lease_revoke,
+        sweep.p1b_leak_residual
+    );
+    if sweep.p1c_intervals > 0 {
+        let served = &sweep.p1c_served_after;
+        let max = served.iter().max().copied().unwrap_or(0);
+        let _ = write!(
+            line,
+            "\tP1c intervals {} detected {} by-deadline {} served-after {} max {max}ms bound {}ms",
+            sweep.p1c_intervals,
+            sweep.p1c_detected,
+            sweep.p1c_by_deadline,
+            served.len(),
+            stretch(TTL_MS)
+        );
+    }
+    if !sweep.violations.is_empty() {
+        let mut by: BTreeMap<&str, u64> = BTreeMap::new();
+        for (_, violation) in &sweep.violations {
+            *by.entry(property_of(violation)).or_default() += 1;
+        }
+        let _ = write!(line, "\tby-property {by:?}");
+    }
     if sweep.unconfirmed_confirmed + sweep.unconfirmed_stopped > 0 {
         let _ = write!(
             line,
-            "\tunconfirmed: confirmed {} stopped {}\tunheld adopted {}",
-            sweep.unconfirmed_confirmed, sweep.unconfirmed_stopped, sweep.unheld_adopted
+            "\tunconfirmed: confirmed {} stopped {}\tunheld adopted {} moved-on {}",
+            sweep.unconfirmed_confirmed,
+            sweep.unconfirmed_stopped,
+            sweep.unheld_adopted,
+            sweep.unheld_moved_on
         );
     }
     if sweep.promotion_attempts > 0 {
         let _ = write!(
             line,
-            "\tpromotions {}/{}\trefused-by-lost-alive {}\twhile-alive {}\tafter-role-revoke {}\tafter-lease-revoke-only {}",
+            "\tpromotions {}/{}\trefused-by-lost-alive {}\twhile-alive {}\tafter-role-revoke {}\tafter-lease-revoke-only {}\trefused-by-exclusion {}",
             sweep.promotions,
             sweep.promotion_attempts,
             sweep.refused_by_lost_alive,
             sweep.while_alive,
             sweep.after_role_revoke,
-            sweep.after_lease_revoke_only
+            sweep.after_lease_revoke_only,
+            sweep.promotions_refused_by_exclusion
         );
         let _ = write!(
             line,
@@ -3757,9 +4623,24 @@ mod tests {
 
     /// `KNOTREL_GATE_OLD_EPOCH=1` gives operator assignments the logical
     /// epoch plus one (part 2 of ADR 0047 decision 6 off).
+    ///
+    /// `KNOTREL_GATE_DEFECT` runs a report-only sweep with one defect:
+    /// `exclusion-lease-only`, `exclusion-no-role`, `exclusion-no-detection`,
+    /// `exclusion-no-wait`, `cleanup-unconditional` or
+    /// `alive-resume-without-read`.
     fn env_defect() -> Option<Defect> {
-        (std::env::var("KNOTREL_GATE_OLD_EPOCH").as_deref() == Ok("1"))
-            .then_some(Defect::Plane(Mutation::AssignmentAtLogicalEpoch))
+        if std::env::var("KNOTREL_GATE_OLD_EPOCH").as_deref() == Ok("1") {
+            return Some(Defect::Plane(Mutation::AssignmentAtLogicalEpoch));
+        }
+        match std::env::var("KNOTREL_GATE_DEFECT").as_deref() {
+            Ok("exclusion-lease-only") => Some(Defect::ExclusionLeaseOnly),
+            Ok("exclusion-no-role") => Some(Defect::ExclusionWithoutRoleRevoke),
+            Ok("exclusion-no-detection") => Some(Defect::ExclusionWithoutDetection),
+            Ok("exclusion-no-wait") => Some(Defect::ExclusionWithoutWait),
+            Ok("cleanup-unconditional") => Some(Defect::CleanupWithoutCondition),
+            Ok("alive-resume-without-read") => Some(Defect::AliveResumeWithoutRead),
+            _ => None,
+        }
     }
 
     fn env_leak() -> LeakResponse {
@@ -3906,7 +4787,7 @@ mod tests {
     /// (Mutations 3 and 4, missing compares, are caught by the scripted
     /// interleaving test: random runs rarely place an operator assignment
     /// between a node's read and its transaction.)
-    const DEFECTS: [(Class, Defect); 8] = [
+    const DEFECTS: [(Class, Defect); 12] = [
         (
             Class::AttackerHistory,
             Defect::Reader(ReaderMutation::AcceptAnyReceipt),
@@ -3921,12 +4802,28 @@ mod tests {
         (Class::LivenessPromotion, Defect::OperatorRecordsPerGraph),
         (Class::Adoption, Defect::OperatorRecordsPerGraph),
         (Class::LivenessPromotion, Defect::AliveResumeWithoutRead),
+        (Class::Adoption, Defect::ExclusionLeaseOnly),
+        (Class::Adoption, Defect::ExclusionWithoutWait),
+        (Class::Adoption, Defect::ExclusionWithoutRoleRevoke),
+        (Class::Adoption, Defect::CleanupWithoutCondition),
     ];
 
     #[test]
     fn every_defect_is_caught() {
         for (class, defect) in DEFECTS {
-            caught(class, defect, env_u64("KNOTREL_GATE_MUTATION_SEEDS", 400));
+            // The liveness-resume defect needs a promotion while the leader's
+            // late liveness write is in flight: rarer once operator writes
+            // fail and excluded leaders wait (first caught at seed 833).
+            let default = if defect == Defect::AliveResumeWithoutRead {
+                1_000
+            } else {
+                400
+            };
+            caught(
+                class,
+                defect,
+                env_u64("KNOTREL_GATE_MUTATION_SEEDS", default),
+            );
         }
     }
 }
@@ -4323,6 +5220,9 @@ mod operator_record_overwrite {
         let mut rows = Vec::new();
         for n in [2_usize, 4, 8, 16, 32, 64, 128] {
             let mut plane = Plane::new(7);
+            // The largest of every transaction of the scenario, the
+            // registrations included.
+            let mut largest = 0;
             // Lifted so the setup runs at every size; the sizes are measured.
             plane.kv.max_txn_ops = usize::MAX;
             let ids: Vec<ClusterNodeId> = (0..n).map(|i| id(&format!("n{i:03}"))).collect();
@@ -4331,7 +5231,9 @@ mod operator_record_overwrite {
                 plane.provision(x);
             }
             for x in &ids {
-                leases.push(register_in(&mut plane, x, &ids));
+                let (lease, registration) = register_sized(&mut plane, x, &ids);
+                largest = largest.max(registration);
+                leases.push(lease);
             }
             let (s_, d) = (&ids[0], &ids[1]);
             let g = gid("g");
@@ -4339,6 +5241,7 @@ mod operator_record_overwrite {
                 rules::create_graph(view, graph_for(&plane, s_, &g))
             })
             .expect("creates");
+            largest = largest.max(size(&txns));
             submit_all(&mut plane, &txns);
             let request = ClaimRequest {
                 graph: g.clone(),
@@ -4350,12 +5253,14 @@ mod operator_record_overwrite {
                 rules::claim(view, request, None)
             })
             .expect("claims");
+            largest = largest.max(size(&txns));
             submit_all(&mut plane, &txns);
             let (graph, owner) = (g.clone(), s_.clone());
             let txns = prepared_in(&plane, s_, &g, &ids, |view| {
                 rules::activate_graph(view, &graph, &owner, Epoch::new(1))
             })
             .expect("activates");
+            largest = largest.max(size(&txns));
             submit_all(&mut plane, &txns);
             let request = NewMigration {
                 graph: g.clone(),
@@ -4367,6 +5272,7 @@ mod operator_record_overwrite {
                 rules::begin_migration(view, request)
             })
             .expect("begins");
+            largest = largest.max(size(&txns));
             submit_all(&mut plane, &txns);
             for step in 0..2 {
                 let expected = plane.reader().migration(&g).expect("open").record.revision;
@@ -4379,6 +5285,7 @@ mod operator_record_overwrite {
                     }
                 })
                 .expect("cutover, then commit");
+                largest = largest.max(size(&txns));
                 submit_all(&mut plane, &txns);
             }
             let (graph, owner) = (g.clone(), s_.clone());
@@ -4386,6 +5293,7 @@ mod operator_record_overwrite {
                 rules::release(view, &graph, &owner, Epoch::new(1))
             })
             .expect("releases");
+            largest = largest.max(size(&txns));
             submit_all(&mut plane, &txns);
             let at = plane.reader().entry(&g).expect("entry").value.epoch;
             let fresh = gid("g2");
@@ -4405,12 +5313,22 @@ mod operator_record_overwrite {
             .expect("take-over prepares");
             let operator = ops::operator_write(&plane, OperatorKind::Adoption, &g, at, &ids[n - 1])
                 .expect("assignable");
+            largest = largest
+                .max(size(&create))
+                .max(size(&take_over))
+                .max(size(std::slice::from_ref(&operator)));
             rows.push((
                 n,
                 size(&create),
                 size(&take_over),
                 size(std::slice::from_ref(&operator)),
             ));
+            // No transaction of the scenario is larger than the three
+            // measured kinds (creation from four nodes up).
+            let measured = size(&create)
+                .max(size(&take_over))
+                .max(size(std::slice::from_ref(&operator)));
+            assert_eq!(largest, measured, "{n} nodes");
         }
         eprintln!("nodes\tcreation\ttake-over\toperator record");
         for (n, create, take_over, operator) in &rows {
@@ -4423,6 +5341,15 @@ mod operator_record_overwrite {
     }
 
     fn register_in(plane: &mut Plane, x: &ClusterNodeId, ids: &[ClusterNodeId]) -> LeaseId {
+        register_sized(plane, x, ids).0
+    }
+
+    /// Registers `x`; returns its lease and the size of its registration.
+    fn register_sized(
+        plane: &mut Plane,
+        x: &ClusterNodeId,
+        ids: &[ClusterNodeId],
+    ) -> (LeaseId, usize) {
         let lease = plane.kv.grant(TTL_MS, 0);
         let registration = NodeRegistration {
             node: x.clone(),
@@ -4436,7 +5363,37 @@ mod operator_record_overwrite {
         })
         .expect("registers");
         submit_all(plane, &txns);
-        lease
+        (lease, size(&txns))
+    }
+
+    /// The preventive check of the gate document, section 10: with etcd's
+    /// limit set to `limit`, the largest cluster [`ops::max_nodes_for`]
+    /// allows creates a graph, and one more node does not.
+    #[test]
+    fn the_node_limit_matches_the_largest_transaction() {
+        for limit in [64_usize, 128, 200, 512] {
+            let n = ops::max_nodes_for(limit);
+            for nodes in [n, n + 1] {
+                let mut plane = Plane::new(7);
+                plane.kv.max_txn_ops = usize::MAX;
+                let ids: Vec<ClusterNodeId> = (0..nodes).map(|i| id(&format!("n{i:03}"))).collect();
+                for x in &ids {
+                    plane.provision(x);
+                }
+                for x in &ids {
+                    register_in(&mut plane, x, &ids);
+                }
+                plane.kv.max_txn_ops = limit;
+                let g = gid("g");
+                let create = prepared_in(&plane, &ids[0], &g, &ids, |view| {
+                    rules::create_graph(view, graph_for(&plane, &ids[0], &g))
+                })
+                .expect("prepares");
+                let fits = create.iter().all(|txn| plane.kv.check(txn).is_ok());
+                assert_eq!(fits, nodes == n, "limit {limit}, {nodes} nodes");
+            }
+        }
+        assert_eq!(ops::max_nodes_for(128), 41);
     }
 
     fn prepared_in<T: Send + 'static>(
@@ -4638,6 +5595,33 @@ mod operator_record_overwrite {
             let claim = plane.reader().claim(g).expect("adopted").value;
             assert_eq!(claim.owner, *x);
             claim.epoch
+        }
+
+        /// ADR 0047 decision 5: the cleanup refuses to delete the operator
+        /// record that justifies the current holder; deleting it anyway (the
+        /// defect the gate's sweeps must catch) takes the holder's
+        /// justification away.
+        #[test]
+        fn cleanup_keeps_the_record_the_holder_depends_on() {
+            let (mut plane, leases) = setup();
+            let (a, b, c, g) = (id("a"), id("b"), id("c"), gid("g"));
+            create(&mut plane, &a, leases[&a], &g);
+            plane.kv.end_lease(leases[&a]);
+            let e = plane.reader().entry(&g).expect("entry").value.epoch;
+            // An adoption naming c never completes; the retry names b.
+            let abandoned =
+                ops::operator_write(&plane, OperatorKind::Adoption, &g, e, &c).expect("assignable");
+            plane.kv.apply(&abandoned).expect("applies");
+            adopt_now(&mut plane, &leases, &b, &a, &g);
+            let holder = |plane: &Plane| match plane.reader().current(&g) {
+                Current::Holder { node, .. } => Some(node),
+                _ => None,
+            };
+            assert_eq!(holder(&plane), Some(b.clone()));
+            assert!(ops::operator_cleanup(&plane, &g, e, false).is_err());
+            let txn = ops::operator_cleanup(&plane, &g, e, true).expect("unconditional");
+            plane.kv.apply(&txn).expect("applies");
+            assert_ne!(holder(&plane), Some(b), "b lost its justification");
         }
 
         /// The counterexample to ADR 0047 decision 6 as first written, with
@@ -4873,5 +5857,154 @@ mod operator_record_overwrite {
                 assert!(!try_claim(&mut plane, x, leases[x], &g), "{x} returns");
             }
         }
+    }
+}
+
+/// The combined exclusion of the gate document, section 9.1: the operator
+/// revokes a serving node's write role and lease (a), the node stops when
+/// it detects the revocation (b), and another node gets its graph only once
+/// the exclusion is complete (c). No write of the old owner is acknowledged
+/// after the new owner serves (P1a).
+#[cfg(test)]
+mod exclusion {
+    use super::*;
+
+    /// The outcome of one scripted exclusion.
+    struct Scripted {
+        violation: Option<String>,
+        /// How long the excluded node served after the revocation (ms).
+        served_after: Option<u64>,
+        /// Whether another node holds the graph at the end.
+        reassigned: bool,
+    }
+
+    /// Node a serves g1. The operator excludes a, partitioned from etcd or
+    /// not, and the adoption runs at every step from then on, for three
+    /// TTLs. a acknowledges a write at each step while it serves.
+    fn excluded_holder(defect: Option<Defect>, partitioned: bool) -> Scripted {
+        excluded_holder_seed(defect, partitioned, 11)
+    }
+
+    fn excluded_holder_seed(defect: Option<Defect>, partitioned: bool, seed: u64) -> Scripted {
+        let mut w = World::new(Class::Adoption, seed, defect, LeakResponse::None);
+        w.operator_faults = false;
+        w.setup();
+        let (a, g) = (id("a"), gid("g1"));
+        for _ in 0..20 {
+            if w.serving(&a, &g).is_some() {
+                break;
+            }
+            w.advance(200);
+            w.healing = true;
+            w.honest_step(&a);
+            w.healing = false;
+        }
+        assert!(
+            w.serving(&a, &g).is_some(),
+            "a serves g1 before the exclusion"
+        );
+        if partitioned {
+            w.node_mut(&a).partitioned_until = w.now + 3 * TTL_MS;
+        }
+        w.exclude(&a);
+        let at = w.exclusions[&a].applied_at.expect("applied");
+        let mut served_after = None;
+        for _ in 0..(3 * TTL_MS / 500) {
+            w.advance(500);
+            w.check_event(None);
+            if w.serving(&a, &g).is_some() {
+                served_after = Some(w.now - at);
+                // A write while a serves.
+                let write = w.next_write;
+                w.next_write += 1;
+                let epoch = w.serving(&a, &g).expect("serving");
+                if let Some((later, y)) = w.served_max.get(&g).cloned()
+                    && y != a
+                    && later >= epoch
+                {
+                    w.fail(format!(
+                        "P1a: a acknowledged write {write} for g1 at {epoch} after {y} served it at {later}"
+                    ));
+                }
+                w.node_mut(&a)
+                    .data
+                    .entry(g.clone())
+                    .or_default()
+                    .push(write);
+                w.acked.entry(g.clone()).or_default().push(write);
+            }
+            for x in w.honest.clone() {
+                w.honest_step(&x);
+                w.check_event(Some((Transition::Claim, &x)));
+            }
+            w.adopt_lost();
+            if w.outcome.violation.is_some() {
+                break;
+            }
+        }
+        let reassigned =
+            matches!(w.reader().current(&g), Current::Holder { node, .. } if node != a);
+        Scripted {
+            violation: w.outcome.violation,
+            served_after,
+            reassigned,
+        }
+    }
+
+    #[test]
+    fn the_combined_exclusion_lets_no_old_owner_acknowledge_after_the_new_owner() {
+        for partitioned in [false, true] {
+            let run = excluded_holder(None, partitioned);
+            assert_eq!(run.violation, None, "partitioned: {partitioned}");
+            assert!(
+                run.reassigned,
+                "g1 is adopted once the exclusion is complete"
+            );
+        }
+        // Reachable, a detects the revocation at its next step and stops.
+        let reachable = excluded_holder(None, false);
+        assert!(reachable.served_after.is_none_or(|ms| ms <= 500));
+        // Partitioned, it cannot detect it, and serves until its deadline,
+        // within the bound.
+        let partitioned = excluded_holder(None, true);
+        assert!(
+            partitioned
+                .served_after
+                .is_some_and(|ms| ms <= stretch(TTL_MS))
+        );
+    }
+
+    #[test]
+    fn without_the_combination_the_old_owner_acknowledges_after_the_new_owner() {
+        let run = excluded_holder(Some(Defect::ExclusionLeaseOnly), true);
+        let violation = run.violation.expect("caught");
+        assert!(violation.contains("P1a:"), "{violation}");
+    }
+
+    /// Each part alone: without the wait (c), a partitioned node still
+    /// serves when the adopter starts (P1a). Without the role revoke (a), a
+    /// reachable node takes a new lease and claims its graph again (P1c).
+    /// Without detection (b) nothing breaks, but a reachable node serves
+    /// until its deadline instead of stopping at once.
+    #[test]
+    fn each_part_of_the_exclusion() {
+        let no_wait = excluded_holder(Some(Defect::ExclusionWithoutWait), true);
+        assert!(no_wait.violation.expect("caught").contains("P1a:"));
+        // The node comes back only if it claims before the adoption; the
+        // first seeds where it does.
+        let no_role: Vec<u64> = (0..40)
+            .filter(|seed| {
+                excluded_holder_seed(Some(Defect::ExclusionWithoutRoleRevoke), false, *seed)
+                    .violation
+                    .is_some_and(|v| v.contains("P1c:"))
+            })
+            .collect();
+        assert!(!no_role.is_empty(), "the node never came back");
+        for seed in &no_role {
+            assert_eq!(excluded_holder_seed(None, false, *seed).violation, None);
+        }
+        let no_detection = excluded_holder(Some(Defect::ExclusionWithoutDetection), false);
+        assert_eq!(no_detection.violation, None);
+        assert!(no_detection.served_after.is_some_and(|ms| ms > 500));
     }
 }
