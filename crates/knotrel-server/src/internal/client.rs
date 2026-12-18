@@ -344,6 +344,67 @@ where
 mod tests {
     use super::*;
 
+    /// A mutual client of n2 whose control plane fails its next read of the
+    /// registrations, and then answers n1's registration at
+    /// `https://127.0.0.1:1` through the trait's default (no creation
+    /// revisions).
+    async fn failing_mutual_client() -> InternalClient {
+        use crate::internal::tls::test_certs::files;
+        let telemetry = ClusterTelemetry::new();
+        let tls = InternalTls::load(files("ca", "n2"), "n2.knotrel.test", telemetry.clone());
+        let plane = knotrel_cluster::MemoryControlPlane::new();
+        let inner = plane.connect();
+        let lease = inner
+            .grant_lease(knotrel_cluster::LeaseTtl::from_secs(60).unwrap())
+            .await
+            .unwrap()
+            .lease;
+        inner
+            .register_node(knotrel_cluster::NodeRegistration {
+                node: node("n1"),
+                lease,
+                client_url: "https://n1.example:8080".into(),
+                internal_url: "https://127.0.0.1:1".into(),
+                advertised: String::new(),
+            })
+            .await
+            .unwrap();
+        let script = crate::scripted_plane::ScriptedPlane::new(inner);
+        let down = knotrel_cluster::ControlPlaneError::Unavailable("down".into());
+        script.fail("nodes", down, 1);
+        let plane: Arc<dyn knotrel_cluster::ControlPlane> = Arc::new(script);
+        InternalClient::new(Some(Arc::new(tls.unwrap())), Some(plane), telemetry)
+    }
+
+    #[tokio::test]
+    async fn a_mutual_client_reports_what_stops_it_before_the_handshake() {
+        let client = failing_mutual_client().await;
+        assert!(format!("{client:?}").contains("mutual: true"), "{client:?}");
+        let peer = client.peer(&node("n1"), "https://127.0.0.1:1").unwrap();
+        // The registrations cannot be read.
+        let error = client.send(&peer, "GET", "/", &[], 1024).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot read the node registrations"),
+            "{error}"
+        );
+        // Nothing listens at the address.
+        assert!(client.send(&peer, "GET", "/", &[], 1024).await.is_err());
+        // A host that is no name.
+        let unnamed = Peer {
+            node: node("n1"),
+            authority: "not a host:1".into(),
+            host: "not a host".into(),
+            port: 1,
+        };
+        let error = client
+            .send(&unnamed, "GET", "/", &[], 1024)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("is not a DNS name"), "{error}");
+    }
+
     fn node(id: &str) -> ClusterNodeId {
         ClusterNodeId::new(id).unwrap()
     }

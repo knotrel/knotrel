@@ -137,6 +137,12 @@ mod tests {
     use crate::internal::tls::test_certs::der;
 
     #[test]
+    fn another_element_than_the_one_expected_is_malformed() {
+        // An INTEGER where the certificate's SEQUENCE belongs.
+        assert!(dns_names(&[0x02, 0x01, 0x00]).is_err());
+    }
+
+    #[test]
     fn reads_the_dns_names() {
         assert_eq!(dns_names(&der("n1")).unwrap(), ["n1.knotrel.test"]);
         assert_eq!(

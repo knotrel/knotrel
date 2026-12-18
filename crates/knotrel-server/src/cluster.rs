@@ -178,11 +178,8 @@ impl PartialEq for ControlPlaneLink {
             && self.timing == other.timing
             && self.background == other.background
             && self.etcd_auth == other.etcd_auth
-            && match (&self.internal_tls, &other.internal_tls) {
-                (None, None) => true,
-                (Some(mine), Some(theirs)) => Arc::ptr_eq(mine, theirs),
-                _ => false,
-            }
+            && self.internal_tls.as_ref().map(Arc::as_ptr)
+                == other.internal_tls.as_ref().map(Arc::as_ptr)
     }
 }
 

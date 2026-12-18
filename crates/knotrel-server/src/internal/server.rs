@@ -28,8 +28,13 @@ use super::client::classify;
 use super::tls::InternalTls;
 use crate::cluster::telemetry::TlsSide;
 
-/// How long a client may take to complete the TLS handshake.
-pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take to complete the TLS handshake: 10 seconds
+/// (200 ms in tests).
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
 
 /// How long a client may take to send a request's head on an open
 /// connection.
@@ -43,17 +48,11 @@ pub(crate) struct PeerChain(pub(crate) Arc<[CertificateDer<'static>]>);
 
 /// Serves `app` on `listener` over mutual TLS with the material of `tls`,
 /// current at each accepted connection. Runs until the runtime stops.
-pub(crate) async fn serve(listener: TcpListener, app: Router, tls: Arc<InternalTls>) {
+pub(crate) async fn serve(mut listener: TcpListener, app: Router, tls: Arc<InternalTls>) {
     loop {
-        let (tcp, address) = match listener.accept().await {
-            Ok(accepted) => accepted,
-            Err(error) => {
-                // Out of file descriptors and the like: wait, then go on.
-                tracing::warn!(%error, "the internal listener cannot accept a connection");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
-            }
-        };
+        // axum's accept logs and retries failures (out of file descriptors
+        // and the like), as `axum::serve` does with `off`.
+        let (tcp, address) = axum::serve::Listener::accept(&mut listener).await;
         let _ = tcp.set_nodelay(true);
         let acceptor = TlsAcceptor::from(Arc::clone(&tls.current().server));
         let app = app.clone();

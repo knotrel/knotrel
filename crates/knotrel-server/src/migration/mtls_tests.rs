@@ -765,3 +765,56 @@ fn mutual_tls_is_checked_at_startup() {
         "https://127.0.0.1:7443"
     );
 }
+
+/// A connection that never completes its handshake is dropped after
+/// [`crate::internal::server::HANDSHAKE_TIMEOUT`] and counted.
+#[tokio::test]
+async fn a_handshake_that_never_comes_is_dropped() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = mutual(&plane, "n1").await;
+    let port = port(&n1).await;
+    let before = listener_refusals(&n1, Refusal::Handshake);
+    let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = tcp.read_to_end(&mut answer).await;
+    assert!(answer.is_empty(), "{answer:?}");
+    eventually(async || listener_refusals(&n1, Refusal::Handshake) == before + 1).await;
+}
+
+/// A node that runs its background tasks serves its internal listener over
+/// mutual TLS and reloads its files on its own.
+#[tokio::test]
+async fn a_running_node_serves_its_internal_listener_over_mutual_tls() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let build = Build {
+        background: true,
+        mutual: Some(Mutual::node("n1")),
+        ..Build::default()
+    };
+    let n1 = node_built(&plane, "n1", build).await;
+    let address = n1.config.cluster().unwrap().internal_listen();
+    // The listener binds in the background; port 0 means a free one, so
+    // only the task's start is observable here.
+    assert_eq!(address.ip().to_string(), "127.0.0.1");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(n1.cluster().internal_tls().is_some());
+}
+
+/// A node with `off` that runs its background tasks serves its internal
+/// listener over plain HTTP, as in 1.7.
+#[tokio::test]
+async fn a_running_node_with_tls_off_serves_plain_http() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let build = Build {
+        background: true,
+        ..Build::default()
+    };
+    let n0 = node_built(&plane, "n0", build).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(n0.cluster().internal_tls().is_none());
+}

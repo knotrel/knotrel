@@ -4689,6 +4689,107 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn internal_mutual_tls_is_read_from_the_environment_and_checked() {
+        const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/internal-tls");
+        let file = |name: &str| format!("{FIXTURES}/{name}.pem");
+        let (ca, cert, key) = (file("ca"), file("n1"), file("n1-key"));
+        let password = data_dir_for("internal-tls-password").with_extension("pw");
+        std::fs::write(&password, "secret\n").unwrap();
+        let password = password.to_str().unwrap().to_owned();
+        let mutual = |extra: &[(&'static str, &str)]| -> Vec<(&'static str, String)> {
+            let mut pairs: Vec<(&'static str, String)> = cluster_variables()
+                .into_iter()
+                .map(|(key, value)| (key, value.to_owned()))
+                .collect();
+            for (key, value) in [
+                ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
+                ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", password.as_str()),
+                ("KNOTREL_CLUSTER_INTERNAL_TLS", "mutual"),
+                ("KNOTREL_CLUSTER_INTERNAL_CA_FILE", ca.as_str()),
+                ("KNOTREL_CLUSTER_INTERNAL_CERT_FILE", cert.as_str()),
+                ("KNOTREL_CLUSTER_INTERNAL_KEY_FILE", key.as_str()),
+                (
+                    "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
+                    "https://n1.knotrel.test:7000",
+                ),
+            ] {
+                pairs.push((key, value.to_owned()));
+            }
+            for (key, value) in extra {
+                pairs.retain(|(name, _)| name != key);
+                if !value.is_empty() {
+                    pairs.push((key, (*value).to_owned()));
+                }
+            }
+            pairs
+        };
+        let load = |name: &str, pairs: &[(&'static str, String)]| {
+            let pairs: Vec<(&str, &str)> = pairs
+                .iter()
+                .map(|(key, value)| (*key, value.as_str()))
+                .collect();
+            load_cluster(name, &pairs)
+        };
+
+        let (config, dir) = load("internal-tls-mutual", &mutual(&[]));
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(cluster.internal_tls(), InternalTlsMode::Mutual);
+        assert_eq!(cluster.internal_tls().as_str(), "mutual");
+        assert!(!cluster.backup_discovery());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // An empty value below removes the variable.
+        let refusals: [(&[(&'static str, &str)], &str); 6] = [
+            (
+                &[("KNOTREL_CLUSTER_INTERNAL_TLS", "on")],
+                "KNOTREL_CLUSTER_INTERNAL_TLS must be off or mutual",
+            ),
+            (
+                &[("KNOTREL_CLUSTER_INTERNAL_CERT_FILE", "")],
+                "KNOTREL_CLUSTER_INTERNAL_TLS=mutual needs KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_INTERNAL_TLS", "off"),
+                    ("KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL", ""),
+                ],
+                "KNOTREL_CLUSTER_INTERNAL_CA_FILE requires KNOTREL_CLUSTER_INTERNAL_TLS=mutual",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_ETCD_AUTH", ""),
+                    ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", ""),
+                ],
+                "KNOTREL_CLUSTER_INTERNAL_TLS=mutual requires KNOTREL_CLUSTER_ETCD_AUTH=password",
+            ),
+            (
+                &[(
+                    "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
+                    "http://n1.knotrel.test:7000",
+                )],
+                "https://",
+            ),
+            (
+                &[(
+                    "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
+                    "https://n2.knotrel.test:7000",
+                )],
+                "not usable as this node's server certificate for n2.knotrel.test",
+            ),
+        ];
+        for (extra, expected) in refusals {
+            let (config, dir) = load("internal-tls-refused", &mutual(extra));
+            let message = config.unwrap_err().to_string();
+            assert!(message.contains(expected), "{expected}: {message}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(InternalTlsMode::parse("Mutual"), None);
+        assert_eq!(InternalTlsMode::parse("off"), Some(InternalTlsMode::Off));
+        assert_eq!(InternalTlsMode::default().as_str(), "off");
+        std::fs::remove_file(password).unwrap();
+    }
+
+    #[test]
     fn cluster_settings_are_refused_without_cluster_mode() {
         for (key, value) in cluster_variables()
             .into_iter()

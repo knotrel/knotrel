@@ -41,7 +41,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::server::danger::ClientCertVerifier;
-use rustls::sign::CertifiedKey;
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 
 use crate::cluster::telemetry::ClusterTelemetry;
@@ -163,29 +163,27 @@ fn build(files: &TlsFiles, contents: &Contents, own_host: &str) -> Result<Materi
     let key = PrivateKeyDer::from_pem_slice(key_pem)
         .map_err(|error| invalid("internal key file", &files.key, &error))?;
     let provider = provider();
-    let certified =
-        CertifiedKey::from_der(chain.clone(), key.clone_key(), &provider).map_err(|error| {
-            invalid(
-                "internal key file",
-                &files.key,
-                &format!(
-                    "{error} (keys are ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 \
+    // `from_der` also refuses a key that does not match the certificate.
+    let certified = CertifiedKey::from_der(chain.clone(), key, &provider).map_err(|error| {
+        invalid(
+            "internal key file",
+            &files.key,
+            &format!(
+                "{error} (keys are ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 \
                      bits, and must match the certificate)"
-                ),
-            )
-        })?;
-    if let Err(error) = certified.keys_match() {
-        return Err(invalid("internal key file", &files.key, &error));
-    }
+            ),
+        )
+    })?;
     let roots = Arc::new(roots);
+    // Building a verifier fails only without roots, refused above.
     let client_verifier =
         WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), Arc::clone(&provider))
             .build()
-            .map_err(|error| invalid("internal CA file", &files.ca, &error))?;
+            .expect("the internal CA file has a certificate");
     let server_verifier =
         WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), Arc::clone(&provider))
             .build()
-            .map_err(|error| invalid("internal CA file", &files.ca, &error))?;
+            .expect("the internal CA file has a certificate");
     check_own(
         end_entity,
         intermediates,
@@ -194,20 +192,20 @@ fn build(files: &TlsFiles, contents: &Contents, own_host: &str) -> Result<Materi
         client_verifier.as_ref(),
     )
     .map_err(|detail| invalid("internal certificate file", &files.cert, &detail))?;
+    // The same certificate and key serve the listener and the client.
+    let own = Arc::new(SingleCertAndKey::from(certified));
     let versions = [&rustls::version::TLS13];
     let mut server = ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&versions)
-        .map_err(|error| error.to_string())?
+        .expect("the ring provider has TLS 1.3 suites")
         .with_client_cert_verifier(Arc::clone(&client_verifier))
-        .with_single_cert(chain.clone(), key.clone_key())
-        .map_err(|error| invalid("internal key file", &files.key, &error))?;
+        .with_cert_resolver(Arc::clone(&own) as Arc<dyn rustls::server::ResolvesServerCert>);
     server.alpn_protocols = vec![ALPN.to_vec()];
     let mut client = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&versions)
-        .map_err(|error| error.to_string())?
+        .expect("the ring provider has TLS 1.3 suites")
         .with_webpki_verifier(server_verifier)
-        .with_client_auth_cert(chain, key)
-        .map_err(|error| invalid("internal key file", &files.key, &error))?;
+        .with_client_cert_resolver(own);
     client.alpn_protocols = vec![ALPN.to_vec()];
     Ok(Material {
         server: Arc::new(server),
@@ -246,8 +244,7 @@ fn check_own(
                 "not usable as this node's client certificate (it must allow clientAuth): {error}"
             )
         })?;
-    let names = super::der::dns_names(end_entity)
-        .map_err(|_| "its subject alternative names cannot be read".to_owned())?;
+    let names = super::der::dns_names(end_entity).map_err(|_| "its names cannot be read")?;
     if let Some(wildcard) = names.iter().find(|name| name.contains('*')) {
         return Err(format!(
             "it has the wildcard name {wildcard}: a node certificate names only its own host"
@@ -331,26 +328,27 @@ impl InternalTls {
             },
             Err(error) => Reload::Failed(error),
         };
-        match &outcome {
-            Reload::Applied => {
-                tracing::info!("new internal TLS material applies to new connections");
-                self.telemetry.internal_tls_reload(true);
-            }
-            Reload::Failed(error) => {
-                tracing::warn!(%error, "the internal TLS material cannot be reloaded; the previous one stays");
-                self.telemetry.internal_tls_reload(false);
-            }
-            Reload::Unchanged => {}
+        if let Reload::Failed(error) = &outcome {
+            tracing::warn!(%error, "the internal TLS material cannot be reloaded; the previous one stays");
+        } else {
+            tracing::info!("new internal TLS material applies to new connections");
         }
+        self.telemetry
+            .internal_tls_reload(outcome == Reload::Applied);
         outcome
     }
 
     /// Reloads every [`RELOAD_EVERY`] on `handle` while `tls` lives.
     pub(crate) fn reload_every(tls: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        Self::reload_each(tls, handle, RELOAD_EVERY);
+    }
+
+    /// Reloads every `period` on `handle` while `tls` lives.
+    fn reload_each(tls: &Arc<Self>, handle: &tokio::runtime::Handle, period: Duration) {
         let weak = Arc::downgrade(tls);
         handle.spawn(async move {
             loop {
-                tokio::time::sleep(RELOAD_EVERY).await;
+                tokio::time::sleep(period).await;
                 let Some(tls) = weak.upgrade() else { return };
                 // Reading files blocks: off the runtime's threads.
                 let _ = tokio::task::spawn_blocking(move || tls.reload()).await;
@@ -495,6 +493,105 @@ mod tests {
         let error =
             InternalTls::load(empty, "n1.knotrel.test", ClusterTelemetry::new()).unwrap_err();
         assert!(error.contains("no certificate"), "{error}");
+        // Files that are not what they should be.
+        let dir = crate::migration::test_support::TempDir::new("internal-tls-garbage");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.0.join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let bad_base64 = write(
+            "bad-base64.pem",
+            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n",
+        );
+        let not_a_cert = write(
+            "not-a-cert.pem",
+            "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n",
+        );
+        let nothing = write("nothing.pem", "no PEM here\n");
+        let cases = [
+            (
+                TlsFiles {
+                    ca: bad_base64.clone(),
+                    ..files("ca", "n1")
+                },
+                "internal CA file",
+            ),
+            (
+                TlsFiles {
+                    ca: not_a_cert,
+                    ..files("ca", "n1")
+                },
+                "internal CA file",
+            ),
+            (
+                TlsFiles {
+                    cert: bad_base64,
+                    ..files("ca", "n1")
+                },
+                "internal certificate file",
+            ),
+            (
+                TlsFiles {
+                    cert: nothing.clone(),
+                    ..files("ca", "n1")
+                },
+                "no certificate",
+            ),
+            (
+                TlsFiles {
+                    key: nothing,
+                    ..files("ca", "n1")
+                },
+                "internal key file",
+            ),
+        ];
+        for (files, expected) in cases {
+            let error =
+                InternalTls::load(files, "n1.knotrel.test", ClusterTelemetry::new()).unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    fn material_debug_output_shows_no_key() {
+        let tls = load("ca", "n1", "n1.knotrel.test").unwrap();
+        let shown = format!("{tls:?} {:?}", tls.current());
+        assert!(shown.contains("n1.knotrel.test"), "{shown}");
+        assert!(shown.contains("Material"), "{shown}");
+        assert!(!shown.contains("PRIVATE"), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn reloads_run_on_their_period_while_the_material_lives() {
+        let dir = crate::migration::test_support::TempDir::new("internal-tls-period");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let copy = |from: &str, to: &str| std::fs::copy(pem(from), dir.0.join(to)).unwrap();
+        copy("ca", "ca.pem");
+        copy("n1", "cert.pem");
+        copy("n1-key", "key.pem");
+        let files = TlsFiles {
+            ca: dir.0.join("ca.pem"),
+            cert: dir.0.join("cert.pem"),
+            key: dir.0.join("key.pem"),
+        };
+        let telemetry = ClusterTelemetry::new();
+        let tls = Arc::new(InternalTls::load(files, "n1.knotrel.test", telemetry.clone()).unwrap());
+        InternalTls::reload_each(
+            &tls,
+            &tokio::runtime::Handle::current(),
+            Duration::from_millis(10),
+        );
+        copy("n1-rotated", "cert.pem");
+        copy("n1-rotated-key", "key.pem");
+        crate::migration::test_support::eventually(async || {
+            telemetry.internal_tls_reloads().0 == 1
+        })
+        .await;
+        // Once the material is gone, the task ends.
+        drop(tls);
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     #[test]

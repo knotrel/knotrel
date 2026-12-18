@@ -271,6 +271,28 @@ mod tests {
     }
 
     #[test]
+    fn a_chain_the_internal_ca_did_not_sign_is_invalid() {
+        use crate::cluster::telemetry::ClusterTelemetry;
+        use crate::internal::tls::{InternalTls, test_certs::files};
+        let tls = InternalTls::load(
+            files("ca", "n1"),
+            "n1.knotrel.test",
+            ClusterTelemetry::new(),
+        )
+        .unwrap();
+        let nodes = cluster();
+        let verify = |chain: &[CertificateDer<'static>]| {
+            verify_client(&tls.current(), chain, &node("n2"), &nodes)
+        };
+        assert_eq!(verify(&[]), Err(Refusal::NoCertificate));
+        assert_eq!(
+            verify(&[der("n1-untrusted")]),
+            Err(Refusal::InvalidCertificate)
+        );
+        assert_eq!(verify(&[der("n2")]), Ok(()));
+    }
+
+    #[test]
     fn the_older_registration_keeps_a_shared_host() {
         // n9 registers n1's host after n1.
         let mut nodes = cluster();

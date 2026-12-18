@@ -70,6 +70,7 @@ use super::image::Kind;
 use super::source::{Final, Snapshotter};
 use super::transfer::{ExportError, ExportHandle, Exports};
 use crate::cluster::telemetry::TlsSide;
+use crate::internal::server::serve as serve_tls;
 use crate::internal::{InternalTls, PeerChain, identity};
 use crate::service::{GraphState, ScopedGraph, Service, Target};
 
@@ -169,17 +170,12 @@ pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::Se
         config.backup_dir().map(std::path::Path::to_path_buf),
         settings.backup_discovery(),
     );
-    let tls = cluster.internal_tls().cloned();
     // Serves until the runtime stops: accept errors are retried inside.
-    handle.spawn(async move {
-        let listener = bind(address).await;
-        match tls {
-            Some(tls) => crate::internal::server::serve(listener, app, tls).await,
-            None => {
-                let _ = axum::serve(listener, app).await;
-            }
-        }
-    });
+    if let Some(tls) = cluster.internal_tls().cloned() {
+        handle.spawn(async move { serve_tls(bind(address).await, app, tls).await });
+    } else {
+        handle.spawn(async move { axum::serve(bind(address).await, app).await });
+    }
 }
 
 /// Binds `address`, retrying every five seconds after a failure.
