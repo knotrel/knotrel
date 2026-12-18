@@ -22,16 +22,26 @@
 //! registered, so it is not asked and not named; the API contract says so.
 //!
 //! The internal route answers backup metadata only (the manifest fields of
-//! the client resource), never a backup file. It needs no transfer token:
-//! like the transfer routes it relies on the deployment conditions of the
-//! internal listener ([ADR 0029] decision 3, as amended for this route on
-//! 2026-12-17), which only cluster nodes can reach. Cluster nodes already
-//! read every tenant's graph identifiers in the catalog.
+//! the client resource), never a backup file. It carries no transfer token:
+//! a listing has no move to bind one to ([ADR 0046] decision 2).
+//!
+//! # Disabled without internal mutual TLS
+//!
+//! [ADR 0046] allows cluster-scope discovery only with internal mutual TLS
+//! (ADR 0034), which is not implemented yet. Until then both the client
+//! route in cluster scope and [`INTERNAL_ROUTE`] answer 409
+//! `cluster_discovery_disabled`, after authorization on the client route
+//! and before anything is read on either; node scope is unchanged. The
+//! logic below runs only in tests, which enable it through
+//! `ClusterSettings::with_backup_discovery_for_test`. The ADR 0034
+//! implementation enables it once it meets ADR 0046 decision 3: one shared
+//! internal client with mutual authentication and node identity, and no
+//! plaintext fallback.
 //!
 //! Cost: one manifest read per backup set on every node, `O(sets)` per node
 //! as in node scope, and one request per registered node.
 //!
-//! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
+//! [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -100,12 +110,31 @@ struct PeerListing {
 }
 
 /// The routes this module adds to the internal listener, for a node whose
-/// backup directory is `dir`.
-pub(crate) fn internal_routes(dir: Option<PathBuf>) -> Router {
+/// backup directory is `dir`. Unless `enabled` (ADR 0046: internal mutual
+/// TLS is active), [`INTERNAL_ROUTE`] refuses every request before reading
+/// its query or the directory.
+pub(crate) fn internal_routes(dir: Option<PathBuf>, enabled: bool) -> Router {
+    if !enabled {
+        return Router::new().route(INTERNAL_ROUTE, get(internal_disabled));
+    }
     Router::new()
         .route(INTERNAL_ROUTE, get(internal_list))
         .with_state(dir.map(Arc::<Path>::from))
 }
+
+/// [`INTERNAL_ROUTE`] while discovery is disabled: 409
+/// `cluster_discovery_disabled`.
+async fn internal_disabled() -> Response {
+    internal_refusal(
+        StatusCode::CONFLICT,
+        "cluster_discovery_disabled",
+        DISABLED_MESSAGE,
+    )
+}
+
+/// Why cluster-scope discovery is refused.
+const DISABLED_MESSAGE: &str =
+    "cluster-scope backup discovery requires internal mutual TLS, which is not active on this node";
 
 /// A refusal of [`INTERNAL_ROUTE`], in the internal listener's error
 /// object: `{"error": {"code": "...", "message": "..."}}`.
@@ -262,6 +291,13 @@ pub(crate) async fn cluster_list(
     let Some(cluster) = service.cluster() else {
         return Err(invalid("scope=cluster needs cluster mode"));
     };
+    if !backups.discovery {
+        return Err(error_response(
+            StatusCode::CONFLICT,
+            ErrorCode::ClusterDiscoveryDisabled,
+            DISABLED_MESSAGE.into(),
+        ));
+    }
     let registrations = cluster.plane().nodes().await.map_err(|error| {
         tracing::warn!(%error, "cannot read the node registrations to list backups");
         error_response(

@@ -1885,7 +1885,7 @@ identifier inside the backup directory and never accept a filesystem path.
 | --- | --- |
 | `POST /v1/graphs/{graph_id}/backups` | 201: writes one backup of the graph, optional body `{"backup_id": "..."}` |
 | `GET /v1/backups?graph_id=&limit=` | The tenant's complete backups, newest first (`limit` 1–1000, default 100; `truncated` when more match) |
-| `GET /v1/backups?scope=cluster&graph_id=&limit=` | New in 1.8, cluster mode: the same on every node of the cluster, each backup with the node that holds it ([backups in a cluster](#backups-in-a-cluster)) |
+| `GET /v1/backups?scope=cluster&graph_id=&limit=` | New in 1.8, cluster mode: the same on every node of the cluster, each backup with the node that holds it; 409 `cluster_discovery_disabled` until internal mutual TLS is active ([backups in a cluster](#backups-in-a-cluster)) |
 | `GET /v1/backups/{backup_id}` | One backup, from its manifest |
 | `POST /v1/backups/{backup_id}/restore` | 201: a new graph restored from the backup, optional body `{"keep_graph_id": true}` |
 | `POST /v1/graphs/{graph_id}/replace` | 200: the graph's content replaced with a backup of it, body `{"backup_id": "..."}` (durable graphs; `external/snapshot` graphs new in 1.5) |
@@ -2140,8 +2140,7 @@ cannot move.
 
 **Backups and owner loss.** Backup directories are per node: a move does
 not take a graph's backups along, and `GET /v1/backups` lists only the
-receiving node's backups. From 1.8, `GET /v1/backups?scope=cluster` on any
-node lists them on every node, with the node that holds each
+receiving node's backups. To find a graph's backups, ask each node
 ([backups in a cluster](#backups-in-a-cluster)). A restore that keeps the
 identity of a graph still in the cluster catalog answers 409
 `graph_id_taken`. A graph whose owner is lost comes back
@@ -2439,9 +2438,23 @@ answers 404 `graph_not_found`; delete a served graph with
 
 ### Backups in a cluster
 
-New in 1.8 ([#406](https://github.com/knotrel/knotrel/issues/406)). Each
-node keeps its backups in its own `KNOTREL_BACKUP_DIR`, and a move does not
-take them along. To find a graph's backups wherever they are, send
+Each node keeps its backups in its own `KNOTREL_BACKUP_DIR`, and a move does
+not take them along.
+
+**Finding a graph's backups today.** Send `GET /v1/backups?graph_id=<id>` to
+each node, at the `url` that `GET /v1/cluster/nodes` lists for it. Each node
+answers with the backups in its own directory.
+
+**Listing them from one node (new in 1.8, not yet available).**
+`GET /v1/backups?scope=cluster` lists a graph's backups on every node at
+once, but only when the nodes talk to each other over internal mutual TLS
+([ADR 0046](architecture/0046-backup-discovery-over-the-internal-listener.md)).
+This release does not provide internal mutual TLS yet, so `scope=cluster`
+answers 409 `cluster_discovery_disabled` (after the role and tenant checks
+below), and the listing in the previous paragraph is the way to go. The rest
+of this section describes `scope=cluster` once it is enabled.
+
+To find a graph's backups wherever they are, send
 `GET /v1/backups?scope=cluster&graph_id=<id>` to any node. The roles are
 those of every backup route: `graph-admin` on the tenant, or `tenant` with
 `tenant-admin`. The role and the tenant are checked before anything else:
@@ -2482,7 +2495,8 @@ all at once and each within 5 seconds. The answer:
   neither asked nor listed, and the listing does not say it is missing. Check
   `GET /v1/cluster/nodes` when you expect a node's backups.
 
-Without cluster mode, `scope=cluster` answers 422 `invalid_request`. A node
+Without cluster mode, `scope=cluster` answers 422 `invalid_request`; without
+internal mutual TLS, 409 `cluster_discovery_disabled`. A node
 without a backup directory answers this scope too, and lists the others. If
 the cluster catalog cannot be read, the answer is 503 `cluster_unavailable`.
 
@@ -2500,8 +2514,9 @@ is planned ([#418](https://github.com/knotrel/knotrel/issues/418)).
 In cluster mode each node also listens on `KNOTREL_CLUSTER_INTERNAL_LISTEN`
 for the data of planned moves between nodes
 ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)) and,
-from 1.8, for the backup listings of
-[backups in a cluster](#backups-in-a-cluster). Its
+from 1.8, for the backup listing of
+[backups in a cluster](#backups-in-a-cluster), which it refuses until
+internal mutual TLS is active. Its
 routes are for cluster nodes only, are described in a separate
 specification, [openapi-internal.yaml](openapi-internal.yaml), and may change
 between releases. The listener serves no client route, clients never need
@@ -2544,7 +2559,7 @@ before it reads anything about the graph.
 | `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
 | `POST /internal/v1/transfers/{graph_id}/cutover` | The write cutover: `{"cutover_position": "<decimal>"}` |
 | `GET /internal/v1/transfers/{graph_id}/image` | The snapshot a `source_managed` graph moves as, `application/octet-stream` |
-| `GET /internal/v1/backups?tenant=&graph_id=&limit=` | New in 1.8: this node's backups of one tenant, metadata only (no backup file), for [backups in a cluster](#backups-in-a-cluster); no transfer headers |
+| `GET /internal/v1/backups?tenant=&graph_id=&limit=` | New in 1.8: this node's backups of one tenant, metadata only (no backup file), for [backups in a cluster](#backups-in-a-cluster); no transfer headers; 409 `cluster_discovery_disabled` until internal mutual TLS is active |
 
 A durable graph moves as its newest checkpoint and the later log records:
 the first three routes, then the cutover. A `source_managed` graph with

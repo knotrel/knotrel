@@ -43,6 +43,7 @@ export const ERROR_CODES = [
   'barrier_not_reached',
   'barrier_position_mismatch',
   'busy',
+  'cluster_discovery_disabled',
   'cluster_node_not_found',
   'cluster_unavailable',
   'commit_unconfirmed',
