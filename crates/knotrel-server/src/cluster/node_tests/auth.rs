@@ -258,6 +258,8 @@ async fn a_transition_node_records_that_it_saw_authentication_on() {
         background: false,
         etcd_auth: EtcdAuthMode::Transition,
         telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
+        internal_tls: None,
+        internal_loopback: false,
     };
     let error = verify_etcd_auth(&link, &dir).await.unwrap_err();
     assert!(error.contains("authentication off"), "{error}");
@@ -300,6 +302,8 @@ fn link_to(plane: Arc<ScriptedPlane>, mode: EtcdAuthMode) -> ControlPlaneLink {
         background: false,
         etcd_auth: mode,
         telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
+        internal_tls: None,
+        internal_loopback: false,
     }
 }
 

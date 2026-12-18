@@ -33,6 +33,8 @@ pub(crate) mod destination;
 pub(crate) mod drain;
 pub(crate) mod image;
 pub(crate) mod listener;
+#[cfg(test)]
+mod mtls_tests;
 pub(crate) mod peer;
 pub(crate) mod recovery;
 pub(crate) mod requests;

@@ -596,7 +596,8 @@ fn a_node_with_an_unusable_internal_url_is_unreachable() {
         .unwrap();
     for url in ["https://n1:7000", "http://", "http://n1:7000/path"] {
         let client = InternalClient::plain();
-        let part = runtime.block_on(remote_part(&client, "n1", url, "/"));
+        let n1 = knotrel_cluster::ClusterNodeId::new("n1").unwrap();
+        let part = runtime.block_on(remote_part(&client, &n1, url, "/"));
         assert_eq!(part.status, NodeStatus::Unreachable, "{url}");
     }
 }

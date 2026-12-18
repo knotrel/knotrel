@@ -745,6 +745,7 @@ experimental knotrel_cluster::ControlPlane::move_request
 experimental knotrel_cluster::ControlPlane::move_requests
 experimental knotrel_cluster::ControlPlane::node
 experimental knotrel_cluster::ControlPlane::nodes
+experimental knotrel_cluster::ControlPlane::nodes_with_creation
 experimental knotrel_cluster::ControlPlane::register_node
 experimental knotrel_cluster::ControlPlane::release
 experimental knotrel_cluster::ControlPlane::remove_graph
@@ -785,6 +786,7 @@ internal     impl core::marker::UnsafeUnpin for knotrel_cluster::ControlPlaneErr
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ControlPlaneError
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ControlPlaneError
 experimental knotrel_cluster::ControlPlaneResult
+experimental knotrel_cluster::CreatedRegistration
 experimental knotrel_cluster::CreateOutcome
 experimental knotrel_cluster::CreateOutcome::Created
 experimental knotrel_cluster::CreateOutcome::Created::0
@@ -3212,6 +3214,8 @@ experimental knotrel_server::ClusterSettings::with_internal_advertise_url
 experimental knotrel_server::ClusterSettings::etcd_auth
 experimental knotrel_server::ClusterSettings::etcd_password_file
 experimental knotrel_server::ClusterSettings::with_etcd_auth
+experimental knotrel_server::ClusterSettings::internal_tls
+experimental knotrel_server::ClusterSettings::with_internal_mutual_tls
 stable       knotrel_server::ConfigError
 stable       impl core::clone::Clone for knotrel_server::ConfigError
 stable       impl core::cmp::Eq for knotrel_server::ConfigError
@@ -3248,6 +3252,26 @@ experimental knotrel_server::EtcdAuthMode::Password
 experimental knotrel_server::EtcdAuthMode::Transition
 experimental knotrel_server::EtcdAuthMode::as_str
 experimental knotrel_server::EtcdAuthMode::parse
+experimental knotrel_server::InternalTlsMode
+experimental impl core::clone::Clone for knotrel_server::InternalTlsMode
+internal     impl core::clone::TrivialClone for knotrel_server::InternalTlsMode
+experimental impl core::cmp::Eq for knotrel_server::InternalTlsMode
+experimental impl core::cmp::PartialEq for knotrel_server::InternalTlsMode
+experimental impl core::default::Default for knotrel_server::InternalTlsMode
+experimental impl core::fmt::Debug for knotrel_server::InternalTlsMode
+experimental impl core::marker::Copy for knotrel_server::InternalTlsMode
+internal     impl core::marker::Freeze for knotrel_server::InternalTlsMode
+experimental impl core::marker::Send for knotrel_server::InternalTlsMode
+internal     impl core::marker::StructuralPartialEq for knotrel_server::InternalTlsMode
+experimental impl core::marker::Sync for knotrel_server::InternalTlsMode
+experimental impl core::marker::Unpin for knotrel_server::InternalTlsMode
+internal     impl core::marker::UnsafeUnpin for knotrel_server::InternalTlsMode
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::InternalTlsMode
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::InternalTlsMode
+experimental knotrel_server::InternalTlsMode::Mutual
+experimental knotrel_server::InternalTlsMode::Off
+experimental knotrel_server::InternalTlsMode::as_str
+experimental knotrel_server::InternalTlsMode::parse
 internal     knotrel_server::GateDecision
 internal     impl core::clone::Clone for knotrel_server::GateDecision
 internal     impl core::clone::TrivialClone for knotrel_server::GateDecision

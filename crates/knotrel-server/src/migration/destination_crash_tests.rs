@@ -65,14 +65,7 @@ async fn run_until(n1: &Node, id: &str, stop: Step) {
     if stop == Step::Begun {
         return;
     }
-    let peer = Arc::new(
-        HttpPeer::new(
-            &crate::internal::InternalClient::plain(),
-            &internal_url(n1).await,
-            request,
-        )
-        .unwrap(),
-    );
+    let peer = Arc::new(HttpPeer::plain_for_test(&internal_url(n1).await, request).unwrap());
     let mut copy = this
         .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
         .await
@@ -250,14 +243,7 @@ struct CutOver<'a> {
 async fn cut_over<'a>(n1: &'a Node, graphs: &'a Graphs, id: &str, root: &'a Path) -> CutOver<'a> {
     let this = prepared(n1, graphs, id, root).await;
     let (mut mv, request) = begin(n1, id).await;
-    let peer = Arc::new(
-        HttpPeer::new(
-            &crate::internal::InternalClient::plain(),
-            &internal_url(n1).await,
-            request,
-        )
-        .unwrap(),
-    );
+    let peer = Arc::new(HttpPeer::plain_for_test(&internal_url(n1).await, request).unwrap());
     let copy = this
         .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
         .await
@@ -308,14 +294,7 @@ async fn a_source_crash_while_copying_aborts_the_move() {
     link(n0.node(), &id, 0).await;
     let this = prepared(&n1, &graphs, &id, &root).await;
     let (mut mv, request) = begin(&n1, &id).await;
-    let peer = Arc::new(
-        HttpPeer::new(
-            &crate::internal::InternalClient::plain(),
-            &internal_url(&n1).await,
-            request,
-        )
-        .unwrap(),
-    );
+    let peer = Arc::new(HttpPeer::plain_for_test(&internal_url(&n1).await, request).unwrap());
     let copy = this
         .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
         .await
@@ -603,14 +582,7 @@ async fn commit_image(n1: &Node, id: &str, linked: bool) {
     assert_eq!(this.kind, Kind::Image);
     this.record_intent().unwrap();
     let (mut mv, request) = begin(n1, id).await;
-    let peer = Arc::new(
-        HttpPeer::new(
-            &crate::internal::InternalClient::plain(),
-            &internal_url(n1).await,
-            request,
-        )
-        .unwrap(),
-    );
+    let peer = Arc::new(HttpPeer::plain_for_test(&internal_url(n1).await, request).unwrap());
     this.copy_image(&mut mv, peer).await.unwrap();
     if linked {
         let snapshots = this

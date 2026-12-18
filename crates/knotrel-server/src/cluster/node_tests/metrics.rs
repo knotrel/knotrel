@@ -124,6 +124,17 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
         ])
     );
     assert_eq!(probes.len(), 1);
+    let refusals = label_values(&samples, "knotrel_cluster_internal_tls_refusals_total");
+    assert_eq!(refusals["side"], set(&["listener", "client"]));
+    let reasons: Vec<_> = crate::internal::Refusal::ALL
+        .iter()
+        .map(|reason| reason.label())
+        .collect();
+    assert_eq!(refusals["reason"], set(&reasons));
+    assert_eq!(refusals.len(), 2);
+    let reloads = label_values(&samples, "knotrel_cluster_internal_tls_reloads_total");
+    assert_eq!(reloads["result"], set(&["success", "failure"]));
+    assert_eq!(reloads.len(), 1);
     assert_eq!(value(&samples, "knotrel_cluster_etcd_auth_fenced"), 0.0);
     assert!(samples.contains_key("knotrel_cluster_etcd_auth_fenced"));
 
@@ -141,6 +152,8 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
         "knotrel_cluster_etcd_authentications_total",
         "knotrel_cluster_etcd_auth_probes_total",
         "knotrel_cluster_etcd_auth_fenced",
+        "knotrel_cluster_internal_tls_refusals_total",
+        "knotrel_cluster_internal_tls_reloads_total",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -156,9 +169,13 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     .collect();
     assert_eq!(families, expected);
     // 36 request counters, 9 + 3 + 3 histograms of 15 buckets, a sum and a
-    // count each, the loss counter, the lease gauge, 21 x 3 audit counters,
-    // 3 x 4 authentication counters, 6 probe counters and the fence gauge.
-    assert_eq!(samples.len(), 36 + (9 + 3 + 3) * 17 + 2 + 63 + 12 + 6 + 1);
+    // count each, the loss counter, the lease gauge, 22 x 3 audit counters,
+    // 3 x 4 authentication counters, 6 probe counters, the fence gauge,
+    // 2 x 9 internal TLS refusal counters and 2 reload counters.
+    assert_eq!(
+        samples.len(),
+        36 + (9 + 3 + 3) * 17 + 2 + 66 + 12 + 6 + 1 + 18 + 2
+    );
 }
 
 #[tokio::test]

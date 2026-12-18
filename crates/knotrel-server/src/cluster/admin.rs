@@ -570,9 +570,13 @@ async fn request_move(
     let read = async {
         let entry = plane.graph(graph.clone()).await?;
         let registration = plane.node(destination.clone()).await?;
-        Ok::<_, ControlPlaneError>((entry, registration))
+        let owner = match &entry {
+            Some(entry) => plane.node(entry.value.owner.clone()).await?,
+            None => None,
+        };
+        Ok::<_, ControlPlaneError>((entry, registration, owner))
     };
-    let (entry, registration) = match read.await {
+    let (entry, registration, owner) = match read.await {
         Ok(read) => read,
         Err(error) => return unavailable(&error),
     };
@@ -585,6 +589,23 @@ async fn request_move(
     let Some(registration) = registration else {
         return refused("the destination is not registered");
     };
+    // A move needs the same internal TLS setting on both nodes (ADR 0034
+    // decision 4); an unregistered owner is the destination's to refuse.
+    if let Some(owner) = owner {
+        let mixed = crate::cluster::mixed_internal_tls(
+            (
+                &owner.value.node,
+                owner.value.internal_url.starts_with("https://"),
+            ),
+            (
+                &registration.value.node,
+                registration.value.internal_url.starts_with("https://"),
+            ),
+        );
+        if let Some(reason) = mixed {
+            return refused(&reason);
+        }
+    }
     let Some(capacity) = Capacity::decode(&registration.value.advertised) else {
         return refused("the destination advertises no capacity this node reads");
     };

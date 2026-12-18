@@ -139,14 +139,7 @@ async fn a_bound_passing_while_the_control_plane_is_unreachable_keeps_writes_sus
         ledger.write(&n0, &id, "before").await;
         let this = prepared(&n1, &graphs, &id, &root).await;
         let (mut mv, request) = begin(&n1, &id).await;
-        let peer = Arc::new(
-            HttpPeer::new(
-                &crate::internal::InternalClient::plain(),
-                &internal_url(&n1).await,
-                request,
-            )
-            .unwrap(),
-        );
+        let peer = Arc::new(HttpPeer::plain_for_test(&internal_url(&n1).await, request).unwrap());
         let mut copy = this
             .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
             .await

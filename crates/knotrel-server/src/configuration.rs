@@ -89,10 +89,14 @@ enum Setting {
     ClusterCutoverTimeoutMs,
     ClusterTenantMaxGraphs,
     ClusterAntiAffinity,
+    ClusterInternalTls,
+    ClusterInternalCaFile,
+    ClusterInternalCertFile,
+    ClusterInternalKeyFile,
 }
 
 impl Setting {
-    const ALL: [Self; 54] = [
+    const ALL: [Self; 58] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -147,6 +151,10 @@ impl Setting {
         Self::ClusterCutoverTimeoutMs,
         Self::ClusterTenantMaxGraphs,
         Self::ClusterAntiAffinity,
+        Self::ClusterInternalTls,
+        Self::ClusterInternalCaFile,
+        Self::ClusterInternalCertFile,
+        Self::ClusterInternalKeyFile,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -205,6 +213,10 @@ impl Setting {
             Self::ClusterCutoverTimeoutMs => "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
             Self::ClusterTenantMaxGraphs => "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
             Self::ClusterAntiAffinity => "KNOTREL_CLUSTER_ANTI_AFFINITY",
+            Self::ClusterInternalTls => "KNOTREL_CLUSTER_INTERNAL_TLS",
+            Self::ClusterInternalCaFile => "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
+            Self::ClusterInternalCertFile => "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
+            Self::ClusterInternalKeyFile => "KNOTREL_CLUSTER_INTERNAL_KEY_FILE",
         }
     }
 
@@ -1331,6 +1343,11 @@ impl ServerConfig {
             }
         };
         link.etcd_auth = settings.etcd_auth;
+        link.internal_tls = internal_tls(&settings, &link)?;
+        #[cfg(test)]
+        {
+            link.internal_loopback = settings.internal_loopback;
+        }
         settings.link = Some(link);
         self.cluster = Some(settings);
         Ok(self)
@@ -2196,6 +2213,50 @@ impl EtcdAuthMode {
     }
 }
 
+/// How a cluster node protects its internal listener and its requests to
+/// other nodes' (`KNOTREL_CLUSTER_INTERNAL_TLS`, experimental, new in 1.8,
+/// [ADR 0034]).
+///
+/// ```
+/// use knotrel_server::InternalTlsMode;
+///
+/// assert_eq!(InternalTlsMode::default(), InternalTlsMode::Off);
+/// assert_eq!(InternalTlsMode::parse("mutual"), Some(InternalTlsMode::Mutual));
+/// assert_eq!(InternalTlsMode::Mutual.as_str(), "mutual");
+/// ```
+///
+/// [ADR 0034]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0034-internal-listener-mutual-tls.md
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InternalTlsMode {
+    /// `off`: plain HTTP, as in 1.7. The deployment must keep the internal
+    /// network private and protect its traffic (a service mesh, an
+    /// encrypted overlay).
+    #[default]
+    Off,
+    /// `mutual`: TLS 1.3 with a certificate on both ends. Each node checks
+    /// that the other's certificate names the host of that node's
+    /// registered internal URL, and never falls back to plain HTTP.
+    /// Requires etcd authentication ([`EtcdAuthMode::Password`]).
+    Mutual,
+}
+
+impl InternalTlsMode {
+    /// The setting's value: `off` or `mutual`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Mutual => "mutual",
+        }
+    }
+
+    /// Parses a value of `KNOTREL_CLUSTER_INTERNAL_TLS`.
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Off, Self::Mutual]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+    }
+}
+
 /// Cluster mode settings (experimental, new in 1.5, [ADR 0024]): this
 /// node's identity, the client URL returned in owner hints, the internal
 /// listener for migration traffic, the etcd control plane, the bound of
@@ -2230,11 +2291,17 @@ pub struct ClusterSettings {
     cutover_timeout: Duration,
     tenant_max_graphs: Option<u64>,
     anti_affinity: AntiAffinity,
+    /// `KNOTREL_CLUSTER_INTERNAL_TLS` and, with `mutual`, its files.
+    internal_tls: InternalTlsMode,
+    internal_tls_files: Option<crate::internal::tls::TlsFiles>,
     /// Whether cluster-scope backup discovery is enabled. ADR 0046 allows
-    /// it only with internal mutual TLS (ADR 0034), which this release does
-    /// not implement: only tests set it
-    /// (`with_backup_discovery_for_test`).
+    /// it only with internal mutual TLS (ADR 0034); only tests set it
+    /// without (`with_backup_discovery_for_test`).
     backup_discovery: bool,
+    /// Whether this node's internal client connects every peer at
+    /// 127.0.0.1, so tests can name nodes by hosts that do not resolve.
+    #[cfg(test)]
+    internal_loopback: bool,
     /// The connection to the control plane: built from `etcd` by
     /// [`ServerConfig::with_cluster`], or injected by a test.
     link: Option<crate::cluster::ControlPlaneLink>,
@@ -2307,7 +2374,11 @@ impl ClusterSettings {
             cutover_timeout: Self::DEFAULT_CUTOVER_TIMEOUT,
             tenant_max_graphs: None,
             anti_affinity: AntiAffinity::None,
+            internal_tls: InternalTlsMode::Off,
+            internal_tls_files: None,
             backup_discovery: false,
+            #[cfg(test)]
+            internal_loopback: false,
             link: None,
         })
     }
@@ -2390,24 +2461,32 @@ impl ClusterSettings {
     }
 
     /// Sets the URL other nodes use to reach this node's internal listener
-    /// (`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`): an `http://` origin such
-    /// as `http://10.0.0.1:7000`, with the same rules as the advertised
-    /// client URL. The internal transfer speaks plain HTTP over a private
-    /// network or mesh ([ADR 0029]); `https://` is refused until native TLS
-    /// (planned, #223). Needed when the internal listener binds
-    /// every interface (`0.0.0.0` or `[::]`) and other nodes reach it at an
-    /// address other than the client URL's host, or through a proxy.
+    /// (`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`): an origin such as
+    /// `http://10.0.0.1:7000`, with the same rules as the advertised client
+    /// URL. Needed when the internal listener binds every interface
+    /// (`0.0.0.0` or `[::]`) and other nodes reach it at an address other
+    /// than the client URL's host, or through a proxy.
     ///
-    /// Without it, other nodes use `http://` and the internal listener's
-    /// address, or, when the listener binds every interface, the advertised
-    /// client URL's host with the internal listener's port.
+    /// Without internal TLS (the default) it must use `http://`: the
+    /// internal transfer speaks plain HTTP over a private network or mesh
+    /// ([ADR 0029]). With [`InternalTlsMode::Mutual`] (set it first with
+    /// [`Self::with_internal_mutual_tls`]) it must use `https://`, and its
+    /// host is the name this node's internal certificate must carry
+    /// ([ADR 0033]).
+    ///
+    /// Without it, other nodes use the internal listener's address, or,
+    /// when the listener binds every interface, the advertised client URL's
+    /// host with the internal listener's port, over `http://` (or
+    /// `https://` with mutual TLS).
     ///
     /// # Errors
     ///
     /// [`ConfigError`] naming `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` when
-    /// the value is not such an origin, or uses `https://`.
+    /// the value is not such an origin, or its scheme does not match
+    /// `KNOTREL_CLUSTER_INTERNAL_TLS`.
     ///
     /// [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
+    /// [ADR 0033]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0033-node-identity-and-certificate-binding.md
     ///
     /// ```
     /// use knotrel_server::ClusterSettings;
@@ -2419,15 +2498,95 @@ impl ClusterSettings {
     /// ```
     pub fn with_internal_advertise_url(mut self, url: &str) -> Result<Self, ConfigError> {
         let origin = parse_origin(Setting::ClusterInternalAdvertiseUrl, url, false)?;
-        if origin.starts_with("https://") {
-            return Err(ConfigError(format!(
-                "{} must use http://: the internal transfer runs over plain HTTP on a private \
-                 network or mesh, and native TLS is planned (#223)",
-                Setting::ClusterInternalAdvertiseUrl
-            )));
-        }
+        check_internal_scheme(self.internal_tls, &origin)?;
         self.internal_advertise_url = Some(origin);
         Ok(self)
+    }
+
+    /// Turns on internal mutual TLS (`KNOTREL_CLUSTER_INTERNAL_TLS=mutual`,
+    /// experimental, new in 1.8, [ADR 0034]): `ca_file` holds the internal
+    /// CA bundle, `cert_file` this node's certificate chain and `key_file`
+    /// its private key, all PEM (`KNOTREL_CLUSTER_INTERNAL_CA_FILE`,
+    /// `_CERT_FILE`, `_KEY_FILE`).
+    ///
+    /// [`ServerConfig::with_cluster`] loads them and refuses a certificate
+    /// that does not chain to the CA, does not allow both server and client
+    /// use, is not valid for the host of the internal advertise URL, or has
+    /// a wildcard name ([ADR 0033] decision 2); it also requires
+    /// [`EtcdAuthMode::Password`]. The node reads the files again every 30
+    /// seconds: new material applies to new connections, and material that
+    /// does not load keeps the previous one.
+    ///
+    /// The internal advertise URL becomes `https://`: call this before
+    /// [`Self::with_internal_advertise_url`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming the variable of an empty path, or naming
+    /// `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` when an `http://` internal
+    /// advertise URL is set already.
+    ///
+    /// [ADR 0033]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0033-node-identity-and-certificate-binding.md
+    /// [ADR 0034]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0034-internal-listener-mutual-tls.md
+    ///
+    /// ```
+    /// use knotrel_server::{ClusterSettings, InternalTlsMode};
+    ///
+    /// let cluster = ClusterSettings::new("n1", "https://n1.example:8080", "0.0.0.0:7443".parse()?)?
+    ///     .with_internal_mutual_tls(
+    ///         "/etc/knotrel/internal-ca.pem",
+    ///         "/etc/knotrel/internal.pem",
+    ///         "/etc/knotrel/internal-key.pem",
+    ///     )?
+    ///     .with_internal_advertise_url("https://n1.internal:7443")?;
+    /// assert_eq!(cluster.internal_tls(), InternalTlsMode::Mutual);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn with_internal_mutual_tls(
+        mut self,
+        ca_file: impl Into<std::path::PathBuf>,
+        cert_file: impl Into<std::path::PathBuf>,
+        key_file: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        let files = crate::internal::tls::TlsFiles {
+            ca: ca_file.into(),
+            cert: cert_file.into(),
+            key: key_file.into(),
+        };
+        for (key, path) in [
+            (Setting::ClusterInternalCaFile, &files.ca),
+            (Setting::ClusterInternalCertFile, &files.cert),
+            (Setting::ClusterInternalKeyFile, &files.key),
+        ] {
+            if path.as_os_str().is_empty() {
+                return Err(ConfigError(format!("{key} must be a nonempty file path")));
+            }
+        }
+        if let Some(url) = &self.internal_advertise_url {
+            check_internal_scheme(InternalTlsMode::Mutual, url)?;
+        }
+        self.internal_tls = InternalTlsMode::Mutual;
+        self.internal_tls_files = Some(files);
+        Ok(self)
+    }
+
+    /// How this node protects its internal traffic
+    /// (`KNOTREL_CLUSTER_INTERNAL_TLS`).
+    pub fn internal_tls(&self) -> InternalTlsMode {
+        self.internal_tls
+    }
+
+    /// The internal TLS files, with [`InternalTlsMode::Mutual`].
+    pub(crate) fn internal_tls_files(&self) -> Option<&crate::internal::tls::TlsFiles> {
+        self.internal_tls_files.as_ref()
+    }
+
+    /// Connects this node's internal client to every peer at 127.0.0.1,
+    /// whatever the host of its URL (test instrumentation).
+    #[cfg(test)]
+    pub(crate) fn with_internal_loopback_for_test(mut self) -> Self {
+        self.internal_loopback = true;
+        self
     }
 
     /// This node's identifier (`KNOTREL_CLUSTER_NODE_ID`).
@@ -2581,8 +2740,7 @@ impl ClusterSettings {
 
     /// Whether cluster-scope backup discovery (`GET /v1/backups?scope=cluster`
     /// and the internal listing route) is enabled. [ADR 0046] allows it only
-    /// with internal mutual TLS, which is not implemented yet: `false`
-    /// outside tests.
+    /// with internal mutual TLS: `false` outside tests for now.
     ///
     /// [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
     pub(crate) fn backup_discovery(&self) -> bool {
@@ -2641,6 +2799,9 @@ impl ClusterSettings {
             background,
             etcd_auth: EtcdAuthMode::None,
             telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
+            internal_tls: None,
+            #[cfg(test)]
+            internal_loopback: false,
         });
         self
     }
@@ -2656,7 +2817,7 @@ fn cluster_settings(
     settings: &BTreeMap<Setting, String>,
     address: SocketAddr,
 ) -> Result<Option<ClusterSettings>, ConfigError> {
-    const DEPENDENT: [Setting; 13] = [
+    const DEPENDENT: [Setting; 17] = [
         Setting::ClusterNodeId,
         Setting::ClusterAdvertiseUrl,
         Setting::ClusterInternalListen,
@@ -2670,6 +2831,10 @@ fn cluster_settings(
         Setting::ClusterCutoverTimeoutMs,
         Setting::ClusterTenantMaxGraphs,
         Setting::ClusterAntiAffinity,
+        Setting::ClusterInternalTls,
+        Setting::ClusterInternalCaFile,
+        Setting::ClusterInternalCertFile,
+        Setting::ClusterInternalKeyFile,
     ];
     match settings.get(&Setting::Cluster).map(String::as_str) {
         Some("true") => {}
@@ -2729,6 +2894,7 @@ fn cluster_settings(
         required(Setting::ClusterEtcdCertFile)?,
         required(Setting::ClusterEtcdKeyFile)?,
     )?;
+    let cluster = internal_tls_settings(settings, cluster)?;
     let cluster = match settings.get(&Setting::ClusterInternalAdvertiseUrl) {
         Some(value) => cluster.with_internal_advertise_url(value)?,
         None => cluster,
@@ -2777,6 +2943,70 @@ fn cluster_settings(
     Ok(Some(cluster))
 }
 
+/// Applies `KNOTREL_CLUSTER_INTERNAL_TLS` and its files to `cluster`: the
+/// files are required with `mutual` and refused with `off`.
+fn internal_tls_settings(
+    settings: &BTreeMap<Setting, String>,
+    cluster: ClusterSettings,
+) -> Result<ClusterSettings, ConfigError> {
+    const FILES: [Setting; 3] = [
+        Setting::ClusterInternalCaFile,
+        Setting::ClusterInternalCertFile,
+        Setting::ClusterInternalKeyFile,
+    ];
+    let mode = match settings.get(&Setting::ClusterInternalTls) {
+        Some(value) => InternalTlsMode::parse(value).ok_or_else(|| {
+            ConfigError(format!(
+                "{} must be off or mutual",
+                Setting::ClusterInternalTls
+            ))
+        })?,
+        None => InternalTlsMode::Off,
+    };
+    match mode {
+        InternalTlsMode::Off => match FILES.iter().find(|key| settings.contains_key(key)) {
+            Some(key) => Err(ConfigError(format!(
+                "{key} requires {}=mutual",
+                Setting::ClusterInternalTls
+            ))),
+            None => Ok(cluster),
+        },
+        InternalTlsMode::Mutual => {
+            let [ca, cert, key] = FILES.map(|key| {
+                settings.get(&key).cloned().ok_or_else(|| {
+                    ConfigError(format!(
+                        "{}=mutual needs {key}",
+                        Setting::ClusterInternalTls
+                    ))
+                })
+            });
+            cluster.with_internal_mutual_tls(ca?, cert?, key?)
+        }
+    }
+}
+
+/// Refuses an internal advertise URL `origin` whose scheme does not match
+/// `mode`: `http://` without internal TLS, `https://` with mutual TLS
+/// (ADR 0034 decision 1).
+fn check_internal_scheme(mode: InternalTlsMode, origin: &str) -> Result<(), ConfigError> {
+    let tls = origin.starts_with("https://");
+    match (mode, tls) {
+        (InternalTlsMode::Off, true) => Err(ConfigError(format!(
+            "{} must use http:// with {}=off: the internal transfer then runs over plain HTTP on \
+             a private network or mesh; use {}=mutual for native TLS",
+            Setting::ClusterInternalAdvertiseUrl,
+            Setting::ClusterInternalTls,
+            Setting::ClusterInternalTls
+        ))),
+        (InternalTlsMode::Mutual, false) => Err(ConfigError(format!(
+            "{} must use https:// with {}=mutual",
+            Setting::ClusterInternalAdvertiseUrl,
+            Setting::ClusterInternalTls
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// The first unmet prerequisite of cluster mode, if any: a data directory,
 /// the storage format opt-in (cluster mode writes the catalog format with
 /// ownership epochs, ADR 0026) and a control plane.
@@ -2807,6 +3037,33 @@ fn cluster_prerequisite(
     } else {
         None
     }
+}
+
+/// Checks internal mutual TLS (ADR 0034 decision 1) and loads its material:
+/// `None` with `off`. `mutual` requires etcd authentication (Q6), and this
+/// node's certificate must pass ADR 0033 decision 2 for the host of its
+/// internal URL.
+fn internal_tls(
+    settings: &ClusterSettings,
+    link: &crate::cluster::ControlPlaneLink,
+) -> Result<Option<std::sync::Arc<crate::internal::InternalTls>>, ConfigError> {
+    let url = crate::cluster::internal_url(settings);
+    check_internal_scheme(settings.internal_tls, &url)?;
+    let Some(files) = settings.internal_tls_files() else {
+        return Ok(None);
+    };
+    if settings.etcd_auth != EtcdAuthMode::Password {
+        return Err(ConfigError(format!(
+            "{}=mutual requires {}=password: without etcd authentication any node could rewrite \
+             another node's registration, which binds its certificate",
+            Setting::ClusterInternalTls,
+            Setting::ClusterEtcdAuth
+        )));
+    }
+    let host = crate::internal::tls::url_host(&url).unwrap_or_default();
+    crate::internal::InternalTls::load(files.clone(), host, link.telemetry.clone())
+        .map(|tls| Some(std::sync::Arc::new(tls)))
+        .map_err(|error| ConfigError(format!("{}: {error}", Setting::ClusterInternalTls)))
 }
 
 /// Refuses an internal listener on the client listener's address. Port 0
@@ -2952,6 +3209,10 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
                 "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
                 "KNOTREL_CLUSTER_ANTI_AFFINITY",
+                "KNOTREL_CLUSTER_INTERNAL_TLS",
+                "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
+                "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
+                "KNOTREL_CLUSTER_INTERNAL_KEY_FILE",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -4316,7 +4577,7 @@ pub(crate) mod tests {
         assert!(
             message.contains("KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL")
                 && message.contains("http://")
-                && message.contains("#223"),
+                && message.contains("KNOTREL_CLUSTER_INTERNAL_TLS=off"),
             "{message}"
         );
         let _ = std::fs::remove_dir_all(&https_dir);
