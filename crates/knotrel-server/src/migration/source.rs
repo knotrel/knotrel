@@ -204,6 +204,35 @@ impl Gates {
         }
     }
 
+    /// Whether a graph's write cutover is stuck at `now`: its bound passed
+    /// and writes are still refused, or its outcome is unknown
+    /// (`GET /ready/cluster`). O(graphs with a gate entry): those with
+    /// writes in flight or in a cutover.
+    pub(crate) fn stuck(&self, now: Instant) -> bool {
+        self.graphs.lock().values().any(|gate| match gate.closed {
+            Some(Closed::Until(deadline)) => now >= deadline,
+            Some(Closed::Unsettled) => true,
+            None => false,
+        })
+    }
+
+    /// Starts the cutover of `graph` at `epoch` until `deadline`, or
+    /// records `status` for it, as a move would ([`Self::begin`],
+    /// [`Self::record`]).
+    #[cfg(test)]
+    pub(crate) fn set_for_test(
+        &self,
+        graph: &str,
+        epoch: Epoch,
+        status: Option<SourceStatus>,
+        deadline: Instant,
+    ) {
+        match status {
+            None => self.begin(graph, epoch, deadline).unwrap(),
+            Some(status) => self.record(graph, epoch, status, deadline),
+        }
+    }
+
     /// The number of admitted writes of `graph` still running.
     fn in_flight(&self, graph: &str) -> usize {
         self.graphs
@@ -531,6 +560,17 @@ impl Cutover {
             self.exports.close(&self.graph);
             let plane = Arc::clone(self.cluster.plane());
             let released = source.release(plane.as_ref()).await;
+            let event = crate::cluster::audit::Event::new(
+                crate::cluster::audit::Kind::Release,
+                &self.cluster,
+            )
+            .graph(&self.graph)
+            .epoch(self.epoch);
+            // From `HandedOver`, a release answers `Ok` only once released.
+            match &released {
+                Ok(_) => event.applied("handed over to the move's destination"),
+                Err(error) => event.failed(error),
+            }
             warn_failed(self.graph.as_str(), "releasing the claim", released);
             if source.status() == SourceStatus::Released {
                 self.remove_copy();
@@ -542,10 +582,24 @@ impl Cutover {
             SourceStatus::Resumed | SourceStatus::Lost => {
                 self.exports.close(&self.graph);
                 tracing::info!(graph = %self.graph, ?status, "the move ended without a commit");
+                crate::cluster::audit::Event::new(
+                    crate::cluster::audit::Kind::MoveAbort,
+                    &self.cluster,
+                )
+                .graph(&self.graph)
+                .epoch(self.epoch)
+                .applied("the move ended without a commit; the source keeps or lost the graph");
                 true
             }
             SourceStatus::Released => {
                 tracing::info!(graph = %self.graph, "the move committed; the claim is released");
+                crate::cluster::audit::Event::new(
+                    crate::cluster::audit::Kind::MoveCommit,
+                    &self.cluster,
+                )
+                .graph(&self.graph)
+                .epoch(self.epoch)
+                .applied("the move committed; the source released its claim");
                 true
             }
             SourceStatus::Draining

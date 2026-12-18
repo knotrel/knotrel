@@ -335,24 +335,41 @@ async fn two_concurrent_requests_share_one_failed_load() {
 /// the graph.
 #[tokio::test]
 async fn a_timed_out_request_neither_cancels_nor_restarts_the_load() {
+    // The load takes longer than the request timeout, so the request that
+    // starts it times out whatever the runner's speed. The second request
+    // joins the load once it is seen running, halfway through the window
+    // in which it can join and still get the graph: from `DELAY - TIMEOUT`
+    // after the load starts (later, its own timeout ends after the load
+    // finishes) to `DELAY` (the load is done). Half the timeout of slack is
+    // left on each side: for the load's admission, rebuild and install,
+    // slow under coverage instrumentation, and for noticing the load. The
+    // timeout is also long enough for the setup's requests on a slow
+    // runner.
+    const TIMEOUT: Duration = Duration::from_millis(5000);
+    const DELAY: Duration = Duration::from_millis(7000);
     let dir = TempDir::new("timeout");
     let app = server(
         config(&dir)
-            .with_request_timeout(Duration::from_millis(3000))
+            .with_request_timeout(TIMEOUT)
             .unwrap()
-            .with_load_delay_for_test(Duration::from_millis(4000)),
+            .with_load_delay_for_test(DELAY),
     );
     let id = create(&app, json!({"mode": "durable", "residency": "bounded"})).await;
     let edges = fill_until_unloaded(&app, &id).await;
     let before = loads(&app).await;
-    // The first request times out whatever the runner's speed: the load
-    // takes longer than the request timeout. The timeout is long enough
-    // for the setup's requests on a slow runner.
     let first = stats(&app, &id);
     let second = async {
-        // Joins the load halfway; its own timeout ends a second after the
-        // load's delay does.
-        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let start = Instant::now();
+        while resource(&app, &id).await["residency_state"] != "loading" {
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "the first request never started the load"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(DELAY - TIMEOUT / 2).await;
+        // Still loading: the request below joins the load in flight.
+        assert_eq!(resource(&app, &id).await["residency_state"], "loading");
         stats(&app, &id).await
     };
     let (first, second) = tokio::join!(first, second);

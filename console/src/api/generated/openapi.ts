@@ -47,6 +47,35 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/ready/cluster': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /**
+     * Cluster readiness probe (new in 1.8)
+     * @description Reports whether this node serves its graphs. In cluster mode it answers 200 only when
+     *     `/ready` answers 200 and the node holds its node lease, has finished claiming its
+     *     graphs again after it started, last reached etcd, and has no write cutover stuck past
+     *     its bound. Use it to wait for a node before restarting the next one in a rolling
+     *     restart, and as the readiness probe of an orchestrator. Outside cluster mode it
+     *     answers as `/ready`, with an empty `reasons` list. `/ready` itself is unchanged.
+     *
+     *     Like `/ready`, it is a probe: no graph lock, no admission permit, no call to etcd,
+     *     always `Cache-Control: no-store`, and answered while draining. It never names a graph
+     *     or a tenant.
+     */
+    get: operations['get_cluster_ready'];
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/metrics': {
     parameters: {
       query?: never;
@@ -1298,6 +1327,17 @@ export interface paths {
      *     `KNOTREL_BACKUP_DIR`, newest first, read from their manifests. Sets without a manifest
      *     or with an unreadable one are skipped. Another tenant's backups are never listed.
      *     `O(sets)` manifest reads per request.
+     *
+     *     **Cluster scope (new in 1.8, cluster mode).** With `scope=cluster`, any node lists the
+     *     tenant's backups on every registered node, each with the `node` that holds it, and
+     *     adds `partial` and `nodes` to the answer. The role and the tenant are checked first: a refused
+     *     request reads nothing and asks no node. The node asks the others over their internal
+     *     listeners, all at once, each within 5 seconds. A node that does not answer, or answers
+     *     something unusable, is named `unreachable` or `failed` and makes the listing `partial`:
+     *     its backups may be missing. A node whose cluster lease has expired is not registered,
+     *     so it is neither asked nor named. `limit` applies to the merged listing. A node without
+     *     `KNOTREL_BACKUP_DIR` answers in this scope too, its own status `backups_disabled`.
+     *     `O(sets)` manifest reads on each node and one request per other registered node.
      */
     get: operations['list_backups'];
     put?: never;
@@ -2319,6 +2359,31 @@ export interface components {
         | 'stale'
         | 'desynchronized';
     };
+    ClusterReadinessResponse: {
+      /**
+       * @description `ready` with 200. With 503, the state `/ready` reports when it is not ready
+       *     (`ReadinessNotReadyResponse`), otherwise the first entry of `reasons`.
+       * @example ready
+       * @example claiming
+       * @example draining
+       */
+      status: string;
+      /**
+       * @description Every cluster reason that holds, in this order; empty outside cluster mode and
+       *     when the node serves its graphs. Treat a value not listed here as not ready.
+       *
+       *     - `no_lease`: the node holds no valid node lease, so it serves no graph: it has
+       *       not joined yet, its lease expired, or it left the cluster during a shutdown.
+       *     - `etcd_unreachable`: the node's last join or lease renewal did not reach etcd.
+       *       It may still serve until its lease ends, but cannot renew, claim or find other
+       *       owners.
+       *     - `claiming`: since it started, the node has not finished resolving its moves and
+       *       claiming its graphs again.
+       *     - `cutover_stuck`: a move from this node is in a write cutover that outlasted
+       *       `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet.
+       */
+      reasons: string[];
+    };
     ServerInfo: {
       /**
        * @description Configured connectivity engine. `cluster-forest` is new in 1.1 (stable value,
@@ -2543,6 +2608,8 @@ export interface components {
       files: number;
       /** @description Total size of those files. */
       size_bytes: number;
+      /** @description New in 1.8, in a `scope=cluster` listing only: the cluster node whose backup directory holds the set. Restore it on that node. */
+      node?: string;
     };
     /** @description A backup just written, with what the copy did. */
     BackupCreated: components['schemas']['Backup'] & {
@@ -2554,6 +2621,19 @@ export interface components {
       backups: components['schemas']['Backup'][];
       /** @description More backups match than `limit`. */
       truncated: boolean;
+      /** @description New in 1.8, with `scope=cluster` only: at least one node is `unreachable` or `failed`, so its backups may be missing from `backups`. */
+      partial?: boolean;
+      /** @description New in 1.8, with `scope=cluster` only: every node asked, in identifier order, this node included. */
+      nodes?: components['schemas']['ClusterBackupNode'][];
+    };
+    ClusterBackupNode: {
+      /** @description The cluster node's identifier. */
+      node: string;
+      /**
+       * @description `listed`: its backups are in the listing. `backups_disabled`: it has no `KNOTREL_BACKUP_DIR`, so no backups. `unreachable`: no answer from its internal listener (refused connection, no answer within 5 seconds, or an internal URL that is not `http://`). `failed`: an error (for this node: its backup directory cannot be listed), an answer that is not a listing, or a listing with an entry of another tenant or graph (none of its entries is kept).
+       * @enum {string}
+       */
+      status: 'listed' | 'backups_disabled' | 'unreachable' | 'failed';
     };
     /** @description Optional body of `POST /v1/backups/{backup_id}/restore`. */
     RestoreRequest: {
@@ -3414,7 +3494,11 @@ export interface operations {
       /**
        * @description Server is not ready: starting up, draining for shutdown or graph worker failed
        *     (both modes); in source-managed mode also uninitialized, loading, catching up,
-       *     stale (expired feeder lease) or desynchronized. A probe that exceeded
+       *     stale (expired feeder lease) or desynchronized. In cluster mode (Experimental,
+       *     new in 1.8) also `unavailable` while the node is stopped because etcd
+       *     authentication was turned off without the rollback record
+       *     (`KNOTREL_CLUSTER_ETCD_AUTH=password`, or `transition` once authentication was
+       *     seen on); it becomes ready again by itself once authentication is on. A probe that exceeded
        *     `KNOTREL_REQUEST_TIMEOUT_MS` would instead get an `ErrorOutcome` with
        *     `request_timeout`; the probe takes no lock, so this does not happen in practice.
        */
@@ -3425,6 +3509,52 @@ export interface operations {
         };
         content: {
           'application/json': components['schemas']['ReadinessNotReadyResponse'];
+        };
+      };
+    };
+  };
+  get_cluster_ready: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The node serves its graphs */
+      200: {
+        headers: {
+          'Cache-Control'?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "status": "ready",
+           *       "reasons": []
+           *     }
+           */
+          'application/json': components['schemas']['ClusterReadinessResponse'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /**
+       * @description The node does not serve its graphs now. `status` is the state `/ready` reports when
+       *     `/ready` is not ready, and otherwise the first cluster reason. `reasons` lists every
+       *     cluster reason that holds, in order: `no_lease`, `etcd_unreachable`, `claiming`,
+       *     `cutover_stuck`. Treat any other value as not ready: reasons may be added. A node
+       *     stopped because etcd authentication was turned off unexpectedly answers `unavailable`,
+       *     as `/ready` does.
+       */
+      503: {
+        headers: {
+          'Cache-Control'?: string;
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ClusterReadinessResponse'];
         };
       };
     };
@@ -6206,6 +6336,8 @@ export interface operations {
         graph_id?: string;
         /** @description Maximum number of backups. */
         limit?: number;
+        /** @description `node`: this node's backup directory. `cluster` (new in 1.8, cluster mode only): the backup directories of every registered node. */
+        scope?: 'node' | 'cluster';
       };
       header?: never;
       path?: never;
@@ -6213,7 +6345,7 @@ export interface operations {
     };
     requestBody?: never;
     responses: {
-      /** @description The tenant's backups, newest first */
+      /** @description The tenant's backups, newest first; with `scope=cluster`, also `partial` and `nodes`, and `node` on every backup */
       200: {
         headers: {
           'Cache-Control'?: 'no-store';
@@ -6225,7 +6357,7 @@ export interface operations {
       };
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
-      /** @description `backups_disabled`: no `KNOTREL_BACKUP_DIR`. */
+      /** @description `backups_disabled`: no `KNOTREL_BACKUP_DIR` (node scope only). */
       409: {
         headers: {
           [name: string]: unknown;
@@ -6234,9 +6366,25 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      422: components['responses']['GraphInvalid'];
+      /** @description `invalid_request`: an unknown or repeated parameter, a `limit` out of range, an unknown `scope`, or `scope=cluster` without cluster mode; a malformed `tenant`. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
       429: components['responses']['RateLimited'];
-      503: components['responses']['DrainingOrTimeout'];
+      /** @description `cluster_unavailable` (`scope=cluster`): the node registrations cannot be read from the cluster catalog. `unavailable` (node scope): this node's backup directory cannot be listed. Also draining or request timeout, as on every route. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
     };
   };
   get_backup: {

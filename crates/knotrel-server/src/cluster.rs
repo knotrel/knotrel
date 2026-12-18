@@ -85,8 +85,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use knotrel_cluster::{
-    CatalogEntry, ClaimRequest, ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch,
-    EtcdClusterId, GraphState as CatalogState, LeaseId, LeaseTtl, MigrationState, TenantId,
+    AuthProbe, CatalogEntry, ClaimRequest, ClusterNodeId, Conflict, ControlPlane,
+    ControlPlaneError, Epoch, EtcdClusterId, GraphState as CatalogState, LeaseId, LeaseTtl,
+    MigrationState, TenantId,
 };
 use knotrel_runtime::{
     LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Runtime, SystemClock,
@@ -101,9 +102,12 @@ use crate::api::{ErrorCode, error_response};
 use crate::service::GraphState;
 
 pub(crate) mod admin;
+pub(crate) mod audit;
 pub(crate) mod copies;
 pub(crate) mod owners;
 pub(crate) mod placement;
+pub(crate) mod readiness;
+pub(crate) mod telemetry;
 
 /// The lease time-to-live and renewal pacing of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +146,12 @@ pub(crate) struct ControlPlaneLink {
     /// Whether background tasks run (lease renewal, completion of marked
     /// deletions); tests that drive them by hand turn them off.
     pub(crate) background: bool,
+    /// How the node authenticates to etcd (`KNOTREL_CLUSTER_ETCD_AUTH`):
+    /// a `transition` node records in its data directory that it saw
+    /// authentication on.
+    pub(crate) etcd_auth: crate::EtcdAuthMode,
+    /// The cluster metrics, which the etcd client reports its requests to.
+    pub(crate) telemetry: telemetry::ClusterTelemetry,
 }
 
 impl std::fmt::Debug for ControlPlaneLink {
@@ -150,6 +160,7 @@ impl std::fmt::Debug for ControlPlaneLink {
             .field("plane", &self.plane)
             .field("timing", &self.timing)
             .field("background", &self.background)
+            .field("etcd_auth", &self.etcd_auth)
             .finish_non_exhaustive()
     }
 }
@@ -160,6 +171,7 @@ impl PartialEq for ControlPlaneLink {
             && Arc::ptr_eq(&self.clock, &other.clock)
             && self.timing == other.timing
             && self.background == other.background
+            && self.etcd_auth == other.etcd_auth
     }
 }
 
@@ -174,12 +186,18 @@ impl std::panic::UnwindSafe for ControlPlaneLink {}
 impl std::panic::RefUnwindSafe for ControlPlaneLink {}
 
 impl ControlPlaneLink {
-    /// The etcd control plane of `settings`, on the system clock.
+    /// The etcd control plane of `settings`, on the system clock, for the
+    /// node whose data directory is `data_dir` (where a `transition` node
+    /// records that it saw authentication on).
     ///
     /// # Errors
     ///
-    /// The control plane's error when the TLS files cannot be loaded.
-    pub(crate) fn etcd(settings: &ClusterSettings) -> Result<Self, ControlPlaneError> {
+    /// The control plane's error when the TLS files or the password file
+    /// cannot be loaded.
+    pub(crate) fn etcd(
+        settings: &ClusterSettings,
+        data_dir: &std::path::Path,
+    ) -> Result<Self, ControlPlaneError> {
         let etcd = settings
             .etcd()
             .expect("with_cluster refuses settings without a control plane");
@@ -189,13 +207,176 @@ impl ControlPlaneLink {
             &etcd.cert_file,
             &etcd.key_file,
         );
+        let user = settings.node_id();
+        let auth = match (settings.etcd_auth(), settings.etcd_password_file()) {
+            (crate::EtcdAuthMode::Password, Some(file)) => {
+                knotrel_cluster::EtcdAuth::password(user, file)
+            }
+            (crate::EtcdAuthMode::Transition, Some(file)) => {
+                knotrel_cluster::EtcdAuth::transition(user, file, auth_seen(data_dir))
+            }
+            _ => knotrel_cluster::EtcdAuth::none(),
+        };
+        let telemetry = telemetry::ClusterTelemetry::new();
+        let plane = knotrel_cluster::EtcdControlPlane::connect_with_auth(config, auth)?
+            .with_observer(Arc::new(telemetry.clone()));
         Ok(Self {
-            plane: Arc::new(knotrel_cluster::EtcdControlPlane::connect(config)?),
+            plane: Arc::new(plane),
             clock: Arc::new(SystemClock),
             timing: LeaseTiming::standard(),
             background: true,
+            etcd_auth: settings.etcd_auth(),
+            telemetry,
         })
     }
+}
+
+/// Interval of the authentication probe ([ADR 0035] decision 1).
+///
+/// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
+pub(crate) const AUTH_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Bound of one authentication probe: the etcd request timeout (ADR 0025).
+/// A probe cut at this bound proves nothing and is repeated at the next
+/// interval, so a disable applied while etcd is reachable is detected at
+/// most [`AUTH_PROBE_INTERVAL`] plus this bound after etcd applied it.
+pub(crate) const AUTH_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The file whose presence records that a `transition` node authenticated
+/// to etcd once: from then on it behaves as `password` ([ADR 0035]
+/// decision 1). It sits in the data directory, next to the catalog.
+///
+/// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
+const AUTH_SEEN_FILE: &str = "etcd-auth-seen";
+
+/// Whether the data directory records that this node saw etcd
+/// authentication on.
+pub(crate) fn auth_seen(data_dir: &std::path::Path) -> bool {
+    data_dir.join(AUTH_SEEN_FILE).exists()
+}
+
+/// Records durably that this node saw etcd authentication on.
+fn record_auth_seen(data_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let path = data_dir.join(AUTH_SEEN_FILE);
+    let mut file = std::fs::File::create(&path)?;
+    file.write_all(
+        b"this node authenticated to etcd; KNOTREL_CLUSTER_ETCD_AUTH=none removes this file\n",
+    )?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    std::fs::File::open(data_dir)?.sync_all()?;
+    Ok(())
+}
+
+/// Deletes the record of [`record_auth_seen`]; whether there was one.
+fn forget_auth_seen(data_dir: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(data_dir.join(AUTH_SEEN_FILE)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The startup check of etcd authentication ([ADR 0035] decision 1), for
+/// the node whose data directory is `data_dir`:
+///
+/// - `none` deletes the record that a `transition` node saw
+///   authentication on;
+/// - `password`, or a `transition` node that saw authentication on,
+///   refuses to start while etcd has authentication off;
+/// - a `transition` node that finds authentication on records it.
+///
+/// An etcd that cannot be reached proves nothing: the node's probe checks
+/// again every [`AUTH_PROBE_INTERVAL`].
+///
+/// # Errors
+///
+/// The reason the node must not start.
+///
+/// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
+pub(crate) async fn verify_etcd_auth(
+    link: &ControlPlaneLink,
+    data_dir: &std::path::Path,
+) -> Result<(), String> {
+    if link.etcd_auth == crate::EtcdAuthMode::None {
+        return match forget_auth_seen(data_dir) {
+            Ok(true) => {
+                tracing::info!(
+                    "etcd authentication is off; the record that it was seen on is deleted"
+                );
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => Err(format!(
+                "the record that etcd authentication was seen on cannot be deleted: {error}"
+            )),
+        };
+    }
+    let probe = tokio::time::timeout(AUTH_PROBE_TIMEOUT, link.plane.probe_auth()).await;
+    match probe {
+        Ok(Ok(AuthProbe::Disabled)) => Err(format!(
+            "etcd has authentication off, so any client could write the cluster's keys; \
+             not starting with {}. Turn etcd authentication on, or follow the rollback \
+             procedure of the deployment guide",
+            link.etcd_auth.as_str()
+        )),
+        Ok(Ok(AuthProbe::Migrating)) => {
+            tracing::warn!(
+                "etcd has authentication off; this transition node works without a token until it is on"
+            );
+            Ok(())
+        }
+        Ok(Ok(AuthProbe::Enabled { .. })) => {
+            if link.etcd_auth == crate::EtcdAuthMode::Transition && !auth_seen(data_dir) {
+                record_auth_seen(data_dir).map_err(|error| {
+                    format!(
+                        "the record that etcd authentication was seen on cannot be written: {error}"
+                    )
+                })?;
+            }
+            Ok(())
+        }
+        Ok(Ok(AuthProbe::Refused)) => {
+            // Not a startup failure: during a password change the file may
+            // hold the new password before etcd does.
+            tracing::error!(
+                "etcd refused this node's user name and password; the node retries every \
+                 5 seconds. Check KNOTREL_CLUSTER_ETCD_PASSWORD_FILE and the node's etcd user"
+            );
+            Ok(())
+        }
+        Ok(Ok(AuthProbe::NotUsed | AuthProbe::RolledBack)) => Ok(()),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "etcd authentication cannot be checked yet; the node checks it every 5 seconds");
+            Ok(())
+        }
+        Err(_) => {
+            tracing::warn!(
+                "etcd authentication cannot be checked yet; the node checks it every 5 seconds"
+            );
+            Ok(())
+        }
+    }
+}
+
+/// What this node knows about etcd authentication ([ADR 0035]).
+///
+/// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
+#[derive(Debug, Default)]
+struct AuthState {
+    /// Authentication was turned off without a rollback record: the node
+    /// stopped serving and writing, and reports not ready.
+    fenced: bool,
+    /// The lease the node held when it was fenced. It is revoked (best
+    /// effort) before the node joins again, so its claims go at once.
+    abandoned: Option<LeaseId>,
+    /// The last rollback record read with authentication on.
+    rollback_record: bool,
+    /// Authentication was turned off after a rollback record.
+    rolled_back: bool,
+    /// etcd refuses this node's user name and password.
+    refused: bool,
 }
 
 /// The node lease, as this node knows it.
@@ -315,6 +496,11 @@ struct Inner {
     persistence: Arc<crate::persistence::Persistence>,
     /// The owner hints of the graphs other nodes own ([`owners`]).
     owners: Arc<owners::OwnerCache>,
+    /// Etcd authentication, as the probe found it.
+    auth: Mutex<AuthState>,
+    /// What the background tasks report for `GET /ready/cluster`
+    /// ([`readiness`]).
+    readiness: readiness::Signals,
 }
 
 /// Why [`pin_etcd_cluster`] refused the etcd cluster.
@@ -475,6 +661,8 @@ impl ClusterNode {
                 gates: Arc::default(),
                 persistence,
                 owners: Arc::default(),
+                auth: Mutex::default(),
+                readiness: readiness::Signals::default(),
             }),
         }
     }
@@ -490,6 +678,7 @@ impl ClusterNode {
             return;
         };
         self.watch_owners(&handle);
+        self.probe_auth_every(&handle);
         let weak = Arc::downgrade(&self.inner);
         let every = self.inner.link.timing.renew_every;
         handle.spawn(async move {
@@ -528,6 +717,178 @@ impl ClusterNode {
         });
     }
 
+    /// Starts the authentication probe on `handle`: every
+    /// [`AUTH_PROBE_INTERVAL`], at a fixed rate, each probe bounded by
+    /// [`AUTH_PROBE_TIMEOUT`], on its own task, apart from the lease
+    /// renewals and the catalog traffic. It ends with the node, or at once
+    /// when the node uses no etcd authentication.
+    fn probe_auth_every(&self, handle: &tokio::runtime::Handle) {
+        let weak = Arc::downgrade(&self.inner);
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(AUTH_PROBE_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(inner) = weak.upgrade() else { return };
+                let node = ClusterNode { inner };
+                if node.probe_auth().await == Some(AuthProbe::NotUsed) {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// Runs one authentication probe and acts on its outcome ([ADR 0035]
+    /// decision 1): an unexpected disable stops serving and writing at once
+    /// ([`Self::fence`]); authentication on again lets the node join again
+    /// through the normal claim path. Returns the outcome, or `None` when
+    /// the probe proved nothing (no answer within [`AUTH_PROBE_TIMEOUT`]).
+    ///
+    /// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
+    pub(crate) async fn probe_auth(&self) -> Option<AuthProbe> {
+        let probe =
+            tokio::time::timeout(AUTH_PROBE_TIMEOUT, self.inner.link.plane.probe_auth()).await;
+        let outcome = match probe {
+            Ok(Ok(outcome)) => Some(outcome),
+            Ok(Err(error)) => {
+                tracing::debug!(node = %self.inner.node, %error, "the etcd authentication probe got no answer");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(node = %self.inner.node, "the etcd authentication probe timed out");
+                None
+            }
+        };
+        if let Some(result) = telemetry::ProbeResult::of(outcome.as_ref()) {
+            self.inner.link.telemetry.auth_probe(result);
+        }
+        let outcome = outcome?;
+        match outcome {
+            AuthProbe::Disabled => self.fence(),
+            AuthProbe::Enabled { rollback } => self.auth_enabled(rollback).await,
+            AuthProbe::Migrating => {
+                tracing::warn!(node = %self.inner.node, "etcd has authentication off; this transition node works without a token");
+            }
+            AuthProbe::RolledBack => {
+                let first = !std::mem::replace(&mut self.inner.auth.lock().rolled_back, true);
+                if first {
+                    tracing::warn!(node = %self.inner.node, "etcd authentication was turned off after the rollback record; continuing without a token");
+                    audit::Event::new(audit::Kind::EtcdAuthDisabled, self)
+                        .applied("rollback record");
+                }
+            }
+            AuthProbe::Refused => {
+                let first = !std::mem::replace(&mut self.inner.auth.lock().refused, true);
+                if first {
+                    tracing::error!(
+                        node = %self.inner.node,
+                        "etcd refused this node's user name and password: check \
+                         KNOTREL_CLUSTER_ETCD_PASSWORD_FILE and the node's etcd user"
+                    );
+                    audit::Event::new(audit::Kind::EtcdAuthRefused, self)
+                        .refused("etcd refused the node's user name and password");
+                }
+            }
+            AuthProbe::NotUsed => {}
+        }
+        if outcome != AuthProbe::Refused {
+            self.inner.auth.lock().refused = false;
+        }
+        Some(outcome)
+    }
+
+    /// Authentication was turned off without a rollback record: this node
+    /// stops serving every graph, as on a lost lease, at once and without
+    /// waiting for its lease deadline. The control plane already refuses
+    /// every request but probes, lease keep-alives included, so the lease
+    /// expires and its claims with it. `/ready` reports not ready until a
+    /// probe finds authentication on again.
+    fn fence(&self) {
+        let lease = {
+            // Under the lease mutex, so a join in flight cannot install a
+            // lease after this.
+            let mut state = self.inner.state.lease.lock();
+            let mut auth = self.inner.auth.lock();
+            if auth.fenced {
+                return;
+            }
+            auth.fenced = true;
+            let previous = std::mem::replace(&mut *state, LeaseState::None);
+            if let LeaseState::Held { lease, .. } = previous {
+                auth.abandoned = Some(lease);
+                Some(lease)
+            } else {
+                None
+            }
+        };
+        self.inner.state.claims.lock().held.clear();
+        tracing::error!(
+            node = %self.inner.node,
+            lease = lease.map(LeaseId::get),
+            "etcd authentication was turned off without a rollback record: this node stopped \
+             serving and writing to etcd, and reports not ready, until it is on again"
+        );
+        audit::Event::new(audit::Kind::EtcdAuthDisabled, self)
+            .refused("authentication turned off without a rollback record");
+    }
+
+    /// A probe found authentication on: a fenced node resumes (it joins
+    /// again at its next maintenance), a new rollback record is logged,
+    /// and a `transition` node records that it saw authentication on.
+    async fn auth_enabled(&self, rollback: bool) {
+        let (was_fenced, record_changed) = {
+            let mut auth = self.inner.auth.lock();
+            let was_fenced = std::mem::replace(&mut auth.fenced, false);
+            auth.rolled_back = false;
+            let record_changed = auth.rollback_record != rollback;
+            auth.rollback_record = rollback;
+            (was_fenced, record_changed)
+        };
+        if was_fenced {
+            tracing::info!(node = %self.inner.node, "etcd authentication is on again; rejoining the cluster");
+            audit::Event::new(audit::Kind::EtcdAuthEnabled, self)
+                .applied("authentication on again");
+        }
+        if record_changed {
+            if rollback {
+                tracing::warn!(node = %self.inner.node, "the etcd rollback record is set: turning etcd authentication off will not stop this node");
+                audit::Event::new(audit::Kind::EtcdAuthRollbackRecord, self)
+                    .applied("rollback record set");
+            } else {
+                audit::Event::new(audit::Kind::EtcdAuthRollbackRecord, self)
+                    .applied("rollback record deleted");
+            }
+        }
+        if self.inner.link.etcd_auth == crate::EtcdAuthMode::Transition {
+            let dir = self
+                .inner
+                .persistence
+                .catalog()
+                .layout()
+                .root()
+                .to_path_buf();
+            if !auth_seen(&dir) {
+                let recorded = crate::graphs::joined(
+                    tokio::task::spawn_blocking(move || record_auth_seen(&dir)).await,
+                );
+                match recorded {
+                    Ok(()) => {
+                        tracing::info!(node = %self.inner.node, "authenticated to etcd; this transition node now behaves as password")
+                    }
+                    Err(error) => {
+                        tracing::warn!(node = %self.inner.node, %error, "the record that etcd authentication was seen on cannot be written")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether etcd authentication was turned off without a rollback
+    /// record: the node serves nothing and reports not ready.
+    pub(crate) fn auth_fenced(&self) -> bool {
+        self.inner.auth.lock().fenced
+    }
+
     /// The owner hints of 421 answers ([`owners`]).
     #[cfg(test)]
     pub(crate) fn owners(&self) -> &Arc<owners::OwnerCache> {
@@ -539,13 +900,35 @@ impl ClusterNode {
         if self.has_left() {
             return Ok(());
         }
+        if self.auth_fenced() {
+            return Err(ControlPlaneError::Unavailable(
+                "etcd authentication is off; waiting for it to be on again".into(),
+            ));
+        }
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
-        if held {
-            self.renew().await?;
-            self.advertise().await
+        let outcome = if held {
+            match self.renew().await {
+                Ok(()) => self.advertise().await,
+                Err(error) => Err(error),
+            }
         } else {
             self.join().await
-        }
+        };
+        self.inner.readiness.lease_step(&outcome);
+        outcome
+    }
+
+    /// Why this node does not serve its graphs now, in reporting order;
+    /// empty when it does ([`readiness`]). Lock-free of the control plane.
+    pub(crate) fn readiness_causes(&self) -> Vec<readiness::Cause> {
+        let stuck = self.inner.gates.stuck(self.now());
+        self.inner.readiness.causes(self.has_valid_lease(), stuck)
+    }
+
+    /// Records that the recovery after the start has nothing left: its
+    /// moves are resolved and its graphs claimed again or set aside.
+    pub(crate) fn claims_settled(&self) {
+        self.inner.readiness.claimed();
     }
 
     /// The runtime fencing of this node: its claims and lease, on its
@@ -620,6 +1003,11 @@ impl ClusterNode {
         }
     }
 
+    /// The cluster metrics of this node.
+    pub(crate) fn telemetry(&self) -> &telemetry::ClusterTelemetry {
+        &self.inner.link.telemetry
+    }
+
     /// The control plane, for the migration transfer's checks (ADR 0029).
     pub(crate) fn plane(&self) -> &Arc<dyn ControlPlane> {
         &self.inner.link.plane
@@ -669,7 +1057,18 @@ impl ClusterNode {
                 "this node left the cluster".into(),
             ));
         }
+        if self.auth_fenced() {
+            return Err(ControlPlaneError::Unavailable(
+                "etcd authentication is off; waiting for it to be on again".into(),
+            ));
+        }
         let plane = &self.inner.link.plane;
+        // The lease held when authentication went off: its claims go now
+        // rather than at its expiry.
+        let abandoned = self.inner.auth.lock().abandoned.take();
+        if let Some(lease) = abandoned {
+            let _ = plane.revoke_lease(lease).await;
+        }
         // Nothing is joined, so nothing is claimed, without the check.
         if let Err(error) = pin_etcd_cluster(plane.as_ref(), &self.inner.persistence).await {
             if !matches!(error, PinError::Plane(_)) {
@@ -680,21 +1079,39 @@ impl ClusterNode {
         let sent = self.inner.link.clock.now();
         let grant = plane.grant_lease(self.inner.link.timing.ttl).await?;
         let registration = self.registration(grant.lease, self.capacity().encode());
-        match plane.register_node(registration).await {
+        let revision = match plane.register_node(registration).await {
             Ok(registered) => {
+                let revision = registered.revision;
                 *self.inner.registration.lock() =
                     (registered.revision, registered.value.advertised);
+                revision
             }
             Err(error) => {
+                audit::Event::new(audit::Kind::Register, self).failed(&error);
                 let _ = plane.revoke_lease(grant.lease).await;
                 return Err(error);
             }
-        }
-        *self.inner.state.lease.lock() = LeaseState::Held {
-            lease: grant.lease,
-            deadline: self.deadline_from(sent, grant.ttl),
         };
+        {
+            let mut state = self.inner.state.lease.lock();
+            let mut auth = self.inner.auth.lock();
+            if auth.fenced {
+                // Authentication went off meanwhile: never serve under
+                // this lease.
+                auth.abandoned = Some(grant.lease);
+                return Err(ControlPlaneError::Unavailable(
+                    "etcd authentication is off; waiting for it to be on again".into(),
+                ));
+            }
+            *state = LeaseState::Held {
+                lease: grant.lease,
+                deadline: self.deadline_from(sent, grant.ttl),
+            };
+        }
         tracing::info!(node = %self.inner.node, lease = grant.lease.get(), "joined the cluster");
+        audit::Event::new(audit::Kind::Register, self)
+            .revision(revision)
+            .applied("joined with a new lease");
         self.reclaim().await;
         Ok(())
     }
@@ -711,7 +1128,20 @@ impl ClusterNode {
             return Ok(());
         };
         let sent = self.inner.link.clock.now();
-        match self.inner.link.plane.keep_alive(lease).await {
+        let started = std::time::Instant::now();
+        let renewed = self.inner.link.plane.keep_alive(lease).await;
+        let outcome = match &renewed {
+            Ok(_) => telemetry::RenewalOutcome::Success,
+            Err(ControlPlaneError::Conflict(Conflict::LeaseNotFound { .. })) => {
+                telemetry::RenewalOutcome::Lost
+            }
+            Err(_) => telemetry::RenewalOutcome::Error,
+        };
+        self.inner
+            .link
+            .telemetry
+            .renewal(outcome, started.elapsed());
+        match renewed {
             Ok(ttl) => {
                 let deadline = self.deadline_from(sent, ttl);
                 let mut state = self.inner.state.lease.lock();
@@ -773,7 +1203,8 @@ impl ClusterNode {
         };
         match self.inner.link.plane.revoke_lease(lease).await {
             Ok(()) => {
-                tracing::info!(node = %self.inner.node, "left the cluster; the node's claims are released")
+                tracing::info!(node = %self.inner.node, "left the cluster; the node's claims are released");
+                audit::Event::new(audit::Kind::LeaseRevoked, self).applied("left the cluster");
             }
             Err(error) => {
                 tracing::warn!(node = %self.inner.node, %error, "left the cluster; the node's claims are released when its lease expires")
@@ -788,7 +1219,9 @@ impl ClusterNode {
             *state = LeaseState::None;
             drop(state);
             self.inner.state.claims.lock().held.clear();
+            self.inner.link.telemetry.lease_lost();
             tracing::warn!(node = %self.inner.node, "node lease expired; claims dropped");
+            audit::Event::new(audit::Kind::LeaseLost, self).lost("the node lease expired");
         }
     }
 
@@ -842,6 +1275,7 @@ impl ClusterNode {
             .ok_or(ControlPlaneError::Conflict(Conflict::EpochExhausted))?;
         let key: Arc<str> = graph.as_str().into();
         self.record(tenant, &key, next).await?;
+        let started = std::time::Instant::now();
         let claimed = self
             .inner
             .link
@@ -852,8 +1286,23 @@ impl ClusterNode {
                 lease,
                 expected_epoch: expected,
             })
-            .await?;
+            .await;
+        self.inner
+            .link
+            .telemetry
+            .claim(telemetry::ClaimOutcome::of(&claimed), started.elapsed());
+        let claimed = claimed.inspect_err(|error| {
+            audit::Event::new(audit::Kind::Claim, self)
+                .graph(graph)
+                .epoch(next)
+                .failed(error);
+        })?;
         let epoch = claimed.value.epoch;
+        audit::Event::new(audit::Kind::Claim, self)
+            .graph(graph)
+            .epoch(epoch)
+            .revision(claimed.revision)
+            .applied("claimed");
         self.hold(key, lease, epoch);
         Ok(epoch)
     }
@@ -896,12 +1345,24 @@ impl ClusterNode {
             TakeOver::AlreadyOwner { epoch } => epoch,
             TakeOver::Ready(ticket) => {
                 self.record(tenant, &key, ticket.epoch()).await?;
-                let DestinationStatus::Owner { epoch } = mv.claim(plane, ticket).await? else {
+                let started = std::time::Instant::now();
+                let claimed = mv.claim(plane, ticket).await;
+                let outcome = telemetry::ClaimOutcome::granted(
+                    &claimed
+                        .as_ref()
+                        .map(|status| matches!(status, DestinationStatus::Owner { .. })),
+                );
+                self.inner.link.telemetry.claim(outcome, started.elapsed());
+                let DestinationStatus::Owner { epoch } = claimed? else {
                     return Ok(None);
                 };
                 epoch
             }
         };
+        audit::Event::new(audit::Kind::MoveTakeover, self)
+            .graph(&key)
+            .epoch(epoch)
+            .applied("the destination claimed the moved graph");
         let mut claims = self.inner.state.claims.lock();
         // A lease lost while the claim was in flight dropped every claim.
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { lease: current, .. } if current == lease);
@@ -1270,12 +1731,27 @@ impl ClusterNode {
         epoch: Epoch,
     ) -> Result<(), ControlPlaneError> {
         self.valid_lease()?;
-        self.inner
+        let event = audit::Event::new(audit::Kind::Create, self)
+            .graph(&graph)
+            .epoch(epoch);
+        match self
+            .inner
             .link
             .plane
             .activate_graph(graph, self.inner.node.clone(), epoch)
             .await
-            .map(drop)
+        {
+            Ok(entry) => {
+                event
+                    .revision(entry.revision)
+                    .applied("creation confirmed by its owner");
+                Ok(())
+            }
+            Err(error) => {
+                event.failed(&error);
+                Err(error)
+            }
+        }
     }
 
     /// `graph`'s catalog entry, if catalogued.
@@ -1336,7 +1812,15 @@ impl ClusterNode {
         graph: knotrel_cluster::GraphId,
         expected: knotrel_cluster::Revision,
     ) -> Result<knotrel_cluster::Versioned<CatalogEntry>, ControlPlaneError> {
-        self.inner.link.plane.mark_deleting(graph, expected).await
+        let event = audit::Event::new(audit::Kind::DeleteStart, self).graph(&graph);
+        let marked = self.inner.link.plane.mark_deleting(graph, expected).await;
+        match &marked {
+            Ok(entry) => event
+                .revision(entry.revision)
+                .applied("graph marked for deletion"),
+            Err(error) => event.failed(error),
+        }
+        marked
     }
 
     /// Removes a `Deleting` graph's entry (and this node's claim, if held),
@@ -1356,8 +1840,13 @@ impl ClusterNode {
             .plane
             .remove_graph(graph.clone(), expected, self.inner.node.clone())
             .await;
-        if removed.is_ok() {
-            self.forget(graph.as_str());
+        let event = audit::Event::new(audit::Kind::Delete, self).graph(&graph);
+        match &removed {
+            Ok(()) => {
+                event.applied("catalog entry removed");
+                self.forget(graph.as_str());
+            }
+            Err(error) => event.failed(error),
         }
         removed
     }
@@ -1965,6 +2454,9 @@ mod tests {
 
 /// In-process nodes on one in-memory control plane.
 #[cfg(test)]
+mod etcd_auth_tests;
+
+#[cfg(test)]
 mod node_tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -2053,12 +2545,15 @@ mod node_tests {
         timing: Option<LeaseTiming>,
         configure: fn(ServerConfig) -> ServerConfig,
         settings: fn(ClusterSettings) -> ClusterSettings,
+        /// How the node's connection authenticates (ADR 0035).
+        auth: kc::EtcdAuth,
     }
 
     fn build<'a>(name: &'a str, test: &'a str) -> Build<'a> {
         Build {
             name,
             test,
+            auth: kc::EtcdAuth::none(),
             timing: None,
             configure: |config| config,
             settings: |settings| settings,
@@ -2075,7 +2570,7 @@ mod node_tests {
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&dir);
-            let client = plane.connect();
+            let client = plane.connect_with_auth(&self.auth);
             let script = Arc::new(ScriptedPlane::new(client.clone()));
             let clock = TripClock::new();
             let mut settings = ClusterSettings::new(
@@ -2858,9 +3353,13 @@ mod node_tests {
         }
     }
 
+    mod auth;
     mod contract;
+    mod metrics;
     mod owners;
     mod placement;
+    mod readiness;
+    mod tenant_scope;
 
     /// The deletion task's inputs for `node`.
     fn watch_of(node: &Node) -> DeletionWatch {

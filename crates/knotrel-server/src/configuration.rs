@@ -84,13 +84,15 @@ enum Setting {
     ClusterEtcdCaFile,
     ClusterEtcdCertFile,
     ClusterEtcdKeyFile,
+    ClusterEtcdAuth,
+    ClusterEtcdPasswordFile,
     ClusterCutoverTimeoutMs,
     ClusterTenantMaxGraphs,
     ClusterAntiAffinity,
 }
 
 impl Setting {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 54] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -140,6 +142,8 @@ impl Setting {
         Self::ClusterEtcdCaFile,
         Self::ClusterEtcdCertFile,
         Self::ClusterEtcdKeyFile,
+        Self::ClusterEtcdAuth,
+        Self::ClusterEtcdPasswordFile,
         Self::ClusterCutoverTimeoutMs,
         Self::ClusterTenantMaxGraphs,
         Self::ClusterAntiAffinity,
@@ -196,6 +200,8 @@ impl Setting {
             Self::ClusterEtcdCaFile => "KNOTREL_CLUSTER_ETCD_CA_FILE",
             Self::ClusterEtcdCertFile => "KNOTREL_CLUSTER_ETCD_CERT_FILE",
             Self::ClusterEtcdKeyFile => "KNOTREL_CLUSTER_ETCD_KEY_FILE",
+            Self::ClusterEtcdAuth => "KNOTREL_CLUSTER_ETCD_AUTH",
+            Self::ClusterEtcdPasswordFile => "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
             Self::ClusterCutoverTimeoutMs => "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
             Self::ClusterTenantMaxGraphs => "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
             Self::ClusterAntiAffinity => "KNOTREL_CLUSTER_ANTI_AFFINITY",
@@ -1292,15 +1298,40 @@ impl ServerConfig {
             return Err(reason);
         }
         check_internal_listen(settings.internal_listen, self.address)?;
-        if settings.link.is_none() {
-            let link = crate::cluster::ControlPlaneLink::etcd(&settings).map_err(|error| {
-                ConfigError(format!(
-                    "{}: the etcd TLS credentials cannot be loaded: {error}",
-                    Setting::ClusterEtcdEndpoints
-                ))
-            })?;
-            settings.link = Some(link);
+        if let Some(path) = settings.etcd_password_file() {
+            let readable = std::fs::read_to_string(path)
+                .map_err(|error| error.to_string())
+                .and_then(|text| {
+                    if text.trim_end_matches(['\n', '\r']).is_empty() {
+                        Err("the file is empty".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = readable {
+                return Err(ConfigError(format!(
+                    "{}: {} cannot be used: {error}",
+                    Setting::ClusterEtcdPasswordFile,
+                    path.display()
+                )));
+            }
         }
+        let mut link = match settings.link.take() {
+            Some(link) => link,
+            None => {
+                let data_dir = self
+                    .data_dir()
+                    .expect("cluster_prerequisite requires a data directory");
+                crate::cluster::ControlPlaneLink::etcd(&settings, data_dir).map_err(|error| {
+                    ConfigError(format!(
+                        "{}: the etcd TLS credentials cannot be loaded: {error}",
+                        Setting::ClusterEtcdEndpoints
+                    ))
+                })?
+            }
+        };
+        link.etcd_auth = settings.etcd_auth;
+        settings.link = Some(link);
         self.cluster = Some(settings);
         Ok(self)
     }
@@ -1324,6 +1355,11 @@ impl ServerConfig {
         ) else {
             return Ok(());
         };
+        // First: with authentication off, a `password` node must not start,
+        // and must not read the cluster ID from an etcd anyone can write.
+        crate::cluster::verify_etcd_auth(link, persistence.catalog().layout().root())
+            .await
+            .map_err(|error| ConfigError(format!("{}: {error}", Setting::ClusterEtcdAuth)))?;
         match crate::cluster::pin_etcd_cluster(link.plane.as_ref(), persistence).await {
             Ok(id) => {
                 tracing::info!(etcd_cluster = %id, "the etcd cluster is the data directory's");
@@ -2108,6 +2144,58 @@ impl AntiAffinity {
     }
 }
 
+/// How a cluster node authenticates to etcd (`KNOTREL_CLUSTER_ETCD_AUTH`,
+/// experimental, new in 1.8, [ADR 0035]). The node's etcd user is its node
+/// identifier, and its password is read from
+/// `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`.
+///
+/// ```
+/// use knotrel_server::{ClusterSettings, EtcdAuthMode};
+///
+/// let cluster = ClusterSettings::new("n1", "https://n1.example", "10.0.0.1:7000".parse()?)?
+///     .with_etcd_auth(EtcdAuthMode::Password, Some("/etc/knotrel/etcd-password".into()))?;
+/// assert_eq!(cluster.etcd_auth(), EtcdAuthMode::Password);
+/// assert_eq!(EtcdAuthMode::parse("transition"), Some(EtcdAuthMode::Transition));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+///
+/// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EtcdAuthMode {
+    /// `none`: no etcd user; etcd must have authentication off, as in 1.7.
+    #[default]
+    None,
+    /// `password`: the node authenticates as its etcd user and sends a
+    /// token with every request. If etcd's authentication is turned off
+    /// without the operator's rollback record, the node stops serving and
+    /// writing, and reports not ready; with authentication off at startup,
+    /// it refuses to start.
+    Password,
+    /// `transition`: migration mode. While etcd has authentication off, the
+    /// node works without a token and logs a warning. Once it has
+    /// authenticated, it records that in its data directory and behaves as
+    /// `password`, even after a restart.
+    Transition,
+}
+
+impl EtcdAuthMode {
+    /// The setting's value: `none`, `password` or `transition`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Password => "password",
+            Self::Transition => "transition",
+        }
+    }
+
+    /// Parses a value of `KNOTREL_CLUSTER_ETCD_AUTH`.
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::None, Self::Password, Self::Transition]
+            .into_iter()
+            .find(|mode| mode.as_str() == value)
+    }
+}
+
 /// Cluster mode settings (experimental, new in 1.5, [ADR 0024]): this
 /// node's identity, the client URL returned in owner hints, the internal
 /// listener for migration traffic, the etcd control plane, the bound of
@@ -2137,6 +2225,8 @@ pub struct ClusterSettings {
     internal_listen: SocketAddr,
     internal_advertise_url: Option<String>,
     etcd: Option<EtcdSettings>,
+    etcd_auth: EtcdAuthMode,
+    etcd_password_file: Option<std::path::PathBuf>,
     cutover_timeout: Duration,
     tenant_max_graphs: Option<u64>,
     anti_affinity: AntiAffinity,
@@ -2207,6 +2297,8 @@ impl ClusterSettings {
             internal_listen,
             internal_advertise_url: None,
             etcd: None,
+            etcd_auth: EtcdAuthMode::None,
+            etcd_password_file: None,
             cutover_timeout: Self::DEFAULT_CUTOVER_TIMEOUT,
             tenant_max_graphs: None,
             anti_affinity: AntiAffinity::None,
@@ -2408,6 +2500,74 @@ impl ClusterSettings {
         self.anti_affinity
     }
 
+    /// Sets how this node authenticates to etcd (`KNOTREL_CLUSTER_ETCD_AUTH`,
+    /// default [`EtcdAuthMode::None`], and
+    /// `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`, [ADR 0035]). With
+    /// [`EtcdAuthMode::Password`] or [`EtcdAuthMode::Transition`] the node
+    /// authenticates as the etcd user named like its node identifier, with
+    /// the password held in `password_file` (a trailing line break is
+    /// ignored). The file is read by [`ServerConfig::with_cluster`] and at
+    /// every authentication, so a new password takes effect without a
+    /// restart; during a rotation, the node also tries the last password
+    /// etcd accepted.
+    ///
+    /// With authentication on, etcd refuses every request whose client
+    /// certificate has a common name: issue the node's etcd client
+    /// certificate without one.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_CLUSTER_ETCD_AUTH` when `password` or
+    /// `transition` has no password file, or naming
+    /// `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` when it is set with `none` or is
+    /// an empty path.
+    ///
+    /// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
+    pub fn with_etcd_auth(
+        mut self,
+        mode: EtcdAuthMode,
+        password_file: Option<std::path::PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        match (mode, &password_file) {
+            (EtcdAuthMode::None, Some(_)) => {
+                return Err(ConfigError(format!(
+                    "{} requires {}=password or transition",
+                    Setting::ClusterEtcdPasswordFile,
+                    Setting::ClusterEtcdAuth
+                )));
+            }
+            (EtcdAuthMode::Password | EtcdAuthMode::Transition, None) => {
+                return Err(ConfigError(format!(
+                    "{}={} needs {}",
+                    Setting::ClusterEtcdAuth,
+                    mode.as_str(),
+                    Setting::ClusterEtcdPasswordFile
+                )));
+            }
+            (_, Some(path)) if path.as_os_str().is_empty() => {
+                return Err(ConfigError(format!(
+                    "{} must be a nonempty file path",
+                    Setting::ClusterEtcdPasswordFile
+                )));
+            }
+            _ => {}
+        }
+        self.etcd_auth = mode;
+        self.etcd_password_file = password_file;
+        Ok(self)
+    }
+
+    /// How this node authenticates to etcd (`KNOTREL_CLUSTER_ETCD_AUTH`).
+    pub fn etcd_auth(&self) -> EtcdAuthMode {
+        self.etcd_auth
+    }
+
+    /// The file holding this node's etcd password
+    /// (`KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`), if authentication is on.
+    pub fn etcd_password_file(&self) -> Option<&std::path::Path> {
+        self.etcd_password_file.as_deref()
+    }
+
     /// The etcd control plane's settings ([`Self::with_etcd`]).
     pub(crate) fn etcd(&self) -> Option<&EtcdSettings> {
         self.etcd.as_ref()
@@ -2452,6 +2612,8 @@ impl ClusterSettings {
             clock,
             timing: crate::cluster::LeaseTiming::standard(),
             background,
+            etcd_auth: EtcdAuthMode::None,
+            telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
         });
         self
     }
@@ -2467,7 +2629,7 @@ fn cluster_settings(
     settings: &BTreeMap<Setting, String>,
     address: SocketAddr,
 ) -> Result<Option<ClusterSettings>, ConfigError> {
-    const DEPENDENT: [Setting; 11] = [
+    const DEPENDENT: [Setting; 13] = [
         Setting::ClusterNodeId,
         Setting::ClusterAdvertiseUrl,
         Setting::ClusterInternalListen,
@@ -2476,6 +2638,8 @@ fn cluster_settings(
         Setting::ClusterEtcdCaFile,
         Setting::ClusterEtcdCertFile,
         Setting::ClusterEtcdKeyFile,
+        Setting::ClusterEtcdAuth,
+        Setting::ClusterEtcdPasswordFile,
         Setting::ClusterCutoverTimeoutMs,
         Setting::ClusterTenantMaxGraphs,
         Setting::ClusterAntiAffinity,
@@ -2542,6 +2706,21 @@ fn cluster_settings(
         Some(value) => cluster.with_internal_advertise_url(value)?,
         None => cluster,
     };
+    let mode = match settings.get(&Setting::ClusterEtcdAuth) {
+        Some(value) => EtcdAuthMode::parse(value).ok_or_else(|| {
+            ConfigError(format!(
+                "{} must be none, password or transition",
+                Setting::ClusterEtcdAuth
+            ))
+        })?,
+        None => EtcdAuthMode::None,
+    };
+    let cluster = cluster.with_etcd_auth(
+        mode,
+        settings
+            .get(&Setting::ClusterEtcdPasswordFile)
+            .map(std::path::PathBuf::from),
+    )?;
     let cluster = match settings.get(&Setting::ClusterCutoverTimeoutMs) {
         Some(value) => {
             let millis = parse_decimal(Setting::ClusterCutoverTimeoutMs, value)?;
@@ -2741,6 +2920,8 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_ETCD_CA_FILE",
                 "KNOTREL_CLUSTER_ETCD_CERT_FILE",
                 "KNOTREL_CLUSTER_ETCD_KEY_FILE",
+                "KNOTREL_CLUSTER_ETCD_AUTH",
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
                 "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
                 "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
                 "KNOTREL_CLUSTER_ANTI_AFFINITY",
@@ -4131,6 +4312,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn etcd_authentication_is_off_by_default_and_needs_a_readable_password_file() {
+        let (config, dir) = load_cluster("etcd-auth-default", &cluster_variables());
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(cluster.etcd_auth(), EtcdAuthMode::None);
+        assert_eq!(cluster.etcd_password_file(), None);
+        assert_eq!(
+            cluster.control_plane_link().unwrap().etcd_auth,
+            EtcdAuthMode::None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let password = data_dir_for("etcd-auth-password-file").with_extension("pw");
+        std::fs::write(&password, "secret\n").unwrap();
+        let empty = data_dir_for("etcd-auth-empty-file").with_extension("pw");
+        std::fs::write(&empty, "\n").unwrap();
+        let path = password.to_str().unwrap();
+        for mode in ["password", "transition"] {
+            let mut pairs = cluster_variables();
+            pairs.push(("KNOTREL_CLUSTER_ETCD_AUTH", mode));
+            pairs.push(("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", path));
+            let (config, dir) = load_cluster(&format!("etcd-auth-{mode}"), &pairs);
+            let cluster = config.unwrap().cluster().unwrap().clone();
+            assert_eq!(cluster.etcd_auth().as_str(), mode);
+            assert_eq!(EtcdAuthMode::parse(mode), Some(cluster.etcd_auth()));
+            assert_eq!(cluster.etcd_password_file(), Some(password.as_path()));
+            assert_eq!(
+                cluster.control_plane_link().unwrap().etcd_auth,
+                cluster.etcd_auth()
+            );
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        let refusals: [(&[(&str, &str)], &str); 6] = [
+            (
+                &[("KNOTREL_CLUSTER_ETCD_AUTH", "token")],
+                "KNOTREL_CLUSTER_ETCD_AUTH must be none, password or transition",
+            ),
+            (
+                &[("KNOTREL_CLUSTER_ETCD_AUTH", "password")],
+                "KNOTREL_CLUSTER_ETCD_AUTH=password needs KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+            ),
+            (
+                &[("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", path)],
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE requires KNOTREL_CLUSTER_ETCD_AUTH",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_ETCD_AUTH", "transition"),
+                    ("KNOTREL_CLUSTER_ETCD_PASSWORD_FILE", ""),
+                ],
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE must be a nonempty file path",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
+                    (
+                        "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                        "/nonexistent/knotrel-pw",
+                    ),
+                ],
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE: /nonexistent/knotrel-pw cannot be used",
+            ),
+            (
+                &[
+                    ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
+                    (
+                        "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                        empty.to_str().unwrap(),
+                    ),
+                ],
+                "the file is empty",
+            ),
+        ];
+        for (extra, expected) in refusals {
+            let mut pairs = cluster_variables();
+            pairs.extend_from_slice(extra);
+            let (config, dir) = load_cluster("etcd-auth-refused", &pairs);
+            let message = config.unwrap_err().to_string();
+            assert!(message.contains(expected), "{message}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        assert_eq!(EtcdAuthMode::parse("Password"), None);
+        assert_eq!(EtcdAuthMode::default().as_str(), "none");
+        for path in [password, empty] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn cluster_settings_are_refused_without_cluster_mode() {
         for (key, value) in cluster_variables()
             .into_iter()
@@ -4138,6 +4408,11 @@ pub(crate) mod tests {
                 ("KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS", "5000"),
                 ("KNOTREL_CLUSTER_TENANT_MAX_GRAPHS", "10"),
                 ("KNOTREL_CLUSTER_ANTI_AFFINITY", "tenant"),
+                ("KNOTREL_CLUSTER_ETCD_AUTH", "password"),
+                (
+                    "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                    "/etc/knotrel/etcd-password",
+                ),
             ])
             .filter(|(key, _)| key.starts_with("KNOTREL_CLUSTER_"))
         {

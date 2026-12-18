@@ -215,6 +215,7 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
         service.clone(),
         Arc::clone(&exports),
         config.persistence().cloned(),
+        config.backup_dir().map(std::path::Path::to_path_buf),
     );
     if let Some(socket) = socket {
         socket.set_nonblocking(true).unwrap();

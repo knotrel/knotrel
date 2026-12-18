@@ -384,7 +384,16 @@ async fn request_drain(
         force,
         requested_at_ms: super::placement::wall_clock_ms(),
     };
-    match cluster.plane().mark_drain(drain).await {
+    let target = drain.node.clone();
+    let marked = cluster.plane().mark_drain(drain).await;
+    let event = super::audit::Event::new(super::audit::Kind::Drain, &cluster);
+    match &marked {
+        Ok(drain) => event
+            .revision(drain.revision)
+            .applied(&format!("drain of node {target} requested")),
+        Err(error) => event.failed(error),
+    }
+    match marked {
         Ok(drain) => {
             let mut response = fresh(DrainAnswer {
                 node: drain.value.node.as_str().to_owned(),
@@ -407,9 +416,17 @@ async fn end_drain(
     let Ok(node) = ClusterNodeId::new(node) else {
         return node_not_found();
     };
+    let event = super::audit::Event::new(super::audit::Kind::DrainEnd, &cluster);
+    let target = node.clone();
     match cluster.plane().clear_drain(node).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(error) => drain_failure(&error),
+        Ok(()) => {
+            event.applied(&format!("drain of node {target} ended"));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(error) => {
+            event.failed(&error);
+            drain_failure(&error)
+        }
     }
 }
 
@@ -583,7 +600,16 @@ async fn request_move(
         },
         now_ms: super::placement::wall_clock_ms(),
     };
-    match plane.request_move(request).await {
+    let requested = plane.request_move(request).await;
+    let event = super::audit::Event::new(super::audit::Kind::MoveRequest, &cluster).graph(&id);
+    match &requested {
+        Ok(request) => event.revision(request.revision).applied(&format!(
+            "move to node {} requested",
+            request.value.destination
+        )),
+        Err(error) => event.failed(error),
+    }
+    match requested {
         Ok(request) => {
             let mut response = fresh(MoveRequestView::from(request.value));
             *response.status_mut() = StatusCode::ACCEPTED;
