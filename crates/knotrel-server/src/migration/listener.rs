@@ -1,7 +1,7 @@
 //! The internal listener: the source side of a migration transfer over HTTP
 //! ([ADR 0029] decisions 1 and 2), and the backup listing of cluster-wide
-//! backup discovery ([`crate::backup::discovery`], ADR 0029 as amended on
-//! 2026-12-17).
+//! backup discovery ([`crate::backup::discovery`], ADR 0046), refused
+//! until internal mutual TLS is active.
 //!
 //! In cluster mode the server binds `KNOTREL_CLUSTER_INTERNAL_LISTEN` and
 //! serves only these routes there, never a client route:
@@ -97,12 +97,14 @@ struct Internal {
 }
 
 /// The routes of the internal listener, for a node with data directory
-/// `data_dir` and backup directory `backup_dir`.
+/// `data_dir` and backup directory `backup_dir`. The backup listing
+/// refuses every request unless `backup_discovery` (ADR 0046).
 pub(crate) fn router(
     service: Service,
     exports: Arc<Exports>,
     data_dir: Option<Arc<crate::persistence::Persistence>>,
     backup_dir: Option<std::path::PathBuf>,
+    backup_discovery: bool,
 ) -> Router {
     Router::new()
         .route(OPEN_ROUTE, post(open))
@@ -115,7 +117,10 @@ pub(crate) fn router(
             exports,
             data_dir,
         })
-        .merge(crate::backup::discovery::internal_routes(backup_dir))
+        .merge(crate::backup::discovery::internal_routes(
+            backup_dir,
+            backup_discovery,
+        ))
 }
 
 /// Binds the internal listener and serves [`router`] on it, in cluster mode
@@ -138,6 +143,7 @@ pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::Se
         exports,
         config.persistence().cloned(),
         config.backup_dir().map(std::path::Path::to_path_buf),
+        settings.backup_discovery(),
     );
     // Serves until the runtime stops: accept errors are retried inside.
     handle.spawn(async move { axum::serve(bind(address).await, app).await });

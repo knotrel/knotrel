@@ -683,11 +683,12 @@ Nothing moves a graph on its own. While its owner is down, a graph answers
 - **Restore a backup** under a new identity, as in 1.4: writes after the
   backup are not in it. Backup directories are per node, and a move does not
   take a graph's backups along. To find them, send
-  `GET /v1/backups?scope=cluster&graph_id=<id>` to any node (new in 1.8): it
-  lists the graph's backups on every node, with the node that holds each,
-  and marks the answer `partial` when a node did not answer. Send the
-  restore to the node that holds the backup
-  ([backups in a cluster](http-api.md#backups-in-a-cluster)). A lost node's
+  `GET /v1/backups?graph_id=<id>` to each node, then send the restore to the
+  node that holds the backup
+  ([backups in a cluster](http-api.md#backups-in-a-cluster)). Listing every
+  node's backups from one node (`scope=cluster`) needs internal mutual TLS
+  between nodes, which this release does not provide yet: until then it
+  answers 409 `cluster_discovery_disabled`. A lost node's
   backups are listed only once the node is back, or after you copy its
   backup directory's sets to another node's backup directory.
 - **Delete** the graph from any node, with `graph-admin` on its tenant. If

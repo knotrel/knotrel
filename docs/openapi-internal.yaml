@@ -10,8 +10,10 @@ info:
     In cluster mode each node listens on `KNOTREL_CLUSTER_INTERNAL_LISTEN` for the data of
     planned moves between nodes
     ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)), and, new in 1.8, for
-    the backup listings of cross-node backup discovery (ADR 0029 as amended on 2026-12-17). The
-    listener serves only the routes below, never a client route. Other nodes reach it at
+    the backup listing of cross-node backup discovery
+    ([ADR 0046](architecture/0046-backup-discovery-over-the-internal-listener.md)), which
+    answers only with internal mutual TLS and is refused until then. The listener serves only
+    the routes below, never a client route. Other nodes reach it at
     `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, over plain HTTP.
 
     **Deployment conditions.** The listener does not authenticate its peers. A supported
@@ -287,8 +289,13 @@ paths:
   /internal/v1/backups:
     get:
       operationId: listNodeBackups
-      summary: This node's backups of one tenant (new in 1.8)
+      summary: This node's backups of one tenant (new in 1.8, refused until internal mutual TLS)
       description: |
+        **Refused in this release.** ADR 0046 allows this route only with internal mutual TLS,
+        which is not implemented yet: every request answers 409 `cluster_discovery_disabled`
+        before its query or the backup directory is read. The rest describes the route once it
+        is enabled.
+
         The complete backups of one tenant in this node's `KNOTREL_BACKUP_DIR`, newest first,
         read from their manifests: metadata only, never a backup file. A node sends it to every
         other registered node to answer a client's `GET /v1/backups?scope=cluster`, after it has
@@ -333,7 +340,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: '`backups_disabled`: this node has no `KNOTREL_BACKUP_DIR`.'
+          description: >-
+            `cluster_discovery_disabled`: internal mutual TLS is not active on this node (always
+            in this release). `backups_disabled`: this node has no `KNOTREL_BACKUP_DIR`.
           content:
             application/json:
               schema:
@@ -516,5 +525,6 @@ components:
         - move_ended
         - transfer_unavailable
         - invalid_backup_listing
+        - cluster_discovery_disabled
         - backups_disabled
         - listing_failed
