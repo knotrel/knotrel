@@ -4,9 +4,10 @@
 //! wrongly (a partial listing, marked), and denial for the wrong tenant or
 //! role before any node is asked.
 //!
-//! Discovery is disabled without internal mutual TLS (ADR 0046), which is
-//! not implemented yet: the first tests check that it is, and the others
-//! enable it with the test-only switch so its logic stays covered.
+//! Discovery is disabled without internal mutual TLS (ADR 0046): the first
+//! tests check that it is, and the others enable it over plain HTTP with the
+//! test-only switch. The tests over mutual TLS are in
+//! `migration::mtls_tests`.
 
 use std::sync::{Arc, Mutex};
 
@@ -597,7 +598,7 @@ fn a_node_with_an_unusable_internal_url_is_unreachable() {
     for url in ["https://n1:7000", "http://", "http://n1:7000/path"] {
         let client = InternalClient::plain();
         let n1 = knotrel_cluster::ClusterNodeId::new("n1").unwrap();
-        let part = runtime.block_on(remote_part(&client, &n1, url, "/"));
+        let part = runtime.block_on(remote_part(&client, "n0", &n1, url, "/"));
         assert_eq!(part.status, NodeStatus::Unreachable, "{url}");
     }
 }
