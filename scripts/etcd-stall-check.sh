@@ -134,5 +134,5 @@ KNOTREL_TEST_ETCD_AUTH_ENDPOINTS="$KNOTREL_TEST_ETCD_ENDPOINTS" \
     KNOTREL_TEST_ETCD_AUTH_CERT="$dir/client.pem" KNOTREL_TEST_ETCD_AUTH_KEY="$dir/client-key.pem" \
     KNOTREL_TEST_ETCD_AUTH_HOOK="$dir/auth-move.sh" \
     cargo test -p knotrel-server --locked --features test-support --lib cluster::etcd_auth_tests \
-    -- --nocapture 2>&1 | grep -E '^(  run|worst|offset|hook:|test |test result|thread|  left|  right)' || status=1
+    -- --ignored --nocapture 2>&1 | grep -E '^(  run|worst|offset|hook:|test |test result|thread|  left|  right)' || status=1
 exit $status

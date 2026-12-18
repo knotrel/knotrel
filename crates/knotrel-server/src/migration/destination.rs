@@ -57,8 +57,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use knotrel_cluster::{
-    ControlPlane, ControlPlaneError, CutoverPosition, DestinationMove, DestinationStatus, Epoch,
-    TransferRequest,
+    ClusterNodeId, ControlPlane, ControlPlaneError, CutoverPosition, DestinationMove,
+    DestinationStatus, Epoch, TransferRequest,
 };
 use knotrel_runtime::{
     Authority, CataloguedGraph, GraphKind, LoadingGraph, Persistence, Residency,
@@ -210,6 +210,12 @@ pub(crate) async fn migrate(
         .await?
         .ok_or_else(|| refused("the owner is not registered"))?
         .value;
+    // Before the migration record is written, so nothing changes on either
+    // node (ADR 0034 decision 4).
+    if let Some(reason) = cluster.mixed_internal_tls(&registration.node, &registration.internal_url)
+    {
+        return Err(refused(&reason));
+    }
     let this = Move::of(service, graphs, cluster, id, &entry)
         .ok_or_else(|| refused("only durable and external/snapshot graphs move"))?;
     if this.kept() {
@@ -261,7 +267,12 @@ pub(crate) async fn migrate(
         token: mv.token().expect("a new move has a token").expose_hex(),
     };
     let position = match this
-        .copy(&mut mv, request, &registration.internal_url)
+        .copy(
+            &mut mv,
+            request,
+            &registration.node,
+            &registration.internal_url,
+        )
         .await
     {
         Ok(position) => position,
@@ -480,9 +491,12 @@ impl Move<'_> {
         &self,
         mv: &mut DestinationMove,
         request: TransferRequest,
+        source: &ClusterNodeId,
         internal_url: &str,
     ) -> Result<CommitPosition, MoveError> {
-        let peer = Arc::new(HttpPeer::new(internal_url, request).map_err(CopyError::Peer)?);
+        let client = self.cluster.internal_client();
+        let peer = HttpPeer::new(client, source, internal_url, request).map_err(CopyError::Peer)?;
+        let peer = Arc::new(peer);
         if self.kind == Kind::Image {
             return self.copy_image(mv, peer).await;
         }

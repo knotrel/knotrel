@@ -1328,7 +1328,11 @@ export interface paths {
      *     or with an unreadable one are skipped. Another tenant's backups are never listed.
      *     `O(sets)` manifest reads per request.
      *
-     *     **Cluster scope (new in 1.8, cluster mode).** With `scope=cluster`, any node lists the
+     *     **Cluster scope (new in 1.8, cluster mode).** Cluster scope needs internal mutual TLS
+     *     between nodes (`KNOTREL_CLUSTER_INTERNAL_TLS=mutual`, ADR 0034 and ADR 0046). With
+     *     `KNOTREL_CLUSTER_INTERNAL_TLS=off`, `scope=cluster` answers 409
+     *     `cluster_discovery_disabled` once the role and the tenant are checked; node scope is
+     *     unaffected. With `scope=cluster`, any node lists the
      *     tenant's backups on every registered node, each with the `node` that holds it, and
      *     adds `partial` and `nodes` to the answer. The role and the tenant are checked first: a refused
      *     request reads nothing and asks no node. The node asks the others over their internal
@@ -2222,6 +2226,7 @@ export interface components {
       | 'barrier_not_reached'
       | 'barrier_position_mismatch'
       | 'busy'
+      | 'cluster_discovery_disabled'
       | 'cluster_node_not_found'
       | 'cluster_unavailable'
       | 'commit_unconfirmed'
@@ -6336,7 +6341,7 @@ export interface operations {
         graph_id?: string;
         /** @description Maximum number of backups. */
         limit?: number;
-        /** @description `node`: this node's backup directory. `cluster` (new in 1.8, cluster mode only): the backup directories of every registered node. */
+        /** @description `node`: this node's backup directory. `cluster` (new in 1.8, cluster mode only): the backup directories of every registered node; answers 409 `cluster_discovery_disabled` without internal mutual TLS. */
         scope?: 'node' | 'cluster';
       };
       header?: never;
@@ -6357,7 +6362,7 @@ export interface operations {
       };
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
-      /** @description `backups_disabled`: no `KNOTREL_BACKUP_DIR` (node scope only). */
+      /** @description `backups_disabled`: no `KNOTREL_BACKUP_DIR` (node scope only). `cluster_discovery_disabled`: `scope=cluster` with `KNOTREL_CLUSTER_INTERNAL_TLS=off` (ADR 0046). */
       409: {
         headers: {
           [name: string]: unknown;

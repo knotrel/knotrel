@@ -174,6 +174,12 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
                 return;
             };
             targets.full.extend(draining);
+            // A move needs the same internal TLS setting on both nodes
+            // (ADR 0034 decision 4): the others are no destination.
+            let nodes = nodes
+                .into_iter()
+                .filter(|node| cluster.same_internal_tls(&node.value.internal_url))
+                .collect();
             targets.nodes = Some(nodes);
         }
         let nodes = targets.nodes.as_deref().unwrap_or_default();

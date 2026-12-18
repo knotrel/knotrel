@@ -181,6 +181,8 @@ async fn a_password_node_refuses_to_start_with_authentication_off() {
     let error = checked.unwrap_err().to_string();
     assert!(error.contains("KNOTREL_CLUSTER_ETCD_AUTH"), "{error}");
     assert!(error.contains("authentication off"), "{error}");
+    // Its server releases its data directory before the next one starts.
+    drop(password);
 
     // With authentication on, it starts.
     plane.set_auth_enabled(true);
@@ -256,6 +258,8 @@ async fn a_transition_node_records_that_it_saw_authentication_on() {
         background: false,
         etcd_auth: EtcdAuthMode::Transition,
         telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
+        internal_tls: None,
+        internal_loopback: false,
     };
     let error = verify_etcd_auth(&link, &dir).await.unwrap_err();
     assert!(error.contains("authentication off"), "{error}");
@@ -298,6 +302,8 @@ fn link_to(plane: Arc<ScriptedPlane>, mode: EtcdAuthMode) -> ControlPlaneLink {
         background: false,
         etcd_auth: mode,
         telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
+        internal_tls: None,
+        internal_loopback: false,
     }
 }
 
@@ -311,7 +317,7 @@ async fn the_startup_check_waits_for_an_answer_and_tolerates_a_refused_password(
     ));
     assert!(format!("{script:?}").contains("ScriptedPlane"));
     let link = link_to(Arc::clone(&script), EtcdAuthMode::Password);
-    let dir = std::env::temp_dir().join(format!("knotrel-auth-startup-{}", std::process::id()));
+    let dir = unique_dir("auth-startup-check");
     std::fs::create_dir_all(&dir).unwrap();
     // A refused password does not stop the startup: during a password
     // change the file may hold the new password before etcd does.

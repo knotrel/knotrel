@@ -225,6 +225,11 @@ pub(crate) enum ErrorCode {
     BarrierNotReached,
     BarrierPositionMismatch,
     Busy,
+    /// Cluster-scope backup discovery is disabled: it needs internal
+    /// mutual TLS ([ADR 0046], cluster mode, experimental, new in 1.8).
+    ///
+    /// [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
+    ClusterDiscoveryDisabled,
     /// The cluster administration routes name a node that is not registered
     /// (cluster mode, experimental, new in 1.5).
     ClusterNodeNotFound,
@@ -316,7 +321,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 85] = [
+    pub(crate) const ALL: [Self; 86] = [
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
@@ -330,6 +335,7 @@ impl ErrorCode {
         Self::BarrierNotReached,
         Self::BarrierPositionMismatch,
         Self::Busy,
+        Self::ClusterDiscoveryDisabled,
         Self::ClusterNodeNotFound,
         Self::ClusterUnavailable,
         Self::CommitUnconfirmed,
@@ -420,6 +426,7 @@ impl ErrorCode {
             Self::BarrierPositionMismatch => "barrier_position_mismatch",
             Self::Busy => "busy",
             Self::ClusterNodeNotFound => "cluster_node_not_found",
+            Self::ClusterDiscoveryDisabled => "cluster_discovery_disabled",
             Self::ClusterUnavailable => "cluster_unavailable",
             Self::CommitUnconfirmed => "commit_unconfirmed",
             Self::ConflictingDuplicate => "conflicting_duplicate",
@@ -3409,6 +3416,7 @@ mod tests {
                 "barrier_not_reached",
                 "barrier_position_mismatch",
                 "busy",
+                "cluster_discovery_disabled",
                 "cluster_node_not_found",
                 "cluster_unavailable",
                 "commit_unconfirmed",

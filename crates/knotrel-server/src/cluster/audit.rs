@@ -4,7 +4,9 @@
 //! [`TARGET`] log target, at level INFO, for each control-plane transition
 //! it performs or refuses: registration, lease loss and revocation, claims,
 //! creations and deletions, the steps of a planned move, drains,
-//! adoptions, and what the etcd authentication probe finds. The actor is
+//! adoptions, what the etcd authentication probe finds, and requests the
+//! internal listener refuses because the client's certificate does not
+//! identify the node they need (internal mutual TLS, ADR 0034). The actor is
 //! the node's etcd identity (its node identifier). This is independent of
 //! `KNOTREL_AUDIT`, which records client requests by gateway subject, and of
 //! `KNOTREL_AUTH`.
@@ -53,11 +55,12 @@ pub(crate) enum Kind {
     EtcdAuthDisabled,
     EtcdAuthRollbackRecord,
     EtcdAuthRefused,
+    InternalPeerRefused,
 }
 
 impl Kind {
     /// Every event name.
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::Register,
         Self::LeaseLost,
         Self::LeaseRevoked,
@@ -79,6 +82,7 @@ impl Kind {
         Self::EtcdAuthDisabled,
         Self::EtcdAuthRollbackRecord,
         Self::EtcdAuthRefused,
+        Self::InternalPeerRefused,
     ];
 
     /// The `event` field and label value.
@@ -105,6 +109,7 @@ impl Kind {
             Self::EtcdAuthDisabled => "etcd_auth_disabled",
             Self::EtcdAuthRollbackRecord => "etcd_auth_rollback_record",
             Self::EtcdAuthRefused => "etcd_auth_refused",
+            Self::InternalPeerRefused => "internal_peer_refused",
         }
     }
 }

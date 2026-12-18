@@ -120,7 +120,7 @@ async fn the_destination_aborting_closes_the_export_at_once() {
     let plane = MemoryControlPlane::new();
     let (n0, n1, id) = pair(&plane).await;
     let (mut mv, request) = begin(&n1, &id).await;
-    let peer = HttpPeer::new(&internal_url(&n1).await, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&internal_url(&n1).await, request.clone()).unwrap();
     peer.open().await.unwrap();
     assert!(n0.exports.is_open(&request));
 
@@ -141,7 +141,7 @@ async fn a_failed_copy_closes_the_export_at_once() {
     let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
     let this = prepared(&n1, &graphs, &id, &root).await;
     let (mut mv, request) = begin(&n1, &id).await;
-    let peer = HttpPeer::new(&internal_url(&n1).await, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&internal_url(&n1).await, request.clone()).unwrap();
     let error = this
         .catch_up(&mv, Arc::new(FailingRecords(peer)))
         .await
@@ -167,7 +167,7 @@ async fn a_cutover_the_source_aborts_closes_the_export_at_once() {
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;
     let (_mv, request) = begin(&n1, &id).await;
-    let peer = HttpPeer::new(&internal_url(&n1).await, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&internal_url(&n1).await, request.clone()).unwrap();
     peer.open().await.unwrap();
     // An admitted write outlasts the cutover bound: the source aborts.
     let ticket = n0.cluster().gates().admit(&id, n0.cluster().now()).unwrap();
@@ -210,7 +210,7 @@ async fn a_destination_restart_closes_the_export_once_it_aborts_the_move() {
         let this = prepared(n1, &graphs, &id, &root).await;
         this.record_intent().unwrap();
         let (mv, request) = begin(n1, &id).await;
-        let peer = HttpPeer::new(&internal_url(n1).await, request.clone()).unwrap();
+        let peer = HttpPeer::plain_for_test(&internal_url(n1).await, request.clone()).unwrap();
         drop(this.catch_up(&mv, Arc::new(peer)).await.unwrap());
         request
     };
@@ -243,7 +243,7 @@ async fn a_restarted_source_holds_no_export_and_moves_again() {
     let (graphs, root) = (Graphs::new(&n1.config), root(&n1));
     let this = prepared(&n1, &graphs, &id, &root).await;
     let (mut mv, request) = begin(&n1, &id).await;
-    let peer = HttpPeer::new(&internal_url(&n1).await, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&internal_url(&n1).await, request.clone()).unwrap();
     drop(this.catch_up(&mv, Arc::new(peer)).await.unwrap());
     assert!(n0.node().exports.is_open(&request));
 

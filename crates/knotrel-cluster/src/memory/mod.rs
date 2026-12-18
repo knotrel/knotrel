@@ -454,6 +454,9 @@ struct State {
     next_event: u64,
     leases: BTreeMap<LeaseId, LeaseEntry>,
     nodes: BTreeMap<ClusterNodeId, Versioned<NodeRegistration>>,
+    /// The revision that created each registration in `nodes`, as etcd's
+    /// `create_revision` ([`ControlPlane::nodes_with_creation`]).
+    node_created: BTreeMap<ClusterNodeId, Revision>,
     graphs: BTreeMap<GraphId, Versioned<CatalogEntry>>,
     tenants: HashMap<TenantId, TenantState>,
     reservations: BTreeMap<ClusterNodeId, Vec<Reservation>>,
@@ -530,6 +533,7 @@ impl State {
         }
         for node in nodes {
             self.nodes.remove(&node);
+            self.node_created.remove(&node);
             self.emit(revision, Change::NodeRemoved(node));
         }
     }
@@ -694,6 +698,10 @@ impl State {
                 };
                 self.nodes
                     .insert(versioned.value.node.clone(), versioned.clone());
+                // An update keeps the creation revision, as in etcd.
+                self.node_created
+                    .entry(versioned.value.node.clone())
+                    .or_insert(revision);
                 self.emit(revision, Change::Node(versioned));
             }
         }
@@ -813,6 +821,21 @@ impl ControlPlane for MemoryClient {
 
     fn nodes(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<NodeRegistration>>>> {
         self.run(|state, _| Ok(state.nodes.values().cloned().collect()))
+    }
+
+    fn nodes_with_creation(
+        &self,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<crate::plane::CreatedRegistration>>> {
+        self.run(|state, _| {
+            Ok(state
+                .nodes
+                .values()
+                .map(|registration| {
+                    let created = state.node_created.get(&registration.value.node).copied();
+                    (registration.clone(), created)
+                })
+                .collect())
+        })
     }
 
     fn create_graph(&self, request: NewGraph) -> BoxFuture<'_, ControlPlaneResult<CreateOutcome>> {

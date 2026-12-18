@@ -181,5 +181,5 @@ pub use model::{
     NewMoveRequest, NodeRegistration, Reservation, ReservationRequest, Room, TransferRequest,
     Versioned, WatchEvent, WatchScope,
 };
-pub use plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
+pub use plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistration, Watcher};
 pub use token::TransferToken;

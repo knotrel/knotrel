@@ -37,9 +37,9 @@ guide adds no guarantee of its own.
 
 ## Conditions of a supported deployment
 
-Knotrel has no TLS of its own, and the node-to-node channel has no
-authentication of its own. A cluster deployment is supported only when its
-infrastructure guarantees all of the following
+With `KNOTREL_CLUSTER_INTERNAL_TLS=off` (the default), the node-to-node
+channel has no TLS and no authentication of its own. A cluster deployment is
+supported only when its infrastructure guarantees all of the following
 ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)). A
 deployment that does not meet them is unsupported, like direct exposure of the
 client listener to untrusted clients.
@@ -63,10 +63,14 @@ client listener to untrusted clients.
    or a similar service meets this; a paused or migrated virtual machine is
    covered by the lease checks below.
 
-Native mutual TLS between nodes, which would replace conditions 2 and 3, is
-planned ([#223](https://github.com/knotrel/knotrel/issues/223)). Until then the
-internal advertise URL must be plain `http://`: startup fails with an
-`https://` value.
+With `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` (new in 1.8), Knotrel meets
+conditions 2 and 3 itself: every connection to the internal listener is TLS
+1.3, both ends present a certificate, and each end checks that the other's
+certificate names the node it claims to be
+([internal mutual TLS](#internal-mutual-tls),
+[ADR 0034](architecture/0034-internal-listener-mutual-tls.md)). Conditions
+1, 4 and 5 stay, and one is added: the internal CA signs only Knotrel node
+certificates, or carries name constraints that limit it to the nodes' hosts.
 
 The client listener keeps the [1.4 trust model](http-api.md#trust-model):
 every client that can reach it directly is trusted, and untrusted clients are
@@ -80,7 +84,8 @@ supported only through a gateway that meets the
                       └─────> n2 client listener                  │ one per node
                                                                   ┘
  n1 internal listener <── private network or mesh ──> n2 internal listener
-         (KNOTREL_CLUSTER_INTERNAL_LISTEN, plain HTTP, nodes only)
+         (KNOTREL_CLUSTER_INTERNAL_LISTEN, nodes only:
+          plain HTTP with TLS off, mutual TLS with TLS mutual)
 
  n1, n2 ──TLS + client certificate──> etcd (3 or 5 members, dedicated)
 ```
@@ -90,7 +95,7 @@ Each node has three connections, each with its own trust condition:
 | Connection | Who connects | Protection |
 | --- | --- | --- |
 | Client listener (`KNOTREL_ADDR`) | Clients, the gateway, the console | As for a single node: loopback, a trusted network, or a gateway |
-| Internal listener (`KNOTREL_CLUSTER_INTERNAL_LISTEN`) | Other cluster nodes only, for the data of planned moves | Conditions 1 to 3; Knotrel also checks a per-move transfer token |
+| Internal listener (`KNOTREL_CLUSTER_INTERNAL_LISTEN`) | Other cluster nodes only, for the data of planned moves and cluster-wide backup listings | Condition 1, and conditions 2 and 3 unless internal mutual TLS is on; Knotrel also checks a per-move transfer token |
 | etcd | Each node, as a client | Condition 4: TLS and a client certificate per node |
 
 **Client URLs and the gateway.** `KNOTREL_CLUSTER_ADVERTISE_URL` is the URL
@@ -104,8 +109,8 @@ authentication and route rules as the others.
 
 **The internal listener** must use another socket than `KNOTREL_ADDR`, and
 serves no client route. Other nodes reach it at
-`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`; by default that is `http://` and
-the listen address, or, when the listener binds every interface, the host of
+`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`; by default that is `http://` (or
+`https://` with internal mutual TLS) and the listen address, or, when the listener binds every interface, the host of
 the client URL with the internal port. Set it explicitly when the nodes reach
 each other on another network than the clients do, which is the usual case.
 The internal address is never shown to clients.
@@ -126,7 +131,11 @@ can no longer open the data directory.
 | `KNOTREL_CLUSTER_NODE_ID` | A name unique in the cluster and stable across restarts: 1 to 64 ASCII letters, digits, `.`, `_` and `-` | no |
 | `KNOTREL_CLUSTER_ADVERTISE_URL` | This node's client URL, as clients reach it (see [Layout](#layout)) | no |
 | `KNOTREL_CLUSTER_INTERNAL_LISTEN` | The internal listener's socket address, on the nodes' private network | no |
-| `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` | `http://` and the address other nodes use for this node's internal listener | no |
+| `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` | `http://` (or `https://` with internal mutual TLS) and the address other nodes use for this node's internal listener | no |
+| `KNOTREL_CLUSTER_INTERNAL_TLS` | `off` or `mutual` ([internal mutual TLS](#internal-mutual-tls)) | yes, except while you turn it on or off (default `off`) |
+| `KNOTREL_CLUSTER_INTERNAL_CA_FILE` | With `mutual`: the PEM file of the CA certificates that sign node certificates | yes |
+| `KNOTREL_CLUSTER_INTERNAL_CERT_FILE` | With `mutual`: this node's internal certificate chain (PEM) | no |
+| `KNOTREL_CLUSTER_INTERNAL_KEY_FILE` | With `mutual`: this node's internal private key (PEM: PKCS #8, PKCS #1 or SEC 1) | no |
 | `KNOTREL_CLUSTER_ETCD_ENDPOINTS` | The etcd members' client URLs, `https://host:port`, comma-separated (1 to 16) | yes |
 | `KNOTREL_CLUSTER_ETCD_CA_FILE` | The PEM file of the certificate authorities that sign etcd's server certificates | yes |
 | `KNOTREL_CLUSTER_ETCD_CERT_FILE` | This node's client certificate chain (PEM) | no |
@@ -251,6 +260,160 @@ its requests to etcd, its claims and its lease, its audit events and its
 etcd authentication
 ([observability contract, section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
 Suggested alerts for them are in [alerting](alerting.md#cluster-mode).
+
+## Internal mutual TLS
+
+New in 1.8, off by default. With `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` the
+nodes protect their internal listener with TLS themselves, and check who is
+at the other end of every connection
+([ADR 0033](architecture/0033-node-identity-and-certificate-binding.md),
+[ADR 0034](architecture/0034-internal-listener-mutual-tls.md)). It needs
+[etcd authentication](#etcd-authentication) with
+`KNOTREL_CLUSTER_ETCD_AUTH=password`: without it, any node could rewrite
+another node's registration and take its identity. With `off`, everything
+stays as in 1.7, and the [conditions](#conditions-of-a-supported-deployment)
+ask your infrastructure for peer authentication and encryption.
+
+### How a node is recognized
+
+A node is known by the **host of its internal advertise URL**
+(`KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`), as it registered it in etcd. A
+peer is node N only when its certificate:
+
+- is signed by a CA in `KNOTREL_CLUSTER_INTERNAL_CA_FILE` and is valid now;
+- is valid for the host of N's live registration;
+- has no wildcard name;
+- is not valid for the host of any other live registration.
+
+If two live registrations name the same host, the older one keeps it, and
+the newer node is refused until one of them goes. A node whose registration
+is gone (its lease expired or was revoked) is refused at once, on its next
+request, even on a connection that is already open.
+
+The checks run on both sides:
+
+- the node that **connects** (the destination of a move, or a node listing
+  the cluster's backups) checks that the listener's certificate names the node
+  it means to reach;
+- the **listener** refuses a connection without a valid client certificate
+  during the handshake, and on every request checks that the certificate
+  names the node the request comes from. For a move, that is the
+  destination the migration record names; the transfer token is still
+  checked as a second factor. Any other certificate answers 403
+  `transfer_refused`.
+
+There is never a plain-HTTP fallback: a node with `mutual` never connects to
+an `http://` internal URL and accepts only TLS connections.
+
+### Node certificates
+
+Knotrel issues no certificates. Each node needs one from your PKI, as PEM
+files:
+
+- **Names.** Subject alternative names (`DNS:` or `IP:`) only for this
+  node's own internal host, the host of its
+  `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`. Several names for the same node
+  are fine. A certificate with a name of another node, or with a wildcard
+  such as `*.knotrel.internal`, is refused, at startup for the node's own and
+  on every connection for a peer's. A common name alone is not used.
+- **Key usages.** Extended key usages `serverAuth` and `clientAuth`: the
+  same certificate serves the listener and the client.
+- **Keys.** ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 bits.
+- **CA.** Use a CA for the internal listener only, which issues each host to
+  one node only. It may be a bundle of several CA certificates (used during
+  a CA rotation).
+- **Lifetime.** Short, such as a few days, renewed automatically.
+
+The internal advertise URL must then use a name or address that is in the
+certificate, so set `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` explicitly, for
+example `https://n1.knotrel.internal:7000`. The connection uses TLS 1.3
+only, with the ALPN protocol `http/1.1`; no setting changes versions or
+cipher suites.
+
+Example additions for node `n1`:
+
+```sh
+KNOTREL_CLUSTER_ETCD_AUTH=password
+KNOTREL_CLUSTER_ETCD_PASSWORD_FILE=/etc/knotrel/etcd-password
+KNOTREL_CLUSTER_INTERNAL_TLS=mutual
+KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL=https://n1.knotrel.internal:7000
+KNOTREL_CLUSTER_INTERNAL_CA_FILE=/etc/knotrel/internal-ca.pem
+KNOTREL_CLUSTER_INTERNAL_CERT_FILE=/etc/knotrel/n1-internal.pem
+KNOTREL_CLUSTER_INTERNAL_KEY_FILE=/etc/knotrel/n1-internal-key.pem
+```
+
+Startup fails, with a message that names the setting, when the files are
+missing or do not load, when the certificate does not match the key, when it
+is not valid for the host of the advertise URL, when it has a wildcard or
+lacks a key usage, when the advertise URL is `http://`, or when etcd
+authentication is not `password`. With `off`, the three file settings are
+refused and an `https://` advertise URL fails startup.
+
+### Renewing certificates
+
+Every node re-reads its three files every 30 seconds. To renew a
+certificate, replace the files in place; there is nothing to restart.
+
+- New connections use the new certificate within 30 seconds. An open
+  connection carries one request, at most 30 seconds, so the old certificate
+  is gone soon after.
+- A move in flight goes on: its next request presents the new certificate,
+  for the same host.
+- Write the key and the certificate together (for example, write both to
+  temporary files, then rename them over the old ones). A certificate that
+  does not match the key does not load.
+- Files that do not load leave the node with its previous certificate. The
+  node logs a warning and counts the failure in
+  `knotrel_cluster_internal_tls_reloads_total{result="failure"}`; fix the
+  files before the old certificate expires.
+
+**Rotating the CA:** put the old and the new CA certificate in the CA file
+of every node, wait 30 seconds, renew the node certificates from the new
+CA, then remove the old CA certificate from the CA files.
+
+### Turning it on in a running cluster
+
+The order matters: first 1.8 on every node, then etcd authentication
+([turning authentication on](#turning-authentication-on-in-a-running-cluster)),
+then internal mutual TLS. Nodes with `off` and with `mutual` can share the
+cluster: clients, ownership and routing do not depend on the setting. Only a
+move between a node with `off` and a node with `mutual` is refused, before
+anything is written, with a message that names the setting; a node being
+drained moves its graphs only to nodes with its own setting.
+
+1. Issue a certificate for every node, and put the CA file on every node.
+2. Restart the nodes one at a time with the settings above, including the
+   `https://` internal advertise URL. Wait for each to be ready
+   (`GET /ready`) before the next.
+3. Check that `knotrel_cluster_internal_tls_refusals_total` does not grow,
+   and do a planned move between two switched nodes.
+4. Plan your moves for after the last node is switched; until then a move
+   between a switched and an unswitched node waits.
+
+**Turning it off** goes the same way with `off` and an `http://` advertise
+URL, and always before etcd authentication is turned off: a node with
+`mutual` never runs with etcd authentication off.
+
+### Revocation
+
+There is no certificate revocation list. A node stops being accepted when its
+etcd registration goes: other nodes refuse its certificate as soon as no live
+registration names its host. The three ways to revoke a node are in
+[Revoking a node](#revoking-a-node); with internal mutual TLS, also stop
+issuing and renewing its certificates. A node that only lost its lease
+registers again with its etcd user, and is then accepted again.
+
+### What to watch
+
+- `knotrel_cluster_internal_tls_refusals_total{side, reason}` counts refused
+  peers, by the side that refused (`listener` or `client`) and the reason:
+  `no_certificate`, `invalid_certificate`, `not_registered`, `wrong_host`,
+  `wildcard`, `other_node`, `contested_host`, `handshake` or
+  `mixed_settings`.
+- `knotrel_cluster_internal_tls_reloads_total{result}` counts reloads that
+  applied new files (`success`) or kept the old ones (`failure`).
+- The audit event `internal_peer_refused` records each request the listener
+  refuses because of the certificate, with the node it claimed to be.
 
 ## etcd authentication
 
@@ -434,7 +597,9 @@ decimal `lease`, and `etcdctl lease revoke` takes it in hexadecimal
   Then restart the etcd members it was connected to, one at a time: a watch
   the node opened before keeps receiving changes until the member serving it
   restarts. Stop issuing and renewing its certificates, and remove it from
-  the network rules of etcd and of the internal listener.
+  the network rules of etcd and of the internal listener. With
+  [internal mutual TLS](#internal-mutual-tls), other nodes refuse its
+  internal certificate from the moment its registration is gone.
 
 In every case, only revoking the lease ends it: etcd does not check
 credentials on lease keep-alives.
@@ -463,7 +628,10 @@ Events: `register`, `lease_lost`, `lease_revoked`, `claim`, `release`,
 `create_place`, `create`, `delete_start`, `delete`, `move_request`,
 `move_start`, `move_takeover`, `move_commit`, `move_abort`, `drain`,
 `drain_end`, `adoption`, `etcd_auth_enabled`, `etcd_auth_disabled`,
-`etcd_auth_rollback_record` and `etcd_auth_refused`.
+`etcd_auth_rollback_record`, `etcd_auth_refused` and, new in 1.8,
+`internal_peer_refused` (the internal listener refused a request whose
+client certificate does not identify the node it comes from;
+[internal mutual TLS](#internal-mutual-tls)).
 
 What these events can and cannot show:
 
@@ -683,11 +851,12 @@ Nothing moves a graph on its own. While its owner is down, a graph answers
 - **Restore a backup** under a new identity, as in 1.4: writes after the
   backup are not in it. Backup directories are per node, and a move does not
   take a graph's backups along. To find them, send
-  `GET /v1/backups?scope=cluster&graph_id=<id>` to any node (new in 1.8): it
-  lists the graph's backups on every node, with the node that holds each,
-  and marks the answer `partial` when a node did not answer. Send the
-  restore to the node that holds the backup
-  ([backups in a cluster](http-api.md#backups-in-a-cluster)). A lost node's
+  `GET /v1/backups?graph_id=<id>` to each node, then send the restore to the
+  node that holds the backup
+  ([backups in a cluster](http-api.md#backups-in-a-cluster)). Listing every
+  node's backups from one node (`scope=cluster`) needs
+  [internal mutual TLS](#internal-mutual-tls) between nodes: with `off` it
+  answers 409 `cluster_discovery_disabled`. A lost node's
   backups are listed only once the node is back, or after you copy its
   backup directory's sets to another node's backup directory.
 - **Delete** the graph from any node, with `graph-admin` on its tenant. If

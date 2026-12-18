@@ -44,6 +44,7 @@ pub fn knotrel_server::ClusterSettings::etcd_auth(&self) -> knotrel_server::Etcd
 pub fn knotrel_server::ClusterSettings::etcd_password_file(&self) -> core::option::Option<&std::path::Path>
 pub fn knotrel_server::ClusterSettings::internal_advertise_url(&self) -> core::option::Option<&str>
 pub fn knotrel_server::ClusterSettings::internal_listen(&self) -> core::net::socket_addr::SocketAddr
+pub fn knotrel_server::ClusterSettings::internal_tls(&self) -> knotrel_server::InternalTlsMode
 pub fn knotrel_server::ClusterSettings::new(node_id: &str, advertise_url: &str, internal_listen: core::net::socket_addr::SocketAddr) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::node_id(&self) -> &str
 pub fn knotrel_server::ClusterSettings::tenant_max_graphs(&self) -> core::option::Option<u64>
@@ -53,6 +54,7 @@ pub fn knotrel_server::ClusterSettings::with_cutover_timeout(self, timeout: core
 pub fn knotrel_server::ClusterSettings::with_etcd(self, endpoints: alloc::vec::Vec<alloc::string::String>, ca_file: impl core::convert::Into<std::path::PathBuf>, cert_file: impl core::convert::Into<std::path::PathBuf>, key_file: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_etcd_auth(self, mode: knotrel_server::EtcdAuthMode, password_file: core::option::Option<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_internal_advertise_url(self, url: &str) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ClusterSettings::with_internal_mutual_tls(self, ca_file: impl core::convert::Into<std::path::PathBuf>, cert_file: impl core::convert::Into<std::path::PathBuf>, key_file: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_tenant_max_graphs(self, limit: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub struct knotrel_server::ConfigError(_);
 impl core::clone::Clone for knotrel_server::ConfigError
@@ -108,6 +110,26 @@ pub fn knotrel_server::EtcdAuthMode::parse(value: &str) -> core::option::Option<
 #[cfg(feature = "test-support")] pub knotrel_server::GateDecision::Admitted
 #[cfg(feature = "test-support")] pub knotrel_server::GateDecision::Probe
 #[cfg(feature = "test-support")] pub knotrel_server::GateDecision::RejectedShuttingDown
+pub enum knotrel_server::InternalTlsMode
+impl core::clone::Clone for knotrel_server::InternalTlsMode
+impl core::clone::TrivialClone for knotrel_server::InternalTlsMode
+impl core::cmp::Eq for knotrel_server::InternalTlsMode
+impl core::cmp::PartialEq for knotrel_server::InternalTlsMode
+impl core::default::Default for knotrel_server::InternalTlsMode
+impl core::fmt::Debug for knotrel_server::InternalTlsMode
+impl core::marker::Copy for knotrel_server::InternalTlsMode
+impl core::marker::Freeze for knotrel_server::InternalTlsMode
+impl core::marker::Send for knotrel_server::InternalTlsMode
+impl core::marker::StructuralPartialEq for knotrel_server::InternalTlsMode
+impl core::marker::Sync for knotrel_server::InternalTlsMode
+impl core::marker::Unpin for knotrel_server::InternalTlsMode
+impl core::marker::UnsafeUnpin for knotrel_server::InternalTlsMode
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::InternalTlsMode
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::InternalTlsMode
+pub knotrel_server::InternalTlsMode::Mutual
+pub knotrel_server::InternalTlsMode::Off
+pub fn knotrel_server::InternalTlsMode::as_str(self) -> &'static str
+pub fn knotrel_server::InternalTlsMode::parse(value: &str) -> core::option::Option<Self>
 pub struct knotrel_server::Lifecycle(_);
 impl core::clone::Clone for knotrel_server::Lifecycle
 impl core::default::Default for knotrel_server::Lifecycle
