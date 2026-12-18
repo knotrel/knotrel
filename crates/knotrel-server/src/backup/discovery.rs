@@ -25,18 +25,28 @@
 //! the client resource), never a backup file. It carries no transfer token:
 //! a listing has no move to bind one to ([ADR 0046] decision 2).
 //!
-//! # Disabled without internal mutual TLS
+//! # Only with internal mutual TLS
 //!
 //! [ADR 0046] allows cluster-scope discovery only with internal mutual TLS
-//! (ADR 0034), which is not implemented yet. Until then both the client
+//! (ADR 0034). With `KNOTREL_CLUSTER_INTERNAL_TLS=off`, both the client
 //! route in cluster scope and [`INTERNAL_ROUTE`] answer 409
 //! `cluster_discovery_disabled`, after authorization on the client route
-//! and before anything is read on either; node scope is unchanged. The
-//! logic below runs only in tests, which enable it through
-//! `ClusterSettings::with_backup_discovery_for_test`. The ADR 0034
-//! implementation enables it once it meets ADR 0046 decision 3: one shared
-//! internal client with mutual authentication and node identity, and no
-//! plaintext fallback.
+//! and before anything is read on either; node scope is unchanged. Tests
+//! also run the logic over plain HTTP, through
+//! `ClusterSettings::with_backup_discovery_for_test`.
+//!
+//! With `mutual`, ADR 0046 decision 3 holds:
+//!
+//! - one shared internal client ([`InternalClient`]) asks every node, with
+//!   the TLS configuration migration uses, and never over plain HTTP;
+//! - the asking node checks that each listener's certificate identifies the
+//!   node it asks;
+//! - each request names the asking node in [`NODE_HEADER`], and the
+//!   listener checks that the client certificate identifies that node
+//!   (ADR 0033 decision 3) before it reads the query or the directory; a
+//!   missing header or another certificate answers 403 `listing_refused`,
+//!   counted and written as an `internal_peer_refused` audit event, and a
+//!   connection without a valid certificate fails its handshake.
 //!
 //! Cost: one manifest read per backup set on every node, `O(sets)` per node
 //! as in node scope, and one request per registered node.
@@ -48,10 +58,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Extension;
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use knotrel_cluster::ClusterNodeId;
@@ -61,13 +72,20 @@ use serde::{Deserialize, Serialize};
 
 use super::{BackupResource, Backups, list_manifests, no_store};
 use crate::api::{ErrorCode, error_response};
+use crate::cluster::ClusterNode;
+use crate::cluster::telemetry::TlsSide;
 use crate::graphs::{invalid, joined};
-use crate::internal::InternalClient;
+use crate::internal::identity;
+use crate::internal::{InternalClient, InternalTls, PeerChain, Refusal};
 use crate::service::Service;
 
 /// The internal listener's route that lists this node's backups of one
 /// tenant.
 pub(crate) const INTERNAL_ROUTE: &str = "/internal/v1/backups";
+
+/// The header naming the node that asks [`INTERNAL_ROUTE`], whose client
+/// certificate must identify it with internal mutual TLS.
+pub(crate) const NODE_HEADER: &str = "x-knotrel-node";
 
 /// How long the request to one node may take, connection included.
 pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -103,17 +121,97 @@ struct PeerListing {
     truncated: bool,
 }
 
+/// The state of [`INTERNAL_ROUTE`].
+#[derive(Clone)]
+struct Listing {
+    /// The backup directory.
+    dir: Option<Arc<Path>>,
+    /// Internal mutual TLS and this node, which reads the registrations:
+    /// every request's client certificate must identify the node named in
+    /// [`NODE_HEADER`]. `None` with `off` (tests only).
+    identity: Option<(Arc<InternalTls>, ClusterNode)>,
+}
+
 /// The routes this module adds to the internal listener, for a node whose
-/// backup directory is `dir`. Unless `enabled` (ADR 0046: internal mutual
-/// TLS is active), [`INTERNAL_ROUTE`] refuses every request before reading
-/// its query or the directory.
-pub(crate) fn internal_routes(dir: Option<PathBuf>, enabled: bool) -> Router {
+/// backup directory is `dir` and whose internal mutual TLS, if any, is
+/// `tls`. Unless `enabled` (ADR 0046: internal mutual TLS is active),
+/// [`INTERNAL_ROUTE`] refuses every request before reading its query or the
+/// directory.
+pub(crate) fn internal_routes(
+    dir: Option<PathBuf>,
+    enabled: bool,
+    tls: Option<Arc<InternalTls>>,
+    cluster: Option<ClusterNode>,
+) -> Router {
     if !enabled {
         return Router::new().route(INTERNAL_ROUTE, get(internal_disabled));
     }
     Router::new()
         .route(INTERNAL_ROUTE, get(internal_list))
-        .with_state(dir.map(Arc::<Path>::from))
+        .with_state(Listing {
+            dir: dir.map(Arc::<Path>::from),
+            identity: tls.zip(cluster),
+        })
+}
+
+/// Checks, with internal mutual TLS, that the client certificate (`peer`)
+/// identifies the node named in [`NODE_HEADER`] (ADR 0046 decision 3,
+/// ADR 0033 decision 3). A refusal is 403 `listing_refused`, counted and
+/// written as an `internal_peer_refused` audit event; registrations that
+/// cannot be read are 503 `listing_failed`. One read of the registrations
+/// and one name check per registered node.
+async fn identified(
+    listing: &Listing,
+    headers: &HeaderMap,
+    peer: Option<&PeerChain>,
+) -> Result<(), Response> {
+    let Some((tls, cluster)) = &listing.identity else {
+        return Ok(());
+    };
+    let refuse = |reason: &str| {
+        tracing::warn!(reason, "refused a backup listing request");
+        crate::cluster::audit::Event::new(
+            crate::cluster::audit::Kind::InternalPeerRefused,
+            cluster,
+        )
+        .refused(reason);
+        internal_refusal(StatusCode::FORBIDDEN, "listing_refused", reason)
+    };
+    let named = headers
+        .get(NODE_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| ClusterNodeId::new(value).ok());
+    let Some(node) = named else {
+        tls.telemetry()
+            .internal_tls_refusal(TlsSide::Listener, Refusal::NotRegistered);
+        return Err(refuse(&format!(
+            "the request names no valid asking node in {NODE_HEADER}"
+        )));
+    };
+    let registrations = cluster
+        .plane()
+        .nodes_with_creation()
+        .await
+        .map_err(|error| {
+            tracing::warn!(%error, "cannot read the node registrations to check a listing request");
+            internal_refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "listing_failed",
+                "the node registrations cannot be read",
+            )
+        })?;
+    let registered = identity::registered(registrations);
+    let chain = peer.map_or(&[][..], |peer| &peer.0[..]);
+    match identity::verify_client(&tls.current(), chain, &node, &registered) {
+        Ok(()) => Ok(()),
+        Err(reason) => {
+            tls.telemetry()
+                .internal_tls_refusal(TlsSide::Listener, reason);
+            Err(refuse(&format!(
+                "the client certificate does not identify node {node}: {reason}"
+            )))
+        }
+    }
 }
 
 /// [`INTERNAL_ROUTE`] while discovery is disabled: 409
@@ -140,9 +238,15 @@ fn internal_refusal(status: StatusCode, code: &str, message: &str) -> Response {
 /// `GET /internal/v1/backups?tenant=&graph_id=&limit=`: this node's
 /// complete backups of the tenant, newest first.
 async fn internal_list(
-    State(dir): State<Option<Arc<Path>>>,
+    State(listing): State<Listing>,
+    headers: HeaderMap,
+    peer: Option<Extension<PeerChain>>,
     query: Result<Query<InternalQuery>, QueryRejection>,
 ) -> Response {
+    if let Err(refused) = identified(&listing, &headers, peer.as_deref()).await {
+        return refused;
+    }
+    let dir = listing.dir;
     let bad = |message: &str| {
         internal_refusal(StatusCode::BAD_REQUEST, "invalid_backup_listing", message)
     };
@@ -314,8 +418,9 @@ pub(crate) async fn cluster_list(
         let path = internal_path(&tenant, graph.as_deref(), limit);
         let url = registration.value.internal_url;
         let client = cluster.internal_client().clone();
+        let asking = me.clone();
         asks.spawn(async move {
-            let part = remote_part(&client, &id, &url, &path).await;
+            let part = remote_part(&client, &asking, &id, &url, &path).await;
             (node, part)
         });
     }
@@ -395,10 +500,16 @@ fn encode_into(out: &mut String, text: &str) {
     }
 }
 
-/// Node `node`'s part, asked through `client` at its internal URL `url`.
-/// Every failure is logged with the node and becomes a status: the listing
-/// goes on.
-async fn remote_part(client: &InternalClient, id: &ClusterNodeId, url: &str, path: &str) -> Part {
+/// Node `id`'s part, asked by node `asking` through `client` at its
+/// internal URL `url`. Every failure is logged with the node and becomes a
+/// status: the listing goes on.
+async fn remote_part(
+    client: &InternalClient,
+    asking: &str,
+    id: &ClusterNodeId,
+    url: &str,
+    path: &str,
+) -> Part {
     let node = id.as_str();
     let peer = match client.peer(id, url) {
         Ok(peer) => peer,
@@ -407,7 +518,8 @@ async fn remote_part(client: &InternalClient, id: &ClusterNodeId, url: &str, pat
             return Part::without(NodeStatus::Unreachable);
         }
     };
-    let fetch = client.send(&peer, "GET", path, &[], MAX_PEER_BODY);
+    let headers = [(NODE_HEADER, asking)];
+    let fetch = client.send(&peer, "GET", path, &headers, MAX_PEER_BODY);
     let answer = tokio::time::timeout(PEER_TIMEOUT, fetch).await;
     let (status, body) = match answer {
         Ok(Ok(answer)) => answer,

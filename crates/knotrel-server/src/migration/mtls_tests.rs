@@ -818,3 +818,209 @@ async fn a_running_node_with_tls_off_serves_plain_http() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(n0.cluster().internal_tls().is_none());
 }
+
+/// A node with internal mutual TLS and a backup directory of its own.
+async fn mutual_with_backups(plane: &MemoryControlPlane, name: &'static str) -> (Node, TempDir) {
+    let dir = TempDir::new(&format!("mtls-backups-{name}"));
+    let path = dir.0.clone();
+    let build = Build {
+        listening: true,
+        mutual: Some(Mutual::node(name)),
+        server: Some(Box::new(move |config: crate::ServerConfig| {
+            config.with_backup_dir(path).unwrap()
+        })),
+        ..Build::default()
+    };
+    let node = node_built(plane, name, build).await;
+    keep_lease(&node);
+    (node, dir)
+}
+
+/// ADR 0046 decision 3: with internal mutual TLS, `scope=cluster` lists
+/// every node's backups through the shared internal client.
+#[tokio::test]
+async fn cluster_backup_discovery_runs_over_mutual_tls() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let (n1, _d1) = mutual_with_backups(&plane, "n1").await;
+    let (n2, _d2) = mutual_with_backups(&plane, "n2").await;
+    let graph = create(&n2, json!({"mode": "durable"})).await;
+    link(&n2, &graph, 0).await;
+    let (status, body) =
+        post_json(&n2.app, &format!("/v1/graphs/{graph}/backups"), json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let backup = body["backup_id"].as_str().unwrap().to_owned();
+
+    let (status, body) = get_json(&n1.app, "/v1/backups?scope=cluster").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["partial"], false, "{body}");
+    let nodes: Vec<_> = body["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| (node["node"].clone(), node["status"].clone()))
+        .collect();
+    assert_eq!(
+        nodes,
+        [
+            (json!("n1"), json!("listed")),
+            (json!("n2"), json!("listed"))
+        ]
+    );
+    assert_eq!(body["backups"][0]["backup_id"], backup.as_str());
+    assert_eq!(body["backups"][0]["node"], "n2");
+    for reason in Refusal::ALL {
+        assert_eq!(listener_refusals(&n2, reason), 0);
+    }
+}
+
+/// ADR 0046 decision 3 on the listener: the backup listing answers only a
+/// registered node whose certificate identifies the node it names, and
+/// refuses everything else before it reads the query or the directory.
+#[tokio::test]
+async fn the_backup_listing_answers_only_the_node_it_names() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let (n1, _d1) = mutual_with_backups(&plane, "n1").await;
+    let _n2 = mutual(&plane, "n2").await;
+    let _n3 = mutual(&plane, "n3").await;
+    let port = port(&n1).await;
+    let path = "/internal/v1/backups?limit=10";
+    let as_n2 = [("x-knotrel-node", "n2".to_owned())];
+    let send = async |cert: Option<&str>, headers: &[(&str, String)]| {
+        raw(port, "n1.knotrel.test", cert, "GET", path, headers).await
+    };
+
+    // Refused in the handshake: no certificate, an untrusted CA, expired.
+    for (cert, reason) in [
+        (None, Refusal::NoCertificate),
+        (Some("n1-untrusted"), Refusal::InvalidCertificate),
+        (Some("n1-expired"), Refusal::InvalidCertificate),
+    ] {
+        let before = listener_refusals(&n1, reason);
+        let answer = send(cert, &as_n2).await;
+        assert!(answer.is_err(), "{cert:?}: {answer:?}");
+        eventually(async || listener_refusals(&n1, reason) == before + 1).await;
+    }
+
+    // Refused per request: another node's certificate, one for several
+    // nodes, a wildcard, and a request that names no node.
+    type Case<'a> = (&'a str, &'a [(&'a str, String)], &'a str);
+    let cases: [Case<'_>; 5] = [
+        ("n3", &as_n2, Refusal::WrongHost.describe()),
+        ("n1-n2", &as_n2, Refusal::OtherNode.describe()),
+        ("wildcard", &as_n2, Refusal::Wildcard.describe()),
+        ("n2", &[], "names no valid asking node"),
+        (
+            "n2",
+            &[("x-knotrel-node", "not a node".to_owned())],
+            "names no valid asking node",
+        ),
+    ];
+    for (cert, headers, why) in cases {
+        let events = peer_refused_events(&n1);
+        let (status, body) = send(Some(cert), headers).await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{cert}: {body}");
+        assert_eq!(body["error"]["code"], "listing_refused", "{cert}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{cert}: {message}");
+        assert_eq!(peer_refused_events(&n1), events + 1, "{cert}");
+    }
+
+    // n2's own certificate, naming n2, is answered.
+    let (status, body) = send(Some("n2"), &as_n2).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["backups"], json!([]));
+
+    // A node no longer registered is refused at once.
+    revoke(&n1.client, "n2").await;
+    let (status, body) = send(Some("n2"), &as_n2).await.unwrap();
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(Refusal::NotRegistered.describe())
+    );
+}
+
+/// ADR 0046 decision 3 on the client side: the asking node lists a node
+/// only if the listener's certificate identifies it, never over plain
+/// HTTP.
+#[tokio::test]
+async fn cluster_discovery_marks_nodes_it_cannot_identify() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let (n1, _d1) = mutual_with_backups(&plane, "n1").await;
+    // n2 is registered at the address of a listener that presents n3's
+    // certificate.
+    let impostor = fake_listener(Some("n3")).await;
+    register(
+        &plane.connect(),
+        "n2",
+        &format!("https://n2.knotrel.test:{impostor}"),
+    )
+    .await;
+    let (status, body) = get_json(&n1.app, "/v1/backups?scope=cluster").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["partial"], true, "{body}");
+    assert_eq!(body["nodes"][1]["node"], "n2");
+    assert_eq!(body["nodes"][1]["status"], "unreachable");
+    assert!(
+        n1.cluster()
+            .telemetry()
+            .internal_tls_refusals(TlsSide::Client, Refusal::WrongHost)
+            > 0
+    );
+}
+
+/// The backup listing answers 503 `listing_failed` when it cannot read the
+/// registrations it checks the client certificate against.
+#[tokio::test]
+async fn the_backup_listing_needs_the_registrations() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let script = Arc::new(crate::scripted_plane::ScriptedPlane::new(plane.connect()));
+    let dir = TempDir::new("mtls-backups-scripted");
+    let path = dir.0.clone();
+    let build = Build {
+        listening: true,
+        mutual: Some(Mutual::node("n1")),
+        plane: Some(Arc::clone(&script) as Arc<dyn ControlPlane>),
+        server: Some(Box::new(move |config: crate::ServerConfig| {
+            config.with_backup_dir(path).unwrap()
+        })),
+        ..Build::default()
+    };
+    let n1 = node_built(&plane, "n1", build).await;
+    let _n2 = mutual(&plane, "n2").await;
+    let port = port(&n1).await;
+    let down = knotrel_cluster::ControlPlaneError::Unavailable("down".into());
+    script.fail("nodes", down, 1);
+    let as_n2 = [("x-knotrel-node", "n2".to_owned())];
+    let (status, body) = raw(
+        port,
+        "n1.knotrel.test",
+        Some("n2"),
+        "GET",
+        "/internal/v1/backups",
+        &as_n2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "listing_failed");
+    // Once they can be read again (through the trait's default, which knows
+    // no creation revisions and so contests no host here), n2 is answered.
+    let (status, body) = raw(
+        port,
+        "n1.knotrel.test",
+        Some("n2"),
+        "GET",
+        "/internal/v1/backups",
+        &as_n2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

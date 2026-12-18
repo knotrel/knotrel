@@ -307,12 +307,14 @@ paths:
   /internal/v1/backups:
     get:
       operationId: listNodeBackups
-      summary: This node's backups of one tenant (new in 1.8, refused until internal mutual TLS)
+      summary: This node's backups of one tenant (new in 1.8, only with internal mutual TLS)
       description: |
-        **Refused in this release.** ADR 0046 allows this route only with internal mutual TLS,
-        which is not implemented yet: every request answers 409 `cluster_discovery_disabled`
-        before its query or the backup directory is read. The rest describes the route once it
-        is enabled.
+        **Only with internal mutual TLS.** ADR 0046 allows this route only with
+        `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`. With `off`, every request answers 409
+        `cluster_discovery_disabled` before its query or the backup directory is read. With
+        `mutual`, the request names the asking node in `X-Knotrel-Node`, and the client
+        certificate must identify that node (ADR 0033 decision 3) before the query or the
+        directory is read; otherwise the answer is 403 `listing_refused`.
 
         The complete backups of one tenant in this node's `KNOTREL_BACKUP_DIR`, newest first,
         read from their manifests: metadata only, never a backup file. A node sends it to every
@@ -320,6 +322,7 @@ paths:
         authorized the client's principal on the tenant. It carries no transfer header. One
         manifest read per backup set in the directory.
       parameters:
+        - $ref: '#/components/parameters/AskingNode'
         - name: tenant
           in: query
           required: false
@@ -357,22 +360,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: |
+            `listing_refused`: with internal mutual TLS, the request names no valid node in
+            `X-Knotrel-Node`, or the client certificate does not identify that node (another
+            node's certificate, one for several nodes, a wildcard, or a node that is no longer
+            registered). Nothing was read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: >-
-            `cluster_discovery_disabled`: internal mutual TLS is not active on this node (always
-            in this release). `backups_disabled`: this node has no `KNOTREL_BACKUP_DIR`.
+            `cluster_discovery_disabled`: internal mutual TLS is not active on this node
+            (`KNOTREL_CLUSTER_INTERNAL_TLS=off`). `backups_disabled`: this node has no
+            `KNOTREL_BACKUP_DIR`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: '`listing_failed`: the backup directory cannot be listed.'
+          description: >-
+            `listing_failed`: the backup directory cannot be listed, or, with internal mutual
+            TLS, the node registrations cannot be read to check the request.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
 components:
   parameters:
+    AskingNode:
+      name: X-Knotrel-Node
+      in: header
+      required: false
+      description: |
+        The identifier of the node that asks for a backup listing. Required with internal
+        mutual TLS, where the client certificate must identify this node.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
     GraphId:
       name: graph_id
       in: path
@@ -549,3 +576,4 @@ components:
         - cluster_discovery_disabled
         - backups_disabled
         - listing_failed
+        - listing_refused
