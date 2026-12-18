@@ -13,6 +13,9 @@ same day, at the maintainer's request:
 - the node limit that `max-txn-ops` sets, and its preventive check
   (section 10).
 
+On 2026-12-19 the maintainer approved the wording of P1b's exception
+proposed in section 9.7; section 1 now states it.
+
 Every count of section 4 was measured again on the final sources of
 section 11. W2 to W4 (the etcd implementation) wait for the maintainer's
 decision on this gate.
@@ -35,18 +38,21 @@ These are the criteria set for W1. None was relaxed.
   the current holder, with its claim at the catalog epoch E.
 
   P1 is checked and reported as three properties. This split makes P1
-  precise. It does not change P1. Section 9.7 is a proposal on how to read
-  P1b's exception, and it is not adopted.
+  precise. P1b's exception for the revocation interval is the wording the
+  maintainer approved on 2026-12-19 (section 9.7).
   - **P1a. Service exclusivity.**
     - At every check, at most one honest node serves each graph.
     - No node acknowledges a write for g at epoch e after another node
       has served g at an epoch at or above e. This covers the old owner's
       writes after a new owner is active (checked at each acknowledgement).
-  - **P1b. Claim validity.** The node that serves g is the current holder
-    and holds its claim at E. Two cases are counted, not failed; any other
-    breach fails the run:
+  - **P1b. Claim validity** (approved by the maintainer on 2026-12-19).
+    "The node that serves g is the current holder with its claim at E,
+    except inside its revocation interval (P1c), where it is the current
+    holder and its claim may be missing, for at most TTL × (1 + ρ)."
+    Two cases are counted, not failed; any other breach fails the run:
     - **The revocation interval (P1c).** The node is still the current
-      holder, but the operator's lease revoke has deleted its claim.
+      holder, but the operator's lease revoke has deleted its claim. This
+      is the approved exception; P1c checks its bound.
     - **The leaked-key residual (section 8).** A graph that a leaked key
       took is served by its honest holder, while readers show the thief.
   - **P1c. The revocation interval.**
@@ -596,12 +602,11 @@ model uses ρ = 1 %; the argument is the same for any ρ.
    - **Each part is needed** (section 5). Without (a) or (c), the sweeps
      and the scripted tests fail P1c or P1a. Without (b) nothing fails,
      but every interval in which the node served runs to its deadline.
-   - **What still does not hold inside the interval:** the claim clause of
-     P1b. The node is the current holder and may serve until its deadline
-     without its claim. Detection shortens this only for a node that can
-     see the revocation. The gate counts these checks: 10,426 in NodeFaults
-     and 10,677 in Adoption. Section 9.7 asks the maintainer how to state
-     this exception.
+   - **The claim gap inside the interval** is the approved exception of
+     P1b (section 9.7). The node is the current holder and may serve until
+     its deadline without its claim, for at most TTL × (1 + ρ). Detection
+     shortens this only for a node that can see the revocation. The gate
+     counts these checks: 10,426 in NodeFaults and 10,677 in Adoption.
    - **For W2.** The stop-service command of the operator tool does (a) and
      (c). It reports the node as stopped only after the wait. The node does
      (b) on its keep-alive stream and on a write refused for its role.
@@ -699,21 +704,20 @@ model uses ρ = 1 %; the argument is the same for any ρ.
      owner. ADR 0047 decision 3 states it as the one exception to
      non-decreasing catalog epochs.
 
-7. **Proposal, not adopted: stating P1b's exception.** P1 says the serving
+7. **P1b's exception: approved by the maintainer on 2026-12-19.** P1 says the serving
    node holds its claim at E. Inside a revocation interval, it may not: the
    operator deleted the claim, and the node serves until its deadline.
    - **The gate's current handling.** It counts these checks and does not
      fail on them, as the first review did. It also counts, as section 8
      allows, the honest holder of a graph that a leaked key took.
-   - **Proposed wording.** "P1b. The node that serves g is the current
+   - **Approved wording.** "P1b. The node that serves g is the current
      holder with its claim at E, except inside its revocation interval
      (P1c), where it is the current holder and its claim may be missing,
      for at most TTL × (1 + ρ)."
-   - **What would change.** This reads P1 differently: it makes the bounded
-     claim gap part of the guarantee. It changes no code and no count.
-     Rejecting it leaves the gate as it is: P1b's claim clause does not
-     hold inside the interval, and the gap is reported as an open result.
-     The maintainer decides.
+   - **What changed.** The bounded claim gap is now part of the guarantee:
+     inside the revocation interval, P1b holds in its approved wording.
+     No code and no count changed. The rest of P1 to P5 is unchanged, and
+     any other change to it still needs the maintainer's approval.
 
 ## 10. Transaction sizes and `max-txn-ops`
 
