@@ -366,6 +366,12 @@ async fn a_creation_its_lost_owner_never_confirmed_is_adopted_and_activated() {
 
 #[tokio::test]
 async fn copies_this_node_serves_or_does_not_keep_are_refused() {
+    let _debug = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_max_level(tracing::Level::WARN)
+            .finish(),
+    );
     let plane = MemoryControlPlane::new();
     // Its lease is kept: on a loaded runner the create could otherwise
     // come after the unrenewed lease ran out, and be refused.
