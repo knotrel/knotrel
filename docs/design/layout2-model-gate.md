@@ -2,8 +2,9 @@
 
 Status: evidence for the W1 gate of
 [#409](https://github.com/knotrel/knotrel/issues/409), 2026-12-18; updated
-the same day with the revocation-without-log verification (section 9.6)
-and the lease-revoke window (section 9.1). W2 to W4
+the same day with the revocation-without-log verification (section 9.6),
+the lease-revoke window (section 9.1), and the fix of ADR 0047 decision 6
+that the maintainer approved after that verification. W2 to W4
 (the etcd implementation) wait for the maintainer's decision on this gate.
 Nothing here changes the production layout path: everything runs in the
 deterministic in-memory control plane, behind
@@ -89,6 +90,10 @@ KNOTREL_GATE_CLASS=Adoption KNOTREL_GATE_SEED_START=0 KNOTREL_GATE_SEEDS=2000 KN
   (ADR 0045), `confirmed` (ADR 0047, the default), `lost` (the key's
   owner cannot confirm: nothing is anchored) or `partial` (about half of
   the signed log is lost).
+- With `lost` or `partial`, `KNOTREL_GATE_RESOLVE=0` revokes without
+  confirming or stopping first (part 1 of ADR 0047 decision 6 off), and
+  `KNOTREL_GATE_OLD_EPOCH=1` gives operator assignments the catalog epoch
+  plus one (part 2 off). Both are for the report-only rows of section 4.
 - `debug_seed` replays one seed with a trace, from `KNOTREL_GATE_CLASS` and
   `KNOTREL_GATE_SEED_START`.
 
@@ -96,10 +101,12 @@ KNOTREL_GATE_CLASS=Adoption KNOTREL_GATE_SEED_START=0 KNOTREL_GATE_SEEDS=2000 KN
 
 Every class ran 10,000 seeds in batches of 2,000; the interleaved runs
 2,000 seeds each. Each seed is one run of section 2. Every row of this table,
-the ADR 0043 counters and the ADR 0047 row of the leaked-key table were
-measured twice, on the first sources and on the final ones of section 11,
-with the same counts. The two log-unavailable rows ran on the final
-sources only; the two report-only rows on the first sources only.
+the ADR 0043 counters and the rows of the leaked-key table marked "final"
+ran on the final sources of section 11. The rows of this table and the
+counters were also measured on the first sources, with the same counts,
+except LivenessPromotion: the fix of ADR 0047 decision 6 changes the epoch
+a promoted node serves at, and its transaction count went from 771,869 to
+771,863 with every counter unchanged.
 
 | Class | Seeds | Transactions | Violations |
 | --- | ---: | ---: | ---: |
@@ -109,7 +116,7 @@ sources only; the two report-only rows on the first sources only.
 | Adoption | 10,000 | 549,022 | 0 |
 | Lifecycle | 10,000 | 623,016 | 0 |
 | KeyLifecycle | 10,000 | 611,557 | 0 |
-| LivenessPromotion | 10,000 | 771,869 | 0 |
+| LivenessPromotion | 10,000 | 771,863 | 0 |
 | KeyCompromise (ADR 0047 revocation) | 10,000 | 794,079 | 0 |
 | Handovers interleaved | 2,000 | 116,847 | 0 |
 | AttackerHistory interleaved | 2,000 | 101,995 | 0 |
@@ -132,19 +139,36 @@ sources only; the two report-only rows on the first sources only.
 **Leaked key** (KeyCompromise; a run counts as a theft if the leaked key
 took or contested a graph before revocation):
 
-| Revocation response | Seeds | Runs with a theft | Violations |
-| --- | ---: | ---: | ---: |
-| ADR 0047: anchors chosen in the view after revocation | 10,000 | 1,112 | 0 |
-| ADR 0045: every current receipt anchored (report only) | 2,000 | 234 | 80: the theft survived the revocation |
-| No revocation (report only) | 2,000 | 588 | 0: the theft is the residual |
-| ADR 0047, the key's owner cannot confirm: log lost (section 9.6) | 10,000 | 1,192 | 157 |
-| ADR 0047, half of the signed log lost (section 9.6) | 10,000 | 1,150 | 70 |
+| Revocation response | Seeds | Transactions | Runs with a theft | Violations |
+| --- | ---: | ---: | ---: | ---: |
+| ADR 0047, signed log available (final) | 10,000 | 794,079 | 1,112 | 0 |
+| ADR 0047, log lost (final) | 10,000 | 794,054 | 1,112 | 0 |
+| ADR 0047, half of the log lost (final) | 10,000 | 794,225 | 1,112 | 0 |
+| ADR 0045: every current receipt anchored (report only) | 2,000 | — | 234 | 80: the theft survived the revocation |
+| No revocation (report only) | 2,000 | — | 588 | 0: the theft is the residual |
+| Log lost, part 2 only: no confirm or stop (report only, final) | 10,000 | 786,823 | 1,192 | 157 |
+| Half lost, part 2 only (report only, final) | 10,000 | 790,925 | 1,150 | 70 |
+| Log lost, part 1 only: catalog epoch + 1 (report only, final) | 10,000 | 791,660 | 1,112 | 70 |
+| Half lost, part 1 only (report only, final) | 10,000 | 793,095 | 1,112 | 36 |
 
-The two log-unavailable rows are the counterexample of section 9.6: the
-first violation of every batch is the same transition (at the revocation,
-a graph goes back from the honest destination to the source's handing
-record, at a lower received epoch). First seeds: 253 (log lost) and 296
-(half lost).
+**The operator's choices** in the three ADR 0047 rows (section 9.6), over
+10,000 seeds each:
+
+| Signed log | Holders confirmed and anchored | Holders stopped | Unheld graphs adopted |
+| --- | ---: | ---: | ---: |
+| Available | 0 | 0 | 0 |
+| Lost | 87 | 70 | 70 |
+| Half lost | 34 | 36 | 36 |
+
+The report-only "part" rows are the counterexample of section 9.6 with
+one half of the fix. The rows without part 1 give the same violation counts
+as the first text of decision 6 did before the fix (157 and 70). Without
+part 1, the first violation of every batch is the same
+transition: at the revocation, a graph goes back from the honest
+destination to the source's handing record, at a lower received epoch (P4,
+then P2). First seeds: 253 (log lost) and 296 (half lost). Without part 2,
+every violation is an adoption of a stopped holder's graph at or below the
+epoch that holder served at (P1/P2); first seed 296 in both.
 
 **Coverage matrix.** Attempts / applied transactions, per transition and
 fault, over every run above. Partition and Unavailable are never
@@ -390,36 +414,69 @@ model uses ρ = 1 %; the argument is the same for any ρ.
 6. **Revocation when the key's owner cannot confirm (ADR 0047
    decision 6).** Found by the maintainer's verification question: "when
    a key is revoked and the signed log is unavailable, no previous owner
-   can automatically return to service".
-   - **What holds.** No earlier holder gets the graph back through the
-     protocol on its own. The record that becomes current is the source's
-     handing record. It serves nobody and names the destination as owner,
-     and the destination's take-over needs the receipt's key to be
-     `active`. An older `Holding` record (for example a node adopted from)
-     stays below the handing record. Scripted tests in
-     `operator_record_overwrite::revocation_without_log` cover a lost node,
-     a lost log, a partly lost log, an untaken handover, and adoptions
-     interleaved with the revocation.
-   - **What does not hold** (scripted
-     `a_lost_log_lets_an_adoption_reuse_the_destinations_epoch`, and
-     section 4):
-     - the epoch readers show falls from the destination's to the handed
+   can automatically return to service". The maintainer approved the fix
+   below on 2026-12-18, and the gate now runs on it.
+   - **What held already.** No earlier holder gets the graph back through
+     the protocol on its own. The record that becomes current is the
+     source's handing record. It serves nobody and names the destination
+     as owner, and the destination's take-over needs the receipt's key to
+     be `active`. An older `Holding` record (for example a node adopted
+     from) stays below the handing record. Scripted tests in
+     `operator_record_overwrite::revocation_without_log` cover a lost
+     node, a lost log, a partly lost log, an untaken handover, and
+     adoptions interleaved with the revocation.
+   - **What did not hold under the first text of decision 6:**
+     - the epoch readers show fell from the destination's to the handed
        epoch (P2);
-     - the destination is not told: its claim and lease stay, and it keeps
-       serving with no deadline while readers no longer show it as holder
-       (the claim clause of P1, unbounded, unlike finding 1);
-     - the operator's explicit adoption takes its epoch from the logical
-       view, so the adopter can get the epoch the destination served at.
-       If the destination still serves, two nodes serve at one epoch (P1).
-   - **Proposed fix** (not modelled yet; for the maintainer):
-     - before marking k `revoked`, the operator resolves each graph whose
-       current record would lose its justification and that y cannot
-       confirm: it either confirms the holder outside the protocol and
-       anchors it, or stops the holder first (lease and write role) and
-       waits past its deadline;
-     - an adoption, like every operator assignment, sets the new holder's
-       epoch above every stored record of the graph, justified or not, as
-       the take-over already does (ADR 0045 decision 5).
+     - the destination was not told: its claim and lease stayed, and it
+       kept serving with no deadline while readers no longer showed it as
+       holder (the claim clause of P1, unbounded, unlike finding 1);
+     - the operator's explicit adoption took the catalog epoch plus one,
+       so the adopter could get the epoch the destination served at. If
+       the destination still served, two nodes served at one epoch (P1).
+   - **The fix, as modelled** (ADR 0047 decisions 2 and 6):
+     - **Part 1.** Before marking the key `revoked`, the operator finds
+       each graph whose current record, in the view after revocation,
+       would lose its justification because the key's owner cannot
+       confirm the receipt. For each, it either confirms the holder
+       outside the protocol and anchors it (the model chooses at random),
+       or stops the holder: it revokes its lease and its write role, and
+       revokes the key only once the holder's deadline has passed. A
+       stopped holder's graph is then unheld until an explicit adoption.
+     - **Part 2.** Every operator assignment, adoptions and promotions
+       included, serves at an epoch above every stored record of the
+       graph, justified or not, as the take-over already did (ADR 0045
+       decision 5). Its received epoch is still the operator record's
+       epoch plus one.
+   - **What the gate checks.** While a graph is unheld, the checker
+     requires that no node serves it. P2 is not checked then, because
+     readers show the earlier record. Once it is adopted, the adopter's
+     epoch must be above every epoch a node served the graph at. Every
+     other check is unchanged. A stopped holder serves until its deadline:
+     the window of finding 1, counted and bounded by one TTL.
+   - **Results** (section 4): 0 violations in 10,000 seeds with the log
+     available, lost and half lost; the operator confirmed 87 and 34
+     holders and stopped 70 and 36. Every other class gives the same
+     counts as before (LivenessPromotion: 6 fewer transactions, every
+     counter unchanged).
+   - **Each part alone** (report only): without part 1 the counterexample
+     is unchanged (157 and 70 violations, first seeds 253 and 296).
+     Without part 2 the stop holds, but each adoption of a stopped
+     holder's graph reuses that holder's epoch (70 and 36 violations,
+     first seed 296 in both). So both parts are needed.
+   - **Regression tests.**
+     `after_a_lost_log_the_adoption_takes_an_epoch_above_the_destinations`
+     replaces the scripted counterexample and passes.
+     `the_replaced_rule_lets_an_adoption_reuse_the_destinations_epoch`
+     runs the same steps under the rule before part 2, with and without
+     the stop, and shows the reuse.
+     `a_holder_the_operator_confirms_is_anchored_and_keeps_serving` covers
+     the confirm branch.
+   - **What still does not hold:** while a graph is unheld, readers show
+     the earlier record at a lower epoch than the stopped holder served
+     at. No node serves meanwhile, so this is unavailability, not a second
+     owner. ADR 0047 decision 3 states it as the one exception to
+     non-decreasing catalog epochs.
 
 ## 10. Transaction sizes and `max-txn-ops`
 
@@ -460,23 +517,27 @@ the sources every row of section 4 ran on, under `crates/knotrel-cluster/src/`:
 | --- | --- |
 | `memory/layout2/kv.rs` | `ef65922572a945d779945aaaa2d48fab96d9e1b709440d1c68bf8e29028d4092` |
 | `memory/layout2/mod.rs` | `77b05df4363f240f2298acb8afffb71b1e3014c4741f9fb4f2c1cd792a81b76f` |
-| `memory/layout2/ops.rs` | `2b4fca4b02fc2065c342319fe837db4ab71de3e6922458a15b4864fe6f761c38` |
+| `memory/layout2/ops.rs` | `fa8c626d40ed2784a47225d6091e761c7555da3744b2a7331ea44932dbbd12e3` |
 | `memory/layout2/ops_tests.rs` | `c1d002b2e4df3d309c37c350470de9b785dfbed5d74aa1cde9cf46cf1b7075bd` |
 | `memory/layout2/reader.rs` | `0bdd0cace5cf2c8fcdb5a92a1d6be01d2ad265c77af1c21f1a673051512002c0` |
-| `memory/layout2/sim.rs` | `ef479d302805446b1f5ab3f1f3a36bf674b7666b73ec3744759b09779adae1bc` |
+| `memory/layout2/sim.rs` | `033f92b04b88e0e7616d8df374c4d492db34060297d5025aec7aeb8b69b820ea` |
 | `memory/layout2/values.rs` | `dfc63f3a168146d21550496c4e277662cac868539d3730bcdbaa460769523892` |
 | `memory/mod.rs` | `1dea449d34611ad9c099099d782458adee66d6d4739d306e6af5d689c21a5387` |
 | `memory/tests.rs` | `584c56d64a85f2279554d6d7ef0ffa1645aad6106613a7312146885d7487285a` |
 | `rules.rs` | `643b699e8b9a7bd9daf26bf1bdadc3690c1a823304e44914b84c678104fcc7c8` |
 
 **Changes since the first measurement** (base `543d499`, whose hashes are
-in the evidence), none of which changed a count of section 4:
+in the evidence):
 
 - the revocation procedure moved into one function that the scripted tests
   call too (`revoke_with_anchors`);
 - the KeyCompromise responses `lost` and `partial`, and the claim-gap
   window measurement (both counters only);
 - the scripted `revocation_without_log` tests (section 9.6);
+- the fix of ADR 0047 decision 6 (section 9.6): the operator's confirm or
+  stop before revocation, the unheld-graph checks, and operator
+  assignments above every stored record's epoch; the only change to a
+  count of section 4 is LivenessPromotion's transactions (section 4);
 - unit tests of every refusal of the adapter (`ops_tests.rs`) and of the
   reader's handling of values no honest node writes;
 - the adapter mirrors the creation revision of registrations, which a test

@@ -70,6 +70,10 @@ pub(crate) enum Mutation {
     /// Mutation 4: the destination's claim compares only its own keys, not
     /// the records it read in other namespaces.
     ClaimWithoutRecordCompares,
+    /// The rule ADR 0047 decision 6 replaced: an operator assignment takes
+    /// the logical epoch plus one, even below a stored record whose
+    /// justification a revocation removed.
+    AssignmentAtLogicalEpoch,
 }
 
 /// The layout-2 store with its signing keys.
@@ -383,14 +387,18 @@ pub(crate) fn prepare<T: Send + 'static>(
                             accept_data_loss: false,
                         },
                     ));
+                    let epoch = assignment_epoch(plane, &reader, g, logical_epoch)?;
                     let mut mine = carried(&record, entry);
-                    mine.epoch = entry.epoch;
+                    mine.epoch = epoch;
                     mine.received = entry.epoch;
                     mine.receipt = None;
                     // The adopter holds the graph, even when the lost owner
                     // was a destination that never took over.
                     mine.phase = Phase::Holding;
                     ops.put(graph_key(writer, g), Value::Record(Box::new(mine)));
+                    if let Some(Some(claim)) = claims.get_mut(g) {
+                        claim.epoch = epoch;
+                    }
                     tenant_of_take_over = Some(record.tenant.clone());
                     continue;
                 }
@@ -488,17 +496,7 @@ pub(crate) fn prepare<T: Send + 'static>(
                             }));
                         }
                         // max(e, the highest epoch observed) + 1.
-                        let highest = reader
-                            .kv
-                            .users()
-                            .iter()
-                            .filter_map(|x| reader.record(x, g).map(|(r, _)| r.epoch))
-                            .max()
-                            .unwrap_or(*at)
-                            .max(*at);
-                        let epoch = highest
-                            .next()
-                            .ok_or_else(|| conflict(Conflict::EpochExhausted))?;
+                        let epoch = epoch_above_every_record(&reader, g, *at)?;
                         let mut mine = carried(&record, entry);
                         mine.epoch = epoch;
                         mine.received = entry.epoch;
@@ -927,6 +925,41 @@ fn mutated(
         _ => {}
     }
     cmps
+}
+
+/// The epoch of a new holder after `at`: above `at` and above every stored
+/// record of `g`, justified or not (ADR 0045 decision 5 for a take-over,
+/// ADR 0047 decision 6 for every operator assignment). A record whose
+/// justification a revocation removed still shows the epoch its node served
+/// at, so no new holder reuses it. Reads every node's record of `g`.
+pub(crate) fn epoch_above_every_record(
+    reader: &Reader<'_>,
+    g: &GraphId,
+    at: Epoch,
+) -> ControlPlaneResult<Epoch> {
+    reader
+        .kv
+        .users()
+        .iter()
+        .filter_map(|x| reader.record(x, g).map(|(record, _)| record.epoch))
+        .fold(at, Epoch::max)
+        .next()
+        .ok_or_else(|| conflict(Conflict::EpochExhausted))
+}
+
+/// The epoch an operator assignment gives its candidate after `at`.
+pub(crate) fn assignment_epoch(
+    plane: &Plane,
+    reader: &Reader<'_>,
+    g: &GraphId,
+    at: Epoch,
+) -> ControlPlaneResult<Epoch> {
+    #[cfg(test)]
+    if plane.mutation == Some(Mutation::AssignmentAtLogicalEpoch) {
+        return at.next().ok_or_else(|| conflict(Conflict::EpochExhausted));
+    }
+    let _ = plane;
+    epoch_above_every_record(reader, g, at)
 }
 
 /// The record a writer keeps from the current record and a new entry.

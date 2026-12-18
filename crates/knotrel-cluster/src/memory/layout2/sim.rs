@@ -514,6 +514,12 @@ pub(crate) struct Outcome {
     /// advances) and in model milliseconds. A window still open at the
     /// end of the run is closed there.
     pub(crate) claim_gap_windows: Vec<(u64, u64)>,
+    /// ADR 0047 decision 6: graphs whose holder the operator confirmed
+    /// outside the protocol before revoking, holders it stopped instead,
+    /// and unheld graphs adopted after the revocation.
+    pub(crate) unconfirmed_confirmed: u64,
+    pub(crate) unconfirmed_stopped: u64,
+    pub(crate) unheld_adopted: u64,
     pub(crate) coverage: Coverage,
 }
 
@@ -554,6 +560,21 @@ struct World {
     leak_revoke_at: Option<usize>,
     /// Whether the leaked key has been revoked.
     leak_revoked: bool,
+    /// The receipts the key's owner confirms from its signed log, once the
+    /// revocation started (`None` inside: every receipt, ADR 0045).
+    leak_confirmed: Option<Option<Vec<Receipt>>>,
+    /// ADR 0047 decision 6: resolve every graph the key's owner cannot
+    /// confirm before the revocation (false: the rule before the fix).
+    resolve_unconfirmed: bool,
+    /// Receipts whose holder the operator confirmed outside the protocol.
+    operator_confirmed: Vec<Receipt>,
+    /// Holders the operator stopped (lease and write role revoked) instead.
+    stopped: BTreeSet<ClusterNodeId>,
+    /// The graphs of stopped holders, to be left unheld at the revocation.
+    to_unhold: BTreeSet<GraphId>,
+    /// Graphs with no serving holder after the revocation, until an
+    /// explicit adoption; with the highest epoch any node served at.
+    unheld: BTreeMap<GraphId, Epoch>,
     /// Graphs the compromised node took with the leaked key (residual of
     /// the leak until revocation; see `steal_with_leak`).
     stolen_graphs: BTreeSet<GraphId>,
@@ -661,6 +682,12 @@ impl World {
             leak_victim: None,
             leak_revoke_at: None,
             leak_revoked: false,
+            leak_confirmed: None,
+            resolve_unconfirmed: true,
+            operator_confirmed: Vec::new(),
+            stopped: BTreeSet::new(),
+            to_unhold: BTreeSet::new(),
+            unheld: BTreeMap::new(),
             stolen_graphs: BTreeSet::new(),
             to_retire: Vec::new(),
             observations: Vec::new(),
@@ -1785,6 +1812,7 @@ impl World {
                 }
             }
             Class::LivenessPromotion => self.promotion_step(),
+            Class::KeyCompromise if !self.unheld.is_empty() => self.adopt_lost(),
             _ => {}
         }
     }
@@ -1804,7 +1832,8 @@ impl World {
                 continue;
             }
             let lost = entry.value.owner.clone();
-            if self.node(&lost).up {
+            // A stopped holder counts as lost (ADR 0047 decision 6).
+            if self.node(&lost).up && !self.stopped.contains(&lost) {
                 continue;
             }
             let Current::Holder { node: h, .. } = current else {
@@ -1871,8 +1900,21 @@ impl World {
                 continue;
             }
             if ok {
-                // The adopter restores the lost holder's durable data.
-                let data = self.durable(&h, &g);
+                // The adopter restores the lost owner's durable data: the
+                // current record's node, or the holder the operator stopped
+                // (ADR 0047 decision 6), which served last.
+                let from = if self.stopped.contains(&lost) {
+                    &lost
+                } else {
+                    &h
+                };
+                if self.trace {
+                    eprintln!(
+                        "[{} t={}] {x} adopts {g} from {lost} (current {h}), data from {from}",
+                        self.step, self.now
+                    );
+                }
+                let data = self.durable(from, &g);
                 let epoch = self.reader().claim(&g).map(|c| c.value.epoch);
                 let node = self.node_mut(&x);
                 node.data.insert(g.clone(), data);
@@ -1980,6 +2022,139 @@ impl World {
         self.after_operator(Transition::Revoke, None);
     }
 
+    /// One step of the revocation of the leaked key. Returns whether the
+    /// key is now revoked.
+    ///
+    /// With the fix of ADR 0047 decision 6, every graph whose current record
+    /// would lose its justification because the key's owner cannot confirm
+    /// its receipt is resolved first: the operator either confirms the
+    /// (honest) holder outside the protocol, and anchors it, or stops it
+    /// (lease and write role) and revokes only once it has stopped serving.
+    /// The graphs of stopped holders are then unheld until an explicit
+    /// adoption.
+    fn leak_revocation_step(&mut self) -> bool {
+        let victim = self.leak_victim.clone().expect("set");
+        let kid = self.leaked.as_ref().expect("set").kid.clone();
+        if self.leak_confirmed.is_none() {
+            self.plane.new_key(&victim);
+            let log = self.node(&victim).signed.clone();
+            let confirmed = match self.leak_response {
+                LeakResponse::AnchorConfirmed => Some(log),
+                LeakResponse::LogLost => Some(Vec::new()),
+                LeakResponse::LogPartial => {
+                    Some(log.into_iter().filter(|_| self.rng.chance(50)).collect())
+                }
+                LeakResponse::None | LeakResponse::AnchorAll => None,
+            };
+            self.leak_confirmed = Some(confirmed);
+        }
+        let confirmed = self.leak_confirmed.clone().expect("set");
+        let Some(log) = confirmed else {
+            self.leak_revoked = true;
+            self.revoke_key(&victim, &kid, true, None);
+            return true;
+        };
+        if self.resolve_unconfirmed {
+            self.resolve_unconfirmed_graphs(&kid, &log);
+            let graphs = self.graphs();
+            let still_serving = self
+                .stopped
+                .iter()
+                .any(|x| graphs.iter().any(|g| self.serving(x, g).is_some()));
+            if still_serving {
+                return false;
+            }
+        }
+        let mut anchors = log;
+        anchors.extend(self.operator_confirmed.iter().cloned());
+        for g in std::mem::take(&mut self.to_unhold) {
+            let served = self.last_epoch.get(&g).copied().unwrap_or(Epoch::ZERO);
+            self.unheld.insert(g, served);
+        }
+        self.leak_revoked = true;
+        if self.trace {
+            eprintln!(
+                "[{} t={}] operator revokes {victim}'s key; unheld {:?}",
+                self.step, self.now, self.unheld
+            );
+        }
+        self.revoke_key(&victim, &kid, true, Some(&anchors));
+        true
+    }
+
+    /// Finds the graphs whose current record would lose its justification
+    /// at the revocation of `kid`, because the key's owner cannot confirm
+    /// its receipt, and resolves each new one: confirm and anchor, or stop
+    /// its holder.
+    fn resolve_unconfirmed_graphs(&mut self, kid: &Kid, log: &[Receipt]) {
+        let mut known: Vec<Receipt> = log.to_vec();
+        known.extend(self.operator_confirmed.iter().cloned());
+        // The receipts honest holders show: what the operator can check.
+        let mut checkable = known.clone();
+        {
+            let reader = self.reader();
+            for g in self.graphs() {
+                for x in &self.honest {
+                    if let Some((record, _)) = reader.record(x, &g)
+                        && let Some(receipt) = &record.receipt
+                        && receipt.payload.kid == *kid
+                    {
+                        checkable.push(receipt.clone());
+                    }
+                }
+            }
+        }
+        for g in self.graphs() {
+            let view = Reader::new(&self.plane.kv, &self.plane.ring)
+                .revoking(kid.clone(), Some(checkable.clone()));
+            let Current::Holder {
+                node: x,
+                justification: Justification::Receipt(receipt),
+                ..
+            } = view.current(&g)
+            else {
+                continue;
+            };
+            drop(view);
+            if receipt.payload.kid != *kid || known.contains(&receipt) || x == self.attacker {
+                continue;
+            }
+            if self.stopped.contains(&x) {
+                self.to_unhold.insert(g);
+            } else if self.rng.chance(50) {
+                // Confirmed outside the protocol, then anchored.
+                if self.trace {
+                    eprintln!(
+                        "[{} t={}] operator confirms {x} for {g}",
+                        self.step, self.now
+                    );
+                }
+                self.outcome.unconfirmed_confirmed += 1;
+                self.operator_confirmed.push(receipt.clone());
+                known.push(receipt);
+            } else {
+                self.stop_holder(&x);
+                self.to_unhold.insert(g);
+            }
+        }
+    }
+
+    /// The operator stops `x`: it revokes its lease and its write role. `x`
+    /// serves until its deadline (the window of the gate's finding 1).
+    fn stop_holder(&mut self, x: &ClusterNodeId) {
+        if self.trace {
+            eprintln!("[{} t={}] operator stops {x}", self.step, self.now);
+        }
+        if let Some(lease) = self.node(x).lease {
+            self.plane.kv.end_lease(lease);
+        }
+        self.plane.kv.set_write_role(x, false);
+        self.role_revoked.insert(x.clone());
+        self.lease_revoked_only.insert(x.clone());
+        self.stopped.insert(x.clone());
+        self.outcome.unconfirmed_stopped += 1;
+    }
+
     // ----- ADR 0043 -------------------------------------------------------------------
 
     fn promotion_step(&mut self) {
@@ -2085,8 +2260,11 @@ impl World {
         });
         let mut mine = Record::clone(&record);
         mine.phase = Phase::Holding;
-        mine.epoch = epoch.next().expect("small epochs");
-        mine.received = mine.epoch;
+        // Above every stored record of g (ADR 0047 decision 6); the received
+        // epoch is the operator record's plus one.
+        mine.epoch =
+            ops::assignment_epoch(&self.plane, &self.reader(), &g, epoch).expect("small epochs");
+        mine.received = epoch.next().expect("small epochs");
         mine.receipt = None;
         let candidate = Txn {
             actor: Principal::Node(x.clone()),
@@ -2676,7 +2854,11 @@ impl World {
                 migration: None,
                 request: None,
             });
-            if self.honest_custody(&g) && before.current != now.current {
+            // ADR 0047 decision 6: the operator stopped the holder of an
+            // unconfirmed graph; at the revocation its record stops counting.
+            let unheld_at_revoke =
+                matches!(transition, Some((Transition::Revoke, _))) && self.unheld.contains_key(&g);
+            if self.honest_custody(&g) && before.current != now.current && !unheld_at_revoke {
                 let legal = legal_change(&before.current, &now.current, transition);
                 if !legal {
                     self.fail(format!(
@@ -2728,6 +2910,25 @@ impl World {
             self.check_p1(&g);
             if !self.honest_custody(&g) {
                 continue;
+            }
+            // An unheld graph (ADR 0047 decision 6) has no serving holder
+            // until an explicit adoption, which must take an epoch above
+            // every epoch a node served it at.
+            if let Some(served) = self.unheld.get(&g).copied() {
+                let adopted = self.reader().claim(&g);
+                match adopted {
+                    Some(claim) if !self.stopped.contains(&claim.value.owner) => {
+                        self.unheld.remove(&g);
+                        self.outcome.unheld_adopted += 1;
+                        if claim.value.epoch <= served {
+                            self.fail(format!(
+                                "P1/P2: {g} adopted at epoch {} after a holder served at {served}",
+                                claim.value.epoch
+                            ));
+                        }
+                    }
+                    _ => continue,
+                }
             }
             // P2.
             if let Some(entry) = self.reader().entry(&g) {
@@ -3048,24 +3249,11 @@ impl World {
                 }
             }
             if let Some(at) = self.leak_revoke_at
-                && step == at
+                && step >= at
                 && self.leak_response != LeakResponse::None
+                && self.leak_revocation_step()
             {
                 self.leak_revoke_at = None;
-                let victim = self.leak_victim.clone().expect("set");
-                let kid = self.leaked.as_ref().expect("set").kid.clone();
-                self.plane.new_key(&victim);
-                let log = self.node(&victim).signed.clone();
-                let confirmed = match self.leak_response {
-                    LeakResponse::AnchorConfirmed => Some(log),
-                    LeakResponse::LogLost => Some(Vec::new()),
-                    LeakResponse::LogPartial => {
-                        Some(log.into_iter().filter(|_| self.rng.chance(50)).collect())
-                    }
-                    LeakResponse::None | LeakResponse::AnchorAll => None,
-                };
-                self.leak_revoked = true;
-                self.revoke_key(&victim, &kid, true, confirmed.as_deref());
             }
             if self.outcome.violation.is_some() {
                 self.outcome.steps = step + 1;
@@ -3142,7 +3330,10 @@ impl World {
                 }
                 self.check_event(Some((Transition::Claim, &x)));
             }
-            if self.class == Class::Adoption || self.class == Class::NodeFaults {
+            if self.class == Class::Adoption
+                || self.class == Class::NodeFaults
+                || !self.unheld.is_empty()
+            {
                 self.adopt_lost();
             }
             if self.outcome.violation.is_some() {
@@ -3331,12 +3522,16 @@ fn legal_change(
 pub(crate) fn run(class: Class, seed: u64, defect: Option<Defect>, leak: LeakResponse) -> Outcome {
     let mut world = World::new(class, seed, defect, leak);
     world.interleave_claims = INTERLEAVE.with(std::cell::Cell::get);
+    world.resolve_unconfirmed = RESOLVE.with(std::cell::Cell::get);
     world.run()
 }
 
 thread_local! {
     /// Interleaving runs for mutation 4 (see `World::interleave_claims`).
     static INTERLEAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the revocation resolves the graphs the key's owner cannot
+    /// confirm first (ADR 0047 decision 6; false: the rule before the fix).
+    static RESOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -3364,6 +3559,9 @@ pub(crate) struct Sweep {
     pub(crate) claim_gap_after_operator_lease_revoke: u64,
     /// Every claim-gap window: steps and milliseconds.
     pub(crate) claim_gap_windows: Vec<(u64, u64)>,
+    pub(crate) unconfirmed_confirmed: u64,
+    pub(crate) unconfirmed_stopped: u64,
+    pub(crate) unheld_adopted: u64,
 }
 
 pub(crate) fn sweep(
@@ -3388,6 +3586,9 @@ pub(crate) fn sweep(
         out.claim_gap_after_operator_lease_revoke += outcome.claim_gap_after_operator_lease_revoke;
         out.claim_gap_windows
             .extend_from_slice(&outcome.claim_gap_windows);
+        out.unconfirmed_confirmed += outcome.unconfirmed_confirmed;
+        out.unconfirmed_stopped += outcome.unconfirmed_stopped;
+        out.unheld_adopted += outcome.unheld_adopted;
         out.coverage.merge(&outcome.coverage);
         if let Some(violation) = outcome.violation {
             out.violations.push((seed, violation));
@@ -3405,6 +3606,13 @@ fn report(label: &str, sweep: &Sweep, start: u64) {
         sweep.violations.len(),
         sweep.stolen
     );
+    if sweep.unconfirmed_confirmed + sweep.unconfirmed_stopped > 0 {
+        let _ = write!(
+            line,
+            "\tunconfirmed: confirmed {} stopped {}\tunheld adopted {}",
+            sweep.unconfirmed_confirmed, sweep.unconfirmed_stopped, sweep.unheld_adopted
+        );
+    }
     if sweep.promotion_attempts > 0 {
         let _ = write!(
             line,
@@ -3541,6 +3749,19 @@ mod tests {
         }
     }
 
+    /// `KNOTREL_GATE_RESOLVE=0` revokes without resolving the graphs the
+    /// key's owner cannot confirm (part 1 of ADR 0047 decision 6 off).
+    fn env_resolve() -> bool {
+        std::env::var("KNOTREL_GATE_RESOLVE").as_deref() != Ok("0")
+    }
+
+    /// `KNOTREL_GATE_OLD_EPOCH=1` gives operator assignments the logical
+    /// epoch plus one (part 2 of ADR 0047 decision 6 off).
+    fn env_defect() -> Option<Defect> {
+        (std::env::var("KNOTREL_GATE_OLD_EPOCH").as_deref() == Ok("1"))
+            .then_some(Defect::Plane(Mutation::AssignmentAtLogicalEpoch))
+    }
+
     fn env_leak() -> LeakResponse {
         match std::env::var("KNOTREL_GATE_LEAK").as_deref() {
             Ok("all") => LeakResponse::AnchorAll,
@@ -3563,8 +3784,9 @@ mod tests {
         let class = env_class();
         let interleave = std::env::var("KNOTREL_GATE_INTERLEAVE").as_deref() == Ok("1");
         INTERLEAVE.with(|on| on.set(interleave));
+        RESOLVE.with(|on| on.set(env_resolve()));
         let range = seeds(10_000);
-        let result = sweep(class, range.clone(), None, env_leak());
+        let result = sweep(class, range.clone(), env_defect(), env_leak());
         let label = format!("{class:?}{}", if interleave { " interleaved" } else { "" });
         report(&label, &result, range.start);
         INTERLEAVE.with(|on| on.set(false));
@@ -3579,8 +3801,9 @@ mod tests {
         let class = env_class();
         let seed = env_u64("KNOTREL_GATE_SEED_START", 0);
         let leak = env_leak();
-        let mut world = World::new(class, seed, None, leak);
+        let mut world = World::new(class, seed, env_defect(), leak);
         world.interleave_claims = std::env::var("KNOTREL_GATE_INTERLEAVE").as_deref() == Ok("1");
+        world.resolve_unconfirmed = env_resolve();
         world.trace = true;
         let outcome = world.run();
         eprintln!("{:?}", outcome.violation);
@@ -4417,17 +4640,18 @@ mod operator_record_overwrite {
             claim.epoch
         }
 
-        /// The source's node, or its whole signed log, is lost. No earlier
-        /// holder returns to service on its own. But the counterexample to
-        /// decision 6 as written: the epoch readers show falls from the
-        /// destination's to the handed epoch, and the operator's explicit
-        /// adoption then reuses the destination's epoch, which the
-        /// destination, never told to stop, may still be serving at
-        /// (P1 and P2). The fix proposed for the maintainer is in the gate
-        /// document, section 9.
-        #[test]
-        fn a_lost_log_lets_an_adoption_reuse_the_destinations_epoch() {
+        /// The counterexample to ADR 0047 decision 6 as first written, with
+        /// the source's node and its whole signed log lost: b served g at
+        /// some epoch, nothing confirmed b's receipt, and the revocation
+        /// left a's handing record current. Returns b's epoch, the epoch the
+        /// operator's explicit adoption gave c, and what readers showed in
+        /// between.
+        fn lost_log(
+            mutation: Option<Mutation>,
+            stop_first: bool,
+        ) -> (Epoch, Epoch, crate::model::CatalogEntry) {
             let (mut plane, mut leases) = setup();
+            plane.mutation = mutation;
             let (a, b, c, g) = (id("a"), id("b"), id("c"), gid("g"));
             create(&mut plane, &a, leases[&a], &g);
             let receipt = commit(&mut plane, &a, &b, &g);
@@ -4435,6 +4659,12 @@ mod operator_record_overwrite {
             let served = plane.reader().claim(&g).expect("claim").value.epoch;
             // a is lost with its log.
             plane.kv.end_lease(leases[&a]);
+            if stop_first {
+                // The fix, part 1: the operator stops b (lease and write
+                // role) and waits past its deadline before revoking.
+                plane.kv.end_lease(leases[&b]);
+                plane.kv.set_write_role(&b, false);
+            }
             let anchored = revoke_with_anchors(
                 &mut plane,
                 std::slice::from_ref(&g),
@@ -4445,16 +4675,61 @@ mod operator_record_overwrite {
             assert!(anchored.is_empty());
             handing_record_is_current(&plane, &a, &g);
             let shown = plane.reader().entry(&g).expect("entry").value;
-            assert_eq!(shown.owner, b);
-            assert!(shown.epoch < served, "the epoch readers show falls");
-            // b's record and claim are still stored: nothing tells it to
-            // stop serving.
-            assert!(plane.reader().get(&claim_key(&b, &g)).is_some());
-            let b_lease = leases[&b];
+            plane.kv.set_write_role(&b, true);
             nobody_returns(&mut plane, &mut leases, &g);
-            assert_ne!(leases[&b], b_lease, "b restarted to try again");
             let adopted = adopt_now(&mut plane, &leases, &c, &b, &g);
-            assert_eq!(adopted, served, "the adoption reuses b's epoch");
+            (served, adopted, shown)
+        }
+
+        /// The fix of ADR 0047 decision 6: the operator stops b before
+        /// revoking, and the adoption takes an epoch above every stored
+        /// record, so it never reuses the epoch b served at. While g is
+        /// unheld readers show a lower epoch, but no node serves it.
+        #[test]
+        fn after_a_lost_log_the_adoption_takes_an_epoch_above_the_destinations() {
+            let (served, adopted, shown) = lost_log(None, true);
+            assert_eq!(shown.owner, id("b"));
+            assert!(shown.epoch < served, "unheld: the shown epoch is lower");
+            assert!(adopted > served, "P1/P2: {adopted:?} above {served:?}");
+        }
+
+        /// Part 2 of the fix alone matters for fencing: with the rule it
+        /// replaced (the logical epoch plus one), the adoption reuses the
+        /// epoch b served at, whether or not b was stopped first.
+        #[test]
+        fn the_replaced_rule_lets_an_adoption_reuse_the_destinations_epoch() {
+            for stop_first in [false, true] {
+                let (served, adopted, _) =
+                    lost_log(Some(Mutation::AssignmentAtLogicalEpoch), stop_first);
+                assert_eq!(adopted, served, "stop first: {stop_first}");
+            }
+        }
+
+        /// The other branch of part 1: the operator confirms b outside the
+        /// protocol and anchors it, so g keeps its holder and its epoch.
+        #[test]
+        fn a_holder_the_operator_confirms_is_anchored_and_keeps_serving() {
+            let (mut plane, leases) = setup();
+            let (a, b, g) = (id("a"), id("b"), gid("g"));
+            create(&mut plane, &a, leases[&a], &g);
+            let receipt = commit(&mut plane, &a, &b, &g);
+            assert!(try_claim(&mut plane, &b, leases[&b], &g));
+            let served = plane.reader().claim(&g).expect("claim").value;
+            plane.kv.end_lease(leases[&a]);
+            let confirmed = plane
+                .reader()
+                .record(&b, &g)
+                .and_then(|(record, _)| record.receipt.clone())
+                .expect("b's receipt");
+            let anchored = revoke_with_anchors(
+                &mut plane,
+                std::slice::from_ref(&g),
+                &a,
+                &receipt.payload.kid,
+                Some(&[confirmed]),
+            );
+            assert_eq!(anchored, vec![g.clone()]);
+            assert_eq!(plane.reader().claim(&g).expect("kept").value, served);
         }
 
         /// Some payloads are missing from the log: the confirmed handover
