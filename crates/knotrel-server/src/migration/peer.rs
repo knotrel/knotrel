@@ -1,30 +1,23 @@
 //! The destination's transport to a source's internal listener, over
-//! HTTP/1.1 ([ADR 0029]).
+//! HTTP/1.1 ([ADR 0029]), through the node's shared
+//! [`InternalClient`].
 //!
-//! The internal network authenticates and encrypts the channel (a service
-//! mesh, an encrypted overlay), so the peer speaks plain HTTP to the
-//! source's registered internal URL. Startup refuses an `https://` internal
-//! URL in cluster mode, and so does the peer: a TLS client for the internal
-//! listener is planned (#223).
-//!
-//! Each request uses its own connection and is bounded by a timeout; a
-//! record chunk's body is read up to [`CHUNK_BYTES`] plus the largest
-//! record the log accepts.
+//! The peer speaks to the source's registered internal URL. Each request
+//! uses its own connection and is bounded by a timeout; a record chunk's
+//! body is read up to [`CHUNK_BYTES`] plus the largest record the log
+//! accepts.
 //!
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
 
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use knotrel_cluster::{BoxFuture, TransferRequest};
 use knotrel_storage::wal::{CommitPosition, DEFAULT_MAX_RECORD_BYTES};
-use tokio::net::TcpStream;
 
 use super::listener::{DESTINATION_HEADER, EPOCH_HEADER, TOKEN_HEADER};
 use super::transfer::{CHUNK_BYTES, PeerError, TransferPeer};
+use crate::internal::{InternalClient, Peer};
 
 /// How long one request may take, connection included.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -33,13 +26,14 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// reaches [`CHUNK_BYTES`].
 const MAX_CHUNK_BODY: usize = (CHUNK_BYTES + DEFAULT_MAX_RECORD_BYTES as u64 + (1 << 20)) as usize;
 
-/// The largest error or open answer read.
+/// The largest open or cutover answer read.
 const MAX_SMALL_BODY: usize = 64 * 1024;
 
 /// The transport of one migration to its source's internal listener.
 pub(crate) struct HttpPeer {
-    /// `host:port` of the source's internal listener.
-    authority: String,
+    client: InternalClient,
+    /// The source's internal listener.
+    source: Peer,
     request: TransferRequest,
     timeout: Duration,
 }
@@ -48,33 +42,30 @@ impl std::fmt::Debug for HttpPeer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The request carries the transfer token.
         f.debug_struct("HttpPeer")
-            .field("authority", &self.authority)
+            .field("source", &self.source)
             .field("graph", &self.request.graph)
             .finish_non_exhaustive()
     }
 }
 
 impl HttpPeer {
-    /// The transport to the internal listener at `internal_url` (the
-    /// source's registered `http://host:port` origin) for `request`.
+    /// The transport, through `client`, to the internal listener at
+    /// `internal_url` (the source's registered internal URL) for
+    /// `request`.
     ///
     /// # Errors
     ///
-    /// [`PeerError::Unavailable`] for an `https://` URL (planned) or a URL
-    /// that is not an origin.
-    pub(crate) fn new(internal_url: &str, request: TransferRequest) -> Result<Self, PeerError> {
-        let authority = internal_url
-            .strip_prefix("http://")
-            .map(|rest| rest.trim_end_matches('/'))
-            .filter(|rest| !rest.is_empty() && !rest.contains('/'))
-            .ok_or_else(|| {
-                PeerError::Unavailable(format!(
-                    "the internal URL {internal_url} is not an http:// origin \
-                     (a TLS client for the internal listener is planned)"
-                ))
-            })?;
+    /// [`PeerError::Unavailable`] for a URL the client cannot use
+    /// ([`InternalClient::peer`]).
+    pub(crate) fn new(
+        client: &InternalClient,
+        internal_url: &str,
+        request: TransferRequest,
+    ) -> Result<Self, PeerError> {
+        let source = client.peer(internal_url).map_err(PeerError::Unavailable)?;
         Ok(Self {
-            authority: authority.to_owned(),
+            client: client.clone(),
+            source,
             request,
             timeout: REQUEST_TIMEOUT,
         })
@@ -107,7 +98,7 @@ impl HttpPeer {
             Ok(result) => result,
             Err(_) => Err(PeerError::Unavailable(format!(
                 "no answer from {} within {} ms",
-                self.authority,
+                self.source.authority(),
                 self.timeout.as_millis()
             ))),
         }
@@ -117,7 +108,9 @@ impl HttpPeer {
         let (status, body) = self
             .round_trip(method, path, limit)
             .await
-            .map_err(|error| PeerError::Unavailable(format!("{}: {error}", self.authority)))?;
+            .map_err(|error| {
+                PeerError::Unavailable(format!("{}: {error}", self.source.authority()))
+            })?;
         if status.is_success() {
             return Ok(body);
         }
@@ -133,7 +126,7 @@ impl HttpPeer {
             "graph_not_movable" => PeerError::NotMovable(text("message")),
             _ => PeerError::Unavailable(format!(
                 "{}: status {status}, error code {code:?}",
-                self.authority
+                self.source.authority()
             )),
         })
     }
@@ -175,42 +168,28 @@ impl HttpPeer {
             .and_then(|value| value[field].as_str()?.parse().ok())
             .map(CommitPosition::new)
             .ok_or_else(|| {
-                PeerError::Unavailable(format!("invalid answer from {}", self.authority))
+                PeerError::Unavailable(format!("invalid answer from {}", self.source.authority()))
             })
     }
 
-    /// One request on a connection of its own: the answer's status and its
-    /// body, read up to `limit` bytes (an error body up to a small limit).
+    /// One request on a connection of its own, with the migration's
+    /// headers: the answer's status and its body, read up to `limit` bytes
+    /// (an error body up to a small limit).
     async fn round_trip(
         &self,
         method: &str,
         path: String,
         limit: usize,
-    ) -> Result<(hyper::StatusCode, Bytes), Box<dyn std::error::Error + Send + Sync>> {
-        let tcp = TcpStream::connect(&self.authority).await?;
-        let _ = tcp.set_nodelay(true);
-        let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;
-        tokio::spawn(async move {
-            // The connection ends with the sender or when the source closes it.
-            let _ = connection.await;
-        });
-        let request = hyper::Request::builder()
-            .method(method)
-            .uri(path)
-            .header(hyper::header::HOST, &self.authority)
-            .header(EPOCH_HEADER, self.request.epoch.get().to_string())
-            .header(DESTINATION_HEADER, self.request.destination.as_str())
-            .header(TOKEN_HEADER, &self.request.token)
-            .body(Empty::<Bytes>::new())?;
-        let response = sender.send_request(request).await?;
-        let status = response.status();
-        let limit = if status.is_success() {
-            limit
-        } else {
-            MAX_SMALL_BODY
-        };
-        let body = Limited::new(response.into_body(), limit).collect().await?;
-        Ok((status, body.to_bytes()))
+    ) -> Result<(hyper::StatusCode, Bytes), crate::internal::TransportError> {
+        let epoch = self.request.epoch.get().to_string();
+        let headers = [
+            (EPOCH_HEADER, epoch.as_str()),
+            (DESTINATION_HEADER, self.request.destination.as_str()),
+            (TOKEN_HEADER, self.request.token.as_str()),
+        ];
+        self.client
+            .send(&self.source, method, &path, &headers, limit)
+            .await
     }
 }
 

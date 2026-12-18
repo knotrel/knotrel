@@ -482,7 +482,8 @@ impl Move<'_> {
         request: TransferRequest,
         internal_url: &str,
     ) -> Result<CommitPosition, MoveError> {
-        let peer = Arc::new(HttpPeer::new(internal_url, request).map_err(CopyError::Peer)?);
+        let client = self.cluster.internal_client();
+        let peer = Arc::new(HttpPeer::new(client, internal_url, request).map_err(CopyError::Peer)?);
         if self.kind == Kind::Image {
             return self.copy_image(mv, peer).await;
         }

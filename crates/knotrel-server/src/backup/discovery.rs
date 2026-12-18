@@ -54,18 +54,14 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
-use bytes::Bytes;
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
 use knotrel_runtime::TenantId;
 use knotrel_storage::backup::BackupManifest;
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 
 use super::{BackupResource, Backups, list_manifests, no_store};
 use crate::api::{ErrorCode, error_response};
 use crate::graphs::{invalid, joined};
+use crate::internal::InternalClient;
 use crate::service::Service;
 
 /// The internal listener's route that lists this node's backups of one
@@ -78,9 +74,6 @@ pub(crate) const PEER_TIMEOUT: Duration = Duration::from_secs(5);
 /// The largest answer read from a node: [`super::MAX_LIMIT`] entries of
 /// well under 4 KiB each.
 const MAX_PEER_BODY: usize = 4 << 20;
-
-/// The largest error answer read from a node.
-const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// The query of [`INTERNAL_ROUTE`]. A missing `tenant` is the local
 /// default tenant (a backup whose manifest records no tenant).
@@ -318,8 +311,9 @@ pub(crate) async fn cluster_list(
         }
         let path = internal_path(&tenant, graph.as_deref(), limit);
         let url = registration.value.internal_url;
+        let client = cluster.internal_client().clone();
         asks.spawn(async move {
-            let part = remote_part(&node, &url, path).await;
+            let part = remote_part(&client, &node, &url, &path).await;
             (node, part)
         });
     }
@@ -399,22 +393,19 @@ fn encode_into(out: &mut String, text: &str) {
     }
 }
 
-/// Node `node`'s part, asked at its internal URL `url`. Every failure is
-/// logged with the node and becomes a status: the listing goes on.
-async fn remote_part(node: &str, url: &str, path: String) -> Part {
-    let Some(authority) = url
-        .strip_prefix("http://")
-        .map(|rest| rest.trim_end_matches('/'))
-        .filter(|rest| !rest.is_empty() && !rest.contains('/'))
-    else {
-        tracing::warn!(
-            node,
-            url,
-            "cannot list backups: the internal URL is not an http:// origin"
-        );
-        return Part::without(NodeStatus::Unreachable);
+/// Node `node`'s part, asked through `client` at its internal URL `url`.
+/// Every failure is logged with the node and becomes a status: the listing
+/// goes on.
+async fn remote_part(client: &InternalClient, node: &str, url: &str, path: &str) -> Part {
+    let peer = match client.peer(url) {
+        Ok(peer) => peer,
+        Err(error) => {
+            tracing::warn!(node, %error, "cannot list backups on the node");
+            return Part::without(NodeStatus::Unreachable);
+        }
     };
-    let answer = tokio::time::timeout(PEER_TIMEOUT, fetch(authority, &path)).await;
+    let fetch = client.send(&peer, "GET", path, &[], MAX_PEER_BODY);
+    let answer = tokio::time::timeout(PEER_TIMEOUT, fetch).await;
     let (status, body) = match answer {
         Ok(Ok(answer)) => answer,
         Ok(Err(error)) => {
@@ -462,36 +453,6 @@ fn error_code(body: &[u8]) -> String {
         .ok()
         .and_then(|value| value["error"]["code"].as_str().map(str::to_owned))
         .unwrap_or_default()
-}
-
-/// One `GET` on a connection of its own to `authority`: the status and the
-/// body, read up to [`MAX_PEER_BODY`] (an error body up to
-/// [`MAX_ERROR_BODY`]).
-async fn fetch(
-    authority: &str,
-    path: &str,
-) -> Result<(StatusCode, Bytes), Box<dyn std::error::Error + Send + Sync>> {
-    let tcp = TcpStream::connect(authority).await?;
-    let _ = tcp.set_nodelay(true);
-    let (mut sender, connection) = http1::handshake(TokioIo::new(tcp)).await?;
-    tokio::spawn(async move {
-        // The connection ends with the sender or when the node closes it.
-        let _ = connection.await;
-    });
-    let request = hyper::Request::builder()
-        .method("GET")
-        .uri(path)
-        .header(hyper::header::HOST, authority)
-        .body(Empty::<Bytes>::new())?;
-    let response = sender.send_request(request).await?;
-    let status = response.status();
-    let limit = if status.is_success() {
-        MAX_PEER_BODY
-    } else {
-        MAX_ERROR_BODY
-    };
-    let body = Limited::new(response.into_body(), limit).collect().await?;
-    Ok((status, body.to_bytes()))
 }
 
 /// Merges the nodes' parts: every entry of `tenant` (and `graph`) with its
