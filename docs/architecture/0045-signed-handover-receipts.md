@@ -16,6 +16,11 @@ W1 must also:
 
 Nothing is implemented.
 
+Decision 2.3 (operator records), and the rotation and revocation points of
+decision 3 with its statement of when revocation is needed, are superseded
+by [ADR 0047](0047-operator-records-by-epoch.md) (operator records by graph
+and epoch).
+
 It supersedes [ADR 0037](0037-per-node-write-isolation.md) decision 4 (who
 readers believe). It amends the handover, deletion and tenant-count points of
 ADR 0037 decision 3, and the parts of ADR 0037 decision 6 that depend on
