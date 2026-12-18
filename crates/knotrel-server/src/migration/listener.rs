@@ -129,6 +129,12 @@ pub(crate) fn router(
     let tls = service
         .cluster()
         .and_then(|cluster| cluster.internal_tls().cloned());
+    let listing = crate::backup::discovery::internal_routes(
+        backup_dir,
+        backup_discovery,
+        tls.clone(),
+        service.cluster().cloned(),
+    );
     Router::new()
         .route(OPEN_ROUTE, post(open))
         .route(CHECKPOINT_ROUTE, get(checkpoint))
@@ -141,10 +147,7 @@ pub(crate) fn router(
             data_dir,
             tls,
         })
-        .merge(crate::backup::discovery::internal_routes(
-            backup_dir,
-            backup_discovery,
-        ))
+        .merge(listing)
 }
 
 /// Binds the internal listener and serves [`router`] on it, in cluster mode

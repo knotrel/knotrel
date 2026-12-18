@@ -2294,9 +2294,9 @@ pub struct ClusterSettings {
     /// `KNOTREL_CLUSTER_INTERNAL_TLS` and, with `mutual`, its files.
     internal_tls: InternalTlsMode,
     internal_tls_files: Option<crate::internal::tls::TlsFiles>,
-    /// Whether cluster-scope backup discovery is enabled. ADR 0046 allows
-    /// it only with internal mutual TLS (ADR 0034); only tests set it
-    /// without (`with_backup_discovery_for_test`).
+    /// Whether cluster-scope backup discovery is enabled without internal
+    /// mutual TLS, which only tests set (`with_backup_discovery_for_test`);
+    /// ADR 0046 enables it with `mutual` regardless.
     backup_discovery: bool,
     /// Whether this node's internal client connects every peer at
     /// 127.0.0.1, so tests can name nodes by hosts that do not resolve.
@@ -2740,16 +2740,17 @@ impl ClusterSettings {
 
     /// Whether cluster-scope backup discovery (`GET /v1/backups?scope=cluster`
     /// and the internal listing route) is enabled. [ADR 0046] allows it only
-    /// with internal mutual TLS: `false` outside tests for now.
+    /// with internal mutual TLS: `true` with `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`,
+    /// and with `off` only in tests that ask for it.
     ///
     /// [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
     pub(crate) fn backup_discovery(&self) -> bool {
-        self.backup_discovery
+        self.internal_tls == InternalTlsMode::Mutual || self.backup_discovery
     }
 
     /// Enables cluster-scope backup discovery without internal mutual TLS,
-    /// so its logic stays tested until mutual TLS exists ([ADR 0046]
-    /// decision 4). Test instrumentation only.
+    /// so its logic is also tested over plain HTTP ([ADR 0046] decision 4).
+    /// Test instrumentation only.
     ///
     /// [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
     #[cfg(test)]
@@ -4735,7 +4736,7 @@ pub(crate) mod tests {
         let cluster = config.unwrap().cluster().unwrap().clone();
         assert_eq!(cluster.internal_tls(), InternalTlsMode::Mutual);
         assert_eq!(cluster.internal_tls().as_str(), "mutual");
-        assert!(!cluster.backup_discovery());
+        assert!(cluster.backup_discovery());
         std::fs::remove_dir_all(&dir).unwrap();
 
         // An empty value below removes the variable.

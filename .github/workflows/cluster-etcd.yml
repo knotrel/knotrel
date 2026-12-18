@@ -73,7 +73,7 @@ jobs:
       - name: Detection bound of an unexpected authentication disable
         env:
           KNOTREL_TEST_ETCD_REQUIRED: '1'
-        run: cargo test -p knotrel-server --locked --features test-support --lib cluster::etcd_auth_tests -- --nocapture
+        run: cargo test -p knotrel-server --locked --features test-support --lib cluster::etcd_auth_tests -- --ignored --nocapture
       - name: etcd log
         if: failure()
         run: |

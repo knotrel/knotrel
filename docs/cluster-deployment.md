@@ -854,8 +854,8 @@ Nothing moves a graph on its own. While its owner is down, a graph answers
   `GET /v1/backups?graph_id=<id>` to each node, then send the restore to the
   node that holds the backup
   ([backups in a cluster](http-api.md#backups-in-a-cluster)). Listing every
-  node's backups from one node (`scope=cluster`) needs internal mutual TLS
-  between nodes, which this release does not provide yet: until then it
+  node's backups from one node (`scope=cluster`) needs
+  [internal mutual TLS](#internal-mutual-tls) between nodes: with `off` it
   answers 409 `cluster_discovery_disabled`. A lost node's
   backups are listed only once the node is back, or after you copy its
   backup directory's sets to another node's backup directory.

@@ -311,6 +311,18 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
     }
 }
 
+/// `GET path` on `app`: the status and JSON body.
+pub(crate) async fn get_json(app: &Router, path: &str) -> (StatusCode, Value) {
+    let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 pub(crate) async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
