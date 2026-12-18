@@ -18,7 +18,7 @@ use tower::ServiceExt;
 use super::*;
 use crate::cluster::Adoption;
 use crate::migration::test_support::{
-    Build, Node, Process, create, link, node, node_built, post_json, try_link,
+    Build, Node, Process, create, link, node_built, post_json, try_link,
 };
 use crate::scripted_plane::ScriptedPlane;
 
@@ -292,6 +292,8 @@ async fn a_creation_its_lost_owner_never_confirmed_is_adopted_and_activated() {
     let script = Arc::new(ScriptedPlane::new(plane.connect()));
     let build = Build {
         plane: Some(Arc::clone(&script) as Arc<dyn ControlPlane>),
+        // No step waits for the lease to run out: keep it, for loaded runners.
+        keep_lease: true,
         ..Build::default()
     };
     let n1 = node_built(&plane, "n1", build).await;
@@ -365,7 +367,17 @@ async fn a_creation_its_lost_owner_never_confirmed_is_adopted_and_activated() {
 #[tokio::test]
 async fn copies_this_node_serves_or_does_not_keep_are_refused() {
     let plane = MemoryControlPlane::new();
-    let n1 = node(&plane, "n1").await;
+    // Its lease is kept: on a loaded runner the create could otherwise
+    // come after the unrenewed lease ran out, and be refused.
+    let n1 = node_built(
+        &plane,
+        "n1",
+        Build {
+            keep_lease: true,
+            ..Build::default()
+        },
+    )
+    .await;
     let id = create(&n1, json!({"mode": "durable"})).await;
     for target in ["not-a-graph", UNKNOWN, id.as_str()] {
         let (status, body) = purge(&n1, target).await;
@@ -410,6 +422,8 @@ async fn control_plane_failures_of_an_adoption_are_told_apart() {
     let script = Arc::new(ScriptedPlane::new(plane.connect()));
     let build = Build {
         plane: Some(Arc::clone(&script) as Arc<dyn ControlPlane>),
+        // No step waits for the lease to run out: keep it, for loaded runners.
+        keep_lease: true,
         ..Build::default()
     };
     let n1 = node_built(&plane, "n1", build).await;
