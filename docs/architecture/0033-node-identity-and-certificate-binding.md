@@ -8,7 +8,11 @@ the registered internal URL), Q4 (revocation by etcd and lease, no CRL), Q9
 The same decision added four requirements, all addressed here: keep the
 revocation outcomes apart (decision 6), verify them by test, drop time
 figures the evidence does not prove, and test the certificate cases of Q14
-(decision 3). Final approval is pending. Nothing is implemented.
+(decision 3). Implemented on 2026-12-18 for 1.8.0, as the maintainer
+authorized, in [#432](https://github.com/knotrel/knotrel/pull/432),
+[#433](https://github.com/knotrel/knotrel/pull/433) and
+[#434](https://github.com/knotrel/knotrel/pull/434). The time from a
+revocation to the last answer against a real etcd is not measured yet.
 
 One decision per ADR. The ADRs from #402:
 
