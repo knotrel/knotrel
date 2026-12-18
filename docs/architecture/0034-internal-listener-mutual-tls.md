@@ -9,7 +9,14 @@ The maintainer approved the direction on 2026-12-17, choosing option A for:
 - Q14: wildcard and multi-node certificates are refused. The cases were
   tested; see ADR 0033 decision 3.
 
-Final approval is pending. Nothing is implemented. This ADR amends
+Implemented on 2026-12-18 for 1.8.0, as the maintainer authorized:
+[#432](https://github.com/knotrel/knotrel/pull/432) (one shared internal
+client), [#433](https://github.com/knotrel/knotrel/pull/433) (the
+`mutual` mode) and [#434](https://github.com/knotrel/knotrel/pull/434)
+(cluster backup discovery only with `mutual`, ADR 0046). The listener
+authorizes only the destination of a move; replica-set members wait for
+replication ([#403](https://github.com/knotrel/knotrel/issues/403)).
+This ADR amends
 [ADR 0029](0029-migration-transport-trust-boundary.md); the pending
 amendment is noted in that file.
 
