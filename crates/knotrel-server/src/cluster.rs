@@ -2686,12 +2686,6 @@ mod node_tests {
     }
 
     async fn create(node: &Node, body: Value) -> String {
-        let _ = tracing::subscriber::set_global_default(
-            tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
-                .with_max_level(tracing::Level::WARN)
-                .finish(),
-        );
         let (status, _, body) = send(node, "POST", "/v1/graphs", &[], Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         body["id"].as_str().unwrap().to_owned()
