@@ -16,7 +16,7 @@ On 2026-12-18 the maintainer approved
 [ADR 0045](0045-signed-handover-receipts.md), which replaces ADR 0037
 decision 4. Decision 6 follows it: readers justify a manually promoted
 record by the operator record alone, and the justification of automatic
-failover under #409 is open, to be decided before #412 (TRACKING_ISSUE).
+failover under #409 is open, to be decided before #412 ([#428](https://github.com/knotrel/knotrel/issues/428)).
 
 Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
@@ -201,7 +201,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
        that an honest leader removed from `in_sync`, and keeps the older
        set listing it (ADR 0045 review note, section 7).
      - **So automatic failover needs its own architectural decision
-       before #412,** tracked in TRACKING_ISSUE. Candidate directions:
+       before #412,** tracked in [#428](https://github.com/knotrel/knotrel/issues/428). Candidate directions:
        - an attestation by an in-sync quorum;
        - the second path of [ADR 0043](0043-leader-liveness-key-for-fencing.md)
          with a durable promotion witness;
@@ -215,7 +215,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
 
    | | Automatic failover (1.10.0) | Manual promotion (1.9.0) |
    | --- | --- | --- |
-   | Who decides that X may take over | open: the decision tracked in TRACKING_ISSUE | the operator, at the time: the record `/knotrel/admin/promotions/<graph>`, written with operator etcd credentials |
+   | Who decides that X may take over | open: the decision tracked in [#428](https://github.com/knotrel/knotrel/issues/428) | the operator, at the time: the record `/knotrel/admin/promotions/<graph>`, written with operator etcd credentials |
    | What justifies X's record for readers | open | the operator record alone (ADR 0045 decision 2, case 3) |
    | What shows the old owner can no longer commit | its claim is gone: released, or expired by etcd's clock | the same |
    | Candidates outside the in-sync set | only with the graph's automatic-loss consent (decision 8); where that consent is recorded is part of the open decision | only if the operator record carries `accept_data_loss` |
