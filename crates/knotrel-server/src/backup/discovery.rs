@@ -54,6 +54,7 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use knotrel_cluster::ClusterNodeId;
 use knotrel_runtime::TenantId;
 use knotrel_storage::backup::BackupManifest;
 use serde::{Deserialize, Serialize};
@@ -305,7 +306,8 @@ pub(crate) async fn cluster_list(
     // set (the client went away) aborts the requests.
     let mut asks = tokio::task::JoinSet::new();
     for registration in registrations {
-        let node = registration.value.node.as_str().to_owned();
+        let id = registration.value.node;
+        let node = id.as_str().to_owned();
         if node == me {
             continue;
         }
@@ -313,7 +315,7 @@ pub(crate) async fn cluster_list(
         let url = registration.value.internal_url;
         let client = cluster.internal_client().clone();
         asks.spawn(async move {
-            let part = remote_part(&client, &node, &url, &path).await;
+            let part = remote_part(&client, &id, &url, &path).await;
             (node, part)
         });
     }
@@ -396,8 +398,9 @@ fn encode_into(out: &mut String, text: &str) {
 /// Node `node`'s part, asked through `client` at its internal URL `url`.
 /// Every failure is logged with the node and becomes a status: the listing
 /// goes on.
-async fn remote_part(client: &InternalClient, node: &str, url: &str, path: &str) -> Part {
-    let peer = match client.peer(url) {
+async fn remote_part(client: &InternalClient, id: &ClusterNodeId, url: &str, path: &str) -> Part {
+    let node = id.as_str();
+    let peer = match client.peer(id, url) {
         Ok(peer) => peer,
         Err(error) => {
             tracing::warn!(node, %error, "cannot list backups on the node");

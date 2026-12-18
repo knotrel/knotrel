@@ -49,8 +49,8 @@ impl std::fmt::Debug for HttpPeer {
 }
 
 impl HttpPeer {
-    /// The transport, through `client`, to the internal listener at
-    /// `internal_url` (the source's registered internal URL) for
+    /// The transport, through `client`, to the internal listener of node
+    /// `source` at `internal_url` (its registered internal URL) for
     /// `request`.
     ///
     /// # Errors
@@ -59,16 +59,29 @@ impl HttpPeer {
     /// ([`InternalClient::peer`]).
     pub(crate) fn new(
         client: &InternalClient,
+        source: &knotrel_cluster::ClusterNodeId,
         internal_url: &str,
         request: TransferRequest,
     ) -> Result<Self, PeerError> {
-        let source = client.peer(internal_url).map_err(PeerError::Unavailable)?;
+        let source = client
+            .peer(source, internal_url)
+            .map_err(PeerError::Unavailable)?;
         Ok(Self {
             client: client.clone(),
             source,
             request,
             timeout: REQUEST_TIMEOUT,
         })
+    }
+
+    /// A plain HTTP transport to the source at `internal_url` (tests only).
+    #[cfg(test)]
+    pub(crate) fn plain_for_test(
+        internal_url: &str,
+        request: TransferRequest,
+    ) -> Result<Self, PeerError> {
+        let source = knotrel_cluster::ClusterNodeId::new("source").expect("a valid identifier");
+        Self::new(&InternalClient::plain(), &source, internal_url, request)
     }
 
     /// The same transport with another request timeout.

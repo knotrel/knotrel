@@ -223,6 +223,7 @@ pub fn knotrel_cluster::ControlPlane::move_request(&self, graph: knotrel_cluster
 pub fn knotrel_cluster::ControlPlane::move_requests(&self, destination: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Versioned<knotrel_cluster::MoveRequest>>>>
 pub fn knotrel_cluster::ControlPlane::node(&self, node: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<core::option::Option<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>>
 pub fn knotrel_cluster::ControlPlane::nodes(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>>
+pub fn knotrel_cluster::ControlPlane::nodes_with_creation(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::CreatedRegistration>>>
 pub fn knotrel_cluster::ControlPlane::probe_auth(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::AuthProbe>>
 pub fn knotrel_cluster::ControlPlane::register_node(&self, registration: knotrel_cluster::NodeRegistration) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>
 pub fn knotrel_cluster::ControlPlane::release(&self, graph: knotrel_cluster::GraphId, owner: knotrel_cluster::ClusterNodeId, epoch: knotrel_cluster::Epoch) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
@@ -285,6 +286,7 @@ pub knotrel_cluster::CreateOutcome::Deleted { graph }
 pub knotrel_cluster::CreateOutcome::Deleted::graph: knotrel_cluster::GraphId
 pub knotrel_cluster::CreateOutcome::Replay(knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>)
 pub knotrel_cluster::CreateOutcome::Replay::0: knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>
+pub type knotrel_cluster::CreatedRegistration = (knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>, core::option::Option<knotrel_cluster::Revision>)
 pub struct knotrel_cluster::CreationEntry
 impl core::clone::Clone for knotrel_cluster::CreationEntry
 impl core::cmp::Eq for knotrel_cluster::CreationEntry
