@@ -349,20 +349,28 @@ Facts this ADR builds on:
        decision 3);
      - `/knotrel/admin/operator/<graph>/<epoch>`: the operator records
        of [ADR 0047](0047-operator-records-by-epoch.md), one per graph and epoch. Each names a node x and
-       an epoch e, and justifies x's record received at e + 1. One rule
-       covers its three kinds:
+       an epoch e, and justifies x's record received at e + 1. The epoch
+       x serves and fences at is above e and above the epoch of every
+       stored record of the graph (ADR 0047 decision 2). One rule covers
+       its three kinds:
        - `promotion`: a manual promotion (ADR 0042 decision 6);
        - `adoption`: an adoption (ADR 0031);
        - `anchor`: a holder kept justified when a signing key is revoked.
-         Revocation anchors only receipts that the key's owner confirms
-         from its signed log (ADR 0047 decision 6).
+         Revocation anchors a receipt only when the key's owner confirms it
+         from its signed log, or the operator confirms the holder. A holder
+         that nobody confirms is stopped instead (its lease and write role
+         revoked, and its deadline passed) before the key is revoked, and
+         its graph waits for an explicit adoption. Nothing is anchored
+         silently (ADR 0047 decision 6).
 
        The operator tool replaces a record only when its candidate did not
        complete: no justified record of the graph was received after
        e + 1, and none received at e + 1 belongs to another node (ADR 0047
        decision 2). An incomplete promotion or adoption therefore never
-       removes the justification of an earlier owner, and the epoch of the
-       current record never falls;
+       removes the justification of an earlier owner. The epochs nodes
+       serve at only grow; readers show a lower epoch only for a holder
+       stopped before a revocation, while no node serves the graph
+       (ADR 0047 decision 3);
      - `/knotrel/admin/layout`: the layout identifier that every receipt
        names (ADR 0045 decision 4).
 
@@ -494,7 +502,11 @@ etcd transaction T_p with these preconditions:
 5. X recorded epoch e + 1 in its data directory before T_p;
 6. under #409, X's record at e + 1 is justified for readers as ADR 0042
    decision 6 states (ADR 0045 decision 2), and "no claim" means no
-   claim of the current record's node at E.
+   claim of the current record's node at E. X's record is received at
+   e + 1, and the epoch X records, serves and fences at is above e and
+   above the epoch of every stored record of g (ADR 0047 decision 2). It
+   is e + 1 unless a stored record shows a higher epoch; under #409, read
+   e + 1 as that epoch in this invariant.
 
 Postconditions: E = e + 1, the owner is X, claim(X, e + 1) exists,
 I = {X}, and `replicas` holds the old set without X, plus the old leader.

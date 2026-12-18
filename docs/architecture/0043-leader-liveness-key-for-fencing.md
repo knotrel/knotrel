@@ -88,7 +88,7 @@ can write under `/knotrel/n/<n>/`.
    The read is sent after the answer of the liveness write that gives the
    new D_alive, or is part of the same transaction.
    - **Why.** While D_alive was passed, a candidate may have promoted
-     itself through the second path, at epoch E + 1. A leader whose
+     itself through the second path, at a higher epoch. A leader whose
      liveness writes succeed again, for example when a partition heals,
      would otherwise extend D_alive and serve at its old epoch next to
      the new leader: two leaders, against PO1. The node lease does not
@@ -257,18 +257,18 @@ does not behave. Each comes with cases for the history checker of
     epoch. T_p always uses it together with the epoch comparison of
     [ADR 0042](0042-promotion-and-fencing.md) decision 1: the catalog
     still names ℓ at epoch e.
-  - Suppose the graph moves to e + 1 after X observed r_obs and before
-    T_p: by a switchover, a manual promotion, a migration cutover, or
+  - Suppose the graph moves to a higher epoch after X observed r_obs and
+    before T_p: by a switchover, a manual promotion, a migration cutover, or
     another candidate's promotion. T_p then fails on the epoch comparison,
     whatever the liveness key says. X starts again from the new leader's
-    key at e + 1.
+    key at the new epoch.
   - If ℓ wins the graph back at a later epoch, its liveness writes since
     r_obs have changed `mod_revision`, so a stale observation fails.
   - A claim left over from an earlier epoch is void by decision 4.
   - **Checker cases.** Between X's observation and T_p:
     - a switchover commits;
     - another candidate is promoted;
-    - ℓ regains the graph at e + 2.
+    - ℓ regains the graph at a later epoch.
 
 ## Costs to evaluate
 

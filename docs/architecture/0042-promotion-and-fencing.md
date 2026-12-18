@@ -70,7 +70,10 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      - for a manual promotion, the operator's request to match
        (decision 2).
    - **What it sets:**
-     - the owner to the candidate, at epoch e + 1;
+     - the owner to the candidate, at epoch e + 1. Under the #409 layout
+       the candidate's record is received at e + 1, and the epoch it
+       serves and fences at is above every stored record of the graph,
+       which may be higher than e + 1 (decision 6);
      - `in_sync` to the candidate alone;
      - `replicas` to the old set without the candidate, plus the old leader,
        outside `in_sync`.
@@ -208,8 +211,16 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
        may name another candidate at the same epoch. Once X's record is
        received at e + 1, the record is never replaced. Naming X again is
        idempotent.
+     - **Which epoch.** The operator record uses e = the catalog epoch,
+       and X's record is received at e + 1. The epoch X records, serves
+       and fences at is above e and above the epoch of every stored record
+       of the graph, justified or not, as for a take-over (ADR 0047
+       decision 2). It is e + 1 unless a stored record shows a higher
+       epoch, such as a holder whose justification was lost: no new owner
+       reuses an epoch a node served at.
      - **The candidate's transaction** (decision 1) also compares the
-       operator record (graph, e). If the operator replaced it meanwhile,
+       operator record (graph, e) and every record of the graph it
+       read. If the operator replaced it meanwhile,
        the transaction fails; a record that landed anyway is not
        justified, because the operator record no longer names X.
      - **One rule for adoptions, promotions and anchors.** The three kinds
@@ -217,12 +228,19 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
        decision 4). A promotion and an adoption at the same epoch exclude
        each other, and so do a promotion and an anchor.
      - **Revocation of a signing key** does not affect a promoted record,
-       since its justification is an operator record, not a receipt. A
-       record justified by a receipt under a revoked key stays justified
-       only through an anchor, which the operator tool writes only for
-       receipts the key's owner confirms from its signed log (ADR 0047
-       decision 6). A graph left without a current holder is reassigned
-       by an explicit adoption, or by a manual promotion of a replica.
+       since its justification is an operator record, not a receipt. For a
+       record justified by a receipt under the key, the operator tool acts
+       before the key is revoked (ADR 0047 decision 6):
+       - if the key's owner confirms the receipt from its signed log, or
+         the operator confirms the holder, the tool writes an anchor and
+         the holder keeps the graph;
+       - otherwise the tool stops the holder (its lease and write role
+         revoked) and waits past its deadline. Readers then show an
+         earlier record, at a lower epoch, while no node serves the graph,
+         until the operator reassigns it by an explicit adoption at an
+         epoch above every epoch served before (ADR 0047 decision 3).
+
+       Nothing is anchored silently.
    - **Automatic failover (1.10.0, #412): open.** Its justification was
      "the previous owner's record at e lists X in `in_sync`". It has the
      same flaw: a compromised old leader rewrites its record after the
@@ -249,6 +267,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    | --- | --- | --- |
    | Who decides that X may take over | open: the decision tracked in [#428](https://github.com/knotrel/knotrel/issues/428) | the operator, at the time: the record `/knotrel/admin/operator/<graph>/<e>`, written with operator etcd credentials |
    | What justifies X's record for readers | open | the operator record (graph, e) alone (ADR 0047 decision 1) |
+   | The epoch X serves at | open | above every stored record of the graph: e + 1 unless a stored record shows a higher epoch (ADR 0047 decision 2) |
    | What an incomplete attempt leaves | open | an operator record that justifies nothing, replaceable by another candidate at the same epoch; the earlier owner stays justified (ADR 0047 decision 2) |
    | What shows the old owner can no longer commit | its claim is gone: released, or expired by etcd's clock | the same |
    | Candidates outside the in-sync set | only with the graph's automatic-loss consent (decision 8); where that consent is recorded is part of the open decision | only if the operator record carries `accept_data_loss` |
