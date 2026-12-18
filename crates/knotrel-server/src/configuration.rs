@@ -2230,6 +2230,11 @@ pub struct ClusterSettings {
     cutover_timeout: Duration,
     tenant_max_graphs: Option<u64>,
     anti_affinity: AntiAffinity,
+    /// Whether cluster-scope backup discovery is enabled. ADR 0046 allows
+    /// it only with internal mutual TLS (ADR 0034), which this release does
+    /// not implement: only tests set it
+    /// (`with_backup_discovery_for_test`).
+    backup_discovery: bool,
     /// The connection to the control plane: built from `etcd` by
     /// [`ServerConfig::with_cluster`], or injected by a test.
     link: Option<crate::cluster::ControlPlaneLink>,
@@ -2302,6 +2307,7 @@ impl ClusterSettings {
             cutover_timeout: Self::DEFAULT_CUTOVER_TIMEOUT,
             tenant_max_graphs: None,
             anti_affinity: AntiAffinity::None,
+            backup_discovery: false,
             link: None,
         })
     }
@@ -2571,6 +2577,27 @@ impl ClusterSettings {
     /// The etcd control plane's settings ([`Self::with_etcd`]).
     pub(crate) fn etcd(&self) -> Option<&EtcdSettings> {
         self.etcd.as_ref()
+    }
+
+    /// Whether cluster-scope backup discovery (`GET /v1/backups?scope=cluster`
+    /// and the internal listing route) is enabled. [ADR 0046] allows it only
+    /// with internal mutual TLS, which is not implemented yet: `false`
+    /// outside tests.
+    ///
+    /// [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
+    pub(crate) fn backup_discovery(&self) -> bool {
+        self.backup_discovery
+    }
+
+    /// Enables cluster-scope backup discovery without internal mutual TLS,
+    /// so its logic stays tested until mutual TLS exists ([ADR 0046]
+    /// decision 4). Test instrumentation only.
+    ///
+    /// [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
+    #[cfg(test)]
+    pub(crate) fn with_backup_discovery_for_test(mut self) -> Self {
+        self.backup_discovery = true;
+        self
     }
 
     /// Sets the lease timing of the test control plane
