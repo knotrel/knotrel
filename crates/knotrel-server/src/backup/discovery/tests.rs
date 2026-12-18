@@ -3,6 +3,11 @@
 //! socket: discovery after a move, nodes that are down, hang or answer
 //! wrongly (a partial listing, marked), and denial for the wrong tenant or
 //! role before any node is asked.
+//!
+//! Discovery is disabled without internal mutual TLS (ADR 0046): the first
+//! tests check that it is, and the others enable it over plain HTTP with the
+//! test-only switch. The tests over mutual TLS are in
+//! `migration::mtls_tests`.
 
 use std::sync::{Arc, Mutex};
 
@@ -13,6 +18,8 @@ use axum::http::{HeaderMap, StatusCode};
 use knotrel_cluster::MemoryControlPlane;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::internal::InternalClient;
 
 use super::*;
 use crate::auth::{Authentication, GatewayIdentity};
@@ -41,9 +48,25 @@ async fn backup_node(
     backups: Option<&TempDir>,
     gateway: bool,
 ) -> Node {
+    backup_node_with(plane, name, backups, gateway, true).await
+}
+
+/// [`backup_node`], with cluster-scope discovery enabled only if
+/// `discovery`.
+async fn backup_node_with(
+    plane: &MemoryControlPlane,
+    name: &str,
+    backups: Option<&TempDir>,
+    gateway: bool,
+    discovery: bool,
+) -> Node {
     let dir = backups.map(|dir| dir.0.clone());
     let build = Build {
         listening: true,
+        settings: discovery.then(|| {
+            Box::new(crate::ClusterSettings::with_backup_discovery_for_test)
+                as Box<dyn FnOnce(crate::ClusterSettings) -> crate::ClusterSettings + Send>
+        }),
         server: Some(Box::new(move |mut config: crate::ServerConfig| {
             if gateway {
                 config = config
@@ -66,7 +89,10 @@ async fn backup_node(
 async fn node_at(plane: &MemoryControlPlane, name: &str, url: String) -> Node {
     let build = Build {
         settings: Some(Box::new(move |settings: crate::ClusterSettings| {
-            settings.with_internal_advertise_url(&url).unwrap()
+            settings
+                .with_internal_advertise_url(&url)
+                .unwrap()
+                .with_backup_discovery_for_test()
         })),
         ..Build::default()
     };
@@ -178,6 +204,88 @@ fn pair(backup: &str, node: &str) -> (String, String) {
 }
 
 #[tokio::test]
+async fn without_internal_mutual_tls_only_node_scope_answers() {
+    let plane = MemoryControlPlane::new();
+    let (b0, b1) = (TempDir::new("gated-n0"), TempDir::new("gated-n1"));
+    let n0 = backup_node_with(&plane, "n0", Some(&b0), true, false).await;
+    let _n1 = backup_node_with(&plane, "n1", Some(&b1), true, false).await;
+    let admin = [
+        ("x-knotrel-auth-subject", "alice"),
+        ("x-knotrel-auth-tenant", "acme"),
+        ("x-knotrel-auth-roles", "graph-admin"),
+    ];
+    let (status, _, body) = send(
+        &n0,
+        "POST",
+        "/v1/graphs",
+        &admin,
+        Some(json!({"mode": "durable"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().unwrap().to_owned();
+    let path = format!("/v1/graphs/{id}/backups");
+    let (status, _, body) = send(&n0, "POST", &path, &admin, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+
+    // Cluster scope: 409 for an authorized principal; authorization still
+    // comes first.
+    let cluster = format!("/v1/backups?scope=cluster&graph_id={id}");
+    let (status, _, body) = send(&n0, "GET", &cluster, &admin, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "cluster_discovery_disabled", "{body}");
+    let (status, _, body) = send(&n0, "GET", &cluster, &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    let reader = [admin[0], admin[1], ("x-knotrel-auth-roles", "read")];
+    let (status, _, body) = send(&n0, "GET", &cluster, &reader, None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    // The internal route refuses whatever the query, before reading it.
+    for path in [
+        "/internal/v1/backups",
+        "/internal/v1/backups?tenant=acme",
+        "/internal/v1/backups?other=1",
+    ] {
+        let request = axum::http::Request::get(path).body(Body::empty()).unwrap();
+        let response = n0.internal.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{path}");
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body["error"]["code"], "cluster_discovery_disabled",
+            "{body}"
+        );
+    }
+
+    // Node scope is unchanged.
+    let (status, _, body) = send(
+        &n0,
+        "GET",
+        &format!("/v1/backups?graph_id={id}"),
+        &admin,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["backups"].as_array().unwrap().len(), 1, "{body}");
+}
+
+#[tokio::test]
+async fn a_move_works_with_discovery_disabled() {
+    let plane = MemoryControlPlane::new();
+    let n0 = backup_node_with(&plane, "n0", None, false, false).await;
+    let n1 = backup_node_with(&plane, "n1", None, false, false).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 1).await;
+    let path = format!("/v1/cluster/graphs/{id}/move");
+    let (status, body) = post_json(&n0.app, &path, json!({"destination": "n1"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    round(&n1.service, &Graphs::new(&n1.config)).await;
+    let (status, body) = get(&n1, &format!("/v1/graphs/{id}/stats")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+#[tokio::test]
 async fn backups_taken_before_a_move_are_listed_from_every_node() {
     let plane = MemoryControlPlane::new();
     let (b0, b1) = (TempDir::new("backups-n0"), TempDir::new("backups-n1"));
@@ -274,7 +382,7 @@ async fn nodes_that_are_down_hang_or_answer_wrongly_make_the_listing_partial() {
     let foreign = json!({"backups": [{
         "object": "backup", "backup_id": "theirs", "graph_id": id, "tenant": "globex",
         "kind": "durable", "engine": "e", "checkpoint_position": "0", "end_position": "0",
-        "completed_at": "2026-12-17T00:00:00Z", "writer_version": "1.8.0", "files": 1,
+        "completed_at": "2026-01-01T00:00:00Z", "writer_version": "1.8.0", "files": 1,
         "size_bytes": 1, "completed_at_ms": "1"
     }], "truncated": false});
     let (lying, _) = fake(StatusCode::OK, foreign).await;
@@ -286,7 +394,7 @@ async fn nodes_that_are_down_hang_or_answer_wrongly_make_the_listing_partial() {
     let untimed = json!({"backups": [{
         "object": "backup", "backup_id": "late", "graph_id": id, "tenant": null,
         "kind": "durable", "engine": "e", "checkpoint_position": "0", "end_position": "0",
-        "completed_at": "2026-12-17T00:00:00Z", "writer_version": "1.8.0", "files": 1,
+        "completed_at": "2026-01-01T00:00:00Z", "writer_version": "1.8.0", "files": 1,
         "size_bytes": 1, "completed_at_ms": "soon"
     }], "truncated": false});
     let (untimed, _) = fake(StatusCode::OK, untimed).await;
@@ -488,7 +596,9 @@ fn a_node_with_an_unusable_internal_url_is_unreachable() {
         .build()
         .unwrap();
     for url in ["https://n1:7000", "http://", "http://n1:7000/path"] {
-        let part = runtime.block_on(remote_part("n1", url, "/".into()));
+        let client = InternalClient::plain();
+        let n1 = knotrel_cluster::ClusterNodeId::new("n1").unwrap();
+        let part = runtime.block_on(remote_part(&client, "n0", &n1, url, "/"));
         assert_eq!(part.status, NodeStatus::Unreachable, "{url}");
     }
 }
@@ -536,6 +646,9 @@ async fn an_unreadable_cluster_catalog_answers_503() {
     let script = Arc::new(crate::scripted_plane::ScriptedPlane::new(plane.connect()));
     let build = Build {
         plane: Some(Arc::clone(&script) as Arc<dyn knotrel_cluster::ControlPlane>),
+        settings: Some(Box::new(
+            crate::ClusterSettings::with_backup_discovery_for_test,
+        )),
         ..Build::default()
     };
     let n0 = node_built(&plane, "n0", build).await;

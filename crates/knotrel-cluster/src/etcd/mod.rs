@@ -472,6 +472,8 @@ struct Kv {
     key: Vec<u8>,
     value: Vec<u8>,
     mod_revision: u64,
+    /// The revision that created the key; read for registrations only.
+    create_revision: u64,
     lease: u64,
 }
 
@@ -533,6 +535,7 @@ fn kv(value: &Json) -> ControlPlaneResult<Kv> {
         key: bytes_field(value.get("key"))?,
         value: bytes_field(value.get("value"))?,
         mod_revision: uint(value.get("mod_revision"))?,
+        create_revision: uint(value.get("create_revision"))?,
         lease: uint(value.get("lease"))?,
     })
 }
@@ -868,6 +871,18 @@ impl ControlPlane for EtcdControlPlane {
 
     fn nodes(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<NodeRegistration>>>> {
         Box::pin(async move {
+            let nodes = self.nodes_with_creation().await?;
+            Ok(nodes
+                .into_iter()
+                .map(|(registration, _)| registration)
+                .collect())
+        })
+    }
+
+    fn nodes_with_creation(
+        &self,
+    ) -> BoxFuture<'_, ControlPlaneResult<Vec<crate::plane::CreatedRegistration>>> {
+        Box::pin(async move {
             let prefix = self.layout.kind_prefix("nodes");
             let (_, kvs) = self
                 .range(json!({
@@ -876,10 +891,13 @@ impl ControlPlane for EtcdControlPlane {
                 }))
                 .await?;
             decode_all(&kvs, |name, kv| {
-                Ok(Versioned {
+                let registration = Versioned {
                     value: codec::decode_node(name, &kv.value, LeaseId::new(kv.lease))?,
                     revision: Revision::new(kv.mod_revision),
-                })
+                };
+                // etcd always reports it; 0 would be a gateway that does not.
+                let created = (kv.create_revision > 0).then(|| Revision::new(kv.create_revision));
+                Ok((registration, created))
             })
         })
     }

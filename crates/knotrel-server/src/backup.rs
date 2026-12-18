@@ -189,6 +189,9 @@ pub(crate) struct Backups {
     dir: Option<PathBuf>,
     /// Graphs with a backup or replace running.
     jobs: Mutex<HashSet<GraphId>>,
+    /// Whether cluster-scope discovery is enabled ([`discovery`]): only
+    /// with internal mutual TLS (ADR 0046).
+    discovery: bool,
     metrics: BackupMetrics,
 }
 
@@ -197,6 +200,9 @@ impl Backups {
         Self {
             dir: config.backup_dir().map(Path::to_path_buf),
             jobs: Mutex::new(HashSet::new()),
+            discovery: config
+                .cluster()
+                .is_some_and(crate::ClusterSettings::backup_discovery),
             metrics: BackupMetrics::new(),
         }
     }

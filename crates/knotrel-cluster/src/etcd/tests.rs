@@ -449,6 +449,7 @@ fn listings_decode_pages() {
         key: b"/k/nodes/n1".to_vec(),
         value: codec::encode_node(&registration("n1")),
         mod_revision: 4,
+        create_revision: 3,
         lease: 7,
     }];
     let decoded = decode_all(&nodes, |name, kv| {

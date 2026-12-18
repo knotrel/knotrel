@@ -126,6 +126,7 @@ mod durable;
 mod graph;
 mod graph_data;
 mod graphs;
+mod internal;
 mod lifecycle;
 mod logging;
 mod metrics;
@@ -138,7 +139,8 @@ mod serve;
 mod service;
 mod snapshot;
 pub use configuration::{
-    AntiAffinity, ClusterSettings, ConfigError, EtcdAuthMode, ServerConfig, ServerMode,
+    AntiAffinity, ClusterSettings, ConfigError, EtcdAuthMode, InternalTlsMode, ServerConfig,
+    ServerMode,
 };
 #[cfg(feature = "test-support")]
 pub use lifecycle::{GateDecision, WorkerPauseHandle};

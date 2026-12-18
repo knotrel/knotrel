@@ -284,7 +284,7 @@ pub(super) async fn copying<'a>(
         token: mv.token().unwrap().expose_hex(),
     };
     let internal = plane.node(n0).await.unwrap().unwrap().value.internal_url;
-    let peer = Arc::new(HttpPeer::new(&internal, request).unwrap());
+    let peer = Arc::new(HttpPeer::plain_for_test(&internal, request).unwrap());
     let copy = this
         .catch_up(&mv, Arc::clone(&peer) as Arc<dyn TransferPeer>)
         .await

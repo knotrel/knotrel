@@ -265,6 +265,14 @@ impl Offsets {
     }
 }
 
+// Ignored by default, so it runs only in a process of its own (the
+// cluster-etcd workflow and scripts/coverage.sh name it with `--ignored`).
+// It spawns `curl` and a hook. On Linux a spawned child holds copies of every
+// file descriptor of this process until it execs, and an advisory lock
+// (`flock`) belongs to the open file description, so the data directories and
+// logs that other tests of this binary have just released would stay locked
+// for that moment, and their servers could be refused at random.
+#[ignore = "spawns processes; run alone with --ignored (cluster-etcd workflow, coverage)"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_etcd_an_unexpected_disable_turns_ready_to_503_within_the_bound() {
     let Some(settings) = Settings::read() else {

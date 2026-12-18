@@ -942,7 +942,9 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_CLUSTER_NODE_ID` | Experimental (new in 1.5). This node's identifier, unique in the cluster: 1 to 64 ASCII letters, digits, `.`, `_` and `-` | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` or `https://` origin where clients reach this node, such as `https://n1.example:8080`, returned in owner hints and in `GET /v1/info`: a host (name, IPv4 address or bracketed IPv6 address) and an optional port, with no user information, path, query or fragment; one trailing `/` is removed. At most 2048 bytes | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_INTERNAL_LISTEN` | Experimental (new in 1.5). IP socket address of the internal listener for migration traffic, on a network that only cluster nodes reach ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); it must differ from `KNOTREL_ADDR` and is never shown to clients | none (required in cluster mode) |
-| `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` origin other cluster nodes use to reach this node's internal listener, such as `http://10.0.0.1:7000`, with the same rules as `KNOTREL_CLUSTER_ADVERTISE_URL`. The internal transfer runs over plain HTTP on a private network or mesh ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)): startup fails with an `https://` value, as native TLS is planned (#223). Set it when the internal listener binds every interface and the other nodes reach it at another address than the client URL's host, or through a proxy. Never shown to clients | `http://` and `KNOTREL_CLUSTER_INTERNAL_LISTEN`; when that binds every interface, the host of `KNOTREL_CLUSTER_ADVERTISE_URL` with the internal listener's port |
+| `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` | Experimental (new in 1.5). The origin other cluster nodes use to reach this node's internal listener, such as `http://10.0.0.1:7000`, with the same rules as `KNOTREL_CLUSTER_ADVERTISE_URL`. With `KNOTREL_CLUSTER_INTERNAL_TLS=off` it must be `http://` (the transfer runs over plain HTTP on a private network or mesh, [ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); with `mutual` it must be `https://`, and its host must be a name of this node's internal certificate ([internal mutual TLS](cluster-deployment.md#internal-mutual-tls)). Set it when the internal listener binds every interface and the other nodes reach it at another address than the client URL's host, or through a proxy. Never shown to clients | `http://` (`https://` with `mutual`) and `KNOTREL_CLUSTER_INTERNAL_LISTEN`; when that binds every interface, the host of `KNOTREL_CLUSTER_ADVERTISE_URL` with the internal listener's port |
+| `KNOTREL_CLUSTER_INTERNAL_TLS` | Experimental (new in 1.8, [ADR 0034](architecture/0034-internal-listener-mutual-tls.md)). Exactly `off` or `mutual`. `off` keeps the internal listener and its client on plain HTTP, as in 1.7. `mutual` serves and connects with TLS 1.3 only, both ends presenting a certificate that must identify the node at that end ([ADR 0033](architecture/0033-node-identity-and-certificate-binding.md)), with no plain-HTTP fallback; it requires the three file settings below, an `https://` internal advertise URL and `KNOTREL_CLUSTER_ETCD_AUTH=password`, and startup fails if this node's own certificate is not valid for the host of that URL, has a wildcard name or lacks the `serverAuth` or `clientAuth` key usage. A move between nodes with different values is refused | `off` |
+| `KNOTREL_CLUSTER_INTERNAL_CA_FILE`, `KNOTREL_CLUSTER_INTERNAL_CERT_FILE`, `KNOTREL_CLUSTER_INTERNAL_KEY_FILE` | Experimental (new in 1.8). Nonempty paths of PEM files: the CA certificates that sign node internal certificates, this node's internal certificate chain, and its private key (PKCS #8, PKCS #1 or SEC 1; ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 bits). Required by `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` and refused with `off`. Re-read every 30 seconds: files that load apply to new connections, files that do not keep the previous ones | none |
 | `KNOTREL_CLUSTER_ETCD_ENDPOINTS` | Experimental (new in 1.5). Comma-separated etcd client origins, each `https://host:port` (1 to 16, distinct). etcd 3.5 or later, reached with TLS and a client certificate. The first start that reaches etcd records its cluster ID in the data directory; afterwards startup fails, and the node never joins, when the endpoints reach another etcd cluster (a wrong endpoint, or a rebuilt or restored etcd). An etcd that cannot be reached at startup is checked before the node joins | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ETCD_CA_FILE`, `KNOTREL_CLUSTER_ETCD_CERT_FILE`, `KNOTREL_CLUSTER_ETCD_KEY_FILE` | Experimental (new in 1.5). Nonempty paths of PEM files: the certificate authorities that sign etcd's server certificates, this node's client certificate chain, and its private key (PKCS #8, PKCS #1 or SEC 1) | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ETCD_AUTH` | Experimental (new in 1.8). `none`, `password` or `transition`: how this node authenticates to etcd ([etcd authentication](cluster-deployment.md#etcd-authentication)). `none` sends no credentials. `password` authenticates as the etcd user named `KNOTREL_CLUSTER_NODE_ID` with the password in `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`; startup fails when etcd has authentication off, and a node that finds it turned off while running stops serving within 10 seconds and reports `/ready` 503 `unavailable` until it is on again, unless root wrote the rollback record first. `transition` is for turning authentication on in a running cluster: it works without credentials while etcd has authentication off and behaves as `password` once it has seen it on, also after a restart (it keeps a record of that in the data directory, which `none` deletes) | `none` |
@@ -1885,7 +1887,7 @@ identifier inside the backup directory and never accept a filesystem path.
 | --- | --- |
 | `POST /v1/graphs/{graph_id}/backups` | 201: writes one backup of the graph, optional body `{"backup_id": "..."}` |
 | `GET /v1/backups?graph_id=&limit=` | The tenant's complete backups, newest first (`limit` 1–1000, default 100; `truncated` when more match) |
-| `GET /v1/backups?scope=cluster&graph_id=&limit=` | New in 1.8, cluster mode: the same on every node of the cluster, each backup with the node that holds it ([backups in a cluster](#backups-in-a-cluster)) |
+| `GET /v1/backups?scope=cluster&graph_id=&limit=` | New in 1.8, cluster mode: the same on every node of the cluster, each backup with the node that holds it; 409 `cluster_discovery_disabled` without internal mutual TLS ([backups in a cluster](#backups-in-a-cluster)) |
 | `GET /v1/backups/{backup_id}` | One backup, from its manifest |
 | `POST /v1/backups/{backup_id}/restore` | 201: a new graph restored from the backup, optional body `{"keep_graph_id": true}` |
 | `POST /v1/graphs/{graph_id}/replace` | 200: the graph's content replaced with a backup of it, body `{"backup_id": "..."}` (durable graphs; `external/snapshot` graphs new in 1.5) |
@@ -2140,8 +2142,7 @@ cannot move.
 
 **Backups and owner loss.** Backup directories are per node: a move does
 not take a graph's backups along, and `GET /v1/backups` lists only the
-receiving node's backups. From 1.8, `GET /v1/backups?scope=cluster` on any
-node lists them on every node, with the node that holds each
+receiving node's backups. To find a graph's backups, ask each node
 ([backups in a cluster](#backups-in-a-cluster)). A restore that keeps the
 identity of a graph still in the cluster catalog answers 409
 `graph_id_taken`. A graph whose owner is lost comes back
@@ -2439,9 +2440,24 @@ answers 404 `graph_not_found`; delete a served graph with
 
 ### Backups in a cluster
 
-New in 1.8 ([#406](https://github.com/knotrel/knotrel/issues/406)). Each
-node keeps its backups in its own `KNOTREL_BACKUP_DIR`, and a move does not
-take them along. To find a graph's backups wherever they are, send
+Each node keeps its backups in its own `KNOTREL_BACKUP_DIR`, and a move does
+not take them along.
+
+**Finding a graph's backups today.** Send `GET /v1/backups?graph_id=<id>` to
+each node, at the `url` that `GET /v1/cluster/nodes` lists for it. Each node
+answers with the backups in its own directory.
+
+**Listing them from one node (new in 1.8).**
+`GET /v1/backups?scope=cluster` lists a graph's backups on every node at
+once, but only when the nodes talk to each other over internal mutual TLS
+(`KNOTREL_CLUSTER_INTERNAL_TLS=mutual`,
+[internal mutual TLS](cluster-deployment.md#internal-mutual-tls),
+[ADR 0046](architecture/0046-backup-discovery-over-the-internal-listener.md)).
+With `off`, `scope=cluster` answers 409 `cluster_discovery_disabled` (after
+the role and tenant checks below), and the listing in the previous paragraph
+is the way to go.
+
+To find a graph's backups wherever they are, send
 `GET /v1/backups?scope=cluster&graph_id=<id>` to any node. The roles are
 those of every backup route: `graph-admin` on the tenant, or `tenant` with
 `tenant-admin`. The role and the tenant are checked before anything else:
@@ -2482,7 +2498,8 @@ all at once and each within 5 seconds. The answer:
   neither asked nor listed, and the listing does not say it is missing. Check
   `GET /v1/cluster/nodes` when you expect a node's backups.
 
-Without cluster mode, `scope=cluster` answers 422 `invalid_request`. A node
+Without cluster mode, `scope=cluster` answers 422 `invalid_request`; without
+internal mutual TLS, 409 `cluster_discovery_disabled`. A node
 without a backup directory answers this scope too, and lists the others. If
 the cluster catalog cannot be read, the answer is 503 `cluster_unavailable`.
 
@@ -2500,16 +2517,37 @@ is planned ([#418](https://github.com/knotrel/knotrel/issues/418)).
 In cluster mode each node also listens on `KNOTREL_CLUSTER_INTERNAL_LISTEN`
 for the data of planned moves between nodes
 ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)) and,
-from 1.8, for the backup listings of
-[backups in a cluster](#backups-in-a-cluster). Its
+from 1.8, for the backup listing of
+[backups in a cluster](#backups-in-a-cluster), which it serves only with
+internal mutual TLS. Its
 routes are for cluster nodes only, are described in a separate
 specification, [openapi-internal.yaml](openapi-internal.yaml), and may change
 between releases. The listener serves no client route, clients never need
 it, and it is never named in a hint or in `GET /v1/info`. Other nodes reach
-it at `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, over plain `http://`.
+it at `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`: over plain `http://` with
+`KNOTREL_CLUSTER_INTERNAL_TLS=off` (the default), over `https://` with
+`mutual`.
 
-The listener does not authenticate its peers. A supported deployment
-guarantees, through its infrastructure:
+With `mutual` (new in 1.8,
+[ADR 0034](architecture/0034-internal-listener-mutual-tls.md)), the listener
+accepts only TLS 1.3 connections whose client certificate is signed by the
+internal CA, and on every request checks that the certificate identifies the
+node the request comes from: valid for the host of that node's live
+registered internal URL, with no wildcard name, and valid for no other live
+registration's host ([ADR 0033](architecture/0033-node-identity-and-certificate-binding.md)).
+For a transfer, that node is the destination the request names, which the
+catalog's migration record must also name. Any other certificate answers 403
+`transfer_refused` and writes the audit event `internal_peer_refused`; a
+connection without a valid certificate fails its handshake. The connecting
+node checks the listener's certificate against the host of the node it
+means to reach the same way, and never falls back to plain HTTP. The
+transfer token stays as a second factor. Knotrel then meets the peer
+authentication and confidentiality conditions below itself; reachability,
+the protected control plane and the bounded clock rate stay deployment
+conditions, and the internal CA must sign only Knotrel node certificates.
+
+With `off`, the listener does not authenticate its peers. A supported
+deployment guarantees, through its infrastructure:
 
 - **Reachability.** Only cluster nodes can reach the internal listener,
   through a network policy, a private network with no other tenants, or an
@@ -2544,7 +2582,7 @@ before it reads anything about the graph.
 | `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
 | `POST /internal/v1/transfers/{graph_id}/cutover` | The write cutover: `{"cutover_position": "<decimal>"}` |
 | `GET /internal/v1/transfers/{graph_id}/image` | The snapshot a `source_managed` graph moves as, `application/octet-stream` |
-| `GET /internal/v1/backups?tenant=&graph_id=&limit=` | New in 1.8: this node's backups of one tenant, metadata only (no backup file), for [backups in a cluster](#backups-in-a-cluster); no transfer headers |
+| `GET /internal/v1/backups?tenant=&graph_id=&limit=` | New in 1.8: this node's backups of one tenant, metadata only (no backup file), for [backups in a cluster](#backups-in-a-cluster); no transfer headers: the asking node names itself in `X-Knotrel-Node`, and its client certificate must identify that node, else 403 `listing_refused`; 409 `cluster_discovery_disabled` with `KNOTREL_CLUSTER_INTERNAL_TLS=off` |
 
 A durable graph moves as its newest checkpoint and the later log records:
 the first three routes, then the cutover. A `source_managed` graph with
@@ -2571,7 +2609,8 @@ claimed the graph; once it is aborted, writes resume. While the catalog cannot b
 
 A refusal uses the error object of the client API: 400
 `invalid_transfer_request`, 403 `transfer_refused` (no recorded move
-matches), 409 `graph_not_served`, `graph_not_durable`, `graph_not_movable`,
+matches, or, with internal mutual TLS, the client certificate does not
+identify the destination), 409 `graph_not_served`, `graph_not_durable`, `graph_not_movable`,
 `no_checkpoint`, `transfer_gap` (the records asked for are no longer kept:
 the destination copies again) or `move_ended` (the move was aborted or committed, or the
 source no longer owns the graph; from the image route, also while the move

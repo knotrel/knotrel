@@ -136,6 +136,17 @@ async fn leases_and_registrations() {
     assert_eq!(registration.value.lease, lease);
     assert_eq!(registration.value.advertised, "{\"memory\":1}");
     assert_eq!(cp.nodes().await.unwrap().len(), 1);
+    // The creation revision (ADR 0033 decision 3) survives an update.
+    let created = cp.nodes_with_creation().await.unwrap()[0].1.unwrap();
+    assert!(created <= registration.revision);
+    let mut updated = registration.value.clone();
+    updated.advertised = "{\"memory\":2}".into();
+    let update = cp.register_node(updated).await.unwrap();
+    assert!(update.revision > created);
+    let (now, again) = cp.nodes_with_creation().await.unwrap().remove(0);
+    assert_eq!(again, Some(created));
+    assert_eq!(now.revision, update.revision);
+    let registration = now;
 
     // Another lease cannot take the registration while the first lives.
     let other = cp

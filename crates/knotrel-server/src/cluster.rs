@@ -152,6 +152,12 @@ pub(crate) struct ControlPlaneLink {
     pub(crate) etcd_auth: crate::EtcdAuthMode,
     /// The cluster metrics, which the etcd client reports its requests to.
     pub(crate) telemetry: telemetry::ClusterTelemetry,
+    /// Internal mutual TLS (`KNOTREL_CLUSTER_INTERNAL_TLS=mutual`), loaded
+    /// by [`crate::ServerConfig::with_cluster`]; `None` with `off`.
+    pub(crate) internal_tls: Option<Arc<crate::internal::InternalTls>>,
+    /// Whether the internal client connects every peer at 127.0.0.1.
+    #[cfg(test)]
+    pub(crate) internal_loopback: bool,
 }
 
 impl std::fmt::Debug for ControlPlaneLink {
@@ -172,6 +178,8 @@ impl PartialEq for ControlPlaneLink {
             && self.timing == other.timing
             && self.background == other.background
             && self.etcd_auth == other.etcd_auth
+            && self.internal_tls.as_ref().map(Arc::as_ptr)
+                == other.internal_tls.as_ref().map(Arc::as_ptr)
     }
 }
 
@@ -227,6 +235,9 @@ impl ControlPlaneLink {
             background: true,
             etcd_auth: settings.etcd_auth(),
             telemetry,
+            internal_tls: None,
+            #[cfg(test)]
+            internal_loopback: false,
         })
     }
 }
@@ -501,6 +512,9 @@ struct Inner {
     /// What the background tasks report for `GET /ready/cluster`
     /// ([`readiness`]).
     readiness: readiness::Signals,
+    /// The client of other nodes' internal listeners, shared by planned
+    /// moves and backup discovery ([`crate::internal`]).
+    internal: crate::internal::InternalClient,
 }
 
 /// Why [`pin_etcd_cluster`] refused the etcd cluster.
@@ -639,6 +653,7 @@ impl ClusterNode {
         runtime: Runtime<GraphState>,
         persistence: Arc<crate::persistence::Persistence>,
     ) -> Self {
+        let internal = internal_client(&link);
         Self {
             inner: Arc::new(Inner {
                 node: settings.cluster_node_id().clone(),
@@ -663,6 +678,7 @@ impl ClusterNode {
                 owners: Arc::default(),
                 auth: Mutex::default(),
                 readiness: readiness::Signals::default(),
+                internal,
             }),
         }
     }
@@ -679,6 +695,9 @@ impl ClusterNode {
         };
         self.watch_owners(&handle);
         self.probe_auth_every(&handle);
+        if let Some(tls) = self.internal_tls() {
+            crate::internal::InternalTls::reload_every(tls, &handle);
+        }
         let weak = Arc::downgrade(&self.inner);
         let every = self.inner.link.timing.renew_every;
         handle.spawn(async move {
@@ -1006,6 +1025,38 @@ impl ClusterNode {
     /// The cluster metrics of this node.
     pub(crate) fn telemetry(&self) -> &telemetry::ClusterTelemetry {
         &self.inner.link.telemetry
+    }
+
+    /// The client of other nodes' internal listeners ([`crate::internal`]).
+    pub(crate) fn internal_client(&self) -> &crate::internal::InternalClient {
+        &self.inner.internal
+    }
+
+    /// Whether the node registered with `internal_url` runs with this
+    /// node's `KNOTREL_CLUSTER_INTERNAL_TLS` setting, as the scheme of its
+    /// URL says (`https://` with `mutual`): a move between them is allowed
+    /// (ADR 0034 decision 4).
+    pub(crate) fn same_internal_tls(&self, internal_url: &str) -> bool {
+        internal_url.starts_with("https://") == self.internal_client().is_mutual()
+    }
+
+    /// Why a move between this node and the node registered with
+    /// `internal_url` is refused, naming the setting, if their
+    /// `KNOTREL_CLUSTER_INTERNAL_TLS` settings differ.
+    pub(crate) fn mixed_internal_tls(
+        &self,
+        node: &ClusterNodeId,
+        internal_url: &str,
+    ) -> Option<String> {
+        mixed_internal_tls(
+            (self.node_id(), self.internal_client().is_mutual()),
+            (node, internal_url.starts_with("https://")),
+        )
+    }
+
+    /// Internal mutual TLS, with `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`.
+    pub(crate) fn internal_tls(&self) -> Option<&Arc<crate::internal::InternalTls>> {
+        self.inner.link.internal_tls.as_ref()
     }
 
     /// The control plane, for the migration transfer's checks (ADR 0029).
@@ -2335,20 +2386,63 @@ pub(crate) fn cluster_graph(id: &knotrel_runtime::GraphId) -> knotrel_cluster::G
         .expect("created graph identifiers are valid cluster graph identifiers")
 }
 
+/// Why a move between nodes `a` and `b`, each with whether it runs with
+/// internal mutual TLS, is refused: their `KNOTREL_CLUSTER_INTERNAL_TLS`
+/// settings differ (ADR 0034 decision 4).
+pub(crate) fn mixed_internal_tls(
+    a: (&ClusterNodeId, bool),
+    b: (&ClusterNodeId, bool),
+) -> Option<String> {
+    let setting = |mutual: bool| if mutual { "mutual" } else { "off" };
+    (a.1 != b.1).then(|| {
+        format!(
+            "node {} runs with KNOTREL_CLUSTER_INTERNAL_TLS={} and node {} with {}: a move needs \
+             the same setting on both nodes",
+            a.0,
+            setting(a.1),
+            b.0,
+            setting(b.1)
+        )
+    })
+}
+
+/// The node's internal client: plain HTTP, or mutual TLS with the material
+/// of `link`, reading the registrations from its control plane.
+fn internal_client(link: &ControlPlaneLink) -> crate::internal::InternalClient {
+    let client = crate::internal::InternalClient::new(
+        link.internal_tls.clone(),
+        Some(Arc::clone(&link.plane)),
+        link.telemetry.clone(),
+    );
+    #[cfg(test)]
+    let client = if link.internal_loopback {
+        client.with_loopback()
+    } else {
+        client
+    };
+    client
+}
+
 /// The URL other nodes use to reach this node's internal listener: the
 /// configured `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, else the
 /// listener's address, or, when it listens on every interface, the
-/// advertised host with the listener's port, over plain HTTP (the internal
-/// network is trusted by deployment, [ADR 0029]).
+/// advertised host with the listener's port; over plain HTTP (the internal
+/// network is trusted by deployment, [ADR 0029]), or `https://` with
+/// internal mutual TLS ([ADR 0034] decision 1).
 ///
 /// [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
-fn internal_url(settings: &ClusterSettings) -> String {
+/// [ADR 0034]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0034-internal-listener-mutual-tls.md
+pub(crate) fn internal_url(settings: &ClusterSettings) -> String {
     if let Some(url) = settings.internal_advertise_url() {
         return url.to_owned();
     }
+    let scheme = match settings.internal_tls() {
+        crate::InternalTlsMode::Off => "http",
+        crate::InternalTlsMode::Mutual => "https",
+    };
     let listen = settings.internal_listen();
     if !listen.ip().is_unspecified() {
-        return format!("http://{listen}");
+        return format!("{scheme}://{listen}");
     }
     let origin = settings.advertise_url();
     let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
@@ -2359,8 +2453,8 @@ fn internal_url(settings: &ClusterSettings) -> String {
         None => authority.split(':').next().unwrap_or(authority),
     };
     match host.parse::<IpAddr>() {
-        Ok(ip) => format!("http://{}", SocketAddr::new(ip, listen.port())),
-        Err(_) => format!("http://{host}:{}", listen.port()),
+        Ok(ip) => format!("{scheme}://{}", SocketAddr::new(ip, listen.port())),
+        Err(_) => format!("{scheme}://{host}:{}", listen.port()),
     }
 }
 
@@ -2560,16 +2654,26 @@ mod node_tests {
         }
     }
 
+    /// A temporary directory path of its own for each call, named after
+    /// `label`. Tests run in parallel threads of one process, and a data
+    /// directory stays locked while any server that opened it lives, so no
+    /// two servers of a test run may share one.
+    fn unique_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-cluster-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, SeqCst)
+        ));
+        // A previous run of the same process ID may have left it behind.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     impl Build<'_> {
         /// The node, without a lease (its background task, if any, joins).
         fn service(self, plane: &MemoryControlPlane) -> Node {
-            let dir = std::env::temp_dir().join(format!(
-                "knotrel-cluster-{}-{}-{}",
-                self.test,
-                self.name,
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = unique_dir(&format!("{}-{}", self.test, self.name));
             let client = plane.connect_with_auth(&self.auth);
             let script = Arc::new(ScriptedPlane::new(client.clone()));
             let clock = TripClock::new();

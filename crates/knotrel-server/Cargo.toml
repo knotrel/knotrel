@@ -28,6 +28,11 @@ bytes = "1"
 http-body-util = "0.1"
 hyper = { workspace = true, features = ["client"] }
 hyper-util.workspace = true
+# Internal mutual TLS (ADR 0034): the same TLS stack and versions as
+# knotrel-cluster's etcd client, with the ring provider (no CMake or C
+# toolchain in the build).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
