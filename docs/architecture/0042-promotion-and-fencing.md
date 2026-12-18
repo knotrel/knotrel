@@ -17,6 +17,10 @@ On 2026-12-18 the maintainer approved
 decision 4. Decision 6 follows it: readers justify a manually promoted
 record by the operator record alone, and the justification of automatic
 failover under #409 is open, to be decided before #412 ([#428](https://github.com/knotrel/knotrel/issues/428)).
+On the same day the maintainer approved
+[ADR 0047](0047-operator-records-by-epoch.md) ([#435](https://github.com/knotrel/knotrel/pull/435)), which
+keys operator records by graph and epoch. Decision 6 writes the manual
+promotion's record under it.
 
 Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
@@ -173,7 +177,7 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      [ADR 0043](0043-leader-liveness-key-for-fencing.md) proposes a design
      that removes this dependency. It is to be evaluated with #409 and
      #412 before any approval of its implementation.
-6. **Under the #409 layout (ADR 0037, with [ADR 0045](0045-signed-handover-receipts.md)).** ADR 0045
+6. **Under the #409 layout (ADR 0037, with [ADR 0045](0045-signed-handover-receipts.md) and [ADR 0047](0047-operator-records-by-epoch.md)).** ADR 0045
    decision 2 says which record readers believe. A node's record counts
    when its creation, a receipt signed by the previous holder, or an
    operator record justifies it, and the justified record with the highest
@@ -185,12 +189,40 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
        `replicas`, for a promotion that accepts data loss);
      - the previous owner holds no claim.
 
-     Readers, however, justify X's record at epoch e + 1 by the operator
-     record `/knotrel/admin/promotions/<graph>` alone, which names X and e
-     (ADR 0045 decision 2, case 3). The previous owner's record is not part
-     of the lasting justification: its writer can change it later. A
-     compromised old leader that rewrote it after the promotion would
-     otherwise take the graph back, which is the flaw ADR 0045 corrects.
+     Readers, however, justify X's record received at epoch e + 1 by the
+     operator record `/knotrel/admin/operator/<graph>/<e>` alone, of kind
+     `promotion`, which names X and e (ADR 0047 decision 1). The previous
+     owner's record is not part of the lasting justification: its writer
+     can change it later. A compromised old leader that rewrote it after
+     the promotion would otherwise take the graph back, which is the flaw
+     ADR 0045 corrects.
+     - **One record per graph and epoch.** Each promotion has its own key,
+       so a later promotion or adoption never touches the record that
+       justifies an earlier owner. The epoch of the current record never
+       falls (ADR 0047 decision 3).
+     - **Replaced only when the candidate did not complete.** The operator
+       tool writes the record only when no justified record of the graph
+       was received after e + 1, and none received at e + 1 belongs to a
+       node other than X (ADR 0047 decision 2). If X crashed, was
+       partitioned or lost its lease before its transaction, the operator
+       may name another candidate at the same epoch. Once X's record is
+       received at e + 1, the record is never replaced. Naming X again is
+       idempotent.
+     - **The candidate's transaction** (decision 1) also compares the
+       operator record (graph, e). If the operator replaced it meanwhile,
+       the transaction fails; a record that landed anyway is not
+       justified, because the operator record no longer names X.
+     - **One rule for adoptions, promotions and anchors.** The three kinds
+       share the key, the write condition and the reader rule (ADR 0047
+       decision 4). A promotion and an adoption at the same epoch exclude
+       each other, and so do a promotion and an anchor.
+     - **Revocation of a signing key** does not affect a promoted record,
+       since its justification is an operator record, not a receipt. A
+       record justified by a receipt under a revoked key stays justified
+       only through an anchor, which the operator tool writes only for
+       receipts the key's owner confirms from its signed log (ADR 0047
+       decision 6). A graph left without a current holder is reassigned
+       by an explicit adoption, or by a manual promotion of a replica.
    - **Automatic failover (1.10.0, #412): open.** Its justification was
      "the previous owner's record at e lists X in `in_sync`". It has the
      same flaw: a compromised old leader rewrites its record after the
@@ -215,8 +247,9 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
 
    | | Automatic failover (1.10.0) | Manual promotion (1.9.0) |
    | --- | --- | --- |
-   | Who decides that X may take over | open: the decision tracked in [#428](https://github.com/knotrel/knotrel/issues/428) | the operator, at the time: the record `/knotrel/admin/promotions/<graph>`, written with operator etcd credentials |
-   | What justifies X's record for readers | open | the operator record alone (ADR 0045 decision 2, case 3) |
+   | Who decides that X may take over | open: the decision tracked in [#428](https://github.com/knotrel/knotrel/issues/428) | the operator, at the time: the record `/knotrel/admin/operator/<graph>/<e>`, written with operator etcd credentials |
+   | What justifies X's record for readers | open | the operator record (graph, e) alone (ADR 0047 decision 1) |
+   | What an incomplete attempt leaves | open | an operator record that justifies nothing, replaceable by another candidate at the same epoch; the earlier owner stays justified (ADR 0047 decision 2) |
    | What shows the old owner can no longer commit | its claim is gone: released, or expired by etcd's clock | the same |
    | Candidates outside the in-sync set | only with the graph's automatic-loss consent (decision 8); where that consent is recorded is part of the open decision | only if the operator record carries `accept_data_loss` |
    | Who writes the new owner's record | X, under its own name | X, under its own name |
@@ -292,7 +325,9 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    - **Adopting a replicated graph.** The operator may adopt the lost
      leader's disk only while no promotion has happened. ADR 0031's epoch
      check already refuses adoption after a promotion, because the catalog
-     epoch moved.
+     epoch moved. Under the #409 layout the adoption's operator record is
+     the record (graph, e) of kind `adoption` (ADR 0047 decision 1), so it
+     cannot coexist with a promotion's record at the same epoch.
    - **Deleting a graph** whose leader is lost deletes it on its replicas
      too.
 
@@ -392,9 +427,10 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 ## Dependencies
 
 - [ADR 0045](0045-signed-handover-receipts.md), which replaces ADR 0037 decision 4: its rule on which records
-  readers believe, and the operator record that justifies a manual
-  promotion (decision 6). ADR 0037 (#414): the layout, and its operator
-  records under `/knotrel/admin/` (as for adoption).
+  readers believe (decision 6). [ADR 0047](0047-operator-records-by-epoch.md) (#435): the operator
+  records keyed by graph and epoch that justify a manual promotion or an
+  adoption, the rule for replacing them, and revocation anchoring
+  (decisions 6 and 9). ADR 0037 (#414): the layout.
 - ADR 0033 (#414): the identity of the candidate and of the old leader on
   fetches.
 - #409 for the layout in which decision 6 applies.
@@ -415,7 +451,7 @@ consequences are in the history of
   liveness key that would change what the lease decides.
 - **Q6. Manual promotion under #409: (a).** An operator record, as #414
   Q11 decided. Under ADR 0045 it is also the record's lasting
-  justification (decision 6).
+  justification, keyed by graph and epoch under ADR 0047 (decision 6).
 - **Q7. Lease keep-alives: moved.** The maintainer prefers to design
   option B with #409 and #412. It is
   [ADR 0043](0043-leader-liveness-key-for-fencing.md), approved as a design

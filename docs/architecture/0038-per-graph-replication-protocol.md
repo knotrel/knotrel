@@ -8,7 +8,9 @@ decision with the formal invariants below. Issue:
 [#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0). Nothing in
 this ADR is implemented. On 2026-12-18 it was aligned with
 [ADR 0045](0045-signed-handover-receipts.md), which replaces ADR 0037
-decision 4 (decision 9, INV-3).
+decision 4 (decision 9, INV-3), and with
+[ADR 0047](0047-operator-records-by-epoch.md) ([#435](https://github.com/knotrel/knotrel/pull/435)), which
+keys operator records by graph and epoch (decision 9).
 
 Roadmap set by the maintainer:
 
@@ -322,7 +324,7 @@ Facts this ADR builds on:
        removal from every replica set. Until the members restart, an open
        watch keeps showing it control-plane changes. That is a read-only
        exposure, which does not affect fencing.
-9. **etcd keys (depends on ADRs 0035, 0037 and 0045, #409).**
+9. **etcd keys (depends on ADRs 0035, 0037, 0045 and 0047, #409).**
    - **1.5 layout** (in use until #409 lands). The record is
      `/knotrel/replicas/<graph>`, written only by the leader, inside the
      `knotrel-write` grant of ADR 0035. Replicas write no key
@@ -345,10 +347,22 @@ Facts this ADR builds on:
      - `/knotrel/admin/keys/<node>/<kid>`: the operator's registry of node
        signing keys, which every reader uses to verify receipts (ADR 0045
        decision 3);
-     - `/knotrel/admin/promotions/<graph>`: the operator record that
-       justifies a manual promotion;
-     - `/knotrel/admin/anchors/<graph>`: the operator record that keeps a
-       holder justified when a key is revoked (ADR 0045 decision 3);
+     - `/knotrel/admin/operator/<graph>/<epoch>`: the operator records
+       of [ADR 0047](0047-operator-records-by-epoch.md), one per graph and epoch. Each names a node x and
+       an epoch e, and justifies x's record received at e + 1. One rule
+       covers its three kinds:
+       - `promotion`: a manual promotion (ADR 0042 decision 6);
+       - `adoption`: an adoption (ADR 0031);
+       - `anchor`: a holder kept justified when a signing key is revoked.
+         Revocation anchors only receipts that the key's owner confirms
+         from its signed log (ADR 0047 decision 6).
+
+       The operator tool replaces a record only when its candidate did not
+       complete: no justified record of the graph was received after
+       e + 1, and none received at e + 1 belongs to another node (ADR 0047
+       decision 2). An incomplete promotion or adoption therefore never
+       removes the justification of an earlier owner, and the epoch of the
+       current record never falls;
      - `/knotrel/admin/layout`: the layout identifier that every receipt
        names (ADR 0045 decision 4).
 
@@ -720,6 +734,9 @@ The latency, lag, failover and memory cells are in ADRs 0039, 0041 and
   decision 4), the receipt field and the operator key registry of
   decision 9, and the justification of a promotion in ADR 0042
   decision 6.
+- **[ADR 0047](0047-operator-records-by-epoch.md) (#435):** the operator records of decision 9, keyed by
+  graph and epoch, which replace ADR 0045 decision 2.3, and the revocation
+  anchoring they use.
 
 ## Decided questions
 

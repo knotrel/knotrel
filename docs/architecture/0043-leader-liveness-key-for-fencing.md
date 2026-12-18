@@ -1,8 +1,10 @@
 # ADR 0043: a leader-written liveness key for fencing (design to evaluate)
 
-Status: **Approved as a design to evaluate in the #409 model** on
-2026-12-17 (knotrel/knotrel#415). The maintainer chose option A for Q1 to
-Q3. Its implementation depends on the outcome of that evaluation: proof
+Status: **Approved only as a design to evaluate in the #409 model; not
+committed to implementation.** Approved on 2026-12-17
+(knotrel/knotrel#415) and reconfirmed on 2026-12-18, with decision 6 added
+from the #409 model. The maintainer chose option A for Q1 to Q3. Its
+implementation depends on the outcome of that evaluation: proof
 obligations PO1 to PO11 discharged in the deterministic control plane, and
 the costs measured. Implementing it needs a further maintainer decision.
 Until then, option A of
@@ -76,6 +78,30 @@ can write under `/knotrel/n/<n>/`.
    its lease ends, or by a root revoke, with no effect meanwhile.
 5. **Scope.** Automatic and manual promotion of replicated graphs.
    Adoption (ADR 0031) does not use the second path (Q2).
+6. **Resuming after a lapse.** Once D_alive has passed, a leader may
+   resume serving a graph only after a linearizable read from etcd
+   confirms both:
+   - it is still the owner: the current record names it, at catalog
+     epoch E;
+   - it holds a valid claim for the graph at E.
+
+   The read is sent after the answer of the liveness write that gives the
+   new D_alive, or is part of the same transaction.
+   - **Why.** While D_alive was passed, a candidate may have promoted
+     itself through the second path, at epoch E + 1. A leader whose
+     liveness writes succeed again, for example when a partition heals,
+     would otherwise extend D_alive and serve at its old epoch next to
+     the new leader: two leaders, against PO1. The node lease does not
+     prevent it, since the second path does not wait for the old claim
+     to go.
+   - **Why the order.** If the promotion committed before the new
+     liveness write, the read follows it and sees the new owner. If it
+     comes after, the candidate observed that write or a later one, so it
+     waits T_live × (1 + ρ) from then, and PO1 applies to the new D_alive
+     as written.
+   - If the read shows another owner, a higher epoch or no valid claim,
+     the node stops serving the graph and follows the current owner, as a
+     fenced leader does in ADR 0042 decision 7.
 
 ## Proof obligations
 
@@ -95,6 +121,13 @@ cover the design; PO8 to PO11 state the clock assumptions it rests on.
   - X waits until local elapsed time ≥ T_live × (1 + ρ), which is at least
     T_live of real time.
   - So T_p commits after D_alive has ended, and ℓ no longer serves.
+  - **After a lapse,** ℓ serves again only once the read of decision 6
+    confirms it is the owner with a valid claim at E. A later liveness
+    write that succeeds does not by itself let it serve again: without
+    that read, a promotion made during the lapse would leave two
+    leaders. The checker includes a leader whose liveness lapses, a
+    promotion through the second path, and then a liveness write of the
+    old leader that succeeds.
 - **PO2. Unconfirmed writes only delay.** A write by ℓ whose answer was
   lost, but which etcd applied, changes `mod_revision`. T_p then fails.
   Such writes can delay a promotion, never allow an unsafe one.
