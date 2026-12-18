@@ -2560,16 +2560,26 @@ mod node_tests {
         }
     }
 
+    /// A temporary directory path of its own for each call, named after
+    /// `label`. Tests run in parallel threads of one process, and a data
+    /// directory stays locked while any server that opened it lives, so no
+    /// two servers of a test run may share one.
+    fn unique_dir(label: &str) -> std::path::PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-cluster-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, SeqCst)
+        ));
+        // A previous run of the same process ID may have left it behind.
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
     impl Build<'_> {
         /// The node, without a lease (its background task, if any, joins).
         fn service(self, plane: &MemoryControlPlane) -> Node {
-            let dir = std::env::temp_dir().join(format!(
-                "knotrel-cluster-{}-{}-{}",
-                self.test,
-                self.name,
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
+            let dir = unique_dir(&format!("{}-{}", self.test, self.name));
             let client = plane.connect_with_auth(&self.auth);
             let script = Arc::new(ScriptedPlane::new(client.clone()));
             let clock = TripClock::new();
