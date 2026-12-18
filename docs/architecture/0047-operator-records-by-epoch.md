@@ -10,6 +10,14 @@ assignment. Final approval waits for the review of the points listed in the
 [review note](../design/adr-0047-operator-records/README.md). Nothing is
 implemented.
 
+On 2026-12-18 the maintainer approved the ADR, subject to one check by the
+#409 gate: after a revocation without the signed log, no earlier owner returns
+to service. The check found that an adoption could reuse the epoch of a holder
+that still served. On 2026-12-18 the maintainer approved the fix, now in
+decisions 2 and 6: the operator confirms or stops each holder before
+revoking, and every operator assignment takes an epoch above every stored
+record of the graph.
+
 It supersedes:
 - [ADR 0045](0045-signed-handover-receipts.md) decision 2.3 (operator
   records);
@@ -104,6 +112,12 @@ The gate also found two errors in ADR 0045 decision 3:
      - It writes its record, at received epoch e + 1, in one transaction.
        That transaction compares every record of g it read and the operator
        record (g, e).
+     - Its record's epoch, the one it serves and fences at, is above e and
+       above the epoch of every stored record of g, justified or not. This
+       is the take-over rule of ADR 0045 decision 5, now applied to
+       adoptions and promotions too. A record that lost its justification
+       still shows the epoch its node served at, so no new holder reuses
+       that epoch (decision 6).
      - If the operator replaced the record, the candidate's transaction
        fails. If it landed anyway, the reader would not justify it, because
        the record no longer names the candidate.
@@ -114,6 +128,11 @@ The gate also found two errors in ADR 0045 decision 3:
      justified until its own node rewrites it, or until the cleanup of
      decision 5. So the highest justified received epoch never falls.
    - An incomplete assignment adds no justified record and removes none.
+   - **One exception: revocation without the signed log.** In the stop
+     branch of decision 6, the holder's record loses its justification,
+     and readers show a lower epoch until the adoption. No node serves g
+     meanwhile, and the adoption serves above every epoch served before.
+     So the epochs nodes serve at only grow.
    - The review note gives the argument and the failure cases.
 4. **One rule for adoptions, promotions and anchors.**
    - The three kinds share one key per (g, e), one write condition and one
@@ -153,10 +172,23 @@ The gate also found two errors in ADR 0045 decision 3:
    - **A forged receipt** is never anchored, so it stops verifying at
      revocation. A graph taken or contested with a leaked key returns to
      its honest holder, which keeps its justification.
-   - **When y cannot confirm** (y is lost, or its log is lost), nothing is
-     anchored. The graphs those receipts justified lose their current
-     holder at revocation. The operator reassigns each one by an explicit
-     adoption, after checking its holder outside the protocol.
+   - **When y cannot confirm a receipt** (y is lost, or its log is lost or
+     incomplete), the operator tool resolves each graph whose current
+     record that receipt justifies, before marking k `revoked`. It does one
+     of two things:
+     - **Confirm.** The operator checks the holder outside the protocol, and
+       the tool writes an anchor for its record. The holder keeps the graph.
+     - **Stop.** The tool revokes the holder's lease and write role, and
+       waits until the holder's deadline has passed, so the holder no longer
+       serves. At revocation the graph has no serving holder. Readers show
+       an earlier record, at a lower epoch, until the operator reassigns
+       the graph by an explicit adoption. That adoption serves at an epoch
+       above every epoch of g that any node served at (decision 2).
+
+     Without this step, a holder whose receipt nobody confirms keeps serving
+     with no claim and no deadline, while readers show an earlier record.
+     An adoption at the catalog epoch could then reuse that holder's epoch.
+     The #409 gate found this, and its regression test covers both rules.
 7. **When revocation is needed** (replaces the last point of ADR 0045
    decision 3).
    - **What a leaked key allows.** A compromised node N that learns honest
@@ -212,8 +244,14 @@ The gate also found two errors in ADR 0045 decision 3:
 - **Leaked key: anchor every current receipt under the key** (ADR 0045 as
   written). It anchors the theft. Rejected.
 - **Leaked key: never anchor; reassign every affected graph by adoption.**
-  Sound, but each honest handover under the key then needs operator work.
-  Kept only as the fallback of decision 6, when the owner cannot confirm.
+  Sound only if each holder is stopped first, and each honest handover
+  under the key then needs operator work. Kept only as the stop branch of
+  decision 6, when the owner cannot confirm.
+- **Revocation without the signed log: adopt each affected graph at the
+  catalog epoch, without stopping its holder** (the first text of
+  decision 6). The holder keeps serving with no claim and no deadline, and
+  the adoption can reuse its epoch, so two nodes serve at one epoch.
+  Rejected after the #409 gate found it.
 - **Rotation: accept `retired` keys at the destination's claim.** It would
   remove the stall. But a key retired because it was suspected of exposure
   could still start new handovers, and retirement is how an operator stops
@@ -235,7 +273,9 @@ The gate also found two errors in ADR 0045 decision 3:
 - **Operations.**
   - Each node keeps a signed log, which must be backed up with its key.
   - Rotation may need a re-sign before retirement.
-  - Revocation needs the key's owner, or explicit adoptions.
+  - Revocation needs the key's owner. For each receipt the owner cannot
+    confirm, the operator must confirm the holder, or stop it and adopt
+    the graph.
 
   `docs/cluster-deployment.md` gets the commands when this is implemented.
 - **ADRs 0038 to 0044 (#415, unmerged).** Manual promotion (ADR 0042)

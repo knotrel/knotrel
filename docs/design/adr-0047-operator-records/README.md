@@ -68,6 +68,10 @@ it, or the graph is cleaned up.**
 - **Receipt.** A receipt verifies until its key is revoked. Before
   revocation, the tool anchors each graph's current record in the view
   after revocation, if a receipt under the key justifies it (decision 6).
+  For a receipt the key's owner cannot confirm, the operator either confirms
+  the holder and anchors it, or stops the holder. Only a stopped holder's
+  record loses its justification: the exception of decision 3, covered in
+  section 7.
   The owner confirms its own receipts, so that record is the honest
   holder's. The anchor at (g, received − 1) naming that holder satisfies
   the write condition, judged in the same view:
@@ -153,7 +157,7 @@ without that compare, the reader would not justify it.
 | A node acts while the operator assigns | Each side compares the other's keys. Example: the lost owner returns and renews, or a destination takes over. One fails and reads again. The scripted interleaving test shows that without these compares the graph becomes contested while another node serves. |
 | The candidate's answer is lost | It reads its own record and the current record, and serves only if the reader names it with its claim at E. |
 | Partial recovery | The candidate restarts with its record written but no claim: it claims at E + 1. Or with neither: the operator retries. A lost owner that returns finds a higher current epoch and does not serve. |
-| Revocation while the key's owner is unreachable | Nothing is anchored for that key. The affected graphs are reassigned by explicit adoption (decision 6). |
+| Revocation while the key's owner is unreachable, or its log is lost or incomplete | For each receipt the owner cannot confirm, the operator confirms the holder and anchors it, or stops it (lease and write role) and waits past its deadline. Only then is the key revoked. A stopped holder's graph has no serving holder until an explicit adoption, which serves above every stored record's epoch (decisions 2 and 6). |
 | Retirement while a handover under the key is untaken | Refused until the source re-signs (decision 8). |
 
 ## 5. One rule for all three kinds
@@ -238,6 +242,31 @@ cleanup transaction. W2 implements and tests it against these conditions.
     revocation, and the honest holder's record stays justified and current.
   - **Before revocation** the theft is a residual of the leak (decision 7).
     The gate records it, and requires that it does not survive revocation.
+  - **When the key's owner cannot confirm** (its node or its signed log is
+    lost, or the log is incomplete). The maintainer asked the gate to check
+    that no earlier owner then returns to service on its own.
+    - **That holds.** The record that becomes current is the source's
+      handing record. It serves nobody. The destination cannot take the
+      graph over again, because the receipt's key is `revoked`, and older
+      records stay below the handing record.
+    - **What the first text of decision 6 missed.** A destination whose
+      receipt nobody confirmed was not told to stop. It kept serving with
+      no claim and no deadline, while readers showed the handing record at
+      a lower epoch. The explicit adoption took the catalog epoch, and so
+      could reuse the destination's epoch: two nodes serving at one epoch
+      (P1), and a falling epoch (P2).
+    - **The fix** (decisions 2 and 6, approved on 2026-12-18). The operator
+      confirms and anchors each such holder, or stops it and waits past its
+      deadline, before revoking. Every operator assignment serves above
+      every stored record's epoch. A stopped holder's graph has no serving
+      holder until its adoption. Readers show a lower epoch meanwhile, the
+      exception of decision 3.
+    - **Each part is needed.** Without the stop, the holder still serves
+      when its record loses its justification. Without the epoch rule, the
+      adoption reuses the stopped holder's epoch, and a holder that was
+      stopped late, or a delayed write fenced by epoch, cannot be told
+      apart from the adopter. The W1 gate document (section 9.6) reports
+      the sweeps of both parts together and of each part alone.
 - **Rotation** (decision 8).
   - **Under ADR 0045**, a key retired while a handover it signed was
     untaken left that handover stalled for good: a P5 failure.
@@ -254,3 +283,5 @@ one):
 | `tests::every_defect_is_caught`: defect `OperatorRecordsPerGraph`, adoption and promotion classes | Caught | — (the class sweeps pass) |
 | `tests::a_leaked_key_theft_survives_adr_0045_revocation_but_not_adr_0047` | Theft survives revocation | No theft survives |
 | `tests::every_defect_is_caught`: defect `RetireInFlight` (retire mid-handover, never re-sign) | P5: handover never taken | — (the class sweeps pass) |
+| `operator_record_overwrite::revocation_without_log::the_replaced_rule_lets_an_adoption_reuse_the_destinations_epoch` / `after_a_lost_log_the_adoption_takes_an_epoch_above_the_destinations` | The adoption serves at the epoch the destination served at (first text of decision 6) | The destination is stopped first, and the adoption serves above its epoch |
+| `operator_record_overwrite::revocation_without_log::a_holder_the_operator_confirms_is_anchored_and_keeps_serving` | — | The confirmed holder keeps its claim and epoch |
