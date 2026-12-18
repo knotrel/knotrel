@@ -40,7 +40,7 @@ Related: [ADR 0019](0019-durable-writes.md) (log and checkpoints),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (epochs and fencing),
 [ADR 0028](0028-planned-migration-and-bounded-cutover.md) (migration copy),
 [ADR 0029](0029-migration-transport-trust-boundary.md) (internal listener),
-and ADRs 0033 to 0037, proposed in
+and ADRs 0033 to 0037, merged in
 [#414](https://github.com/knotrel/knotrel/pull/414) (node identity,
 internal mTLS, etcd users, client TLS, per-node write isolation).
 

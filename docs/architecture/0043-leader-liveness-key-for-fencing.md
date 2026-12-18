@@ -14,7 +14,7 @@ Until then, option A of
 Related: [ADR 0026](0026-ownership-epochs-and-fencing.md) (claims and
 local deadlines), [ADR 0038](0038-per-graph-replication-protocol.md)
 (invariants), [ADR 0042](0042-promotion-and-fencing.md) (promotion), and
-the identity ADRs proposed in
+the identity ADRs merged in
 [#414](https://github.com/knotrel/knotrel/pull/414): ADR 0033 decisions 6
 and 7 (revocation; the keep-alive residual), ADR 0035 (per-node etcd users), ADR 0037
 (per-node write isolation, #409), and [ADR 0045](0045-signed-handover-receipts.md) (which records readers

@@ -32,7 +32,7 @@ Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 claims, deadlines), [ADR 0027](0027-owner-routing-and-no-effect-answers.md)
 (answers), [ADR 0028](0028-planned-migration-and-bounded-cutover.md)
 (migration), [ADR 0031](0031-owner-loss-and-catalog-cleanup.md) (owner
-loss, adoption), and ADRs 0033 to 0037, proposed in
+loss, adoption), and ADRs 0033 to 0037, merged in
 [#414](https://github.com/knotrel/knotrel/pull/414).
 
 ## Context
