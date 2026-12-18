@@ -1,5 +1,6 @@
 //! Metrics of cluster mode (#405): etcd requests, claims, lease renewals
-//! and lease losses, audit events, and etcd authentication.
+//! and lease losses, audit events, etcd authentication, and internal mutual
+//! TLS (refusals and reloads, ADR 0034).
 //!
 //! One [`ClusterTelemetry`] lives in each [`super::ControlPlaneLink`], so
 //! it exists before the etcd client sends its first request; the router's
@@ -175,6 +176,30 @@ pub(crate) struct ClusterTelemetry {
     audit_events: Family<Labels2, Counter>,
     authentications: Family<Labels2, Counter>,
     auth_probes: Family<Labels1, Counter>,
+    internal_tls_refusals: Family<Labels2, Counter>,
+    internal_tls_reloads: Family<Labels1, Counter>,
+}
+
+/// Which end of an internal connection refused the other: the `side`
+/// label of `knotrel_cluster_internal_tls_refusals_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TlsSide {
+    /// This node's internal listener refused a client.
+    Listener,
+    /// This node's internal client refused a listener, or refused to use
+    /// its URL.
+    Client,
+}
+
+impl TlsSide {
+    const ALL: [Self; 2] = [Self::Listener, Self::Client];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Listener => "listener",
+            Self::Client => "client",
+        }
+    }
 }
 
 impl ClusterTelemetry {
@@ -189,7 +214,21 @@ impl ClusterTelemetry {
             audit_events: Family::default(),
             authentications: Family::default(),
             auth_probes: Family::default(),
+            internal_tls_refusals: Family::default(),
+            internal_tls_reloads: Family::default(),
         };
+        for side in TlsSide::ALL {
+            for reason in crate::internal::Refusal::ALL {
+                let _ = telemetry
+                    .internal_tls_refusals
+                    .get_or_create(&[("side", side.label()), ("reason", reason.label())]);
+            }
+        }
+        for result in ["success", "failure"] {
+            let _ = telemetry
+                .internal_tls_reloads
+                .get_or_create(&[("result", result)]);
+        }
         for event in audit::Kind::ALL {
             for outcome in audit::Outcome::ALL {
                 let _ = telemetry
@@ -275,7 +314,63 @@ impl ClusterTelemetry {
             "etcd authentication probes this node ran, by result: enabled, migrating, rolled_back, disabled (unexpected: the node fences), refused (bad user name or password), no_answer; only with etcd authentication",
             self.auth_probes.clone(),
         );
+        registry.register(
+            "knotrel_cluster_internal_tls_refusals",
+            "Internal connections or requests refused by internal mutual TLS, by side (listener: this node refused a client; client: this node refused a listener or its URL) and reason (no_certificate, invalid_certificate, not_registered, wrong_host, wildcard, other_node, contested_host, handshake, mixed_settings); only with KNOTREL_CLUSTER_INTERNAL_TLS=mutual, except mixed_settings",
+            self.internal_tls_refusals.clone(),
+        );
+        registry.register(
+            "knotrel_cluster_internal_tls_reloads",
+            "Reloads of the internal TLS files that found them changed, by result: success (the new material applies to new connections) or failure (the previous material stays); only with KNOTREL_CLUSTER_INTERNAL_TLS=mutual",
+            self.internal_tls_reloads.clone(),
+        );
         registry.register_collector(Box::new(LeaseCollector { node }));
+    }
+
+    /// The audit events counted for `event` with `outcome`.
+    #[cfg(test)]
+    pub(crate) fn audit_events(&self, event: audit::Kind, outcome: audit::Outcome) -> u64 {
+        self.audit_events
+            .get_or_create(&[("event", event.as_str()), ("outcome", outcome.as_str())])
+            .get()
+    }
+
+    /// Counts one internal TLS refusal by `side` for `reason`.
+    pub(crate) fn internal_tls_refusal(&self, side: TlsSide, reason: crate::internal::Refusal) {
+        self.internal_tls_refusals
+            .get_or_create(&[("side", side.label()), ("reason", reason.label())])
+            .inc();
+    }
+
+    /// Counts one reload of changed internal TLS files.
+    pub(crate) fn internal_tls_reload(&self, applied: bool) {
+        let result = if applied { "success" } else { "failure" };
+        self.internal_tls_reloads
+            .get_or_create(&[("result", result)])
+            .inc();
+    }
+
+    /// The reloads counted: (applied, failed).
+    #[cfg(test)]
+    pub(crate) fn internal_tls_reloads(&self) -> (u64, u64) {
+        let count = |result| {
+            self.internal_tls_reloads
+                .get_or_create(&[("result", result)])
+                .get()
+        };
+        (count("success"), count("failure"))
+    }
+
+    /// The refusals counted by `side` for `reason`.
+    #[cfg(test)]
+    pub(crate) fn internal_tls_refusals(
+        &self,
+        side: TlsSide,
+        reason: crate::internal::Refusal,
+    ) -> u64 {
+        self.internal_tls_refusals
+            .get_or_create(&[("side", side.label()), ("reason", reason.label())])
+            .get()
     }
 
     /// Records a claim of `elapsed` that ended with `outcome`.

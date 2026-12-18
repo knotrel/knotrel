@@ -14,19 +14,35 @@ info:
     ([ADR 0046](architecture/0046-backup-discovery-over-the-internal-listener.md)), which
     answers only with internal mutual TLS and is refused until then. The listener serves only
     the routes below, never a client route. Other nodes reach it at
-    `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`, over plain HTTP.
+    `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL`: over plain HTTP with
+    `KNOTREL_CLUSTER_INTERNAL_TLS=off` (the default), over HTTPS with `mutual`.
 
-    **Deployment conditions.** The listener does not authenticate its peers. A supported
+    **Internal mutual TLS (new in 1.8).** With `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`
+    ([ADR 0034](architecture/0034-internal-listener-mutual-tls.md)), the listener accepts only
+    TLS 1.3 connections (ALPN `http/1.1`) whose client certificate is signed by the internal CA;
+    a connection without one fails its handshake, and a plain-HTTP connection is never served.
+    On every request it checks that the certificate identifies the node the request comes from
+    ([ADR 0033](architecture/0033-node-identity-and-certificate-binding.md)): valid for the
+    host of that node's live registered internal URL, with no wildcard name, and valid for no
+    other live registration's host. For a transfer, that node is the destination the request
+    names. A certificate that does not identify it answers 403 `transfer_refused`. The
+    connecting node checks the listener's certificate the same way, and never falls back to
+    plain HTTP.
+
+    **Deployment conditions.** With `off`, the listener does not authenticate its peers. A supported
     deployment guarantees that only cluster nodes can reach it, that each end of a connection
     is an authorized cluster node, and that traffic between nodes is encrypted and protected
     against modification (for example a service mesh's mutual TLS, or an encrypted overlay such
-    as WireGuard or IPsec). See [http-api.md](http-api.md#internal-listener-cluster-mode-experimental).
+    as WireGuard or IPsec). With `mutual`, Knotrel authenticates and encrypts the connection
+    itself; reachability stays a deployment condition. See
+    [http-api.md](http-api.md#internal-listener-cluster-mode-experimental).
 
     **Checks.** Every transfer request names the move's epoch, its destination and its transfer token in
     the `X-Knotrel-Transfer-*` headers. Opening a transfer checks them with the cluster catalog
     before anything about the graph is read: the catalog must record an open move of that graph,
     at that epoch, to that destination, with that token. Every later request must repeat the
-    values of the open transfer exactly. Checksums in the checkpoint and log formats detect
+    values of the open transfer exactly. With internal mutual TLS, the client certificate must
+    also identify the destination the headers name. Checksums in the checkpoint and log formats detect
     corruption in transit; they do not detect tampering, which the channel prevents.
 
     **Two kinds of move.** A durable graph moves as its newest checkpoint and the later log
@@ -40,7 +56,9 @@ info:
     body.
 servers:
   - url: http://10.0.0.1:7000
-    description: An internal listener, as other nodes reach it
+    description: An internal listener with KNOTREL_CLUSTER_INTERNAL_TLS=off
+  - url: https://n1.knotrel.internal:7000
+    description: An internal listener with KNOTREL_CLUSTER_INTERNAL_TLS=mutual
 paths:
   /internal/v1/transfers/{graph_id}:
     post:
@@ -289,12 +307,14 @@ paths:
   /internal/v1/backups:
     get:
       operationId: listNodeBackups
-      summary: This node's backups of one tenant (new in 1.8, refused until internal mutual TLS)
+      summary: This node's backups of one tenant (new in 1.8, only with internal mutual TLS)
       description: |
-        **Refused in this release.** ADR 0046 allows this route only with internal mutual TLS,
-        which is not implemented yet: every request answers 409 `cluster_discovery_disabled`
-        before its query or the backup directory is read. The rest describes the route once it
-        is enabled.
+        **Only with internal mutual TLS.** ADR 0046 allows this route only with
+        `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`. With `off`, every request answers 409
+        `cluster_discovery_disabled` before its query or the backup directory is read. With
+        `mutual`, the request names the asking node in `X-Knotrel-Node`, and the client
+        certificate must identify that node (ADR 0033 decision 3) before the query or the
+        directory is read; otherwise the answer is 403 `listing_refused`.
 
         The complete backups of one tenant in this node's `KNOTREL_BACKUP_DIR`, newest first,
         read from their manifests: metadata only, never a backup file. A node sends it to every
@@ -302,6 +322,7 @@ paths:
         authorized the client's principal on the tenant. It carries no transfer header. One
         manifest read per backup set in the directory.
       parameters:
+        - $ref: '#/components/parameters/AskingNode'
         - name: tenant
           in: query
           required: false
@@ -339,22 +360,46 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '403':
+          description: |
+            `listing_refused`: with internal mutual TLS, the request names no valid node in
+            `X-Knotrel-Node`, or the client certificate does not identify that node (another
+            node's certificate, one for several nodes, a wildcard, or a node that is no longer
+            registered). Nothing was read.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '409':
           description: >-
-            `cluster_discovery_disabled`: internal mutual TLS is not active on this node (always
-            in this release). `backups_disabled`: this node has no `KNOTREL_BACKUP_DIR`.
+            `cluster_discovery_disabled`: internal mutual TLS is not active on this node
+            (`KNOTREL_CLUSTER_INTERNAL_TLS=off`). `backups_disabled`: this node has no
+            `KNOTREL_BACKUP_DIR`.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
         '503':
-          description: '`listing_failed`: the backup directory cannot be listed.'
+          description: >-
+            `listing_failed`: the backup directory cannot be listed, or, with internal mutual
+            TLS, the node registrations cannot be read to check the request.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
 components:
   parameters:
+    AskingNode:
+      name: X-Knotrel-Node
+      in: header
+      required: false
+      description: |
+        The identifier of the node that asks for a backup listing. Required with internal
+        mutual TLS, where the client certificate must identify this node.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
     GraphId:
       name: graph_id
       in: path
@@ -398,7 +443,10 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
     TransferRefused:
-      description: No open move matches the request (`transfer_refused`). Nothing was read.
+      description: |
+        No open move matches the request, or, with internal mutual TLS, the client certificate
+        does not identify the destination the request names (`transfer_refused`). Nothing was
+        read.
       content:
         application/json:
           schema:
@@ -528,3 +576,4 @@ components:
         - cluster_discovery_disabled
         - backups_disabled
         - listing_failed
+        - listing_refused

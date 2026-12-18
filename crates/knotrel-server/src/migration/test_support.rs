@@ -109,6 +109,60 @@ pub(crate) struct Build {
     /// The client URL the node advertises, in place of
     /// `https://<name>.example:8080`.
     pub(crate) advertise: Option<String>,
+    /// Internal mutual TLS with the fixture certificate `cert` (see
+    /// [`crate::internal::tls::test_certs`]) under the CA `ca`, the node's
+    /// internal URL at `https://<host>:<port>`, etcd authentication on, and
+    /// its client connecting every peer at 127.0.0.1.
+    pub(crate) mutual: Option<Mutual>,
+}
+
+/// How a test node runs internal mutual TLS ([`Build::mutual`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Mutual {
+    /// The CA bundle, certificate and key files.
+    pub(crate) files: crate::internal::tls::TlsFiles,
+    /// The host of the node's internal URL.
+    pub(crate) host: &'static str,
+}
+
+impl Mutual {
+    /// `n<i>`'s own fixture certificate, for host `n<i>.knotrel.test`.
+    pub(crate) fn node(name: &'static str) -> Self {
+        let host = match name {
+            "n1" => "n1.knotrel.test",
+            "n2" => "n2.knotrel.test",
+            "n3" => "n3.knotrel.test",
+            other => panic!("no fixture certificate for {other}"),
+        };
+        Self {
+            files: crate::internal::tls::test_certs::files("ca", name),
+            host,
+        }
+    }
+
+    /// Applies these settings to `settings` for a listener on `port`.
+    pub(crate) fn apply(&self, settings: ClusterSettings, port: u16) -> ClusterSettings {
+        let files = self.files.clone();
+        settings
+            .with_etcd_auth(crate::EtcdAuthMode::Password, Some(password_file()))
+            .unwrap()
+            .with_internal_mutual_tls(files.ca, files.cert, files.key)
+            .unwrap()
+            .with_internal_advertise_url(&format!("https://{}:{port}", self.host))
+            .unwrap()
+            .with_internal_loopback_for_test()
+    }
+}
+
+/// A password file for test nodes with etcd authentication (the in-memory
+/// control plane does not check it).
+pub(crate) fn password_file() -> PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("knotrel-test-etcd-password-{}", std::process::id()));
+    if !path.exists() {
+        std::fs::write(&path, "secret\n").unwrap();
+    }
+    path
 }
 
 /// The safety-net check interval of a test node's exports by default: an
@@ -197,6 +251,19 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
     );
     let check_every = build.check_every.unwrap_or(NO_EXPORT_CHECK);
     let renews = build.keep_lease;
+    if let Some(mutual) = build.mutual.take() {
+        let port = socket
+            .as_ref()
+            .map_or(1, |socket| socket.local_addr().unwrap().port());
+        let then = build.settings.take();
+        build.settings = Some(Box::new(move |settings| {
+            let settings = mutual.apply(settings, port);
+            match then {
+                Some(configure) => configure(settings),
+                None => settings,
+            }
+        }));
+    }
     let (config, client) = config_with(plane, name, &listen, &dir, build);
     let lifecycle = Lifecycle::ready();
     let service = Service::with_config(
@@ -224,7 +291,14 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
         socket.set_nonblocking(true).unwrap();
         let listener = tokio::net::TcpListener::from_std(socket).unwrap();
         let routes = internal.clone();
-        tokio::spawn(async move { axum::serve(listener, routes).await });
+        match service.cluster().unwrap().internal_tls().cloned() {
+            Some(tls) => {
+                tokio::spawn(crate::internal::server::serve(listener, routes, tls));
+            }
+            None => {
+                tokio::spawn(async move { axum::serve(listener, routes).await });
+            }
+        }
     }
     Node {
         service,
@@ -235,6 +309,18 @@ pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build
         exports,
         _dir: dir,
     }
+}
+
+/// `GET path` on `app`: the status and JSON body.
+pub(crate) async fn get_json(app: &Router, path: &str) -> (StatusCode, Value) {
+    let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
 }
 
 pub(crate) async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Value) {

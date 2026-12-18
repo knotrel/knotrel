@@ -22,6 +22,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// The result of a [`ControlPlane`] operation.
 pub type ControlPlaneResult<T> = Result<T, ControlPlaneError>;
 
+/// A node registration with the revision that created it, as
+/// [`ControlPlane::nodes_with_creation`] answers it: `None` when the control
+/// plane does not know the revision. New in 1.8.
+pub type CreatedRegistration = (Versioned<NodeRegistration>, Option<Revision>);
+
 /// The cluster's single authority
 /// ([ADR 0025](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0025-etcd-control-plane.md)):
 /// the graph catalog, node registrations bound to node leases, ownership
@@ -125,6 +130,29 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
 
     /// Every registration, in node identifier order.
     fn nodes(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<Versioned<NodeRegistration>>>>;
+
+    /// Every registration, in node identifier order, each with the revision
+    /// that created it: the registration's first write since its key last
+    /// disappeared (an expired or revoked lease), which later updates
+    /// under the same or a new lease keep. A smaller revision is an older
+    /// registration. New in 1.8, for the rule of
+    /// [ADR 0033](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0033-node-identity-and-certificate-binding.md)
+    /// decision 3 that the older of two registrations naming one host
+    /// keeps it.
+    ///
+    /// The default implementation answers [`Self::nodes`] with no creation
+    /// revision (`None`), for a control plane that does not know it; a
+    /// caller then cannot order the registrations and must not guess.
+    fn nodes_with_creation(&self) -> BoxFuture<'_, ControlPlaneResult<Vec<CreatedRegistration>>> {
+        Box::pin(async move {
+            Ok(self
+                .nodes()
+                .await?
+                .into_iter()
+                .map(|registration| (registration, None))
+                .collect())
+        })
+    }
 
     // ----- Catalog -------------------------------------------------------
 

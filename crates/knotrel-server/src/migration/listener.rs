@@ -30,18 +30,31 @@
 //! The routes, headers and refusals are specified in
 //! `docs/openapi-internal.yaml`, apart from the client API.
 //!
-//! The listener does not authenticate its peers: only cluster nodes may
-//! reach it, over a channel that authenticates and encrypts (conditions of
-//! a supported deployment, ADR 0029 decision 3).
+//! With `KNOTREL_CLUSTER_INTERNAL_TLS=off` (the default) the listener does
+//! not authenticate its peers: only cluster nodes may reach it, over a
+//! channel that authenticates and encrypts (conditions of a supported
+//! deployment, ADR 0029 decision 3).
+//!
+//! With `mutual` ([ADR 0034]) it accepts only TLS 1.3 connections with a
+//! client certificate that verifies against the internal CA
+//! ([`crate::internal::server`]), and every transfer request, before
+//! anything else is read, must come from the node it names as the
+//! destination: the client certificate must identify that node among the
+//! live registrations ([ADR 0033] decision 3). Otherwise it answers 403
+//! `transfer_refused` and writes an `internal_peer_refused` audit event.
+//! The epoch, destination and token checks stay: the token becomes a
+//! second factor.
 //!
 //! [ADR 0029]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0029-migration-transport-trust-boundary.md
+//! [ADR 0033]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0033-node-identity-and-certificate-binding.md
+//! [ADR 0034]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0034-internal-listener-mutual-tls.md
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::rejection::QueryRejection;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -56,6 +69,9 @@ use serde::Deserialize;
 use super::image::Kind;
 use super::source::{Final, Snapshotter};
 use super::transfer::{ExportError, ExportHandle, Exports};
+use crate::cluster::telemetry::TlsSide;
+use crate::internal::server::serve as serve_tls;
+use crate::internal::{InternalTls, PeerChain, identity};
 use crate::service::{GraphState, ScopedGraph, Service, Target};
 
 /// A durable graph's log and checkpoint stores.
@@ -94,11 +110,15 @@ struct Internal {
     /// The data directory, where a `source_managed` graph keeps the
     /// snapshots it moves as.
     data_dir: Option<Arc<crate::persistence::Persistence>>,
+    /// Internal mutual TLS: every request's client certificate must
+    /// identify the node it needs. `None` with `off`.
+    tls: Option<Arc<InternalTls>>,
 }
 
 /// The routes of the internal listener, for a node with data directory
 /// `data_dir` and backup directory `backup_dir`. The backup listing
-/// refuses every request unless `backup_discovery` (ADR 0046).
+/// refuses every request unless `backup_discovery` (ADR 0046). The node's
+/// internal mutual TLS, if any, comes from `service`'s cluster node.
 pub(crate) fn router(
     service: Service,
     exports: Arc<Exports>,
@@ -106,6 +126,15 @@ pub(crate) fn router(
     backup_dir: Option<std::path::PathBuf>,
     backup_discovery: bool,
 ) -> Router {
+    let tls = service
+        .cluster()
+        .and_then(|cluster| cluster.internal_tls().cloned());
+    let listing = crate::backup::discovery::internal_routes(
+        backup_dir,
+        backup_discovery,
+        tls.clone(),
+        service.cluster().cloned(),
+    );
     Router::new()
         .route(OPEN_ROUTE, post(open))
         .route(CHECKPOINT_ROUTE, get(checkpoint))
@@ -116,15 +145,14 @@ pub(crate) fn router(
             service,
             exports,
             data_dir,
+            tls,
         })
-        .merge(crate::backup::discovery::internal_routes(
-            backup_dir,
-            backup_discovery,
-        ))
+        .merge(listing)
 }
 
 /// Binds the internal listener and serves [`router`] on it, in cluster mode
-/// when the node runs background tasks inside a Tokio runtime. A failed
+/// when the node runs background tasks inside a Tokio runtime: over plain
+/// HTTP, or over mutual TLS only ([`crate::internal::server`]). A failed
 /// bind is logged and retried every five seconds: moves from or to this
 /// node fail meanwhile, and nothing else is affected.
 pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::ServerConfig) {
@@ -146,7 +174,11 @@ pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::Se
         settings.backup_discovery(),
     );
     // Serves until the runtime stops: accept errors are retried inside.
-    handle.spawn(async move { axum::serve(bind(address).await, app).await });
+    if let Some(tls) = cluster.internal_tls().cloned() {
+        handle.spawn(async move { serve_tls(bind(address).await, app, tls).await });
+    } else {
+        handle.spawn(async move { axum::serve(bind(address).await, app).await });
+    }
 }
 
 /// Binds `address`, retrying every five seconds after a failure.
@@ -240,6 +272,44 @@ fn presented(graph_id: &str, headers: &HeaderMap) -> Result<TransferRequest, Ref
     })
 }
 
+/// Checks, with internal mutual TLS, that the client certificate of the
+/// request (`peer`) identifies `node`, the destination the request names,
+/// before anything about `graph` is read (ADR 0034 decision 3). Without
+/// internal TLS there is nothing to check.
+///
+/// A refusal is 403 `transfer_refused`, counted and written as an
+/// `internal_peer_refused` audit event; registrations that cannot be read
+/// are 503 `transfer_unavailable`. Costs one read of the registrations and
+/// one name check per registered node.
+async fn identified(
+    internal: &Internal,
+    cluster: &crate::cluster::ClusterNode,
+    peer: Option<&PeerChain>,
+    node: &ClusterNodeId,
+    graph: &GraphId,
+) -> Result<(), Refusal> {
+    let Some(tls) = &internal.tls else {
+        return Ok(());
+    };
+    let registrations = cluster.plane().nodes_with_creation().await?;
+    let registered = identity::registered(registrations);
+    let chain = peer.map_or(&[][..], |peer| &peer.0[..]);
+    let Err(reason) = identity::verify_client(&tls.current(), chain, node, &registered) else {
+        return Ok(());
+    };
+    tls.telemetry()
+        .internal_tls_refusal(TlsSide::Listener, reason);
+    let message = format!("the client certificate does not identify node {node}: {reason}");
+    crate::cluster::audit::Event::new(crate::cluster::audit::Kind::InternalPeerRefused, cluster)
+        .graph(graph)
+        .refused(&message);
+    Err(Refusal::new(
+        StatusCode::FORBIDDEN,
+        "transfer_refused",
+        message,
+    ))
+}
+
 /// The cluster node, or 404 `not_found` without cluster mode.
 fn cluster_of(internal: &Internal) -> Result<&crate::cluster::ClusterNode, Refusal> {
     internal
@@ -319,11 +389,20 @@ async fn served(
 /// a checkpoint gets one first.
 async fn open(
     State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let request = presented(&graph_id, &headers)?;
     let cluster = cluster_of(&internal)?;
+    identified(
+        &internal,
+        cluster,
+        peer.as_deref(),
+        &request.destination,
+        &request.graph,
+    )
+    .await?;
     let plane = Arc::clone(cluster.plane());
     // Nothing about the graph is read before the request is verified.
     verified(cluster, &request).await?;
@@ -447,11 +526,20 @@ async fn changed(watcher: &mut dyn knotrel_cluster::Watcher, graph: &GraphId) ->
 /// with 409 `graph_not_movable`.
 async fn cutover(
     State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let request = presented(&graph_id, &headers)?;
     let cluster = cluster_of(&internal)?;
+    identified(
+        &internal,
+        cluster,
+        peer.as_deref(),
+        &request.destination,
+        &request.graph,
+    )
+    .await?;
     let record = verified(cluster, &request).await?;
     let (handle, kind) = owned(&internal, cluster, &request).await?;
     let last = match kind {
@@ -515,11 +603,20 @@ fn snapshots(internal: &Internal, handle: &GraphHandle<GraphState>) -> std::path
 /// move must be in cutover, with P recorded; 409 `move_ended` otherwise.
 async fn image(
     State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let request = presented(&graph_id, &headers)?;
     let cluster = cluster_of(&internal)?;
+    identified(
+        &internal,
+        cluster,
+        peer.as_deref(),
+        &request.destination,
+        &request.graph,
+    )
+    .await?;
     let record = verified(cluster, &request).await?;
     let MigrationState::Cutover { position } = record.value.state else {
         return Err(Refusal::new(
@@ -547,10 +644,22 @@ async fn image(
 /// `GET /internal/v1/transfers/{graph_id}/checkpoint`.
 async fn checkpoint(
     State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let request = presented(&graph_id, &headers)?;
+    if internal.tls.is_some() {
+        let cluster = cluster_of(&internal)?;
+        identified(
+            &internal,
+            cluster,
+            peer.as_deref(),
+            &request.destination,
+            &request.graph,
+        )
+        .await?;
+    }
     let bytes = internal.exports.checkpoint(&request).await?;
     Ok(octets(bytes))
 }
@@ -566,11 +675,23 @@ struct RecordsQuery {
 /// `GET /internal/v1/transfers/{graph_id}/records`.
 async fn records(
     State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
     Path(graph_id): Path<String>,
     query: Result<Query<RecordsQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
     let request = presented(&graph_id, &headers)?;
+    if internal.tls.is_some() {
+        let cluster = cluster_of(&internal)?;
+        identified(
+            &internal,
+            cluster,
+            peer.as_deref(),
+            &request.destination,
+            &request.graph,
+        )
+        .await?;
+    }
     let Query(query) = query.map_err(|rejection| invalid(&rejection.body_text()))?;
     let bytes = internal
         .exports

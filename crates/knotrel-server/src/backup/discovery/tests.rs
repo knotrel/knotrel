@@ -4,9 +4,10 @@
 //! wrongly (a partial listing, marked), and denial for the wrong tenant or
 //! role before any node is asked.
 //!
-//! Discovery is disabled without internal mutual TLS (ADR 0046), which is
-//! not implemented yet: the first tests check that it is, and the others
-//! enable it with the test-only switch so its logic stays covered.
+//! Discovery is disabled without internal mutual TLS (ADR 0046): the first
+//! tests check that it is, and the others enable it over plain HTTP with the
+//! test-only switch. The tests over mutual TLS are in
+//! `migration::mtls_tests`.
 
 use std::sync::{Arc, Mutex};
 
@@ -17,6 +18,8 @@ use axum::http::{HeaderMap, StatusCode};
 use knotrel_cluster::MemoryControlPlane;
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::internal::InternalClient;
 
 use super::*;
 use crate::auth::{Authentication, GatewayIdentity};
@@ -593,7 +596,9 @@ fn a_node_with_an_unusable_internal_url_is_unreachable() {
         .build()
         .unwrap();
     for url in ["https://n1:7000", "http://", "http://n1:7000/path"] {
-        let part = runtime.block_on(remote_part("n1", url, "/".into()));
+        let client = InternalClient::plain();
+        let n1 = knotrel_cluster::ClusterNodeId::new("n1").unwrap();
+        let part = runtime.block_on(remote_part(&client, "n0", &n1, url, "/"));
         assert_eq!(part.status, NodeStatus::Unreachable, "{url}");
     }
 }

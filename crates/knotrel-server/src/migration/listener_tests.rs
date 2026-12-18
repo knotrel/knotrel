@@ -24,7 +24,7 @@ async fn a_durable_graph_is_copied_over_the_internal_listener() {
     }
     let request = migration(&n1, &id).await;
     let origin = serve_locally(n0.internal.clone()).await;
-    let peer = Arc::new(HttpPeer::new(&format!("{origin}/"), request.clone()).unwrap());
+    let peer = Arc::new(HttpPeer::plain_for_test(&format!("{origin}/"), request.clone()).unwrap());
     assert!(!format!("{peer:?}").contains(&request.token));
 
     let data = TempDir::new("copy");
@@ -56,7 +56,7 @@ async fn a_durable_graph_is_copied_over_the_internal_listener() {
     // Another token is refused, by the control plane and by the export.
     let mut forged = request.clone();
     forged.token = TransferToken::generate().unwrap().expose_hex();
-    let forged_peer = HttpPeer::new(&origin, forged).unwrap();
+    let forged_peer = HttpPeer::plain_for_test(&origin, forged).unwrap();
     assert!(matches!(forged_peer.open().await, Err(PeerError::Refused)));
     assert!(matches!(
         forged_peer.checkpoint().await,
@@ -198,7 +198,7 @@ async fn the_listener_binds_its_address_or_retries() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // The free address now answers on the internal routes only.
-    let peer = HttpPeer::new(
+    let peer = HttpPeer::plain_for_test(
         &format!("http://{free_address}"),
         TransferRequest {
             graph: GraphId::new("g_1").unwrap(),
@@ -228,7 +228,7 @@ async fn the_transport_reports_what_went_wrong() {
     ] {
         assert!(
             matches!(
-                HttpPeer::new(url, request.clone()),
+                HttpPeer::plain_for_test(url, request.clone()),
                 Err(PeerError::Unavailable(_))
             ),
             "{url}"
@@ -239,7 +239,7 @@ async fn the_transport_reports_what_went_wrong() {
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let closed = format!("http://{}", free.local_addr().unwrap());
     drop(free);
-    let peer = HttpPeer::new(&closed, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&closed, request.clone()).unwrap();
     assert!(matches!(peer.open().await, Err(PeerError::Unavailable(_))));
     // A token that cannot be a header value, and a source that hangs up.
     let mut garbled = request.clone();
@@ -251,9 +251,9 @@ async fn the_transport_reports_what_went_wrong() {
             drop(hang_up.accept().await);
         }
     });
-    let peer = HttpPeer::new(&origin, garbled).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, garbled).unwrap();
     assert!(matches!(peer.open().await, Err(PeerError::Unavailable(_))));
-    let peer = HttpPeer::new(&origin, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, request.clone()).unwrap();
     assert!(matches!(peer.open().await, Err(PeerError::Unavailable(_))));
     // A graph identifier is one path segment, percent-encoded.
     let mut spaced = request.clone();
@@ -265,7 +265,7 @@ async fn the_transport_reports_what_went_wrong() {
         }),
     );
     let origin = serve_locally(echo).await;
-    let peer = HttpPeer::new(&origin, spaced).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, spaced).unwrap();
     assert_eq!(peer.open().await.unwrap(), CommitPosition::new(5));
 
     // Something answers, but not as a source does.
@@ -280,7 +280,7 @@ async fn the_transport_reports_what_went_wrong() {
             get(|| async { (StatusCode::IM_A_TEAPOT, "?") }),
         );
     let origin = serve_locally(odd).await;
-    let peer = HttpPeer::new(&origin, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, request.clone()).unwrap();
     assert!(matches!(peer.open().await, Err(PeerError::Unavailable(_))));
     assert!(matches!(
         peer.checkpoint().await,
@@ -295,7 +295,7 @@ async fn the_transport_reports_what_went_wrong() {
     // A source that never answers.
     let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", silent.local_addr().unwrap());
-    let peer = HttpPeer::new(&origin, request)
+    let peer = HttpPeer::plain_for_test(&origin, request)
         .unwrap()
         .with_timeout(Duration::from_millis(50));
     assert!(matches!(
@@ -348,7 +348,7 @@ async fn a_cutover_stops_writes_records_the_position_and_hands_over() {
     link(&n0, &id, 10).await;
     let (mut dest, request) = begin(&n1, &id).await;
     let origin = serve_locally(n0.internal.clone()).await;
-    let peer = HttpPeer::new(&origin, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, request.clone()).unwrap();
     assert_eq!(peer.open().await.unwrap(), CommitPosition::new(2));
     assert_eq!(peer.cutover().await.unwrap(), CommitPosition::new(2));
 
@@ -390,7 +390,7 @@ async fn an_aborted_cutover_resumes_writes() {
     link(&n0, &id, 0).await;
     let (mut dest, request) = begin(&n1, &id).await;
     let origin = serve_locally(n0.internal.clone()).await;
-    let peer = HttpPeer::new(&origin, request).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, request).unwrap();
     peer.open().await.unwrap();
     assert_eq!(peer.cutover().await.unwrap(), CommitPosition::new(1));
     assert_eq!(
@@ -420,7 +420,12 @@ async fn a_cutover_waits_for_admitted_writes_within_its_bound() {
     let ticket = cluster.gates().admit(&id, cluster.now()).unwrap();
     let task = {
         let origin = origin.clone();
-        tokio::spawn(async move { HttpPeer::new(&origin, request).unwrap().cutover().await })
+        tokio::spawn(async move {
+            HttpPeer::plain_for_test(&origin, request)
+                .unwrap()
+                .cutover()
+                .await
+        })
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!task.is_finished());
@@ -431,7 +436,7 @@ async fn a_cutover_waits_for_admitted_writes_within_its_bound() {
     let other = create(&n0, json!({"mode": "durable"})).await;
     let (mut dest, request) = begin(&n1, &other).await;
     let ticket = cluster.gates().admit(&other, cluster.now()).unwrap();
-    let peer = HttpPeer::new(&origin, request).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, request).unwrap();
     assert!(matches!(peer.cutover().await, Err(PeerError::Refused)));
     drop(ticket);
     assert_eq!(
@@ -454,7 +459,7 @@ async fn an_export_closes_once_its_move_ends() {
     let id = create(&n0, json!({"mode": "durable"})).await;
     let (mut dest, request) = begin(&n1, &id).await;
     let origin = serve_locally(n0.internal.clone()).await;
-    let peer = HttpPeer::new(&origin, request.clone()).unwrap();
+    let peer = HttpPeer::plain_for_test(&origin, request.clone()).unwrap();
     // An export closed otherwise is no longer checked.
     peer.open().await.unwrap();
     assert!(n0.exports.close(&request.graph));

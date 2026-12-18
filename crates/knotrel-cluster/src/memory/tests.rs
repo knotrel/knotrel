@@ -208,6 +208,36 @@ fn a_renewal_does_not_change_the_revision() {
 }
 
 #[test]
+fn registrations_keep_their_creation_revision_until_their_key_goes() {
+    let plane = MemoryControlPlane::new();
+    let n1 = Node::join(&plane, "n1");
+    let mut n2 = Node::join(&plane, "n2");
+    let created = |cp: &MemoryClient| {
+        ready(cp.nodes_with_creation())
+            .unwrap()
+            .into_iter()
+            .map(|(registration, created)| (registration.value.node, created.unwrap()))
+            .collect::<Vec<_>>()
+    };
+    let before = created(&n1.cp);
+    assert_eq!(before.len(), 2);
+    assert!(before[0].1 < before[1].1, "n1 registered first: {before:?}");
+    // An update under the same lease keeps it, as etcd's create_revision.
+    let mut updated = registration(&n1.id, n1.lease);
+    updated.advertised = "{\"free\":1}".into();
+    let update = ready(n1.cp.register_node(updated)).unwrap();
+    assert!(update.revision > before[1].1);
+    assert_eq!(created(&n1.cp), before);
+    // A registration that went with its lease is created again, younger.
+    ready(n2.cp.revoke_lease(n2.lease)).unwrap();
+    assert_eq!(created(&n1.cp).len(), 1);
+    n2.rejoin();
+    let after = created(&n1.cp);
+    assert_eq!(after[0], before[0]);
+    assert!(after[1].1 > update.revision);
+}
+
+#[test]
 fn registration_needs_a_live_lease_and_excludes_a_second_process() {
     let plane = MemoryControlPlane::new();
     let n1 = Node::join(&plane, "n1");
