@@ -3,8 +3,18 @@
 Status: Proposed on 2026-12-17 for
 [#409](https://github.com/knotrel/knotrel/issues/409). On 2026-12-17 the
 maintainer approved the direction, signed handover receipts, after the #409
-model gate found a flaw in ADR 0037 decision 4. The maintainer approves this
-ADR before anything depends on it. Nothing is implemented.
+model gate found a flaw in ADR 0037 decision 4. The maintainer approved this
+ADR on 2026-12-18. The #409 model gate still applies before any etcd work, and
+W1 must also:
+- check the missing-compare mutation in the destination's claim, with other
+  actors interleaved between a read and its transaction;
+- check signatures across key rotation, revocation and compromise;
+- state the node limit that etcd's `max-txn-ops` sets on the destination's
+  claim;
+- record the P2 limitation (decision 8) and the trust assumptions;
+- track the decision that automatic failover needs before #412.
+
+Nothing is implemented.
 
 It supersedes [ADR 0037](0037-per-node-write-isolation.md) decision 4 (who
 readers believe). It amends the handover, deletion and tenant-count points of
