@@ -1978,7 +1978,8 @@ Registered only in cluster mode (`KNOTREL_CLUSTER=true`) with
 [#405](https://github.com/knotrel/knotrel/issues/405)); they are not among
 the stable families. Every series is created at startup, so a dashboard
 sees zeros before the node's first request to etcd. They describe one node:
-its requests to etcd, its claims and its lease. Suggested alerts are in
+its requests to etcd, its claims and its lease, its control-plane audit
+events, and its etcd authentication. Suggested alerts are in
 [alerting.md](alerting.md#cluster-mode).
 
 | Series | Type | Meaning |
@@ -1989,6 +1990,10 @@ its requests to etcd, its claims and its lease. Suggested alerts are in
 | `knotrel_cluster_lease_renewal_duration_seconds{outcome}` | histogram, s | time of each renewal of the node lease. `outcome` is `success`, `lost` (etcd no longer knows the lease: it expired) or `error` (etcd unreachable; the node retries while its deadline lasts) |
 | `knotrel_cluster_lease_losses_total` | counter | times the node found its lease expired and dropped every claim. The node then joins again with a new lease and claims its graphs again; joining again is not counted |
 | `knotrel_cluster_lease_valid` | gauge | `1` while the node holds a lease whose local deadline has not passed, so it may serve the graphs it claims; `0` before it joins, after a loss, while renewals fail past the deadline, and after it left the cluster at shutdown. Read at each scrape |
+| `knotrel_cluster_audit_events_total{event, outcome}` | counter | control-plane audit events the node wrote on the `knotrel::audit::cluster` log target ([audit events](cluster-deployment.md#control-plane-audit-events)), counted whether or not that target is logged. `event` is the event's name and `outcome` its outcome: `applied`, `refused` or `lost` |
+| `knotrel_cluster_etcd_authentications_total{reason, outcome}` | counter | tokens the node asked etcd for ([ADR 0035](architecture/0035-per-node-etcd-authentication.md)). `reason` is `initial` (no token was held: the first request, the first after authentication was off, or a request that found the token dropped by another), `refresh` (the token reached half its lifetime) or `stale_token` (etcd refused the token, for example after the auth store changed: the node authenticated again and retried the request once). `outcome` is `success`, `refused` (etcd refused the password file's password and the previous one, or answered another error), `not_enabled` (etcd answered that authentication is off) or `failure` (no answer, or the password file could not be read). Zero without etcd authentication. The requests themselves also count in `knotrel_cluster_etcd_requests_total{rpc="authenticate"}` |
+| `knotrel_cluster_etcd_auth_probes_total{result}` | counter | authentication probes, one every 5 seconds with etcd authentication, by what each found: `enabled`, `migrating` (authentication off, and this `transition` node works without a token), `rolled_back` (off after the rollback record), `disabled` (off without the rollback record: the node fences), `refused` (etcd refused the node's user name and password) or `no_answer` (no answer within 5 seconds, or an unexpected one). Zero without etcd authentication |
+| `knotrel_cluster_etcd_auth_fenced` | gauge | `1` while the node serves and writes nothing because etcd authentication was turned off without a rollback record, until a probe finds it on again; else `0`. Read at each scrape |
 
 **Calls.** `rpc` is one of `range`, `txn`, `lease_grant`,
 `lease_keepalive`, `lease_revoke`, `lease_timetolive`, `watch`,
@@ -1998,10 +2003,14 @@ depend on and sends a transaction, and starts again when the transaction's
 comparisons fail. Each request counts on its own.
 
 **Labels.** `rpc` has nine values and `outcome` four for the etcd series,
-three for claims and three for renewals, fixed at compile time; no series
-carries a graph, tenant or node identifier. The bound grows by 36 counters,
-15 histograms of 14 buckets (plus `+Inf`, a sum and a count each), one
-counter and one gauge: 293 series, and only in cluster mode. The buckets run
+three for claims and three for renewals; `event` has the 21 names of the
+audit events and `outcome` three; `reason` has three values and `outcome`
+four for authentications; `result` has six. All are fixed at compile time,
+and no series carries a graph, tenant or node identifier. The bound grows by
+36 request counters, 15 histograms of 14 buckets (plus `+Inf`, a sum and a
+count each), the loss counter, 63 audit counters, 12 authentication
+counters, 6 probe counters and two gauges: 375 series, and only in cluster
+mode. The buckets run
 from 1 ms to 30 s, past the 5 s etcd request timeout, as a claim may send
 several requests.
 
@@ -2014,22 +2023,29 @@ node may serve.
 
 **Logs.** A lost lease logs `node lease expired; claims dropped` (`warn`),
 a failed renewal `lease renewal failed` (`warn`) with the error; neither
-names a graph.
+names a graph. Each audit event counted here is also a log line with its
+graph, epoch, revision and reason, which the counter leaves out: search the
+`knotrel::audit::cluster` target for the detail behind a count.
 
 **Not here yet.** Placement pressure and rejections, reservations,
 quarantined copies and moves by outcome come with
-[#417](https://github.com/knotrel/knotrel/issues/417). Signals of etcd
-authentication come with its own work
-([ADR 0035](architecture/0035-per-node-etcd-authentication.md)).
+[#417](https://github.com/knotrel/knotrel/issues/417), and certificate
+reloads and refused peers with internal mutual TLS
+([ADR 0034](architecture/0034-internal-listener-mutual-tls.md)).
 
 **Tests.** `cluster/node_tests/metrics.rs` checks that every series exists
 from startup with exactly its closed label values and nothing else, that
-claims, renewals, lease losses and the lease gauge move with the events
-they count, that requests reported by the etcd client reach the
-exposition, and that every series and label value named by the cluster
-alert rules exists. `etcd/transport.rs` in `knotrel-cluster` checks that
-each request is reported with its call and outcome.
+claims, renewals, lease losses, audit events and the lease gauge move with
+the events they count, that requests and authentications reported by the
+etcd client reach the exposition, and that every series and label value
+named by the cluster alert rules exists. `cluster/node_tests/auth.rs`
+checks the probe counter, the fence gauge and the authentication audit
+events through a disable and a return. In `knotrel-cluster`,
+`etcd/transport.rs` checks that each request is reported with its call and
+outcome, and `etcd/auth.rs` that each authentication is reported with its
+reason and outcome.
 
 **Overhead.** One counter and one histogram update per etcd request, one
-histogram update per claim and renewal, and one lease read per scrape; not
+histogram update per claim and renewal, one counter update per audit event,
+authentication and probe, and two node reads per scrape; not
 measured, and no performance claim is made.

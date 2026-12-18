@@ -510,6 +510,49 @@ pub knotrel_cluster::EtcdAuthMode::None
 pub knotrel_cluster::EtcdAuthMode::Password
 pub knotrel_cluster::EtcdAuthMode::Transition
 pub const fn knotrel_cluster::EtcdAuthMode::as_str(self) -> &'static str
+pub enum knotrel_cluster::EtcdAuthOutcome
+impl core::clone::Clone for knotrel_cluster::EtcdAuthOutcome
+impl core::clone::TrivialClone for knotrel_cluster::EtcdAuthOutcome
+impl core::cmp::Eq for knotrel_cluster::EtcdAuthOutcome
+impl core::cmp::PartialEq for knotrel_cluster::EtcdAuthOutcome
+impl core::fmt::Debug for knotrel_cluster::EtcdAuthOutcome
+impl core::hash::Hash for knotrel_cluster::EtcdAuthOutcome
+impl core::marker::Copy for knotrel_cluster::EtcdAuthOutcome
+impl core::marker::Freeze for knotrel_cluster::EtcdAuthOutcome
+impl core::marker::Send for knotrel_cluster::EtcdAuthOutcome
+impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdAuthOutcome
+impl core::marker::Sync for knotrel_cluster::EtcdAuthOutcome
+impl core::marker::Unpin for knotrel_cluster::EtcdAuthOutcome
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdAuthOutcome
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdAuthOutcome
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdAuthOutcome
+pub const knotrel_cluster::EtcdAuthOutcome::ALL: [Self; 4]
+pub knotrel_cluster::EtcdAuthOutcome::Failure
+pub knotrel_cluster::EtcdAuthOutcome::NotEnabled
+pub knotrel_cluster::EtcdAuthOutcome::Refused
+pub knotrel_cluster::EtcdAuthOutcome::Success
+pub fn knotrel_cluster::EtcdAuthOutcome::as_str(self) -> &'static str
+pub enum knotrel_cluster::EtcdAuthReason
+impl core::clone::Clone for knotrel_cluster::EtcdAuthReason
+impl core::clone::TrivialClone for knotrel_cluster::EtcdAuthReason
+impl core::cmp::Eq for knotrel_cluster::EtcdAuthReason
+impl core::cmp::PartialEq for knotrel_cluster::EtcdAuthReason
+impl core::fmt::Debug for knotrel_cluster::EtcdAuthReason
+impl core::hash::Hash for knotrel_cluster::EtcdAuthReason
+impl core::marker::Copy for knotrel_cluster::EtcdAuthReason
+impl core::marker::Freeze for knotrel_cluster::EtcdAuthReason
+impl core::marker::Send for knotrel_cluster::EtcdAuthReason
+impl core::marker::StructuralPartialEq for knotrel_cluster::EtcdAuthReason
+impl core::marker::Sync for knotrel_cluster::EtcdAuthReason
+impl core::marker::Unpin for knotrel_cluster::EtcdAuthReason
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdAuthReason
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdAuthReason
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdAuthReason
+pub const knotrel_cluster::EtcdAuthReason::ALL: [Self; 3]
+pub knotrel_cluster::EtcdAuthReason::Initial
+pub knotrel_cluster::EtcdAuthReason::Refresh
+pub knotrel_cluster::EtcdAuthReason::StaleToken
+pub fn knotrel_cluster::EtcdAuthReason::as_str(self) -> &'static str
 pub struct knotrel_cluster::EtcdClusterId(_);
 impl core::clone::Clone for knotrel_cluster::EtcdClusterId
 impl core::clone::TrivialClone for knotrel_cluster::EtcdClusterId
@@ -565,6 +608,7 @@ pub fn knotrel_cluster::EtcdControlPlane::connect(config: knotrel_cluster::EtcdC
 pub fn knotrel_cluster::EtcdControlPlane::connect_with_auth(config: knotrel_cluster::EtcdConfig, auth: knotrel_cluster::EtcdAuth) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
 pub fn knotrel_cluster::EtcdControlPlane::with_observer(self, observer: alloc::sync::Arc<dyn knotrel_cluster::EtcdObserver>) -> Self
 pub trait knotrel_cluster::EtcdObserver: core::marker::Send + core::marker::Sync + core::fmt::Debug
+pub fn knotrel_cluster::EtcdObserver::authentication(&self, reason: knotrel_cluster::EtcdAuthReason, outcome: knotrel_cluster::EtcdAuthOutcome)
 pub fn knotrel_cluster::EtcdObserver::request(&self, rpc: knotrel_cluster::EtcdRpc, outcome: knotrel_cluster::EtcdOutcome, elapsed: core::time::Duration)
 pub enum knotrel_cluster::EtcdOutcome
 impl core::clone::Clone for knotrel_cluster::EtcdOutcome

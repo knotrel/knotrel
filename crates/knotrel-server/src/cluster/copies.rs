@@ -125,7 +125,7 @@ impl ClusterNode {
             lease,
             expected_epoch: expected,
         };
-        let event = super::audit::Event::new("adoption", &self.inner.node)
+        let event = super::audit::Event::new(super::audit::Kind::Adoption, self)
             .graph(graph)
             .epoch(next);
         let claimed = match self.inner.link.plane.adopt(request, previous).await {

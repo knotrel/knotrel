@@ -159,7 +159,10 @@ mod tests;
 
 pub use auth::{AuthProbe, EtcdAuth, EtcdAuthMode};
 pub use error::{Conflict, ControlPlaneError};
-pub use etcd::{EtcdConfig, EtcdControlPlane, EtcdObserver, EtcdOutcome, EtcdRpc};
+pub use etcd::{
+    EtcdAuthOutcome, EtcdAuthReason, EtcdConfig, EtcdControlPlane, EtcdObserver, EtcdOutcome,
+    EtcdRpc,
+};
 pub use ids::{
     ClusterNodeId, CreationKey, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, RequestDigest,
     Revision, TenantId,

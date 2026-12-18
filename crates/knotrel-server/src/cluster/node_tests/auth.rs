@@ -445,3 +445,50 @@ async fn a_transition_node_that_cannot_record_authentication_keeps_working() {
     assert!(!node.cluster().auth_fenced());
     std::fs::create_dir_all(&node.dir).unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn probes_the_fence_and_auth_audit_events_reach_the_metrics() {
+    use super::metrics::{scrape, value};
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    plane.set_auth_enabled(true);
+    let node = Build {
+        timing: Some(LeaseTiming::standard()),
+        auth: kc::EtcdAuth::password("n1", "/unused"),
+        configure: |config| config.with_metrics_enabled(true),
+        settings: |settings| {
+            settings
+                .with_etcd_auth(EtcdAuthMode::Password, Some(password_file()))
+                .unwrap()
+        },
+        ..build("n1", "auth-metrics")
+    }
+    .service(&plane);
+    assert!(eventually(async || node.cluster().has_valid_lease()).await);
+    let probes = |samples: &std::collections::BTreeMap<String, f64>, result: &str| {
+        value(
+            samples,
+            &format!(r#"knotrel_cluster_etcd_auth_probes_total{{result="{result}"}}"#),
+        )
+    };
+    let samples = scrape(&node).await;
+    assert!(probes(&samples, "enabled") >= 1.0);
+    assert_eq!(value(&samples, "knotrel_cluster_etcd_auth_fenced"), 0.0);
+
+    plane.set_auth_enabled(false);
+    assert!(eventually(async || node.cluster().auth_fenced()).await);
+    let samples = scrape(&node).await;
+    assert_eq!(value(&samples, "knotrel_cluster_etcd_auth_fenced"), 1.0);
+    assert!(probes(&samples, "disabled") >= 1.0);
+    let disabled =
+        r#"knotrel_cluster_audit_events_total{event="etcd_auth_disabled",outcome="refused"}"#;
+    assert_eq!(value(&samples, disabled), 1.0);
+
+    plane.set_auth_enabled(true);
+    assert!(eventually(async || !node.cluster().auth_fenced()).await);
+    let samples = scrape(&node).await;
+    assert_eq!(value(&samples, "knotrel_cluster_etcd_auth_fenced"), 0.0);
+    let enabled =
+        r#"knotrel_cluster_audit_events_total{event="etcd_auth_enabled",outcome="applied"}"#;
+    assert_eq!(value(&samples, enabled), 1.0);
+}

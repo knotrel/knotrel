@@ -32,7 +32,7 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
 use crate::token::TransferToken;
 
-pub use observer::{EtcdObserver, EtcdOutcome, EtcdRpc};
+pub use observer::{EtcdAuthOutcome, EtcdAuthReason, EtcdObserver, EtcdOutcome, EtcdRpc};
 
 use codec::{Key, Layout, prefix_end};
 pub(crate) use codec::{base64_decode, base64_encode};

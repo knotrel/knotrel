@@ -178,6 +178,16 @@ may claim them about 10 seconds after its last renewal
 | `KnotrelClusterEtcdErrors` | warning | over 5% of the node's etcd requests fail for 10 min |
 | `KnotrelClusterEtcdSlow` | warning | 99th percentile of the node's etcd requests (watches excluded) above 500 ms for 10 min |
 | `KnotrelClusterClaimErrors` | warning | a claim failed because etcd was unreachable or did not answer, in the last 10 min |
+| `KnotrelClusterEtcdAuthFenced` | critical | etcd authentication was turned off without a rollback record: the node serves and writes nothing |
+| `KnotrelClusterEtcdAuthRefused` | critical | a probe found the node's etcd user name and password refused, in the last 5 min |
+| `KnotrelClusterEtcdStaleTokens` | warning | more than 10 refused tokens in 10 min, for 10 min |
+| `KnotrelClusterRegistrationRefused` | warning | the control plane refused the node's registration, in the last 10 min |
+| `KnotrelClusterTransitionOutcomeUnknown` | warning | a control-plane change other than a lease loss got no answer, in the last 15 min |
+
+The three `EtcdAuth` and `EtcdStaleTokens` rules apply only to nodes with
+etcd authentication
+([cluster deployment](cluster-deployment.md#etcd-authentication)); their
+series stay at zero otherwise.
 
 ### KnotrelClusterLeaseInvalid
 
@@ -251,6 +261,61 @@ node: right after joining, its graphs come back one by one as their claims
 succeed. Refused claims (`outcome="conflict"`) are not alerted: they are
 part of moves and takeovers. Check etcd as for
 `KnotrelClusterEtcdErrors`.
+
+### KnotrelClusterEtcdAuthFenced
+
+etcd authentication was turned off while no rollback record was set: the
+node treats it as an attack or a mistake and stops at once. It serves none
+of its created graphs, sends nothing to etcd but authentication probes,
+`/ready` answers 503, and its lease expires with its claims. Logs: an error
+and the audit event `etcd_auth_disabled` with the outcome `refused`. Every
+node of the cluster detects the disable within 10 seconds, so expect this
+alert from all of them. If the disable was a mistake, turn authentication on again: each
+node joins again through the normal claim path within a probe interval. If
+it was intended, follow the rollback procedure, which sets the record first
+([cluster deployment](cluster-deployment.md#etcd-authentication)). If
+nobody turned it off, treat the etcd root credentials as compromised.
+
+### KnotrelClusterEtcdAuthRefused
+
+etcd refuses the user name and password of this node, both the password
+file's and the last one etcd accepted. The node keeps working while its
+current token lasts, but it cannot get a new one. Logs: an error naming
+`KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` and the audit event `etcd_auth_refused`,
+written once per streak. Check the password file and the node's etcd user
+(`etcdctl user get`): a rotation that changed etcd's password before the
+file's, a deleted user, or the wrong file. A revoked node is expected to
+raise this alert.
+
+### KnotrelClusterEtcdStaleTokens
+
+etcd keeps refusing tokens the node holds, and the node authenticates again
+and retries each refused request once. A few are normal after an etcd
+restart or a change of users and roles. Sustained, they usually mean the
+etcd members do not share the same token signing key (JWT tokens), or that
+users and roles change continuously. Compare with
+`knotrel_cluster_etcd_authentications_total` by `outcome`: refused
+re-authentications point to a password problem instead.
+
+### KnotrelClusterRegistrationRefused
+
+The node could not register itself under its lease, so it cannot serve its
+graphs. Look at the `register` audit events of the node (`reason`): "already
+registered" means another live process uses the same node identifier, and
+"permission denied" that etcd's roles do not let this node's user write its
+own registration; both point to a misconfiguration or to a node acting as
+another. etcd being unreachable during a join counts too, with the error as
+reason: then the etcd alerts fire as well.
+
+### KnotrelClusterTransitionOutcomeUnknown
+
+A change the node sent to etcd (a claim, a creation, a deletion, a move
+step) got no answer and may or may not have been applied. The node's next
+attempt, or its next read of the catalog, settles it, so a single one needs
+no action.
+Many of them point to an etcd that is slow or partitioned: check the etcd
+alerts. The audit events with the outcome `lost` name the graph and the
+step.
 
 ## Not alerted
 

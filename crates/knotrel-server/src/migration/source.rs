@@ -560,9 +560,12 @@ impl Cutover {
             self.exports.close(&self.graph);
             let plane = Arc::clone(self.cluster.plane());
             let released = source.release(plane.as_ref()).await;
-            let event = crate::cluster::audit::Event::new("release", self.cluster.node_id())
-                .graph(&self.graph)
-                .epoch(self.epoch);
+            let event = crate::cluster::audit::Event::new(
+                crate::cluster::audit::Kind::Release,
+                &self.cluster,
+            )
+            .graph(&self.graph)
+            .epoch(self.epoch);
             // From `HandedOver`, a release answers `Ok` only once released.
             match &released {
                 Ok(_) => event.applied("handed over to the move's destination"),
@@ -579,18 +582,24 @@ impl Cutover {
             SourceStatus::Resumed | SourceStatus::Lost => {
                 self.exports.close(&self.graph);
                 tracing::info!(graph = %self.graph, ?status, "the move ended without a commit");
-                crate::cluster::audit::Event::new("move_abort", self.cluster.node_id())
-                    .graph(&self.graph)
-                    .epoch(self.epoch)
-                    .applied("the move ended without a commit; the source keeps or lost the graph");
+                crate::cluster::audit::Event::new(
+                    crate::cluster::audit::Kind::MoveAbort,
+                    &self.cluster,
+                )
+                .graph(&self.graph)
+                .epoch(self.epoch)
+                .applied("the move ended without a commit; the source keeps or lost the graph");
                 true
             }
             SourceStatus::Released => {
                 tracing::info!(graph = %self.graph, "the move committed; the claim is released");
-                crate::cluster::audit::Event::new("move_commit", self.cluster.node_id())
-                    .graph(&self.graph)
-                    .epoch(self.epoch)
-                    .applied("the move committed; the source released its claim");
+                crate::cluster::audit::Event::new(
+                    crate::cluster::audit::Kind::MoveCommit,
+                    &self.cluster,
+                )
+                .graph(&self.graph)
+                .epoch(self.epoch)
+                .applied("the move committed; the source released its claim");
                 true
             }
             SourceStatus::Draining

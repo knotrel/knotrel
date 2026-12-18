@@ -20,6 +20,83 @@ pub trait EtcdObserver: Send + Sync + fmt::Debug {
     /// (waiting for a free connection included) to the complete answer, or,
     /// for [`EtcdRpc::Watch`], to the answer's head.
     fn request(&self, rpc: EtcdRpc, outcome: EtcdOutcome, elapsed: Duration);
+
+    /// An authentication for `reason` ended with `outcome`
+    /// ([ADR 0035](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md)):
+    /// called once per token the client asks for, after trying the previous
+    /// password too when the file's was refused. The `/v3/auth/authenticate`
+    /// requests themselves are also reported to [`Self::request`]. Only a
+    /// client with etcd authentication authenticates. Does nothing unless
+    /// implemented.
+    fn authentication(&self, reason: EtcdAuthReason, outcome: EtcdAuthOutcome) {
+        let _ = (reason, outcome);
+    }
+}
+
+/// Why the etcd client authenticated: a closed set, so it can label a
+/// metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EtcdAuthReason {
+    /// No token was held: the first request, the first after
+    /// authentication was off, or a request that found the token dropped
+    /// by another.
+    Initial,
+    /// The token reached half its lifetime and was replaced.
+    Refresh,
+    /// etcd refused the token (invalid, or the auth store changed): the
+    /// client authenticated again and retried the request once.
+    StaleToken,
+}
+
+impl EtcdAuthReason {
+    /// Every value, in declaration order.
+    pub const ALL: [Self; 3] = [Self::Initial, Self::Refresh, Self::StaleToken];
+
+    /// A stable lowercase name, such as `stale_token`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Refresh => "refresh",
+            Self::StaleToken => "stale_token",
+        }
+    }
+}
+
+/// How an authentication ended: a closed set, so it can label a metric.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum EtcdAuthOutcome {
+    /// etcd issued a token.
+    Success,
+    /// etcd refused the user name and password (both the file's and the
+    /// previous one), or answered another error.
+    Refused,
+    /// etcd answered that authentication is not enabled.
+    NotEnabled,
+    /// No answer: etcd unreachable, a timeout, or the password file could
+    /// not be read.
+    Failure,
+}
+
+impl EtcdAuthOutcome {
+    /// Every value, in declaration order.
+    pub const ALL: [Self; 4] = [
+        Self::Success,
+        Self::Refused,
+        Self::NotEnabled,
+        Self::Failure,
+    ];
+
+    /// A stable lowercase name, such as `not_enabled`.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Refused => "refused",
+            Self::NotEnabled => "not_enabled",
+            Self::Failure => "failure",
+        }
+    }
 }
 
 /// The etcd gateway call a request made: a closed set, so it can label a
@@ -155,5 +232,31 @@ mod tests {
         let names: std::collections::HashSet<_> =
             EtcdOutcome::ALL.iter().map(|o| o.as_str()).collect();
         assert_eq!(names.len(), EtcdOutcome::ALL.len());
+        let names: std::collections::HashSet<_> =
+            EtcdAuthReason::ALL.iter().map(|r| r.as_str()).collect();
+        assert_eq!(names.len(), EtcdAuthReason::ALL.len());
+        let names: std::collections::HashSet<_> =
+            EtcdAuthOutcome::ALL.iter().map(|o| o.as_str()).collect();
+        assert_eq!(names.len(), EtcdAuthOutcome::ALL.len());
+    }
+
+    /// An observer that only counts requests.
+    #[derive(Debug, Default)]
+    struct Requests(std::sync::atomic::AtomicUsize);
+
+    impl EtcdObserver for Requests {
+        fn request(&self, _: EtcdRpc, _: EtcdOutcome, _: Duration) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn authentications_are_ignored_unless_observed() {
+        let observer = Requests::default();
+        for reason in EtcdAuthReason::ALL {
+            observer.authentication(reason, EtcdAuthOutcome::Success);
+        }
+        observer.request(EtcdRpc::Range, EtcdOutcome::Success, Duration::ZERO);
+        assert_eq!(observer.0.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 }

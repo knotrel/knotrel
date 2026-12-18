@@ -55,7 +55,8 @@ live in one external authority, an etcd v3 cluster
   uses it to call etcd itself.
   `EtcdControlPlane::with_observer` reports each request it sends to an
   `EtcdObserver`: the gateway call (`EtcdRpc`), how it ended
-  (`EtcdOutcome`) and how long it took, for metrics.
+  (`EtcdOutcome`) and how long it took, and each authentication with its
+  reason (`EtcdAuthReason`) and outcome (`EtcdAuthOutcome`), for metrics.
 - `EtcdAuth` and `EtcdControlPlane::connect_with_auth` (new in 1.8,
   unreleased): per-node etcd authentication. Each node signs in as its own
   etcd user with a password file and sends a token with every request;

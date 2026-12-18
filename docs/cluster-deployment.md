@@ -247,7 +247,8 @@ Every node's default graph keeps serving. When etcd returns, each node claims
 its graphs again and serves them.
 
 **Monitoring.** With `KNOTREL_METRICS_ENABLED=true`, each node also exposes
-its requests to etcd, its claims and its lease
+its requests to etcd, its claims and its lease, its audit events and its
+etcd authentication
 ([observability contract, section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
 Suggested alerts for them are in [alerting](alerting.md#cluster-mode).
 
@@ -473,6 +474,11 @@ What these events can and cannot show:
   when one of them acts on it.
 - Like every log line, they are not tamper-evident. Retention and integrity
   belong to your log pipeline.
+
+With `KNOTREL_METRICS_ENABLED=true`, each node also counts its events by
+`event` and `outcome` in `knotrel_cluster_audit_events_total`, whether or
+not the log target is enabled
+([observability contract, section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
 
 ## Sizing
 

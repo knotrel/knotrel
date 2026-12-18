@@ -281,7 +281,7 @@ because the class is Experimental.
 | `MemoryControlPlane`, `MemoryClient`, `ManualClock`, `Fault` | Experimental | Deterministic in-memory implementation with a controllable clock and fault injection, for tests |
 | `EtcdControlPlane`, `EtcdConfig` | Experimental | Implementation on an etcd v3 cluster over TLS with a client certificate per node; the key layout under the prefix is internal and may change |
 | `EtcdAuth`, `EtcdAuthMode`, `AuthProbe`, `EtcdControlPlane::connect_with_auth`, `ControlPlane::probe_auth` | Experimental | Per-node etcd authentication with a password file and tokens, and the probe that detects authentication turned off (new in 1.8, [ADR 0035](architecture/0035-per-node-etcd-authentication.md)) |
-| `EtcdObserver`, `EtcdRpc`, `EtcdOutcome` | Experimental | Observation of each request the etcd client sends: its gateway call and outcome, closed sets for metric labels, and its duration (new in 1.8) |
+| `EtcdObserver`, `EtcdRpc`, `EtcdOutcome`, `EtcdAuthReason`, `EtcdAuthOutcome` | Experimental | Observation of each request the etcd client sends (its gateway call, outcome and duration) and of each authentication (its reason and outcome), closed sets for metric labels (new in 1.8) |
 
 ## Rust: `knotrel-client`
 
