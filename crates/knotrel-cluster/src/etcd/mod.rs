@@ -1,8 +1,10 @@
 //! The etcd v3 implementation of [`ControlPlane`].
 
+mod auth;
 mod codec;
 #[cfg(test)]
 mod fake;
+mod observer;
 mod transport;
 mod watch;
 
@@ -11,10 +13,12 @@ mod tests;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
+use crate::auth::{AuthProbe, EtcdAuth};
 use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{
     ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
@@ -28,7 +32,10 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, Plan, TenantState, View, Write};
 use crate::token::TransferToken;
 
-use codec::{Key, Layout, base64_decode, base64_encode, prefix_end};
+pub use observer::{EtcdAuthOutcome, EtcdAuthReason, EtcdObserver, EtcdOutcome, EtcdRpc};
+
+use codec::{Key, Layout, prefix_end};
+pub(crate) use codec::{base64_decode, base64_encode};
 use transport::{Failure, Lane, Transport};
 
 /// How often a transaction is retried when a value it read changed before
@@ -133,6 +140,7 @@ impl EtcdConfig {
 pub struct EtcdControlPlane {
     transport: Transport,
     layout: Layout,
+    auth: Arc<auth::Authenticator>,
 }
 
 impl EtcdControlPlane {
@@ -145,6 +153,52 @@ impl EtcdControlPlane {
     /// not `https://host:port`, the prefix does not start and end with `/`,
     /// the timeout is zero, or a TLS file cannot be read or parsed.
     pub fn connect(config: EtcdConfig) -> Result<Self, ControlPlaneError> {
+        Self::connect_with_auth(config, EtcdAuth::none())
+    }
+
+    /// Prepares a client that authenticates to etcd as `auth` says
+    /// ([ADR 0035](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md)):
+    /// with [`EtcdAuthMode::Password`](crate::EtcdAuthMode::Password) or
+    /// [`EtcdAuthMode::Transition`](crate::EtcdAuthMode::Transition) it
+    /// authenticates as the etcd user on first use and sends the token with
+    /// every request. Like [`Self::connect`], it opens no connection.
+    ///
+    /// With authentication on, etcd's gateway refuses a client certificate
+    /// that has a common name, so the node's certificate must have none.
+    /// Every request refused with code 16, or with code 3 "revision of auth
+    /// store is old" or "user name is empty", applied nothing: the client
+    /// authenticates again and retries it once.
+    ///
+    /// [`ControlPlane::probe_auth`] runs the authentication probe; after a
+    /// probe finds authentication turned off without a rollback record,
+    /// every other request fails with [`ControlPlaneError::Unavailable`]
+    /// before anything is sent, keep-alives included, until a probe finds
+    /// it on again.
+    ///
+    /// ```no_run
+    /// use knotrel_cluster::{EtcdAuth, EtcdConfig, EtcdControlPlane};
+    ///
+    /// let config = EtcdConfig::new(
+    ///     vec!["https://etcd-0.internal:2379".into()],
+    ///     "/etc/knotrel/etcd-ca.pem",
+    ///     "/etc/knotrel/n1.pem",
+    ///     "/etc/knotrel/n1-key.pem",
+    /// );
+    /// let auth = EtcdAuth::password("n1", "/etc/knotrel/etcd-password");
+    /// let cp = EtcdControlPlane::connect_with_auth(config, auth)?;
+    /// # let _ = cp;
+    /// # Ok::<(), knotrel_cluster::ControlPlaneError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::connect`], and [`ControlPlaneError::Invalid`] when
+    /// a mode other than `none` has no user name, or its password file
+    /// cannot be read or is empty.
+    pub fn connect_with_auth(
+        config: EtcdConfig,
+        auth: EtcdAuth,
+    ) -> Result<Self, ControlPlaneError> {
         if !config.prefix.starts_with('/') || !config.prefix.ends_with('/') {
             return Err(ControlPlaneError::Invalid(
                 "the etcd key prefix must start and end with '/'".to_owned(),
@@ -162,24 +216,39 @@ impl EtcdControlPlane {
             &config.key_file,
             config.request_timeout,
         )?;
+        let auth = Arc::new(auth::Authenticator::new(auth, &config.prefix)?);
         Ok(Self {
             transport,
             layout: Layout::new(&config.prefix),
+            auth,
         })
+    }
+
+    /// Tells `observer` of every request this client sends to etcd: which
+    /// gateway call, how it ended and how long it took. A server uses it for
+    /// its etcd metrics.
+    #[must_use]
+    pub fn with_observer(mut self, observer: std::sync::Arc<dyn EtcdObserver>) -> Self {
+        self.transport.set_observer(observer);
+        self
     }
 
     // ----- Gateway calls ------------------------------------------------------
 
     async fn call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
         let body = serde_json::to_vec(body).expect("a JSON value always encodes");
-        self.transport.post(Lane::Catalog, path, body).await
+        self.auth
+            .post(&self.transport, Lane::Catalog, path, body)
+            .await
     }
 
     /// A lease call, on the connections reserved for them
     /// ([`Lane::Lease`]): catalog traffic cannot hold up a keep-alive.
     async fn lease_call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
         let body = serde_json::to_vec(body).expect("a JSON value always encodes");
-        self.transport.post(Lane::Lease, path, body).await
+        self.auth
+            .post(&self.transport, Lane::Lease, path, body)
+            .await
     }
 
     async fn range(&self, body: Json) -> ControlPlaneResult<(u64, Vec<Kv>)> {
@@ -1312,13 +1381,21 @@ impl ControlPlane for EtcdControlPlane {
             }});
             let body = serde_json::to_vec(&request).expect("a JSON value always encodes");
             let stream = self
-                .transport
-                .stream("/v3/watch", body)
+                .auth
+                .stream(&self.transport, "/v3/watch", body)
                 .await
                 .map_err(Failure::for_read)?;
-            let watcher: Box<dyn Watcher> =
-                Box::new(watch::EtcdWatcher::new(stream, self.layout.clone(), scope));
+            let watcher: Box<dyn Watcher> = Box::new(watch::EtcdWatcher::new(
+                stream,
+                self.layout.clone(),
+                scope,
+                Arc::clone(&self.auth),
+            ));
             Ok(watcher)
         })
+    }
+
+    fn probe_auth(&self) -> BoxFuture<'_, ControlPlaneResult<AuthProbe>> {
+        Box::pin(self.auth.probe(&self.transport))
     }
 }

@@ -529,17 +529,18 @@ exactly-once delivery guarantee.
 | `GET /ready` | 200 | `{"status":"ready"}` | Initialized and accepting graph work. In source-managed mode, requires verified synchronization barrier and active feeder lease. |
 | `GET /ready` | 503 | `{"status":"starting"}` | Router built, listener not yet serving. |
 | `GET /ready` | 503 | `{"status":"draining"}` | Shutdown has begun. |
-| `GET /ready` | 503 | `{"status":"unavailable"}` | The graph worker failed (panic or lost task). Work is rejected with `unavailable`; restart the process. |
+| `GET /ready` | 503 | `{"status":"unavailable"}` | The graph worker failed (panic or lost task). Work is rejected with `unavailable`; restart the process. In cluster mode also while the node is stopped because etcd authentication was turned off without the rollback record (`KNOTREL_CLUSTER_ETCD_AUTH`); it becomes ready again by itself once authentication is on. |
 | `GET /ready` | 503 | `{"status":"uninitialized"}` | Source-managed mode: server started, awaiting initial baseline import. |
 | `GET /ready` | 503 | `{"status":"loading"}` | Source-managed mode: initial baseline candidate is being parsed/constructed off-lock. |
 | `GET /ready` | 503 | `{"status":"catching_up"}` | Source-managed mode: baseline or replacement image published; streaming updates toward barrier. |
 | `GET /ready` | 503 | `{"status":"stale"}` | Source-managed mode: feeder lease expired against host monotonic clock without heartbeat. |
 | `GET /ready` | 503 | `{"status":"desynchronized"}` | Source-managed mode: unrepairable source gap, conflicting duplicate, predecessor mismatch, or source epoch reset. |
+| `GET /ready/cluster` | 200 or 503 | `{"status":"ready","reasons":[]}` | Experimental, new in 1.8: whether this node serves its graphs. In cluster mode it adds the cluster's conditions to `/ready`; otherwise it answers as `/ready`. See [cluster readiness](#cluster-readiness-cluster-mode-experimental). |
 
 #### Readiness evaluation precedence
 
 Readiness enforces a strict evaluation precedence (seven not-ready levels, then ready):
-1. **Permanent worker failure:** `503 unavailable` (worker panic or aborted task).
+1. **Permanent worker failure:** `503 unavailable` (worker panic or aborted task); in cluster mode also while etcd authentication is unexpectedly off, until it is on again.
 2. **Draining:** `503 draining` (SIGINT/SIGTERM received, shutdown in progress).
 3. **Starting:** `503 starting` (router constructed, listener not yet serving).
 4. **Uninitialized / Loading:** `503 uninitialized` or `503 loading` (no published graph image).
@@ -558,8 +559,8 @@ rather than `starting` before readiness. Embedded routers created with `router(.
 `unavailable` if a graph worker fails or panics. `router_with_lifecycle(config, lifecycle)` exposes all
 lifecycle phases, and `serve(...)` drives them: `starting` before `serve` marks the lifecycle ready,
 then the states above, and `503 draining` from the moment the drain begins, whatever the
-synchronization status, while `GET`/`HEAD` on `/health` and `/ready` (and on `/metrics` when
-enabled) stay answerable and every other request, including another method on those paths, gets
+synchronization status, while `GET`/`HEAD` on `/health`, `/ready` and `/ready/cluster` (and on
+`/metrics` when enabled) stay answerable and every other request, including another method on those paths, gets
 `503 shutting_down` with `Connection: close`. This behavior is stable
 ([stability.md](stability.md)).
 
@@ -937,13 +938,15 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_DATA_DIR` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md); [persisted graphs](#persisted-graphs-experimental-new-in-14)). Path of the data directory: the catalog of persisted graphs and one directory per graph, `graphs/<graph_id>/`. Created if missing and locked at startup, after every other setting is validated; startup fails if another process holds the lock, the directory cannot be created, read or locked, it needs a storage format upgrade that `KNOTREL_STORAGE_FORMAT_UPGRADE` does not allow, the catalog is corrupt, of an unknown format version or holds more than `KNOTREL_MAX_GRAPHS` graphs, or a catalogued graph cannot be reopened with the current settings (an engine without topology lifecycle support while `KNOTREL_TOPOLOGY_LIFECYCLE=true`, or more graphs for a tenant than `KNOTREL_TENANT_MAX_GRAPHS`). In source-managed mode the default graph's snapshots are in `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. The logs and checkpoints of [durable graphs](#durable-graphs-experimental-new-in-14) are in `graphs/<graph_id>/wal/` and `graphs/<graph_id>/snapshots/`; startup also fails if a durable graph's log is missing, locked or corrupt, has a gap, or replays differently. With `KNOTREL_MODE=durable` the default graph's log is created on first start in `graphs/default/wal/`, or the graph is recovered from it; startup fails if `graphs/default/` holds checkpoints or snapshots but no log. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR` | unset (nothing persisted) |
 | `KNOTREL_WAL_CHECKPOINT_BYTES` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md); [durable graphs](#durable-graphs-experimental-new-in-14)). Log bytes written since the newest checkpoint of a durable graph after which an automatic checkpoint is taken in the background; `0` or 1 048 576 (1 MiB) to 1 099 511 627 776 (1 TiB). `0` takes none: checkpoints are then only taken on demand, and the log grows until one is. It also sets the size of the log's segment files, a quarter of it from 256 KiB to 64 MiB, which bounds how much log is kept ([log space](#durable-graphs-experimental-new-in-14)) | `67108864` (64 MiB) |
 | `KNOTREL_STORAGE_FORMAT_UPGRADE` | Experimental (new in 1.5, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md) decision 7). Exactly `true` or `false`; `true` requires `KNOTREL_DATA_DIR`. `true` allows the server to rewrite a data directory whose files hold an older format version, which this release reads but no longer writes, into the newest version, before it opens the directory. With `false`, such a directory fails startup with the format, the version found and the version required, and nothing is written. After an upgrade the previous release can no longer open the directory: take backups first, since restoring one with the previous release is the only way back. An upgrade interrupted by a crash is finished at the next start, with or without the opt-in. Outside cluster mode no format of this release needs an upgrade: a 1.4 data directory opens unchanged either way. Cluster mode upgrades the catalog to version 2 at its first start ([storage format versions](compatibility.md#71-storage-format-versions)) | `false` |
-| `KNOTREL_CLUSTER` | Experimental (new in 1.5, [cluster mode](#cluster-mode-experimental-new-in-15)). Exactly `true` or `false`. `true` turns cluster mode on and requires `KNOTREL_DATA_DIR`, `KNOTREL_STORAGE_FORMAT_UPGRADE=true` (cluster mode records ownership epochs in a newer catalog format), and every `KNOTREL_CLUSTER_*` setting below except the cutover bound, the tenant quota and anti-affinity. With `false`, every `KNOTREL_CLUSTER_*` variable fails startup, and the server opens no connection to etcd | `false` |
+| `KNOTREL_CLUSTER` | Experimental (new in 1.5, [cluster mode](#cluster-mode-experimental-new-in-15)). Exactly `true` or `false`. `true` turns cluster mode on and requires `KNOTREL_DATA_DIR`, `KNOTREL_STORAGE_FORMAT_UPGRADE=true` (cluster mode records ownership epochs in a newer catalog format), and every `KNOTREL_CLUSTER_*` setting below except the cutover bound, the tenant quota, anti-affinity and etcd authentication. With `false`, every `KNOTREL_CLUSTER_*` variable fails startup, and the server opens no connection to etcd | `false` |
 | `KNOTREL_CLUSTER_NODE_ID` | Experimental (new in 1.5). This node's identifier, unique in the cluster: 1 to 64 ASCII letters, digits, `.`, `_` and `-` | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` or `https://` origin where clients reach this node, such as `https://n1.example:8080`, returned in owner hints and in `GET /v1/info`: a host (name, IPv4 address or bracketed IPv6 address) and an optional port, with no user information, path, query or fragment; one trailing `/` is removed. At most 2048 bytes | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_INTERNAL_LISTEN` | Experimental (new in 1.5). IP socket address of the internal listener for migration traffic, on a network that only cluster nodes reach ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)); it must differ from `KNOTREL_ADDR` and is never shown to clients | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL` | Experimental (new in 1.5). The `http://` origin other cluster nodes use to reach this node's internal listener, such as `http://10.0.0.1:7000`, with the same rules as `KNOTREL_CLUSTER_ADVERTISE_URL`. The internal transfer runs over plain HTTP on a private network or mesh ([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)): startup fails with an `https://` value, as native TLS is planned (#223). Set it when the internal listener binds every interface and the other nodes reach it at another address than the client URL's host, or through a proxy. Never shown to clients | `http://` and `KNOTREL_CLUSTER_INTERNAL_LISTEN`; when that binds every interface, the host of `KNOTREL_CLUSTER_ADVERTISE_URL` with the internal listener's port |
 | `KNOTREL_CLUSTER_ETCD_ENDPOINTS` | Experimental (new in 1.5). Comma-separated etcd client origins, each `https://host:port` (1 to 16, distinct). etcd 3.5 or later, reached with TLS and a client certificate. The first start that reaches etcd records its cluster ID in the data directory; afterwards startup fails, and the node never joins, when the endpoints reach another etcd cluster (a wrong endpoint, or a rebuilt or restored etcd). An etcd that cannot be reached at startup is checked before the node joins | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ETCD_CA_FILE`, `KNOTREL_CLUSTER_ETCD_CERT_FILE`, `KNOTREL_CLUSTER_ETCD_KEY_FILE` | Experimental (new in 1.5). Nonempty paths of PEM files: the certificate authorities that sign etcd's server certificates, this node's client certificate chain, and its private key (PKCS #8, PKCS #1 or SEC 1) | none (required in cluster mode) |
+| `KNOTREL_CLUSTER_ETCD_AUTH` | Experimental (new in 1.8). `none`, `password` or `transition`: how this node authenticates to etcd ([etcd authentication](cluster-deployment.md#etcd-authentication)). `none` sends no credentials. `password` authenticates as the etcd user named `KNOTREL_CLUSTER_NODE_ID` with the password in `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`; startup fails when etcd has authentication off, and a node that finds it turned off while running stops serving within 10 seconds and reports `/ready` 503 `unavailable` until it is on again, unless root wrote the rollback record first. `transition` is for turning authentication on in a running cluster: it works without credentials while etcd has authentication off and behaves as `password` once it has seen it on, also after a restart (it keeps a record of that in the data directory, which `none` deletes) | `none` |
+| `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` | Experimental (new in 1.8). Path of a file holding this node's etcd password; one trailing line break is ignored. Required by `password` and `transition`, refused with `none`. Startup fails when the file cannot be read or is empty. While the node runs, a password that etcd refuses is retried with the last password etcd accepted, so writing the new password to the file before changing it in etcd never locks the node out | none (required by `password` and `transition`) |
 | `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | Experimental (new in 1.5, [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md)). ASCII decimal integer from 1 through 60000: how long writes to a graph may stay suspended in the cutover of a planned move before the move may be aborted | `5000` |
 | `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` | Experimental (new in 1.5). ASCII decimal integer, at least 1: the most created graphs a tenant may have in the whole cluster, graphs being deleted included. A creation over it answers 409 `graph_quota_exceeded` on any node. Set the same value on every node: each node applies its own value to the creations it receives. `KNOTREL_TENANT_MAX_GRAPHS` keeps counting each node's graphs | unset (no cluster-wide limit) |
 | `KNOTREL_CLUSTER_ANTI_AFFINITY` | Experimental (new in 1.5). `none` or `tenant`: how [placement](#cluster-mode-experimental-new-in-15) spreads new persisted graphs. `none` keeps a graph on the node that receives the creation when it has room. `tenant` sends it to the node with room that holds the fewest of the tenant's graphs (the receiving node on a tie), so losing one node takes as few of a tenant's graphs as possible; it reads up to 4000 of the tenant's catalog entries per creation. Set the same value on every node | `none` |
@@ -1882,6 +1885,7 @@ identifier inside the backup directory and never accept a filesystem path.
 | --- | --- |
 | `POST /v1/graphs/{graph_id}/backups` | 201: writes one backup of the graph, optional body `{"backup_id": "..."}` |
 | `GET /v1/backups?graph_id=&limit=` | The tenant's complete backups, newest first (`limit` 1–1000, default 100; `truncated` when more match) |
+| `GET /v1/backups?scope=cluster&graph_id=&limit=` | New in 1.8, cluster mode: the same on every node of the cluster, each backup with the node that holds it ([backups in a cluster](#backups-in-a-cluster)) |
 | `GET /v1/backups/{backup_id}` | One backup, from its manifest |
 | `POST /v1/backups/{backup_id}/restore` | 201: a new graph restored from the backup, optional body `{"keep_graph_id": true}` |
 | `POST /v1/graphs/{graph_id}/replace` | 200: the graph's content replaced with a backup of it, body `{"backup_id": "..."}` (durable graphs; `external/snapshot` graphs new in 1.5) |
@@ -2134,10 +2138,13 @@ Until the barrier, the graph's sync status is not `ready`, as for a restored
 snapshot. A `source_managed` graph that is uninitialized or desynchronized
 cannot move.
 
-**Backups and owner loss.** Backup directories are per node: after a move,
-`GET /v1/backups` on the new owner does not list backups taken on the old
-one. A restore that keeps the identity of a graph still in the cluster
-catalog answers 409 `graph_id_taken`. A graph whose owner is lost comes back
+**Backups and owner loss.** Backup directories are per node: a move does
+not take a graph's backups along, and `GET /v1/backups` lists only the
+receiving node's backups. From 1.8, `GET /v1/backups?scope=cluster` on any
+node lists them on every node, with the node that holds each
+([backups in a cluster](#backups-in-a-cluster)). A restore that keeps the
+identity of a graph still in the cluster catalog answers 409
+`graph_id_taken`. A graph whose owner is lost comes back
 only on a node given that owner's data
 ([adoption](#cluster-administration-cluster-mode-experimental)), or it can be
 deleted from any node
@@ -2162,6 +2169,49 @@ the internal listener is never shown:
 ```
 
 Without cluster mode the `cluster` object is absent.
+
+### Cluster readiness (cluster mode, Experimental)
+
+New in 1.8. `/ready` describes the node and its default graph, as in 1.4,
+and does not look at the cluster. `GET /ready/cluster` answers whether the
+node serves its graphs: 200 `{"status":"ready","reasons":[]}` only when
+`/ready` answers 200 and none of these reasons holds:
+
+| Reason | Meaning |
+| --- | --- |
+| `no_lease` | The node holds no valid node lease, so it serves no graph: it has not joined the cluster yet, its lease expired, or it left the cluster at the end of a graceful shutdown. |
+| `etcd_unreachable` | The node's last join or lease renewal did not reach etcd. The node may still serve its graphs until its lease ends, but it can neither renew the lease nor claim graphs, and it cannot find the owners of other graphs. |
+| `claiming` | Since it started, the node has not finished completing or aborting its moves and claiming its graphs again. |
+| `cutover_stuck` | A move from this node is in a write cutover that outlasted `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet, so the graph's writes keep getting 503 `graph_moving`. |
+
+Otherwise it answers 503. `status` is then the state `/ready` reports when
+`/ready` is not ready (`draining`, for example), and otherwise the first
+reason; `reasons` lists every reason that holds, in the order of the table:
+
+```json
+{"status":"claiming","reasons":["claiming"]}
+{"status":"no_lease","reasons":["no_lease","etcd_unreachable"]}
+{"status":"draining","reasons":["no_lease"]}
+{"status":"unavailable","reasons":["no_lease"]}
+```
+
+The last one is a node that stopped because etcd authentication was turned
+off unexpectedly: `/ready` then answers `unavailable` (see
+[`KNOTREL_CLUSTER_ETCD_AUTH`](#startup-configuration-and-engine-selection)).
+
+Treat any `status` other than `ready`, and any reason not in the table, as
+not ready: later releases may add reasons. No reason names a graph or a
+tenant.
+
+The route is a probe, like `/ready`: it needs no role beyond the probe's,
+takes no graph lock or admission permit, never calls etcd (the reasons are
+what the node last learned, at most one lease renewal old), carries
+`Cache-Control: no-store`, is not rate limited, and is answered while the
+node drains. Outside cluster mode it answers as `/ready`, with an empty
+`reasons` list. Use it to wait for a restarted node in a
+[rolling restart](cluster-deployment.md#rolling-restarts-and-upgrades), and as
+the readiness probe of an orchestrator in cluster mode. Keep `/ready` where a
+probe must not depend on etcd.
 
 ### Cluster administration (cluster mode, Experimental)
 
@@ -2387,11 +2437,71 @@ copy finishes. A graph the node serves, or one it keeps no such copy of,
 answers 404 `graph_not_found`; delete a served graph with
 `DELETE /v1/graphs/{graph_id}`.
 
+### Backups in a cluster
+
+New in 1.8 ([#406](https://github.com/knotrel/knotrel/issues/406)). Each
+node keeps its backups in its own `KNOTREL_BACKUP_DIR`, and a move does not
+take them along. To find a graph's backups wherever they are, send
+`GET /v1/backups?scope=cluster&graph_id=<id>` to any node. The roles are
+those of every backup route: `graph-admin` on the tenant, or `tenant` with
+`tenant-admin`. The role and the tenant are checked before anything else:
+a refused request reads no backup and contacts no other node, and a graph
+of another tenant lists nothing, like an unknown graph.
+
+The node lists its own backups and asks every other registered node for the
+tenant's, over their [internal listeners](#internal-listener-cluster-mode-experimental),
+all at once and each within 5 seconds. The answer:
+
+```json
+{
+  "backups": [
+    {"object": "backup", "backup_id": "g_…-1765958400000", "graph_id": "g_…", "node": "n2", "…": "…"}
+  ],
+  "truncated": false,
+  "partial": true,
+  "nodes": [
+    {"node": "n1", "status": "listed"},
+    {"node": "n2", "status": "listed"},
+    {"node": "n3", "status": "unreachable"}
+  ]
+}
+```
+
+- `backups` are newest first, across all nodes, cut at `limit`
+  (`truncated` when more match). Each has the backup resource's fields and
+  `node`, the node that holds it.
+- `nodes` names every node asked, this one included, with its status:
+  `listed`; `backups_disabled` (no backup directory, so no backups);
+  `unreachable` (no answer within 5 seconds, or its internal listener
+  refused the connection); `failed` (an error, such as a backup directory
+  that cannot be read, or an answer that is not a valid listing; none of its
+  entries is kept).
+- `partial` is `true` when a node is `unreachable` or `failed`: its backups
+  may be missing. Ask again once it is back.
+- A node whose cluster lease has expired is no longer registered, so it is
+  neither asked nor listed, and the listing does not say it is missing. Check
+  `GET /v1/cluster/nodes` when you expect a node's backups.
+
+Without cluster mode, `scope=cluster` answers 422 `invalid_request`. A node
+without a backup directory answers this scope too, and lists the others. If
+the cluster catalog cannot be read, the answer is 503 `cluster_unavailable`.
+
+**Restoring a backup listed on another node.** A restore reads the node's
+own backup directory, so send `POST /v1/backups/{backup_id}/restore` to the
+node named in `node` (its client URL is the `url` that
+`GET /v1/cluster/nodes` lists). The
+restored graph is a new graph, created on that node. Keeping the original
+identifier (`keep_graph_id`) is refused while the graph is still in the
+cluster catalog, as on a single node. Restoring from another node directly
+is planned ([#418](https://github.com/knotrel/knotrel/issues/418)).
+
 ### Internal listener (cluster mode, Experimental)
 
 In cluster mode each node also listens on `KNOTREL_CLUSTER_INTERNAL_LISTEN`
 for the data of planned moves between nodes
-([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)). Its
+([ADR 0029](architecture/0029-migration-transport-trust-boundary.md)) and,
+from 1.8, for the backup listings of
+[backups in a cluster](#backups-in-a-cluster). Its
 routes are for cluster nodes only, are described in a separate
 specification, [openapi-internal.yaml](openapi-internal.yaml), and may change
 between releases. The listener serves no client route, clients never need
@@ -2434,6 +2544,7 @@ before it reads anything about the graph.
 | `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
 | `POST /internal/v1/transfers/{graph_id}/cutover` | The write cutover: `{"cutover_position": "<decimal>"}` |
 | `GET /internal/v1/transfers/{graph_id}/image` | The snapshot a `source_managed` graph moves as, `application/octet-stream` |
+| `GET /internal/v1/backups?tenant=&graph_id=&limit=` | New in 1.8: this node's backups of one tenant, metadata only (no backup file), for [backups in a cluster](#backups-in-a-cluster); no transfer headers |
 
 A durable graph moves as its newest checkpoint and the later log records:
 the first three routes, then the cutover. A `source_managed` graph with

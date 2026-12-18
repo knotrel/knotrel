@@ -4,6 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use crate::auth::AuthProbe;
 use crate::error::ControlPlaneError;
 use crate::ids::{
     ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
@@ -56,6 +57,27 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// ([`EtcdClusterId`]): a rebuilt or another cluster answers another
     /// one.
     fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>>;
+
+    /// Runs one authentication probe
+    /// ([ADR 0035](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md)
+    /// decision 1): whether authentication is on, and what the rollback
+    /// record says. A node runs it every 5 seconds.
+    ///
+    /// After an outcome of [`AuthProbe::Disabled`], every other operation
+    /// fails with [`ControlPlaneError::Unavailable`] and changes nothing,
+    /// keep-alives included, until a probe finds authentication on again.
+    ///
+    /// The default implementation answers [`AuthProbe::NotUsed`]: a control
+    /// plane without authentication has nothing to probe.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Unavailable`] when the probe got no answer or an
+    /// unexpected one: it proves nothing either way, and the node probes
+    /// again at the next interval.
+    fn probe_auth(&self) -> BoxFuture<'_, ControlPlaneResult<AuthProbe>> {
+        Box::pin(std::future::ready(Ok(AuthProbe::NotUsed)))
+    }
 
     // ----- Leases and membership ----------------------------------------
 

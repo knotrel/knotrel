@@ -63,6 +63,34 @@ fn a_closed_gate_refuses_writes_until_it_opens() {
     gates.begin("g", Epoch::new(2), deadline).unwrap();
 }
 
+#[test]
+fn a_cutover_is_stuck_once_its_bound_passed_or_its_outcome_is_unknown() {
+    let gates = gates();
+    let now = Instant::now();
+    let epoch = Epoch::new(1);
+    // Writes in flight are no cutover.
+    let ticket = gates.admit("g", now).unwrap();
+    assert!(!gates.stuck(now));
+    // Within its bound a cutover is not stuck; from the bound on it is.
+    let deadline = now + Duration::from_secs(5);
+    gates.begin("g", epoch, deadline).unwrap();
+    assert!(!gates.stuck(now));
+    assert!(gates.stuck(deadline));
+    let position = CutoverPosition(7);
+    gates.record("g", epoch, SourceStatus::Cutover { position }, deadline);
+    assert!(gates.stuck(deadline + Duration::from_millis(1)));
+    // An unknown outcome is stuck at once, until the move ends.
+    gates.record("g", epoch, SourceStatus::Uncertain, deadline);
+    assert!(gates.stuck(now));
+    // Handed over, the graph's writes go to its new owner.
+    gates.record("g", epoch, SourceStatus::HandedOver, deadline);
+    assert!(!gates.stuck(deadline));
+    gates.record("g", epoch, SourceStatus::Resumed, deadline);
+    assert!(!gates.stuck(deadline));
+    drop(ticket);
+    assert!(gates.graphs.lock().is_empty());
+}
+
 #[tokio::test]
 async fn draining_waits_for_the_last_ticket() {
     let gates = gates();

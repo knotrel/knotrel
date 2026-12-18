@@ -509,6 +509,13 @@ async fn backup_requests_are_checked() {
     assert_eq!(missing.code(), "graph_not_found");
     let bad_limit = get(&app, "/v1/backups?limit=0").await;
     assert_eq!(bad_limit.status, StatusCode::UNPROCESSABLE_ENTITY);
+    // Cluster scope needs cluster mode; node scope is the default.
+    let cluster = get(&app, "/v1/backups?scope=cluster").await;
+    assert_eq!(cluster.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(cluster.code(), "invalid_request");
+    let node = get(&app, "/v1/backups?scope=node").await;
+    assert_eq!(node.status, StatusCode::OK);
+    assert!(node.body.get("nodes").is_none(), "{}", node.body);
 
     // Without a backup directory, every route is disabled.
     drop(app);
