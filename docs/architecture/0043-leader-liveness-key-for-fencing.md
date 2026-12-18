@@ -17,7 +17,8 @@ local deadlines), [ADR 0038](0038-per-graph-replication-protocol.md)
 the identity ADRs proposed in
 [#414](https://github.com/knotrel/knotrel/pull/414): ADR 0033 decisions 6
 and 7 (revocation; the keep-alive residual), ADR 0035 (per-node etcd users), ADR 0037
-(per-node write isolation, #409).
+(per-node write isolation, #409), and [ADR 0045](0045-signed-handover-receipts.md) (which records readers
+believe, replacing ADR 0037 decision 4).
 
 ## Context
 
@@ -58,15 +59,23 @@ can write under `/knotrel/n/<n>/`.
    - candidate X observed `n/<ℓ>/alive` at revision r_obs, at its local
      time t_obs. Since then, X's monotonic clock has advanced by at least
      T_live × (1 + ρ). T_p compares `mod_revision(n/<ℓ>/alive) == r_obs`.
+
+   The second path replaces only the fencing precondition. X's record
+   still needs a lasting justification under [ADR 0045](0045-signed-handover-receipts.md) decision 2:
+   the operator record for a manual promotion. For automatic failover that
+   justification is open, to be decided before #412
+   ([ADR 0042](0042-promotion-and-fencing.md) decision 6).
 4. **Old claims become void by epoch.** After a promotion through the
    second path, the old claim may still exist, kept alive by someone. A
-   claim therefore counts only when its epoch equals the catalog epoch E,
-   in routing, in serving checks and in every transaction that requires
-   "no claim". This amends ADR 0026 decision 3 and ADR 0037 decision 5. The
-   stale claim disappears when its lease ends, or by a root revoke, with no
-   effect meanwhile.
-5. **Scope.** Automatic and manual promotion of replicated graphs. Whether
-   adoption (ADR 0031) also uses the second path is Q2.
+   claim counts only when it is the current record's node's claim at the
+   catalog epoch E, in routing, in serving checks and in every transaction
+   that requires "no claim". Under the #409 layout this rule is already
+   part of [ADR 0045](0045-signed-handover-receipts.md) decision 2, where E is the epoch of the current
+   record. This ADR applies it to the 1.5 claims of ADR 0026 decision 3,
+   and to ADR 0037 decision 5 unchanged. The stale claim disappears when
+   its lease ends, or by a root revoke, with no effect meanwhile.
+5. **Scope.** Automatic and manual promotion of replicated graphs.
+   Adoption (ADR 0031) does not use the second path (Q2).
 
 ## Proof obligations
 
@@ -91,7 +100,8 @@ cover the design; PO8 to PO11 state the clock assumptions it rests on.
   Such writes can delay a promotion, never allow an unsafe one.
 - **PO3. Void claims are void everywhere.**
   - No route, serving check, handover, adoption or creation treats a claim
-    with an epoch below E as live.
+    with an epoch below E as live. Under the #409 layout, E is the epoch of
+    the current record of ADR 0045 decision 2.
   - A partitioned node that has not yet learned E is already past D,
     because its liveness writes fail.
 - **PO4. Liveness.** A leader whose liveness writes keep succeeding is
@@ -101,7 +111,8 @@ cover the design; PO8 to PO11 state the clock assumptions it rests on.
   graceful release keep their rules. A switchover record blocks T_p as
   today (ADR 0042 decision 5).
 - **PO6. Invariants kept.** INV-1 to INV-6 of ADR 0038 hold unchanged, with
-  "claim exists" read as "a claim at epoch E exists".
+  "claim exists" read as "a claim at epoch E exists", and E as the epoch
+  of the current record of ADR 0045 decision 2 under the #409 layout.
 - **PO7. Revocation outcomes.** "Revoke ownership" in ADR 0033 decision 6
   removes the node's write role. That stops its liveness writes, so its
   graphs become promotable after T_live, with no root lease revoke and
@@ -238,8 +249,9 @@ does not behave. Each comes with cases for the history checker of
   no history.
 - **Watches.** Replicas watch the liveness keys of the leaders they
   follow: one key per leader node, not per graph.
-- **Complexity.** A second deadline, and void-by-epoch claims, across
-  ADRs 0026, 0031, 0037 and 0042.
+- **Complexity.** A second deadline across ADRs 0026, 0031 and 0042. The
+  void-by-epoch claims are already part of ADR 0045 under the #409
+  layout.
 
 ## Compatibility
 

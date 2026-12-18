@@ -12,6 +12,12 @@ chose option A for Q1 to Q6, and asked for three things:
   design to evaluate in the #409 model, not for implementation. Until that
   evaluation ends, option A of Q7 (decision 7) is the state.
 
+On 2026-12-18 the maintainer approved
+[ADR 0045](0045-signed-handover-receipts.md), which replaces ADR 0037
+decision 4. Decision 6 follows it: readers justify a manually promoted
+record by the operator record alone, and the justification of automatic
+failover under #409 is open, to be decided before #412 (TRACKING_ISSUE).
+
 Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) (manual promotion,
@@ -50,7 +56,9 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    - **What it requires:**
      - the catalog epoch to be e;
      - **no claim to remain for the graph**: the old leader released it, or
-       its node lease expired by etcd's clock;
+       its node lease expired by etcd's clock. Under the #409 layout this
+       means no claim of the current record's node at the catalog epoch
+       (ADR 0045 decision 2);
      - the candidate to be in `in_sync` in the replica-set record at
        epoch e, whose revision the transaction compares. A promotion that
        accepts data loss skips this requirement (decision 2);
@@ -117,12 +125,17 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
    4. **The leader records P.** It writes P in a migration record whose
       destination is the target. Commit and abort exclude each other, as in
       ADR 0028 decision 4.
-   5. **The target claims e + 1** once the old claim is released.
+   5. **The target claims e + 1** once the old claim is released. Under
+      the #409 layout, a switchover is a handover: the leader signs a
+      receipt at commit, and the target's record carries it
+      ([ADR 0045](0045-signed-handover-receipts.md) decisions 1 and 5).
 
    On abort, the leader resumes under epoch e. No data moves at cutover,
    so the write stop is usually one replication round plus two etcd
    transactions. Graphs without replication keep ADR 0028 unchanged.
-5. **Automatic failover (1.10.0).**
+5. **Automatic failover (1.10.0).** Under the #409 layout, how readers
+   justify the new leader's record is open, and needs its own decision
+   before #412 (decision 6). The trigger and the rules below stand.
    - **The trigger.** Each member of `in_sync` watches the graph's claim.
      When the claim disappears without a switchover record, it tries the
      transaction of decision 1. A claim disappears when the leader's node
@@ -160,35 +173,56 @@ promotion manual in 1.9.0 and automatic in 1.10.0.
      [ADR 0043](0043-leader-liveness-key-for-fencing.md) proposes a design
      that removes this dependency. It is to be evaluated with #409 and
      #412 before any approval of its implementation.
-6. **Under the #409 layout (depends on ADR 0037).** In ADR 0037's
-   sketch, a node's record for a graph at epoch k counts only when the
-   previous owner's record hands the graph to it, or when it is the creation
-   record. A promotion is a handover that the old owner does not write. One
-   more justification is needed: node X's record at epoch e + 1 counts when
-   all of these hold:
-   - the previous owner's record at epoch e lists X in `in_sync` (or in
-     `replicas`, for a promotion that accepts data loss);
-   - the previous owner holds no claim;
-   - for a manual promotion, an operator record
-     `/knotrel/admin/promotions/<graph>` names X and e.
+6. **Under the #409 layout (ADR 0037, with [ADR 0045](0045-signed-handover-receipts.md)).** ADR 0045
+   decision 2 says which record readers believe. A node's record counts
+   when its creation, a receipt signed by the previous holder, or an
+   operator record justifies it, and the justified record with the highest
+   received epoch is current. A promotion is a change of owner that the
+   old owner does not sign, so it needs a justification of its own.
+   - **Manual promotion (1.9.0).** The promotion transaction (decision 1)
+     still requires:
+     - the previous owner's record at epoch e lists X in `in_sync` (or in
+       `replicas`, for a promotion that accepts data loss);
+     - the previous owner holds no claim.
 
-   **How automatic failover is authorized, compared with a manual
-   promotion:**
+     Readers, however, justify X's record at epoch e + 1 by the operator
+     record `/knotrel/admin/promotions/<graph>` alone, which names X and e
+     (ADR 0045 decision 2, case 3). The previous owner's record is not part
+     of the lasting justification: its writer can change it later. A
+     compromised old leader that rewrote it after the promotion would
+     otherwise take the graph back, which is the flaw ADR 0045 corrects.
+   - **Automatic failover (1.10.0, #412): open.** Its justification was
+     "the previous owner's record at e lists X in `in_sync`". It has the
+     same flaw: a compromised old leader rewrites its record after the
+     failover, X loses its justification, and the old leader's record is
+     current again.
+     - **A leader-signed in-sync set does not close it.** A holder that
+       keeps an older signed set listing it looks the same as a replica
+       that an honest leader removed from `in_sync`, and keeps the older
+       set listing it (ADR 0045 review note, section 7).
+     - **So automatic failover needs its own architectural decision
+       before #412,** tracked in TRACKING_ISSUE. Candidate directions:
+       - an attestation by an in-sync quorum;
+       - the second path of [ADR 0043](0043-leader-liveness-key-for-fencing.md)
+         with a durable promotion witness;
+       - operator-only promotion until then.
+     - Until that decision, every promotion under the #409 layout is
+       manual. It does not block 1.8.0: replication writes no control-plane
+       key in 1.8.0 ([ADR 0038](0038-per-graph-replication-protocol.md)
+       decision 9).
+
+   **How the two are authorized:**
 
    | | Automatic failover (1.10.0) | Manual promotion (1.9.0) |
    | --- | --- | --- |
-   | Who decided that X may take over | the previous owner, in advance: it listed X in `in_sync`, in its own record, while it owned the graph | the operator, at the time: the record `/knotrel/admin/promotions/<graph>`, written with operator etcd credentials |
+   | Who decides that X may take over | open: the decision tracked in TRACKING_ISSUE | the operator, at the time: the record `/knotrel/admin/promotions/<graph>`, written with operator etcd credentials |
+   | What justifies X's record for readers | open | the operator record alone (ADR 0045 decision 2, case 3) |
    | What shows the old owner can no longer commit | its claim is gone: released, or expired by etcd's clock | the same |
-   | Candidates outside the in-sync set | only if the previous owner's record carries the graph's automatic-loss consent (decision 8), set by a record update the owner applied | only if the operator record carries `accept_data_loss` |
+   | Candidates outside the in-sync set | only with the graph's automatic-loss consent (decision 8); where that consent is recorded is part of the open decision | only if the operator record carries `accept_data_loss` |
    | Who writes the new owner's record | X, under its own name | X, under its own name |
-   | What a compromised node can do | as the owner, list an accomplice, report false positions or in-sync sets, or set the consent, for graphs it owns, which it can already disrupt | nothing without the operator's credentials |
+   | What a compromised node can do | with the previous owner's record as justification, take the graph back after the failover: why this row is open | nothing without the operator's credentials |
 
-   In both cases, readers check the justification from records written by
-   others: the previous owner's record, and for a manual promotion the
-   operator's. Nothing X writes about itself makes it the owner. Automatic
-   failover adds no new authority: it uses authority that the previous
-   owner granted while it owned the graph, and that ADR 0037 already
-   trusts for handovers.
+   Nothing X writes about itself makes it the owner.
 7. **Fencing the old leader, and the three outcomes of a revocation.**
    The maintainer required revoking ownership, stopping service and full
    exclusion to be kept apart, without time guarantees that tests have not
@@ -357,9 +391,10 @@ With the checker of [ADR 0038](0038-per-graph-replication-protocol.md):
 
 ## Dependencies
 
-- ADR 0037 (#414): its rule on whose records count, extended by
-  decision 6, and its operator records under `/knotrel/admin/` (as for
-  adoption).
+- [ADR 0045](0045-signed-handover-receipts.md), which replaces ADR 0037 decision 4: its rule on which records
+  readers believe, and the operator record that justifies a manual
+  promotion (decision 6). ADR 0037 (#414): the layout, and its operator
+  records under `/knotrel/admin/` (as for adoption).
 - ADR 0033 (#414): the identity of the candidate and of the old leader on
   fetches.
 - #409 for the layout in which decision 6 applies.
@@ -379,7 +414,8 @@ consequences are in the history of
 - **Q5. Failure detection: (a).** The node lease only. ADR 0043 proposes a
   liveness key that would change what the lease decides.
 - **Q6. Manual promotion under #409: (a).** An operator record, as #414
-  Q11 decided.
+  Q11 decided. Under ADR 0045 it is also the record's lasting
+  justification (decision 6).
 - **Q7. Lease keep-alives: moved.** The maintainer prefers to design
   option B with #409 and #412. It is
   [ADR 0043](0043-leader-liveness-key-for-fencing.md), approved as a design

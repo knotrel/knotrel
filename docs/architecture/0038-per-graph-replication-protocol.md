@@ -6,14 +6,18 @@ decision with the formal invariants below. Issue:
 [#403](https://github.com/knotrel/knotrel/issues/403), design for
 [#162](https://github.com/knotrel/knotrel/issues/162) (1.9.0) and
 [#412](https://github.com/knotrel/knotrel/issues/412) (1.10.0). Nothing in
-this ADR is implemented.
+this ADR is implemented. On 2026-12-18 it was aligned with
+[ADR 0045](0045-signed-handover-receipts.md), which replaces ADR 0037
+decision 4 (decision 9, INV-3).
 
 Roadmap set by the maintainer:
 
 - **1.8.0:** security and control-plane isolation (ADRs 0033 to 0037; #409
   likely);
 - **1.9.0:** replication of durable graphs, with manual promotion;
-- **1.10.0:** automatic failover and replica reads.
+- **1.10.0:** automatic failover and replica reads. Under the #409
+  layout, automatic failover first needs its own decision on how readers
+  justify the new leader's record (ADR 0042 decision 6).
 
 This is the first of seven ADRs on replication, one decision each:
 
@@ -230,7 +234,8 @@ Facts this ADR builds on:
      read.
    - **No replication token; what every node can read.** Every node can
      read every Knotrel key: the `knotrel-read` role of ADR 0035
-     decision 3, and a compromised node in ADR 0037 decision 6. That
+     decision 3, and a compromised node in ADR 0037 decision 6 (as amended
+     by ADR 0045 decision 8). That
      includes the replica-set records and the transfer token of any move in
      progress ([ADR 0028](0028-planned-migration-and-bounded-cutover.md)),
      the only secret a node can read (ADR 0033 decision 7).
@@ -256,7 +261,8 @@ Facts this ADR builds on:
      is therefore a condition, not the mechanism that excludes.
 
      **What a compromised leader can do to its own replicas.** Under the
-     trust assumptions of ADR 0037 decision 6 (etcd, root, the PKI and
+     trust assumptions of ADR 0037 decision 6, as amended by ADR 0045
+     decision 8 (etcd, root, the PKI and
      operator records trusted; the attacker holds one node's credentials
      and runs arbitrary code), the guarantees of this ADR hold only for
      honest leaders. As the owner, a compromised node can already falsely
@@ -316,21 +322,41 @@ Facts this ADR builds on:
        removal from every replica set. Until the members restart, an open
        watch keeps showing it control-plane changes. That is a read-only
        exposure, which does not affect fencing.
-9. **etcd keys (depends on ADRs 0035 and 0037, #409).**
+9. **etcd keys (depends on ADRs 0035, 0037 and 0045, #409).**
    - **1.5 layout** (in use until #409 lands). The record is
      `/knotrel/replicas/<graph>`, written only by the leader, inside the
      `knotrel-write` grant of ADR 0035. Replicas write no key
-     for replication. **Open risk until #409 (ADR 0037):** `knotrel-write`
-     covers this key for every node, so a compromised node can add itself
-     to any graph's replica set. It then receives the graph's data stream
-     and becomes a promotion candidate. This is the same class of risk as
-     a self-chosen migration destination (ADR 0033 decision 7; threat
-     T8.17 in ADR 0034), and it closes with the same change.
-   - **#409 layout.** The replica set is part of the owner's record
-     `n/<owner>/graphs/<graph>`. A promotion is then a change of owner
-     without the old owner's cooperation, so #409's rule on whose records
-     count needs one more justification, defined in
-     [ADR 0042](0042-promotion-and-fencing.md) decision 6.
+     for replication. **Open risk until #409 (ADRs 0037 and 0045):**
+     `knotrel-write` covers this key for every node, so a compromised node
+     can add itself to any graph's replica set. It then receives the
+     graph's data stream and becomes a promotion candidate. This is the
+     same class of risk as a self-chosen migration destination (ADR 0033
+     decision 7; threat T8.17 in ADR 0034), and it closes with the same
+     change: per-node write isolation (ADR 0037), with the reader rule of
+     [ADR 0045](0045-signed-handover-receipts.md) decision 2, which
+     replaces ADR 0037 decision 4. Under
+     that rule, a node's record counts only when its creation, a receipt
+     signed by the previous holder, or an operator record justifies it.
+   - **#409 layout.** The replica set is a field of the owner's record
+     `n/<owner>/graphs/<graph>`. The keys replication relies on:
+     - `n/<owner>/graphs/<graph>`: the owner's record, with the replica
+       set and, when the owner received the graph by a handover, the
+       signed receipt field of ADR 0045 decision 1;
+     - `/knotrel/admin/keys/<node>/<kid>`: the operator's registry of node
+       signing keys, which every reader uses to verify receipts (ADR 0045
+       decision 3);
+     - `/knotrel/admin/promotions/<graph>`: the operator record that
+       justifies a manual promotion;
+     - `/knotrel/admin/anchors/<graph>`: the operator record that keeps a
+       holder justified when a key is revoked (ADR 0045 decision 3);
+     - `/knotrel/admin/layout`: the layout identifier that every receipt
+       names (ADR 0045 decision 4).
+
+     Replicas write none of them. A promotion is a change of owner that
+     the old owner does not sign, so it needs a justification of its own,
+     defined in [ADR 0042](0042-promotion-and-fencing.md) decision 6: the
+     operator record for a manual promotion; for automatic failover, a
+     decision still to be made before #412.
 
    - **Which layout ships.** The maintainer wants #409 (ADR 0037) in
      1.8.0, as a priority. Replication writes no control-plane key in
@@ -393,16 +419,16 @@ Facts this ADR builds on:
 These are the properties that the implementation must keep and that the
 history checker tests (Verification). They hold for honest nodes. A
 compromised leader can break them for the graphs it owns, and only those
-(decision 8; ADR 0037 decision 6). They are stated for one replicated
+(decision 8; ADR 0037 decision 6, as amended by ADR 0045 decision 8). They are stated for one replicated
 graph g.
 
 **Notation.**
 
 | Symbol | Meaning | Where it lives |
 | --- | --- | --- |
-| E | the catalog epoch of g | etcd: catalog entry (1.5 layout) or the owner's record `n/<owner>/graphs/<g>` (#409) |
+| E | the catalog epoch of g | etcd: catalog entry (1.5 layout) or the epoch of the current record under ADR 0045 decision 2 (#409) |
 | claim(n, e) | node n's ownership claim at epoch e, bound to n's lease | etcd: `claims/<g>` or `n/<n>/claims/<g>` |
-| RS^r | the replica-set record at etcd revision r: `replicas`, `in_sync` (written I^r), `ack`, `min_in_sync`, `epoch` | etcd: `replicas/<g>` or a field of the owner's record |
+| RS^r | the replica-set record at etcd revision r: `replicas`, `in_sync` (written I^r), `ack`, `min_in_sync`, `epoch` | etcd: `replicas/<g>` or a field of the current record (ADR 0045 decision 2) |
 | L_n | node n's log: records with a position and an epoch tag | n's data directory |
 | S_n, A_n | n's synced position and applied position | n, reported to the leader on each fetch |
 | K_e | the commit position of epoch e, known to the leader ℓ_e | ℓ_e's memory, sent in every fetch answer |
@@ -452,7 +478,9 @@ etcd transaction T_p with these preconditions:
    decision 8, and X ∈ `replicas`^r;
 4. no migration of g is in `cutover`;
 5. X recorded epoch e + 1 in its data directory before T_p;
-6. under #409, the justification of ADR 0042 decision 6.
+6. under #409, X's record at e + 1 is justified for readers as ADR 0042
+   decision 6 states (ADR 0045 decision 2), and "no claim" means no
+   claim of the current record's node at E.
 
 Postconditions: E = e + 1, the owner is X, claim(X, e + 1) exists,
 I = {X}, and `replicas` holds the old set without X, plus the old leader.
@@ -686,9 +714,12 @@ The latency, lag, failover and memory cells are in ADRs 0039, 0041 and
 - **ADR 0035 (#414):** the registration written only by its node, for the
   capability gate and the zone label of ADR 0041; the `knotrel-write` grant
   for the replica-set key.
-- **ADR 0037 (#414) and #409:** the key layout of decision 9 and ADR 0042
-  decision 6. Replicas write no key and hold no claim, so ADR 0037 needs no
-  replica namespace.
+- **ADR 0037 (#414) and #409:** the key layout of decision 9. Replicas
+  write no key and hold no claim, so ADR 0037 needs no replica namespace.
+- **[ADR 0045](0045-signed-handover-receipts.md):** which records readers believe (replacing ADR 0037
+  decision 4), the receipt field and the operator key registry of
+  decision 9, and the justification of a promotion in ADR 0042
+  decision 6.
 
 ## Decided questions
 
