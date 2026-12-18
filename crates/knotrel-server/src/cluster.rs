@@ -501,6 +501,9 @@ struct Inner {
     /// What the background tasks report for `GET /ready/cluster`
     /// ([`readiness`]).
     readiness: readiness::Signals,
+    /// The client of other nodes' internal listeners, shared by planned
+    /// moves and backup discovery ([`crate::internal`]).
+    internal: crate::internal::InternalClient,
 }
 
 /// Why [`pin_etcd_cluster`] refused the etcd cluster.
@@ -663,6 +666,7 @@ impl ClusterNode {
                 owners: Arc::default(),
                 auth: Mutex::default(),
                 readiness: readiness::Signals::default(),
+                internal: crate::internal::InternalClient::plain(),
             }),
         }
     }
@@ -1006,6 +1010,11 @@ impl ClusterNode {
     /// The cluster metrics of this node.
     pub(crate) fn telemetry(&self) -> &telemetry::ClusterTelemetry {
         &self.inner.link.telemetry
+    }
+
+    /// The client of other nodes' internal listeners ([`crate::internal`]).
+    pub(crate) fn internal_client(&self) -> &crate::internal::InternalClient {
+        &self.inner.internal
     }
 
     /// The control plane, for the migration transfer's checks (ADR 0029).

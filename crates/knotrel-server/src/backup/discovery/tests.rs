@@ -18,6 +18,8 @@ use knotrel_cluster::MemoryControlPlane;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use crate::internal::InternalClient;
+
 use super::*;
 use crate::auth::{Authentication, GatewayIdentity};
 use crate::graphs::Graphs;
@@ -593,7 +595,8 @@ fn a_node_with_an_unusable_internal_url_is_unreachable() {
         .build()
         .unwrap();
     for url in ["https://n1:7000", "http://", "http://n1:7000/path"] {
-        let part = runtime.block_on(remote_part("n1", url, "/".into()));
+        let client = InternalClient::plain();
+        let part = runtime.block_on(remote_part(&client, "n1", url, "/"));
         assert_eq!(part.status, NodeStatus::Unreachable, "{url}");
     }
 }

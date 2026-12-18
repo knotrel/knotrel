@@ -126,6 +126,7 @@ mod durable;
 mod graph;
 mod graph_data;
 mod graphs;
+mod internal;
 mod lifecycle;
 mod logging;
 mod metrics;

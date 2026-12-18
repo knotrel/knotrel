@@ -391,7 +391,12 @@ async fn a_gap_starts_the_copy_over_a_few_times() {
     let url = internal_url(&n1).await;
     let peer = |gaps| {
         Arc::new(Gaps {
-            inner: HttpPeer::new(&url, request.clone()).unwrap(),
+            inner: HttpPeer::new(
+                &crate::internal::InternalClient::plain(),
+                &url,
+                request.clone(),
+            )
+            .unwrap(),
             gaps: AtomicUsize::new(gaps),
         }) as Arc<dyn TransferPeer>
     };
@@ -427,7 +432,12 @@ async fn an_unsettled_move_is_left_as_it_is() {
     let this = prepared(&n1, &graphs, &id, &root).await;
     let (mut dest, request) = begin(&n1, &id).await;
     // The source does not answer: a recorded P is read from the record.
-    let silent = HttpPeer::new(&internal_url(&n1).await, request).unwrap();
+    let silent = HttpPeer::new(
+        &crate::internal::InternalClient::plain(),
+        &internal_url(&n1).await,
+        request,
+    )
+    .unwrap();
     n1.client.set_reachable(false);
     let error = this.cut_over(&mut dest, &silent).await.unwrap_err();
     assert!(matches!(error, MoveError::Copy(_)), "{error}");

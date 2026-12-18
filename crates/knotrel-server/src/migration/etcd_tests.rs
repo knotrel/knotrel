@@ -199,7 +199,12 @@ async fn on_etcd_an_aborted_move_closes_its_export_at_once() {
         token: mv.token().unwrap().expose_hex(),
     };
     let internal = plane.node(n0_id).await.unwrap().unwrap().value.internal_url;
-    let peer = HttpPeer::new(&internal, request.clone()).unwrap();
+    let peer = HttpPeer::new(
+        &crate::internal::InternalClient::plain(),
+        &internal,
+        request.clone(),
+    )
+    .unwrap();
     peer.open().await.unwrap();
     assert!(n0.exports.is_open(&request));
 
