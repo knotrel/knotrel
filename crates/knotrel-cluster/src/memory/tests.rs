@@ -2063,3 +2063,25 @@ fn simulated_authentication_refuses_what_etcd_would() {
         Err(ControlPlaneError::Unavailable(_))
     ));
 }
+
+/// Layout 2 (ADR 0037, ADR 0045, ADR 0047): the same transitions write
+/// per-node keys, which `KNOTREL_TEST_CONTROL_PLANE_LAYOUT=2` selects for
+/// whole suites.
+#[test]
+fn layout_2_writes_each_record_under_its_node() {
+    let plane = MemoryControlPlane::per_node(ManualClock::new());
+    let a = Node::join(&plane, "a");
+    let g = active_graph(&a, "g1");
+    assert_eq!(entry(&a.cp, &g).value.owner, a.id);
+    let state = plane.shared.state.lock().unwrap();
+    let store = state.per_node.as_ref().expect("layout 2");
+    let keys: Vec<String> = store.kv.range("n/a/").map(|(key, _)| key.clone()).collect();
+    for key in [
+        "n/a/graphs/g1",
+        "n/a/created/g1",
+        "n/a/claims/g1",
+        "n/a/node",
+    ] {
+        assert!(keys.iter().any(|k| k == key), "{key} in {keys:?}");
+    }
+}

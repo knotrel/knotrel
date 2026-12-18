@@ -1,0 +1,1002 @@
+//! Each transition of the control plane as one transaction by its
+//! designated layout-2 writer (ADR 0037 decision 3, as amended by ADR 0045
+//! decisions 1, 5, 6 and 7).
+//!
+//! # How a transition is built
+//!
+//! A rule of `rules.rs` reads a [`LogicalView`] over a tracked [`Reader`]
+//! and returns a [`Plan`] of logical writes. [`prepare`] translates those
+//! writes into key operations under the writer's own prefix, and compares
+//! every key the reader read: the optimistic scheme of the etcd
+//! implementation. [`submit`] applies the result later, so a simulator can
+//! interleave other actors between the read and the transaction; the
+//! in-memory control plane applies it at once.
+//!
+//! # Who writes what
+//!
+//! | Logical write | Layout-2 write | Writer |
+//! | --- | --- | --- |
+//! | new catalog entry | creation mark and record (received 0), after comparing that no record or mark of the graph exists anywhere | the owner |
+//! | entry changed by its holder | the holder's record | the holder |
+//! | owner changed at the same epoch (commit) | the source's record turns into a handing record with a signed receipt | the source |
+//! | owner changed at the next epoch, after a handing record | the destination's record (received e + 1, the receipt copied), after verifying the receipt | the destination |
+//! | owner changed at the next epoch, adoption | an operator record, then the adopter's record (received e + 1) | operator, then adopter |
+//! | entry deleted | the holder's record turns into a tombstone | the holder |
+//! | claim | the claimer's claim key, bound to its lease | the claimer |
+//! | migration | the source's migration key | the source |
+//! | move request | the holder's move key; a failure or removal is the destination's reply | holder or destination |
+//! | tenant state | the writer's counter (capped by the records it holds) and its creation entries | the writer |
+//! | reservations | the writer's own creation reservations; a move's reservation is derived from the request | the writer |
+//! | registration, drain | the node's own key | the node |
+//!
+//! A plan that needs a write the writer may not make under ADR 0037 is a
+//! *role gap*: [`prepare`] refuses it with [`ControlPlaneError::Invalid`]
+//! naming the gap, instead of writing outside the writer's prefix. The gate
+//! document lists the gaps the server's call sites hit.
+//!
+//! # Complexity
+//!
+//! Preparing reads `O(N)` keys per graph for N node namespaces, and clones
+//! the store once to compute the writer's tenant counter (`O(K)` in the
+//! keys): test infrastructure, not tuned.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::error::{Conflict, ControlPlaneError};
+use crate::ids::{ClusterNodeId, Epoch, GraphId, Revision, TenantId};
+use crate::model::{
+    CatalogEntry, Claim, Drain, MigrationRecord, MigrationState, MoveRequest, MoveRequestState,
+    NodeRegistration, Reservation,
+};
+use crate::plane::ControlPlaneResult;
+use crate::rules::{Plan, TenantState, Write};
+use crate::token::TransferToken;
+
+use super::kv::{Cmp, Kv, Op, Principal, Txn, TxnError};
+use super::reader::{Current, LogicalView, Reader};
+use super::values::{
+    KeyState, Keyring, LAYOUT_KEY, MigrationVal, MoveVal, OperatorKind, OperatorRecord, Payload,
+    Phase, Record, Reply, Signer, TenantVal, Value, claim_key, drain_key, graph_key, mark_key,
+    migration_key, move_key, node_key, operator_record_key, reply_key, reservations_key,
+    signing_key_key, tenant_key,
+};
+
+/// A deliberate protocol mutation, for checking that the gate catches it.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mutation {
+    /// Mutation 3: no transaction compares what it read.
+    NoCompares,
+    /// Mutation 4: the destination's claim compares only its own keys, not
+    /// the records it read in other namespaces.
+    ClaimWithoutRecordCompares,
+}
+
+/// The layout-2 store with its signing keys.
+#[derive(Clone, Debug)]
+pub(crate) struct Plane {
+    pub(crate) kv: Kv,
+    pub(crate) ring: Keyring,
+    signers: BTreeMap<ClusterNodeId, Signer>,
+    generations: BTreeMap<ClusterNodeId, u64>,
+    pub(crate) layout_id: u64,
+    #[cfg(test)]
+    pub(crate) mutation: Option<Mutation>,
+}
+
+impl Plane {
+    /// An empty store whose layout record names `layout_id`.
+    pub(crate) fn new(layout_id: u64) -> Self {
+        let mut kv = Kv::default();
+        kv.seed(
+            LAYOUT_KEY.to_owned(),
+            Value::Layout {
+                version: 2,
+                id: layout_id,
+            },
+        );
+        Self {
+            kv,
+            ring: Keyring::default(),
+            signers: BTreeMap::new(),
+            generations: BTreeMap::new(),
+            layout_id,
+            #[cfg(test)]
+            mutation: None,
+        }
+    }
+
+    /// Provisions `node` as the operator does before it starts (ADR 0035,
+    /// ADR 0045 decision 3): its etcd user and write role, and an active
+    /// signing key. Provisioning is outside the revision sequence of the
+    /// cluster's own transactions. Does nothing for a provisioned node.
+    pub(crate) fn provision(&mut self, node: &ClusterNodeId) {
+        if self.signers.contains_key(node) {
+            return;
+        }
+        self.kv.add_user(node.clone());
+        let signer = self.ring.generate(node, 1);
+        self.kv.seed(
+            signing_key_key(node, &signer.kid),
+            Value::Key(KeyState::Active),
+        );
+        self.generations.insert(node.clone(), 1);
+        self.signers.insert(node.clone(), signer);
+    }
+
+    /// The key `node` signs with.
+    pub(crate) fn signer(&self, node: &ClusterNodeId) -> Option<&Signer> {
+        self.signers.get(node)
+    }
+
+    /// A new key for `node`, which the operator registers as active; the
+    /// node signs with it from then on (rotation step 1 and 2). Returns the
+    /// previous signer.
+    #[cfg(test)]
+    pub(crate) fn new_key(&mut self, node: &ClusterNodeId) -> Option<Signer> {
+        let generation = self.generations.get(node).copied().unwrap_or(0) + 1;
+        let signer = self.ring.generate(node, generation);
+        self.kv.seed(
+            signing_key_key(node, &signer.kid),
+            Value::Key(KeyState::Active),
+        );
+        self.generations.insert(node.clone(), generation);
+        self.signers.insert(node.clone(), signer)
+    }
+
+    /// A tracked reader of the current state.
+    pub(crate) fn reader(&self) -> Reader<'_> {
+        Reader::new(&self.kv, &self.ring)
+    }
+}
+
+/// What a transition needs from the logical view besides the rule: the
+/// graphs, tenants and nodes the rule may read.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Scope {
+    pub(crate) graphs: Vec<GraphId>,
+    pub(crate) tenants: Vec<TenantId>,
+    pub(crate) nodes: Vec<ClusterNodeId>,
+}
+
+/// A transition ready to submit: transactions to apply in order, and how to
+/// build the result from the last one's revision.
+pub(crate) struct Prepared<T> {
+    pub(crate) txns: Vec<Txn>,
+    pub(crate) finish: Box<dyn FnOnce(Revision) -> T + Send>,
+}
+
+/// How a role gap or a refused receipt is reported.
+fn gap(what: &str) -> ControlPlaneError {
+    ControlPlaneError::Invalid(format!("layout 2 role gap: {what}"))
+}
+
+fn conflict(conflict: Conflict) -> ControlPlaneError {
+    ControlPlaneError::Conflict(conflict)
+}
+
+/// The error a refused transaction reports.
+pub(crate) fn txn_error(error: TxnError) -> ControlPlaneError {
+    match error {
+        TxnError::PermissionDenied(key) => gap(&format!("permission denied on {key}")),
+        TxnError::CompareFailed => conflict(Conflict::RevisionMismatch { current: None }),
+        TxnError::LeaseNotFound(lease) => conflict(Conflict::LeaseNotFound { lease }),
+        TxnError::TooManyOps(_) => ControlPlaneError::Unavailable(
+            "etcdserver: too many operations in txn request".to_owned(),
+        ),
+        TxnError::DuplicateKey(key) => {
+            ControlPlaneError::Invalid(format!("duplicate key in transaction: {key}"))
+        }
+    }
+}
+
+/// The logical writes of a plan, by kind.
+#[derive(Default)]
+struct Writes {
+    entries: BTreeMap<GraphId, Option<CatalogEntry>>,
+    claims: BTreeMap<GraphId, Option<Claim>>,
+    migrations: BTreeMap<GraphId, Option<(MigrationRecord, Option<TransferToken>)>>,
+    tenants: BTreeMap<TenantId, TenantState>,
+    nodes: Vec<NodeRegistration>,
+    reservations: BTreeMap<ClusterNodeId, Vec<Reservation>>,
+    moves: BTreeMap<GraphId, Option<MoveRequest>>,
+    drains: BTreeMap<ClusterNodeId, Option<Drain>>,
+}
+
+impl Writes {
+    fn new(writes: &[Write]) -> Self {
+        let mut out = Self::default();
+        for write in writes.iter().cloned() {
+            match write {
+                Write::PutEntry(entry) => {
+                    out.entries.insert(entry.graph.clone(), Some(entry));
+                }
+                Write::DeleteEntry(graph) => {
+                    out.entries.insert(graph, None);
+                }
+                Write::PutClaim(claim) => {
+                    out.claims.insert(claim.graph.clone(), Some(claim));
+                }
+                Write::DeleteClaim(graph) => {
+                    out.claims.insert(graph, None);
+                }
+                Write::PutMigration(record, token) => {
+                    out.migrations
+                        .insert(record.graph.clone(), Some((record, token)));
+                }
+                Write::DeleteMigration(graph) => {
+                    out.migrations.insert(graph, None);
+                }
+                Write::PutTenant(tenant, state) => {
+                    out.tenants.insert(tenant, state);
+                }
+                Write::PutNode(registration) => out.nodes.push(registration),
+                Write::PutReservations(node, list) => {
+                    out.reservations.insert(node, list);
+                }
+                Write::PutMove(request) => {
+                    out.moves.insert(request.graph.clone(), Some(request));
+                }
+                Write::DeleteMove(graph) => {
+                    out.moves.insert(graph, None);
+                }
+                Write::PutDrain(drain) => {
+                    out.drains.insert(drain.node.clone(), Some(drain));
+                }
+                Write::DeleteDrain(node) => {
+                    out.drains.insert(node, None);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The key operations of one transition, by key.
+#[derive(Default)]
+struct Ops {
+    main: BTreeMap<String, Op>,
+    /// Keys to delete in a transaction of their own before the main one,
+    /// so that a new value gets a new create revision (a move ID or a
+    /// request ID).
+    fresh: BTreeSet<String>,
+    /// An operator record to write before the main transaction.
+    operator: Option<(String, OperatorRecord)>,
+}
+
+impl Ops {
+    fn put(&mut self, key: String, value: Value) {
+        self.main.insert(
+            key.clone(),
+            Op::Put {
+                key,
+                value,
+                lease: None,
+            },
+        );
+    }
+
+    fn put_leased(&mut self, key: String, value: Value, lease: crate::ids::LeaseId) {
+        self.main.insert(
+            key.clone(),
+            Op::Put {
+                key,
+                value,
+                lease: Some(lease),
+            },
+        );
+    }
+
+    fn delete(&mut self, key: String) {
+        self.main.insert(key.clone(), Op::Delete { key });
+    }
+}
+
+/// Reads the rule's view and translates its plan into transactions by
+/// `writer`; `adopt` marks [`ControlPlane::adopt`](crate::ControlPlane::adopt).
+///
+/// `writer` must be provisioned ([`Plane::provision`]).
+pub(crate) fn prepare<T: Send + 'static>(
+    plane: &Plane,
+    writer: &ClusterNodeId,
+    adopt: bool,
+    scope: &Scope,
+    rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
+) -> ControlPlaneResult<Prepared<T>> {
+    let reader = plane.reader();
+    let mut nodes = scope.nodes.clone();
+    nodes.push(writer.clone());
+    let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes);
+    let plan = rule(&view)?;
+    if plan.writes.is_empty() {
+        return Ok(Prepared {
+            txns: Vec::new(),
+            finish: Box::new(move |revision| plan.finish(revision)),
+        });
+    }
+    let writes = Writes::new(&plan.writes);
+    let mut ops = Ops::default();
+    let mut tenant_of_take_over: Option<TenantId> = None;
+    let mut tombstoned = BTreeSet::new();
+    let mut claims = writes.claims.clone();
+
+    // ----- Records ------------------------------------------------------
+    for (g, entry) in &writes.entries {
+        let current = reader.current(g);
+        match (current, entry) {
+            (Current::Absent, Some(entry)) => {
+                if entry.owner != *writer || entry.epoch != Epoch::ZERO {
+                    return Err(gap("a new catalog entry not created by its owner"));
+                }
+                // ADR 0045 decision 6: no record, mark or tombstone of the
+                // graph in any namespace.
+                for x in reader.kv.users() {
+                    if reader.get(&graph_key(x, g)).is_some()
+                        || reader.get(&mark_key(x, g)).is_some()
+                    {
+                        return Err(conflict(Conflict::GraphExists));
+                    }
+                }
+                ops.put(mark_key(writer, g), Value::Mark);
+                ops.put(
+                    graph_key(writer, g),
+                    Value::Record(Box::new(Record {
+                        graph: g.clone(),
+                        tenant: entry.tenant.clone(),
+                        record: entry.record.clone(),
+                        created_at_ms: entry.created_at_ms,
+                        state: entry.state,
+                        epoch: Epoch::ZERO,
+                        received: Epoch::ZERO,
+                        receipt: None,
+                        phase: Phase::Holding,
+                    })),
+                );
+            }
+            (Current::Contested, _) => return Err(gap("a write to a contested graph")),
+            (Current::Absent, None) => return Err(conflict(Conflict::GraphNotFound)),
+            (
+                Current::Holder {
+                    node: h, record, ..
+                },
+                Some(entry),
+            ) => {
+                let logical_epoch = match &record.phase {
+                    Phase::Handed { at, .. } => *at,
+                    _ => record.epoch,
+                };
+                if adopt && entry.owner == *writer && logical_epoch.next() == Some(entry.epoch) {
+                    // Adoption: an operator record names the adopter at the
+                    // logical epoch; the adopter writes its record.
+                    let key =
+                        operator_record_key(&plane.ring, OperatorKind::Adoption, g, logical_epoch);
+                    // The target key is compared too: a concurrent operator
+                    // write at this epoch fails the transaction.
+                    let _ = reader.get(&key);
+                    operator_assignable(&reader, g, logical_epoch, writer).map_err(gap)?;
+                    ops.operator = Some((
+                        key,
+                        OperatorRecord {
+                            kind: OperatorKind::Adoption,
+                            node: writer.clone(),
+                            epoch: logical_epoch,
+                            accept_data_loss: false,
+                        },
+                    ));
+                    let mut mine = carried(&record, entry);
+                    mine.epoch = entry.epoch;
+                    mine.received = entry.epoch;
+                    mine.receipt = None;
+                    // The adopter holds the graph, even when the lost owner
+                    // was a destination that never took over.
+                    mine.phase = Phase::Holding;
+                    ops.put(graph_key(writer, g), Value::Record(Box::new(mine)));
+                    tenant_of_take_over = Some(record.tenant.clone());
+                    continue;
+                }
+                match &record.phase {
+                    Phase::Tombstone => return Err(conflict(Conflict::GraphNotFound)),
+                    Phase::Holding if entry.owner == h => {
+                        if *writer != h {
+                            return Err(gap("a change to a graph's record by another node"));
+                        }
+                        let mut mine = carried(&record, entry);
+                        mine.epoch = entry.epoch;
+                        ops.put(graph_key(writer, g), Value::Record(Box::new(mine)));
+                    }
+                    Phase::Holding if entry.epoch == record.epoch => {
+                        // Commit: the source hands the graph over.
+                        if *writer != h {
+                            return Err(gap("a commit not written by the source"));
+                        }
+                        let Some(Some((migration, None))) = writes.migrations.get(g) else {
+                            return Err(gap("a change of owner without a migration"));
+                        };
+                        let MigrationState::Committed { position } = migration.state else {
+                            return Err(gap("a change of owner without a commit"));
+                        };
+                        let Some(shown) = reader.migration(g) else {
+                            return Err(conflict(Conflict::MigrationNotFound));
+                        };
+                        let signer = plane
+                            .signer(writer)
+                            .ok_or_else(|| gap("a source without a signing key"))?;
+                        let mut mine = carried(&record, entry);
+                        mine.phase = Phase::Holding;
+                        let payload = Payload {
+                            layout_id: plane.layout_id,
+                            layout_version: 2,
+                            graph: g.clone(),
+                            tenant: record.tenant.clone(),
+                            source: writer.clone(),
+                            destination: entry.owner.clone(),
+                            handed_epoch: record.epoch,
+                            source_received: record.received,
+                            move_id: shown.move_id,
+                            position,
+                            record_digest: mine.body_digest(),
+                            kid: signer.kid.clone(),
+                        };
+                        mine.phase = Phase::Handed {
+                            to: entry.owner.clone(),
+                            at: record.epoch,
+                            position,
+                            receipt: signer.sign(payload),
+                        };
+                        ops.put(graph_key(writer, g), Value::Record(Box::new(mine)));
+                    }
+                    Phase::Handed { to, at, .. }
+                        if entry.owner == *to && entry.epoch == *at && *writer == h =>
+                    {
+                        // Between commit and claim the handing record is
+                        // still current: its node may change what the
+                        // receipt does not bind (the state), not the record.
+                        if entry.record != record.record {
+                            return Err(gap("a record change between commit and claim"));
+                        }
+                        ops.put(
+                            graph_key(writer, g),
+                            Value::Record(Box::new(carried(&record, entry))),
+                        );
+                    }
+                    Phase::Handed {
+                        to, at, receipt, ..
+                    } if entry.owner == *to && *writer == *to && at.next() == Some(entry.epoch) => {
+                        // The destination's claim (ADR 0045 decision 5).
+                        let payload = &receipt.payload;
+                        let shown = reader.migration(g);
+                        let genuine = payload.graph == *g
+                            && payload.tenant == record.tenant
+                            && payload.source == h
+                            && payload.destination == *writer
+                            && payload.handed_epoch == *at
+                            && payload.source_received == record.received
+                            && payload.record_digest == record.body_digest()
+                            && shown.as_ref().is_some_and(|shown| {
+                                shown.move_id == payload.move_id
+                                    && shown.record.value.destination == *writer
+                            })
+                            && reader.key_state(receipt) == Some(KeyState::Active)
+                            && reader.receipt_valid(receipt);
+                        if !genuine {
+                            return Err(conflict(Conflict::NotOwner { owner: h }));
+                        }
+                        if reader.get(&claim_key(writer, g)).is_some() {
+                            return Err(conflict(Conflict::ClaimHeld {
+                                owner: writer.clone(),
+                                epoch: *at,
+                            }));
+                        }
+                        // max(e, the highest epoch observed) + 1.
+                        let highest = reader
+                            .kv
+                            .users()
+                            .iter()
+                            .filter_map(|x| reader.record(x, g).map(|(r, _)| r.epoch))
+                            .max()
+                            .unwrap_or(*at)
+                            .max(*at);
+                        let epoch = highest
+                            .next()
+                            .ok_or_else(|| conflict(Conflict::EpochExhausted))?;
+                        let mut mine = carried(&record, entry);
+                        mine.epoch = epoch;
+                        mine.received = entry.epoch;
+                        mine.receipt = Some(receipt.clone());
+                        mine.phase = Phase::Holding;
+                        ops.put(graph_key(writer, g), Value::Record(Box::new(mine)));
+                        if let Some(Some(claim)) = claims.get_mut(g) {
+                            claim.epoch = epoch;
+                        }
+                        tenant_of_take_over = Some(record.tenant.clone());
+                    }
+                    Phase::Holding | Phase::Handed { .. } => {
+                        return Err(gap("a change to a graph between commit and claim"));
+                    }
+                }
+            }
+            (
+                Current::Holder {
+                    node: h, record, ..
+                },
+                None,
+            ) => {
+                if *writer != h || record.phase == Phase::Tombstone {
+                    return Err(gap("a deletion not written by the holder"));
+                }
+                let mut mine = Record::clone(&record);
+                mine.phase = Phase::Tombstone;
+                ops.put(graph_key(writer, g), Value::Record(Box::new(mine)));
+                tombstoned.insert(g.clone());
+            }
+        }
+    }
+
+    // ----- Claims -------------------------------------------------------
+    for (g, claim) in &claims {
+        match claim {
+            Some(claim) => {
+                if claim.owner != *writer {
+                    return Err(gap("a claim for another node"));
+                }
+                ops.put_leased(claim_key(writer, g), Value::Claim(claim.epoch), claim.lease);
+            }
+            None => match reader.claim(g) {
+                Some(held) if held.value.owner == *writer => ops.delete(claim_key(writer, g)),
+                Some(_) => return Err(gap("a release of another node's claim")),
+                None => {}
+            },
+        }
+    }
+
+    // ----- Migrations ---------------------------------------------------
+    for (g, migration) in &writes.migrations {
+        match migration {
+            Some((record, Some(token))) => {
+                if record.source != *writer {
+                    return Err(gap("a migration not written by its source"));
+                }
+                let key = migration_key(writer, g);
+                if reader.get(&key).is_some() {
+                    ops.fresh.insert(key.clone());
+                }
+                ops.put(
+                    key,
+                    Value::Migration(Box::new(MigrationVal {
+                        record: record.clone(),
+                        token: token.clone(),
+                    })),
+                );
+            }
+            Some((record, None)) => {
+                let shown = reader
+                    .migration(g)
+                    .ok_or_else(|| conflict(Conflict::MigrationNotFound))?;
+                if shown.source != *writer || record.source != *writer {
+                    return Err(gap("a migration change not written by its source"));
+                }
+                ops.put(
+                    migration_key(writer, g),
+                    Value::Migration(Box::new(MigrationVal {
+                        record: record.clone(),
+                        token: shown.token,
+                    })),
+                );
+            }
+            None => match reader.migration(g) {
+                Some(shown) if shown.source == *writer => ops.delete(migration_key(writer, g)),
+                // A tombstone hides the migration of the graph.
+                Some(_) if tombstoned.contains(g) => {}
+                Some(_) => return Err(gap("a migration removed by another node")),
+                None => {}
+            },
+        }
+    }
+
+    // ----- Move requests ------------------------------------------------
+    for (g, request) in &writes.moves {
+        match request {
+            Some(request) if request.state == MoveRequestState::Pending => {
+                let Some((holder, record)) = reader
+                    .current(g)
+                    .holder()
+                    .map(|(node, record)| (node.clone(), record.clone()))
+                else {
+                    return Err(conflict(Conflict::GraphNotFound));
+                };
+                if holder != *writer || request.source != *writer {
+                    return Err(gap("a move request not recorded by the holder"));
+                }
+                let key = move_key(writer, g);
+                if reader.get(&key).is_some() {
+                    ops.fresh.insert(key.clone());
+                }
+                let bytes = writes
+                    .reservations
+                    .get(&request.destination)
+                    .and_then(|list| list.iter().find(|r| r.graph == *g))
+                    .map_or(0, |r| r.bytes);
+                ops.put(
+                    key,
+                    Value::Move(Box::new(MoveVal {
+                        request: request.clone(),
+                        tenant: record.tenant.clone(),
+                        bytes,
+                        tenure: record.received,
+                    })),
+                );
+            }
+            Some(request) => {
+                let MoveRequestState::Failed { reason } = &request.state else {
+                    return Err(gap("a move request state the reader cannot show"));
+                };
+                let shown = reader
+                    .move_request(g)
+                    .ok_or_else(|| conflict(Conflict::MoveRequestNotFound))?;
+                if shown.request.value.destination != *writer {
+                    return Err(gap("a move failure not written by the destination"));
+                }
+                ops.put(
+                    reply_key(writer, g),
+                    Value::Reply(Box::new(Reply::Failed {
+                        request_id: shown.request_id,
+                        reason: reason.clone(),
+                    })),
+                );
+            }
+            None => {
+                let Some(shown) = reader.move_request(g) else {
+                    continue;
+                };
+                if shown.holder == *writer {
+                    ops.delete(move_key(writer, g));
+                } else if shown.request.value.destination == *writer {
+                    ops.put(
+                        reply_key(writer, g),
+                        Value::Reply(Box::new(Reply::Removed {
+                            request_id: shown.request_id,
+                        })),
+                    );
+                } else {
+                    return Err(gap("a move request removed by another node"));
+                }
+            }
+        }
+    }
+
+    // ----- Reservations -------------------------------------------------
+    for (x, list) in &writes.reservations {
+        if x != writer {
+            // Another node's reservations are derived: a move's from its
+            // request, a lost owner's from the graphs it still owns.
+            continue;
+        }
+        let derived: BTreeSet<GraphId> = {
+            let bound = Reader::untracked(&plane.kv, &plane.ring);
+            let mut set: BTreeSet<GraphId> = bound
+                .all_graphs()
+                .into_iter()
+                .filter(|g| {
+                    bound.move_request(g).is_some_and(|shown| {
+                        shown.request.value.destination == *writer
+                            && shown.request.value.state == MoveRequestState::Pending
+                    })
+                })
+                .collect();
+            set.extend(
+                writes
+                    .moves
+                    .iter()
+                    .filter(|(_, request)| {
+                        request
+                            .as_ref()
+                            .is_some_and(|request| request.destination == *writer)
+                    })
+                    .map(|(g, _)| g.clone()),
+            );
+            set
+        };
+        let own: Vec<Reservation> = list
+            .iter()
+            .filter(|reservation| !derived.contains(&reservation.graph))
+            .cloned()
+            .collect();
+        let key = reservations_key(writer);
+        if own.is_empty() {
+            if reader.get(&key).is_some() {
+                ops.delete(key);
+            }
+        } else {
+            ops.put(key, Value::Reservations(own));
+        }
+    }
+
+    // ----- Registrations and drains ---------------------------------------
+    for registration in &writes.nodes {
+        if registration.node != *writer {
+            return Err(gap("a registration of another node"));
+        }
+        ops.put_leased(
+            node_key(writer),
+            Value::Node(registration.clone()),
+            registration.lease,
+        );
+    }
+    for (x, drain) in &writes.drains {
+        if x != writer {
+            return Err(gap("a drain of another node"));
+        }
+        match drain {
+            Some(drain) => ops.put(drain_key(writer), Value::Drain(drain.clone())),
+            None => ops.delete(drain_key(writer)),
+        }
+    }
+
+    // ----- Tenants ------------------------------------------------------
+    let mut tenants: BTreeMap<TenantId, Option<TenantState>> = writes
+        .tenants
+        .iter()
+        .map(|(t, state)| (t.clone(), Some(state.clone())))
+        .collect();
+    if let Some(t) = tenant_of_take_over.clone() {
+        tenants.entry(t).or_insert(None);
+    }
+    if !tenants.is_empty() {
+        let after = projected(plane, writer, &ops);
+        for (t, state) in tenants {
+            let held = after
+                .as_ref()
+                .map_or(0, |kv| held_by(kv, &plane.ring, writer, &t));
+            let old_own = reader.tenant_val(writer, &t).cloned().unwrap_or_default();
+            let creations = match state {
+                None => old_own.creations,
+                Some(state) => {
+                    // The union read before, for this tenant.
+                    let union_before = reader.tenant(&t).map(|t| t.creations).unwrap_or_default();
+                    state
+                        .creations
+                        .into_iter()
+                        .filter(|entry| {
+                            old_own.creations.contains(entry) || !union_before.contains(entry)
+                        })
+                        .collect()
+                }
+            };
+            ops.put(
+                tenant_key(writer, &t),
+                Value::Tenant(Box::new(TenantVal {
+                    graphs: held,
+                    creations,
+                })),
+            );
+        }
+    }
+
+    // ----- Transactions -------------------------------------------------
+    let cmps = reader.compares();
+    #[cfg(test)]
+    let cmps = mutated(
+        plane.mutation,
+        cmps,
+        writer,
+        tenant_of_take_over.is_some() && !adopt,
+    );
+    let mut txns = Vec::new();
+    let mut pre_written = BTreeSet::new();
+    if let Some((key, record)) = ops.operator.take() {
+        txns.push(Txn {
+            actor: Principal::Operator,
+            cmps: cmps.clone(),
+            ops: vec![Op::Put {
+                key: key.clone(),
+                value: Value::Operator(record),
+                lease: None,
+            }],
+        });
+        pre_written.insert(key);
+    }
+    if !ops.fresh.is_empty() {
+        txns.push(Txn {
+            actor: Principal::Node(writer.clone()),
+            cmps: cmps.clone(),
+            ops: ops
+                .fresh
+                .iter()
+                .map(|key| Op::Delete { key: key.clone() })
+                .collect(),
+        });
+        pre_written.extend(ops.fresh.iter().cloned());
+    }
+    // The main transaction expects what the earlier ones left.
+    let cmps: Vec<Cmp> = cmps
+        .into_iter()
+        .map(|cmp| {
+            if ops.fresh.contains(&cmp.key) {
+                Cmp {
+                    key: cmp.key,
+                    mod_rev: 0,
+                }
+            } else {
+                cmp
+            }
+        })
+        .filter(|cmp| !pre_written.contains(&cmp.key) || ops.fresh.contains(&cmp.key))
+        .collect();
+    txns.push(Txn {
+        actor: Principal::Node(writer.clone()),
+        cmps,
+        ops: ops.main.into_values().collect(),
+    });
+    Ok(Prepared {
+        txns,
+        finish: Box::new(move |revision| plan.finish(revision)),
+    })
+}
+
+/// ADR 0047 decision 2: the operator may name `node` at epoch `e` for `g`
+/// only if no justified record of `g` was received after `e + 1`, and none
+/// received at `e + 1` belongs to another node. So an operator record never
+/// replaces one whose candidate completed, and a later assignment is never
+/// undone; it may replace one whose candidate did not complete (retry).
+///
+/// The caller compares every key the reader read, so the check holds when
+/// its transaction applies. Cost: one justification per node, O(nodes).
+pub(crate) fn operator_assignable(
+    reader: &Reader<'_>,
+    g: &GraphId,
+    e: Epoch,
+    node: &ClusterNodeId,
+) -> Result<(), &'static str> {
+    let next = e.next().expect("small epochs");
+    for (x, received) in reader.justified(g) {
+        if received > next {
+            return Err("an operator record below a later assignment");
+        }
+        if received == next && x != *node {
+            return Err("an operator record replacing a completed assignment");
+        }
+    }
+    Ok(())
+}
+
+/// The operator tool's transaction that writes an operator record of `kind`
+/// naming `node` at epoch `e` for `g` (ADR 0047 decisions 1, 2 and 4: one
+/// rule for adoptions, promotions and anchors). It compares the target key
+/// and every record of `g` it read.
+#[cfg(test)]
+pub(crate) fn operator_write(
+    plane: &Plane,
+    kind: OperatorKind,
+    g: &GraphId,
+    e: Epoch,
+    node: &ClusterNodeId,
+) -> Result<Txn, &'static str> {
+    operator_write_with(Reader::new(&plane.kv, &plane.ring), plane, kind, g, e, node)
+}
+
+/// [`operator_write`], judging the condition with `reader`: for an anchor
+/// before a revocation, the reader's revocation view, in which forged
+/// receipts under the key no longer count (ADR 0047 decision 6).
+#[cfg(test)]
+pub(crate) fn operator_write_with(
+    reader: Reader<'_>,
+    plane: &Plane,
+    kind: OperatorKind,
+    g: &GraphId,
+    e: Epoch,
+    node: &ClusterNodeId,
+) -> Result<Txn, &'static str> {
+    let key = operator_record_key(&plane.ring, kind, g, e);
+    let _ = reader.get(&key);
+    operator_assignable(&reader, g, e, node)?;
+    Ok(Txn {
+        actor: Principal::Operator,
+        cmps: reader.compares(),
+        ops: vec![Op::Put {
+            key,
+            value: Value::Operator(OperatorRecord {
+                kind,
+                node: node.clone(),
+                epoch: e,
+                accept_data_loss: false,
+            }),
+            lease: None,
+        }],
+    })
+}
+
+/// The compares of a transaction under a deliberate mutation (tests only).
+#[cfg(test)]
+fn mutated(
+    mutation: Option<Mutation>,
+    mut cmps: Vec<Cmp>,
+    writer: &ClusterNodeId,
+    take_over: bool,
+) -> Vec<Cmp> {
+    match mutation {
+        Some(Mutation::ClaimWithoutRecordCompares) if take_over => {
+            let prefix = format!("n/{writer}/");
+            cmps.retain(|cmp| cmp.key.starts_with(&prefix));
+        }
+        Some(Mutation::NoCompares) => cmps.clear(),
+        _ => {}
+    }
+    cmps
+}
+
+/// The record a writer keeps from the current record and a new entry.
+fn carried(record: &Record, entry: &CatalogEntry) -> Record {
+    Record {
+        graph: record.graph.clone(),
+        tenant: record.tenant.clone(),
+        record: entry.record.clone(),
+        created_at_ms: record.created_at_ms,
+        state: entry.state,
+        epoch: record.epoch,
+        received: record.received,
+        receipt: record.receipt.clone(),
+        phase: record.phase.clone(),
+    }
+}
+
+/// The store after the transition's own operations (without its tenant
+/// counters), or `None` if they would be refused.
+fn projected(plane: &Plane, writer: &ClusterNodeId, ops: &Ops) -> Option<Kv> {
+    let mut kv = plane.kv.clone();
+    if !ops.fresh.is_empty() {
+        kv.apply(&Txn {
+            actor: Principal::Node(writer.clone()),
+            cmps: Vec::new(),
+            ops: ops
+                .fresh
+                .iter()
+                .map(|key| Op::Delete { key: key.clone() })
+                .collect(),
+        })
+        .ok()?;
+    }
+    if let Some((key, record)) = &ops.operator {
+        kv.apply(&Txn {
+            actor: Principal::Operator,
+            cmps: Vec::new(),
+            ops: vec![Op::Put {
+                key: key.clone(),
+                value: Value::Operator(record.clone()),
+                lease: None,
+            }],
+        })
+        .ok()?;
+    }
+    kv.apply(&Txn {
+        actor: Principal::Node(writer.clone()),
+        cmps: Vec::new(),
+        ops: ops.main.values().cloned().collect(),
+    })
+    .ok()?;
+    Some(kv)
+}
+
+/// The current, undeleted records `x` holds in tenant `t`.
+pub(crate) fn held_by(kv: &Kv, ring: &Keyring, x: &ClusterNodeId, t: &TenantId) -> u64 {
+    let reader = Reader::untracked(kv, ring);
+    reader
+        .all_graphs()
+        .iter()
+        .filter(|g| {
+            matches!(reader.current(g), Current::Holder { node, record, .. }
+                if node == *x && record.tenant == *t && record.phase != Phase::Tombstone)
+        })
+        .count() as u64
+}
+
+/// Applies a prepared transition. Returns the revision of its last
+/// transaction (the current revision when it wrote nothing) and the
+/// result; on a refusal, earlier transactions of the transition stay
+/// applied, as they would in etcd.
+pub(crate) fn submit<T>(plane: &mut Plane, prepared: Prepared<T>) -> ControlPlaneResult<(u64, T)> {
+    let mut revision = plane.kv.revision();
+    for txn in &prepared.txns {
+        revision = plane.kv.apply(txn).map_err(txn_error)?;
+    }
+    Ok((revision, (prepared.finish)(Revision::new(revision))))
+}

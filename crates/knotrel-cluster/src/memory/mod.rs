@@ -29,8 +29,11 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, TenantState, View, Write};
 use crate::token::TransferToken;
 
+mod layout2;
 #[cfg(test)]
 mod tests;
+
+use layout2::ops::{self as per_node, Plane, Scope};
 
 /// A clock that moves only when told to, shared by everything that clones
 /// it.
@@ -176,16 +179,42 @@ impl MemoryControlPlane {
     }
 
     /// An empty control plane that decides lease expiry with `clock`.
+    ///
+    /// When the environment variable `KNOTREL_TEST_CONTROL_PLANE_LAYOUT`
+    /// is `2`, the plane stores its state in layout 2 (per-node write
+    /// isolation with signed handover receipts, ADRs 0037 and 0045, the
+    /// model of the #409 gate) and serves the logical control plane a
+    /// layout-2 reader derives. Callers see the same contract; the test
+    /// suites run once per layout. Any other value, or none, keeps the
+    /// shared layout.
     #[must_use]
     pub fn with_clock(clock: ManualClock) -> Self {
+        let per_node = std::env::var("KNOTREL_TEST_CONTROL_PLANE_LAYOUT").is_ok_and(|v| v == "2");
+        Self::with_layout(clock, per_node)
+    }
+
+    /// An empty control plane on the shared layout or, with `per_node`, on
+    /// layout 2.
+    fn with_layout(clock: ManualClock, per_node: bool) -> Self {
+        let cluster = EtcdClusterId::new(NEXT_CLUSTER.fetch_add(1, Ordering::Relaxed))
+            .expect("the counter starts at 1");
+        let state = State {
+            per_node: per_node.then(|| Box::new(Plane::new(cluster.get()))),
+            ..State::default()
+        };
         Self {
             shared: Arc::new(Shared {
                 clock,
-                cluster: EtcdClusterId::new(NEXT_CLUSTER.fetch_add(1, Ordering::Relaxed))
-                    .expect("the counter starts at 1"),
-                state: Mutex::new(State::default()),
+                cluster,
+                state: Mutex::new(state),
             }),
         }
+    }
+
+    /// An empty control plane on layout 2, whatever the environment says.
+    #[cfg(test)]
+    pub(crate) fn per_node(clock: ManualClock) -> Self {
+        Self::with_layout(clock, true)
     }
 
     /// The control plane's clock.
@@ -468,6 +497,80 @@ struct State {
     auth_enabled: bool,
     /// Whether root wrote the rollback record.
     rollback_record: bool,
+    /// The layout-2 store, when the plane runs on layout 2; the fields
+    /// above then mirror the logical state its reader derives.
+    per_node: Option<Box<Plane>>,
+}
+
+/// Who writes a transition on layout 2 (ADR 0037 decision 3).
+enum Who {
+    /// This node.
+    Node(ClusterNodeId),
+    /// The node of the graph's current record.
+    Holder(GraphId),
+    /// The destination of the graph's move request.
+    MoveDestination(GraphId),
+    /// The source of the graph's migration.
+    MigrationSource(GraphId),
+    /// This node, adopting with an operator record.
+    Adopter(ClusterNodeId),
+}
+
+/// The view a rule reads: the shared state or a layout-2 logical view.
+enum AnyView<'s, 'r, 'a> {
+    Shared(&'s State),
+    PerNode(&'s layout2::reader::LogicalView<'r, 'a>),
+}
+
+macro_rules! delegate {
+    ($self:ident, $view:ident => $call:expr) => {
+        match $self {
+            AnyView::Shared($view) => $call,
+            AnyView::PerNode($view) => $call,
+        }
+    };
+}
+
+impl View for AnyView<'_, '_, '_> {
+    fn entry(&self, graph: &GraphId) -> Option<&Versioned<CatalogEntry>> {
+        delegate!(self, view => view.entry(graph))
+    }
+
+    fn claim(&self, graph: &GraphId) -> Option<&Versioned<Claim>> {
+        delegate!(self, view => view.claim(graph))
+    }
+
+    fn migration(&self, graph: &GraphId) -> Option<&Versioned<MigrationRecord>> {
+        delegate!(self, view => view.migration(graph))
+    }
+
+    fn token(&self, graph: &GraphId) -> Option<&TransferToken> {
+        delegate!(self, view => view.token(graph))
+    }
+
+    fn node(&self, node: &ClusterNodeId) -> Option<&Versioned<NodeRegistration>> {
+        delegate!(self, view => View::node(*view, node))
+    }
+
+    fn tenant(&self, tenant: &TenantId) -> Option<&TenantState> {
+        delegate!(self, view => view.tenant(tenant))
+    }
+
+    fn reservations(&self, node: &ClusterNodeId) -> &[Reservation] {
+        delegate!(self, view => View::reservations(*view, node))
+    }
+
+    fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>> {
+        delegate!(self, view => view.move_request(graph))
+    }
+
+    fn drain(&self, node: &ClusterNodeId) -> Option<&Versioned<Drain>> {
+        delegate!(self, view => view.drain(node))
+    }
+
+    fn lease_alive(&self, lease: LeaseId) -> bool {
+        delegate!(self, view => view.lease_alive(lease))
+    }
 }
 
 impl State {
@@ -490,6 +593,18 @@ impl State {
 
     /// Expires every lease due at `now`, in lease order, one revision each.
     fn expire(&mut self, now: u64) -> usize {
+        if let Some(plane) = self.per_node.as_mut() {
+            let mut count = 0;
+            for (lease, entry) in &self.leases {
+                if now >= entry.expires_at_ms && plane.kv.lease_alive(*lease) {
+                    count += 1;
+                }
+            }
+            plane.kv.expire(now);
+            self.leases.retain(|_, entry| now < entry.expires_at_ms);
+            self.sync();
+            return count;
+        }
         let due: Vec<LeaseId> = self
             .leases
             .iter()
@@ -505,6 +620,13 @@ impl State {
     /// Removes `lease` and every registration and claim bound to it. Uses a
     /// new revision only if something bound to it is removed.
     fn end_lease(&mut self, lease: LeaseId) {
+        if let Some(plane) = self.per_node.as_mut() {
+            // The in-memory contract revokes without authorization, as root.
+            plane.kv.end_lease(lease);
+            self.leases.remove(&lease);
+            self.sync();
+            return;
+        }
         if self.leases.remove(&lease).is_none() {
             return;
         }
@@ -539,6 +661,10 @@ impl State {
     fn grant_lease(&mut self, ttl: LeaseTtl, now: u64) -> LeaseGrant {
         self.next_lease += 1;
         let lease = LeaseId::new(self.next_lease);
+        if let Some(plane) = self.per_node.as_mut() {
+            let granted = plane.kv.grant(ttl.as_secs().saturating_mul(1000), now);
+            debug_assert_eq!(granted, lease, "both layouts number leases alike");
+        }
         self.leases.insert(
             lease,
             LeaseEntry {
@@ -556,6 +682,9 @@ impl State {
             }));
         };
         entry.expires_at_ms = now.saturating_add(entry.ttl.as_secs().saturating_mul(1000));
+        if let Some(plane) = self.per_node.as_mut() {
+            plane.kv.keep_alive(lease, now);
+        }
         Ok(entry.ttl)
     }
 
@@ -588,11 +717,16 @@ impl State {
     }
 
     /// Runs `rule` against the store and applies its plan at a new revision.
-    fn transact<T>(
+    fn transact<T: Send + 'static>(
         &mut self,
-        rule: impl FnOnce(&Self) -> ControlPlaneResult<rules::Plan<T>>,
+        who: Who,
+        graphs: &[GraphId],
+        rule: impl FnOnce(&AnyView<'_, '_, '_>) -> ControlPlaneResult<rules::Plan<T>>,
     ) -> ControlPlaneResult<T> {
-        let plan = rule(self)?;
+        if self.per_node.is_some() {
+            return self.transact_per_node(who, graphs, rule);
+        }
+        let plan = rule(&AnyView::Shared(self))?;
         if plan.writes.is_empty() {
             return Ok(plan.finish(Revision::new(self.revision)));
         }
@@ -601,6 +735,155 @@ impl State {
             self.apply(revision, write);
         }
         Ok(plan.finish(revision))
+    }
+
+    /// [`Self::transact`] on layout 2: the rule reads a layout-2 logical
+    /// view, and its plan is applied as transactions by the designated
+    /// writer; then the mirrored logical state and its events follow.
+    fn transact_per_node<T: Send + 'static>(
+        &mut self,
+        who: Who,
+        graphs: &[GraphId],
+        rule: impl FnOnce(&AnyView<'_, '_, '_>) -> ControlPlaneResult<rules::Plan<T>>,
+    ) -> ControlPlaneResult<T> {
+        let mut scope = Scope {
+            graphs: graphs.to_vec(),
+            tenants: self.tenants.keys().cloned().collect(),
+            nodes: self.nodes.keys().cloned().collect(),
+        };
+        for t in self.tenants.values() {
+            scope
+                .graphs
+                .extend(t.creations.iter().map(|entry| entry.graph.clone()));
+        }
+        let plane = self.per_node.as_mut().expect("on layout 2");
+        let (writer, adopt) = {
+            let reader = plane.reader();
+            match who {
+                Who::Node(node) => (Some(node), false),
+                Who::Adopter(node) => (Some(node), true),
+                Who::Holder(graph) => (
+                    reader
+                        .current(&graph)
+                        .holder()
+                        .map(|(node, _)| node.clone()),
+                    false,
+                ),
+                Who::MoveDestination(graph) => (
+                    reader
+                        .move_request(&graph)
+                        .map(|shown| shown.request.value.destination),
+                    false,
+                ),
+                Who::MigrationSource(graph) => {
+                    (reader.migration(&graph).map(|shown| shown.source), false)
+                }
+            }
+        };
+        let Some(writer) = writer else {
+            // Nobody may write: the rule must find nothing to do.
+            let reader = plane.reader();
+            let view = layout2::reader::LogicalView::new(
+                &reader,
+                &scope.graphs,
+                &scope.tenants,
+                &scope.nodes,
+            );
+            let plan = rule(&AnyView::PerNode(&view))?;
+            if !plan.writes.is_empty() {
+                return Err(ControlPlaneError::Invalid(
+                    "layout 2 role gap: a write without a designated writer".to_owned(),
+                ));
+            }
+            return Ok(plan.finish(Revision::new(plane.kv.revision())));
+        };
+        plane.provision(&writer);
+        let prepared = per_node::prepare(plane, &writer, adopt, &scope, |view| {
+            rule(&AnyView::PerNode(view))
+        });
+        let result = prepared.and_then(|prepared| per_node::submit(plane, prepared));
+        self.sync();
+        result.map(|(_, value)| value)
+    }
+
+    /// The claim a claim transaction just wrote: on layout 2 its epoch may
+    /// exceed the rule's (ADR 0045 decision 5).
+    fn claimed(&self, graph: &GraphId) -> ControlPlaneResult<Versioned<Claim>> {
+        self.claims
+            .get(graph)
+            .cloned()
+            .ok_or(ControlPlaneError::Conflict(Conflict::ClaimNotHeld))
+    }
+
+    /// Mirrors the logical state of layout 2 into the shared fields, and
+    /// emits the changes as events at the current revision. Graph changes
+    /// come first, then claims, migrations and registrations, the order in
+    /// which the shared layout's rules write them.
+    fn sync(&mut self) {
+        let Some(plane) = self.per_node.as_ref() else {
+            return;
+        };
+        let revision = plane.kv.revision();
+        if revision == self.revision {
+            return;
+        }
+        self.revision = revision;
+        let logical = layout2::materialize(plane);
+        let revision = Revision::new(revision);
+        let mut changes = Vec::new();
+        diff(
+            &self.graphs,
+            &logical.graphs,
+            &mut changes,
+            Change::Graph,
+            Change::GraphRemoved,
+        );
+        diff(
+            &self.claims,
+            &logical.claims,
+            &mut changes,
+            Change::Claim,
+            Change::ClaimRemoved,
+        );
+        let old_migrations: BTreeMap<GraphId, Versioned<MigrationRecord>> = self
+            .migrations
+            .iter()
+            .map(|(graph, slot)| (graph.clone(), slot.record.clone()))
+            .collect();
+        let new_migrations: BTreeMap<GraphId, Versioned<MigrationRecord>> = logical
+            .migrations
+            .iter()
+            .map(|(graph, (record, _))| (graph.clone(), record.clone()))
+            .collect();
+        diff(
+            &old_migrations,
+            &new_migrations,
+            &mut changes,
+            Change::Migration,
+            Change::MigrationRemoved,
+        );
+        diff(
+            &self.nodes,
+            &logical.nodes,
+            &mut changes,
+            Change::Node,
+            Change::NodeRemoved,
+        );
+        for change in changes {
+            self.emit(revision, change);
+        }
+        self.graphs = logical.graphs;
+        self.claims = logical.claims;
+        self.migrations = logical
+            .migrations
+            .into_iter()
+            .map(|(graph, (record, token))| (graph, MigrationSlot { record, token }))
+            .collect();
+        self.nodes = logical.nodes;
+        self.drains = logical.drains;
+        self.moves = logical.moves;
+        self.tenants = logical.tenants;
+        self.reservations = logical.reservations;
     }
 
     fn apply(&mut self, revision: Revision, write: Write) {
@@ -696,6 +979,27 @@ impl State {
                     .insert(versioned.value.node.clone(), versioned.clone());
                 self.emit(revision, Change::Node(versioned));
             }
+        }
+    }
+}
+
+/// Appends the changes from `old` to `new`: a put for every new or
+/// changed value, a removal for every value gone.
+fn diff<K: Ord + Clone, V: PartialEq + Clone>(
+    old: &BTreeMap<K, V>,
+    new: &BTreeMap<K, V>,
+    changes: &mut Vec<Change>,
+    put: impl Fn(V) -> Change,
+    removed: impl Fn(K) -> Change,
+) {
+    for (key, value) in new {
+        if old.get(key) != Some(value) {
+            changes.push(put(value.clone()));
+        }
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            changes.push(removed(key.clone()));
         }
     }
 }
@@ -801,7 +1105,10 @@ impl ControlPlane for MemoryClient {
         &self,
         registration: NodeRegistration,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<NodeRegistration>>> {
-        self.run(move |state, _| state.transact(|view| rules::register_node(view, registration)))
+        self.run(move |state, _| {
+            let who = Who::Node(registration.node.clone());
+            state.transact(who, &[], |view| rules::register_node(view, registration))
+        })
     }
 
     fn node(
@@ -816,7 +1123,11 @@ impl ControlPlane for MemoryClient {
     }
 
     fn create_graph(&self, request: NewGraph) -> BoxFuture<'_, ControlPlaneResult<CreateOutcome>> {
-        self.run(move |state, _| state.transact(|view| rules::create_graph(view, request)))
+        self.run(move |state, _| {
+            let who = Who::Node(request.owner.clone());
+            let graphs = [request.graph.clone()];
+            state.transact(who, &graphs, |view| rules::create_graph(view, request))
+        })
     }
 
     fn activate_graph(
@@ -826,7 +1137,11 @@ impl ControlPlane for MemoryClient {
         epoch: Epoch,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::activate_graph(view, &graph, &owner, epoch))
+            state.transact(
+                Who::Node(owner.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::activate_graph(view, &graph, &owner, epoch),
+            )
         })
     }
 
@@ -837,7 +1152,11 @@ impl ControlPlane for MemoryClient {
         record: String,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::update_record(view, &graph, expected, record))
+            state.transact(
+                Who::Holder(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::update_record(view, &graph, expected, record),
+            )
         })
     }
 
@@ -847,7 +1166,11 @@ impl ControlPlane for MemoryClient {
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::mark_deleting(view, &graph, expected))
+            state.transact(
+                Who::Holder(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::mark_deleting(view, &graph, expected),
+            )
         })
     }
 
@@ -858,7 +1181,11 @@ impl ControlPlane for MemoryClient {
         by: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::remove_graph(view, &graph, expected, &by))
+            state.transact(
+                Who::Holder(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::remove_graph(view, &graph, expected, &by),
+            )
         })
     }
 
@@ -894,7 +1221,10 @@ impl ControlPlane for MemoryClient {
     }
 
     fn mark_drain(&self, drain: Drain) -> BoxFuture<'_, ControlPlaneResult<Versioned<Drain>>> {
-        self.run(move |state, _| state.transact(|view| rules::mark_drain(view, drain)))
+        self.run(move |state, _| {
+            let who = Who::Node(drain.node.clone());
+            state.transact(who, &[], |view| rules::mark_drain(view, drain))
+        })
     }
 
     fn drain(
@@ -909,14 +1239,22 @@ impl ControlPlane for MemoryClient {
     }
 
     fn clear_drain(&self, node: ClusterNodeId) -> BoxFuture<'_, ControlPlaneResult<()>> {
-        self.run(move |state, _| state.transact(|view| rules::clear_drain(view, &node)))
+        self.run(move |state, _| {
+            state.transact(Who::Node(node.clone()), &[], |view| {
+                rules::clear_drain(view, &node)
+            })
+        })
     }
 
     fn request_move(
         &self,
         request: NewMoveRequest,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>> {
-        self.run(move |state, _| state.transact(|view| rules::request_move(view, request)))
+        self.run(move |state, _| {
+            let graphs = [request.graph.clone()];
+            let who = Who::Holder(request.graph.clone());
+            state.transact(who, &graphs, |view| rules::request_move(view, request))
+        })
     }
 
     fn move_request(
@@ -947,7 +1285,11 @@ impl ControlPlane for MemoryClient {
         reason: String,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MoveRequest>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::fail_move(view, &graph, expected, reason))
+            state.transact(
+                Who::MoveDestination(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::fail_move(view, &graph, expected, reason),
+            )
         })
     }
 
@@ -956,11 +1298,23 @@ impl ControlPlane for MemoryClient {
         graph: GraphId,
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
-        self.run(move |state, _| state.transact(|view| rules::remove_move(view, &graph, expected)))
+        self.run(move |state, _| {
+            let who = Who::MoveDestination(graph.clone());
+            state.transact(who, std::slice::from_ref(&graph), |view| {
+                rules::remove_move(view, &graph, expected)
+            })
+        })
     }
 
     fn claim(&self, request: ClaimRequest) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
-        self.run(move |state, _| state.transact(|view| rules::claim(view, request, None)))
+        self.run(move |state, _| {
+            let who = Who::Node(request.node.clone());
+            let graph = request.graph.clone();
+            state.transact(who, std::slice::from_ref(&graph), |view| {
+                rules::claim(view, request, None)
+            })?;
+            state.claimed(&graph)
+        })
     }
 
     fn adopt(
@@ -969,7 +1323,12 @@ impl ControlPlane for MemoryClient {
         previous_owner: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::claim(view, request, Some(&previous_owner)))
+            let who = Who::Adopter(request.node.clone());
+            let graph = request.graph.clone();
+            state.transact(who, std::slice::from_ref(&graph), |view| {
+                rules::claim(view, request, Some(&previous_owner))
+            })?;
+            state.claimed(&graph)
         })
     }
 
@@ -979,7 +1338,13 @@ impl ControlPlane for MemoryClient {
         owner: ClusterNodeId,
         epoch: Epoch,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
-        self.run(move |state, _| state.transact(|view| rules::release(view, &graph, &owner, epoch)))
+        self.run(move |state, _| {
+            state.transact(
+                Who::Node(owner.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::release(view, &graph, &owner, epoch),
+            )
+        })
     }
 
     fn claim_of(
@@ -993,7 +1358,11 @@ impl ControlPlane for MemoryClient {
         &self,
         request: NewMigration,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
-        self.run(move |state, _| state.transact(|view| rules::begin_migration(view, request)))
+        self.run(move |state, _| {
+            let who = Who::Node(request.source.clone());
+            let graphs = [request.graph.clone()];
+            state.transact(who, &graphs, |view| rules::begin_migration(view, request))
+        })
     }
 
     fn enter_cutover(
@@ -1003,7 +1372,11 @@ impl ControlPlane for MemoryClient {
         position: CutoverPosition,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::enter_cutover(view, &graph, expected, position))
+            state.transact(
+                Who::MigrationSource(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::enter_cutover(view, &graph, expected, position),
+            )
         })
     }
 
@@ -1013,7 +1386,11 @@ impl ControlPlane for MemoryClient {
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::commit_migration(view, &graph, expected))
+            state.transact(
+                Who::MigrationSource(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::commit_migration(view, &graph, expected),
+            )
         })
     }
 
@@ -1023,7 +1400,11 @@ impl ControlPlane for MemoryClient {
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::abort_migration(view, &graph, expected))
+            state.transact(
+                Who::MigrationSource(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::abort_migration(view, &graph, expected),
+            )
         })
     }
 
@@ -1033,7 +1414,11 @@ impl ControlPlane for MemoryClient {
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
         self.run(move |state, _| {
-            state.transact(|view| rules::clear_migration(view, &graph, expected))
+            state.transact(
+                Who::MigrationSource(graph.clone()),
+                std::slice::from_ref(&graph),
+                |view| rules::clear_migration(view, &graph, expected),
+            )
         })
     }
 
