@@ -254,15 +254,13 @@ pub(crate) async fn post_json(app: &Router, path: &str, body: Value) -> (StatusC
 }
 
 pub(crate) async fn create(node: &Node, body: Value) -> String {
-    use tracing::instrument::WithSubscriber as _;
-    let (status, body) = post_json(&node.app, "/v1/graphs", body)
-        .with_subscriber(
-            tracing_subscriber::fmt()
-                .with_test_writer()
-                .with_max_level(tracing::Level::WARN)
-                .finish(),
-        )
-        .await;
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::WARN)
+            .finish(),
+    );
+    let (status, body) = post_json(&node.app, "/v1/graphs", body).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     body["id"].as_str().unwrap().to_owned()
 }
