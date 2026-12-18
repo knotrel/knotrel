@@ -461,6 +461,18 @@ impl Signer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn graph_of_names_the_graph_of_operator_keys_of_both_rules() {
+        let g = GraphId::new("g/1").unwrap();
+        assert_eq!(graph_of(&operator_key(&g, Epoch::new(3))), Some("g/1"));
+        assert_eq!(
+            graph_of(&legacy_operator_key(OperatorKind::Anchor, &g)),
+            Some("g/1")
+        );
+        assert_eq!(graph_of("admin/keys/a/k1"), None);
+        assert_eq!(graph_of("n/a/node"), None);
+    }
+
     fn payload(source: &str, kid: &Kid) -> Payload {
         Payload {
             layout_id: 7,

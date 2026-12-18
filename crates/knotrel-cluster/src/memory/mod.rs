@@ -822,17 +822,26 @@ impl State {
     /// Mirrors the logical state of layout 2 into the shared fields, and
     /// emits the changes as events at the current revision. Graph changes
     /// come first, then claims, migrations and registrations, the order in
-    /// which the shared layout's rules write them.
+    /// which the shared layout's rules write them. Called on layout 2 only.
     fn sync(&mut self) {
-        let Some(plane) = self.per_node.as_ref() else {
-            return;
-        };
+        let plane = self.per_node.as_ref().expect("on layout 2");
         let revision = plane.kv.revision();
         if revision == self.revision {
             return;
         }
         self.revision = revision;
         let logical = layout2::materialize(plane);
+        // A registration's creation revision is its key's, as in etcd.
+        let node_created: BTreeMap<ClusterNodeId, Revision> = logical
+            .nodes
+            .keys()
+            .filter_map(|x| {
+                plane
+                    .kv
+                    .get(&layout2::values::node_key(x))
+                    .map(|entry| (x.clone(), Revision::new(entry.create_rev)))
+            })
+            .collect();
         let revision = Revision::new(revision);
         let mut changes = Vec::new();
         diff(
@@ -884,6 +893,7 @@ impl State {
             .map(|(graph, (record, token))| (graph, MigrationSlot { record, token }))
             .collect();
         self.nodes = logical.nodes;
+        self.node_created = node_created;
         self.drains = logical.drains;
         self.moves = logical.moves;
         self.tenants = logical.tenants;

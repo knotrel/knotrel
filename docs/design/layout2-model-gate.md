@@ -1,7 +1,9 @@
 # Layout-2 model gate (#409, W1)
 
 Status: evidence for the W1 gate of
-[#409](https://github.com/knotrel/knotrel/issues/409), 2026-12-18. W2 to W4
+[#409](https://github.com/knotrel/knotrel/issues/409), 2026-12-18; updated
+the same day with the revocation-without-log verification (section 9.6)
+and the lease-revoke window (section 9.1). W2 to W4
 (the etcd implementation) wait for the maintainer's decision on this gate.
 Nothing here changes the production layout path: everything runs in the
 deterministic in-memory control plane, behind
@@ -69,7 +71,7 @@ These are the criteria set for W1. None was relaxed.
 
 ## 3. Reproducing
 
-From the repository root, with the measured sources (section 10):
+From the repository root, with the measured sources (section 11):
 
 ```bash
 CARGO_BUILD_JOBS=3 cargo test -p knotrel-cluster --lib memory::layout2
@@ -84,14 +86,20 @@ KNOTREL_GATE_CLASS=Adoption KNOTREL_GATE_SEED_START=0 KNOTREL_GATE_SEEDS=2000 KN
 - `KNOTREL_GATE_INTERLEAVE=1` holds claims, take-overs and adoptions for
   eight steps (forced interleaving).
 - `KNOTREL_GATE_LEAK` picks the KeyCompromise response: `none`, `all`
-  (ADR 0045) or `confirmed` (ADR 0047, the default).
+  (ADR 0045), `confirmed` (ADR 0047, the default), `lost` (the key's
+  owner cannot confirm: nothing is anchored) or `partial` (about half of
+  the signed log is lost).
 - `debug_seed` replays one seed with a trace, from `KNOTREL_GATE_CLASS` and
   `KNOTREL_GATE_SEED_START`.
 
 ## 4. Results
 
 Every class ran 10,000 seeds in batches of 2,000; the interleaved runs
-2,000 seeds each. Each seed is one run of section 2.
+2,000 seeds each. Each seed is one run of section 2. Every row of this table,
+the ADR 0043 counters and the ADR 0047 row of the leaked-key table were
+measured twice, on the first sources and on the final ones of section 11,
+with the same counts. The two log-unavailable rows ran on the final
+sources only; the two report-only rows on the first sources only.
 
 | Class | Seeds | Transactions | Violations |
 | --- | ---: | ---: | ---: |
@@ -118,7 +126,8 @@ Every class ran 10,000 seeds in batches of 2,000; the interleaved runs
 | Promotions while the leader's liveness writes succeeded within T_live | 0 |
 | Promotions after a write-role revocation | 280 |
 | Promotions of a leader whose lease was once revoked | 230 |
-| Steps with the claim gap after an operator lease revoke (section 9.1) | 571 |
+| Checks with the claim gap after an operator lease revoke (section 9.1) | 571 |
+| Claim-gap windows (section 9.1; final sources only) | 93 |
 
 **Leaked key** (KeyCompromise; a run counts as a theft if the leaked key
 took or contested a graph before revocation):
@@ -128,6 +137,14 @@ took or contested a graph before revocation):
 | ADR 0047: anchors chosen in the view after revocation | 10,000 | 1,112 | 0 |
 | ADR 0045: every current receipt anchored (report only) | 2,000 | 234 | 80: the theft survived the revocation |
 | No revocation (report only) | 2,000 | 588 | 0: the theft is the residual |
+| ADR 0047, the key's owner cannot confirm: log lost (section 9.6) | 10,000 | 1,192 | 157 |
+| ADR 0047, half of the signed log lost (section 9.6) | 10,000 | 1,150 | 70 |
+
+The two log-unavailable rows are the counterexample of section 9.6: the
+first violation of every batch is the same transition (at the revocation,
+a graph goes back from the honest destination to the source's handing
+record, at a lower received epoch). First seeds: 253 (log lost) and 296
+(half lost).
 
 **Coverage matrix.** Attempts / applied transactions, per transition and
 fault, over every run above. Partition and Unavailable are never
@@ -234,6 +251,9 @@ within 1 ± ρ of real time (ADR 0026, ADR 0043 PO9).
   ADR 0043 promotion keeps this through PO1, as amended in section 7.
   - **One exception, counted not hidden:** an operator lease revoke deletes
     the claim while the holder serves until its deadline (section 9.1).
+  - **One counterexample to ADR 0047 as written:** a revocation that
+    anchors nothing leaves the destination serving with no justified
+    record, and a later adoption can reuse its epoch (section 9.6).
 - **P2.** By lemmas 1 and 2 of the
   [ADR 0047 review note](adr-0047-operator-records/README.md#2-epoch-monotonicity-including-consecutive-interrupted-adoptions):
   a justified record stays justified until its node rewrites it, and honest
@@ -306,16 +326,47 @@ model uses ρ = 1 %; the argument is the same for any ρ.
 
 ## 9. Findings that need a decision
 
-1. **Operator lease revoke and the claim clause of P1.** Revoking a node's
-   lease ("stop service", ADR 0033) deletes its claims at once. The node
-   keeps serving until its deadline, up to one TTL. During that time the
-   claim clause of P1 is false. No second node serves, so the single-owner
-   clause holds. This affects every lease-based layout, not only layout 2.
-   The gate counts these steps (`claim_gap`, section 4) instead of failing
-   the run. Options:
-   - accept it and document it;
-   - make "stop service" also remove the write role;
-   - have the node stop serving on its lease-revoke notification.
+1. **The window between an operator lease revoke and the stop of
+   service.** Revoking a node's lease ("stop service", ADR 0033) deletes
+   its claims at once. The node learns nothing: it keeps serving until its
+   local deadline, which its last renewal set at most one TTL ahead
+   (ADR 0026). This affects every lease-based layout, not only layout 2.
+   - **Measured** (LivenessPromotion, 10,000 seeds, TTL 10,000 ms; a
+     window runs from the first check that sees the node serving without
+     its claim to the first check that does not):
+
+     | Measure | Value |
+     | --- | ---: |
+     | Windows | 93 |
+     | Longest, in steps (clock advances of up to TTL/5 each) | 7 |
+     | Longest, in model time | 5,982 ms |
+     | Median, per batch of 2,000 seeds | 2,595 to 4,299 ms |
+     | Longer than one TTL | 0 |
+     | Checks inside a window | 571 |
+
+   - **What holds during the window:** at most one node serves (the
+     single-owner clause of P1): the checker found no second server in any
+     window. A new claim needs the node's record to stop being current,
+     and a promotion needs its liveness writes to lapse; neither happened
+     while they continued (PO4, `while-alive` 0). P2, P3 and P4 held in
+     every window.
+   - **What does not hold:** the claim clause of P1. The node serves while
+     readers show no claim for it. A reader that fences writes on the claim
+     (rather than on the node's own deadline) sees a holder without a claim
+     for up to one TTL.
+   - **Candidate mitigations:**
+     - accept and document it: the window is bounded by one TTL, and the
+       single-owner clause holds;
+     - make "stop service" also remove the node's write role, so its
+       writes fail at once (it still serves reads until its deadline);
+     - have the node stop serving on the lease-revoke notification of its
+       keep-alive stream, which shortens the window to the notification
+       delay but does not bound it when the node is partitioned;
+     - have the operator tool wait one TTL after the revoke before it
+       reports the node as stopped.
+
+     The gate counts these checks and windows instead of failing the run.
+     Every other P1 breach fails it.
 2. **ADR 0043 PO1** needs the read-after-lapse rule of section 7, to be
    reported on #415.
 3. **Automatic failover** is decided in
@@ -335,6 +386,40 @@ model uses ρ = 1 %; the argument is the same for any ρ.
    revocation, judged in a view where only confirmed receipts under the
    key count. KeyCompromise seed 7847 shows it; it passes under ADR 0047
    and fails under ADR 0045.
+
+6. **Revocation when the key's owner cannot confirm (ADR 0047
+   decision 6).** Found by the maintainer's verification question: "when
+   a key is revoked and the signed log is unavailable, no previous owner
+   can automatically return to service".
+   - **What holds.** No earlier holder gets the graph back through the
+     protocol on its own. The record that becomes current is the source's
+     handing record. It serves nobody and names the destination as owner,
+     and the destination's take-over needs the receipt's key to be
+     `active`. An older `Holding` record (for example a node adopted from)
+     stays below the handing record. Scripted tests in
+     `operator_record_overwrite::revocation_without_log` cover a lost node,
+     a lost log, a partly lost log, an untaken handover, and adoptions
+     interleaved with the revocation.
+   - **What does not hold** (scripted
+     `a_lost_log_lets_an_adoption_reuse_the_destinations_epoch`, and
+     section 4):
+     - the epoch readers show falls from the destination's to the handed
+       epoch (P2);
+     - the destination is not told: its claim and lease stay, and it keeps
+       serving with no deadline while readers no longer show it as holder
+       (the claim clause of P1, unbounded, unlike finding 1);
+     - the operator's explicit adoption takes its epoch from the logical
+       view, so the adopter can get the epoch the destination served at.
+       If the destination still serves, two nodes serve at one epoch (P1).
+   - **Proposed fix** (not modelled yet; for the maintainer):
+     - before marking k `revoked`, the operator resolves each graph whose
+       current record would lose its justification and that y cannot
+       confirm: it either confirms the holder outside the protocol and
+       anchors it, or stops the holder first (lease and write role) and
+       waits past its deadline;
+     - an adoption, like every operator assignment, sets the new holder's
+       epoch above every stored record of the graph, justified or not, as
+       the take-over already does (ADR 0045 decision 5).
 
 ## 10. Transaction sizes and `max-txn-ops`
 
@@ -368,19 +453,36 @@ second):
 
 ## 11. Measured sources and harness fixes
 
-Base commit `543d499`; SHA-256 of the sources the sweeps ran on, under `crates/knotrel-cluster/src/`:
+Final sources: the branch after merging `main` at `48ea6f4`. SHA-256 of
+the sources every row of section 4 ran on, under `crates/knotrel-cluster/src/`:
 
 | File | SHA-256 |
 | --- | --- |
-| `memory/layout2/kv.rs` | `08f5c65d75ec5b3d77cfaa3042971386102e94b2661120652455b4d76b5ad684` |
-| `memory/layout2/mod.rs` | `928bd15286db2f0f415f47c489cc4861d5dd0cc2718cc62f12aa31ee83e158ae` |
-| `memory/layout2/ops.rs` | `29b934cbb82f6e6153e0955c060263f37966eb414b36b4bd79ea50e124d1b8ee` |
+| `memory/layout2/kv.rs` | `ef65922572a945d779945aaaa2d48fab96d9e1b709440d1c68bf8e29028d4092` |
+| `memory/layout2/mod.rs` | `77b05df4363f240f2298acb8afffb71b1e3014c4741f9fb4f2c1cd792a81b76f` |
+| `memory/layout2/ops.rs` | `2b4fca4b02fc2065c342319fe837db4ab71de3e6922458a15b4864fe6f761c38` |
+| `memory/layout2/ops_tests.rs` | `c1d002b2e4df3d309c37c350470de9b785dfbed5d74aa1cde9cf46cf1b7075bd` |
 | `memory/layout2/reader.rs` | `0bdd0cace5cf2c8fcdb5a92a1d6be01d2ad265c77af1c21f1a673051512002c0` |
-| `memory/layout2/sim.rs` | `8deb6e0bf05193b56ca4a28a529a5d0201193a8243b2b2cdb08d6815bd52ad6d` |
-| `memory/layout2/values.rs` | `e8c79a3db49af717e852b92b4d5589c2d7e751a04f2af385553ac1b0b3ef5223` |
-| `memory/mod.rs` | `4242eaf0d7690162681c2d5cb2aa5eb960402f74fc9d5acd761595c9b347df4c` |
-| `memory/tests.rs` | `692ceaefd5ced2e2fbea4599bcc0b19b0c564e6bbe27d679dd7a103a935b9814` |
-| `rules.rs` | `ecb1d2eed9efd70e1ba2e5d5e4cffce55c822f7247172fbf44e3b92a60951df7` |
+| `memory/layout2/sim.rs` | `ef479d302805446b1f5ab3f1f3a36bf674b7666b73ec3744759b09779adae1bc` |
+| `memory/layout2/values.rs` | `dfc63f3a168146d21550496c4e277662cac868539d3730bcdbaa460769523892` |
+| `memory/mod.rs` | `1dea449d34611ad9c099099d782458adee66d6d4739d306e6af5d689c21a5387` |
+| `memory/tests.rs` | `584c56d64a85f2279554d6d7ef0ffa1645aad6106613a7312146885d7487285a` |
+| `rules.rs` | `643b699e8b9a7bd9daf26bf1bdadc3690c1a823304e44914b84c678104fcc7c8` |
+
+**Changes since the first measurement** (base `543d499`, whose hashes are
+in the evidence), none of which changed a count of section 4:
+
+- the revocation procedure moved into one function that the scripted tests
+  call too (`revoke_with_anchors`);
+- the KeyCompromise responses `lost` and `partial`, and the claim-gap
+  window measurement (both counters only);
+- the scripted `revocation_without_log` tests (section 9.6);
+- unit tests of every refusal of the adapter (`ops_tests.rs`) and of the
+  reader's handling of values no honest node writes;
+- the adapter mirrors the creation revision of registrations, which a test
+  merged from `main` (#433) reads; and two behaviour-preserving rewrites
+  (an exhaustive match on the move-request state, and the tenant collection
+  of `materialize`).
 
 **Harness fixes during the sweeps.** Each was found by a sweep, fixed, and
 followed by a complete new sweep; the earlier results are discarded.

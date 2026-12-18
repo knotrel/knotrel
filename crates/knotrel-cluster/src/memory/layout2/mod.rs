@@ -100,18 +100,17 @@ pub(crate) fn materialize(plane: &Plane) -> Logical {
         if !held.is_empty() {
             logical.reservations.insert(x.clone(), held);
         }
-        for (key, entry) in plane.kv.range(&format!("n/{x}/tenants/")) {
-            if matches!(entry.value, Value::Tenant(_))
-                && let Some(t) = tenant_of_key(key)
-            {
-                tenants.insert(t);
-            }
-        }
+        tenants.extend(
+            plane
+                .kv
+                .range(&format!("n/{x}/tenants/"))
+                .filter(|(_, entry)| matches!(entry.value, Value::Tenant(_)))
+                .filter_map(|(key, _)| tenant_of_key(key)),
+        );
     }
-    for t in tenants {
-        if let Some(state) = reader.tenant(&t) {
-            logical.tenants.insert(t, state);
-        }
-    }
+    logical.tenants = tenants
+        .into_iter()
+        .filter_map(|t| reader.tenant(&t).map(|state| (t, state)))
+        .collect();
     logical
 }

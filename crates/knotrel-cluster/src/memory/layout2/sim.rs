@@ -420,6 +420,74 @@ pub(crate) enum LeakResponse {
     /// Revocation with anchors only for receipts the key's owner confirms
     /// from its own log of signed receipts.
     AnchorConfirmed,
+    /// Revocation when the key's owner cannot confirm: its log is lost, so
+    /// nothing is anchored (ADR 0047 decision 6).
+    LogLost,
+    /// Revocation with part of the log lost: about half of its payloads
+    /// are missing, chosen by the seed.
+    LogPartial,
+}
+
+/// The ADR 0047 revocation procedure (decision 6) for key `kid` of
+/// `node`: anchors, then marks the key revoked. For each graph in `graphs`,
+/// the anchored record is the one that will be current once the key is
+/// revoked: the current record of the view in which receipts under `kid`
+/// count only if confirmed (all of them, if `confirmed` is `None`, as
+/// ADR 0045 decision 3 states it; none, if the log is lost). It is anchored
+/// when a receipt under `kid` justifies it. The anchor's write condition is
+/// judged in the same view, so a forged record that ties with or beats the
+/// honest holder today does not block it. Returns the anchored graphs.
+fn revoke_with_anchors(
+    plane: &mut Plane,
+    graphs: &[GraphId],
+    node: &ClusterNodeId,
+    kid: &Kid,
+    confirmed: Option<&[Receipt]>,
+) -> Vec<GraphId> {
+    let confirmed = confirmed.map(<[Receipt]>::to_vec);
+    let mut txns = Vec::new();
+    for g in graphs {
+        let view = || Reader::new(&plane.kv, &plane.ring).revoking(kid.clone(), confirmed.clone());
+        if let Current::Holder {
+            node: holder,
+            record,
+            justification: Justification::Receipt(receipt),
+            ..
+        } = view().current(g)
+            && receipt.payload.kid == *kid
+            && let Ok(txn) = ops::operator_write_with(
+                view(),
+                plane,
+                OperatorKind::Anchor,
+                g,
+                Epoch::new(record.received.get() - 1),
+                &holder,
+            )
+        {
+            txns.push((g.clone(), txn));
+        }
+    }
+    let mut anchored = Vec::new();
+    for (g, txn) in txns {
+        // The same operator rule as adoptions and promotions
+        // (ADR 0047 decision 4).
+        if plane.kv.apply(&txn).is_ok() {
+            anchored.push(g);
+        }
+    }
+    plane
+        .kv
+        .apply(&Txn {
+            actor: Principal::Operator,
+            cmps: Vec::new(),
+            ops: vec![Op::Put {
+                key: signing_key_key(node, kid),
+                value: Value::Key(KeyState::Revoked),
+                lease: None,
+            }],
+        })
+        .expect("the operator writes admin/");
+    anchored
 }
 
 /// The outcome of one run.
@@ -442,6 +510,10 @@ pub(crate) struct Outcome {
     /// the claim clause of P1 cannot hold then, under any lease-based
     /// layout. Counted, not hidden; every other P1 breach fails the run.
     pub(crate) claim_gap_after_operator_lease_revoke: u64,
+    /// Each claim-gap window that ended: its length in steps (clock
+    /// advances) and in model milliseconds. A window still open at the
+    /// end of the run is closed there.
+    pub(crate) claim_gap_windows: Vec<(u64, u64)>,
     pub(crate) coverage: Coverage,
 }
 
@@ -455,6 +527,11 @@ struct World {
     plane: Plane,
     now: u64,
     step: usize,
+    /// Clock advances so far, faulty and healing phases together.
+    ticks: u64,
+    /// Open claim-gap windows: node and graph, and the tick and time they
+    /// opened at.
+    gap_open: BTreeMap<(ClusterNodeId, GraphId), (u64, u64)>,
     nodes: BTreeMap<ClusterNodeId, Node>,
     attacker: ClusterNodeId,
     honest: Vec<ClusterNodeId>,
@@ -564,6 +641,8 @@ impl World {
             plane,
             now: 0,
             step: 0,
+            ticks: 0,
+            gap_open: BTreeMap::new(),
             nodes,
             attacker,
             honest,
@@ -902,6 +981,7 @@ impl World {
 
     fn advance(&mut self, by: u64) {
         self.now += by;
+        self.ticks += 1;
         let expired = self.plane.kv.expire(self.now);
         let leases_gone = self
             .nodes
@@ -1889,39 +1969,11 @@ impl World {
         confirmed: Option<&[Receipt]>,
     ) {
         if anchors {
-            let confirmed = confirmed.map(<[Receipt]>::to_vec);
-            let view = || {
-                Reader::new(&self.plane.kv, &self.plane.ring)
-                    .revoking(kid.clone(), confirmed.clone())
-            };
-            let mut txns = Vec::new();
-            for g in self.graphs() {
-                if let Current::Holder {
-                    node: holder,
-                    record,
-                    justification: Justification::Receipt(receipt),
-                    ..
-                } = view().current(&g)
-                    && receipt.payload.kid == *kid
-                    && let Ok(txn) = ops::operator_write_with(
-                        view(),
-                        &self.plane,
-                        OperatorKind::Anchor,
-                        &g,
-                        Epoch::new(record.received.get() - 1),
-                        &holder,
-                    )
-                {
-                    txns.push(txn);
-                }
-            }
-            for txn in txns {
-                // The same operator rule as adoptions and promotions
-                // (ADR 0047 decision 4).
-                let _ = self.plane.kv.apply(&txn);
-            }
+            let graphs = self.graphs();
+            revoke_with_anchors(&mut self.plane, &graphs, node, kid, confirmed);
+        } else {
+            self.set_key_state(node, kid, KeyState::Revoked);
         }
-        self.set_key_state(node, kid, KeyState::Revoked);
         self.outcome
             .coverage
             .record(Transition::Revoke, &BTreeSet::new(), true);
@@ -2691,6 +2743,29 @@ impl World {
     }
 
     fn check_p1(&mut self, g: &GraphId) {
+        let gap = self.check_p1_inner(g);
+        // Close the claim-gap windows of g that ended, open the current one.
+        let closed: Vec<(ClusterNodeId, GraphId)> = self
+            .gap_open
+            .keys()
+            .filter(|(x, h)| h == g && Some(x) != gap.as_ref())
+            .cloned()
+            .collect();
+        for key in closed {
+            let (ticks, at) = self.gap_open.remove(&key).expect("open");
+            self.outcome
+                .claim_gap_windows
+                .push((self.ticks - ticks, self.now - at));
+        }
+        if let Some(x) = gap {
+            let (ticks, now) = (self.ticks, self.now);
+            self.gap_open.entry((x, g.clone())).or_insert((ticks, now));
+        }
+    }
+
+    /// P1 for `g`. Returns the node serving in a claim gap after an
+    /// operator lease revoke, if any.
+    fn check_p1_inner(&mut self, g: &GraphId) -> Option<ClusterNodeId> {
         let serving: Vec<(ClusterNodeId, Epoch)> = self
             .honest
             .iter()
@@ -2698,14 +2773,12 @@ impl World {
             .collect();
         if serving.len() > 1 {
             self.fail(format!("P1: {g} served by {serving:?}"));
-            return;
+            return None;
         }
-        let Some((x, epoch)) = serving.first().cloned() else {
-            return;
-        };
+        let (x, epoch) = serving.first().cloned()?;
         // The victim of a leaked key serves until revocation (residual).
         if self.stolen_graphs.contains(g) && !self.leak_revoked {
-            return;
+            return None;
         }
         let reader = self.reader();
         let current_ok = matches!(reader.current(g), Current::Holder { node, record, .. }
@@ -2721,7 +2794,7 @@ impl World {
                 .is_none_or(|lease| self.plane.kv.lease(lease).is_none());
         if current_ok && !claim_ok && revoked_by_operator && self.reader().claim(g).is_none() {
             self.outcome.claim_gap_after_operator_lease_revoke += 1;
-            return;
+            return Some(x);
         }
         if !(current_ok && claim_ok) {
             if self.class == Class::KeyCompromise && self.leaked.is_some() {
@@ -2731,6 +2804,7 @@ impl World {
                 "P1: {x} serves {g} at {epoch} but is not the current holder with the claim"
             ));
         }
+        None
     }
 
     fn check_p3(&mut self, g: &GraphId) {
@@ -2982,13 +3056,20 @@ impl World {
                 let kid = self.leaked.as_ref().expect("set").kid.clone();
                 self.plane.new_key(&victim);
                 let log = self.node(&victim).signed.clone();
-                let confirmed =
-                    (self.leak_response == LeakResponse::AnchorConfirmed).then_some(log);
+                let confirmed = match self.leak_response {
+                    LeakResponse::AnchorConfirmed => Some(log),
+                    LeakResponse::LogLost => Some(Vec::new()),
+                    LeakResponse::LogPartial => {
+                        Some(log.into_iter().filter(|_| self.rng.chance(50)).collect())
+                    }
+                    LeakResponse::None | LeakResponse::AnchorAll => None,
+                };
                 self.leak_revoked = true;
                 self.revoke_key(&victim, &kid, true, confirmed.as_deref());
             }
             if self.outcome.violation.is_some() {
                 self.outcome.steps = step + 1;
+                self.close_gap_windows();
                 return self.outcome;
             }
         }
@@ -3013,7 +3094,17 @@ impl World {
                 ));
             }
         }
+        self.close_gap_windows();
         self.outcome
+    }
+
+    /// Closes the claim-gap windows still open at the end of the run.
+    fn close_gap_windows(&mut self) {
+        for (_, (ticks, at)) in std::mem::take(&mut self.gap_open) {
+            self.outcome
+                .claim_gap_windows
+                .push((self.ticks - ticks, self.now - at));
+        }
     }
 
     /// P5: the attacker stops, faults stop, every node comes back.
@@ -3271,6 +3362,8 @@ pub(crate) struct Sweep {
     pub(crate) after_role_revoke: u64,
     pub(crate) after_lease_revoke_only: u64,
     pub(crate) claim_gap_after_operator_lease_revoke: u64,
+    /// Every claim-gap window: steps and milliseconds.
+    pub(crate) claim_gap_windows: Vec<(u64, u64)>,
 }
 
 pub(crate) fn sweep(
@@ -3293,6 +3386,8 @@ pub(crate) fn sweep(
         out.after_role_revoke += outcome.promotions_after_role_revoke;
         out.after_lease_revoke_only += outcome.promotions_after_lease_revoke_only;
         out.claim_gap_after_operator_lease_revoke += outcome.claim_gap_after_operator_lease_revoke;
+        out.claim_gap_windows
+            .extend_from_slice(&outcome.claim_gap_windows);
         out.coverage.merge(&outcome.coverage);
         if let Some(violation) = outcome.violation {
             out.violations.push((seed, violation));
@@ -3326,6 +3421,21 @@ fn report(label: &str, sweep: &Sweep, start: u64) {
             "\tclaim-gap-after-operator-lease-revoke {}",
             sweep.claim_gap_after_operator_lease_revoke
         );
+        let windows = &sweep.claim_gap_windows;
+        if !windows.is_empty() {
+            let mut ms: Vec<u64> = windows.iter().map(|w| w.1).collect();
+            ms.sort_unstable();
+            let max_steps = windows.iter().map(|w| w.0).max().unwrap_or(0);
+            let over_ttl = ms.iter().filter(|m| **m > TTL_MS).count();
+            let _ = write!(
+                line,
+                "\tclaim-gap-windows {}\tsteps max {max_steps}\tms median {} p99 {} max {}\tover-ttl {over_ttl}",
+                windows.len(),
+                ms[ms.len() / 2],
+                ms[(ms.len() * 99) / 100],
+                ms[ms.len() - 1],
+            );
+        }
     }
     if let Some((seed, first)) = sweep.violations.first() {
         let _ = write!(line, "\tfirst seed {seed}: {first}");
@@ -3435,6 +3545,8 @@ mod tests {
         match std::env::var("KNOTREL_GATE_LEAK").as_deref() {
             Ok("all") => LeakResponse::AnchorAll,
             Ok("none") => LeakResponse::None,
+            Ok("lost") => LeakResponse::LogLost,
+            Ok("partial") => LeakResponse::LogPartial,
             // The ADR 0047 procedure.
             _ => LeakResponse::AnchorConfirmed,
         }
@@ -4133,6 +4245,358 @@ mod operator_record_overwrite {
                 room: Room::UNBOUNDED,
             },
             now_ms: 0,
+        }
+    }
+
+    /// Revocation when the key's owner cannot confirm (ADR 0047 decision 6):
+    /// its node is lost, or its signed log is lost in whole or in part.
+    /// Nothing unconfirmed is anchored, so the records those receipts
+    /// justified stop counting. These tests check that no earlier holder
+    /// then returns to service on its own: the record that becomes current
+    /// is the source's handing record, which serves nobody and names the
+    /// destination, whose take-over needs an active key; only an explicit
+    /// operator assignment gives the graph a holder again, at a higher
+    /// epoch.
+    mod revocation_without_log {
+        use super::*;
+
+        /// A store with nodes a, b and c provisioned and registered.
+        fn setup() -> (Plane, BTreeMap<ClusterNodeId, LeaseId>) {
+            let mut plane = Plane::new(7);
+            let mut leases = BTreeMap::new();
+            for x in [id("a"), id("b"), id("c")] {
+                plane.provision(&x);
+                let lease = register(&mut plane, &x);
+                leases.insert(x, lease);
+            }
+            (plane, leases)
+        }
+
+        fn step(plane: &mut Plane, txns: ControlPlaneResult<Vec<Txn>>) {
+            submit_all(plane, &txns.expect("prepares"));
+        }
+
+        /// `x` creates `g`, claims it and activates it.
+        fn create(plane: &mut Plane, x: &ClusterNodeId, lease: LeaseId, g: &GraphId) {
+            let request = graph_for(plane, x, g);
+            let txns = prepared(plane, x, false, g, |view| {
+                rules::create_graph(view, request)
+            });
+            step(plane, txns);
+            assert!(try_claim(plane, x, lease, g), "{x} claims {g}");
+            let epoch = plane.reader().entry(g).expect("entry").value.epoch;
+            let (graph, owner) = (g.clone(), x.clone());
+            let txns = prepared(plane, x, false, g, |view| {
+                rules::activate_graph(view, &graph, &owner, epoch)
+            });
+            step(plane, txns);
+        }
+
+        /// `s` commits a handover of `g` to `d` and releases its claim.
+        /// Returns the receipt of the handing record.
+        fn commit(plane: &mut Plane, s: &ClusterNodeId, d: &ClusterNodeId, g: &GraphId) -> Receipt {
+            let epoch = plane.reader().claim(g).expect("claimed").value.epoch;
+            let request = NewMigration {
+                graph: g.clone(),
+                source: s.clone(),
+                destination: d.clone(),
+                token: TransferToken::from_hex(&format!("{:064x}", 1)).expect("hex"),
+            };
+            let txns = prepared(plane, s, false, g, |view| {
+                rules::begin_migration(view, request)
+            });
+            step(plane, txns);
+            let expected = plane.reader().migration(g).expect("open").record.revision;
+            let graph = g.clone();
+            let txns = prepared(plane, s, false, g, |view| {
+                rules::enter_cutover(view, &graph, expected, CutoverPosition(0))
+            });
+            step(plane, txns);
+            let expected = plane.reader().migration(g).expect("open").record.revision;
+            let graph = g.clone();
+            let txns = prepared(plane, s, false, g, |view| {
+                rules::commit_migration(view, &graph, expected)
+            });
+            step(plane, txns);
+            let (graph, owner) = (g.clone(), s.clone());
+            let txns = prepared(plane, s, false, g, |view| {
+                rules::release(view, &graph, &owner, epoch)
+            });
+            step(plane, txns);
+            match plane.reader().current(g) {
+                Current::Holder { record, node, .. } if node == *s => match record.phase {
+                    Phase::Handed { receipt, .. } => receipt,
+                    phase => panic!("{s} is {phase:?}"),
+                },
+                other => panic!("{other:?}"),
+            }
+        }
+
+        /// Whether `x` claims `g` at the epoch readers show, through the
+        /// protocol, and then holds the claim that counts.
+        fn try_claim(plane: &mut Plane, x: &ClusterNodeId, lease: LeaseId, g: &GraphId) -> bool {
+            let Some(entry) = plane.reader().entry(g) else {
+                return false;
+            };
+            let request = ClaimRequest {
+                graph: g.clone(),
+                node: x.clone(),
+                lease,
+                expected_epoch: entry.value.epoch,
+            };
+            let Ok(txns) = prepared(plane, x, false, g, |view| rules::claim(view, request, None))
+            else {
+                return false;
+            };
+            txns.iter().all(|txn| plane.kv.apply(txn).is_ok())
+                && plane
+                    .reader()
+                    .claim(g)
+                    .is_some_and(|claim| claim.value.owner == *x)
+        }
+
+        /// `x` restarts: its lease ends, and it registers again.
+        fn restart(
+            plane: &mut Plane,
+            leases: &mut BTreeMap<ClusterNodeId, LeaseId>,
+            x: &ClusterNodeId,
+        ) {
+            plane.kv.end_lease(leases[x]);
+            let lease = register(plane, x);
+            leases.insert(x.clone(), lease);
+        }
+
+        /// No node holds the claim that counts, and no node gets it back
+        /// through the protocol, even after restarting.
+        fn nobody_returns(
+            plane: &mut Plane,
+            leases: &mut BTreeMap<ClusterNodeId, LeaseId>,
+            g: &GraphId,
+        ) {
+            assert!(plane.reader().claim(g).is_none(), "{g}: no claim counts");
+            for x in [id("a"), id("b"), id("c")] {
+                assert!(!try_claim(plane, &x, leases[&x], g), "{x} claims {g} again");
+                restart(plane, leases, &x);
+                assert!(
+                    !try_claim(plane, &x, leases[&x], g),
+                    "{x} claims {g} after a restart"
+                );
+            }
+            assert!(plane.reader().claim(g).is_none(), "{g}: still no claim");
+        }
+
+        /// The source's handing record is current: it serves nobody.
+        fn handing_record_is_current(plane: &Plane, s: &ClusterNodeId, g: &GraphId) {
+            match plane.reader().current(g) {
+                Current::Holder { node, record, .. } => {
+                    assert_eq!(node, *s);
+                    assert!(
+                        matches!(record.phase, Phase::Handed { .. }),
+                        "{:?}",
+                        record.phase
+                    );
+                }
+                other => panic!("{g}: {other:?}"),
+            }
+        }
+
+        /// The operator's explicit adoption: `x` takes `g` from `lost`.
+        /// Returns the epoch of its claim.
+        fn adopt_now(
+            plane: &mut Plane,
+            leases: &BTreeMap<ClusterNodeId, LeaseId>,
+            x: &ClusterNodeId,
+            lost: &ClusterNodeId,
+            g: &GraphId,
+        ) -> Epoch {
+            let epoch = plane.reader().entry(g).expect("entry").value.epoch.get();
+            let txns = adopt(plane, x, leases[x], g, lost, epoch);
+            submit_all(plane, &txns);
+            let claim = plane.reader().claim(g).expect("adopted").value;
+            assert_eq!(claim.owner, *x);
+            claim.epoch
+        }
+
+        /// The source's node, or its whole signed log, is lost. No earlier
+        /// holder returns to service on its own. But the counterexample to
+        /// decision 6 as written: the epoch readers show falls from the
+        /// destination's to the handed epoch, and the operator's explicit
+        /// adoption then reuses the destination's epoch, which the
+        /// destination, never told to stop, may still be serving at
+        /// (P1 and P2). The fix proposed for the maintainer is in the gate
+        /// document, section 9.
+        #[test]
+        fn a_lost_log_lets_an_adoption_reuse_the_destinations_epoch() {
+            let (mut plane, mut leases) = setup();
+            let (a, b, c, g) = (id("a"), id("b"), id("c"), gid("g"));
+            create(&mut plane, &a, leases[&a], &g);
+            let receipt = commit(&mut plane, &a, &b, &g);
+            assert!(try_claim(&mut plane, &b, leases[&b], &g), "b takes g over");
+            let served = plane.reader().claim(&g).expect("claim").value.epoch;
+            // a is lost with its log.
+            plane.kv.end_lease(leases[&a]);
+            let anchored = revoke_with_anchors(
+                &mut plane,
+                std::slice::from_ref(&g),
+                &a,
+                &receipt.payload.kid,
+                Some(&[]),
+            );
+            assert!(anchored.is_empty());
+            handing_record_is_current(&plane, &a, &g);
+            let shown = plane.reader().entry(&g).expect("entry").value;
+            assert_eq!(shown.owner, b);
+            assert!(shown.epoch < served, "the epoch readers show falls");
+            // b's record and claim are still stored: nothing tells it to
+            // stop serving.
+            assert!(plane.reader().get(&claim_key(&b, &g)).is_some());
+            let b_lease = leases[&b];
+            nobody_returns(&mut plane, &mut leases, &g);
+            assert_ne!(leases[&b], b_lease, "b restarted to try again");
+            let adopted = adopt_now(&mut plane, &leases, &c, &b, &g);
+            assert_eq!(adopted, served, "the adoption reuses b's epoch");
+        }
+
+        /// Some payloads are missing from the log: the confirmed handover
+        /// is anchored and keeps its holder; the other loses it.
+        #[test]
+        fn a_partly_lost_log_anchors_only_what_it_confirms() {
+            let (mut plane, mut leases) = setup();
+            let (a, b, c) = (id("a"), id("b"), id("c"));
+            let (g1, g2) = (gid("g1"), gid("g2"));
+            create(&mut plane, &a, leases[&a], &g1);
+            create(&mut plane, &a, leases[&a], &g2);
+            let kept = commit(&mut plane, &a, &b, &g1);
+            commit(&mut plane, &a, &c, &g2);
+            assert!(try_claim(&mut plane, &b, leases[&b], &g1));
+            assert!(try_claim(&mut plane, &c, leases[&c], &g2));
+            let kid = kept.payload.kid.clone();
+            let graphs = [g1.clone(), g2.clone()];
+            let anchored = revoke_with_anchors(&mut plane, &graphs, &a, &kid, Some(&[kept]));
+            assert_eq!(anchored, vec![g1.clone()]);
+            assert!(
+                matches!(plane.reader().current(&g1), Current::Holder { node, justification: Justification::Operator, .. } if node == b)
+            );
+            assert_eq!(plane.reader().claim(&g1).expect("kept").value.owner, b);
+            handing_record_is_current(&plane, &a, &g2);
+            nobody_returns(&mut plane, &mut leases, &g2);
+        }
+
+        /// An earlier holder whose record is still justified at a lower
+        /// epoch (here a node adopted from) does not become current: the
+        /// handing record of the source, justified by the operator record,
+        /// stays above it.
+        #[test]
+        fn an_earlier_holder_at_a_lower_epoch_stays_below_the_handing_record() {
+            let (mut plane, mut leases) = setup();
+            let (a, b, c, g) = (id("a"), id("b"), id("c"), gid("g"));
+            create(&mut plane, &c, leases[&c], &g);
+            // c is lost; the operator and a adopt g.
+            plane.kv.end_lease(leases[&c]);
+            adopt_now(&mut plane, &leases, &a, &c, &g);
+            let receipt = commit(&mut plane, &a, &b, &g);
+            assert!(try_claim(&mut plane, &b, leases[&b], &g));
+            plane.kv.end_lease(leases[&a]);
+            revoke_with_anchors(
+                &mut plane,
+                std::slice::from_ref(&g),
+                &a,
+                &receipt.payload.kid,
+                Some(&[]),
+            );
+            handing_record_is_current(&plane, &a, &g);
+            nobody_returns(&mut plane, &mut leases, &g);
+        }
+
+        /// Revocation between commit and take-over: the destination cannot
+        /// take the graph with the revoked receipt.
+        #[test]
+        fn an_untaken_handover_is_not_taken_after_revocation() {
+            let (mut plane, mut leases) = setup();
+            let (a, b, g) = (id("a"), id("b"), gid("g"));
+            create(&mut plane, &a, leases[&a], &g);
+            let receipt = commit(&mut plane, &a, &b, &g);
+            revoke_with_anchors(
+                &mut plane,
+                std::slice::from_ref(&g),
+                &a,
+                &receipt.payload.kid,
+                Some(&[]),
+            );
+            handing_record_is_current(&plane, &a, &g);
+            nobody_returns(&mut plane, &mut leases, &g);
+        }
+
+        /// Operator operations interleaved with the revocation: an adoption
+        /// prepared before it, and an operator record whose candidate
+        /// completes only after it. Neither revives an earlier holder; each
+        /// either fails its compares or makes its named candidate the
+        /// holder, at a higher epoch.
+        #[test]
+        fn operator_operations_across_the_revocation_name_only_their_candidate() {
+            // An adoption read before the revocation, applied after it.
+            let (mut plane, mut leases) = setup();
+            let (a, b, c, g) = (id("a"), id("b"), id("c"), gid("g"));
+            create(&mut plane, &a, leases[&a], &g);
+            let receipt = commit(&mut plane, &a, &b, &g);
+            assert!(try_claim(&mut plane, &b, leases[&b], &g));
+            let served = plane.reader().claim(&g).expect("claim").value.epoch;
+            plane.kv.end_lease(leases[&b]);
+            let epoch = plane.reader().entry(&g).expect("entry").value.epoch.get();
+            let early = adopt(&plane, &c, leases[&c], &g, &b, epoch);
+            revoke_with_anchors(
+                &mut plane,
+                std::slice::from_ref(&g),
+                &a,
+                &receipt.payload.kid,
+                Some(&[]),
+            );
+            let applied = early.iter().all(|txn| plane.kv.apply(txn).is_ok());
+            match plane.reader().claim(&g) {
+                Some(claim) => {
+                    assert!(applied);
+                    assert_eq!(claim.value.owner, c);
+                    assert!(claim.value.epoch > served, "P2");
+                }
+                None => {
+                    assert!(!applied);
+                    handing_record_is_current(&plane, &a, &g);
+                    nobody_returns(&mut plane, &mut leases, &g);
+                }
+            }
+
+            // An operator record landed before the revocation; its
+            // candidate's own transaction lands after it.
+            let (mut plane, leases) = setup();
+            create(&mut plane, &a, leases[&a], &g);
+            let receipt = commit(&mut plane, &a, &b, &g);
+            assert!(try_claim(&mut plane, &b, leases[&b], &g));
+            let served = plane.reader().claim(&g).expect("claim").value.epoch;
+            plane.kv.end_lease(leases[&b]);
+            let epoch = plane.reader().entry(&g).expect("entry").value.epoch.get();
+            let txns = adopt(&plane, &c, leases[&c], &g, &b, epoch);
+            assert_eq!(txns.len(), 2, "operator record, then the adopter's");
+            submit_all(&mut plane, &txns[..1]);
+            revoke_with_anchors(
+                &mut plane,
+                std::slice::from_ref(&g),
+                &a,
+                &receipt.payload.kid,
+                Some(&[]),
+            );
+            assert!(plane.reader().claim(&g).is_none());
+            let late = plane.kv.apply(&txns[1]).is_ok();
+            match plane.reader().claim(&g) {
+                Some(claim) => {
+                    assert!(late);
+                    assert_eq!(claim.value.owner, c);
+                    assert!(claim.value.epoch > served, "P2");
+                }
+                None => assert!(!late),
+            }
+            for x in [&a, &b] {
+                assert!(!try_claim(&mut plane, x, leases[x], &g), "{x} returns");
+            }
         }
     }
 }

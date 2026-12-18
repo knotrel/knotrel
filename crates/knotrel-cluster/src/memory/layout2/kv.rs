@@ -396,6 +396,37 @@ mod tests {
     }
 
     #[test]
+    fn a_key_appears_once_per_transaction_and_an_empty_one_keeps_the_revision() {
+        let mut kv = Kv::default();
+        let n1 = Principal::Node(node("n1"));
+        assert_eq!(
+            kv.apply(&Txn {
+                actor: n1.clone(),
+                cmps: vec![],
+                ops: vec![put("n/n1/graphs/g"), put("n/n1/graphs/g")],
+            }),
+            Err(TxnError::DuplicateKey("n/n1/graphs/g".into()))
+        );
+        assert_eq!(kv.apply(&txn_of(&n1, put("n/n1/graphs/g"))), Ok(1));
+        assert_eq!(
+            kv.apply(&Txn {
+                actor: n1,
+                cmps: vec![],
+                ops: vec![],
+            }),
+            Ok(1)
+        );
+    }
+
+    fn txn_of(actor: &Principal, op: Op) -> Txn {
+        Txn {
+            actor: actor.clone(),
+            cmps: vec![],
+            ops: vec![op],
+        }
+    }
+
+    #[test]
     fn a_node_writes_only_its_own_prefix() {
         let mut kv = Kv::default();
         let n1 = Principal::Node(node("n1"));

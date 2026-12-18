@@ -596,7 +596,12 @@ pub(crate) fn prepare<T: Send + 'static>(
     // ----- Move requests ------------------------------------------------
     for (g, request) in &writes.moves {
         match request {
-            Some(request) if request.state == MoveRequestState::Pending => {
+            Some(
+                request @ MoveRequest {
+                    state: MoveRequestState::Pending,
+                    ..
+                },
+            ) => {
                 let Some((holder, record)) = reader
                     .current(g)
                     .holder()
@@ -626,10 +631,10 @@ pub(crate) fn prepare<T: Send + 'static>(
                     })),
                 );
             }
-            Some(request) => {
-                let MoveRequestState::Failed { reason } = &request.state else {
-                    return Err(gap("a move request state the reader cannot show"));
-                };
+            Some(MoveRequest {
+                state: MoveRequestState::Failed { reason },
+                ..
+            }) => {
                 let shown = reader
                     .move_request(g)
                     .ok_or_else(|| conflict(Conflict::MoveRequestNotFound))?;
@@ -1000,3 +1005,7 @@ pub(crate) fn submit<T>(plane: &mut Plane, prepared: Prepared<T>) -> ControlPlan
     }
     Ok((revision, (prepared.finish)(Revision::new(revision))))
 }
+
+#[cfg(test)]
+#[path = "ops_tests.rs"]
+mod tests;
