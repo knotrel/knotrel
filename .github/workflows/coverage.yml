@@ -36,7 +36,8 @@ jobs:
       # test-support), and the etcd authentication tests on the second etcd
       # (knotrel-cluster tests/etcd_auth.rs and knotrel-server
       # cluster/etcd_auth_tests.rs; Cargo runs test binaries one at a time,
-      # so they do not overlap). KNOTREL_TEST_ETCD_REQUIRED makes a missing
+      # so they do not overlap; scripts/coverage.sh runs the latter, which
+      # spawns processes, in a process of its own). KNOTREL_TEST_ETCD_REQUIRED makes a missing
       # etcd fail them instead of skipping them.
       - name: Start etcd for the etcd tests
         run: bash scripts/start-test-etcd.sh "$RUNNER_TEMP/etcd-tls"
