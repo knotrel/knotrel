@@ -239,4 +239,24 @@ mod tests {
             EtcdAuthOutcome::ALL.iter().map(|o| o.as_str()).collect();
         assert_eq!(names.len(), EtcdAuthOutcome::ALL.len());
     }
+
+    /// An observer that only counts requests.
+    #[derive(Debug, Default)]
+    struct Requests(std::sync::atomic::AtomicUsize);
+
+    impl EtcdObserver for Requests {
+        fn request(&self, _: EtcdRpc, _: EtcdOutcome, _: Duration) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn authentications_are_ignored_unless_observed() {
+        let observer = Requests::default();
+        for reason in EtcdAuthReason::ALL {
+            observer.authentication(reason, EtcdAuthOutcome::Success);
+        }
+        observer.request(EtcdRpc::Range, EtcdOutcome::Success, Duration::ZERO);
+        assert_eq!(observer.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
 }
