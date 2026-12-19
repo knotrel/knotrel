@@ -723,7 +723,11 @@ the operator's wait.
   Elsewhere these routes answer 421 `wrong_node`, whose message names the
   node to send the request to.
 - Adopting a lost owner's graph needs the operator's assignment first
-  ([ADR 0047](architecture/0047-operator-records-by-epoch.md)).
+  ([ADR 0047](architecture/0047-operator-records-by-epoch.md)). Assign it
+  to the node started on the lost owner's data with the operator tool, then
+  send `POST /v1/cluster/graphs/{graph_id}/adopt` to that node. Without the
+  assignment the route answers 409 `adoption_not_assigned` and changes
+  nothing.
 
 ## Sizing
 

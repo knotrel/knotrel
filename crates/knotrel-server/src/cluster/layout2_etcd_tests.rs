@@ -9,6 +9,7 @@
 //! `KNOTREL_TEST_L2_REQUIRED` is set). It resets that etcd.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -129,7 +130,20 @@ impl Env {
 
     /// A running node `name` on layout 2.
     async fn node(&self, name: &str, password: PathBuf, key: PathBuf) -> Node {
+        self.node_on(name, password, key, None).await
+    }
+
+    /// A running node `name` on layout 2, on the data directory `dir` (a
+    /// new one if `None`).
+    async fn node_on(
+        &self,
+        name: &str,
+        password: PathBuf,
+        key: PathBuf,
+        dir: Option<Arc<TempDir>>,
+    ) -> Node {
         let build = Build {
+            dir,
             background: true,
             server: Some(Box::new(|config| config.with_metrics_enabled(true))),
             settings: Some(Box::new(self.settings(
@@ -141,6 +155,29 @@ impl Env {
             ..Build::default()
         };
         node_built(&MemoryControlPlane::new(), name, build).await
+    }
+
+    /// [`Self::node_on`] in a runtime of its own, as a process: shutting
+    /// that runtime down stops the node's background tasks, which lets its
+    /// data directory go.
+    async fn process(
+        &self,
+        name: &'static str,
+        password: PathBuf,
+        key: PathBuf,
+        dir: Arc<TempDir>,
+    ) -> (Node, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let env = self.clone();
+        let node = runtime
+            .spawn(async move { env.node_on(name, password, key, Some(dir)).await })
+            .await
+            .unwrap();
+        (node, runtime)
     }
 
     /// What the startup check of a node `name` built with `settings` says.
@@ -275,7 +312,8 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     assert_eq!(accepted, Ok(()));
 
     // Two nodes serve; each creates its graphs on itself.
-    let n1 = env.node("n1", p1, k1).await;
+    let n1_dir = Arc::new(TempDir::new("l2-n1"));
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
     let n2 = env.node("n2", p2, k2).await;
     assert_eq!(n1.cluster().layout_version(), 2);
     assert!(n1.cluster().layout2());
@@ -405,4 +443,38 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     assert!(!n1.cluster().has_valid_lease());
     // n2 still serves.
     assert!(reasons(&n2).await.is_empty(), "{:?}", reasons(&n2).await);
+
+    // Adoption of the excluded node's graph from its data (ADR 0047): a
+    // node started on n1's data directory is refused until the operator
+    // assigns it the adoption, and nothing is written meanwhile.
+    // n1's process ends: its data directory is free for another node.
+    tokio::task::spawn_blocking(move || n1_runtime.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(n1);
+    let (p3, k3) = env.provision(&operator, "n3", false).await;
+    let n3 = env.node_on("n3", p3, k3, Some(n1_dir)).await;
+    let path = format!("/v1/cluster/graphs/{id}/adopt");
+    let before = n3.cluster().plane().graph(graph.clone()).await.unwrap();
+    let refused = send(&n3, "POST", &path, None, None).await;
+    assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+    assert_eq!(
+        refused.code(),
+        "adoption_not_assigned",
+        "{:?}",
+        refused.body
+    );
+    let message = refused.body["message"].as_str().unwrap_or_default();
+    assert!(message.contains("assign"), "{message}");
+    let after = n3.cluster().plane().graph(graph.clone()).await.unwrap();
+    assert_eq!(after, before, "a refused adoption wrote nothing");
+    operator
+        .assign_adoption(&graph, &ClusterNodeId::new("n3").unwrap())
+        .await
+        .expect("assigns the adoption");
+    let adopted = send(&n3, "POST", &path, None, None).await;
+    assert_eq!(adopted.status, StatusCode::OK, "{:?}", adopted.body);
+    assert_eq!(adopted.body["owner"], "n3");
+    let entry = n3.cluster().plane().graph(graph).await.unwrap().unwrap();
+    assert_eq!(entry.value.owner.as_str(), "n3");
 }

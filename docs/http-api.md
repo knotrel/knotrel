@@ -893,6 +893,7 @@ code, its status and where it comes from (the same table is in the
 
 Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (experimental, new in 1.5; the same list follows the table in the `ErrorCode` schema). A node without cluster mode never sends them:
 
+- `adoption_not_assigned` (409): new in 1.8, only on control-plane layout 2: `POST /v1/cluster/graphs/{graph_id}/adopt`: the operator has not assigned the adoption to the receiving node yet ([ADR 0047](architecture/0047-operator-records-by-epoch.md)); assign it with the operator tool, then send the request again; nothing was changed
 - `adoption_refused` (409): `POST /v1/cluster/graphs/{graph_id}/adopt`: the receiving node's copy cannot be adopted; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
 - `cluster_node_not_found` (404): `POST` and `DELETE /v1/cluster/nodes/{node}/drain`: no such node is registered, or the identifier is malformed
 - `cluster_unavailable` (503): the routes under `/v1/cluster/`: the cluster catalog cannot be read or written now; nothing was changed ([cluster administration](#cluster-administration-cluster-mode-experimental))
@@ -2432,6 +2433,13 @@ snapshot of the same volume taken under the same claim: attach the volume
 as the owner left it. A refusal answers 409 `adoption_refused` and says
 why. When the answer is lost (503 `unavailable`), send the request again:
 it is accepted until the node owns the graph.
+
+On control-plane layout 2 (new in 1.8), only the operator tool writes the
+adoption record ([ADR 0047](architecture/0047-operator-records-by-epoch.md)
+decision 2). Assign the adoption to the receiving node with the operator
+tool first. Until then the route answers 409 `adoption_not_assigned`: the
+node's transaction requires the record naming it, so it attempts no
+take-over and changes nothing.
 
 **Copies kept without serving them.** A node keeps a graph's files without
 serving them when the cluster catalog gave the graph to another node, names

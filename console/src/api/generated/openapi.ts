@@ -2214,6 +2214,9 @@ export interface components {
      *       lease, is not registered, or the control plane cannot be reached); nothing was applied.
      *     - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
      *       outcome is unknown, so retry with the same `Idempotency-Key`.
+     *     - `adoption_not_assigned` (409): new in 1.8, only on control-plane layout 2: the operator
+     *       has not assigned the adoption to the receiving node yet (ADR 0047); assign it with the
+     *       operator tool, then send the request again. Nothing was changed.
      *     - `adoption_refused` (409): an adoption of a lost owner's graph is refused; the message
      *       says why. Nothing was changed.
      *     - `cluster_node_not_found` (404): the cluster administration routes name a node that is
@@ -2228,6 +2231,7 @@ export interface components {
      * @enum {string}
      */
     ErrorCode:
+      | 'adoption_not_assigned'
       | 'adoption_refused'
       | 'authority_mismatch'
       | 'backup_corrupt'
@@ -6977,19 +6981,12 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description The adoption is refused (`adoption_refused`); the message says why: this node keeps no adoptable copy of the graph (none, or a quarantined one), the copy was not recorded by the graph's owner or is older than its newest claim, the owner is registered, the graph is being deleted, this node owns it already, a node holds a claim on it, or the cluster changed meanwhile. Nothing was changed. */
+      /** @description The adoption is refused (`adoption_refused`); the message says why: this node keeps no adoptable copy of the graph (none, or a quarantined one), the copy was not recorded by the graph's owner or is older than its newest claim, the owner is registered, the graph is being deleted, this node owns it already, a node holds a claim on it, or the cluster changed meanwhile. Nothing was changed. On control-plane layout 2 (new in 1.8) the operator must first assign the adoption to this node with the operator tool (ADR 0047); until then the answer is `adoption_not_assigned`, the node attempts no take-over, and nothing was changed. */
       409: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          /**
-           * @example {
-           *       "result": "error",
-           *       "code": "adoption_refused",
-           *       "message": "the owner is registered; only a lost owner's graph is adopted"
-           *     }
-           */
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };

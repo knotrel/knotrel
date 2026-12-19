@@ -195,6 +195,14 @@ assigning one graph to two candidates. Decision 2 lets a second record
 replace the first while it is incomplete, so both records may land, but
 exactly one candidate adopts, and the loser's later attempt is refused.
 
+The server (W3) maps a candidate side refused for want of a record naming
+it (`Conflict::NotOwner` on layout 2) to 409 `adoption_not_assigned`. The
+refused side wrote nothing, because the record check comes before any write
+is prepared. The server test `layout2_nodes_start_route_and_stop_when_excluded`
+starts a node on the excluded node's data directory. It checks that the
+adoption is refused and that the catalog entry is unchanged, then that it
+succeeds once the tool has assigned it.
+
 ### 4.2 The node set: `admin/members`
 
 The model's transactions compare the keys of every node's namespace that
@@ -295,7 +303,7 @@ v3.6.5:
 | `the_write_role_check_finds_a_revoked_role_and_writes_nothing` | W3: the maintenance check reads the node count, writes nothing, and finds a role revoked before its lease |
 | `admissions_race_to_the_default_limit_of_41` | W3: 45 concurrent admissions at 128, exactly 41 admitted |
 | `the_watch_follows_the_catalog_through_faults` | W3: the incremental watch through leader moves, a leader kill and a partition |
-| `layout2_nodes_start_route_and_stop_when_excluded` (server) | W3: the startup refusals, the routes only a designated node serves, and an excluded node stopping before the operator's wait ends |
+| `layout2_nodes_start_route_and_stop_when_excluded` (server) | W3: the startup refusals, the routes only a designated node serves, an excluded node stopping before the operator's wait ends, and an adoption refused (`adoption_not_assigned`, nothing written) until the tool assigns it |
 
 The natural fault runs produced no unknown outcome, so lost answers and
 held requests are injected deterministically (`TestFault`).
