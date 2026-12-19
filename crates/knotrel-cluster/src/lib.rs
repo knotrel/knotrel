@@ -162,6 +162,7 @@ mod tests;
 
 pub use auth::{AuthProbe, EtcdAuth, EtcdAuthMode};
 pub use error::{Conflict, ControlPlaneError};
+pub use etcd::layout2::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
 pub use etcd::{
     EtcdAuthOutcome, EtcdAuthReason, EtcdConfig, EtcdControlPlane, EtcdObserver, EtcdOutcome,
     EtcdRpc,
