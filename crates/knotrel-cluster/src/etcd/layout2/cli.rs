@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use crate::auth::EtcdAuth;
 use crate::error::ControlPlaneError;
 use crate::etcd::{EtcdConfig, EtcdControlPlane};
-use crate::ids::ClusterNodeId;
+use crate::ids::{ClusterNodeId, GraphId};
 use crate::layout2::values::kid_of;
 use crate::plane::ControlPlaneResult;
 
@@ -74,6 +74,10 @@ commands (connect as etcd's root user; see the environment below):
       adds node <id>: its etcd user, its role and its place in the list
   exclude <id>
       revokes the node's write role and leases and waits TTL x (1 + rho)
+  assign-adoption <graph> <id>
+      lets node <id> adopt a lost owner's graph: excludes the owner, waits
+      TTL x (1 + rho), then writes the adoption record naming <id>; node
+      <id> then adopts the graph
   generate-key <path>
       writes a new Ed25519 signing key (PKCS #8, DER) to a new file <path>
       and prints its public key and key id
@@ -149,6 +153,7 @@ pub async fn run_operator_command(
         ["upgrade-layout", step, rest @ ..] => upgrade_layout(env, step, rest).await?,
         ["provision", node, rest @ ..] => provision(env, node, rest).await?,
         ["exclude", node] => exclude(env, node).await?,
+        ["assign-adoption", graph, node] => assign_adoption(env, graph, node).await?,
         _ => return Err(usage(&format!("unknown command: {}", words.join(" ")))),
     };
     out.write_all(text.as_bytes())
@@ -508,9 +513,13 @@ async fn provision(
         .transpose()?;
     let connection = Connection::from_env(env)?;
     let operator = Operator::new(connection.probed().await?.store()?);
-    let provisioned = operator.provision(&node, &password, key.as_deref()).await?;
+    let (provisioned, attempts) = rerun("provision", || {
+        operator.provision(&node, &password, key.as_deref())
+    })
+    .await?;
     let mut text = String::new();
     let _ = writeln!(text, "node: {node}");
+    let _ = writeln!(text, "attempts: {attempts}");
     let _ = writeln!(text, "members: {}", provisioned.members);
     let _ = writeln!(text, "limit: {}", provisioned.limit);
     if let Some(key) = &key {
@@ -548,9 +557,21 @@ async fn exclude(
     let node = node_id(node)?;
     let connection = Connection::from_env(env)?;
     let operator = Operator::new(connection.store()?);
-    let exclusion = operator
-        .exclude(&node, EXCLUSION_LEASE_TTL, drift())
-        .await?;
+    let mut text = String::new();
+    let _ = writeln!(text, "node: {node}");
+    text.push_str(&excluded(&operator, &node).await?);
+    Ok(text)
+}
+
+/// Excludes `node` (gate section 9.1): revokes its write role, then its
+/// leases, each known applied, and returns only [`EXCLUSION_WAIT`] later,
+/// when the node has stopped serving whatever its clock did. Returns the
+/// lines that report it.
+async fn excluded(operator: &Operator, node: &ClusterNodeId) -> ControlPlaneResult<String> {
+    let (exclusion, attempts) = rerun("exclude", || {
+        operator.exclude(node, EXCLUSION_LEASE_TTL, drift())
+    })
+    .await?;
     let leases: Vec<String> = exclusion
         .leases
         .iter()
@@ -559,16 +580,103 @@ async fn exclude(
     // Step (c): both revocations are known applied once `exclude`
     // returned; the exclusion is complete EXCLUSION_WAIT later.
     tokio::time::sleep(EXCLUSION_WAIT).await;
-    let mut text = String::new();
-    let _ = writeln!(text, "node: {node}");
     let leases = if leases.is_empty() {
         "none".to_owned()
     } else {
         leases.join(",")
     };
+    let mut text = String::new();
+    let _ = writeln!(text, "exclusion_attempts: {attempts}");
     let _ = writeln!(text, "leases_revoked: {leases}");
     let _ = writeln!(text, "excluded: complete");
     Ok(text)
+}
+
+/// `assign-adoption <graph> <node>`: the operator's half of adopting a
+/// lost owner's graph on layout 2 (ADR 0047 decisions 1 and 2, gate
+/// section 9.1). The order is the model's: the graph's owner is excluded
+/// and [`EXCLUSION_WAIT`] has passed after both revocations applied
+/// before the adoption record naming the candidate is written. The
+/// candidate then adopts (the server's adoption route on that node).
+async fn assign_adoption(
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    graph: &str,
+    candidate: &str,
+) -> ControlPlaneResult<String> {
+    let g = GraphId::new(graph)?;
+    let candidate = node_id(candidate)?;
+    let connection = Connection::from_env(env)?;
+    let operator = Operator::new(connection.probed().await?.store()?);
+    let owner = operator.catalog_owner(&g).await?;
+    if owner == candidate {
+        return Err(ControlPlaneError::Invalid(format!(
+            "node {candidate} owns graph {g} already: an adoption names another node"
+        )));
+    }
+    let mut text = String::new();
+    let _ = writeln!(text, "graph: {g}");
+    let _ = writeln!(text, "lost_owner: {owner}");
+    text.push_str(&excluded(&operator, &owner).await?);
+    let (epoch, attempts) = rerun("assign-adoption", || {
+        operator.assign_adoption(&g, &candidate)
+    })
+    .await?;
+    let _ = writeln!(text, "candidate: {candidate}");
+    let _ = writeln!(text, "record_epoch: {}", epoch.get());
+    let _ = writeln!(text, "record_attempts: {attempts}");
+    let _ = writeln!(
+        text,
+        "next: node {candidate} adopts the graph; {owner} stays excluded (its write role \
+         revoked) until the adoption is done"
+    );
+    Ok(text)
+}
+
+/// How many times an idempotent command step is run before its
+/// undecided outcome is reported.
+const RERUNS: usize = 5;
+
+/// Runs an idempotent step until it is decided: an unavailable etcd or an
+/// unknown outcome (a lost answer; etcd's "revision of auth store is old"
+/// under concurrent role changes) runs it again, at most [`RERUNS`] times,
+/// with a growing pause. Returns the value and the report of its runs:
+/// their count, and why the earlier ones were not decided. An error still
+/// undecided after the last run says the operator may run the same command
+/// again.
+async fn rerun<T, F>(step: &str, mut run: impl FnMut() -> F) -> ControlPlaneResult<(T, String)>
+where
+    F: Future<Output = ControlPlaneResult<T>>,
+{
+    let mut undecided: Vec<String> = Vec::new();
+    loop {
+        match run().await {
+            Ok(value) => {
+                let report = if undecided.is_empty() {
+                    "1".to_owned()
+                } else {
+                    format!(
+                        "{} (not decided before: {})",
+                        undecided.len() + 1,
+                        undecided.join("; ")
+                    )
+                };
+                return Ok((value, report));
+            }
+            Err(ControlPlaneError::Unavailable(why) | ControlPlaneError::OutcomeUnknown(why)) => {
+                undecided.push(why);
+                if undecided.len() == RERUNS {
+                    return Err(ControlPlaneError::Unavailable(format!(
+                        "{step} was not decided after {RERUNS} attempts ({}); it is \
+                         idempotent: run the same command again",
+                        undecided.join("; ")
+                    )));
+                }
+                let pause = 200 * u64::try_from(undecided.len()).unwrap_or(1);
+                tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Writes a new Ed25519 key pair (PKCS #8 v2, DER) to the new file `path`,
@@ -657,6 +765,7 @@ mod tests {
                 "expected <id>=<public key hex>",
             ),
             (&["provision", "n1"], "--password-file is required"),
+            (&["assign-adoption", "g"], "unknown command"),
         ] {
             let text = message(run(args, &none));
             assert!(text.contains(expected), "{args:?}: {text}");
@@ -704,6 +813,48 @@ mod tests {
             )
         };
         assert!(message(run(&["upgrade-layout", "status"], &ops)).contains("positive integer"));
+    }
+
+    #[test]
+    fn an_undecided_step_runs_again_and_says_so() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let runs = std::sync::atomic::AtomicUsize::new(0);
+        let (value, report) = runtime
+            .block_on(rerun("provision", || async {
+                match runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                    0 => Err(ControlPlaneError::Unavailable(
+                        "etcdserver: revision of auth store is old".to_owned(),
+                    )),
+                    1 => Err(ControlPlaneError::OutcomeUnknown("lost".to_owned())),
+                    _ => Ok(7),
+                }
+            }))
+            .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(
+            report,
+            "3 (not decided before: etcdserver: revision of auth store is old; lost)"
+        );
+        // Still undecided after the last run: the operator reruns it.
+        let undecided = runtime.block_on(rerun("provision", || async {
+            Err::<(), _>(ControlPlaneError::Unavailable("not decided".to_owned()))
+        }));
+        assert!(
+            matches!(&undecided, Err(ControlPlaneError::Unavailable(m))
+                if m.contains("after 5 attempts") && m.contains("run the same command again")),
+            "{undecided:?}"
+        );
+        // A refusal is final at once.
+        runs.store(0, std::sync::atomic::Ordering::SeqCst);
+        let refused = runtime.block_on(rerun("provision", || async {
+            runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err::<(), _>(ControlPlaneError::Invalid("too many nodes".to_owned()))
+        }));
+        assert!(matches!(refused, Err(ControlPlaneError::Invalid(_))));
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

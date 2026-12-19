@@ -1432,3 +1432,80 @@ async fn init_sets_up_a_fresh_cluster_and_refuses_layout1() {
             .is_none()
     );
 }
+
+/// `cluster assign-adoption`: the lost owner a is excluded and the wait
+/// has passed before the record names b; b then adopts the graph and a's
+/// late write is refused.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn assign_adoption_excludes_the_owner_then_names_the_candidate() {
+    let env = env();
+    wipe(&env).await;
+    cli(&env, &["init"]).await.unwrap();
+    let mut nodes = Vec::new();
+    for name in ["a", "b"] {
+        let key_file = env.secrets.join(format!("adopt-{name}.pk8"));
+        let _ = std::fs::remove_file(&key_file);
+        let generated = cli(&env, &["generate-key", key_file.to_str().unwrap()])
+            .await
+            .unwrap();
+        let password_file = env.password_file(name, &password(name));
+        cli(
+            &env,
+            &[
+                "provision",
+                name,
+                "--password-file",
+                password_file.to_str().unwrap(),
+                "--public-key",
+                field(&generated, "public_key"),
+            ],
+        )
+        .await
+        .unwrap();
+        let pkcs8 = std::fs::read(&key_file).unwrap();
+        nodes.push(start(layout2_client(&env, name, &pkcs8), name).await);
+    }
+    let [a, b] = &nodes[..] else { unreachable!() };
+    let g = gid("lost");
+    let epoch = a.create_active(&g, TenantId::local_default(), None).await;
+    // The candidate cannot adopt without the record: a still holds g.
+    invalid(
+        cli(&env, &["assign-adoption", "lost", "a"]).await,
+        "owns graph lost already",
+    );
+    let started = std::time::Instant::now();
+    let assigned = cli(&env, &["assign-adoption", "lost", "b"]).await.unwrap();
+    assert!(started.elapsed() >= crate::EXCLUSION_WAIT);
+    assert_eq!(field(&assigned, "lost_owner"), "a");
+    assert_eq!(field(&assigned, "excluded"), "complete");
+    assert_eq!(
+        field(&assigned, "leases_revoked"),
+        a.lease.get().to_string()
+    );
+    assert_eq!(field(&assigned, "record_epoch"), epoch.get().to_string());
+    assert_eq!(roles_of(&env, "a").await, sorted_roles(&["knotrel-read"]));
+    // b adopts, at an epoch above a's.
+    let entry = b.cp.graph(g.clone()).await.unwrap().expect("entry");
+    let claim =
+        b.cp.adopt(
+            ClaimRequest {
+                graph: g.clone(),
+                node: b.id.clone(),
+                lease: b.lease,
+                expected_epoch: entry.value.epoch,
+            },
+            a.id.clone(),
+        )
+        .await
+        .expect("b adopts");
+    assert_eq!(claim.value.owner, b.id);
+    assert!(claim.value.epoch > epoch);
+    // a's late write is refused: it stopped.
+    let entry = a.cp.graph(g.clone()).await.unwrap().expect("entry");
+    assert!(
+        a.cp.update_record(g.clone(), entry.revision, "late".to_owned())
+            .await
+            .is_err()
+    );
+}

@@ -469,6 +469,26 @@ impl Operator {
         })
     }
 
+    /// The owner the catalog entry of `g` names: the node an adoption of
+    /// `g` takes the graph from.
+    pub(crate) async fn catalog_owner(&self, g: &GraphId) -> ControlPlaneResult<ClusterNodeId> {
+        let scope = Scope {
+            graphs: vec![g.clone()],
+            ..Scope::default()
+        };
+        let (_, owner) = self
+            .store
+            .fixpoint(None, scope, |plane, _| {
+                let reader = Reader::untracked(&plane.kv, &plane.ring);
+                (
+                    reader.entry(g).map(|entry| entry.value.owner),
+                    OutOfScope::default(),
+                )
+            })
+            .await?;
+        owner.ok_or_else(|| ControlPlaneError::Invalid(format!("graph {g} has no catalog entry")))
+    }
+
     /// The adoption record naming `x` for `g` (ADR 0047 decisions 1 and 2):
     /// the tool's half of an adoption; `x` then adopts.
     pub(crate) async fn assign_adoption(
