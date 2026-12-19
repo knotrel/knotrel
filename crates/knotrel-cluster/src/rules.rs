@@ -100,6 +100,16 @@ impl<T> Plan<T> {
         }
     }
 
+    /// A plan of exactly `writes`, returning `value`: for tests that check
+    /// how the layout-2 adapter refuses writes no rule produces.
+    #[cfg(test)]
+    pub(crate) fn raw(writes: Vec<Write>, value: T) -> Self
+    where
+        T: Send + 'static,
+    {
+        Self::apply(writes, move |_| value)
+    }
+
     /// The result, given the revision the writes were applied at (unused
     /// when there are none).
     pub(crate) fn finish(self, revision: Revision) -> T {

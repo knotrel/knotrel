@@ -14,6 +14,11 @@ if [[ "${1:-}" != "--html" && "${1:-}" != "--summary" ]]; then
     remap=(--remap-path-prefix)
 fi
 cargo llvm-cov --workspace --locked --all-features --no-report ${remap[@]+"${remap[@]}"}
+# The in-memory control plane's tests again on layout 2 (ADR 0037,
+# ADR 0045, ADR 0047), which `KNOTREL_TEST_CONTROL_PLANE_LAYOUT=2` selects:
+# the per-node adapter runs only there.
+KNOTREL_TEST_CONTROL_PLANE_LAYOUT=2 cargo llvm-cov --locked --all-features --no-report \
+    ${remap[@]+"${remap[@]}"} -p knotrel-cluster --lib -- memory::tests::
 # Tests that spawn processes run in a process of their own: a spawned child
 # holds copies of this process's file descriptors, and with them the
 # advisory locks of the data directories other tests use, until it execs.
