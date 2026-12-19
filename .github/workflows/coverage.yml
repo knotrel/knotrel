@@ -41,6 +41,13 @@ jobs:
       # etcd fail them instead of skipping them.
       - name: Start etcd for the etcd tests
         run: bash scripts/start-test-etcd.sh "$RUNNER_TEMP/etcd-tls"
+      # Control-plane layout 2 (#409) runs on three members with
+      # authentication on; scripts/coverage.sh runs its suite when the
+      # KNOTREL_TEST_L2_* variables are set.
+      - name: Start the three-member etcd for the layout-2 tests
+        run: |
+          KNOTREL_L2_KEEP=1 bash scripts/etcd-layout2-check.sh "$RUNNER_TEMP/etcd-layout2" \
+            | sed -n 's/^export //p' >> "$GITHUB_ENV"
       - name: Generate code coverage
         env:
           KNOTREL_TEST_ETCD_REQUIRED: '1'
