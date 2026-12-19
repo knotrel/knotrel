@@ -963,6 +963,9 @@ experimental impl core::marker::Unpin for knotrel_cluster::Drain
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Drain
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Drain
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Drain
+experimental knotrel_cluster::EXCLUSION_DRIFT_PPM
+experimental knotrel_cluster::EXCLUSION_LEASE_TTL
+experimental knotrel_cluster::EXCLUSION_WAIT
 experimental knotrel_cluster::Epoch
 experimental knotrel_cluster::Epoch::ZERO
 experimental knotrel_cluster::Epoch::get
@@ -1068,9 +1071,6 @@ experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::
 experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
 experimental impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
 experimental knotrel_cluster::DEFAULT_MAX_TXN_OPS
-experimental knotrel_cluster::EXCLUSION_DRIFT_PPM
-experimental knotrel_cluster::EXCLUSION_LEASE_TTL
-experimental knotrel_cluster::EXCLUSION_WAIT
 experimental knotrel_cluster::EtcdLayout2
 experimental knotrel_cluster::EtcdLayout2::admission
 experimental knotrel_cluster::EtcdLayout2::check_write_role
