@@ -487,8 +487,8 @@ async fn cluster_command(env: &Env, args: &[&str]) -> Result<String, String> {
     let lookup = |name: &str| match name {
         "KNOTREL_CLUSTER_ETCD_ENDPOINTS" => Some(endpoints.clone()),
         "KNOTREL_CLUSTER_ETCD_CA_FILE" => Some(env.ca.display().to_string()),
-        "KNOTREL_CLUSTER_ETCD_CERT_FILE" => Some(env.cert.display().to_string()),
-        "KNOTREL_CLUSTER_ETCD_KEY_FILE" => Some(env.key.display().to_string()),
+        "KNOTREL_OPERATOR_ETCD_CERT_FILE" => Some(env.cert.display().to_string()),
+        "KNOTREL_OPERATOR_ETCD_KEY_FILE" => Some(env.key.display().to_string()),
         "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE" => Some(root.display().to_string()),
         _ => None,
     };
@@ -587,9 +587,27 @@ async fn operator_commands_set_up_provision_and_assign_an_adoption() {
     }
     let after = n3.cluster().plane().graph(graph.clone()).await.unwrap();
     assert_eq!(after, before, "a refused adoption wrote nothing");
+    // Without --yes the command refuses; its dry run plans the exclusion
+    // of n1 and the record, and writes neither.
+    let unconfirmed = cluster_command(&env, &["assign-adoption", &id, "n3"])
+        .await
+        .unwrap_err();
+    assert!(unconfirmed.contains("pass --yes"), "{unconfirmed}");
+    let plan = cluster_command(&env, &["assign-adoption", &id, "n3", "--dry-run"])
+        .await
+        .unwrap();
+    assert_eq!(field(&plan, "lost_owner"), "n1");
+    assert_eq!(field(&plan, "role_to_revoke"), "knotrel-node-n1");
+    let refused = send(&n3, "POST", &path, None, None).await;
+    assert_eq!(
+        refused.code(),
+        "adoption_not_assigned",
+        "{:?}",
+        refused.body
+    );
     // The command excludes n1, waits, then names n3.
     let started = Instant::now();
-    let assigned = cluster_command(&env, &["assign-adoption", &id, "n3"])
+    let assigned = cluster_command(&env, &["assign-adoption", &id, "n3", "--yes"])
         .await
         .unwrap();
     assert!(started.elapsed() >= knotrel_cluster::EXCLUSION_WAIT);

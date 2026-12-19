@@ -1646,6 +1646,42 @@ internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Observed
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Observed
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Observed
 experimental knotrel_cluster::RequestDigest
+experimental impl core::clone::Clone for knotrel_cluster::OperatorCommandError
+experimental impl core::clone::Clone for knotrel_cluster::OperatorErrorKind
+internal     impl core::clone::TrivialClone for knotrel_cluster::OperatorErrorKind
+experimental impl core::cmp::Eq for knotrel_cluster::OperatorCommandError
+experimental impl core::cmp::Eq for knotrel_cluster::OperatorErrorKind
+experimental impl core::cmp::PartialEq for knotrel_cluster::OperatorCommandError
+experimental impl core::cmp::PartialEq for knotrel_cluster::OperatorErrorKind
+experimental impl core::error::Error for knotrel_cluster::OperatorCommandError
+experimental impl core::fmt::Debug for knotrel_cluster::OperatorCommandError
+experimental impl core::fmt::Debug for knotrel_cluster::OperatorErrorKind
+experimental impl core::fmt::Display for knotrel_cluster::OperatorCommandError
+experimental impl core::hash::Hash for knotrel_cluster::OperatorErrorKind
+experimental impl core::marker::Copy for knotrel_cluster::OperatorErrorKind
+internal     impl core::marker::Freeze for knotrel_cluster::OperatorCommandError
+internal     impl core::marker::Freeze for knotrel_cluster::OperatorErrorKind
+experimental impl core::marker::Send for knotrel_cluster::OperatorCommandError
+experimental impl core::marker::Send for knotrel_cluster::OperatorErrorKind
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::OperatorCommandError
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::OperatorErrorKind
+experimental impl core::marker::Sync for knotrel_cluster::OperatorCommandError
+experimental impl core::marker::Sync for knotrel_cluster::OperatorErrorKind
+experimental impl core::marker::Unpin for knotrel_cluster::OperatorCommandError
+experimental impl core::marker::Unpin for knotrel_cluster::OperatorErrorKind
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::OperatorCommandError
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::OperatorErrorKind
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::OperatorCommandError
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::OperatorErrorKind
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::OperatorCommandError
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::OperatorErrorKind
+experimental knotrel_cluster::OperatorCommandError
+experimental knotrel_cluster::OperatorCommandError::exit_code
+experimental knotrel_cluster::OperatorCommandError::kind
+experimental knotrel_cluster::OperatorErrorKind
+experimental knotrel_cluster::OperatorErrorKind::Refused
+experimental knotrel_cluster::OperatorErrorKind::Undecided
+experimental knotrel_cluster::OperatorErrorKind::Usage
 experimental knotrel_cluster::run_operator_command
 experimental knotrel_cluster::RequestDigest::MAX_LEN
 experimental knotrel_cluster::RequestDigest::as_bytes

@@ -994,6 +994,12 @@ correlation and redaction are described in the
 [observability contract, section 17](observability-contract.md#17-m63-structured-logs-released-in-v040).
 No configuration file or implicit engine fallback is used.
 
+The `KNOTREL_OPERATOR_*` variables belong to the operator commands
+(`knotrel-server cluster`, experimental, new in 1.8.0; see the
+[cluster operations guide](cluster-operations.md#reference)) and are no
+server setting: a server started with one fails startup as for any unknown
+name, which keeps the operator's credentials off the nodes.
+
 `compact-bfs` uses the existing compact-adjacency `Graph`. `ett` opts into
 experimental `ForestGraph`, the AVL Euler-tour forest with candidate-pruned
 replacement search. It is not HDT, and it has no polylogarithmic update guarantee.
@@ -2437,7 +2443,7 @@ it is accepted until the node owns the graph.
 On control-plane layout 2 (new in 1.8), only the operator tool writes the
 adoption record ([ADR 0047](architecture/0047-operator-records-by-epoch.md)
 decision 2). Assign the adoption to the receiving node with the operator
-tool first (`knotrel-server cluster assign-adoption <graph_id> <node>`). Until then the route answers 409 `adoption_not_assigned`: the
+tool first (`knotrel-server cluster assign-adoption <graph_id> <node> --yes`, see [cluster operations](cluster-operations.md#commands)). Until then the route answers 409 `adoption_not_assigned`: the
 node's transaction requires the record naming it, so it attempts no
 take-over and changes nothing.
 

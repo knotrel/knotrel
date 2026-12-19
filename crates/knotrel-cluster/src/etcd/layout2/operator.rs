@@ -387,6 +387,68 @@ impl Operator {
         })
     }
 
+    /// The provisioned nodes (`admin/members`), and whether layout 2 is set
+    /// up at all (`admin/members` exists). Writes nothing.
+    pub(crate) async fn members(&self) -> ControlPlaneResult<(bool, Vec<ClusterNodeId>)> {
+        let snap = self.store.base().await?;
+        Ok((
+            snap.members_rev != 0,
+            snap.members.iter().cloned().collect(),
+        ))
+    }
+
+    /// The leases the keys of `x` are attached to: what [`Self::exclude`]
+    /// would revoke now. Writes nothing.
+    pub(crate) async fn leases_of(&self, x: &ClusterNodeId) -> ControlPlaneResult<Vec<LeaseId>> {
+        let mut snap = self.store.base().await?;
+        let misses = Misses {
+            keys: BTreeSet::new(),
+            prefixes: [format!("n/{x}/")].into(),
+            leases: BTreeSet::new(),
+        };
+        self.store.fetch(&mut snap, misses).await?;
+        let leases: BTreeSet<LeaseId> = snap
+            .entries
+            .iter()
+            .filter(|(name, _)| name.starts_with(&format!("n/{x}/")))
+            .filter_map(|(_, entry)| entry.lease)
+            .collect();
+        Ok(leases.into_iter().collect())
+    }
+
+    /// What [`Self::provision`] of `x` would do, refused as it would be:
+    /// whether `x` is listed already, and the node count and limit after
+    /// it. Writes nothing.
+    pub(crate) async fn provision_plan(
+        &self,
+        x: &ClusterNodeId,
+    ) -> ControlPlaneResult<(bool, Provisioned)> {
+        let limit = ops::max_nodes_on_etcd(self.store.max_txn_ops);
+        let snap = self.store.base().await?;
+        if snap.members_rev == 0 {
+            return Err(ControlPlaneError::Invalid(
+                "layout 2 is not set up (no admin/members)".to_owned(),
+            ));
+        }
+        let listed = snap.members.contains(x);
+        let members = snap.members.len() + usize::from(!listed);
+        if members > limit {
+            return Err(ControlPlaneError::Invalid(format!(
+                "layout 2 allows at most {limit} nodes with --max-txn-ops={} \
+                 (KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS); node {x} would be number {members}",
+                self.store.max_txn_ops
+            )));
+        }
+        Ok((
+            listed,
+            Provisioned {
+                members,
+                limit,
+                warn: members * 5 >= limit * 4,
+            },
+        ))
+    }
+
     /// Step (a)'s role revocation alone (tests).
     #[cfg(test)]
     pub(crate) async fn until_applied_for_tests(

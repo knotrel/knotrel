@@ -1234,17 +1234,26 @@ async fn upgrade_duration_by_graph_count() {
 
 /// Runs `knotrel-server cluster <args>` as the operator, with the
 /// environment of the test etcd.
-async fn cli(env: &Env, args: &[&str]) -> ControlPlaneResult<String> {
+async fn cli(env: &Env, args: &[&str]) -> Result<String, crate::OperatorCommandError> {
+    cli_with(env, &[], args).await
+}
+
+/// [`cli`] with some settings replaced (`None` removes one).
+async fn cli_with(
+    env: &Env,
+    changed: &[(&str, Option<String>)],
+    args: &[&str],
+) -> Result<String, crate::OperatorCommandError> {
     let root_password = env.password_file("root-cli", ROOT_PASSWORD);
-    let settings: BTreeMap<&str, String> = [
+    let mut settings: BTreeMap<&str, String> = [
         ("KNOTREL_CLUSTER_ETCD_ENDPOINTS", env.endpoints.join(",")),
         ("KNOTREL_CLUSTER_ETCD_CA_FILE", env.ca.display().to_string()),
         (
-            "KNOTREL_CLUSTER_ETCD_CERT_FILE",
+            "KNOTREL_OPERATOR_ETCD_CERT_FILE",
             env.cert.display().to_string(),
         ),
         (
-            "KNOTREL_CLUSTER_ETCD_KEY_FILE",
+            "KNOTREL_OPERATOR_ETCD_KEY_FILE",
             env.key.display().to_string(),
         ),
         (
@@ -1253,6 +1262,12 @@ async fn cli(env: &Env, args: &[&str]) -> ControlPlaneResult<String> {
         ),
     ]
     .into();
+    for (name, value) in changed {
+        match value {
+            Some(value) => settings.insert(name, value.clone()),
+            None => settings.remove(name),
+        };
+    }
     let lookup = |name: &str| settings.get(name).cloned();
     let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let mut out = Vec::new();
@@ -1260,6 +1275,17 @@ async fn cli(env: &Env, args: &[&str]) -> ControlPlaneResult<String> {
     let text = String::from_utf8(out).expect("UTF-8");
     eprint!("$ cluster {}\n{text}", args.join(" "));
     Ok(text)
+}
+
+/// Checks that an operator command was refused (exit status 1) with a
+/// message containing `text`.
+fn refused<T: std::fmt::Debug>(result: Result<T, crate::OperatorCommandError>, text: &str) {
+    match result {
+        Err(error)
+            if error.kind() == crate::OperatorErrorKind::Refused
+                && error.to_string().contains(text) => {}
+        other => panic!("expected a refusal containing {text:?}, got {other:?}"),
+    }
 }
 
 /// The value of `name: value` in a command's output.
@@ -1288,7 +1314,7 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
         .iter()
         .map(|(_, key)| format!("{}={}", key.node, hex(&key.public_key)))
         .collect();
-    let mut prepare = vec!["upgrade-layout", "prepare"];
+    let mut prepare = vec!["upgrade-layout", "prepare", "--yes"];
     for arg in &node_args {
         prepare.extend(["--node", arg.as_str()]);
     }
@@ -1305,10 +1331,10 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
     let wrong = "0".repeat(64);
     let mut wrong_run = run.clone();
     wrong_run.extend(["--backup-digest", wrong.as_str()]);
-    invalid(cli(&env, &wrong_run).await, "backup digest");
+    refused(cli(&env, &wrong_run).await, "backup digest");
     run.extend(["--backup-digest", backup.as_str()]);
     let upgraded = cli(&env, &run).await.unwrap();
-    assert_eq!(field(&upgraded, "stage"), "live");
+    assert_eq!(field(&upgraded, "operation"), "live");
     let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
     assert_eq!(field(&status, "layout"), "2");
     assert_eq!(field(&status, "operation"), "live");
@@ -1343,22 +1369,34 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
     // Its exclusion: the write role goes, and the command returns once
     // TTL × (1 + ρ) has passed.
     let started = std::time::Instant::now();
-    let excluded = cli(&env, &["exclude", "n4"]).await.unwrap();
+    let excluded = cli(&env, &["exclude", "n4", "--yes"]).await.unwrap();
     assert_eq!(field(&excluded, "excluded"), "complete");
     assert!(started.elapsed() >= Duration::from_secs(10));
     assert_eq!(roles_of(&env, "n4").await, sorted_roles(&["knotrel-read"]));
     // Finalization with the backup digest.
-    invalid(
+    refused(
         cli(
             &env,
-            &["upgrade-layout", "finalize", "--backup-digest", &wrong],
+            &[
+                "upgrade-layout",
+                "finalize",
+                "--backup-digest",
+                &wrong,
+                "--yes",
+            ],
         )
         .await,
         "backup digest",
     );
     cli(
         &env,
-        &["upgrade-layout", "finalize", "--backup-digest", &backup],
+        &[
+            "upgrade-layout",
+            "finalize",
+            "--backup-digest",
+            &backup,
+            "--yes",
+        ],
     )
     .await
     .unwrap();
@@ -1419,7 +1457,7 @@ async fn init_sets_up_a_fresh_cluster_and_refuses_layout1() {
     let digest = upgrade::layout1_digest(&tool(&env, Duration::ZERO).store)
         .await
         .unwrap();
-    invalid(cli(&env, &["init"]).await, "layout-1 keys");
+    refused(cli(&env, &["init"]).await, "layout-1 keys");
     assert_eq!(
         upgrade::layout1_digest(&tool(&env, Duration::ZERO).store)
             .await
@@ -1470,12 +1508,14 @@ async fn assign_adoption_excludes_the_owner_then_names_the_candidate() {
     let g = gid("lost");
     let epoch = a.create_active(&g, TenantId::local_default(), None).await;
     // The candidate cannot adopt without the record: a still holds g.
-    invalid(
-        cli(&env, &["assign-adoption", "lost", "a"]).await,
+    refused(
+        cli(&env, &["assign-adoption", "lost", "a", "--yes"]).await,
         "owns graph lost already",
     );
     let started = std::time::Instant::now();
-    let assigned = cli(&env, &["assign-adoption", "lost", "b"]).await.unwrap();
+    let assigned = cli(&env, &["assign-adoption", "lost", "b", "--yes"])
+        .await
+        .unwrap();
     assert!(started.elapsed() >= crate::EXCLUSION_WAIT);
     assert_eq!(field(&assigned, "lost_owner"), "a");
     assert_eq!(field(&assigned, "excluded"), "complete");
@@ -1508,4 +1548,216 @@ async fn assign_adoption_excludes_the_owner_then_names_the_candidate() {
             .await
             .is_err()
     );
+}
+
+/// Every `--dry-run` makes the command's checks, prints the plan the
+/// change then follows and leaves etcd's revision as it was; the
+/// operator's credentials never fall back to a node's; no secret reaches
+/// an output or an error.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn dry_runs_write_nothing_and_credentials_stay_the_operators() {
+    const SENTINEL: &str = "SENTINEL-5e1f-operator-secret";
+    let env = env();
+    let keys = layout1(&env, &NAMES).await;
+    history(&env).await;
+    let mut shown = String::new();
+    let revision = |text: &str| field(text, "revision").to_owned();
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    let mut at = revision(&status);
+    let unchanged = |shown: &mut String, text: String| {
+        shown.push_str(&text);
+        assert_eq!(field(&text, "dry_run"), "true");
+        assert!(text.contains("next: nothing was written"));
+        text
+    };
+    let node_args: Vec<String> = keys
+        .iter()
+        .map(|(_, key)| format!("{}={}", key.node, hex(&key.public_key)))
+        .collect();
+    let with_nodes = |step: &str, rest: &[&str]| {
+        let mut args = vec!["upgrade-layout".to_owned(), step.to_owned()];
+        for arg in &node_args {
+            args.extend(["--node".to_owned(), arg.clone()]);
+        }
+        args.extend(rest.iter().map(|word| (*word).to_owned()));
+        args
+    };
+    fn words(args: &[String]) -> Vec<&str> {
+        args.iter().map(String::as_str).collect()
+    }
+    // prepare: the plan's digests are the change's.
+    let plan = unchanged(
+        &mut shown,
+        cli(&env, &words(&with_nodes("prepare", &["--dry-run"])))
+            .await
+            .unwrap(),
+    );
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(revision(&status), at, "a dry run wrote");
+    assert_eq!(field(&status, "operation"), "none");
+    let prepared = cli(&env, &words(&with_nodes("prepare", &["--yes"])))
+        .await
+        .unwrap();
+    assert_eq!(
+        field(&prepared, "manifest_digest"),
+        field(&plan, "manifest_digest")
+    );
+    let backup = field(&prepared, "backup_digest").to_owned();
+    assert_eq!(field(&plan, "backup_digest"), backup);
+    at = revision(&cli(&env, &["upgrade-layout", "status"]).await.unwrap());
+    // abort and run, planned on the frozen cluster.
+    let plan = unchanged(
+        &mut shown,
+        cli(&env, &["upgrade-layout", "abort", "--dry-run"])
+            .await
+            .unwrap(),
+    );
+    assert_eq!(field(&plan, "operation"), "frozen");
+    let backup_flag = backup.as_str();
+    let plan = unchanged(
+        &mut shown,
+        cli(
+            &env,
+            &words(&with_nodes(
+                "run",
+                &["--backup-digest", backup_flag, "--dry-run"],
+            )),
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(
+        field(&plan, "manifest_digest"),
+        field(&prepared, "manifest_digest")
+    );
+    let wrong = "0".repeat(64);
+    refused(
+        cli(
+            &env,
+            &words(&with_nodes(
+                "run",
+                &["--backup-digest", &wrong, "--dry-run"],
+            )),
+        )
+        .await,
+        "backup digest",
+    );
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(revision(&status), at, "a dry run wrote");
+    assert_eq!(field(&status, "operation"), "frozen");
+    // The change, then rollback and finalize planned on layout 2.
+    cli(
+        &env,
+        &words(&with_nodes(
+            "run",
+            &["--backup-digest", backup_flag, "--yes"],
+        )),
+    )
+    .await
+    .unwrap();
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    at = revision(&status);
+    let plan = unchanged(
+        &mut shown,
+        cli(&env, &["upgrade-layout", "rollback", "--dry-run"])
+            .await
+            .unwrap(),
+    );
+    assert_eq!(field(&plan, "layout"), "2");
+    assert_eq!(field(&plan, "would_drop"), "");
+    unchanged(
+        &mut shown,
+        cli(
+            &env,
+            &[
+                "upgrade-layout",
+                "finalize",
+                "--backup-digest",
+                &backup,
+                "--dry-run",
+            ],
+        )
+        .await
+        .unwrap(),
+    );
+    let plan = unchanged(&mut shown, cli(&env, &["init", "--dry-run"]).await.unwrap());
+    assert_eq!(field(&plan, "already_set_up"), "true");
+    // A provisioning, planned then applied, with a password the outputs
+    // never show.
+    let password_file = env.password_file("n4-sentinel", SENTINEL);
+    let password_text = password_file.to_str().unwrap();
+    let plan = unchanged(
+        &mut shown,
+        cli(
+            &env,
+            &[
+                "provision",
+                "n4",
+                "--password-file",
+                password_text,
+                "--dry-run",
+            ],
+        )
+        .await
+        .unwrap(),
+    );
+    assert_eq!(field(&plan, "already_provisioned"), "false");
+    assert_eq!(field(&plan, "members"), "4");
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(revision(&status), at, "a dry run wrote");
+    shown.push_str(
+        &cli(&env, &["provision", "n4", "--password-file", password_text])
+            .await
+            .unwrap(),
+    );
+    let plan = unchanged(
+        &mut shown,
+        cli(&env, &["exclude", "n4", "--dry-run"]).await.unwrap(),
+    );
+    assert_eq!(field(&plan, "role_to_revoke"), "knotrel-node-n4");
+    assert_eq!(field(&plan, "leases_to_revoke"), "none");
+    assert_eq!(
+        roles_of(&env, "n4").await,
+        sorted_roles(&["knotrel-read", "knotrel-node-n4"])
+    );
+    // A node's credentials never run a command.
+    let as_node: [(&str, Option<String>); 2] = [
+        ("KNOTREL_OPERATOR_ETCD_PASSWORD_FILE", None),
+        (
+            "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+            Some(password_text.to_owned()),
+        ),
+    ];
+    refused(
+        cli_with(&env, &as_node, &["upgrade-layout", "status"]).await,
+        "never use a node's credentials",
+    );
+    let node_user: [(&str, Option<String>); 2] = [
+        ("KNOTREL_OPERATOR_ETCD_USER", Some("n4".to_owned())),
+        (
+            "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE",
+            Some(password_text.to_owned()),
+        ),
+    ];
+    let error = cli_with(&env, &node_user, &["upgrade-layout", "status"])
+        .await
+        .unwrap_err();
+    shown.push_str(&format!("{error} {error:?}"));
+    assert!(
+        error.to_string().contains("is a provisioned node's"),
+        "{error}"
+    );
+    // A wrong operator password, which etcd refuses, is not repeated.
+    let wrong_root: [(&str, Option<String>); 1] = [(
+        "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE",
+        Some(password_text.to_owned()),
+    )];
+    let error = cli_with(&env, &wrong_root, &["upgrade-layout", "status"])
+        .await
+        .unwrap_err();
+    shown.push_str(&format!("{error} {error:?}"));
+    assert!(!shown.contains(SENTINEL), "{shown}");
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(field(&status, "layout"), "2");
 }

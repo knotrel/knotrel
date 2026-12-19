@@ -1,29 +1,35 @@
 //! The operator commands of control-plane layout 2 (#409 W4): the layout
 //! upgrade of [ADR 0037](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0037-per-node-write-isolation.md)
 //! decision 9 and the node operations of the W2 operator library, behind
-//! one text interface that `knotrel-server cluster ...` runs.
+//! one text interface that `knotrel-server cluster ...` runs. The
+//! operator's guide is `docs/cluster-operations.md`.
 //!
-//! The commands connect as etcd's root user. Every setting comes from the
-//! environment, and the root password only from a file, so no secret
-//! appears on a command line:
+//! Conventions every command keeps:
 //!
-//! | Variable | Meaning |
-//! |---|---|
-//! | `KNOTREL_CLUSTER_ETCD_ENDPOINTS` | etcd client URLs, comma-separated |
-//! | `KNOTREL_CLUSTER_ETCD_CA_FILE` | CA of etcd's server certificates |
-//! | `KNOTREL_CLUSTER_ETCD_CERT_FILE`, `KNOTREL_CLUSTER_ETCD_KEY_FILE` | the operator's client certificate and key (no common name) |
-//! | `KNOTREL_OPERATOR_ETCD_USER` | the etcd user, default `root` |
-//! | `KNOTREL_OPERATOR_ETCD_PASSWORD_FILE` | the file holding its password (required) |
-//! | `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` | etcd's `--max-txn-ops`, default 128; probed on every member before a write |
-//!
-//! Snapshot and restore stay commands the operator runs with etcd's own
-//! tools (`etcdctl snapshot save`, `etcdutl snapshot restore`): this tool
-//! prints the digest the restored backup must give (`upgrade-layout
-//! status` on the restored member prints it) and refuses to rewrite or
-//! finalize unless the operator passes that digest back.
+//! - **Separate credentials.** The commands connect as the operator's etcd
+//!   user (root by default) with the operator's own client certificate and
+//!   password file, `KNOTREL_OPERATOR_ETCD_*`. They never fall back to a
+//!   node's (`KNOTREL_CLUSTER_ETCD_CERT_FILE`, `_KEY_FILE`,
+//!   `_PASSWORD_FILE`): with only those set, or naming the same files, or as
+//!   a provisioned node's etcd user, a command refuses. Only the endpoints
+//!   and the CA, which are no credentials, are shared with the nodes.
+//! - **No secret on the command line, in the output or in an error.**
+//!   Passwords and keys come from files; messages name a file, never its
+//!   content, and repeat no free-form argument. No log is written.
+//! - **Explicit changes.** A command that revokes access, rewrites or
+//!   deletes keys (`exclude`, `assign-adoption`, every `upgrade-layout`
+//!   step but `status`) needs `--yes`; `--dry-run` instead makes every
+//!   check the command makes, prints what it would do and writes nothing.
+//!   `init` and `provision` only add and accept `--dry-run`; `generate-key`
+//!   never replaces a file.
+//! - **One output shape.** `name: value` lines on standard output; a dry
+//!   run starts with `dry_run: true`; `next:` says what to do next.
+//! - **Exit statuses** ([`OperatorErrorKind`]): 0 done, 1 refused, 2 wrong
+//!   command line, 3 not decided (run the same command again: every
+//!   command is idempotent).
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::{self, Write as _};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -36,149 +42,493 @@ use crate::plane::ControlPlaneResult;
 
 use super::Store;
 use super::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
-use super::operator::Operator;
+use super::operator::{Operator, node_role};
 use super::probe;
-use super::upgrade::{Fresh, NodeKey, Upgrade};
+use super::upgrade::{Fresh, NodeKey, PlanStep, Upgrade};
 
 /// The clock-drift bound ρ of [`EXCLUSION_DRIFT_PPM`] as a fraction.
 fn drift() -> f64 {
     f64::from(EXCLUSION_DRIFT_PPM) / 1_000_000.0
 }
 
-/// The usage text `help` prints and a usage error ends with.
+/// The usage text `help` prints.
 const USAGE: &str = "\
-usage: knotrel-server cluster <command>
+usage: knotrel-server cluster <command> [options]
 
-commands (connect as etcd's root user; see the environment below):
-  init
+Operator commands of control-plane layout 2. Experimental in 1.8.0: the
+commands, options and output may change. They connect to etcd with the
+operator's credentials, never a node's, start no server and write no log.
+
+commands:
+  init [--dry-run]
       sets up layout 2 on a new cluster: refuses unless etcd authentication
-      is on and the prefix holds no key (or layout 2 already); nodes then
-      run with KNOTREL_CLUSTER_ETCD_AUTH=password
-  upgrade-layout status
-      where the cluster stands; writes nothing. Prints the layout version,
-      the state of an upgrade under way and the backup digest
-  upgrade-layout prepare --node <id>=<public key hex> ...
-      ADR 0037 decision 9, steps 1 to 3: refuses while a node runs,
-      freezes layout 1, checks its integrity and prints the manifest
-      digest and the digest the verified backup must give
-  upgrade-layout run --node <id>=<public key hex> ... --backup-digest <hex>
-      steps 4 to 8: rewrites, verifies, switches, waits TTL x (1 + rho)
-      and grants the per-node roles; run it again after any interruption
-  upgrade-layout abort
-      undoes a prepared or interrupted upgrade before its switch
-  upgrade-layout finalize --backup-digest <hex>
-      deletes the layout-1 keys and role (after a new verified backup)
-  upgrade-layout rollback
-      returns a switched cluster to layout 1 before finalize
-  provision <id> --password-file <path> [--public-key <hex>]
-      adds node <id>: its etcd user, its role and its place in the list
-  exclude <id>
-      revokes the node's write role and leases and waits TTL x (1 + rho)
-  assign-adoption <graph> <id>
-      lets node <id> adopt a lost owner's graph: excludes the owner, waits
-      TTL x (1 + rho), then writes the adoption record naming <id>; node
-      <id> then adopts the graph
+      is on and the prefix holds no key (or layout 2 already)
+  provision <node> --password-file <path> [--public-key <hex>] [--dry-run]
+      adds a node: its etcd user (password read from <path>), its role, its
+      place in the node list and its signing key
   generate-key <path>
-      writes a new Ed25519 signing key (PKCS #8, DER) to a new file <path>
-      and prints its public key and key id
+      writes a new Ed25519 signing key (PKCS #8, DER) to <path>, which must
+      not exist, and prints its public key and key id
+  exclude <node> (--yes | --dry-run)
+      revokes the node's write role and leases, then waits TTL x (1 + rho)
+      until the node has stopped writing
+  assign-adoption <graph> <node> (--yes | --dry-run)
+      lets <node>, started on the lost owner's data, adopt <graph>: excludes
+      the owner, waits, then writes the adoption record naming <node>
+  upgrade-layout status
+      where the cluster stands; writes nothing
+  upgrade-layout prepare --node <id>=<public key hex> ... (--yes | --dry-run)
+      refuses while a node runs, freezes layout 1, checks it and prints the
+      digest the verified backup must give
+  upgrade-layout run --node <id>=<hex> ... --backup-digest <hex> (--yes | --dry-run)
+      rewrites, verifies, switches to layout 2, waits and grants the
+      per-node roles; run it again after any interruption
+  upgrade-layout abort (--yes | --dry-run)
+      undoes a prepared or interrupted upgrade before its switch
+  upgrade-layout finalize --backup-digest <hex> (--yes | --dry-run)
+      deletes the layout-1 keys and role (after a new verified backup)
+  upgrade-layout rollback (--yes | --dry-run)
+      returns a switched cluster to layout 1 before finalize
+
+options:
+  --yes       go ahead with a command that changes the cluster
+  --dry-run   make every check, print what would be done, write nothing
 
 environment:
-  KNOTREL_CLUSTER_ETCD_ENDPOINTS, KNOTREL_CLUSTER_ETCD_CA_FILE,
-  KNOTREL_CLUSTER_ETCD_CERT_FILE, KNOTREL_CLUSTER_ETCD_KEY_FILE,
-  KNOTREL_OPERATOR_ETCD_USER (default root),
-  KNOTREL_OPERATOR_ETCD_PASSWORD_FILE (required),
-  KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS (default 128)
+  KNOTREL_CLUSTER_ETCD_ENDPOINTS   etcd client URLs, comma-separated
+  KNOTREL_CLUSTER_ETCD_CA_FILE     CA of etcd's server certificates
+  KNOTREL_OPERATOR_ETCD_CERT_FILE, KNOTREL_OPERATOR_ETCD_KEY_FILE
+                                   the operator's client certificate and key
+  KNOTREL_OPERATOR_ETCD_USER       the operator's etcd user (default root)
+  KNOTREL_OPERATOR_ETCD_PASSWORD_FILE
+                                   the file holding its password
+  KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS etcd's --max-txn-ops (default 128)
+
+exit status: 0 done, 1 refused, 2 wrong command line, 3 not decided (run
+the same command again)
 ";
+
+/// The hint a command-line error ends with.
+const SEE_HELP: &str = "run `knotrel-server cluster help` for the commands";
+
+/// What kind of failure ended an operator command; each kind has its own
+/// exit status ([`OperatorCommandError::exit_code`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OperatorErrorKind {
+    /// The command line is wrong: an unknown command or option, a missing
+    /// argument, or a change asked without `--yes` or `--dry-run`. Nothing
+    /// was read or written. Exit status 2.
+    Usage,
+    /// The command was refused: a missing or unsafe setting, a check of the
+    /// tool (a node still running, a wrong digest, a mixed or unknown
+    /// layout, another operation under way) or a refusal of etcd. The
+    /// message says where the cluster stands. Exit status 1.
+    Refused,
+    /// etcd could not be reached or its answers were lost too often: the
+    /// command may or may not have applied. Every command is idempotent:
+    /// run the same command again. Exit status 3.
+    Undecided,
+}
+
+/// The failure of an operator command ([`run_operator_command`]): its
+/// [kind](OperatorErrorKind) and a message for the operator. The message
+/// names files, nodes, graphs and digests, never a password, a key or a
+/// file's content.
+///
+/// ```
+/// let mut out = Vec::new();
+/// let env = |_: &str| None;
+/// let failed = tokio::runtime::Builder::new_current_thread()
+///     .enable_all()
+///     .build()
+///     .unwrap()
+///     .block_on(knotrel_cluster::run_operator_command(
+///         &["exclude".to_owned(), "n1".to_owned()],
+///         &env,
+///         &mut out,
+///     ))
+///     .unwrap_err();
+/// // A change without --yes or --dry-run is a command-line error.
+/// assert_eq!(failed.kind(), knotrel_cluster::OperatorErrorKind::Usage);
+/// assert_eq!(failed.exit_code(), 2);
+/// assert!(failed.to_string().contains("--yes"));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperatorCommandError {
+    kind: OperatorErrorKind,
+    message: String,
+}
+
+impl OperatorCommandError {
+    /// The kind of the failure.
+    #[must_use]
+    pub fn kind(&self) -> OperatorErrorKind {
+        self.kind
+    }
+
+    /// The exit status `knotrel-server cluster` ends with: 1 refused, 2
+    /// wrong command line, 3 not decided.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        match self.kind {
+            OperatorErrorKind::Refused => 1,
+            OperatorErrorKind::Usage => 2,
+            OperatorErrorKind::Undecided => 3,
+        }
+    }
+}
+
+impl fmt::Display for OperatorCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OperatorCommandError {}
+
+/// A failure inside the commands: a command-line error, or the control
+/// plane's.
+#[derive(Debug)]
+enum Fail {
+    Usage(String),
+    Plane(ControlPlaneError),
+}
+
+impl From<ControlPlaneError> for Fail {
+    fn from(error: ControlPlaneError) -> Self {
+        Self::Plane(error)
+    }
+}
+
+impl From<Fail> for OperatorCommandError {
+    fn from(fail: Fail) -> Self {
+        match fail {
+            Fail::Usage(problem) => Self {
+                kind: OperatorErrorKind::Usage,
+                message: format!("{problem}; {SEE_HELP}"),
+            },
+            Fail::Plane(
+                error @ (ControlPlaneError::Unavailable(_) | ControlPlaneError::OutcomeUnknown(_)),
+            ) => Self {
+                kind: OperatorErrorKind::Undecided,
+                message: format!("{error}; not decided: the command is idempotent, run it again"),
+            },
+            Fail::Plane(error) => Self {
+                kind: OperatorErrorKind::Refused,
+                message: error.to_string(),
+            },
+        }
+    }
+}
+
+type Done = Result<String, Fail>;
+
+fn usage(problem: impl Into<String>) -> Fail {
+    Fail::Usage(problem.into())
+}
+
+fn refused(message: impl Into<String>) -> Fail {
+    Fail::Plane(ControlPlaneError::Invalid(message.into()))
+}
+
+/// An argument the command line got wrong (a bad node id, key or digest):
+/// a command-line error.
+fn argument<T>(result: ControlPlaneResult<T>) -> Result<T, Fail> {
+    result.map_err(|error| match error {
+        ControlPlaneError::Invalid(why) => Fail::Usage(why),
+        other => Fail::Plane(other),
+    })
+}
 
 /// Runs one operator command of control-plane layout 2 and writes its
 /// result to `out`, one `name: value` line each.
 ///
 /// `args` are the words after `knotrel-server cluster`, for example
-/// `["upgrade-layout", "status"]`; `help` lists the commands. `env` reads
-/// a setting:
+/// `["upgrade-layout", "status"]`; `help` lists the commands and their
+/// options. `env` reads a setting:
 ///
 /// | Variable | Meaning |
 /// |---|---|
-/// | `KNOTREL_CLUSTER_ETCD_ENDPOINTS` | etcd client URLs, comma-separated |
-/// | `KNOTREL_CLUSTER_ETCD_CA_FILE` | CA of etcd's server certificates |
-/// | `KNOTREL_CLUSTER_ETCD_CERT_FILE`, `KNOTREL_CLUSTER_ETCD_KEY_FILE` | the operator's client certificate and key (no common name) |
-/// | `KNOTREL_OPERATOR_ETCD_USER` | the etcd user, default `root` |
-/// | `KNOTREL_OPERATOR_ETCD_PASSWORD_FILE` | the file holding its password (required) |
+/// | `KNOTREL_CLUSTER_ETCD_ENDPOINTS` | etcd client URLs, comma-separated (shared with the nodes) |
+/// | `KNOTREL_CLUSTER_ETCD_CA_FILE` | CA of etcd's server certificates (shared with the nodes) |
+/// | `KNOTREL_OPERATOR_ETCD_CERT_FILE`, `KNOTREL_OPERATOR_ETCD_KEY_FILE` | the operator's client certificate and key (no common name) |
+/// | `KNOTREL_OPERATOR_ETCD_USER` | the operator's etcd user, default `root` |
+/// | `KNOTREL_OPERATOR_ETCD_PASSWORD_FILE` | the file holding its password |
 /// | `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` | etcd's `--max-txn-ops`, default 128; probed on every member before a write |
 ///
-/// The commands connect to etcd as its root user and are meant for the
-/// operator, never for a node; no secret is read from `args`. The upgrade
+/// The operator's credentials never fall back to a node's: the command
+/// refuses when only `KNOTREL_CLUSTER_ETCD_CERT_FILE`, `_KEY_FILE` or
+/// `_PASSWORD_FILE` is set, when an operator variable names the same file
+/// as the node's, or when the operator's user is a provisioned node's.
+/// No secret is read from `args`, and none is written to `out` or to an
+/// error. A command that changes the cluster runs only with `--yes`;
+/// `--dry-run` checks it and prints the plan without writing. The upgrade
 /// commands are safe to interrupt and run again. Snapshot and restore stay
 /// commands the operator runs with etcd's own tools; the tool prints the
 /// digest the restored backup must give and checks it.
 ///
-/// This is the experimental operator interface of #409 W4; its words and
-/// output may change before layout 2 is declared stable.
+/// This is the operator interface of #409 W4, experimental in 1.8.0: its
+/// words, options and output may change.
 ///
 /// ```
 /// let mut out = Vec::new();
 /// let env = |_: &str| None;
-/// let done = futures_lite_block_on(knotrel_cluster::run_operator_command(
-///     &["help".to_owned()],
-///     &env,
-///     &mut out,
-/// ));
+/// let done = tokio::runtime::Builder::new_current_thread()
+///     .enable_all()
+///     .build()
+///     .unwrap()
+///     .block_on(knotrel_cluster::run_operator_command(
+///         &["help".to_owned()],
+///         &env,
+///         &mut out,
+///     ));
 /// assert!(done.is_ok());
 /// assert!(String::from_utf8(out).unwrap().contains("upgrade-layout"));
-/// # fn futures_lite_block_on<F: std::future::Future>(future: F) -> F::Output {
-/// #     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(future)
-/// # }
 /// ```
 ///
 /// # Errors
 ///
-/// - [`ControlPlaneError::Invalid`] for an unknown command or argument (the
-///   message ends with the usage), a missing setting, a refusal of the
-///   tool (a node still running, a wrong digest, a mixed or unknown
-///   layout, another operation under way) or of etcd;
-/// - [`ControlPlaneError::Unavailable`] or
-///   [`ControlPlaneError::OutcomeUnknown`] when etcd cannot be reached or
-///   an answer is lost too often: run the command again.
+/// An [`OperatorCommandError`] whose [kind](OperatorErrorKind) says
+/// whether the command line was wrong, the command was refused, or its
+/// outcome is not decided and the same command should run again.
 pub async fn run_operator_command(
     args: &[String],
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     out: &mut (dyn Write + Send),
-) -> Result<(), ControlPlaneError> {
-    let words: Vec<&str> = args.iter().map(String::as_str).collect();
-    let text = match words.as_slice() {
-        [] | ["help" | "--help" | "-h"] => USAGE.to_owned(),
-        ["generate-key", path] => generate_key(Path::new(path))?,
-        ["init"] => init(env).await?,
-        ["upgrade-layout", "status"] => status(&Connection::from_env(env)?.upgrade()?).await?,
-        ["upgrade-layout", step, rest @ ..] => upgrade_layout(env, step, rest).await?,
-        ["provision", node, rest @ ..] => provision(env, node, rest).await?,
-        ["exclude", node] => exclude(env, node).await?,
-        ["assign-adoption", graph, node] => assign_adoption(env, graph, node).await?,
-        _ => return Err(usage(&format!("unknown command: {}", words.join(" ")))),
-    };
+) -> Result<(), OperatorCommandError> {
+    let text = dispatch(args, env).await?;
     out.write_all(text.as_bytes())
         .and_then(|()| out.flush())
-        .map_err(|error| ControlPlaneError::Invalid(format!("cannot write the output: {error}")))
+        .map_err(|error| OperatorCommandError {
+            kind: OperatorErrorKind::Refused,
+            message: format!("cannot write the output: {error}"),
+        })
 }
 
-fn usage(problem: &str) -> ControlPlaneError {
-    ControlPlaneError::Invalid(format!("{problem}\n\n{USAGE}"))
+type Env<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
+
+async fn dispatch(args: &[String], env: Env<'_>) -> Done {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let Some((command, rest)) = words.split_first() else {
+        return Ok(USAGE.to_owned());
+    };
+    match *command {
+        "help" | "--help" | "-h" => {
+            Parsed::new(rest, 0, &[], &[])?;
+            Ok(USAGE.to_owned())
+        }
+        "init" => init(env, &Parsed::new(rest, 0, &[], &["--dry-run"])?).await,
+        "provision" => {
+            let parsed = Parsed::new(
+                rest,
+                1,
+                &["--password-file", "--public-key"],
+                &["--dry-run"],
+            )?;
+            provision(env, &parsed).await
+        }
+        "generate-key" => generate_key(&Parsed::new(rest, 1, &[], &[])?),
+        "exclude" => exclude(env, &Parsed::new(rest, 1, &[], CHANGE)?).await,
+        "assign-adoption" => assign_adoption(env, &Parsed::new(rest, 2, &[], CHANGE)?).await,
+        "upgrade-layout" => {
+            let Some((step, rest)) = rest.split_first() else {
+                return Err(usage("upgrade-layout needs a step"));
+            };
+            upgrade_layout(env, step, rest).await
+        }
+        // Only the command word is repeated: a mistyped secret is not.
+        other if other.starts_with('-') => Err(usage("a command comes before any option")),
+        other => Err(usage(format!("unknown command: {other}"))),
+    }
+}
+
+/// The switches of a command that changes the cluster.
+const CHANGE: &[&str] = &["--yes", "--dry-run"];
+
+/// A command's words after its name: positional arguments, `--flag value`
+/// options (a flag may repeat) and switches.
+struct Parsed<'a> {
+    positional: Vec<&'a str>,
+    values: BTreeMap<&'a str, Vec<&'a str>>,
+    switches: BTreeSet<&'a str>,
+}
+
+impl<'a> Parsed<'a> {
+    /// Parses `words`: exactly `positional` arguments, options of `valued`
+    /// and switches of `switches`. Errors repeat no argument, which could
+    /// be a mistyped secret, only the option names the command knows.
+    fn new(
+        words: &[&'a str],
+        positional: usize,
+        valued: &[&str],
+        switches: &[&str],
+    ) -> Result<Self, Fail> {
+        let mut parsed = Self {
+            positional: Vec::new(),
+            values: BTreeMap::new(),
+            switches: BTreeSet::new(),
+        };
+        let mut words = words.iter().enumerate();
+        while let Some((at, word)) = words.next() {
+            if let Some(&flag) = valued.iter().find(|flag| *flag == word) {
+                let (_, value) = words
+                    .next()
+                    .ok_or_else(|| usage(format!("{flag} needs a value")))?;
+                parsed.values.entry(word).or_default().push(value);
+            } else if switches.contains(word) {
+                parsed.switches.insert(word);
+            } else if word.starts_with("--") {
+                return Err(usage(format!(
+                    "unknown option (word {} after the command); the options here are: {}",
+                    at + 1,
+                    known(valued, switches)
+                )));
+            } else {
+                parsed.positional.push(word);
+            }
+        }
+        if parsed.positional.len() != positional {
+            return Err(usage(format!(
+                "expected {positional} argument(s) before the options, found {}",
+                parsed.positional.len()
+            )));
+        }
+        Ok(parsed)
+    }
+
+    /// The single value of `flag`, when it is given once.
+    fn single(&self, flag: &str) -> Result<Option<&'a str>, Fail> {
+        match self.values.get(flag).map(Vec::as_slice) {
+            None => Ok(None),
+            Some([value]) => Ok(Some(value)),
+            Some(_) => Err(usage(format!("{flag} is given more than once"))),
+        }
+    }
+
+    fn required(&self, flag: &str) -> Result<&'a str, Fail> {
+        self.single(flag)?
+            .ok_or_else(|| usage(format!("{flag} is required")))
+    }
+
+    fn dry_run(&self) -> bool {
+        self.switches.contains("--dry-run")
+    }
+
+    /// Whether to apply a change or only plan it: `--yes` or `--dry-run`,
+    /// exactly one, for a command that changes the cluster.
+    fn confirmed(&self, what: &str) -> Result<Mode, Fail> {
+        match (self.switches.contains("--yes"), self.dry_run()) {
+            (true, false) => Ok(Mode::Apply),
+            (false, true) => Ok(Mode::DryRun),
+            (true, true) => Err(usage("pass --yes or --dry-run, not both")),
+            (false, false) => Err(usage(format!(
+                "{what} changes the cluster: pass --yes to go ahead, or --dry-run to see \
+                 what it would do without writing anything"
+            ))),
+        }
+    }
+}
+
+fn known(valued: &[&str], switches: &[&str]) -> String {
+    let all: Vec<&str> = valued.iter().chain(switches).copied().collect();
+    if all.is_empty() {
+        "none".to_owned()
+    } else {
+        all.join(", ")
+    }
+}
+
+/// Apply a change, or only check it and print the plan.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Apply,
+    DryRun,
+}
+
+/// Output lines, `name: value` each.
+#[derive(Default)]
+struct Lines(String);
+
+impl Lines {
+    fn starting(mode: Mode) -> Self {
+        let mut lines = Self::default();
+        if mode == Mode::DryRun {
+            lines.put("dry_run", "true");
+        }
+        lines
+    }
+
+    fn put(&mut self, name: &str, value: impl fmt::Display) {
+        let _ = writeln!(self.0, "{name}: {value}");
+    }
+
+    /// Ends a dry run: what to run to apply it.
+    fn rerun_with_yes(mut self) -> String {
+        self.put(
+            "next",
+            "nothing was written; run the same command with --yes instead of --dry-run to apply it",
+        );
+        self.0
+    }
 }
 
 /// The settings of one command, from the environment.
 struct Connection {
     config: EtcdConfig,
     auth: EtcdAuth,
+    user: String,
     max_txn_ops: usize,
 }
 
+/// The operator credentials and the node settings they must never fall
+/// back to or share a file with.
+const CREDENTIALS: [(&str, &str); 3] = [
+    (
+        "KNOTREL_OPERATOR_ETCD_CERT_FILE",
+        "KNOTREL_CLUSTER_ETCD_CERT_FILE",
+    ),
+    (
+        "KNOTREL_OPERATOR_ETCD_KEY_FILE",
+        "KNOTREL_CLUSTER_ETCD_KEY_FILE",
+    ),
+    (
+        "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE",
+        "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+    ),
+];
+
 impl Connection {
-    fn from_env(env: &(dyn Fn(&str) -> Option<String> + Sync)) -> ControlPlaneResult<Self> {
-        let required = |name: &str| {
-            env(name)
-                .filter(|value| !value.trim().is_empty())
-                .ok_or_else(|| ControlPlaneError::Invalid(format!("{name} is not set")))
-        };
+    fn from_env(env: Env<'_>) -> Result<Self, Fail> {
+        let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
+        let required = |name: &str| set(name).ok_or_else(|| refused(format!("{name} is not set")));
+        let mut files = Vec::new();
+        for (operator, node) in CREDENTIALS {
+            let Some(file) = set(operator) else {
+                return Err(refused(match set(node) {
+                    Some(_) => format!(
+                        "{operator} is not set: the operator commands never use a node's \
+                         credentials ({node}); give the operator its own"
+                    ),
+                    None => format!("{operator} is not set"),
+                }));
+            };
+            if set(node).is_some_and(|node_file| same_file(&node_file, &file)) {
+                return Err(refused(format!(
+                    "{operator} names the same file as {node}: the operator needs credentials \
+                     of its own, never a node's"
+                )));
+            }
+            files.push(PathBuf::from(file));
+        }
+        let [cert, key, password_file] = <[PathBuf; 3]>::try_from(files)
+            .map_err(|_| refused("the operator credentials are incomplete"))?;
+        let user = set("KNOTREL_OPERATOR_ETCD_USER").unwrap_or_else(|| "root".to_owned());
+        if set("KNOTREL_CLUSTER_NODE_ID").is_some_and(|node| node.trim() == user.trim()) {
+            return Err(refused(format!(
+                "KNOTREL_OPERATOR_ETCD_USER is node {user}'s etcd user (KNOTREL_CLUSTER_NODE_ID): \
+                 the operator needs a user of its own"
+            )));
+        }
         let endpoints: Vec<String> = required("KNOTREL_CLUSTER_ETCD_ENDPOINTS")?
             .split(',')
             .map(str::trim)
@@ -188,18 +538,15 @@ impl Connection {
         let config = EtcdConfig::new(
             endpoints,
             PathBuf::from(required("KNOTREL_CLUSTER_ETCD_CA_FILE")?),
-            PathBuf::from(required("KNOTREL_CLUSTER_ETCD_CERT_FILE")?),
-            PathBuf::from(required("KNOTREL_CLUSTER_ETCD_KEY_FILE")?),
+            cert,
+            key,
         );
-        let user = env("KNOTREL_OPERATOR_ETCD_USER")
-            .filter(|user| !user.trim().is_empty())
-            .unwrap_or_else(|| "root".to_owned());
-        let password_file = required("KNOTREL_OPERATOR_ETCD_PASSWORD_FILE")?;
         let max_txn_ops =
             super::node::parse_max_txn_ops(env("KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS").as_deref())?;
         Ok(Self {
             config,
-            auth: EtcdAuth::password(user, password_file),
+            auth: EtcdAuth::password(user.clone(), password_file),
+            user,
             max_txn_ops,
         })
     }
@@ -215,80 +562,68 @@ impl Connection {
         Ok(Upgrade::new(self.store()?, EXCLUSION_LEASE_TTL, drift()))
     }
 
+    fn operator(&self) -> ControlPlaneResult<Operator> {
+        Ok(Operator::new(self.store()?))
+    }
+
     /// Checks that every member accepts transactions of `max_txn_ops`
     /// operations, before a command that writes relies on it.
     async fn probed(&self) -> ControlPlaneResult<&Self> {
         probe::probe_members(&self.config, &self.auth, self.max_txn_ops).await?;
         Ok(self)
     }
-}
 
-/// `--flag value` pairs; a flag may repeat.
-fn flags<'a>(rest: &[&'a str]) -> ControlPlaneResult<BTreeMap<&'a str, Vec<&'a str>>> {
-    let mut found: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    let mut words = rest.iter();
-    while let Some(word) = words.next() {
-        if !word.starts_with("--") {
-            return Err(usage(&format!("unexpected argument: {word}")));
+    /// The provisioned nodes of layout 2, after checking that the
+    /// operator's user is none of them (a node's credentials never run an
+    /// operator command).
+    async fn members(&self, operator: &Operator) -> Result<(bool, Vec<ClusterNodeId>), Fail> {
+        let (set_up, members) = operator.members().await?;
+        if members.iter().any(|node| node.as_str() == self.user) {
+            return Err(refused(format!(
+                "the operator's etcd user {} is a provisioned node's: the operator needs a \
+                 user of its own (KNOTREL_OPERATOR_ETCD_USER)",
+                self.user
+            )));
         }
-        let value = words
-            .next()
-            .ok_or_else(|| usage(&format!("{word} needs a value")))?;
-        found.entry(word).or_default().push(value);
-    }
-    Ok(found)
-}
-
-/// Checks that `found` has only flags of `allowed`.
-fn only(found: &BTreeMap<&str, Vec<&str>>, allowed: &[&str]) -> ControlPlaneResult<()> {
-    match found.keys().find(|flag| !allowed.contains(flag)) {
-        Some(flag) => Err(usage(&format!("unknown option: {flag}"))),
-        None => Ok(()),
+        Ok((set_up, members))
     }
 }
 
-/// The single value of `flag`, when it is given once.
-fn single<'a>(
-    found: &BTreeMap<&str, Vec<&'a str>>,
-    flag: &str,
-) -> ControlPlaneResult<Option<&'a str>> {
-    match found.get(flag).map(Vec::as_slice) {
-        None => Ok(None),
-        Some([value]) => Ok(Some(value)),
-        Some(_) => Err(usage(&format!("{flag} is given more than once"))),
-    }
+/// Whether two settings name the same file: the same text, or the same
+/// file once both resolve.
+fn same_file(a: &str, b: &str) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
-fn required_flag<'a>(
-    found: &BTreeMap<&str, Vec<&'a str>>,
-    flag: &str,
-) -> ControlPlaneResult<&'a str> {
-    single(found, flag)?.ok_or_else(|| usage(&format!("{flag} is required")))
+fn node_id(text: &str) -> Result<ClusterNodeId, Fail> {
+    argument(ClusterNodeId::new(text))
 }
 
-fn node_id(text: &str) -> ControlPlaneResult<ClusterNodeId> {
-    ClusterNodeId::new(text)
-}
-
-/// Decodes lowercase or uppercase hexadecimal.
+/// Decodes lowercase or uppercase hexadecimal. Errors do not repeat the
+/// text, which could be a mistyped secret.
 fn hex_decode(text: &str) -> ControlPlaneResult<Vec<u8>> {
     let text = text.trim();
-    if !text.len().is_multiple_of(2) || text.is_empty() {
-        return Err(ControlPlaneError::Invalid(format!(
-            "{text:?} is not an even number of hexadecimal digits"
-        )));
+    if text.is_empty() || !text.len().is_multiple_of(2) {
+        return Err(ControlPlaneError::Invalid(
+            "expected an even, nonzero number of hexadecimal digits".to_owned(),
+        ));
     }
     // ASCII only, so every two-byte slice below is on a character boundary.
     if !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err(ControlPlaneError::Invalid(format!(
-            "{text:?} is not hexadecimal"
-        )));
+        return Err(ControlPlaneError::Invalid(
+            "expected hexadecimal digits only".to_owned(),
+        ));
     }
     (0..text.len())
         .step_by(2)
         .map(|at| {
-            u8::from_str_radix(&text[at..at + 2], 16)
-                .map_err(|_| ControlPlaneError::Invalid(format!("{text:?} is not hexadecimal")))
+            u8::from_str_radix(&text[at..at + 2], 16).map_err(|_| {
+                ControlPlaneError::Invalid("expected hexadecimal digits only".to_owned())
+            })
         })
         .collect()
 }
@@ -303,10 +638,13 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 /// An Ed25519 public key: 32 bytes.
-fn public_key(text: &str) -> ControlPlaneResult<Vec<u8>> {
-    let key = hex_decode(text)?;
+fn public_key(text: &str) -> Result<Vec<u8>, Fail> {
+    let key = argument(hex_decode(text)).map_err(|fail| match fail {
+        Fail::Usage(why) => usage(format!("a public key: {why}")),
+        other => other,
+    })?;
     if key.len() != 32 {
-        return Err(ControlPlaneError::Invalid(format!(
+        return Err(usage(format!(
             "an Ed25519 public key has 32 bytes (64 hexadecimal digits), not {}",
             key.len()
         )));
@@ -315,8 +653,12 @@ fn public_key(text: &str) -> ControlPlaneResult<Vec<u8>> {
 }
 
 /// `--node <id>=<public key hex>`, every one.
-fn node_keys(found: &BTreeMap<&str, Vec<&str>>) -> ControlPlaneResult<Vec<NodeKey>> {
-    let given = found.get("--node").map(Vec::as_slice).unwrap_or_default();
+fn node_keys(parsed: &Parsed<'_>) -> Result<Vec<NodeKey>, Fail> {
+    let given = parsed
+        .values
+        .get("--node")
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     if given.is_empty() {
         return Err(usage(
             "--node <id>=<public key hex> is required for every node",
@@ -327,7 +669,7 @@ fn node_keys(found: &BTreeMap<&str, Vec<&str>>) -> ControlPlaneResult<Vec<NodeKe
         .map(|pair| {
             let (node, key) = pair
                 .split_once('=')
-                .ok_or_else(|| usage(&format!("--node {pair}: expected <id>=<public key hex>")))?;
+                .ok_or_else(|| usage("--node takes <id>=<public key hex>"))?;
             Ok(NodeKey {
                 node: node_id(node)?,
                 public_key: public_key(key)?,
@@ -337,7 +679,7 @@ fn node_keys(found: &BTreeMap<&str, Vec<&str>>) -> ControlPlaneResult<Vec<NodeKe
 }
 
 /// A digest as the tool prints it: 64 lowercase hexadecimal digits.
-fn digest(text: &str) -> ControlPlaneResult<&str> {
+fn digest(text: &str) -> Result<&str, Fail> {
     if text.len() == 64
         && text
             .bytes()
@@ -345,190 +687,261 @@ fn digest(text: &str) -> ControlPlaneResult<&str> {
     {
         Ok(text)
     } else {
-        Err(ControlPlaneError::Invalid(format!(
-            "{text:?} is not a digest (64 lowercase hexadecimal digits)"
-        )))
+        Err(usage(
+            "--backup-digest takes a digest as the tool prints it (64 lowercase hexadecimal \
+             digits)",
+        ))
     }
 }
 
-async fn status(tool: &Upgrade) -> ControlPlaneResult<String> {
+async fn status(tool: &Upgrade) -> Done {
     let status = tool.status().await?;
-    let mut text = String::new();
-    let _ = writeln!(text, "revision: {}", status.revision);
+    let mut lines = Lines::default();
+    lines.put("revision", status.revision);
     match &status.version {
-        Ok(version) => {
-            let _ = writeln!(text, "layout: {version}");
-        }
-        Err(why) => {
-            let _ = writeln!(text, "layout: unknown ({why})");
-        }
+        Ok(version) => lines.put("layout", version),
+        Err(why) => lines.put("layout", format!("unknown ({why})")),
     }
     if let Some(id) = status.layout_id {
-        let _ = writeln!(text, "layout_id: {id}");
+        lines.put("layout_id", id);
     }
     match &status.state {
         Some(state) => {
             let nodes: Vec<&str> = state.nodes.iter().map(ClusterNodeId::as_str).collect();
-            let _ = writeln!(text, "operation: {}", state.stage.name());
-            let _ = writeln!(text, "operation_layout_id: {}", state.layout_id);
-            let _ = writeln!(text, "operation_nodes: {}", nodes.join(","));
+            lines.put("operation", state.stage.name());
+            lines.put("operation_layout_id", state.layout_id);
+            lines.put("operation_nodes", nodes.join(","));
         }
-        None => {
-            let _ = writeln!(text, "operation: none");
-        }
+        None => lines.put("operation", "none"),
     }
-    let _ = writeln!(text, "layout1_graphs: {}", status.layout1_graphs);
-    let _ = writeln!(text, "layout2_keys: {}", status.layout2_keys);
-    let _ = writeln!(text, "leased_keys: {}", status.leased);
-    let _ = writeln!(text, "backup_digest: {}", status.layout1_digest);
-    Ok(text)
+    lines.put("layout1_graphs", status.layout1_graphs);
+    lines.put("layout2_keys", status.layout2_keys);
+    lines.put("leased_keys", status.leased);
+    lines.put("backup_digest", status.layout1_digest);
+    Ok(lines.0)
 }
 
-async fn upgrade_layout(
-    env: &(dyn Fn(&str) -> Option<String> + Sync),
-    step: &str,
-    rest: &[&str],
-) -> ControlPlaneResult<String> {
-    let found = flags(rest)?;
-    let mut text = String::new();
+async fn upgrade_layout(env: Env<'_>, step: &str, rest: &[&str]) -> Done {
+    let (valued, what): (&[&str], &str) = match step {
+        "status" => {
+            Parsed::new(rest, 0, &[], &[])?;
+            let connection = Connection::from_env(env)?;
+            connection.members(&connection.operator()?).await?;
+            return status(&connection.upgrade()?).await;
+        }
+        "prepare" => (&["--node"], "upgrade-layout prepare"),
+        "run" => (&["--node", "--backup-digest"], "upgrade-layout run"),
+        "abort" => (&[], "upgrade-layout abort"),
+        "finalize" => (&["--backup-digest"], "upgrade-layout finalize"),
+        "rollback" => (&[], "upgrade-layout rollback"),
+        _ => return Err(usage("unknown upgrade-layout step")),
+    };
+    let parsed = Parsed::new(rest, 0, valued, CHANGE)?;
+    let nodes = match step {
+        "prepare" | "run" => node_keys(&parsed)?,
+        _ => Vec::new(),
+    };
+    let backup = match step {
+        "run" | "finalize" => Some(digest(parsed.required("--backup-digest")?)?),
+        _ => None,
+    };
+    let mode = parsed.confirmed(what)?;
+    let connection = Connection::from_env(env)?;
+    connection.members(&connection.operator()?).await?;
+    let tool = connection.probed().await?.upgrade()?;
+    let backup = backup.unwrap_or_default();
+    let mut lines = Lines::starting(mode);
+    if mode == Mode::DryRun {
+        let plan_step = match step {
+            "prepare" => PlanStep::Prepare(&nodes),
+            "run" => PlanStep::Run(&nodes, backup),
+            "abort" => PlanStep::Abort,
+            "finalize" => PlanStep::Finalize(backup),
+            _ => PlanStep::Rollback,
+        };
+        for (name, value) in tool.plan(plan_step).await? {
+            lines.put(name, value);
+        }
+        return Ok(lines.rerun_with_yes());
+    }
     match step {
         "prepare" => {
-            only(&found, &["--node"])?;
-            let nodes = node_keys(&found)?;
-            let connection = Connection::from_env(env)?;
-            let prepared = connection
-                .probed()
-                .await?
-                .upgrade()?
-                .prepare(&nodes)
-                .await?;
-            let _ = writeln!(text, "stage: frozen");
-            let _ = writeln!(text, "graphs: {}", prepared.graphs);
-            let _ = writeln!(text, "layout_id: {}", prepared.layout_id);
-            let _ = writeln!(text, "manifest_digest: {}", prepared.manifest_digest);
-            let _ = writeln!(text, "backup_digest: {}", prepared.backup_digest);
-            let _ = writeln!(
-                text,
-                "next: take a snapshot (etcdctl snapshot save), restore it into a throwaway \
-                 member (etcdutl snapshot restore), check that `upgrade-layout status` there \
-                 prints this backup_digest, then run `upgrade-layout run` with it"
+            let prepared = tool.prepare(&nodes).await?;
+            lines.put("operation", "frozen");
+            lines.put("graphs", prepared.graphs);
+            lines.put("layout_id", prepared.layout_id);
+            lines.put("manifest_digest", prepared.manifest_digest);
+            lines.put("backup_digest", prepared.backup_digest);
+            lines.put(
+                "next",
+                "take a snapshot (etcdctl snapshot save), restore it into a throwaway member \
+                 (etcdutl snapshot restore), check that `upgrade-layout status` there prints \
+                 this backup_digest, then run `upgrade-layout run` with it",
             );
         }
         "run" => {
-            only(&found, &["--node", "--backup-digest"])?;
-            let nodes = node_keys(&found)?;
-            let backup = digest(required_flag(&found, "--backup-digest")?)?;
-            let connection = Connection::from_env(env)?;
-            let upgraded = connection
-                .probed()
-                .await?
-                .upgrade()?
-                .upgrade(&nodes, backup)
-                .await?;
-            let _ = writeln!(text, "stage: live");
-            let _ = writeln!(text, "graphs: {}", upgraded.graphs);
-            let _ = writeln!(text, "keys_written: {}", upgraded.written);
-            let _ = writeln!(text, "layout_id: {}", upgraded.layout_id);
+            let upgraded = tool.upgrade(&nodes, backup).await?;
+            lines.put("operation", "live");
+            lines.put("graphs", upgraded.graphs);
+            lines.put("keys_written", upgraded.written);
+            lines.put("layout_id", upgraded.layout_id);
             if !upgraded.manifest_digest.is_empty() {
-                let _ = writeln!(text, "manifest_digest: {}", upgraded.manifest_digest);
+                lines.put("manifest_digest", upgraded.manifest_digest);
             }
-            let _ = writeln!(text, "already_upgraded: {}", upgraded.already);
+            lines.put("already_upgraded", upgraded.already);
+            lines.put(
+                "next",
+                "start the nodes with KNOTREL_CLUSTER_ETCD_AUTH=password; once they serve, \
+                 take a new verified backup and run `upgrade-layout finalize` with its digest \
+                 (until then `upgrade-layout rollback` returns to layout 1)",
+            );
         }
         "abort" => {
-            only(&found, &[])?;
-            let connection = Connection::from_env(env)?;
-            connection.probed().await?.upgrade()?.abort().await?;
-            let _ = writeln!(text, "aborted: layout 1 is in force and writable again");
+            tool.abort().await?;
+            lines.put("layout", 1);
+            lines.put("operation", "none");
+            lines.put(
+                "next",
+                "layout 1 is in force and writable again: start the nodes",
+            );
         }
         "finalize" => {
-            only(&found, &["--backup-digest"])?;
-            let backup = digest(required_flag(&found, "--backup-digest")?)?;
-            let connection = Connection::from_env(env)?;
-            connection
-                .probed()
-                .await?
-                .upgrade()?
-                .finalize(backup)
-                .await?;
-            let _ = writeln!(text, "finalized: the layout-1 keys and role are deleted");
+            tool.finalize(backup).await?;
+            lines.put("layout", 2);
+            lines.put("operation", "none");
+            lines.put(
+                "next",
+                "the layout-1 keys and role are deleted; no rollback remains",
+            );
         }
-        "rollback" => {
-            only(&found, &[])?;
-            let connection = Connection::from_env(env)?;
-            let rolled = connection.probed().await?.upgrade()?.rollback().await?;
-            let dropped: Vec<&str> = rolled.dropped.iter().map(|g| g.as_str()).collect();
-            let _ = writeln!(text, "layout: 1");
-            let _ = writeln!(text, "graphs: {}", rolled.graphs);
-            let _ = writeln!(text, "manifest_digest: {}", rolled.manifest_digest);
-            let _ = writeln!(text, "dropped: {}", dropped.join(","));
+        _ => {
+            let rolled = tool.rollback().await?;
+            let dropped: Vec<&str> = rolled.dropped.iter().map(GraphId::as_str).collect();
+            lines.put("layout", 1);
+            lines.put("operation", "none");
+            lines.put("graphs", rolled.graphs);
+            lines.put("manifest_digest", rolled.manifest_digest);
+            lines.put("dropped", dropped.join(","));
+            lines.put("next", "start the nodes with their layout-1 settings");
         }
-        other => return Err(usage(&format!("unknown upgrade-layout step: {other}"))),
     }
-    Ok(text)
+    Ok(lines.0)
 }
 
-async fn init(env: &(dyn Fn(&str) -> Option<String> + Sync)) -> ControlPlaneResult<String> {
+async fn init(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let mode = if parsed.dry_run() {
+        Mode::DryRun
+    } else {
+        Mode::Apply
+    };
     let connection = Connection::from_env(env)?;
+    let operator = connection.operator()?;
+    connection.members(&operator).await?;
     let fresh = connection.probed().await?.upgrade()?.check_fresh().await?;
     let (layout_id, already) = match fresh {
         Fresh::Empty(id) => (id, false),
         Fresh::Layout2(id) => (id, true),
     };
-    Operator::new(connection.store()?).set_up(layout_id).await?;
-    let mut text = String::new();
-    let _ = writeln!(text, "layout: 2");
-    let _ = writeln!(text, "layout_id: {layout_id}");
-    let _ = writeln!(text, "already_set_up: {already}");
-    let _ = writeln!(
-        text,
-        "next: `cluster provision` each node, then start the nodes with \
-         KNOTREL_CLUSTER_ETCD_AUTH=password"
+    let mut lines = Lines::starting(mode);
+    lines.put("layout", 2);
+    lines.put("already_set_up", already);
+    if mode == Mode::DryRun {
+        lines.put(
+            "would",
+            if already {
+                "check the layout-2 roles and records, writing only what is missing"
+            } else {
+                "write admin/layout and admin/members and create the layout-2 roles"
+            },
+        );
+        return Ok(lines.rerun_with_yes());
+    }
+    operator.set_up(layout_id).await?;
+    lines.put("layout_id", layout_id);
+    lines.put(
+        "next",
+        "`cluster provision` each node, then start the nodes with \
+         KNOTREL_CLUSTER_ETCD_AUTH=password",
     );
-    Ok(text)
+    Ok(lines.0)
 }
 
-async fn provision(
-    env: &(dyn Fn(&str) -> Option<String> + Sync),
-    node: &str,
-    rest: &[&str],
-) -> ControlPlaneResult<String> {
-    let found = flags(rest)?;
-    only(&found, &["--password-file", "--public-key"])?;
-    let node = node_id(node)?;
-    let password_file = required_flag(&found, "--password-file")?;
+async fn provision(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let node = node_id(parsed.positional[0])?;
+    let password_file = parsed.required("--password-file")?;
+    let key = parsed.single("--public-key")?.map(public_key).transpose()?;
+    let mode = if parsed.dry_run() {
+        Mode::DryRun
+    } else {
+        Mode::Apply
+    };
+    // Read even in a dry run, so it fails as the change would.
     let password = read_password(Path::new(password_file))?;
-    let key = single(&found, "--public-key")?
-        .map(public_key)
-        .transpose()?;
     let connection = Connection::from_env(env)?;
     let operator = Operator::new(connection.probed().await?.store()?);
-    let (provisioned, attempts) = rerun("provision", || {
-        operator.provision(&node, &password, key.as_deref())
-    })
-    .await?;
-    let mut text = String::new();
-    let _ = writeln!(text, "node: {node}");
-    let _ = writeln!(text, "attempts: {attempts}");
-    let _ = writeln!(text, "members: {}", provisioned.members);
-    let _ = writeln!(text, "limit: {}", provisioned.limit);
+    connection.members(&operator).await?;
+    let mut lines = Lines::starting(mode);
+    lines.put("node", &node);
+    let provisioned = if mode == Mode::DryRun {
+        let (listed, plan) = operator.provision_plan(&node).await?;
+        lines.put("already_provisioned", listed);
+        plan
+    } else {
+        let (provisioned, attempts) = rerun("provision", || {
+            operator.provision(&node, &password, key.as_deref())
+        })
+        .await?;
+        lines.put("attempts", attempts);
+        provisioned
+    };
+    lines.put("members", provisioned.members);
+    lines.put("limit", provisioned.limit);
     if let Some(key) = &key {
-        let _ = writeln!(text, "kid: {}", kid_of(key).0);
+        lines.put("kid", kid_of(key).0);
     }
     if provisioned.warn {
-        let _ = writeln!(
-            text,
-            "warning: {} of the {} nodes that --max-txn-ops={} allows",
-            provisioned.members, provisioned.limit, connection.max_txn_ops
+        lines.put(
+            "warning",
+            format!(
+                "{} of the {} nodes that --max-txn-ops={} allows",
+                provisioned.members, provisioned.limit, connection.max_txn_ops
+            ),
         );
     }
-    Ok(text)
+    if mode == Mode::DryRun {
+        lines.put(
+            "would",
+            format!(
+                "create etcd user {node} with the password of the file, role {}, add {node} to \
+                 admin/members{}",
+                node_role(&node),
+                if key.is_some() {
+                    " and register its signing key"
+                } else {
+                    ""
+                }
+            ),
+        );
+        return Ok(lines.rerun_with_yes());
+    }
+    lines.put(
+        "next",
+        format!(
+            "start node {node} with KNOTREL_CLUSTER_NODE_ID={node}, its password file and \
+             KNOTREL_CLUSTER_ETCD_AUTH=password"
+        ),
+    );
+    Ok(lines.0)
 }
 
 /// The password in `path`: its text without a final line break, not empty.
+/// Errors name the file, never its content.
 fn read_password(path: &Path) -> ControlPlaneResult<String> {
-    let text = std::fs::read_to_string(path).map_err(|error| {
-        ControlPlaneError::Invalid(format!("cannot read {}: {error}", path.display()))
+    let text = std::fs::read(path).map_err(|error| {
+        ControlPlaneError::Invalid(format!("cannot read {}: {}", path.display(), error.kind()))
     })?;
+    let text = String::from_utf8(text)
+        .map_err(|_| ControlPlaneError::Invalid(format!("{} is not UTF-8 text", path.display())))?;
     let password = text.trim_end_matches(['\r', '\n']);
     if password.is_empty() {
         return Err(ControlPlaneError::Invalid(format!(
@@ -539,24 +952,82 @@ fn read_password(path: &Path) -> ControlPlaneResult<String> {
     Ok(password.to_owned())
 }
 
-async fn exclude(
-    env: &(dyn Fn(&str) -> Option<String> + Sync),
-    node: &str,
-) -> ControlPlaneResult<String> {
-    let node = node_id(node)?;
+/// Checks that layout 2 is set up and `node` provisioned, before
+/// excluding it.
+async fn provisioned(
+    connection: &Connection,
+    operator: &Operator,
+    node: &ClusterNodeId,
+) -> Result<(), Fail> {
+    let (set_up, members) = connection.members(operator).await?;
+    if !set_up {
+        return Err(refused(
+            "layout 2 is not in force (no admin/members): exclusion is a layout-2 operation",
+        ));
+    }
+    if !members.contains(node) {
+        return Err(refused(format!("node {node} is not provisioned")));
+    }
+    Ok(())
+}
+
+async fn exclude(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let node = node_id(parsed.positional[0])?;
+    let mode = parsed.confirmed("exclude")?;
     let connection = Connection::from_env(env)?;
-    let operator = Operator::new(connection.store()?);
-    let mut text = String::new();
-    let _ = writeln!(text, "node: {node}");
-    text.push_str(&excluded(&operator, &node).await?);
-    Ok(text)
+    let operator = connection.operator()?;
+    provisioned(&connection, &operator, &node).await?;
+    let mut lines = Lines::starting(mode);
+    lines.put("node", &node);
+    if mode == Mode::DryRun {
+        planned_exclusion(&mut lines, &operator, &node).await?;
+        return Ok(lines.rerun_with_yes());
+    }
+    excluded(&mut lines, &operator, &node).await?;
+    lines.put(
+        "next",
+        format!(
+            "node {node} writes nothing more; `cluster assign-adoption <graph> <node>` moves \
+             each of its graphs to a node started on its data"
+        ),
+    );
+    Ok(lines.0)
+}
+
+/// The lines of an exclusion's plan: what it would revoke, and the wait.
+async fn planned_exclusion(
+    lines: &mut Lines,
+    operator: &Operator,
+    node: &ClusterNodeId,
+) -> Result<(), Fail> {
+    let leases: Vec<String> = operator
+        .leases_of(node)
+        .await?
+        .iter()
+        .map(|lease| lease.get().to_string())
+        .collect();
+    lines.put("role_to_revoke", node_role(node));
+    lines.put(
+        "leases_to_revoke",
+        if leases.is_empty() {
+            "none".to_owned()
+        } else {
+            leases.join(",")
+        },
+    );
+    lines.put("wait_ms", EXCLUSION_WAIT.as_millis());
+    Ok(())
 }
 
 /// Excludes `node` (gate section 9.1): revokes its write role, then its
 /// leases, each known applied, and returns only [`EXCLUSION_WAIT`] later,
-/// when the node has stopped serving whatever its clock did. Returns the
+/// when the node has stopped serving whatever its clock did. Adds the
 /// lines that report it.
-async fn excluded(operator: &Operator, node: &ClusterNodeId) -> ControlPlaneResult<String> {
+async fn excluded(
+    lines: &mut Lines,
+    operator: &Operator,
+    node: &ClusterNodeId,
+) -> Result<(), Fail> {
     let (exclusion, attempts) = rerun("exclude", || {
         operator.exclude(node, EXCLUSION_LEASE_TTL, drift())
     })
@@ -569,16 +1040,17 @@ async fn excluded(operator: &Operator, node: &ClusterNodeId) -> ControlPlaneResu
     // Step (c): both revocations are known applied once `exclude`
     // returned; the exclusion is complete EXCLUSION_WAIT later.
     tokio::time::sleep(EXCLUSION_WAIT).await;
-    let leases = if leases.is_empty() {
-        "none".to_owned()
-    } else {
-        leases.join(",")
-    };
-    let mut text = String::new();
-    let _ = writeln!(text, "exclusion_attempts: {attempts}");
-    let _ = writeln!(text, "leases_revoked: {leases}");
-    let _ = writeln!(text, "excluded: complete");
-    Ok(text)
+    lines.put("exclusion_attempts", attempts);
+    lines.put(
+        "leases_revoked",
+        if leases.is_empty() {
+            "none".to_owned()
+        } else {
+            leases.join(",")
+        },
+    );
+    lines.put("excluded", "complete");
+    Ok(())
 }
 
 /// `assign-adoption <graph> <node>`: the operator's half of adopting a
@@ -587,38 +1059,54 @@ async fn excluded(operator: &Operator, node: &ClusterNodeId) -> ControlPlaneResu
 /// and [`EXCLUSION_WAIT`] has passed after both revocations applied
 /// before the adoption record naming the candidate is written. The
 /// candidate then adopts (the server's adoption route on that node).
-async fn assign_adoption(
-    env: &(dyn Fn(&str) -> Option<String> + Sync),
-    graph: &str,
-    candidate: &str,
-) -> ControlPlaneResult<String> {
-    let g = GraphId::new(graph)?;
-    let candidate = node_id(candidate)?;
+async fn assign_adoption(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let g = argument(GraphId::new(parsed.positional[0]))?;
+    let candidate = node_id(parsed.positional[1])?;
+    let mode = parsed.confirmed("assign-adoption")?;
     let connection = Connection::from_env(env)?;
     let operator = Operator::new(connection.probed().await?.store()?);
     let owner = operator.catalog_owner(&g).await?;
     if owner == candidate {
-        return Err(ControlPlaneError::Invalid(format!(
+        return Err(refused(format!(
             "node {candidate} owns graph {g} already: an adoption names another node"
         )));
     }
-    let mut text = String::new();
-    let _ = writeln!(text, "graph: {g}");
-    let _ = writeln!(text, "lost_owner: {owner}");
-    text.push_str(&excluded(&operator, &owner).await?);
+    provisioned(&connection, &operator, &owner).await?;
+    let (_, members) = connection.members(&operator).await?;
+    if !members.contains(&candidate) {
+        return Err(refused(format!("node {candidate} is not provisioned")));
+    }
+    let mut lines = Lines::starting(mode);
+    lines.put("graph", &g);
+    lines.put("lost_owner", &owner);
+    lines.put("candidate", &candidate);
+    if mode == Mode::DryRun {
+        planned_exclusion(&mut lines, &operator, &owner).await?;
+        lines.put("record_epoch", operator.adoption_epoch(&g).await?.get());
+        lines.put(
+            "would",
+            format!(
+                "exclude {owner} (revoke its role, then its leases, then wait), then write the \
+                 adoption record naming {candidate}"
+            ),
+        );
+        return Ok(lines.rerun_with_yes());
+    }
+    excluded(&mut lines, &operator, &owner).await?;
     let (epoch, attempts) = rerun("assign-adoption", || {
         operator.assign_adoption(&g, &candidate)
     })
     .await?;
-    let _ = writeln!(text, "candidate: {candidate}");
-    let _ = writeln!(text, "record_epoch: {}", epoch.get());
-    let _ = writeln!(text, "record_attempts: {attempts}");
-    let _ = writeln!(
-        text,
-        "next: node {candidate} adopts the graph; {owner} stays excluded (its write role \
-         revoked) until the adoption is done"
+    lines.put("record_epoch", epoch.get());
+    lines.put("record_attempts", attempts);
+    lines.put(
+        "next",
+        format!(
+            "node {candidate} adopts the graph (POST /v1/cluster/graphs/{g}/adopt on it); \
+             {owner} stays excluded"
+        ),
     );
-    Ok(text)
+    Ok(lines.0)
 }
 
 /// How many times an idempotent command step is run before its
@@ -655,8 +1143,7 @@ where
                 undecided.push(why);
                 if undecided.len() == RERUNS {
                     return Err(ControlPlaneError::Unavailable(format!(
-                        "{step} was not decided after {RERUNS} attempts ({}); it is \
-                         idempotent: run the same command again",
+                        "{step} was not decided after {RERUNS} attempts ({})",
                         undecided.join("; ")
                     )));
                 }
@@ -668,17 +1155,26 @@ where
     }
 }
 
-/// Writes a new Ed25519 key pair (PKCS #8 v2, DER) to the new file `path`,
-/// readable by its owner only on Unix, and returns its public key and key
-/// id. Refuses an existing file.
-fn generate_key(path: &Path) -> ControlPlaneResult<String> {
+/// `generate-key <path>`: writes a new Ed25519 key pair (PKCS #8 v2, DER)
+/// to the new file `path`, readable by its owner only on Unix, and prints
+/// its public key and key id, never the private key. Never replaces a file:
+/// a key in use is retired by rotation, not overwritten.
+fn generate_key(parsed: &Parsed<'_>) -> Done {
     use ring::signature::{Ed25519KeyPair, KeyPair};
+    let path = Path::new(parsed.positional[0]);
+    if path.exists() {
+        return Err(refused(format!(
+            "{} exists: generate-key never replaces a key file; choose a new path or move \
+             the old file away yourself",
+            path.display()
+        )));
+    }
     let rng = ring::rand::SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).map_err(|_| {
         ControlPlaneError::Unavailable("the system random source failed".to_owned())
     })?;
     let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref())
-        .map_err(|_| ControlPlaneError::Invalid("the new key does not parse".to_owned()))?;
+        .map_err(|_| refused("the new key does not parse"))?;
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -687,19 +1183,26 @@ fn generate_key(path: &Path) -> ControlPlaneResult<String> {
         options.mode(0o600);
     }
     let mut file = options.open(path).map_err(|error| {
-        ControlPlaneError::Invalid(format!("cannot create {}: {error}", path.display()))
+        refused(format!(
+            "cannot create {}: {}",
+            path.display(),
+            error.kind()
+        ))
     })?;
     file.write_all(pkcs8.as_ref())
         .and_then(|()| file.sync_all())
-        .map_err(|error| {
-            ControlPlaneError::Invalid(format!("cannot write {}: {error}", path.display()))
-        })?;
+        .map_err(|error| refused(format!("cannot write {}: {}", path.display(), error.kind())))?;
     let public = pair.public_key().as_ref();
-    let mut text = String::new();
-    let _ = writeln!(text, "private_key_file: {}", path.display());
-    let _ = writeln!(text, "public_key: {}", hex_encode(public));
-    let _ = writeln!(text, "kid: {}", kid_of(public).0);
-    Ok(text)
+    let mut lines = Lines::default();
+    lines.put("private_key_file", path.display());
+    lines.put("public_key", hex_encode(public));
+    lines.put("kid", kid_of(public).0);
+    lines.put(
+        "next",
+        "give the public key to `cluster provision --public-key` and the file to the node \
+         (KNOTREL_CLUSTER_SIGNING_KEY_FILE)",
+    );
+    Ok(lines.0)
 }
 
 #[cfg(test)]
@@ -709,7 +1212,7 @@ mod tests {
     fn run(
         args: &[&str],
         env: &(dyn Fn(&str) -> Option<String> + Sync),
-    ) -> Result<String, ControlPlaneError> {
+    ) -> Result<String, OperatorCommandError> {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         let mut out = Vec::new();
         tokio::runtime::Builder::new_current_thread()
@@ -720,90 +1223,363 @@ mod tests {
         Ok(String::from_utf8(out).unwrap())
     }
 
-    fn message(result: Result<String, ControlPlaneError>) -> String {
+    fn failure(result: Result<String, OperatorCommandError>, kind: OperatorErrorKind) -> String {
         match result {
-            Err(ControlPlaneError::Invalid(message)) => message,
-            other => panic!("expected a refusal, got {other:?}"),
+            Err(error) if error.kind() == kind => error.to_string(),
+            other => panic!("expected {kind:?}, got {other:?}"),
         }
     }
 
-    #[test]
-    fn help_and_usage_errors() {
-        let none = |_: &str| None;
-        assert!(
-            run(&["help"], &none)
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "knotrel-cli-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .contains("upgrade-layout run")
-        );
-        assert!(run(&[], &none).unwrap().contains("generate-key"));
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn help_and_command_line_errors() {
+        let none = |_: &str| None;
+        let help = run(&["help"], &none).unwrap();
+        assert!(help.contains("upgrade-layout run"));
+        assert!(help.contains("Experimental in 1.8.0"));
+        assert!(help.contains("exit status: 0 done, 1 refused, 2 wrong command line"));
+        assert_eq!(run(&[], &none).unwrap(), help);
+        let key = "ab".repeat(32);
+        let node = format!("n1={key}");
         for (args, expected) in [
-            (&["frobnicate"][..], "unknown command"),
+            (&["frobnicate"][..], "unknown command: frobnicate"),
+            (&["--yes"], "a command comes before any option"),
+            (&["upgrade-layout"], "needs a step"),
             (&["upgrade-layout", "jump"], "unknown upgrade-layout step"),
             (&["upgrade-layout", "run", "--node"], "--node needs a value"),
-            (&["upgrade-layout", "run", "stray"], "unexpected argument"),
             (
-                &["upgrade-layout", "abort", "--force", "yes"],
-                "unknown option",
+                &["upgrade-layout", "run", "stray"],
+                "expected 0 argument(s)",
             ),
             (
-                &["upgrade-layout", "prepare"],
+                &["upgrade-layout", "abort", "--force"],
+                "unknown option (word 1 after the command); the options here are: --yes, \
+                 --dry-run",
+            ),
+            (
+                &["upgrade-layout", "prepare", "--yes"],
                 "--node <id>=<public key hex> is required",
             ),
             (
                 &["upgrade-layout", "prepare", "--node", "n1"],
-                "expected <id>=<public key hex>",
+                "--node takes <id>=<public key hex>",
+            ),
+            (
+                &["upgrade-layout", "prepare", "--node", "n1=abcd", "--yes"],
+                "32 bytes",
+            ),
+            (
+                &["upgrade-layout", "run", "--node", &node, "--yes"],
+                "--backup-digest is required",
+            ),
+            (
+                &[
+                    "upgrade-layout",
+                    "finalize",
+                    "--backup-digest",
+                    "ABC",
+                    "--yes",
+                ],
+                "not a digest",
             ),
             (&["provision", "n1"], "--password-file is required"),
-            (&["assign-adoption", "g"], "unknown command"),
+            (&["provision"], "expected 1 argument(s)"),
+            (&["assign-adoption", "g"], "expected 2 argument(s)"),
+            (&["exclude", "n1", "n2", "--yes"], "expected 1 argument(s)"),
+            (&["generate-key"], "expected 1 argument(s)"),
+            (&["help", "me"], "expected 0 argument(s)"),
         ] {
-            let text = message(run(args, &none));
-            assert!(text.contains(expected), "{args:?}: {text}");
-            assert!(text.ends_with(USAGE), "{args:?}");
+            let text = failure(run(args, &none), OperatorErrorKind::Usage);
+            let expected = expected.replace("not a digest", "takes a digest");
+            assert!(text.contains(&expected), "{args:?}: {text}");
+            assert!(text.ends_with(SEE_HELP), "{args:?}");
         }
     }
 
     #[test]
-    fn arguments_are_checked_before_any_connection() {
+    fn a_change_needs_yes_or_a_dry_run_before_anything_is_read() {
         let none = |_: &str| None;
         let key = "ab".repeat(32);
-        let short = message(run(
-            &["upgrade-layout", "prepare", "--node", "n1=abcd"],
-            &none,
-        ));
-        assert!(short.contains("32 bytes"), "{short}");
-        let run_args = ["upgrade-layout", "run", "--node", &format!("n1={key}")];
-        assert!(message(run(&run_args, &none)).contains("--backup-digest is required"));
-        let bad = message(run(
-            &["upgrade-layout", "finalize", "--backup-digest", "ABC"],
-            &none,
-        ));
-        assert!(bad.contains("not a digest"), "{bad}");
-        // Then the environment: nothing connects without it.
-        let missing = message(run(&["upgrade-layout", "status"], &none));
-        assert!(
-            missing.contains("KNOTREL_CLUSTER_ETCD_ENDPOINTS is not set"),
-            "{missing}"
+        let node = format!("n1={key}");
+        let digest = "0".repeat(64);
+        for args in [
+            &["exclude", "n1"][..],
+            &["assign-adoption", "g1", "n3"],
+            &["upgrade-layout", "prepare", "--node", &node],
+            &[
+                "upgrade-layout",
+                "run",
+                "--node",
+                &node,
+                "--backup-digest",
+                &digest,
+            ],
+            &["upgrade-layout", "abort"],
+            &["upgrade-layout", "finalize", "--backup-digest", &digest],
+            &["upgrade-layout", "rollback"],
+        ] {
+            let text = failure(run(args, &none), OperatorErrorKind::Usage);
+            assert!(
+                text.contains("pass --yes to go ahead, or --dry-run"),
+                "{args:?}: {text}"
+            );
+            let mut both = args.to_vec();
+            both.extend(["--yes", "--dry-run"]);
+            let text = failure(run(&both, &none), OperatorErrorKind::Usage);
+            assert!(text.contains("not both"), "{args:?}: {text}");
+            // With the confirmation, the environment comes next: nothing
+            // connects without it.
+            let mut yes = args.to_vec();
+            yes.push("--yes");
+            let text = failure(run(&yes, &none), OperatorErrorKind::Refused);
+            assert!(
+                text.contains("KNOTREL_OPERATOR_ETCD_CERT_FILE is not set"),
+                "{text}"
+            );
+        }
+        // Read-only and additive commands take no --yes.
+        for args in [
+            &["upgrade-layout", "status", "--yes"][..],
+            &["init", "--yes"],
+            &["provision", "n1", "--password-file", "p", "--yes"],
+            &["generate-key", "k", "--dry-run"],
+        ] {
+            let text = failure(run(args, &none), OperatorErrorKind::Usage);
+            assert!(text.contains("unknown option"), "{args:?}: {text}");
+        }
+    }
+
+    /// The environment of a node, with the operator's settings added by
+    /// `operator`.
+    fn settings(operator: &[(&str, &str)]) -> BTreeMap<String, String> {
+        let mut all: BTreeMap<String, String> = [
+            ("KNOTREL_CLUSTER_ETCD_ENDPOINTS", "https://127.0.0.1:1"),
+            ("KNOTREL_CLUSTER_ETCD_CA_FILE", "/etc/knotrel/ca.pem"),
+            ("KNOTREL_CLUSTER_ETCD_CERT_FILE", "/etc/knotrel/node.pem"),
+            ("KNOTREL_CLUSTER_ETCD_KEY_FILE", "/etc/knotrel/node-key.pem"),
+            (
+                "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                "/etc/knotrel/node-password",
+            ),
+            ("KNOTREL_CLUSTER_NODE_ID", "n1"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+        for (name, value) in operator {
+            all.insert((*name).to_owned(), (*value).to_owned());
+        }
+        all
+    }
+
+    #[test]
+    fn the_operator_never_uses_a_nodes_credentials() {
+        let operator = [
+            (
+                "KNOTREL_OPERATOR_ETCD_CERT_FILE",
+                "/etc/knotrel/operator.pem",
+            ),
+            (
+                "KNOTREL_OPERATOR_ETCD_KEY_FILE",
+                "/etc/knotrel/operator-key.pem",
+            ),
+            (
+                "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE",
+                "/etc/knotrel/root-password",
+            ),
+        ];
+        let status = ["upgrade-layout", "status"];
+        // A node's environment alone: refused, naming the node's variable.
+        let node = settings(&[]);
+        let text = failure(
+            run(&status, &|name: &str| node.get(name).cloned()),
+            OperatorErrorKind::Refused,
         );
-        let partial =
-            |name: &str| (name != "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE").then(|| "x".to_owned());
-        let missing = message(run(&["upgrade-layout", "status"], &partial));
         assert!(
-            missing.contains("KNOTREL_OPERATOR_ETCD_PASSWORD_FILE"),
-            "{missing}"
+            text.contains("KNOTREL_OPERATOR_ETCD_CERT_FILE is not set: the operator commands never use a node's credentials (KNOTREL_CLUSTER_ETCD_CERT_FILE)"),
+            "{text}"
         );
-        let ops = |name: &str| {
-            Some(
-                if name == "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS" {
-                    "0"
-                } else {
-                    "x"
-                }
-                .to_owned(),
-            )
-        };
-        assert!(
-            message(run(&["upgrade-layout", "status"], &ops)).contains("integer of at least 8")
+        // Each operator credential missing in turn, or naming the node's file.
+        for (at, (name, _)) in operator.iter().enumerate() {
+            let mut partial: Vec<(&str, &str)> = operator.to_vec();
+            partial.remove(at);
+            let env = settings(&partial);
+            let text = failure(
+                run(&status, &|n: &str| env.get(n).cloned()),
+                OperatorErrorKind::Refused,
+            );
+            assert!(text.contains(&format!("{name} is not set")), "{text}");
+            assert!(text.contains("never use a node's credentials"), "{text}");
+            let node_file = node[&name.replace("OPERATOR", "CLUSTER")].clone();
+            let mut shared: Vec<(&str, &str)> = operator.to_vec();
+            shared[at].1 = &node_file;
+            let env = settings(&shared);
+            let text = failure(
+                run(&status, &|n: &str| env.get(n).cloned()),
+                OperatorErrorKind::Refused,
+            );
+            assert!(
+                text.contains(&format!("{name} names the same file as")),
+                "{text}"
+            );
+        }
+        // The node's etcd user as the operator's.
+        let mut as_node = operator.to_vec();
+        as_node.push(("KNOTREL_OPERATOR_ETCD_USER", "n1"));
+        let env = settings(&as_node);
+        let text = failure(
+            run(&status, &|n: &str| env.get(n).cloned()),
+            OperatorErrorKind::Refused,
         );
+        assert!(text.contains("is node n1's etcd user"), "{text}");
+        // The operator's own settings pass these checks (and then fail on
+        // the missing certificate files, not on a node's settings).
+        let env = settings(&operator);
+        let text = failure(
+            run(&status, &|n: &str| env.get(n).cloned()),
+            OperatorErrorKind::Refused,
+        );
+        assert!(!text.contains("KNOTREL_OPERATOR"), "{text}");
+        assert!(!text.contains("node"), "{text}");
+        let ops = settings(&[
+            operator[0],
+            operator[1],
+            operator[2],
+            ("KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS", "0"),
+        ]);
+        let text = failure(
+            run(&status, &|n: &str| ops.get(n).cloned()),
+            OperatorErrorKind::Refused,
+        );
+        assert!(text.contains("integer of at least 8"), "{text}");
+    }
+
+    #[test]
+    fn no_secret_reaches_the_output_or_an_error() {
+        const SENTINEL: &str = "SENTINEL-c0ffee-secret";
+        let dir = scratch("secret");
+        let password = dir.join("password");
+        std::fs::write(&password, format!("{SENTINEL}\n")).unwrap();
+        let not_utf8 = dir.join("binary");
+        std::fs::write(&not_utf8, [0xff, 0xfe, b'S', b'E']).unwrap();
+        let sentinel_hex = hex_encode(SENTINEL.as_bytes());
+        let password_text = password.to_str().unwrap();
+        let env = settings(&[
+            ("KNOTREL_OPERATOR_ETCD_CERT_FILE", password_text),
+            ("KNOTREL_OPERATOR_ETCD_KEY_FILE", password_text),
+            ("KNOTREL_OPERATOR_ETCD_PASSWORD_FILE", password_text),
+        ]);
+        let lookup = |name: &str| env.get(name).cloned();
+        for args in [
+            &["provision", "n2", "--password-file", password_text][..],
+            &[
+                "provision",
+                "n2",
+                "--password-file",
+                password_text,
+                "--dry-run",
+            ],
+            &[
+                "provision",
+                "n2",
+                "--password-file",
+                not_utf8.to_str().unwrap(),
+            ],
+            &[
+                "provision",
+                "n2",
+                "--password-file",
+                password_text,
+                "--public-key",
+                &sentinel_hex,
+            ],
+            &[
+                "provision",
+                "n2",
+                SENTINEL,
+                "--password-file",
+                password_text,
+            ],
+            &["provision", "n2", "--password", SENTINEL],
+            &["exclude", SENTINEL, "--yes"],
+            &["upgrade-layout", "status"],
+            &[
+                "upgrade-layout",
+                "run",
+                "--node",
+                &format!("n1={sentinel_hex}"),
+                "--yes",
+            ],
+            &[
+                "upgrade-layout",
+                "finalize",
+                "--backup-digest",
+                SENTINEL,
+                "--yes",
+            ],
+            &["generate-key", password_text],
+        ] {
+            let outcome = run(args, &lookup);
+            let shown = match &outcome {
+                Ok(text) => text.clone(),
+                Err(error) => format!("{error} {error:?}"),
+            };
+            assert!(!shown.contains(SENTINEL), "{args:?}: {shown}");
+            assert!(!shown.contains(&sentinel_hex), "{args:?}: {shown}");
+            assert!(outcome.is_err(), "{args:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&password).unwrap(),
+            format!("{SENTINEL}\n"),
+            "generate-key kept the existing file"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failures_map_to_their_exit_status() {
+        let cases = [
+            (Fail::Usage("bad".to_owned()), OperatorErrorKind::Usage, 2),
+            (
+                Fail::Plane(ControlPlaneError::Invalid("no".to_owned())),
+                OperatorErrorKind::Refused,
+                1,
+            ),
+            (
+                Fail::Plane(ControlPlaneError::Unavailable("down".to_owned())),
+                OperatorErrorKind::Undecided,
+                3,
+            ),
+            (
+                Fail::Plane(ControlPlaneError::OutcomeUnknown("lost".to_owned())),
+                OperatorErrorKind::Undecided,
+                3,
+            ),
+        ];
+        for (fail, kind, code) in cases {
+            let error = OperatorCommandError::from(fail);
+            assert_eq!(error.kind(), kind);
+            assert_eq!(error.exit_code(), code);
+            if kind == OperatorErrorKind::Undecided {
+                assert!(
+                    error
+                        .to_string()
+                        .ends_with("the command is idempotent, run it again")
+                );
+            }
+        }
     }
 
     #[test]
@@ -835,7 +1611,7 @@ mod tests {
         }));
         assert!(
             matches!(&undecided, Err(ControlPlaneError::Unavailable(m))
-                if m.contains("after 5 attempts") && m.contains("run the same command again")),
+                if m.contains("after 5 attempts")),
             "{undecided:?}"
         );
         // A refusal is final at once.
@@ -861,15 +1637,7 @@ mod tests {
 
     #[test]
     fn a_generated_key_signs_and_an_existing_file_is_kept() {
-        let dir = std::env::temp_dir().join(format!(
-            "knotrel-generate-key-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("generate-key");
         let path = dir.join("n1.pk8");
         let none = |_: &str| None;
         let text = run(&["generate-key", path.to_str().unwrap()], &none).unwrap();
@@ -885,25 +1653,34 @@ mod tests {
         .unwrap();
         assert_eq!(hex_encode(&signer.public_key().unwrap()), public);
         assert!(text.contains(&format!("kid: {}", kid_of(&hex_decode(public).unwrap()).0)));
+        // Nothing of the private key is printed: in PKCS #8 v2 (RFC 8410
+        // section 7) the 32-byte seed follows a 16-byte header; the public
+        // key ends the file.
+        assert!(!text.contains(&hex_encode(&pkcs8[16..48])));
+        assert!(!text.contains(&hex_encode(&pkcs8)));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let again = message(run(&["generate-key", path.to_str().unwrap()], &none));
-        assert!(again.contains("cannot create"), "{again}");
+        let again = failure(
+            run(&["generate-key", path.to_str().unwrap()], &none),
+            OperatorErrorKind::Refused,
+        );
+        assert!(again.contains("never replaces a key file"), "{again}");
         assert_eq!(std::fs::read(&path).unwrap(), pkcs8);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_password_file_loses_only_its_final_line_break() {
-        let path = std::env::temp_dir().join(format!("knotrel-password-{}", std::process::id()));
+        let dir = scratch("password");
+        let path = dir.join("password");
         std::fs::write(&path, "s3cret\n").unwrap();
         assert_eq!(read_password(&path).unwrap(), "s3cret");
         std::fs::write(&path, "\n").unwrap();
         assert!(read_password(&path).is_err());
-        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

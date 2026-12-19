@@ -255,6 +255,21 @@ pub(crate) enum Fresh {
     Layout2(u64),
 }
 
+/// A step of the upgrade that [`Upgrade::plan`] checks without running it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PlanStep<'a> {
+    /// [`Upgrade::prepare`] with these nodes.
+    Prepare(&'a [NodeKey]),
+    /// [`Upgrade::upgrade`] with these nodes and backup digest.
+    Run(&'a [NodeKey], &'a str),
+    /// [`Upgrade::abort`].
+    Abort,
+    /// [`Upgrade::finalize`] with this backup digest.
+    Finalize(&'a str),
+    /// [`Upgrade::rollback`].
+    Rollback,
+}
+
 /// Where the cluster stands, as [`Upgrade::status`] reads it.
 #[derive(Clone, Debug)]
 pub(crate) struct Status {
@@ -1525,6 +1540,212 @@ impl Upgrade {
         }
     }
 
+    /// What `step` would do, as `(name, value)` lines, after the checks the
+    /// step itself makes first; refused as the step would be. Writes
+    /// nothing (the `--dry-run` of the operator commands).
+    pub(crate) async fn plan(
+        &self,
+        step: PlanStep<'_>,
+    ) -> ControlPlaneResult<Vec<(&'static str, String)>> {
+        let read = self.read().await?;
+        let version = read.version()?;
+        let state = read.state.as_ref().map(|(state, _)| state);
+        let stage = state.map(|state| state.stage);
+        let in_progress = |stage: Stage| {
+            ControlPlaneError::Invalid(format!(
+                "an operation in stage {} is in progress",
+                stage.name()
+            ))
+        };
+        let mut lines = vec![("layout", version.to_string())];
+        if let Some(stage) = stage {
+            lines.push(("operation", stage.name().to_owned()));
+        }
+        let digest_matches = |backup: &str| {
+            if read.layout1_digest == backup {
+                Ok(())
+            } else {
+                Err(ControlPlaneError::Invalid(format!(
+                    "the backup digest {backup} does not match the live layout-1 digest {}: \
+                     take and verify a new backup",
+                    read.layout1_digest
+                )))
+            }
+        };
+        match step {
+            PlanStep::Prepare(nodes) | PlanStep::Run(nodes, _) => {
+                if version == 2 {
+                    return match (step, stage) {
+                        (PlanStep::Run(..), Some(Stage::Switched)) => {
+                            lines.push((
+                                "would",
+                                "wait TTL x (1 + rho), then grant the per-node roles".to_owned(),
+                            ));
+                            Ok(lines)
+                        }
+                        (PlanStep::Run(..), None | Some(Stage::Live)) => {
+                            lines.push((
+                                "would",
+                                "nothing: the cluster is already upgraded".to_owned(),
+                            ));
+                            Ok(lines)
+                        }
+                        (PlanStep::Prepare(_), _) => Err(ControlPlaneError::Invalid(
+                            "the cluster is already on layout 2".to_owned(),
+                        )),
+                        (PlanStep::Run(..), Some(stage)) => Err(in_progress(stage)),
+                        _ => unreachable!("only prepare and run reach here"),
+                    };
+                }
+                let set = self.check_nodes(nodes)?;
+                let listed: Vec<ClusterNodeId> = set.iter().cloned().collect();
+                self.check_auth(&set).await?;
+                match state {
+                    None if !read.l2.is_empty() => {
+                        let keys: Vec<String> = read.l2.keys().cloned().collect();
+                        return Err(refusal(
+                            "mixed layout: layout-2 keys exist without admin/layout and \
+                             without an upgrade in progress",
+                            &keys,
+                        ));
+                    }
+                    None => {}
+                    Some(state) if state.stage == Stage::Frozen => {
+                        if state.nodes != listed {
+                            return Err(ControlPlaneError::Invalid(format!(
+                                "an upgrade is in progress for the nodes {:?}, not {listed:?}",
+                                state.nodes
+                            )));
+                        }
+                    }
+                    Some(state) => return Err(in_progress(state.stage)),
+                }
+                if !read.leased.is_empty() {
+                    return Err(refusal(
+                        "nodes are running: stop every node first (keys held by a lease)",
+                        &read.leased,
+                    ));
+                }
+                let manifest = read.layout1_manifest(&set)?;
+                let target = layout2_target(&manifest, nodes);
+                let missing = target
+                    .iter()
+                    .filter(|(name, value)| {
+                        read.l2.get(*name).map(|(found, _)| found) != Some(*value)
+                    })
+                    .count();
+                lines.push(("graphs", manifest.graphs.len().to_string()));
+                lines.push(("manifest_digest", manifest.digest()));
+                lines.push(("backup_digest", read.layout1_digest.clone()));
+                lines.push((
+                    "layout2_keys_to_write",
+                    format!("{missing} of {}", target.len()),
+                ));
+                match step {
+                    PlanStep::Prepare(_) => lines.push((
+                        "would",
+                        "record the upgrade and revoke the layout-1 write roles of the listed nodes"
+                            .to_owned(),
+                    )),
+                    PlanStep::Run(_, backup) => {
+                        digest_matches(backup)?;
+                        lines.push((
+                            "would",
+                            "freeze layout 1 if not yet, write the layout-2 keys, verify them, \
+                             write admin/layout, wait TTL x (1 + rho), grant the per-node roles"
+                                .to_owned(),
+                        ));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            PlanStep::Abort => {
+                if version != 1 {
+                    return Err(ControlPlaneError::Invalid(
+                        "layout 2 is in force: roll it back instead".to_owned(),
+                    ));
+                }
+                match stage {
+                    None => {
+                        return Err(ControlPlaneError::Invalid(
+                            "no upgrade is in progress".to_owned(),
+                        ));
+                    }
+                    Some(Stage::Frozen | Stage::Aborting) => {}
+                    Some(stage) => return Err(in_progress(stage)),
+                }
+                lines.push(("layout2_keys_to_delete", read.l2.len().to_string()));
+                lines.push((
+                    "would",
+                    "delete the layout-2 keys, give the listed nodes their layout-1 write roles \
+                     back and delete the upgrade record"
+                        .to_owned(),
+                ));
+            }
+            PlanStep::Finalize(backup) => {
+                if version != 2 {
+                    return Err(ControlPlaneError::Invalid(
+                        "the cluster is not on layout 2".to_owned(),
+                    ));
+                }
+                match stage {
+                    None => {
+                        return Err(ControlPlaneError::Invalid(
+                            "no upgrade to finalize".to_owned(),
+                        ));
+                    }
+                    Some(Stage::Live) => digest_matches(backup)?,
+                    Some(Stage::Finalizing) => {}
+                    Some(stage) => return Err(in_progress(stage)),
+                }
+                lines.push((
+                    "layout1_keys_to_delete",
+                    (read.l1_data.len() + read.in_flight.len()).to_string(),
+                ));
+                lines.push((
+                    "would",
+                    format!("delete the layout-1 keys and the {WRITE_ROLE} role, then the upgrade record"),
+                ));
+            }
+            PlanStep::Rollback => {
+                match (version, stage) {
+                    (_, None) => {
+                        return Err(ControlPlaneError::Invalid(
+                            "no upgrade to roll back (never upgraded, or finalized)".to_owned(),
+                        ));
+                    }
+                    (_, Some(Stage::RollingBack)) | (2, Some(Stage::Live | Stage::Switched)) => {}
+                    (_, Some(stage)) => {
+                        return Err(ControlPlaneError::Invalid(format!(
+                            "cannot roll back in stage {} on layout {version}",
+                            stage.name()
+                        )));
+                    }
+                }
+                if !read.leased.is_empty() {
+                    return Err(refusal(
+                        "nodes are running: stop every node first (keys held by a lease)",
+                        &read.leased,
+                    ));
+                }
+                if version == 2 {
+                    let (logical, dropped) = self.rollback_source().await?;
+                    let dropped: Vec<&str> = dropped.iter().map(GraphId::as_str).collect();
+                    lines.push(("graphs", logical.graphs.len().to_string()));
+                    lines.push(("would_drop", dropped.join(",")));
+                }
+                lines.push((
+                    "would",
+                    "revoke the per-node roles, write layout 1 back from layout 2, verify it, \
+                     delete admin/layout and the layout-2 keys, wait TTL x (1 + rho), restore \
+                     the layout-1 roles"
+                        .to_owned(),
+                ));
+            }
+        }
+        Ok(lines)
+    }
+
     /// Reads where the cluster stands; writes nothing.
     pub(crate) async fn status(&self) -> ControlPlaneResult<Status> {
         let read = self.read().await?;
@@ -2220,10 +2441,10 @@ impl Upgrade {
 
     /// The rollback's rewrite: layout 1 from layout 2's logical view,
     /// verified, then `admin/layout` deleted.
-    async fn rewrite_layout1(
-        &self,
-        nodes: &BTreeSet<ClusterNodeId>,
-    ) -> ControlPlaneResult<RolledBack> {
+    /// The layout-2 logical view a rollback writes back to layout 1, and
+    /// the graphs it drops; refused while operations are in flight or a
+    /// graph is contested. Writes nothing.
+    async fn rollback_source(&self) -> ControlPlaneResult<(Logical, Vec<GraphId>)> {
         let (logical, contested, dropped) = self
             .retrying(|| async {
                 self.store
@@ -2274,6 +2495,14 @@ impl Upgrade {
                 &problems,
             ));
         }
+        Ok((logical, dropped))
+    }
+
+    async fn rewrite_layout1(
+        &self,
+        nodes: &BTreeSet<ClusterNodeId>,
+    ) -> ControlPlaneResult<RolledBack> {
+        let (logical, dropped) = self.rollback_source().await?;
         let manifest = Manifest::of_logical(&logical);
         let layout = self.store.etcd.layout.clone();
         let target = layout1_target(&manifest, &layout);

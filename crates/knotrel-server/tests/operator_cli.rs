@@ -2,12 +2,18 @@
 //! other invocation, with no arguments in particular, starts the server
 //! from the environment exactly as before (#409 W4).
 //!
+//! A `cluster` command starts nothing of the server: no listener, no log,
+//! whatever the server's settings say. Its exit status says how it ended:
+//! 0 done, 1 refused, 2 wrong command line, 3 not decided.
+//!
 //! The commands that reach etcd are tested on a real three-member etcd in
-//! `knotrel-cluster` (`etcd::layout2::tests::upgrade`).
+//! `knotrel-cluster` (`etcd::layout2::tests::upgrade`) and in the server's
+//! `cluster::layout2_etcd_tests`.
 
 use std::{
     io::{Read, Write},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread::sleep,
     time::{Duration, Instant},
@@ -127,25 +133,137 @@ fn cluster_help_prints_the_commands_and_serves_nothing() {
 }
 
 #[test]
-fn cluster_commands_fail_with_the_reason_and_status_1() {
-    for (args, reason) in [
-        (&["cluster", "frobnicate"][..], "unknown command"),
+fn cluster_commands_fail_with_the_reason_and_their_status() {
+    for (args, reason, status) in [
+        (&["cluster", "frobnicate"][..], "unknown command", 2),
         (
-            &["cluster", "upgrade-layout", "status"],
-            "KNOTREL_CLUSTER_ETCD_ENDPOINTS is not set",
+            &["cluster", "exclude", "n1"],
+            "pass --yes to go ahead, or --dry-run",
+            2,
         ),
         (
-            &["cluster", "upgrade-layout", "run", "--node", "n1=00"],
+            &[
+                "cluster",
+                "upgrade-layout",
+                "run",
+                "--node",
+                "n1=00",
+                "--yes",
+            ],
             "32 bytes",
+            2,
+        ),
+        (
+            &["cluster", "upgrade-layout", "status"],
+            "KNOTREL_OPERATOR_ETCD_CERT_FILE is not set",
+            1,
         ),
     ] {
         let output = operator(args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
         let text = String::from_utf8(output.stderr).unwrap();
         assert!(text.starts_with("knotrel-server cluster: "), "{text}");
         assert!(text.contains(reason), "{args:?}: {text}");
         assert!(output.stdout.is_empty(), "{args:?}");
     }
+}
+
+/// A loopback address nothing listens on (bound, then released).
+fn free_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+fn fixture(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/internal-tls")
+        .join(name)
+        .display()
+        .to_string()
+}
+
+#[test]
+fn a_cluster_command_ignores_the_servers_listen_settings() {
+    // The server's address is taken: a server would fail to bind and say
+    // so. The command neither binds nor logs.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = taken.local_addr().unwrap().to_string();
+    let dir = std::env::temp_dir().join(format!("knotrel-operator-listen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("key.pk8");
+    let _ = std::fs::remove_file(&path);
+    for args in [
+        &["cluster", "help"][..],
+        &["cluster", "generate-key", path.to_str().unwrap()],
+    ] {
+        let output = command(args)
+            .env("KNOTREL_ADDR", &address)
+            .env("KNOTREL_CLUSTER_INTERNAL_LISTEN", &address)
+            .env("KNOTREL_METRICS", "on")
+            .env("RUST_LOG", "trace")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    drop(taken);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_running_cluster_command_listens_on_no_port() {
+    // etcd answers nothing (a socket that never accepts), so the command
+    // stays running long enough to look: neither the server's address nor
+    // its internal one accepts a connection meanwhile.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!("https://{}", silent.local_addr().unwrap());
+    let (public, internal) = (free_address(), free_address());
+    let dir = std::env::temp_dir().join(format!("knotrel-operator-silent-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let password = dir.join("root-password");
+    std::fs::write(&password, "not-used\n").unwrap();
+    let started = Instant::now();
+    let mut child = command(&["cluster", "upgrade-layout", "status"])
+        .env("KNOTREL_ADDR", &public)
+        .env("KNOTREL_CLUSTER_INTERNAL_LISTEN", &internal)
+        .env("KNOTREL_CLUSTER_ETCD_ENDPOINTS", &endpoint)
+        .env("KNOTREL_CLUSTER_ETCD_CA_FILE", fixture("ca.pem"))
+        .env("KNOTREL_OPERATOR_ETCD_CERT_FILE", fixture("n1.pem"))
+        .env("KNOTREL_OPERATOR_ETCD_KEY_FILE", fixture("n1-key.pem"))
+        .env("KNOTREL_OPERATOR_ETCD_PASSWORD_FILE", &password)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut looked = 0;
+    let deadline = started + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        for address in [&public, &internal] {
+            assert!(
+                TcpStream::connect_timeout(&address.parse().unwrap(), Duration::from_millis(200))
+                    .is_err(),
+                "something listens on {address} while the command runs"
+            );
+        }
+        looked += 1;
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            panic!("the command did not end");
+        }
+        sleep(Duration::from_millis(100));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        looked >= 3,
+        "the command ended too soon to look: {output:?}"
+    );
+    // etcd never answered: not decided, run it again.
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let text = String::from_utf8(output.stderr).unwrap();
+    assert!(text.contains("run it again"), "{text}");
+    assert!(!text.contains("not-used"), "{text}");
+    drop(silent);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -164,7 +282,9 @@ fn cluster_generate_key_writes_a_new_key_file() {
     assert_eq!(public.len(), 64, "{text}");
     assert!(!std::fs::read(&path).unwrap().is_empty());
     // A second run keeps the existing key.
+    let key = std::fs::read(&path).unwrap();
     let again = operator(&["cluster", "generate-key", path.to_str().unwrap()]);
     assert_eq!(again.status.code(), Some(1));
+    assert_eq!(std::fs::read(&path).unwrap(), key);
     std::fs::remove_dir_all(&dir).unwrap();
 }

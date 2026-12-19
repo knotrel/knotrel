@@ -6,15 +6,24 @@ use tracing_subscriber::EnvFilter;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     // `knotrel-server cluster ...` runs an operator command of control-plane
-    // layout 2 (#409) and exits; any other invocation starts the server,
-    // configured by the environment only, exactly as before.
+    // layout 2 (#409) and exits before anything of the server exists: no
+    // configuration is read, no log is set up, no listener is bound and no
+    // multi-threaded runtime is started. Any other invocation starts the
+    // server, configured by the environment only, exactly as before.
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("cluster") {
-        operator_command(&args[1..]).await;
+        operator_command(&args[1..]);
     }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve())
+}
+
+/// The server: what `knotrel-server` does without the `cluster` command.
+async fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let json_format = std::env::var("LOG_FORMAT")
         .map(|v| v.eq_ignore_ascii_case("json"))
@@ -81,23 +90,32 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 }
 
-/// Runs `knotrel-server cluster <args>` and exits: status 0 when it
-/// succeeded, [`EXIT_OPERATOR_FAILED`] with the reason on standard error
-/// otherwise.
-async fn operator_command(args: &[String]) -> ! {
+/// Runs `knotrel-server cluster <args>` on a single-threaded runtime and
+/// exits: status 0 when it succeeded, otherwise the reason on standard
+/// error and the command's own status (1 refused, 2 wrong command line, 3
+/// not decided: run it again).
+fn operator_command(args: &[String]) -> ! {
     let env = |name: &str| std::env::var(name).ok();
     let mut out = std::io::stdout();
-    match knotrel_cluster::run_operator_command(args, &env, &mut out).await {
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("knotrel-server cluster: cannot start: {error}");
+            std::process::exit(1);
+        }
+    };
+    match runtime.block_on(knotrel_cluster::run_operator_command(args, &env, &mut out)) {
         Ok(()) => std::process::exit(0),
         Err(error) => {
             eprintln!("knotrel-server cluster: {error}");
-            std::process::exit(EXIT_OPERATOR_FAILED);
+            std::process::exit(i32::from(error.exit_code()));
         }
     }
 }
 
-/// Exit status when an operator command fails.
-const EXIT_OPERATOR_FAILED: i32 = 1;
 /// Exit status when the drain deadline passes with connections still open.
 const EXIT_DEADLINE_EXCEEDED: i32 = 2;
 /// Exit status when a second signal forces an immediate stop (128 + SIGINT).
