@@ -4837,6 +4837,88 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn layout_two_settings_are_read_from_the_environment_and_checked() {
+        let (config, dir) = load_cluster("layout2-default", &cluster_variables());
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(
+            cluster.etcd_max_txn_ops(),
+            knotrel_cluster::DEFAULT_MAX_TXN_OPS
+        );
+        assert_eq!(cluster.signing_key_file(), None);
+        assert!(cluster.control_plane_link().unwrap().layout.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let pkcs8 = knotrel_cluster::NodeSigningKey::generate_pkcs8().unwrap();
+        let key = data_dir_for("layout2-key").with_extension("der");
+        std::fs::write(&key, &pkcs8).unwrap();
+        let garbage = data_dir_for("layout2-garbage").with_extension("der");
+        std::fs::write(&garbage, "not a key").unwrap();
+        let mut pairs = cluster_variables();
+        pairs.push(("KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS", "1024"));
+        pairs.push(("KNOTREL_CLUSTER_SIGNING_KEY_FILE", key.to_str().unwrap()));
+        let (config, dir) = load_cluster("layout2-set", &pairs);
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(cluster.etcd_max_txn_ops(), 1024);
+        assert_eq!(cluster.signing_key_file(), Some(key.as_path()));
+        let layout = cluster
+            .control_plane_link()
+            .unwrap()
+            .layout
+            .clone()
+            .unwrap();
+        // Nothing is selected before the first request.
+        assert_eq!(layout.state().version(), 0);
+        assert_eq!(layout.state().margin(), None);
+        assert!(format!("{layout:?}").contains("max_txn_ops: 1024"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let refusals: [(&str, &str, &str); 4] = [
+            (
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+                "4",
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+            ),
+            (
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+                "many",
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+            ),
+            (
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+                "/nonexistent/knotrel-key",
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+            ),
+            (
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+                garbage.to_str().unwrap(),
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+            ),
+        ];
+        for (name, value, expected) in refusals {
+            let mut pairs = cluster_variables();
+            pairs.push((name, value));
+            let (config, dir) = load_cluster("layout2-refused", &pairs);
+            let message = config.unwrap_err().to_string();
+            assert!(message.contains(expected), "{name}={value}: {message}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // The builders check their values too.
+        let settings = ClusterSettings::new(
+            "n1",
+            "https://n1.example:8080",
+            "127.0.0.1:7000".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(settings.clone().with_etcd_max_txn_ops(7).is_err());
+        assert!(settings.clone().with_signing_key_file("").is_err());
+        let settings = settings.with_etcd_max_txn_ops(256).unwrap();
+        assert_eq!(settings.etcd_max_txn_ops(), 256);
+        for path in [key, garbage] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn internal_mutual_tls_is_read_from_the_environment_and_checked() {
         const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/internal-tls");
         let file = |name: &str| format!("{FIXTURES}/{name}.pem");

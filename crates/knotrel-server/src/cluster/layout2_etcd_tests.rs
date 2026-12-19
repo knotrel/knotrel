@@ -131,6 +131,7 @@ impl Env {
     async fn node(&self, name: &str, password: PathBuf, key: PathBuf) -> Node {
         let build = Build {
             background: true,
+            server: Some(Box::new(|config| config.with_metrics_enabled(true))),
             settings: Some(Box::new(self.settings(
                 EtcdAuthMode::Password,
                 password,
@@ -159,6 +160,25 @@ impl Env {
             .await
             .map_err(|error| error.to_string())
     }
+}
+
+/// The value of the metric sample `series` in `node`'s exposition.
+async fn metric(node: &Node, series: &str) -> Option<f64> {
+    use axum::body::{Body, to_bytes};
+    use tower::ServiceExt;
+    let request = axum::http::Request::builder()
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 1 << 22).await.unwrap();
+    String::from_utf8(bytes.to_vec())
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.rsplit_once(' ')?;
+            (name == series).then(|| value.parse().unwrap())
+        })
 }
 
 async fn reasons(node: &Node) -> Vec<String> {
@@ -259,6 +279,20 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     let n2 = env.node("n2", p2, k2).await;
     assert_eq!(n1.cluster().layout_version(), 2);
     assert!(n1.cluster().layout2());
+    // Five provisioned nodes (n1, n2, n4, n5, n6) under the limit of 41.
+    assert_eq!(
+        metric(&n1, "knotrel_cluster_control_plane_layout").await,
+        Some(2.0)
+    );
+    assert_eq!(
+        metric(&n1, "knotrel_cluster_layout2_node_limit").await,
+        Some(41.0)
+    );
+    assert_eq!(
+        metric(&n1, "knotrel_cluster_layout2_node_margin").await,
+        Some(36.0)
+    );
+    assert_eq!(metric(&n1, "knotrel_cluster_excluded").await, Some(0.0));
     let id = create(&n1, json!({"mode": "durable"})).await;
     let graph = GraphId::new(id.clone()).unwrap();
     let entry = n1
@@ -344,6 +378,7 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     );
     assert!(!n1.cluster().has_valid_lease());
     assert!(reasons(&n1).await.contains(&"excluded".to_owned()));
+    assert_eq!(metric(&n1, "knotrel_cluster_excluded").await, Some(1.0));
     let ready = send(&n1, "GET", "/ready", None, None).await;
     assert_eq!(ready.status, StatusCode::SERVICE_UNAVAILABLE);
     let data = send(

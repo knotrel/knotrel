@@ -41,8 +41,21 @@ jobs:
         if: env.SONAR_TOKEN != ''
         with:
           tool: cargo-llvm-cov
+      # The etcd tests run here as in coverage.yml, so the etcd control
+      # plane and control-plane layout 2 (#409), which only a real etcd
+      # exercises, count toward the quality gate's coverage.
+      - name: Start etcd for the etcd tests
+        if: env.SONAR_TOKEN != ''
+        run: bash scripts/start-test-etcd.sh "$RUNNER_TEMP/etcd-tls"
+      - name: Start the three-member etcd for the layout-2 tests
+        if: env.SONAR_TOKEN != ''
+        run: |
+          KNOTREL_L2_KEEP=1 bash scripts/etcd-layout2-check.sh "$RUNNER_TEMP/etcd-layout2" \
+            | sed -n 's/^export //p' >> "$GITHUB_ENV"
       - name: Generate Rust coverage
         if: env.SONAR_TOKEN != ''
+        env:
+          KNOTREL_TEST_ETCD_REQUIRED: '1'
         run: bash scripts/coverage.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: env.SONAR_TOKEN != ''

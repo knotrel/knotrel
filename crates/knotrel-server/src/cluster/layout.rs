@@ -397,3 +397,89 @@ impl ControlPlane for LayoutPlane {
         fn watch(&self, scope: WatchScope, after: Revision) -> Box<dyn Watcher>;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/internal-tls");
+
+    fn node() -> ClusterNodeId {
+        ClusterNodeId::new("n1").unwrap()
+    }
+
+    /// A plane on an etcd endpoint that refuses connections.
+    fn unreachable(mode: crate::EtcdAuthMode, key: Option<NodeSigningKey>) -> LayoutPlane {
+        let file = |name: &str| format!("{FIXTURES}/{name}.pem");
+        let mut config = EtcdConfig::new(
+            vec!["https://127.0.0.1:1".to_owned()],
+            file("ca"),
+            file("n1"),
+            file("n1-key"),
+        );
+        config.request_timeout = std::time::Duration::from_millis(500);
+        LayoutPlane::new(LayoutSettings {
+            config,
+            auth: EtcdAuth::none(),
+            mode,
+            node: node(),
+            max_txn_ops: 128,
+            key,
+            observer: Arc::new(crate::cluster::telemetry::ClusterTelemetry::new()),
+        })
+        .expect("the fixture files load")
+    }
+
+    #[test]
+    fn the_node_count_warns_once_when_it_crosses_80_percent() {
+        let state = LayoutState::default();
+        assert_eq!(state.margin(), None);
+        state.limit.store(41, Ordering::Release);
+        state.version.store(2, Ordering::Release);
+        state.members_read(&node(), 10);
+        assert_eq!(state.margin(), Some((41, 31)));
+        assert!(!state.near.load(Ordering::Acquire));
+        state.members_read(&node(), 33);
+        assert!(state.near.load(Ordering::Acquire));
+        state.members_read(&node(), 41);
+        assert_eq!(state.margin(), Some((41, 0)));
+        state.members_read(&node(), 20);
+        assert!(!state.near.load(Ordering::Acquire));
+        // More than the limit (a lowered setting) leaves no margin.
+        state.members_read(&node(), 50);
+        assert_eq!(state.margin(), Some((41, 0)));
+        state.version.store(1, Ordering::Release);
+        assert_eq!(state.margin(), None);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_selected_while_etcd_cannot_be_read() {
+        let plane = unreachable(crate::EtcdAuthMode::Password, None);
+        let called = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&called);
+        plane.on_exclusion(Box::new(move || seen.store(true, Ordering::Release)));
+        let selected = plane.select().await;
+        assert!(
+            !matches!(selected, Err(ControlPlaneError::Invalid(_)) | Ok(_)),
+            "{selected:?}"
+        );
+        assert_eq!(plane.state().version(), 0);
+        // Every delegated request needs the selection, and fails with it.
+        assert!(plane.nodes().await.is_err());
+        assert!(plane.graph(GraphId::new("g").unwrap()).await.is_err());
+        // The checks of the maintenance step run only on layout 2.
+        assert!(plane.check().await.is_none());
+        assert!(!called.load(Ordering::Acquire));
+        assert!(format!("{plane:?}").contains("version: 0"));
+    }
+
+    #[tokio::test]
+    async fn requests_needed_before_the_selection_go_to_layout_one() {
+        let plane = unreachable(crate::EtcdAuthMode::None, None);
+        // Not answered, but sent without selecting.
+        assert!(plane.current_revision().await.is_err());
+        assert!(plane.cluster_id().await.is_err());
+        let _ = plane.probe_auth().await;
+        assert_eq!(plane.state().version(), 0);
+    }
+}
