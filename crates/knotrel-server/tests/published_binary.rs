@@ -133,10 +133,7 @@ impl Binary {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(status) = binary.child.try_wait().unwrap() {
-                panic!(
-                    "the server exited before becoming ready: {status}\nserver stdout:\n{}",
-                    binary.log.text()
-                );
+                panic!("the server exited before becoming ready: {status}");
             }
             if binary.address.port() == 0
                 && let Some(bound) = binary.log.address()

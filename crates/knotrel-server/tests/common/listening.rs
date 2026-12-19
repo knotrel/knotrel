@@ -35,8 +35,7 @@ impl ServerLog {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::File::create(&path)
-            .unwrap_or_else(|error| panic!("cannot create {}: {error}", path.display()));
+        std::fs::File::create(&path).expect("create the server log file");
         Self { path }
     }
 
@@ -45,14 +44,13 @@ impl ServerLog {
         std::fs::OpenOptions::new()
             .append(true)
             .open(&self.path)
-            .unwrap_or_else(|error| panic!("cannot open {}: {error}", self.path.display()))
+            .expect("open the server log file")
             .into()
     }
 
     /// Everything the server wrote so far.
     pub fn text(&self) -> String {
-        std::fs::read_to_string(&self.path)
-            .unwrap_or_else(|error| panic!("cannot read {}: {error}", self.path.display()))
+        std::fs::read_to_string(&self.path).expect("read the server log file")
     }
 
     /// The bound address from the JSON startup line, once the server has

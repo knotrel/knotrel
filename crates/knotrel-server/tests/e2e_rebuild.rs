@@ -119,14 +119,14 @@ impl ChildServerGuard {
                     self.log.text()
                 );
             }
+            if self.address.port() == 0
+                && let Some(bound) = self.log.address()
+            {
+                self.address = bound;
+            }
             if self.address.port() == 0 {
-                match self.log.address() {
-                    Some(bound) => self.address = bound,
-                    None => {
-                        sleep(Duration::from_millis(20)).await;
-                        continue;
-                    }
-                }
+                sleep(Duration::from_millis(20)).await;
+                continue;
             }
             if let Ok(mut stream) = tokio::net::TcpStream::connect(self.address).await {
                 use tokio::io::{AsyncReadExt, AsyncWriteExt};

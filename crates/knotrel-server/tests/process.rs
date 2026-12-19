@@ -68,10 +68,7 @@ impl Server {
         let deadline = Instant::now() + STEP;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                panic!(
-                    "server exited before becoming ready: {status}\nserver stdout:\n{}",
-                    self.log.text()
-                );
+                panic!("server exited before becoming ready: {status}");
             }
             if self.address.port() == 0 {
                 match self.log.address() {
