@@ -10,7 +10,7 @@ use knotrel_client::{
     Batch, Client, Credentials, Error, GraphId, IdempotencyKey, Operation, Outcome,
     RoutingErrorKind, TransportErrorKind,
 };
-use support::{Reply, changed, fail, node, not_owned};
+use support::{Reply, changed, fail, node, not_owned, refused};
 
 const ID: &str = "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90";
 
@@ -347,10 +347,7 @@ async fn one_deadline_bounds_every_hop() {
 
 #[tokio::test]
 async fn an_unreachable_endpoint_is_skipped_for_created_graphs_only() {
-    let dead = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}", listener.local_addr().unwrap())
-    };
+    let (_held, dead) = refused();
     let b = node(|seen, _| {
         if seen.path.ends_with("/operations") {
             Reply::Json(

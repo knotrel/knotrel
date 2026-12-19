@@ -73,6 +73,16 @@ impl Node {
     }
 }
 
+/// An endpoint that refuses connections for as long as the returned socket
+/// lives: the socket holds the port, bound and not listening, so no other
+/// test can take it while the test that refuses on it runs.
+pub fn refused() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, url)
+}
+
 /// Starts a node that answers each request with `handler(request, n)`,
 /// where `n` counts the node's requests from 0.
 pub async fn node(handler: impl Fn(&Seen, usize) -> Reply + Send + Sync + 'static) -> Node {
