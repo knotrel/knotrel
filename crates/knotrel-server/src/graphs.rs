@@ -904,7 +904,10 @@ async fn placed_creation(
     use crate::cluster::placement::{Choice, Owner};
 
     let bytes = crate::residency::creation_bytes(&graphs.config, request.engine);
-    if request.kind.is_catalogued() {
+    // On control-plane layout 2 a node writes only its own keys, so it
+    // cannot write an entry naming another owner (ADR 0037 decision 2): it
+    // creates every graph on itself, and the operator balances with moves.
+    if request.kind.is_catalogued() && !cluster.layout2() {
         let scope = crate::cluster::cluster_tenant(&request.tenant);
         let mut full = Vec::new();
         for _ in 0..PLACEMENT_ATTEMPTS {
@@ -2034,8 +2037,32 @@ pub(crate) fn catalog_failure(error: &knotrel_cluster::ControlPlaneError, what: 
     }
 }
 
+/// The answer to a catalog write that control-plane layout 2 lets only
+/// the graph's designated writer make (its holder: [ADR 0037] decision 2):
+/// 421 `graph_not_owned` with the owner hint, so the client repeats the
+/// request there, or the 503 or 404 answers of [`crate::cluster::answer`].
+/// The write changed nothing.
+///
+/// [ADR 0037]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0037-per-node-write-isolation.md
+async fn not_the_writer(
+    cluster: &crate::cluster::ClusterNode,
+    tenant: &TenantId,
+    graph: &knotrel_cluster::GraphId,
+) -> Response {
+    let located = cluster.locate(graph).await;
+    crate::cluster::answer(
+        located,
+        &crate::cluster::cluster_tenant(tenant),
+        cluster.cutover(),
+    )
+    // The catalog names this node, which holds no claim now, or another
+    // node that is not registered.
+    .unwrap_or_else(crate::cluster::owner_unavailable)
+}
+
 /// `PATCH /v1/graphs/{graph_id}` in cluster mode: a transaction on the
-/// catalog entry, guarded by its revision, served by any node.
+/// catalog entry, guarded by its revision, served by any node on layout 1
+/// and by the graph's owner on layout 2 (421 elsewhere).
 async fn cluster_update(
     service: &Service,
     cluster: &crate::cluster::ClusterNode,
@@ -2067,7 +2094,10 @@ async fn cluster_update(
             Residency::Resident
         };
         let encoded = crate::cluster::encode_record(&next, residency);
-        match cluster.update_record(graph, entry.revision, encoded).await {
+        match cluster
+            .update_record(graph.clone(), entry.revision, encoded)
+            .await
+        {
             Ok(updated) => {
                 tracing::info!(
                     event = "graph_updated",
@@ -2080,6 +2110,9 @@ async fn cluster_update(
             Err(knotrel_cluster::ControlPlaneError::Conflict(
                 knotrel_cluster::Conflict::RevisionMismatch { .. },
             )) => {}
+            Err(knotrel_cluster::ControlPlaneError::Conflict(
+                knotrel_cluster::Conflict::NotOwner { .. },
+            )) => return not_the_writer(cluster, tenant, &graph).await,
             Err(error) => return catalog_failure(&error, "update"),
         }
     }
@@ -2087,7 +2120,8 @@ async fn cluster_update(
 }
 
 /// `DELETE /v1/graphs/{graph_id}` in cluster mode: the catalog entry is
-/// marked `Deleting` by any node, and the owner completes the deletion
+/// marked `Deleting` by any node (by the owner alone on layout 2, which
+/// answers 421 elsewhere), and the owner completes the deletion
 /// (ADR 0027 decision 6). On the owner the graph is deleted here (204, or
 /// 202 while it drains); elsewhere the answer is 202, unless no node holds
 /// the graph, in which case the entry is removed here (ADR 0031 decision
@@ -2119,6 +2153,9 @@ async fn cluster_delete(
             // it first is planned with the moves).
             Err(ControlPlaneError::Conflict(Conflict::MigrationOpen)) => {
                 return crate::cluster::moving(cluster.cutover());
+            }
+            Err(ControlPlaneError::Conflict(Conflict::NotOwner { .. })) => {
+                return not_the_writer(cluster, tenant, &graph).await;
             }
             Err(error) => return catalog_failure(&error, "deletion"),
         };

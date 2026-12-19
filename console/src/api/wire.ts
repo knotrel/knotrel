@@ -116,6 +116,7 @@ export const ERROR_CODES = [
   'unknown_edge',
   'unknown_node',
   'unverifiable_duplicate',
+  'wrong_node',
 ] as const satisfies readonly ErrorCode[];
 
 /** Every synchronization status value. */

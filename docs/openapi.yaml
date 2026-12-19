@@ -176,9 +176,9 @@ paths:
             The node does not serve its graphs now. `status` is the state `/ready` reports when
             `/ready` is not ready, and otherwise the first cluster reason. `reasons` lists every
             cluster reason that holds, in order: `no_lease`, `etcd_unreachable`, `claiming`,
-            `cutover_stuck`. Treat any other value as not ready: reasons may be added. A node
-            stopped because etcd authentication was turned off unexpectedly answers `unavailable`,
-            as `/ready` does.
+            `cutover_stuck`, `excluded` (new in 1.8). Treat any other value as not ready: reasons
+            may be added. A node stopped because etcd authentication was turned off unexpectedly,
+            or excluded from control-plane layout 2, answers `unavailable`, as `/ready` does.
           headers:
             Cache-Control:
               schema:
@@ -2025,6 +2025,8 @@ paths:
 
         In cluster mode (experimental, new in 1.5) any node applies the patch as a transaction on
         the cluster catalog, guarded by the record's revision, so `If-Match` works on any node.
+        On control-plane layout 2 (new in 1.8) only the graph's owner applies it; another node
+        answers 421 `graph_not_owned` with the owner hint and changes nothing.
       parameters:
         - $ref: '#/components/parameters/TenantSelection'
         - $ref: '#/components/parameters/GraphIfMatch'
@@ -2057,6 +2059,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/GraphForbidden'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '429':
           $ref: '#/components/responses/RateLimited'
         '404':
@@ -2102,6 +2106,8 @@ paths:
         catalog, after which no node serves it. On the owner the deletion then proceeds as above;
         elsewhere the answer is 202 and the owner completes it, or 204 when no node holds the
         graph and the answering node removes it. 503 `graph_moving` while the graph is moving.
+        On control-plane layout 2 (new in 1.8) only the graph's owner marks it deleted; another
+        node answers 421 `graph_not_owned` with the owner hint and deletes nothing.
       parameters:
         - $ref: '#/components/parameters/TenantSelection'
         - $ref: '#/components/parameters/GraphIfMatch'
@@ -2118,6 +2124,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/GraphForbidden'
+        '421':
+          $ref: '#/components/responses/GraphNotOwned'
         '429':
           $ref: '#/components/responses/RateLimited'
         '404':
@@ -4264,7 +4272,9 @@ paths:
         - Cluster
       description: |
         Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-        path is unknown (404 with an empty body), as in 1.4. Any node records the request.
+        path is unknown (404 with an empty body), as in 1.4. Any node records the request; on
+        control-plane layout 2 (new in 1.8) only the graph's owner does, and another node answers
+        421 `wrong_node`.
 
         Records a request to move the graph to `destination` and reserves room for it there, by
         the capacity the destination advertises. The destination then carries the move out on
@@ -4305,6 +4315,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '421':
+          $ref: '#/components/responses/WrongNode'
         '404':
           description: >-
             The cluster catalog has no such graph, or the identifier is malformed
@@ -4344,7 +4356,9 @@ paths:
         - Cluster
       description: |
         Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-        path is unknown (404 with an empty body), as in 1.4. Any node answers.
+        path is unknown (404 with an empty body), as in 1.4. Any node answers; on control-plane
+        layout 2 (new in 1.8) only the move's destination withdraws it, and another node answers
+        421 `wrong_node`.
 
         Removes the graph's move request, `pending` or `failed`, and the room it reserved. A move
         the destination has begun is not withdrawn (409): it ends on its own, moved or not.
@@ -4355,6 +4369,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '421':
+          $ref: '#/components/responses/WrongNode'
         '404':
           description: >-
             The cluster catalog has no such graph, or the identifier is malformed
@@ -4394,7 +4410,9 @@ paths:
         - Cluster
       description: |
         Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-        path is unknown (404 with an empty body), as in 1.4. Any node records the drain.
+        path is unknown (404 with an empty body), as in 1.4. Any node records the drain; on
+        control-plane layout 2 (new in 1.8) only the drained node does, and another node answers
+        421 `wrong_node`.
 
         Marks the node as being drained. From then on no new graph goes to it: creations are
         placed on other nodes, and moves to it are refused. The node then moves each of its
@@ -4438,6 +4456,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '421':
+          $ref: '#/components/responses/WrongNode'
         '404':
           $ref: '#/components/responses/ClusterNodeNotFound'
         '422':
@@ -4467,7 +4487,9 @@ paths:
         - Cluster
       description: |
         Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-        path is unknown (404 with an empty body), as in 1.4. Any node answers.
+        path is unknown (404 with an empty body), as in 1.4. Any node answers; on control-plane
+        layout 2 (new in 1.8) only the drained node ends its drain, and another node answers 421
+        `wrong_node`.
 
         Ends the node's drain, if any: the node takes new graphs again. Moves already requested
         go on; withdraw them on `DELETE /v1/cluster/graphs/{graph_id}/move`. Ending a drain that
@@ -4479,6 +4501,8 @@ paths:
           $ref: '#/components/responses/Unauthenticated'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '421':
+          $ref: '#/components/responses/WrongNode'
         '404':
           $ref: '#/components/responses/ClusterNodeNotFound'
         '429':
@@ -4851,6 +4875,23 @@ components:
               node: n2
               url: https://n2.example:8080
               epoch: '7'
+    WrongNode:
+      description: >-
+        Experimental, new in 1.8, only in cluster mode on control-plane layout 2, where each node
+        writes only its own etcd keys: only the node the message names may make this change
+        (`wrong_node`), and nothing was applied here. Send the same request to that node. A drain
+        is recorded or ended only by the drained node, a move requested only by the graph's
+        owner, and withdrawn only by its destination. Never given on layout 1.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorOutcome'
+          example:
+            result: error
+            code: wrong_node
+            message: >-
+              on control-plane layout 2 only node n2 can request its own drain, and nothing was
+              applied here; send the same request to that node
     Unauthenticated:
       description: >-
         Only with `KNOTREL_AUTH=gateway-identity`: the identity is missing or invalid, or the peer is
@@ -5967,6 +6008,9 @@ components:
           read the cluster catalog; nothing was changed.
         - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
           why. Nothing was changed.
+        - `wrong_node` (421): new in 1.8, only on control-plane layout 2: only the node the
+          message names may make this change (a drain on the drained node, a move request on the
+          graph's owner, a withdrawal on the move's destination). Nothing was changed.
       enum:
         - adoption_refused
         - authority_mismatch
@@ -6054,6 +6098,7 @@ components:
         - unknown_edge
         - unknown_node
         - unverifiable_duplicate
+        - wrong_node
 
     ErrorOutcome:
       type: object
@@ -6214,9 +6259,12 @@ components:
               claiming its graphs again.
             - `cutover_stuck`: a move from this node is in a write cutover that outlasted
               `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet.
+            - `excluded` (new in 1.8, only on control-plane layout 2): the operator excluded
+              this node (etcd revoked its write role); it serves and writes nothing until it
+              is restarted after being admitted again, and `/ready` answers 503.
           items:
             type: string
-            examples: [no_lease, etcd_unreachable, claiming, cutover_stuck]
+            examples: [no_lease, etcd_unreachable, claiming, cutover_stuck, excluded]
 
     ServerInfo:
       type: object

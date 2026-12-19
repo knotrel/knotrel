@@ -424,8 +424,11 @@ impl EtcdObserver for ClusterTelemetry {
     }
 }
 
-/// Reads `knotrel_cluster_lease_valid` and `knotrel_cluster_etcd_auth_fenced`
-/// from the node at scrape time.
+/// Reads `knotrel_cluster_lease_valid`, `knotrel_cluster_etcd_auth_fenced`,
+/// `knotrel_cluster_excluded` and, on etcd once the layout is selected,
+/// `knotrel_cluster_control_plane_layout` and the layout-2 node limit and
+/// margin from the node at scrape time: a few atomics, no control-plane
+/// call.
 #[derive(Debug)]
 struct LeaseCollector {
     node: WeakClusterNode,
@@ -451,7 +454,52 @@ impl Collector for LeaseCollector {
             None,
             MetricType::Gauge,
         )?;
-        ConstGauge::new(i64::from(fenced)).encode(gauge)
+        ConstGauge::new(i64::from(fenced)).encode(gauge)?;
+        let excluded = node.as_ref().is_some_and(super::ClusterNode::excluded);
+        let gauge = encoder.encode_descriptor(
+            "knotrel_cluster_excluded",
+            "1 once the operator excluded this node from control-plane layout 2 (its etcd write role was revoked): it stopped serving and writing until it is restarted; 0 otherwise",
+            None,
+            MetricType::Gauge,
+        )?;
+        ConstGauge::new(i64::from(excluded)).encode(gauge)?;
+        // The layout families exist only for a node on etcd, once it
+        // selected its layout.
+        let Some(state) = node
+            .as_ref()
+            .and_then(super::ClusterNode::layout_plane)
+            .map(|layout| std::sync::Arc::clone(layout.state()))
+        else {
+            return Ok(());
+        };
+        let version = state.version();
+        if version == 0 {
+            return Ok(());
+        }
+        let gauge = encoder.encode_descriptor(
+            "knotrel_cluster_control_plane_layout",
+            "The control-plane layout this node runs on etcd: 1 (shared keys) or 2 (per-node write isolation)",
+            None,
+            MetricType::Gauge,
+        )?;
+        ConstGauge::new(i64::try_from(version).unwrap_or(i64::MAX)).encode(gauge)?;
+        let Some((limit, margin)) = state.margin() else {
+            return Ok(());
+        };
+        let gauge = encoder.encode_descriptor(
+            "knotrel_cluster_layout2_node_limit",
+            "On layout 2, the most nodes the control plane admits with KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS (41 at etcd's default of 128)",
+            None,
+            MetricType::Gauge,
+        )?;
+        ConstGauge::new(i64::try_from(limit).unwrap_or(i64::MAX)).encode(gauge)?;
+        let gauge = encoder.encode_descriptor(
+            "knotrel_cluster_layout2_node_margin",
+            "On layout 2, how many more nodes the operator can provision under that limit, as this node last read the node list; the node warns from 80 % of the limit",
+            None,
+            MetricType::Gauge,
+        )?;
+        ConstGauge::new(i64::try_from(margin).unwrap_or(i64::MAX)).encode(gauge)
     }
 }
 

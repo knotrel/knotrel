@@ -317,11 +317,15 @@ pub(crate) enum ErrorCode {
     UnknownEdge,
     UnknownNode,
     UnverifiableDuplicate,
+    /// On control-plane layout 2, only another node may make this change:
+    /// send the request to the node the message names (cluster mode,
+    /// experimental, new in 1.8).
+    WrongNode,
 }
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 86] = [
+    pub(crate) const ALL: [Self; 87] = [
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
@@ -408,6 +412,7 @@ impl ErrorCode {
         Self::UnknownEdge,
         Self::UnknownNode,
         Self::UnverifiableDuplicate,
+        Self::WrongNode,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -498,6 +503,7 @@ impl ErrorCode {
             Self::UnknownEdge => "unknown_edge",
             Self::UnknownNode => "unknown_node",
             Self::UnverifiableDuplicate => "unverifiable_duplicate",
+            Self::WrongNode => "wrong_node",
         }
     }
 }
@@ -3489,6 +3495,7 @@ mod tests {
                 "unknown_edge",
                 "unknown_node",
                 "unverifiable_duplicate",
+                "wrong_node",
             ]
         );
     }

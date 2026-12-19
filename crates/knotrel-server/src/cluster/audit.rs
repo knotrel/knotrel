@@ -56,11 +56,12 @@ pub(crate) enum Kind {
     EtcdAuthRollbackRecord,
     EtcdAuthRefused,
     InternalPeerRefused,
+    Excluded,
 }
 
 impl Kind {
     /// Every event name.
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 23] = [
         Self::Register,
         Self::LeaseLost,
         Self::LeaseRevoked,
@@ -83,6 +84,7 @@ impl Kind {
         Self::EtcdAuthRollbackRecord,
         Self::EtcdAuthRefused,
         Self::InternalPeerRefused,
+        Self::Excluded,
     ];
 
     /// The `event` field and label value.
@@ -110,6 +112,7 @@ impl Kind {
             Self::EtcdAuthRollbackRecord => "etcd_auth_rollback_record",
             Self::EtcdAuthRefused => "etcd_auth_refused",
             Self::InternalPeerRefused => "internal_peer_refused",
+            Self::Excluded => "excluded",
         }
     }
 }

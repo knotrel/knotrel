@@ -1,0 +1,399 @@
+//! The control-plane layout of a node on etcd (#409 W3; [ADR 0037]
+//! decision 9): one binary serves layout 1 and layout 2.
+//!
+//! [`LayoutPlane`] is the [`ControlPlane`] of a node built from etcd
+//! settings. Before its first layout-dependent request it reads the layout
+//! record `admin/layout` and then delegates every request to
+//! [`EtcdControlPlane`] (layout 1, no record) or to [`EtcdLayout2`]
+//! (layout 2). Any other version is refused. The selection is made once per
+//! process: the layout upgrade is offline, with every node stopped.
+//! [`crate::ServerConfig::verify_etcd_cluster`] selects at startup, so a
+//! node that must not run on layout 2 fails before it serves.
+//!
+//! # Starting on layout 2
+//!
+//! A node runs layout 2 only when all of these hold, and refuses to start
+//! otherwise:
+//!
+//! - `KNOTREL_CLUSTER_ETCD_AUTH=password`: without authentication layout 2
+//!   isolates nothing (ADR 0037 decision 9);
+//! - `KNOTREL_CLUSTER_SIGNING_KEY_FILE` holds its Ed25519 key, registered by
+//!   the operator as `active` ([ADR 0045] decision 3);
+//! - every etcd member accepts transactions of
+//!   `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` operations (the probe of
+//!   [`knotrel_cluster::probe_max_txn_ops`]);
+//! - the node list `admin/members` lists it, and has no more nodes than
+//!   that limit allows ([`knotrel_cluster::max_nodes_for_max_txn_ops`], 41
+//!   at 128). From 80 % of the limit the node logs a warning, at startup
+//!   and whenever the count crosses it, and exports the margin as
+//!   `knotrel_cluster_layout2_node_margin` (gate document section 10).
+//!
+//! # Exclusion
+//!
+//! The operator excludes a node by revoking its write role, then its lease,
+//! then waiting [`knotrel_cluster::EXCLUSION_WAIT`] (gate section 9.1). The
+//! node stops serving at the first of: a write refused for its role (any
+//! request, detected by [`EtcdLayout2`]), the write-role check of its
+//! maintenance step ([`LayoutPlane::check`], every renewal interval), or its
+//! lease seen ended (the lease-loss path of [`super::ClusterNode::renew`]).
+//! [`LayoutPlane`] calls the handler set with [`LayoutPlane::on_exclusion`]
+//! once, as soon as it sees the client excluded; the node then forgets its
+//! lease and claims at once, as on a fenced authentication
+//! ([`super::ClusterNode`]), and never joins again in this process.
+//!
+//! [ADR 0037]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0037-per-node-write-isolation.md
+//! [ADR 0045]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0045-signed-handover-receipts.md
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+use knotrel_cluster::{
+    AuthProbe, BoxFuture, CatalogEntry, Claim, ClaimRequest, ClusterNodeId, ControlPlane,
+    ControlPlaneError, ControlPlaneResult, CreateOutcome, CreatedRegistration, CutoverPosition,
+    Drain, Epoch, EtcdAuth, EtcdClusterId, EtcdConfig, EtcdControlPlane, EtcdLayout2, EtcdObserver,
+    GraphId, GraphPage, LeaseGrant, LeaseId, LeaseTtl, MigrationRecord, MoveRequest, NewGraph,
+    NewMigration, NewMoveRequest, NodeRegistration, NodeSigningKey, Reservation, Revision,
+    SigningKeyState, TenantId, TransferRequest, Versioned, WatchScope, Watcher,
+};
+use parking_lot::Mutex;
+
+/// The layout this node runs, once selected.
+enum Selected {
+    /// Layout 1: shared keys, the layout of 1.5 to 1.7.
+    One,
+    /// Layout 2: per-node write isolation.
+    Two(Arc<EtcdLayout2>),
+}
+
+/// What the metrics and the node read about the layout, lock-free.
+#[derive(Debug, Default)]
+pub(crate) struct LayoutState {
+    /// 0 until selected, then 1 or 2.
+    version: AtomicU64,
+    /// The provisioned node count, last read (layout 2).
+    members: AtomicUsize,
+    /// The node limit of `--max-txn-ops` (layout 2).
+    limit: AtomicUsize,
+    /// Whether the exclusion handler was called (layout 2).
+    excluded: AtomicBool,
+    /// Whether the node count was at or past 80 % of the limit at the last
+    /// read, so the warning is logged when it crosses.
+    near: AtomicBool,
+}
+
+impl LayoutState {
+    /// The selected layout version, 0 before the selection.
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    /// The node limit and the margin left under it, on layout 2.
+    pub(crate) fn margin(&self) -> Option<(usize, usize)> {
+        (self.version() == 2).then(|| {
+            let limit = self.limit.load(Ordering::Acquire);
+            let members = self.members.load(Ordering::Acquire);
+            (limit, limit.saturating_sub(members))
+        })
+    }
+
+    /// Records the node count read; warns when it crosses 80 % of the
+    /// limit or exceeds it.
+    fn members_read(&self, node: &ClusterNodeId, members: usize) {
+        let limit = self.limit.load(Ordering::Acquire);
+        self.members.store(members, Ordering::Release);
+        let near = members * 5 >= limit * 4;
+        if near && !self.near.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                node = %node, members, limit,
+                "layout 2 has reached 80 % of the node limit etcd's --max-txn-ops allows; \
+                 raise --max-txn-ops on every etcd member, then KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS, \
+                 before provisioning more nodes"
+            );
+        } else if !near {
+            self.near.store(false, Ordering::Release);
+        }
+    }
+}
+
+/// A handler called once when the node is found excluded.
+type ExclusionHandler = Box<dyn Fn() + Send + Sync>;
+
+/// The control plane of a node on etcd, on the layout etcd's data has. See
+/// the module documentation.
+pub(crate) struct LayoutPlane {
+    layout1: EtcdControlPlane,
+    config: EtcdConfig,
+    auth: EtcdAuth,
+    mode: crate::EtcdAuthMode,
+    node: ClusterNodeId,
+    max_txn_ops: usize,
+    key: Option<NodeSigningKey>,
+    observer: Arc<dyn EtcdObserver>,
+    selected: tokio::sync::OnceCell<Selected>,
+    state: Arc<LayoutState>,
+    on_exclusion: Mutex<Option<ExclusionHandler>>,
+}
+
+impl std::fmt::Debug for LayoutPlane {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayoutPlane")
+            .field("node", &self.node)
+            .field("version", &self.state.version())
+            .field("max_txn_ops", &self.max_txn_ops)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The settings a [`LayoutPlane`] is built from.
+pub(crate) struct LayoutSettings {
+    pub(crate) config: EtcdConfig,
+    pub(crate) auth: EtcdAuth,
+    pub(crate) mode: crate::EtcdAuthMode,
+    pub(crate) node: ClusterNodeId,
+    pub(crate) max_txn_ops: usize,
+    pub(crate) key: Option<NodeSigningKey>,
+    pub(crate) observer: Arc<dyn EtcdObserver>,
+}
+
+impl LayoutPlane {
+    /// The plane of `settings`; it opens no connection.
+    ///
+    /// # Errors
+    ///
+    /// The control plane's error when the TLS files cannot be loaded.
+    pub(crate) fn new(settings: LayoutSettings) -> Result<Self, ControlPlaneError> {
+        let layout1 =
+            EtcdControlPlane::connect_with_auth(settings.config.clone(), settings.auth.clone())?
+                .with_observer(Arc::clone(&settings.observer));
+        Ok(Self {
+            layout1,
+            config: settings.config,
+            auth: settings.auth,
+            mode: settings.mode,
+            node: settings.node,
+            max_txn_ops: settings.max_txn_ops,
+            key: settings.key,
+            observer: settings.observer,
+            selected: tokio::sync::OnceCell::new(),
+            state: Arc::default(),
+            on_exclusion: Mutex::new(None),
+        })
+    }
+
+    /// What the metrics read about the layout.
+    pub(crate) fn state(&self) -> &Arc<LayoutState> {
+        &self.state
+    }
+
+    /// Sets the handler called once when the node is found excluded.
+    pub(crate) fn on_exclusion(&self, handler: ExclusionHandler) {
+        *self.on_exclusion.lock() = Some(handler);
+    }
+
+    /// Selects the layout, at most once (a failed selection is tried
+    /// again at the next request).
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Invalid`] when this node must not run on the
+    /// layout etcd's data has (module documentation); the transport's
+    /// error when etcd cannot be read.
+    pub(crate) async fn select(&self) -> ControlPlaneResult<u64> {
+        let selected = self.selected().await?;
+        Ok(match selected {
+            Selected::One => 1,
+            Selected::Two(_) => 2,
+        })
+    }
+
+    async fn selected(&self) -> ControlPlaneResult<&Selected> {
+        self.selected.get_or_try_init(|| self.detect()).await
+    }
+
+    async fn detect(&self) -> ControlPlaneResult<Selected> {
+        let version = self.layout1.layout_version().await?;
+        let selected = match version {
+            1 => Selected::One,
+            2 => Selected::Two(Arc::new(self.layout2().await?)),
+            other => {
+                return Err(ControlPlaneError::Invalid(format!(
+                    "etcd holds control-plane layout {other}, which this server does not support \
+                     (it supports layouts 1 and 2): run the server version that wrote it"
+                )));
+            }
+        };
+        self.state.version.store(version, Ordering::Release);
+        tracing::info!(node = %self.node, layout = version, "control-plane layout selected");
+        Ok(selected)
+    }
+
+    /// The checks of a layout-2 start, and its client.
+    async fn layout2(&self) -> ControlPlaneResult<EtcdLayout2> {
+        if self.mode != crate::EtcdAuthMode::Password {
+            return Err(ControlPlaneError::Invalid(format!(
+                "etcd holds control-plane layout 2, which runs only with \
+                 KNOTREL_CLUSTER_ETCD_AUTH=password (this node has {}): without etcd \
+                 authentication it isolates nothing",
+                self.mode.as_str()
+            )));
+        }
+        let Some(key) = self.key.clone() else {
+            return Err(ControlPlaneError::Invalid(
+                "etcd holds control-plane layout 2, which needs this node's signing key: set \
+                 KNOTREL_CLUSTER_SIGNING_KEY_FILE"
+                    .to_owned(),
+            ));
+        };
+        let kid = key.kid().to_owned();
+        for member in
+            knotrel_cluster::probe_max_txn_ops(&self.config, &self.auth, self.max_txn_ops).await?
+        {
+            if member.exact {
+                tracing::info!(endpoint = %member.endpoint, max_txn_ops = self.max_txn_ops, "etcd member's --max-txn-ops confirmed");
+            } else {
+                tracing::info!(endpoint = %member.endpoint, max_txn_ops = self.max_txn_ops, "etcd member accepts more than KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS");
+            }
+        }
+        let etcd = EtcdControlPlane::connect_with_auth(self.config.clone(), self.auth.clone())?
+            .with_observer(Arc::clone(&self.observer));
+        let plane = EtcdLayout2::connect(etcd, key, self.max_txn_ops);
+        let admission = plane.admission().await?;
+        if !admission.provisioned {
+            return Err(ControlPlaneError::Invalid(format!(
+                "node {} is not provisioned in control-plane layout 2 (admin/members does not \
+                 list it): provision it with the operator tool",
+                self.node
+            )));
+        }
+        if admission.members > admission.limit {
+            return Err(ControlPlaneError::Invalid(format!(
+                "control-plane layout 2 has {} nodes, more than the {} that \
+                 KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS={} allows: raise etcd's --max-txn-ops on every \
+                 member, then KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+                admission.members, admission.limit, self.max_txn_ops
+            )));
+        }
+        if admission.key != Some(SigningKeyState::Active) {
+            let state = match admission.key {
+                None => "not registered",
+                Some(SigningKeyState::Retired) => "retired",
+                Some(SigningKeyState::Revoked) => "revoked",
+                Some(SigningKeyState::Active) => unreachable!("checked above"),
+            };
+            return Err(ControlPlaneError::Invalid(format!(
+                "this node's signing key {kid} (KNOTREL_CLUSTER_SIGNING_KEY_FILE) is {state}: \
+                 the operator registers it as active at admin/keys/{}/{kid}",
+                self.node
+            )));
+        }
+        self.state.limit.store(admission.limit, Ordering::Release);
+        self.state.members_read(&self.node, admission.members);
+        tracing::info!(
+            node = %self.node, members = admission.members, limit = admission.limit,
+            max_txn_ops = self.max_txn_ops, kid = %kid,
+            "this node is admitted to control-plane layout 2"
+        );
+        Ok(plane)
+    }
+
+    /// The maintenance step's check on layout 2: whether etcd still grants
+    /// this node its write role, and the node count. `None` on layout 1,
+    /// before the selection, or when etcd did not answer.
+    pub(crate) async fn check(&self) -> Option<knotrel_cluster::WriteRoleCheck> {
+        let Some(Selected::Two(plane)) = self.selected.get() else {
+            return None;
+        };
+        let check = plane.check_write_role().await.ok()?;
+        if let Some(members) = check.members {
+            self.state.members_read(&self.node, members);
+        }
+        self.observe(plane);
+        Some(check)
+    }
+
+    /// Calls the exclusion handler once the layout-2 client is excluded.
+    fn observe(&self, plane: &EtcdLayout2) {
+        if plane.is_excluded()
+            && !self.state.excluded.swap(true, Ordering::AcqRel)
+            && let Some(handler) = self.on_exclusion.lock().as_ref()
+        {
+            handler();
+        }
+    }
+}
+
+/// Delegates trait methods to the selected layout's plane.
+macro_rules! delegate {
+    ($( fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty; )*) => {
+        $(
+            fn $name(&self $(, $arg: $ty)*) -> BoxFuture<'_, ControlPlaneResult<$ret>> {
+                Box::pin(async move {
+                    match self.selected().await? {
+                        Selected::One => self.layout1.$name($($arg),*).await,
+                        Selected::Two(plane) => {
+                            let result = plane.$name($($arg),*).await;
+                            self.observe(plane);
+                            result
+                        }
+                    }
+                })
+            }
+        )*
+    };
+}
+
+impl ControlPlane for LayoutPlane {
+    // The same on both layouts, and needed before the selection (the
+    // authentication and etcd-cluster checks of the start).
+    fn current_revision(&self) -> BoxFuture<'_, ControlPlaneResult<Revision>> {
+        self.layout1.current_revision()
+    }
+
+    fn cluster_id(&self) -> BoxFuture<'_, ControlPlaneResult<EtcdClusterId>> {
+        self.layout1.cluster_id()
+    }
+
+    fn probe_auth(&self) -> BoxFuture<'_, ControlPlaneResult<AuthProbe>> {
+        self.layout1.probe_auth()
+    }
+
+    delegate! {
+        fn grant_lease(&self, ttl: LeaseTtl) -> LeaseGrant;
+        fn keep_alive(&self, lease: LeaseId) -> LeaseTtl;
+        fn revoke_lease(&self, lease: LeaseId) -> ();
+        fn register_node(&self, registration: NodeRegistration) -> Versioned<NodeRegistration>;
+        fn node(&self, node: ClusterNodeId) -> Option<Versioned<NodeRegistration>>;
+        fn nodes(&self) -> Vec<Versioned<NodeRegistration>>;
+        fn nodes_with_creation(&self) -> Vec<CreatedRegistration>;
+        fn create_graph(&self, request: NewGraph) -> CreateOutcome;
+        fn activate_graph(&self, graph: GraphId, owner: ClusterNodeId, epoch: Epoch) -> Versioned<CatalogEntry>;
+        fn update_record(&self, graph: GraphId, expected: Revision, record: String) -> Versioned<CatalogEntry>;
+        fn mark_deleting(&self, graph: GraphId, expected: Revision) -> Versioned<CatalogEntry>;
+        fn remove_graph(&self, graph: GraphId, expected: Revision, by: ClusterNodeId) -> ();
+        fn graph(&self, graph: GraphId) -> Option<Versioned<CatalogEntry>>;
+        fn list_graphs(&self, tenant: TenantId, after: Option<GraphId>, limit: usize) -> GraphPage;
+        fn all_graphs(&self, after: Option<GraphId>, limit: usize) -> GraphPage;
+        fn reservations(&self, node: ClusterNodeId) -> Vec<Reservation>;
+        fn mark_drain(&self, drain: Drain) -> Versioned<Drain>;
+        fn drain(&self, node: ClusterNodeId) -> Option<Versioned<Drain>>;
+        fn drains(&self) -> Vec<Versioned<Drain>>;
+        fn clear_drain(&self, node: ClusterNodeId) -> ();
+        fn request_move(&self, request: NewMoveRequest) -> Versioned<MoveRequest>;
+        fn move_request(&self, graph: GraphId) -> Option<Versioned<MoveRequest>>;
+        fn move_requests(&self, destination: ClusterNodeId) -> Vec<Versioned<MoveRequest>>;
+        fn fail_move(&self, graph: GraphId, expected: Revision, reason: String) -> Versioned<MoveRequest>;
+        fn remove_move(&self, graph: GraphId, expected: Revision) -> ();
+        fn claim(&self, request: ClaimRequest) -> Versioned<Claim>;
+        fn adopt(&self, request: ClaimRequest, previous_owner: ClusterNodeId) -> Versioned<Claim>;
+        fn release(&self, graph: GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();
+        fn claim_of(&self, graph: GraphId) -> Option<Versioned<Claim>>;
+        fn begin_migration(&self, request: NewMigration) -> Versioned<MigrationRecord>;
+        fn enter_cutover(&self, graph: GraphId, expected: Revision, position: CutoverPosition) -> Versioned<MigrationRecord>;
+        fn commit_migration(&self, graph: GraphId, expected: Revision) -> Versioned<MigrationRecord>;
+        fn abort_migration(&self, graph: GraphId, expected: Revision) -> Versioned<MigrationRecord>;
+        fn clear_migration(&self, graph: GraphId, expected: Revision) -> ();
+        fn migration(&self, graph: GraphId) -> Option<Versioned<MigrationRecord>>;
+        fn verify_transfer(&self, request: TransferRequest) -> Versioned<MigrationRecord>;
+        fn watch(&self, scope: WatchScope, after: Revision) -> Box<dyn Watcher>;
+    }
+}

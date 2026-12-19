@@ -104,6 +104,7 @@ use crate::service::GraphState;
 pub(crate) mod admin;
 pub(crate) mod audit;
 pub(crate) mod copies;
+pub(crate) mod layout;
 pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
@@ -155,6 +156,9 @@ pub(crate) struct ControlPlaneLink {
     /// Internal mutual TLS (`KNOTREL_CLUSTER_INTERNAL_TLS=mutual`), loaded
     /// by [`crate::ServerConfig::with_cluster`]; `None` with `off`.
     pub(crate) internal_tls: Option<Arc<crate::internal::InternalTls>>,
+    /// The layout selection of an etcd control plane ([`layout`]), the same
+    /// object as `plane`; `None` for a test's control plane.
+    pub(crate) layout: Option<Arc<layout::LayoutPlane>>,
     /// Whether the internal client connects every peer at 127.0.0.1.
     #[cfg(test)]
     pub(crate) internal_loopback: bool,
@@ -196,7 +200,8 @@ impl std::panic::RefUnwindSafe for ControlPlaneLink {}
 impl ControlPlaneLink {
     /// The etcd control plane of `settings`, on the system clock, for the
     /// node whose data directory is `data_dir` (where a `transition` node
-    /// records that it saw authentication on).
+    /// records that it saw authentication on), with its signing key `key`
+    /// (layout 2). It runs on the layout etcd's data has ([`layout`]).
     ///
     /// # Errors
     ///
@@ -205,6 +210,7 @@ impl ControlPlaneLink {
     pub(crate) fn etcd(
         settings: &ClusterSettings,
         data_dir: &std::path::Path,
+        key: Option<knotrel_cluster::NodeSigningKey>,
     ) -> Result<Self, ControlPlaneError> {
         let etcd = settings
             .etcd()
@@ -226,10 +232,18 @@ impl ControlPlaneLink {
             _ => knotrel_cluster::EtcdAuth::none(),
         };
         let telemetry = telemetry::ClusterTelemetry::new();
-        let plane = knotrel_cluster::EtcdControlPlane::connect_with_auth(config, auth)?
-            .with_observer(Arc::new(telemetry.clone()));
+        let plane = Arc::new(layout::LayoutPlane::new(layout::LayoutSettings {
+            config,
+            auth,
+            mode: settings.etcd_auth(),
+            node: settings.cluster_node_id().clone(),
+            max_txn_ops: settings.etcd_max_txn_ops(),
+            key,
+            observer: Arc::new(telemetry.clone()),
+        })?);
         Ok(Self {
-            plane: Arc::new(plane),
+            plane: Arc::clone(&plane) as Arc<dyn ControlPlane>,
+            layout: Some(plane),
             clock: Arc::new(SystemClock),
             timing: LeaseTiming::standard(),
             background: true,
@@ -388,6 +402,10 @@ struct AuthState {
     rolled_back: bool,
     /// etcd refuses this node's user name and password.
     refused: bool,
+    /// The operator excluded this node from control-plane layout 2 (its
+    /// write role was revoked): it stopped serving and writing for good,
+    /// and reports not ready ([`ClusterNode::exclude`]).
+    excluded: bool,
 }
 
 /// The node lease, as this node knows it.
@@ -654,7 +672,7 @@ impl ClusterNode {
         persistence: Arc<crate::persistence::Persistence>,
     ) -> Self {
         let internal = internal_client(&link);
-        Self {
+        let node = Self {
             inner: Arc::new(Inner {
                 node: settings.cluster_node_id().clone(),
                 client_url: settings.advertise_url().to_owned(),
@@ -680,7 +698,16 @@ impl ClusterNode {
                 readiness: readiness::Signals::default(),
                 internal,
             }),
+        };
+        if let Some(layout) = &node.inner.link.layout {
+            let weak = Arc::downgrade(&node.inner);
+            layout.on_exclusion(Box::new(move || {
+                if let Some(inner) = weak.upgrade() {
+                    ClusterNode { inner }.exclude();
+                }
+            }));
         }
+        node
     }
 
     /// Starts the background lease maintenance when the node was built
@@ -908,6 +935,73 @@ impl ClusterNode {
         self.inner.auth.lock().fenced
     }
 
+    /// Whether the operator excluded this node from control-plane layout 2
+    /// ([`Self::exclude`]).
+    pub(crate) fn excluded(&self) -> bool {
+        self.inner.auth.lock().excluded
+    }
+
+    /// The operator excluded this node from control-plane layout 2
+    /// ([`layout`], gate document section 9.1): etcd refused a write for
+    /// its role, or the write-role check of the maintenance step found it
+    /// revoked. The node stops serving every graph at once, without waiting
+    /// for its lease deadline: it forgets its lease and claims, as when
+    /// authentication goes off ([`Self::fence`]), and it never joins again
+    /// in this process. The operator revokes the role before the lease and
+    /// then waits [`knotrel_cluster::EXCLUSION_WAIT`] before it reassigns
+    /// the node's graphs, so a node that cannot reach etcd and never sees
+    /// the revocation still stops by its own lease deadline, which is
+    /// shorter than that wait. Called at most once by the layout plane.
+    fn exclude(&self) {
+        let lease = {
+            // Under the lease mutex, so a join in flight cannot install a
+            // lease after this.
+            let mut state = self.inner.state.lease.lock();
+            let mut auth = self.inner.auth.lock();
+            if std::mem::replace(&mut auth.excluded, true) {
+                return;
+            }
+            match std::mem::replace(&mut *state, LeaseState::None) {
+                LeaseState::Held { lease, .. } => Some(lease),
+                LeaseState::None => None,
+            }
+        };
+        self.inner.state.claims.lock().held.clear();
+        if lease.is_some() {
+            self.inner.link.telemetry.lease_lost();
+        }
+        tracing::error!(
+            node = %self.inner.node,
+            lease = lease.map(LeaseId::get),
+            "the operator excluded this node from control-plane layout 2 (etcd revoked its write \
+             role): it stopped serving and writing, reports not ready, and never joins again \
+             until it is restarted after being admitted again"
+        );
+        audit::Event::new(audit::Kind::Excluded, self)
+            .lost("the node's etcd write role was revoked");
+    }
+
+    /// The control-plane layout this node runs: 0 before the selection or
+    /// without etcd, else 1 or 2.
+    pub(crate) fn layout_version(&self) -> u64 {
+        self.inner
+            .link
+            .layout
+            .as_ref()
+            .map_or(0, |layout| layout.state().version())
+    }
+
+    /// Whether this node runs control-plane layout 2, where each node
+    /// writes only its own keys ([`layout`]).
+    pub(crate) fn layout2(&self) -> bool {
+        self.layout_version() == 2
+    }
+
+    /// The layout plane, for the metrics.
+    pub(crate) fn layout_plane(&self) -> Option<&Arc<layout::LayoutPlane>> {
+        self.inner.link.layout.as_ref()
+    }
+
     /// The owner hints of 421 answers ([`owners`]).
     #[cfg(test)]
     pub(crate) fn owners(&self) -> &Arc<owners::OwnerCache> {
@@ -919,12 +1013,23 @@ impl ClusterNode {
         if self.has_left() {
             return Ok(());
         }
+        if self.excluded() {
+            // Settled for good: not an unreachable etcd.
+            return Ok(());
+        }
         if self.auth_fenced() {
             return Err(ControlPlaneError::Unavailable(
                 "etcd authentication is off; waiting for it to be on again".into(),
             ));
         }
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
+        if held && let Some(layout) = &self.inner.link.layout {
+            // Layout 2: is the write role still granted? An exclusion
+            // calls [`Self::exclude`] from inside the check.
+            if layout.check().await.is_some_and(|check| check.excluded) {
+                return Ok(());
+            }
+        }
         let outcome = if held {
             match self.renew().await {
                 Ok(()) => self.advertise().await,
@@ -941,7 +1046,9 @@ impl ClusterNode {
     /// empty when it does ([`readiness`]). Lock-free of the control plane.
     pub(crate) fn readiness_causes(&self) -> Vec<readiness::Cause> {
         let stuck = self.inner.gates.stuck(self.now());
-        self.inner.readiness.causes(self.has_valid_lease(), stuck)
+        self.inner
+            .readiness
+            .causes(self.has_valid_lease(), stuck, self.excluded())
     }
 
     /// Records that the recovery after the start has nothing left: its
@@ -1108,6 +1215,11 @@ impl ClusterNode {
                 "this node left the cluster".into(),
             ));
         }
+        if self.excluded() {
+            return Err(ControlPlaneError::Unavailable(
+                "the operator excluded this node from control-plane layout 2".into(),
+            ));
+        }
         if self.auth_fenced() {
             return Err(ControlPlaneError::Unavailable(
                 "etcd authentication is off; waiting for it to be on again".into(),
@@ -1146,6 +1258,12 @@ impl ClusterNode {
         {
             let mut state = self.inner.state.lease.lock();
             let mut auth = self.inner.auth.lock();
+            if auth.excluded {
+                // Excluded meanwhile: never serve under this lease.
+                return Err(ControlPlaneError::Unavailable(
+                    "the operator excluded this node from control-plane layout 2".into(),
+                ));
+            }
             if auth.fenced {
                 // Authentication went off meanwhile: never serve under
                 // this lease.
@@ -2196,6 +2314,22 @@ pub(crate) fn not_owned(hint: OwnerHint) -> Response {
         .into_response()
 }
 
+/// 421 `wrong_node`: on control-plane layout 2 only `node` may make this
+/// change ([ADR 0037] decision 2: each node writes only its own keys), and
+/// nothing was applied here.
+///
+/// [ADR 0037]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0037-per-node-write-isolation.md
+pub(crate) fn wrong_node(node: &ClusterNodeId, what: &str) -> Response {
+    error_response(
+        StatusCode::MISDIRECTED_REQUEST,
+        ErrorCode::WrongNode,
+        format!(
+            "on control-plane layout 2 only node {node} can {what}, and nothing was applied here; \
+             send the same request to that node"
+        ),
+    )
+}
+
 /// The answer to a request for a created graph that this node does not
 /// serve, once the catalog says where it lives: `None` when the graph is
 /// unknown in `tenant`'s scope (the caller answers 404 `graph_not_found`).
@@ -2549,6 +2683,10 @@ mod tests {
 /// In-process nodes on one in-memory control plane.
 #[cfg(test)]
 mod etcd_auth_tests;
+
+/// Server nodes on control-plane layout 2 against a real etcd.
+#[cfg(all(test, feature = "test-support"))]
+mod layout2_etcd_tests;
 
 #[cfg(test)]
 mod node_tests {
