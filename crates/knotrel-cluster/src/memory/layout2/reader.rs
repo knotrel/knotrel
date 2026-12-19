@@ -80,6 +80,10 @@ pub(crate) enum Justification {
 
 /// The current record of a graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the handed phase carries a receipt with its SHA-256 record digest; records are boxed in the store"
+)]
 pub(crate) enum Current {
     Absent,
     Contested,

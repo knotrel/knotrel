@@ -48,9 +48,7 @@ use crate::etcd::codec::{
     decode_reservations, encode_drain, encode_migration, encode_move, encode_node,
     encode_reservations, hex,
 };
-use crate::ids::{
-    ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, RequestDigest, TenantId,
-};
+use crate::ids::{ClusterNodeId, CreationKey, Epoch, GraphId, LeaseId, RequestDigest, TenantId};
 use crate::layout2::values::{
     Digest, KeyState, Kid, MigrationVal, MoveVal, OperatorKind, OperatorRecord, Payload, Phase,
     Receipt, Record, Reply, Signature, TenantVal, Value,
@@ -95,7 +93,14 @@ fn percent_decode(text: &str) -> Option<String> {
 }
 
 /// The node families whose last segment is a graph identifier.
-const GRAPH_FAMILIES: [&str; 6] = ["graphs", "claims", "created", "migrations", "moves", "replies"];
+const GRAPH_FAMILIES: [&str; 6] = [
+    "graphs",
+    "claims",
+    "created",
+    "migrations",
+    "moves",
+    "replies",
+];
 
 /// The etcd key of the layout-2 name `name`, under `prefix`. A name the
 /// layout does not define keeps its text (nothing in this crate writes
@@ -298,6 +303,10 @@ struct RecordDoc {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the handed phase carries a receipt with its SHA-256 record digest; records are boxed in the store"
+)]
 enum PhaseDoc {
     Holding,
     Handed {
@@ -622,7 +631,10 @@ pub(crate) fn encode_members(nodes: &[ClusterNodeId]) -> Vec<u8> {
 
 /// Decodes the members record; only root writes it, so a value that does
 /// not decode is corrupt.
-pub(crate) fn decode_members(key: &str, bytes: &[u8]) -> Result<Vec<ClusterNodeId>, ControlPlaneError> {
+pub(crate) fn decode_members(
+    key: &str,
+    bytes: &[u8],
+) -> Result<Vec<ClusterNodeId>, ControlPlaneError> {
     let doc: Json =
         serde_json::from_slice(bytes).map_err(|error| corrupt(key, error.to_string()))?;
     if u64_of(&doc, "v") != Some(u64::from(VERSION))
@@ -636,7 +648,9 @@ pub(crate) fn decode_members(key: &str, bytes: &[u8]) -> Result<Vec<ClusterNodeI
         .ok_or_else(|| corrupt(key, "missing node list"))?;
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
-        let text = node.as_str().ok_or_else(|| corrupt(key, "node is not text"))?;
+        let text = node
+            .as_str()
+            .ok_or_else(|| corrupt(key, "node is not text"))?;
         out.push(ClusterNodeId::new(text).map_err(|error| corrupt(key, error.to_string()))?);
     }
     out.sort();
@@ -688,13 +702,21 @@ mod tests {
         );
         // Prefixes map to prefixes.
         assert_eq!(etcd_key(prefix, "n/n1/graphs/"), "/knotrel/n/n1/graphs/");
-        assert_eq!(etcd_key(prefix, "admin/operator/"), "/knotrel/admin/operator/");
+        assert_eq!(
+            etcd_key(prefix, "admin/operator/"),
+            "/knotrel/admin/operator/"
+        );
         assert_eq!(name_of(prefix, "/other/n/n1/node"), None);
     }
 
     #[test]
     fn values_that_do_not_decode_are_opaque() {
-        for bytes in [&b""[..], b"garbage", br#"{"v":2,"kind":"mark"}"#, br#"{"v":1,"kind":"x"}"#] {
+        for bytes in [
+            &b""[..],
+            b"garbage",
+            br#"{"v":2,"kind":"mark"}"#,
+            br#"{"v":1,"kind":"x"}"#,
+        ] {
             assert_eq!(decode("k", bytes).0, Value::Opaque(bytes.to_vec()));
         }
         assert_eq!(decode("k", br#"{"v":1,"kind":"mark"}"#).0, Value::Mark);
@@ -707,7 +729,13 @@ mod tests {
         let bytes = encode_members(&[b.clone(), a.clone(), a.clone()]);
         assert_eq!(decode_members("m", &bytes).unwrap(), vec![a, b]);
         assert!(decode_members("m", b"{}").is_err());
-        let layout = encode(&Value::Layout { version: 2, id: u64::MAX }, None);
+        let layout = encode(
+            &Value::Layout {
+                version: 2,
+                id: u64::MAX,
+            },
+            None,
+        );
         assert_eq!(decode_layout("l", &layout).unwrap(), (2, u64::MAX));
         assert!(decode_layout("l", b"{\"v\":1,\"kind\":\"mark\"}").is_err());
     }

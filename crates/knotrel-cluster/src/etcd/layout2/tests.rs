@@ -47,12 +47,16 @@ struct Env {
 
 fn env() -> Env {
     let var = |name: &str| {
-        std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: run scripts/etcd-layout2-check.sh"))
+        std::env::var(name)
+            .unwrap_or_else(|_| panic!("{name} is not set: run scripts/etcd-layout2-check.sh"))
     };
     let secrets = std::env::temp_dir().join(format!("knotrel-l2-{}", std::process::id()));
     std::fs::create_dir_all(&secrets).expect("secrets directory");
     Env {
-        endpoints: var("KNOTREL_TEST_L2_ENDPOINTS").split(',').map(str::to_owned).collect(),
+        endpoints: var("KNOTREL_TEST_L2_ENDPOINTS")
+            .split(',')
+            .map(str::to_owned)
+            .collect(),
         ca: var("KNOTREL_TEST_L2_CA").into(),
         cert: var("KNOTREL_TEST_L2_CERT").into(),
         key: var("KNOTREL_TEST_L2_KEY").into(),
@@ -106,12 +110,17 @@ impl Env {
 async fn reset(env: &Env) -> Operator {
     let anonymous = env.anonymous();
     let probe = anonymous
-        .call("/v3/kv/range", &json!({"key": base64_encode(b"/"), "count_only": true}))
+        .call(
+            "/v3/kv/range",
+            &json!({"key": base64_encode(b"/"), "count_only": true}),
+        )
         .await;
     if matches!(&probe, Err(Failure::Status { message, .. }) if message.contains("user name is empty"))
     {
         let root = env.client("root", ROOT_PASSWORD);
-        root.call("/v3/auth/disable", &json!({})).await.expect("disables");
+        root.call("/v3/auth/disable", &json!({}))
+            .await
+            .expect("disables");
     }
     let names = |answer: serde_json::Value, field: &str| -> Vec<String> {
         answer[field]
@@ -121,17 +130,34 @@ async fn reset(env: &Env) -> Operator {
             .filter_map(|name| name.as_str().map(str::to_owned))
             .collect()
     };
-    let users = anonymous.call("/v3/auth/user/list", &json!({})).await.expect("lists");
+    let users = anonymous
+        .call("/v3/auth/user/list", &json!({}))
+        .await
+        .expect("lists");
     for user in names(users, "users") {
-        anonymous.call("/v3/auth/user/delete", &json!({"name": user})).await.expect("deletes");
+        anonymous
+            .call("/v3/auth/user/delete", &json!({"name": user}))
+            .await
+            .expect("deletes");
     }
-    let roles = anonymous.call("/v3/auth/role/list", &json!({})).await.expect("lists");
+    let roles = anonymous
+        .call("/v3/auth/role/list", &json!({}))
+        .await
+        .expect("lists");
     for role in names(roles, "roles") {
-        anonymous.call("/v3/auth/role/delete", &json!({"role": role})).await.expect("deletes");
+        anonymous
+            .call("/v3/auth/role/delete", &json!({"role": role}))
+            .await
+            .expect("deletes");
     }
-    let leases = anonymous.call("/v3/lease/leases", &json!({})).await.expect("lists");
+    let leases = anonymous
+        .call("/v3/lease/leases", &json!({}))
+        .await
+        .expect("lists");
     for lease in leases["leases"].as_array().into_iter().flatten() {
-        let _ = anonymous.call("/v3/lease/revoke", &json!({"ID": lease["ID"]})).await;
+        let _ = anonymous
+            .call("/v3/lease/revoke", &json!({"ID": lease["ID"]}))
+            .await;
     }
     let prefix = EtcdConfig::DEFAULT_PREFIX;
     anonymous
@@ -142,9 +168,15 @@ async fn reset(env: &Env) -> Operator {
         .await
         .expect("deletes");
     for (path, body) in [
-        ("/v3/auth/user/add", json!({"name": "root", "password": ROOT_PASSWORD})),
+        (
+            "/v3/auth/user/add",
+            json!({"name": "root", "password": ROOT_PASSWORD}),
+        ),
         ("/v3/auth/role/add", json!({"name": "root"})),
-        ("/v3/auth/user/grant", json!({"user": "root", "role": "root"})),
+        (
+            "/v3/auth/user/grant",
+            json!({"user": "root", "role": "root"}),
+        ),
         ("/v3/auth/enable", json!({})),
     ] {
         anonymous.call(path, &body).await.expect("sets up root");
@@ -202,7 +234,10 @@ async fn join(env: &Env, operator: &Operator, name: &str) -> Node {
         x.clone(),
         Some(signer),
     ));
-    let grant = cp.grant_lease(LeaseTtl::from_secs(TTL_SECS).unwrap()).await.expect("grants");
+    let grant = cp
+        .grant_lease(LeaseTtl::from_secs(TTL_SECS).unwrap())
+        .await
+        .expect("grants");
     cp.register_node(NodeRegistration {
         node: x.clone(),
         lease: grant.lease,
@@ -273,7 +308,14 @@ async fn create_active(node: &Node, g: &GraphId) {
 
 /// `from` hands `g` over to `to`, which takes it over.
 async fn hand_over(from: &Node, to: &Node, g: &GraphId) {
-    let held = from.cp.claim_of(g.clone()).await.unwrap().expect("claimed").value.epoch;
+    let held = from
+        .cp
+        .claim_of(g.clone())
+        .await
+        .unwrap()
+        .expect("claimed")
+        .value
+        .epoch;
     let record = from
         .cp
         .begin_migration(NewMigration {
@@ -304,14 +346,25 @@ async fn hand_over(from: &Node, to: &Node, g: &GraphId) {
             graph: g.clone(),
             node: to.id.clone(),
             lease: to.lease,
-            expected_epoch: to.cp.graph(g.clone()).await.unwrap().expect("entry").value.epoch,
+            expected_epoch: to
+                .cp
+                .graph(g.clone())
+                .await
+                .unwrap()
+                .expect("entry")
+                .value
+                .epoch,
         })
         .await
         .expect("destination takes over");
 }
 
 async fn owner(node: &Node, g: &GraphId) -> Option<ClusterNodeId> {
-    node.cp.graph(g.clone()).await.unwrap().map(|entry| entry.value.owner)
+    node.cp
+        .graph(g.clone())
+        .await
+        .unwrap()
+        .map(|entry| entry.value.owner)
 }
 
 #[tokio::test]
@@ -327,22 +380,48 @@ async fn lifecycle_handover_and_isolation() {
     let seen = b.cp.graph(g.clone()).await.unwrap().expect("b sees g");
     assert_eq!(seen.value.owner, a.id);
     assert_eq!(seen.value.state, GraphState::Active);
-    assert_eq!(b.cp.claim_of(g.clone()).await.unwrap().expect("claim").value.owner, a.id);
+    assert_eq!(
+        b.cp.claim_of(g.clone())
+            .await
+            .unwrap()
+            .expect("claim")
+            .value
+            .owner,
+        a.id
+    );
     // Write isolation: b cannot write a's namespace (ADR 0037).
     let key = format!("{}n/a/graphs/g", EtcdConfig::DEFAULT_PREFIX);
-    let refused = b
-        .cp
-        .store
-        .etcd
-        .call("/v3/kv/put", &json!({"key": base64_encode(key.as_bytes()), "value": base64_encode(b"forged")}))
-        .await;
+    let refused =
+        b.cp.store
+            .etcd
+            .call(
+                "/v3/kv/put",
+                &json!({"key": base64_encode(key.as_bytes()), "value": base64_encode(b"forged")}),
+            )
+            .await;
+    assert!(
+        matches!(&refused, Err(failure) if super::is_permission_denied(failure)),
+        "{refused:?}"
+    );
+    // Nor the operator's namespace.
+    let key = format!("{}admin/members", EtcdConfig::DEFAULT_PREFIX);
+    let refused =
+        b.cp.store
+            .etcd
+            .call(
+                "/v3/kv/put",
+                &json!({"key": base64_encode(key.as_bytes()), "value": base64_encode(b"forged")}),
+            )
+            .await;
     assert!(
         matches!(&refused, Err(failure) if super::is_permission_denied(failure)),
         "{refused:?}"
     );
     // b cannot write a's transition either.
     let entry = b.cp.graph(g.clone()).await.unwrap().unwrap();
-    let not_mine = b.cp.update_record(g.clone(), entry.revision, "x".to_owned()).await;
+    let not_mine =
+        b.cp.update_record(g.clone(), entry.revision, "x".to_owned())
+            .await;
     assert!(
         matches!(not_mine, Err(ControlPlaneError::Conflict(Conflict::NotOwner { ref owner })) if *owner == a.id),
         "{not_mine:?}"
@@ -350,11 +429,24 @@ async fn lifecycle_handover_and_isolation() {
     // A handover with an Ed25519 receipt, taken over by b.
     hand_over(&a, &b, &g).await;
     assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
-    assert_eq!(a.cp.claim_of(g.clone()).await.unwrap().expect("claim").value.owner, b.id);
+    assert_eq!(
+        a.cp.claim_of(g.clone())
+            .await
+            .unwrap()
+            .expect("claim")
+            .value
+            .owner,
+        b.id
+    );
     // Deletion by the new holder.
     let entry = b.cp.graph(g.clone()).await.unwrap().unwrap();
-    let entry = b.cp.mark_deleting(g.clone(), entry.revision).await.expect("marks");
-    b.cp.remove_graph(g.clone(), entry.revision, b.id.clone()).await.expect("removes");
+    let entry =
+        b.cp.mark_deleting(g.clone(), entry.revision)
+            .await
+            .expect("marks");
+    b.cp.remove_graph(g.clone(), entry.revision, b.id.clone())
+        .await
+        .expect("removes");
     assert_eq!(a.cp.graph(g.clone()).await.unwrap(), None);
     // The receipts verified against the registered public keys only: a
     // node whose key the operator never registered is not trusted.
@@ -381,7 +473,9 @@ async fn exclusion_then_adoption() {
     assert_eq!(b.cp.node(a.id.clone()).await.unwrap(), None);
     // a's next write is refused for lack of permission: a stops.
     let entry = a.cp.graph(g.clone()).await.unwrap().expect("entry");
-    let refused = a.cp.update_record(g.clone(), entry.revision, "late".to_owned()).await;
+    let refused =
+        a.cp.update_record(g.clone(), entry.revision, "late".to_owned())
+            .await;
     assert!(
         matches!(&refused, Err(ControlPlaneError::Unavailable(m)) if m == super::EXCLUDED),
         "{refused:?}"
@@ -389,15 +483,17 @@ async fn exclusion_then_adoption() {
     assert!(a.cp.excluded());
     assert!(a.cp.keep_alive(a.lease).await.is_err());
     // Repeating the exclusion is harmless (a lost answer is resent).
-    operator.exclude(&a.id, ttl, 0.01).await.expect("idempotent");
+    operator
+        .exclude(&a.id, ttl, 0.01)
+        .await
+        .expect("idempotent");
     // Part (c): the adoption waits for the exclusion to complete.
     tokio::time::sleep_until(exclusion.complete_at.into()).await;
     let e = operator.assign_adoption(&g, &b.id).await.expect("assigns");
     assert_eq!(e, Epoch::new(1));
     let entry = b.cp.graph(g.clone()).await.unwrap().expect("entry");
-    let claim = b
-        .cp
-        .adopt(
+    let claim =
+        b.cp.adopt(
             ClaimRequest {
                 graph: g.clone(),
                 node: b.id.clone(),
@@ -466,7 +562,12 @@ async fn concurrent_operators_assign_one_holder() {
     // assignment is completed (decision 2).
     let loser = if holder == b.id { &c } else { &b };
     let again = operator
-        .write_record(crate::layout2::values::OperatorKind::Adoption, &g, Epoch::new(1), &loser.id)
+        .write_record(
+            crate::layout2::values::OperatorKind::Adoption,
+            &g,
+            Epoch::new(1),
+            &loser.id,
+        )
         .await;
     assert!(again.is_err(), "{again:?}");
 }
@@ -522,7 +623,11 @@ async fn futures_join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Ve
                 }
             }
         }
-        if done { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        if done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
     })
     .await;
     out.extend(results.into_iter().map(|result| result.expect("ready")));
@@ -546,13 +651,21 @@ async fn forty_one_nodes_fit_the_default_limit() {
             .expect("provisions");
     }
     let refused = operator.provision(&id("n41"), "password", None).await;
-    assert!(matches!(&refused, Err(ControlPlaneError::Invalid(m)) if m.contains("at most 41")), "{refused:?}");
+    assert!(
+        matches!(&refused, Err(ControlPlaneError::Invalid(m)) if m.contains("at most 41")),
+        "{refused:?}"
+    );
     let started = Instant::now();
     create_active(&first, &gid("g41")).await;
-    eprintln!("creation, claim and activation with 41 nodes: {:?}", started.elapsed());
+    eprintln!(
+        "creation, claim and activation with 41 nodes: {:?}",
+        started.elapsed()
+    );
     // Past the limit (an operator told the limit is 131): etcd refuses.
     let over = env.operator(131);
-    over.provision(&id("n41"), "password", None).await.expect("provisions the 42nd");
+    over.provision(&id("n41"), "password", None)
+        .await
+        .expect("provisions the 42nd");
     let refused = create(&first, &gid("g42")).await;
     assert!(
         matches!(&refused, Err(ControlPlaneError::Unavailable(m)) | Err(ControlPlaneError::Invalid(m))
@@ -569,19 +682,37 @@ async fn the_probe_confirms_each_members_limit() {
     reset(&env).await;
     let auth = EtcdAuth::password("root", env.password_file("root", ROOT_PASSWORD));
     let started = Instant::now();
-    let found = probe::probe_members(&env.config(), &auth, 128).await.expect("probes");
+    let found = probe::probe_members(&env.config(), &auth, 128)
+        .await
+        .expect("probes");
     let cost = started.elapsed();
     eprintln!("probe of {} members at 128: {cost:?}", found.len());
     assert_eq!(found.len(), 3);
     assert!(found.iter().all(|member| member.exact));
-    let lower = probe::probe_members(&env.config(), &auth, 64).await.expect("probes");
+    let lower = probe::probe_members(&env.config(), &auth, 64)
+        .await
+        .expect("probes");
     assert!(lower.iter().all(|member| !member.exact));
     let higher = probe::probe_members(&env.config(), &auth, 200).await;
     assert!(matches!(higher, Err(ControlPlaneError::Invalid(m)) if m.contains("below")));
     // Read-only: the revision did not move.
-    let before = env.operator(128).store.etcd.current_revision().await.unwrap();
-    probe::probe_members(&env.config(), &auth, 128).await.expect("probes");
-    let after = env.operator(128).store.etcd.current_revision().await.unwrap();
+    let before = env
+        .operator(128)
+        .store
+        .etcd
+        .current_revision()
+        .await
+        .unwrap();
+    probe::probe_members(&env.config(), &auth, 128)
+        .await
+        .expect("probes");
+    let after = env
+        .operator(128)
+        .store
+        .etcd
+        .current_revision()
+        .await
+        .unwrap();
     assert_eq!(before, after);
 }
 
@@ -605,8 +736,10 @@ async fn writes_survive_leader_changes_and_partitions() {
     let mut unknown = 0;
     for (round, (hook, args)) in faults.iter().enumerate() {
         let hooks = env.clone();
-        let (hook, args): (String, Vec<String>) =
-            ((*hook).to_owned(), args.iter().map(|arg| (*arg).to_owned()).collect());
+        let (hook, args): (String, Vec<String>) = (
+            (*hook).to_owned(),
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        );
         let fault = std::thread::spawn(move || {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             hooks.hook(&hook, &args);
@@ -651,9 +784,8 @@ async fn key_rotation_retirement_and_revocation() {
     create_active(&a, &g).await;
     let old = a.signer();
     // a commits a handover to b, not yet taken.
-    let record = a
-        .cp
-        .begin_migration(NewMigration {
+    let record =
+        a.cp.begin_migration(NewMigration {
             graph: g.clone(),
             source: a.id.clone(),
             destination: b.id.clone(),
@@ -661,34 +793,61 @@ async fn key_rotation_retirement_and_revocation() {
         })
         .await
         .unwrap();
-    let record = a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0)).await.unwrap();
-    a.cp.commit_migration(g.clone(), record.revision).await.unwrap();
-    a.cp.release(g.clone(), a.id.clone(), Epoch::new(1)).await.expect("releases");
+    let record =
+        a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+            .await
+            .unwrap();
+    a.cp.commit_migration(g.clone(), record.revision)
+        .await
+        .unwrap();
+    a.cp.release(g.clone(), a.id.clone(), Epoch::new(1))
+        .await
+        .expect("releases");
     // Rotation: a new key, then the old one may not retire yet.
     let (_, fresh, _) = new_key();
     let fresh = Signer::ed25519_from_pkcs8(&a.id, &{
         let _ = fresh;
-        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref().to_vec()
+        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .unwrap()
+            .as_ref()
+            .to_vec()
     })
     .unwrap();
-    operator.add_key(&a.id, &fresh.public_key().unwrap()).await.expect("adds");
-    assert_eq!(operator.untaken_under(&old.kid).await.unwrap(), vec![g.clone()]);
+    operator
+        .add_key(&a.id, &fresh.public_key().unwrap())
+        .await
+        .expect("adds");
+    assert_eq!(
+        operator.untaken_under(&old.kid).await.unwrap(),
+        vec![g.clone()]
+    );
     assert!(operator.retire_key(&a.id, &old.kid).await.is_err());
     // b takes over; the old key retires.
     let epoch = b.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
-    b.cp.claim(ClaimRequest { graph: g.clone(), node: b.id.clone(), lease: b.lease, expected_epoch: epoch })
-        .await
-        .expect("takes over");
+    b.cp.claim(ClaimRequest {
+        graph: g.clone(),
+        node: b.id.clone(),
+        lease: b.lease,
+        expected_epoch: epoch,
+    })
+    .await
+    .expect("takes over");
     operator.retire_key(&a.id, &old.kid).await.expect("retires");
     // Revocation: b's record, justified by a receipt under the old key, is
     // anchored first and stays current.
-    let anchored = operator.revoke_key(&a.id, &old.kid, None).await.expect("revokes");
+    let anchored = operator
+        .revoke_key(&a.id, &old.kid, None)
+        .await
+        .expect("revokes");
     assert_eq!(anchored, vec![g.clone()]);
     assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
 }
 
 fn unknown<T: std::fmt::Debug>(result: ControlPlaneResult<T>) {
-    assert!(matches!(result, Err(ControlPlaneError::OutcomeUnknown(_))), "{result:?}");
+    assert!(
+        matches!(result, Err(ControlPlaneError::OutcomeUnknown(_))),
+        "{result:?}"
+    );
 }
 
 fn succeeded(answer: &Result<serde_json::Value, Failure>) -> bool {
@@ -712,16 +871,21 @@ async fn lost_answers_and_late_requests() {
     a.cp.faults.arm(LoseAnswer);
     unknown(create(&a, &g1).await);
     let resent = create(&a, &g1).await;
-    assert!(matches!(resent, Err(ControlPlaneError::Conflict(Conflict::GraphExists))), "{resent:?}");
+    assert!(
+        matches!(
+            resent,
+            Err(ControlPlaneError::Conflict(Conflict::GraphExists))
+        ),
+        "{resent:?}"
+    );
     // A held creation: the resend applies it, the late original nothing.
     a.cp.faults.arm(HoldRequest);
     unknown(create(&a, &g2).await);
     create(&a, &g2).await.expect("the resend creates");
     let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
     assert!(!succeeded(&late[0]), "{late:?}");
-    let tenant = b
-        .cp
-        .view(Vec::new(), |view| {
+    let tenant =
+        b.cp.view(Vec::new(), |view| {
             crate::rules::View::tenant(view, &TenantId::local_default()).map(|t| t.graphs)
         })
         .await
@@ -730,20 +894,37 @@ async fn lost_answers_and_late_requests() {
     // A claim whose answer is lost: the resend is refused, one claim.
     a.cp.faults.arm(LoseAnswer);
     unknown(
-        a.cp.claim(ClaimRequest { graph: g1.clone(), node: a.id.clone(), lease: a.lease, expected_epoch: Epoch::ZERO })
-            .await,
+        a.cp.claim(ClaimRequest {
+            graph: g1.clone(),
+            node: a.id.clone(),
+            lease: a.lease,
+            expected_epoch: Epoch::ZERO,
+        })
+        .await,
     );
-    let resent = a
-        .cp
-        .claim(ClaimRequest { graph: g1.clone(), node: a.id.clone(), lease: a.lease, expected_epoch: Epoch::ZERO })
+    let resent =
+        a.cp.claim(ClaimRequest {
+            graph: g1.clone(),
+            node: a.id.clone(),
+            lease: a.lease,
+            expected_epoch: Epoch::ZERO,
+        })
         .await;
     eprintln!("claim resent: {resent:?}");
     let claim = b.cp.claim_of(g1.clone()).await.unwrap().expect("claimed");
-    assert_eq!((claim.value.owner.clone(), claim.value.epoch), (a.id.clone(), Epoch::new(1)));
-    a.cp.activate_graph(g1.clone(), a.id.clone(), Epoch::new(1)).await.expect("activates");
+    assert_eq!(
+        (claim.value.owner.clone(), claim.value.epoch),
+        (a.id.clone(), Epoch::new(1))
+    );
+    a.cp.activate_graph(g1.clone(), a.id.clone(), Epoch::new(1))
+        .await
+        .expect("activates");
     // The operator's exclusion with a lost answer: resent until known.
     operator.faults.arm(LoseAnswer);
-    let exclusion = operator.exclude(&a.id, Duration::from_secs(TTL_SECS), 0.01).await.expect("excludes");
+    let exclusion = operator
+        .exclude(&a.id, Duration::from_secs(TTL_SECS), 0.01)
+        .await
+        .expect("excludes");
     tokio::time::sleep_until(exclusion.complete_at.into()).await;
     // A held operator record: the tool decides again, and the late
     // original fails its compares.
@@ -753,7 +934,12 @@ async fn lost_answers_and_late_requests() {
     assert!(!succeeded(&late[0]), "{late:?}");
     // The candidate's adoption with a lost answer: applied once.
     let epoch = b.cp.graph(g1.clone()).await.unwrap().unwrap().value.epoch;
-    let request = ClaimRequest { graph: g1.clone(), node: b.id.clone(), lease: b.lease, expected_epoch: epoch };
+    let request = ClaimRequest {
+        graph: g1.clone(),
+        node: b.id.clone(),
+        lease: b.lease,
+        expected_epoch: epoch,
+    };
     b.cp.faults.arm(LoseAnswer);
     unknown(b.cp.adopt(request.clone(), a.id.clone()).await);
     let resent = b.cp.adopt(request, a.id.clone()).await;
@@ -780,7 +966,10 @@ async fn requests_sent_before_a_revocation_are_refused_after_it() {
     // Held: a's record update, built and authorized before the revocation.
     let entry = a.cp.graph(g.clone()).await.unwrap().unwrap();
     a.cp.faults.arm(HoldRequest);
-    unknown(a.cp.update_record(g.clone(), entry.revision, "late".to_owned()).await);
+    unknown(
+        a.cp.update_record(g.clone(), entry.revision, "late".to_owned())
+            .await,
+    );
     operator
         .until_applied_for_tests(&a.id)
         .await
@@ -790,7 +979,10 @@ async fn requests_sent_before_a_revocation_are_refused_after_it() {
         matches!(&late[0], Err(failure) if super::is_permission_denied(failure)),
         "{late:?}"
     );
-    assert_eq!(a.cp.graph(g.clone()).await.unwrap().unwrap().value.record, "r");
+    assert_eq!(
+        a.cp.graph(g.clone()).await.unwrap().unwrap().value.record,
+        "r"
+    );
     // Held: a claim put under a's lease, delivered after the lease went.
     operator.readmit(&a.id).await.unwrap();
     let b = join(&env, &operator, "b").await;
@@ -798,8 +990,13 @@ async fn requests_sent_before_a_revocation_are_refused_after_it() {
     create(&b, &g2).await.unwrap();
     b.cp.faults.arm(HoldRequest);
     unknown(
-        b.cp.claim(ClaimRequest { graph: g2.clone(), node: b.id.clone(), lease: b.lease, expected_epoch: Epoch::ZERO })
-            .await,
+        b.cp.claim(ClaimRequest {
+            graph: g2.clone(),
+            node: b.id.clone(),
+            lease: b.lease,
+            expected_epoch: Epoch::ZERO,
+        })
+        .await,
     );
     b.cp.revoke_lease(b.lease).await.unwrap();
     let late = b.cp.faults.deliver_held(&b.cp.store.etcd).await;
@@ -810,6 +1007,104 @@ async fn requests_sent_before_a_revocation_are_refused_after_it() {
         "{late:?}"
     );
     assert_eq!(b.cp.claim_of(g2.clone()).await.unwrap(), None);
+}
+
+/// The gate's scripted interleaving for mutations 3 and 4 (design document
+/// section 5), on etcd: the destination prepares its take-over, an operator
+/// assignment over the untaken handover lands, and only then does the
+/// take-over arrive. Its compares (the operator records of the graph among
+/// them) refuse it, and readers keep naming the promoted node.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn an_operator_record_between_read_and_take_over_refuses_it() {
+    use super::TestFault::HoldRequest;
+    use crate::layout2::values::OperatorKind;
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let held =
+        a.cp.claim_of(g.clone())
+            .await
+            .unwrap()
+            .expect("claimed")
+            .value
+            .epoch;
+    let record =
+        a.cp.begin_migration(NewMigration {
+            graph: g.clone(),
+            source: a.id.clone(),
+            destination: b.id.clone(),
+            token: TransferToken::generate().expect("token"),
+        })
+        .await
+        .expect("begins");
+    let record =
+        a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+            .await
+            .expect("cuts over");
+    a.cp.commit_migration(g.clone(), record.revision)
+        .await
+        .expect("commits");
+    a.cp.release(g.clone(), a.id.clone(), held)
+        .await
+        .expect("releases");
+    let at =
+        b.cp.graph(g.clone())
+            .await
+            .unwrap()
+            .expect("entry")
+            .value
+            .epoch;
+    // b reads and prepares its take-over; the request is held.
+    b.cp.faults.arm(HoldRequest);
+    unknown(
+        b.cp.claim(ClaimRequest {
+            graph: g.clone(),
+            node: b.id.clone(),
+            lease: b.lease,
+            expected_epoch: at,
+        })
+        .await,
+    );
+    // Interleaved: the operator assigns g to c over the untaken handover
+    // (the model's schedule uses a promotion record; on etcd the candidate
+    // completes an adoption record, ADR 0043 promotion being out of W2),
+    // and c takes the graph.
+    operator
+        .write_record(OperatorKind::Adoption, &g, at, &c.id)
+        .await
+        .expect("assignable");
+    c.cp.adopt(
+        ClaimRequest {
+            graph: g.clone(),
+            node: c.id.clone(),
+            lease: c.lease,
+            expected_epoch: at,
+        },
+        b.id.clone(),
+    )
+    .await
+    .expect("the promoted node takes the graph");
+    assert_eq!(owner(&a, &g).await, Some(c.id.clone()));
+    // b's take-over arrives: refused by its compares.
+    let late = b.cp.faults.deliver_held(&b.cp.store.etcd).await;
+    assert!(!succeeded(&late[0]), "{late:?}");
+    assert_eq!(
+        b.cp.claim_of(g.clone())
+            .await
+            .unwrap()
+            .map(|claim| claim.value.owner),
+        Some(c.id.clone())
+    );
+    assert_eq!(
+        owner(&b, &g).await,
+        Some(c.id.clone()),
+        "readers still name c, not a contested graph"
+    );
 }
 
 #[path = "replay.rs"]
@@ -854,23 +1149,8 @@ async fn model_traces_replay_identically() {
             }
         }
     }
-    eprintln!("replayed {events} events, {transactions} transactions; (model, etcd) outcomes: {totals:?}");
+    eprintln!(
+        "replayed {events} events, {transactions} transactions; (model, etcd) outcomes: {totals:?}"
+    );
     assert!(failures.is_empty(), "{failures:#?}");
-}
-
-/// One replayed seed, traced (`KNOTREL_TEST_L2_REPLAY_CLASS`, `..._SEED`).
-#[tokio::test]
-#[ignore = "a debugging aid for the replay"]
-async fn replay_one_seed() {
-    use crate::layout2::sim::Class;
-    let env = env();
-    let class = match std::env::var("KNOTREL_TEST_L2_REPLAY_CLASS").as_deref() {
-        Ok("Handovers") => Class::Handovers,
-        Ok("Adoption") => Class::Adoption,
-        Ok("NodeFaults") => Class::NodeFaults,
-        _ => Class::Lifecycle,
-    };
-    let seed = std::env::var("KNOTREL_TEST_L2_REPLAY_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-    let report = replay::replay(&env, class, seed).await;
-    eprintln!("{report:#?}");
 }

@@ -18,7 +18,9 @@ use serde_json::{Value as Json, json};
 
 use crate::auth::AuthProbe;
 use crate::error::{Conflict, ControlPlaneError};
-use crate::ids::{ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId};
+use crate::ids::{
+    ClusterNodeId, Epoch, EtcdClusterId, GraphId, LeaseId, LeaseTtl, Revision, TenantId,
+};
 use crate::layout2::Logical;
 use crate::layout2::ops::Scope;
 use crate::layout2::reader::LogicalView;
@@ -59,7 +61,11 @@ impl EtcdLayout2 {
 
     /// The claim this node holds on `graph` after a claim transition: on
     /// layout 2 its epoch may exceed the rule's (ADR 0045 decision 5).
-    async fn claimed(&self, graph: GraphId, node: &ClusterNodeId) -> ControlPlaneResult<Versioned<Claim>> {
+    async fn claimed(
+        &self,
+        graph: GraphId,
+        node: &ClusterNodeId,
+    ) -> ControlPlaneResult<Versioned<Claim>> {
         let me = node.clone();
         let claim = self
             .view(vec![graph.clone()], move |view| {
@@ -71,7 +77,12 @@ impl EtcdLayout2 {
             .ok_or(ControlPlaneError::Conflict(Conflict::ClaimNotHeld))
     }
 
-    fn page(logical: &Logical, tenant: Option<&TenantId>, after: Option<&GraphId>, limit: usize) -> GraphPage {
+    fn page(
+        logical: &Logical,
+        tenant: Option<&TenantId>,
+        after: Option<&GraphId>,
+        limit: usize,
+    ) -> GraphPage {
         let limit = limit.clamp(1, 1000);
         let mut entries: Vec<Versioned<CatalogEntry>> = logical
             .graphs
@@ -161,8 +172,10 @@ impl ControlPlane for EtcdLayout2 {
         node: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<NodeRegistration>>>> {
         Box::pin(async move {
-            self.view(Vec::new(), move |view| rules::View::node(view, &node).cloned())
-                .await
+            self.view(Vec::new(), move |view| {
+                rules::View::node(view, &node).cloned()
+            })
+            .await
         })
     }
 
@@ -318,8 +331,10 @@ impl ControlPlane for EtcdLayout2 {
     fn mark_drain(&self, drain: Drain) -> BoxFuture<'_, ControlPlaneResult<Versioned<Drain>>> {
         Box::pin(async move {
             self.as_me(&drain.node)?;
-            self.transact(Who::Node, &[], &[], |view| rules::mark_drain(view, drain.clone()))
-                .await
+            self.transact(Who::Node, &[], &[], |view| {
+                rules::mark_drain(view, drain.clone())
+            })
+            .await
         })
     }
 
@@ -328,8 +343,10 @@ impl ControlPlane for EtcdLayout2 {
         node: ClusterNodeId,
     ) -> BoxFuture<'_, ControlPlaneResult<Option<Versioned<Drain>>>> {
         Box::pin(async move {
-            self.view(Vec::new(), move |view| rules::View::drain(view, &node).cloned())
-                .await
+            self.view(Vec::new(), move |view| {
+                rules::View::drain(view, &node).cloned()
+            })
+            .await
         })
     }
 
@@ -627,8 +644,20 @@ impl std::fmt::Debug for LogicalWatcher {
 /// control plane emits them.
 pub(crate) fn changes(old: &Logical, new: &Logical) -> Vec<Change> {
     let mut changes = Vec::new();
-    diff(&old.graphs, &new.graphs, &mut changes, Change::Graph, Change::GraphRemoved);
-    diff(&old.claims, &new.claims, &mut changes, Change::Claim, Change::ClaimRemoved);
+    diff(
+        &old.graphs,
+        &new.graphs,
+        &mut changes,
+        Change::Graph,
+        Change::GraphRemoved,
+    );
+    diff(
+        &old.claims,
+        &new.claims,
+        &mut changes,
+        Change::Claim,
+        Change::ClaimRemoved,
+    );
     let records = |logical: &Logical| -> BTreeMap<GraphId, Versioned<MigrationRecord>> {
         logical
             .migrations
@@ -643,7 +672,13 @@ pub(crate) fn changes(old: &Logical, new: &Logical) -> Vec<Change> {
         Change::Migration,
         Change::MigrationRemoved,
     );
-    diff(&old.nodes, &new.nodes, &mut changes, Change::Node, Change::NodeRemoved);
+    diff(
+        &old.nodes,
+        &new.nodes,
+        &mut changes,
+        Change::Node,
+        Change::NodeRemoved,
+    );
     changes
 }
 

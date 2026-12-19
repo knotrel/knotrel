@@ -159,6 +159,10 @@ pub(crate) fn node_of(key: &str) -> Option<&str> {
 
 /// What a node's record says about its custody of a graph.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the handed phase carries a receipt with its SHA-256 record digest; records are boxed in the store"
+)]
 pub(crate) enum Phase {
     /// The node holds the graph.
     Holding,
@@ -470,6 +474,10 @@ pub(crate) struct Signer {
 #[derive(Clone)]
 enum SigningKey {
     Symbolic(u64),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "node keys are loaded by the server in W3 (#409)")
+    )]
     Ed25519(Arc<Ed25519KeyPair>),
 }
 
@@ -544,9 +552,11 @@ impl Keyring {
         let payload = &receipt.payload;
         match &receipt.signature {
             Signature::Symbolic(given) => {
-                self.secrets.get(&payload.kid).is_some_and(|(node, secret)| {
-                    *node == payload.source && tag(*secret, payload) == *given
-                })
+                self.secrets
+                    .get(&payload.kid)
+                    .is_some_and(|(node, secret)| {
+                        *node == payload.source && tag(*secret, payload) == *given
+                    })
             }
             Signature::Ed25519(signature) => {
                 self.public.get(&payload.kid).is_some_and(|(node, public)| {
@@ -564,6 +574,10 @@ impl Signer {
     /// A signer for `node` from its Ed25519 private key in a PKCS #8 v2
     /// document (ADR 0045 decision 3), as `ring` generates it; the kid is
     /// derived from its public key.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "node keys are loaded by the server in W3 (#409)")
+    )]
     pub(crate) fn ed25519_from_pkcs8(
         node: &ClusterNodeId,
         pkcs8: &[u8],
@@ -579,6 +593,10 @@ impl Signer {
     }
 
     /// The Ed25519 public key, for a signer made from one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "node keys are loaded by the server in W3 (#409)")
+    )]
     pub(crate) fn public_key(&self) -> Option<Vec<u8>> {
         match &self.key {
             SigningKey::Ed25519(pair) => Some(pair.public_key().as_ref().to_vec()),
@@ -678,7 +696,12 @@ mod tests {
         let forged = other.sign(payload("n", &signer.kid));
         assert!(!ring.verifies(&forged));
         // A canonical encoding is 32 bytes of digest, not 8.
-        assert!(receipt.payload.canonical().ends_with(signer.kid.0.as_bytes()));
+        assert!(
+            receipt
+                .payload
+                .canonical()
+                .ends_with(signer.kid.0.as_bytes())
+        );
     }
 
     #[test]

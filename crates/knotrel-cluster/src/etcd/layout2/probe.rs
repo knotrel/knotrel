@@ -84,7 +84,10 @@ pub(crate) async fn probe_member(
         }
         Err(failure) => return Err(failure.for_read()),
     }
-    let exact = match etcd.call("/v3/kv/txn", &probe_txn(&prefix, limit + 1)).await {
+    let exact = match etcd
+        .call("/v3/kv/txn", &probe_txn(&prefix, limit + 1))
+        .await
+    {
         Ok(_) => false,
         Err(failure) if too_many(&failure) => true,
         Err(failure) => return Err(failure.for_read()),

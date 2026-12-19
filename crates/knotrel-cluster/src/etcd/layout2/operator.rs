@@ -90,7 +90,12 @@ impl Operator {
 
     /// Sends an idempotent request until etcd answers it; an answer whose
     /// message contains one of `done` means it was already applied.
-    async fn until_applied(&self, path: &str, body: &Json, done: &[&str]) -> ControlPlaneResult<()> {
+    async fn until_applied(
+        &self,
+        path: &str,
+        body: &Json,
+        done: &[&str],
+    ) -> ControlPlaneResult<()> {
         let mut last = String::new();
         for _ in 0..RESENDS {
             match self.call(path, body).await {
@@ -123,10 +128,18 @@ impl Operator {
 
     /// Sends one operator transaction built from `snap`; `Ok(false)` when a
     /// compare failed (read again and decide again).
-    async fn send(&self, snap: &Snap, txn: &Txn, public_key: Option<&[u8]>) -> ControlPlaneResult<bool> {
+    async fn send(
+        &self,
+        snap: &Snap,
+        txn: &Txn,
+        public_key: Option<&[u8]>,
+    ) -> ControlPlaneResult<bool> {
         debug_assert_eq!(txn.actor, Principal::Operator);
         let request = self.store.etcd_txn(txn, snap.members_rev, public_key);
-        let answer = self.call("/v3/kv/txn", &request).await.map_err(Failure::for_write)?;
+        let answer = self
+            .call("/v3/kv/txn", &request)
+            .await
+            .map_err(Failure::for_write)?;
         Ok(committed(&answer)?.is_some())
     }
 
@@ -155,11 +168,19 @@ impl Operator {
     /// Writes the layout record (version 2, `layout_id`), an empty node
     /// list and the shared read role, unless present. Idempotent.
     pub(crate) async fn set_up(&self, layout_id: u64) -> ControlPlaneResult<()> {
-        self.until_applied("/v3/auth/role/add", &json!({"name": READ_ROLE}), &["already exists"])
-            .await?;
+        self.until_applied(
+            "/v3/auth/role/add",
+            &json!({"name": READ_ROLE}),
+            &["already exists"],
+        )
+        .await?;
         let perm = self.range_perm("READ", "");
-        self.until_applied("/v3/auth/role/grant", &json!({"name": READ_ROLE, "perm": perm}), &[])
-            .await?;
+        self.until_applied(
+            "/v3/auth/role/grant",
+            &json!({"name": READ_ROLE, "perm": perm}),
+            &[],
+        )
+        .await?;
         self.decide(|| async {
             let snap = self.store.base().await?;
             if snap.layout_id != 0 && snap.members_rev != 0 {
@@ -175,15 +196,25 @@ impl Operator {
             let mut ops = Vec::new();
             let mut cmps = Vec::new();
             if snap.layout_id == 0 {
-                cmps.push(crate::layout2::kv::Cmp { key: LAYOUT_KEY.to_owned(), mod_rev: 0 });
+                cmps.push(crate::layout2::kv::Cmp {
+                    key: LAYOUT_KEY.to_owned(),
+                    mod_rev: 0,
+                });
                 ops.push(Op::Put {
                     key: LAYOUT_KEY.to_owned(),
-                    value: Value::Layout { version: 2, id: layout_id },
+                    value: Value::Layout {
+                        version: 2,
+                        id: layout_id,
+                    },
                     lease: None,
                 });
             }
             let mut request = self.store.etcd_txn(
-                &Txn { actor: Principal::Operator, cmps, ops },
+                &Txn {
+                    actor: Principal::Operator,
+                    cmps,
+                    ops,
+                },
                 snap.members_rev,
                 None,
             );
@@ -195,7 +226,10 @@ impl Operator {
                     }
                 }));
             }
-            let answer = self.call("/v3/kv/txn", &request).await.map_err(Failure::for_write)?;
+            let answer = self
+                .call("/v3/kv/txn", &request)
+                .await
+                .map_err(Failure::for_write)?;
             Ok(committed(&answer)?.map(|_| ()))
         })
         .await
@@ -247,7 +281,11 @@ impl Operator {
                     }
                 }
                 let mut request = self.store.etcd_txn(
-                    &Txn { actor: Principal::Operator, cmps: Vec::new(), ops },
+                    &Txn {
+                        actor: Principal::Operator,
+                        cmps: Vec::new(),
+                        ops,
+                    },
                     snap.members_rev,
                     public_key,
                 );
@@ -257,7 +295,10 @@ impl Operator {
                         "value": base64_encode(&codec::encode_members(&members)),
                     }
                 }));
-                let answer = self.call("/v3/kv/txn", &request).await.map_err(Failure::for_write)?;
+                let answer = self
+                    .call("/v3/kv/txn", &request)
+                    .await
+                    .map_err(Failure::for_write)?;
                 Ok(committed(&answer)?.map(|_| members.len()))
             })
             .await?;
@@ -268,11 +309,19 @@ impl Operator {
             &["already exists"],
         )
         .await?;
-        self.until_applied("/v3/auth/role/add", &json!({"name": role}), &["already exists"])
-            .await?;
+        self.until_applied(
+            "/v3/auth/role/add",
+            &json!({"name": role}),
+            &["already exists"],
+        )
+        .await?;
         let perm = self.range_perm("READWRITE", &format!("n/{x}/"));
-        self.until_applied("/v3/auth/role/grant", &json!({"name": role, "perm": perm}), &[])
-            .await?;
+        self.until_applied(
+            "/v3/auth/role/grant",
+            &json!({"name": role, "perm": perm}),
+            &[],
+        )
+        .await?;
         for role in [READ_ROLE, role.as_str()] {
             self.until_applied(
                 "/v3/auth/user/grant",
@@ -340,7 +389,10 @@ impl Operator {
 
     /// Step (a)'s role revocation alone (tests).
     #[cfg(test)]
-    pub(crate) async fn until_applied_for_tests(&self, x: &ClusterNodeId) -> ControlPlaneResult<()> {
+    pub(crate) async fn until_applied_for_tests(
+        &self,
+        x: &ClusterNodeId,
+    ) -> ControlPlaneResult<()> {
         self.until_applied(
             "/v3/auth/user/revoke",
             &json!({"name": x.as_str(), "role": node_role(x)}),
@@ -371,14 +423,21 @@ impl Operator {
         x: &ClusterNodeId,
     ) -> ControlPlaneResult<()> {
         self.decide(|| async {
-            let scope = Scope { graphs: vec![g.clone()], ..Scope::default() };
+            let scope = Scope {
+                graphs: vec![g.clone()],
+                ..Scope::default()
+            };
             let (snap, txn) = self
                 .store
                 .fixpoint(None, scope, |plane, _| {
-                    (ops::operator_write(plane, kind, g, e, x), OutOfScope::default())
+                    (
+                        ops::operator_write(plane, kind, g, e, x),
+                        OutOfScope::default(),
+                    )
                 })
                 .await?;
-            let txn = txn.map_err(|why| ControlPlaneError::Invalid(format!("operator record: {why}")))?;
+            let txn =
+                txn.map_err(|why| ControlPlaneError::Invalid(format!("operator record: {why}")))?;
             Ok(self.send(&snap, &txn, None).await?.then_some(()))
         })
         .await
@@ -387,7 +446,10 @@ impl Operator {
     /// The epoch an adoption of `g` names its candidate at: the logical
     /// epoch of the current record (the handed epoch of a handing record).
     pub(crate) async fn adoption_epoch(&self, g: &GraphId) -> ControlPlaneResult<Epoch> {
-        let scope = Scope { graphs: vec![g.clone()], ..Scope::default() };
+        let scope = Scope {
+            graphs: vec![g.clone()],
+            ..Scope::default()
+        };
         let (_, epoch) = self
             .store
             .fixpoint(None, scope, |plane, _| {
@@ -409,7 +471,11 @@ impl Operator {
 
     /// The adoption record naming `x` for `g` (ADR 0047 decisions 1 and 2):
     /// the tool's half of an adoption; `x` then adopts.
-    pub(crate) async fn assign_adoption(&self, g: &GraphId, x: &ClusterNodeId) -> ControlPlaneResult<Epoch> {
+    pub(crate) async fn assign_adoption(
+        &self,
+        g: &GraphId,
+        x: &ClusterNodeId,
+    ) -> ControlPlaneResult<Epoch> {
         let e = self.adoption_epoch(g).await?;
         self.write_record(OperatorKind::Adoption, g, e, x).await?;
         Ok(e)
@@ -419,11 +485,17 @@ impl Operator {
     /// matter (ADR 0047 decision 5, [`ops::operator_cleanup`]).
     pub(crate) async fn cleanup(&self, g: &GraphId, e: Epoch) -> ControlPlaneResult<()> {
         self.decide(|| async {
-            let scope = Scope { graphs: vec![g.clone()], ..Scope::default() };
+            let scope = Scope {
+                graphs: vec![g.clone()],
+                ..Scope::default()
+            };
             let (snap, txn) = self
                 .store
                 .fixpoint(None, scope, |plane, _| {
-                    (ops::operator_cleanup(plane, g, e, false), OutOfScope::default())
+                    (
+                        ops::operator_cleanup(plane, g, e, false),
+                        OutOfScope::default(),
+                    )
                 })
                 .await?;
             match txn {
@@ -439,9 +511,14 @@ impl Operator {
     // ----- Signing keys (ADR 0045 decision 3, ADR 0047 decisions 6 and 8) -----
 
     /// Registers a new active key of `x` (rotation, steps 1 and 2).
-    pub(crate) async fn add_key(&self, x: &ClusterNodeId, public_key: &[u8]) -> ControlPlaneResult<Kid> {
+    pub(crate) async fn add_key(
+        &self,
+        x: &ClusterNodeId,
+        public_key: &[u8],
+    ) -> ControlPlaneResult<Kid> {
         let kid = kid_of(public_key);
-        self.set_key_state(x, &kid, KeyState::Active, Some(public_key)).await?;
+        self.set_key_state(x, &kid, KeyState::Active, Some(public_key))
+            .await?;
         Ok(kid)
     }
 
@@ -461,9 +538,16 @@ impl Operator {
             let txn = Txn {
                 actor: Principal::Operator,
                 cmps: Vec::new(),
-                ops: vec![Op::Put { key, value: Value::Key(state), lease: None }],
+                ops: vec![Op::Put {
+                    key,
+                    value: Value::Key(state),
+                    lease: None,
+                }],
             };
-            Ok(self.send(&snap, &txn, public_key.as_deref()).await?.then_some(()))
+            Ok(self
+                .send(&snap, &txn, public_key.as_deref())
+                .await?
+                .then_some(()))
         })
         .await
     }

@@ -45,6 +45,13 @@ openssl x509 -req -in client.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -d
 chmod 644 ./*.pem
 
 cleanup() {
+    local status=$?
+    if [[ $status -ne 0 ]]; then
+        for i in 1 2 3; do
+            echo "## log of $id-e$i"
+            docker logs --tail 200 "$id-e$i" 2>&1 || true
+        done
+    fi
     for i in 1 2 3; do docker rm -f -v "$id-e$i" >/dev/null 2>&1 || true; done
     docker network rm "$id" >/dev/null 2>&1 || true
 }

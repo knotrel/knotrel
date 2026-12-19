@@ -55,10 +55,10 @@ use crate::token::TransferToken;
 use super::kv::{Cmp, Kv, Op, Principal, Txn, TxnError};
 use super::reader::{Current, Justification, LogicalView, Reader};
 use super::values::{
-    KeyState, Keyring, Kid, LAYOUT_KEY, MigrationVal, MoveVal, OperatorKind, OperatorRecord, Payload,
-    Phase, Receipt, Record, Reply, Signer, TenantVal, Value, claim_key, drain_key, graph_key, mark_key,
-    migration_key, move_key, node_key, operator_record_key, reply_key, reservations_key,
-    signing_key_key, tenant_key,
+    KeyState, Keyring, Kid, LAYOUT_KEY, MigrationVal, MoveVal, OperatorKind, OperatorRecord,
+    Payload, Phase, Receipt, Record, Reply, Signer, TenantVal, Value, claim_key, drain_key,
+    graph_key, mark_key, migration_key, move_key, node_key, operator_record_key, reply_key,
+    reservations_key, signing_key_key, tenant_key,
 };
 
 /// A deliberate protocol mutation, for checking that the gate catches it.
@@ -132,7 +132,12 @@ impl Plane {
     /// see [`Kv::partial`]), the public keys it read, and the node's own
     /// signer, if it has one. The etcd implementation runs [`prepare`] on
     /// it and translates the transactions; nothing is applied to it.
-    pub(crate) fn for_snapshot(kv: Kv, ring: Keyring, signer: Option<Signer>, layout_id: u64) -> Self {
+    pub(crate) fn for_snapshot(
+        kv: Kv,
+        ring: Keyring,
+        signer: Option<Signer>,
+        layout_id: u64,
+    ) -> Self {
         let signers: BTreeMap<ClusterNodeId, Signer> = signer
             .into_iter()
             .map(|signer| (signer.node.clone(), signer))

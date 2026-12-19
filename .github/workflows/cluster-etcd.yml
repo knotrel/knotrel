@@ -2,8 +2,8 @@ name: cluster-etcd
 
 # The etcd control plane of crates/knotrel-cluster against real etcd servers
 # that require TLS client certificates (ADR 0025), per-node etcd
-# authentication (ADR 0035) on a second etcd, and the crate's dependency
-# policy.
+# authentication (ADR 0035) on a second etcd, control-plane layout 2 on a
+# three-member etcd (#409), and the crate's dependency policy.
 on:
   push:
     branches:
@@ -15,6 +15,7 @@ on:
       - 'crates/knotrel-server/src/cluster.rs'
       - 'crates/knotrel-server/src/cluster/**'
       - 'scripts/start-test-etcd.sh'
+      - 'scripts/etcd-layout2-check.sh'
       - '.github/workflows/cluster-etcd.yml'
   pull_request:
     paths:
@@ -24,6 +25,7 @@ on:
       - 'crates/knotrel-server/src/cluster.rs'
       - 'crates/knotrel-server/src/cluster/**'
       - 'scripts/start-test-etcd.sh'
+      - 'scripts/etcd-layout2-check.sh'
       - '.github/workflows/cluster-etcd.yml'
   workflow_dispatch:
 
@@ -74,6 +76,11 @@ jobs:
         env:
           KNOTREL_TEST_ETCD_REQUIRED: '1'
         run: cargo test -p knotrel-server --locked --features test-support --lib cluster::etcd_auth_tests -- --ignored --nocapture
+      # Control-plane layout 2 (#409): three members with authentication on,
+      # faults (leader changes, partitions, lost answers, late requests) and
+      # model traces replayed against etcd.
+      - name: Layout 2 on a three-member etcd
+        run: bash scripts/etcd-layout2-check.sh "$RUNNER_TEMP/etcd-layout2" "${{ matrix.etcd }}"
       - name: etcd log
         if: failure()
         run: |

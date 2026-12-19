@@ -47,8 +47,8 @@ pub(crate) mod probe;
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value as Json, json};
 
@@ -172,7 +172,10 @@ impl TestFaults {
                 Err(Failure::Sent("test: the answer was lost".to_owned()))
             }
             Some(TestFault::HoldRequest) => {
-                self.held.lock().unwrap().push((path.to_owned(), request.clone()));
+                self.held
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), request.clone()));
                 Err(Failure::Sent("test: the request is held".to_owned()))
             }
         }
@@ -225,7 +228,10 @@ impl Snap {
     fn covers(&self, misses: &Misses) -> bool {
         misses.keys.iter().all(|key| self.keys.contains(key))
             && misses.prefixes.iter().all(|p| self.prefixes.contains(p))
-            && misses.leases.iter().all(|lease| self.leases.contains(lease))
+            && misses
+                .leases
+                .iter()
+                .all(|lease| self.leases.contains(lease))
     }
 
     /// Records one key read from etcd (name already mapped).
@@ -344,7 +350,10 @@ impl EtcdLayout2 {
             }
             let request = self.store.etcd_txn(txn, snap.members_rev, None);
             #[cfg(test)]
-            let sent = self.faults.call(&self.store.etcd, "/v3/kv/txn", &request).await;
+            let sent = self
+                .faults
+                .call(&self.store.etcd, "/v3/kv/txn", &request)
+                .await;
             #[cfg(not(test))]
             let sent = self.store.etcd.call("/v3/kv/txn", &request).await;
             let answer = match sent {
@@ -380,7 +389,6 @@ impl EtcdLayout2 {
         }
         failure.for_write()
     }
-
 }
 
 impl Store {
@@ -478,10 +486,10 @@ impl Store {
             snap.prefixes.insert(prefix);
         }
         for lease in misses.leases {
-            if snap.leases.insert(lease) {
-                if let Some(ttl_ms) = self.lease_ttl_ms(lease).await? {
-                    snap.live.insert(lease, ttl_ms);
-                }
+            if snap.leases.insert(lease)
+                && let Some(ttl_ms) = self.lease_ttl_ms(lease).await?
+            {
+                snap.live.insert(lease, ttl_ms);
             }
         }
         Ok(())
@@ -572,12 +580,7 @@ impl Store {
         loop {
             let kv = snap.kv(self.max_txn_ops);
             let partial = Arc::clone(kv.partial_state().expect("a partial store"));
-            let plane = Plane::for_snapshot(
-                kv,
-                snap.ring.clone(),
-                signer.cloned(),
-                snap.layout_id,
-            );
+            let plane = Plane::for_snapshot(kv, snap.ring.clone(), signer.cloned(), snap.layout_id);
             let (result, out_of_scope) = look(&plane, &scope);
             let misses = partial.take_misses();
             if misses.is_empty() && out_of_scope.is_empty() {
@@ -625,7 +628,11 @@ impl Store {
             .ops
             .iter()
             .map(|op| match op {
-                Op::Put { key: name, value, lease } => {
+                Op::Put {
+                    key: name,
+                    value,
+                    lease,
+                } => {
                     let mut put = json!({
                         "key": key(name),
                         "value": base64_encode(&codec::encode(value, public_key)),
@@ -645,7 +652,10 @@ impl Store {
 
     /// Runs `look` on the whole store at one revision (every key under the
     /// prefix, and the liveness of every lease the reader asks about).
-    pub(crate) async fn whole<R>(&self, look: impl Fn(&Plane) -> R) -> ControlPlaneResult<(Snap, R)> {
+    pub(crate) async fn whole<R>(
+        &self,
+        look: impl Fn(&Plane) -> R,
+    ) -> ControlPlaneResult<(Snap, R)> {
         self.whole_at(0, look).await
     }
 
@@ -761,9 +771,7 @@ fn prepare_as<T: Send + 'static>(
                 Ok(Step::Done(plan.finish(Revision::new(plane.kv.revision()))))
             } else {
                 Err(match writer {
-                    Some(owner) => ControlPlaneError::Conflict(Conflict::NotOwner {
-                        owner,
-                    }),
+                    Some(owner) => ControlPlaneError::Conflict(Conflict::NotOwner { owner }),
                     None => ControlPlaneError::Invalid(
                         "layout 2 role gap: a write without a designated writer".to_owned(),
                     ),

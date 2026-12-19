@@ -2,10 +2,10 @@
 
 mod auth;
 mod codec;
-#[allow(dead_code, reason = "wired to the server in W3 (#409)")]
-pub(crate) mod layout2;
 #[cfg(test)]
 mod fake;
+#[allow(dead_code, reason = "wired to the server in W3 (#409)")]
+pub(crate) mod layout2;
 mod observer;
 mod transport;
 mod watch;

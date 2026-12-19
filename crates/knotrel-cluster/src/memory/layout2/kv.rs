@@ -255,18 +255,34 @@ pub(crate) struct Kv {
 pub(crate) mod recording {
     use std::cell::RefCell;
 
-    use super::{ClusterNodeId, LeaseId, Principal, TxnError, Txn, Value};
+    use super::{ClusterNodeId, LeaseId, Principal, Txn, TxnError, Value};
 
     /// One event of the store, with the result the model gave it.
     #[derive(Clone, Debug)]
     pub(crate) enum Event {
         AddUser(ClusterNodeId),
         WriteRole(ClusterNodeId, bool),
-        Grant { lease: LeaseId, ttl_ms: u64 },
-        Revoke { actor: Principal, lease: LeaseId, result: Result<Vec<String>, TxnError> },
-        EndLease { lease: LeaseId, keys: Vec<String> },
-        Seed { key: String, value: Value },
-        Apply { txn: Txn, result: Result<u64, TxnError> },
+        Grant {
+            lease: LeaseId,
+            ttl_ms: u64,
+        },
+        Revoke {
+            actor: Principal,
+            lease: LeaseId,
+            result: Result<Vec<String>, TxnError>,
+        },
+        EndLease {
+            lease: LeaseId,
+            keys: Vec<String>,
+        },
+        Seed {
+            key: String,
+            value: Value,
+        },
+        Apply {
+            txn: Txn,
+            result: Result<u64, TxnError>,
+        },
     }
 
     #[derive(Debug, Default)]
@@ -419,7 +435,9 @@ impl Kv {
     /// Removes or restores a node's write role (`user revoke-role`).
     #[cfg(test)]
     pub(crate) fn set_write_role(&mut self, node: &ClusterNodeId, granted: bool) {
-        recording::push(&self.recording, || recording::Event::WriteRole(node.clone(), granted));
+        recording::push(&self.recording, || {
+            recording::Event::WriteRole(node.clone(), granted)
+        });
         if granted {
             self.revoked.remove(node);
         } else {
@@ -444,7 +462,10 @@ impl Kv {
             },
         );
         #[cfg(test)]
-        recording::push(&self.recording, || recording::Event::Grant { lease, ttl_ms });
+        recording::push(&self.recording, || recording::Event::Grant {
+            lease,
+            ttl_ms,
+        });
         lease
     }
 

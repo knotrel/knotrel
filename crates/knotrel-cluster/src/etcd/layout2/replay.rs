@@ -105,7 +105,8 @@ impl Report {
                     | (Outcome::CompareFailed, Outcome::LeaseNotFound)
             );
         if !same {
-            self.mismatches.push(format!("{what}: model {model:?}, etcd {etcd:?}"));
+            self.mismatches
+                .push(format!("{what}: model {model:?}, etcd {etcd:?}"));
         }
     }
 }
@@ -149,7 +150,10 @@ impl Replayer<'_> {
 
     fn etcd_lease(&self, lease: LeaseId) -> LeaseId {
         // A lease the model never granted maps to one etcd never granted.
-        self.leases.get(&lease).copied().unwrap_or(LeaseId::new(0x7fff_0000_0000_0001))
+        self.leases
+            .get(&lease)
+            .copied()
+            .unwrap_or(LeaseId::new(0x7fff_0000_0000_0001))
     }
 
     fn etcd_txn(&self, txn: &Txn) -> Json {
@@ -196,15 +200,22 @@ impl Replayer<'_> {
             Event::AddUser(x) => {
                 self.model.add_user(x.clone());
                 let password = format!("{x}-password");
-                self.operator.provision(&x, &password, None).await.expect("provisions");
-                self.clients.insert(x.clone(), self.env.client(x.as_str(), &password));
+                self.operator
+                    .provision(&x, &password, None)
+                    .await
+                    .expect("provisions");
+                self.clients
+                    .insert(x.clone(), self.env.client(x.as_str(), &password));
             }
             Event::WriteRole(x, granted) => {
                 self.model.set_write_role(&x, granted);
                 if granted {
                     self.operator.readmit(&x).await.expect("grants");
                 } else {
-                    self.operator.until_applied_for_tests(&x).await.expect("revokes");
+                    self.operator
+                        .until_applied_for_tests(&x)
+                        .await
+                        .expect("revokes");
                 }
             }
             Event::Grant { lease, ttl_ms } => {
@@ -213,11 +224,17 @@ impl Replayer<'_> {
                 }
                 let mirrored = self.model.grant(ttl_ms, 0);
                 assert_eq!(mirrored, lease, "the log replays to the same leases");
-                let answer = self.root("/v3/lease/grant", json!({"TTL": "3600", "ID": "0"})).await;
+                let answer = self
+                    .root("/v3/lease/grant", json!({"TTL": "3600", "ID": "0"}))
+                    .await;
                 let id = super::super::super::uint(answer.get("ID")).expect("an ID");
                 self.leases.insert(lease, LeaseId::new(id));
             }
-            Event::Revoke { actor, lease, result } => {
+            Event::Revoke {
+                actor,
+                lease,
+                result,
+            } => {
                 let mirrored = self.model.revoke(&actor, lease);
                 assert_eq!(mirrored, result, "the log replays to the same results");
                 let body = json!({"ID": self.etcd_lease(lease).get().to_string()});
@@ -228,14 +245,23 @@ impl Replayer<'_> {
                     Err(failure) if failure.is_lease_not_found() => Outcome::Applied,
                     other => etcd_outcome(other),
                 };
-                self.report.record(&format!("revoke {lease:?} by {actor:?}"), model_outcome(&result), etcd);
+                self.report.record(
+                    &format!("revoke {lease:?} by {actor:?}"),
+                    model_outcome(&result),
+                    etcd,
+                );
                 self.map_revisions_after_delete(&answer);
             }
             Event::EndLease { lease, keys } => {
                 let mirrored = self.model.end_lease(lease);
                 assert_eq!(mirrored, keys, "the log replays to the same results");
                 let body = json!({"ID": self.etcd_lease(lease).get().to_string()});
-                let answer = self.operator.store.etcd.call("/v3/lease/revoke", &body).await;
+                let answer = self
+                    .operator
+                    .store
+                    .etcd
+                    .call("/v3/lease/revoke", &body)
+                    .await;
                 if std::env::var("KNOTREL_TEST_L2_REPLAY_TRACE").is_ok() {
                     eprintln!("end {lease:?} -> {:?}: {answer:?}", self.leases.get(&lease));
                 }
@@ -245,7 +271,8 @@ impl Replayer<'_> {
                 let body = json!({"key": self.key(&key), "value": base64_encode(&codec::encode(&value, None))});
                 let answer = self.root("/v3/kv/put", body).await;
                 let model_rev = self.model.mod_rev(&key);
-                self.revisions.insert((key, model_rev), header_revision(&answer));
+                self.revisions
+                    .insert((key, model_rev), header_revision(&answer));
             }
             Event::Apply { txn, result } => {
                 self.report.transactions += 1;
@@ -255,9 +282,22 @@ impl Replayer<'_> {
                 let answer = self.client(&txn.actor).call("/v3/kv/txn", &request).await;
                 let etcd = etcd_outcome(&answer);
                 if std::env::var("KNOTREL_TEST_L2_REPLAY_TRACE").is_ok() {
-                    eprintln!("txn {:?} model {result:?} etcd {etcd:?}", txn.ops.iter().map(|op| match op { Op::Put { key, lease, .. } => format!("put {key} {lease:?}"), Op::Delete { key } => format!("del {key}") }).collect::<Vec<_>>());
+                    eprintln!(
+                        "txn {:?} model {result:?} etcd {etcd:?}",
+                        txn.ops
+                            .iter()
+                            .map(|op| match op {
+                                Op::Put { key, lease, .. } => format!("put {key} {lease:?}"),
+                                Op::Delete { key } => format!("del {key}"),
+                            })
+                            .collect::<Vec<_>>()
+                    );
                 }
-                let what = format!("txn by {:?} on {:?}", txn.actor, txn.ops.iter().map(Op::key).collect::<Vec<_>>());
+                let what = format!(
+                    "txn by {:?} on {:?}",
+                    txn.actor,
+                    txn.ops.iter().map(Op::key).collect::<Vec<_>>()
+                );
                 self.report.record(&what, model_outcome(&result), etcd);
                 if let (Ok(model_rev), Ok(answer), Outcome::Applied) = (&result, &answer, etcd) {
                     let revision = header_revision(answer);
@@ -307,11 +347,17 @@ impl Replayer<'_> {
             };
             let (value, _) = codec::decode(name, &kv.value);
             if value != entry.value {
-                self.report.state.push(format!("{name}: value {value:?} != model {:?}", entry.value));
+                self.report.state.push(format!(
+                    "{name}: value {value:?} != model {:?}",
+                    entry.value
+                ));
             }
             let lease = (kv.lease != 0).then(|| LeaseId::new(kv.lease));
             if lease != entry.lease.map(|lease| self.etcd_lease(lease)) {
-                self.report.state.push(format!("{name}: lease {lease:?} != model {:?}", entry.lease));
+                self.report.state.push(format!(
+                    "{name}: lease {lease:?} != model {:?}",
+                    entry.lease
+                ));
             }
             let expected = self.revisions.get(&(name.clone(), entry.mod_rev)).copied();
             if expected != Some(kv.mod_revision) {
@@ -330,7 +376,11 @@ impl Replayer<'_> {
 /// Runs one seed of `class` in the model and replays it against etcd.
 pub(super) async fn replay(env: &Env, class: Class, seed: u64) -> Report {
     let (outcome, events) = sim::run_recorded(class, seed);
-    assert!(outcome.violation.is_none(), "{class:?} seed {seed}: {:?}", outcome.violation);
+    assert!(
+        outcome.violation.is_none(),
+        "{class:?} seed {seed}: {:?}",
+        outcome.violation
+    );
     let operator = reset(env).await;
     let mut replayer = Replayer {
         env,
