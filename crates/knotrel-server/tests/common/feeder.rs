@@ -629,7 +629,8 @@ type ChainedDropPause = Arc<
 
 pub struct ControlledFaultProxy {
     listen_addr: SocketAddr,
-    target_addr: SocketAddr,
+    /// Where new connections are forwarded; [`Self::retarget`] changes it.
+    target_addr: Arc<std::sync::Mutex<SocketAddr>>,
     drop_next_response: Arc<AtomicBool>,
     drop_next_request: Arc<AtomicBool>,
     drop_resp_pattern: Arc<tokio::sync::Mutex<Option<&'static str>>>,
@@ -659,6 +660,8 @@ impl ControlledFaultProxy {
         let dropped_requests = Arc::new(AtomicUsize::new(0));
         let pause_hook: PauseHook = Arc::new(tokio::sync::Mutex::new(None));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let target_addr = Arc::new(std::sync::Mutex::new(target_addr));
+        let target_clone = target_addr.clone();
 
         let drop_flag = drop_next_response.clone();
         let drop_req_flag = drop_next_request.clone();
@@ -682,7 +685,7 @@ impl ControlledFaultProxy {
                         let Ok((mut client_stream, _)) = accept_res else {
                             continue;
                         };
-                        let target = target_addr;
+                        let target = *target_clone.lock().unwrap();
                         let drop_flag_clone = drop_flag.clone();
                         let drop_req_clone = drop_req_flag.clone();
                         let drop_resp_pat_task = drop_resp_pat_clone.clone();
@@ -867,6 +870,13 @@ impl ControlledFaultProxy {
             shutdown_tx: Some(shutdown_tx),
             task_handle: Some(task),
         })
+    }
+
+    /// Forwards connections accepted from now on to `target_addr`, for
+    /// example a restarted server that bound a new port. Clients keep using
+    /// the proxy's address.
+    pub fn retarget(&self, target_addr: SocketAddr) {
+        *self.target_addr.lock().unwrap() = target_addr;
     }
 
     /// Returns the listening socket address of this proxy.

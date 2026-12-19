@@ -8,12 +8,17 @@
 //! could still look held. Functional checks only; no performance claim.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+#[path = "common/listening.rs"]
+mod listening;
+
+use listening::{ANY_LOOPBACK_PORT, ServerLog};
 
 /// The `X-Knotrel-*` response headers of v1.4. A response of this file that
 /// carries any other one fails, so a cluster header cannot appear unnoticed.
@@ -101,20 +106,19 @@ fn http(address: SocketAddr, method: &str, path: &str, body: &str) -> Option<(u1
 struct Binary {
     child: Child,
     address: SocketAddr,
+    log: ServerLog,
 }
 
 impl Binary {
     fn start(dir: &TempDir) -> Self {
-        let address = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
+        let log = ServerLog::new("published-binary");
         let mut command = Command::new(env!("CARGO_BIN_EXE_knotrel-server"));
         command
             .env_clear()
-            .env("KNOTREL_ADDR", address.to_string())
+            .env("KNOTREL_ADDR", ANY_LOOPBACK_PORT)
             .env("KNOTREL_DATA_DIR", dir.path())
-            .stdout(Stdio::null())
+            .env("LOG_FORMAT", "json")
+            .stdout(log.stdio())
             .stderr(Stdio::null());
         for name in ["LLVM_PROFILE_FILE", "SYSTEMROOT", "TEMP", "TMP"] {
             if let Ok(value) = std::env::var(name) {
@@ -123,14 +127,25 @@ impl Binary {
         }
         let mut binary = Self {
             child: command.spawn().unwrap(),
-            address,
+            address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            log,
         };
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Some(status) = binary.child.try_wait().unwrap() {
-                panic!("the server exited before becoming ready: {status}");
+                panic!(
+                    "the server exited before becoming ready: {status}\nserver stdout:\n{}",
+                    binary.log.text()
+                );
             }
-            if let Some((200, _)) = http(address, "GET", "/ready", "") {
+            if binary.address.port() == 0
+                && let Some(bound) = binary.log.address()
+            {
+                binary.address = bound;
+            }
+            if binary.address.port() != 0
+                && let Some((200, _)) = http(binary.address, "GET", "/ready", "")
+            {
                 return binary;
             }
             assert!(Instant::now() < deadline, "the server never became ready");

@@ -3,59 +3,42 @@
 //! These spawn the real binary and bind loopback sockets, so they need an
 //! environment that permits local networking.
 //!
-//! # Parallelism note
+//! # Ports
 //!
-//! [`Server::start`] serialises the port-allocation → server-ready window with
-//! [`START_LOCK`]. This prevents a potential TOCTOU race: `free_address()` drops its
-//! listener before the server process has had a chance to bind the same port,
-//! so two tests running in parallel could receive the same OS-assigned port and
-//! interfere with each other's sockets. The lock ensures only
-//! one test occupies that critical window at a time; once the server is
-//! confirmed ready the lock is released and the remaining test body runs freely.
+//! [`Server::start`] lets the server bind port 0 and reads the address it got
+//! from the JSON startup log (see `common/listening.rs`). Picking a free port
+//! in the test and handing it to the server let a parallel test take the port
+//! in between.
 #![cfg(unix)]
 
 use std::{
     io::{Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     process::{Child, Command, ExitStatus, Stdio},
-    sync::{Mutex, OnceLock},
     thread::sleep,
     time::{Duration, Instant},
 };
 
-/// Serialises the `free_address() → server ready` window across all tests.
-///
-/// Note: While ephemeral port collisions under concurrent execution and socket
-/// closures during shutdown transitions are plausible contributing factors, the
-/// historical cause of intermittent `ConnectionReset` panics in earlier test runs
-/// remains formally unproven and not conclusively confirmed.
-static START_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+#[path = "common/listening.rs"]
+mod listening;
 
-fn acquire_start_lock() -> std::sync::MutexGuard<'static, ()> {
-    START_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-}
+use listening::{ANY_LOOPBACK_PORT, ServerLog};
 
 const STEP: Duration = Duration::from_secs(10);
 
-fn free_address() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap()
-}
-
 struct Server {
     child: Child,
+    /// Unknown (port 0) until the server logs the address it bound.
     address: SocketAddr,
+    log: ServerLog,
 }
 
 impl Server {
-    fn spawn(address: SocketAddr, extra: &[(&str, &str)]) -> Child {
+    fn command(address: &str, extra: &[(&str, &str)]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_knotrel-server"));
         command
             .env_clear()
-            .env("KNOTREL_ADDR", address.to_string())
+            .env("KNOTREL_ADDR", address)
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
@@ -64,17 +47,18 @@ impl Server {
         for (key, value) in extra {
             command.env(key, value);
         }
-        command.spawn().unwrap()
+        command
     }
 
+    /// Starts a server on a port of its own and waits until it is ready.
     fn start(extra: &[(&str, &str)]) -> Self {
-        // Hold the start lock for the entire port-allocation → server-ready
-        // critical section; see module doc for the rationale.
-        let _guard = acquire_start_lock();
-        let address = free_address();
+        let log = ServerLog::new("process");
+        let mut command = Self::command(ANY_LOOPBACK_PORT, extra);
+        command.env("LOG_FORMAT", "json").stdout(log.stdio());
         let mut server = Self {
-            child: Self::spawn(address, extra),
-            address,
+            child: command.spawn().unwrap(),
+            address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            log,
         };
         server.wait_ready();
         server
@@ -84,7 +68,24 @@ impl Server {
         let deadline = Instant::now() + STEP;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                panic!("server exited before becoming ready: {status}");
+                panic!(
+                    "server exited before becoming ready: {status}\nserver stdout:\n{}",
+                    self.log.text()
+                );
+            }
+            if self.address.port() == 0 {
+                match self.log.address() {
+                    Some(bound) => self.address = bound,
+                    None => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "server never logged its address\nserver stdout:\n{}",
+                            self.log.text()
+                        );
+                        sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                }
             }
             match TcpStream::connect(self.address) {
                 Ok(mut stream) => match try_request(&mut stream, "GET", "/ready", "") {
@@ -339,23 +340,13 @@ fn sigint_is_a_graceful_shutdown() {
 
 #[test]
 fn restart_starts_with_an_empty_graph() {
-    let _guard = acquire_start_lock();
-    let address = free_address();
-    let mut first = Server {
-        child: Server::spawn(address, &[]),
-        address,
-    };
-    first.wait_ready();
+    let mut first = Server::start(&[]);
     let link = r#"{"op":"link","source":"1","target":"2"}"#;
     assert_eq!(call(&first, "POST", "/v1/operations", link).0, 200);
     first.signal("TERM");
     assert_eq!(first.wait_exit(STEP).code(), Some(0));
 
-    let mut second = Server {
-        child: Server::spawn(address, &[]),
-        address,
-    };
-    second.wait_ready();
+    let second = Server::start(&[]);
     let (status, stats) = call(&second, "GET", "/v1/stats", "");
     assert_eq!(status, 200);
     assert!(stats.contains(r#""node_count":0"#), "{stats}");
@@ -486,10 +477,9 @@ fn drain_deadline_exit_status_is_distinct() {
 
 #[test]
 fn failed_bind_exits_with_an_error() {
-    let _guard = acquire_start_lock();
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = occupied.local_addr().unwrap();
-    let mut child = Server::spawn(address, &[]);
+    let mut child = Server::command(&address.to_string(), &[]).spawn().unwrap();
     let deadline = Instant::now() + STEP;
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -573,7 +563,10 @@ fn second_signal_during_drain_forces_immediate_exit() {
 
 #[test]
 fn json_logging_startup() {
-    let mut server = Server::start(&[("LOG_FORMAT", "json")]);
+    // `Server::start` already sets `LOG_FORMAT=json` and finds the address in
+    // that log.
+    let mut server = Server::start(&[]);
+    assert_eq!(server.log.address(), Some(server.address));
     assert_eq!(
         call(&server, "GET", "/health", ""),
         (200, r#"{"status":"ok"}"#.into())
