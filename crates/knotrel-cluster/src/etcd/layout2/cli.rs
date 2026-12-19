@@ -327,7 +327,10 @@ async fn dispatch(args: &[String], env: Env<'_>) -> Done {
             )?;
             provision(env, &parsed).await
         }
-        "generate-key" => generate_key(&Parsed::new(rest, 1, &[], &[])?),
+        "generate-key" => {
+            let path = PathBuf::from(Parsed::new(rest, 1, &[], &[])?.positional[0]);
+            blocking(move || generate_key(&path)).await?
+        }
         "exclude" => exclude(env, &Parsed::new(rest, 1, &[], CHANGE)?).await,
         "assign-adoption" => assign_adoption(env, &Parsed::new(rest, 2, &[], CHANGE)?).await,
         "upgrade-layout" => {
@@ -498,7 +501,7 @@ const CREDENTIALS: [(&str, &str); 3] = [
 ];
 
 impl Connection {
-    fn from_env(env: Env<'_>) -> Result<Self, Fail> {
+    async fn from_env(env: Env<'_>) -> Result<Self, Fail> {
         let set = |name: &str| env(name).filter(|value| !value.trim().is_empty());
         let required = |name: &str| set(name).ok_or_else(|| refused(format!("{name} is not set")));
         let mut files = Vec::new();
@@ -512,7 +515,14 @@ impl Connection {
                     None => format!("{operator} is not set"),
                 }));
             };
-            if set(node).is_some_and(|node_file| same_file(&node_file, &file)) {
+            let shared = match set(node) {
+                Some(node_file) => {
+                    let operator_file = file.clone();
+                    blocking(move || same_file(&node_file, &operator_file)).await?
+                }
+                None => false,
+            };
+            if shared {
                 return Err(refused(format!(
                     "{operator} names the same file as {node}: the operator needs credentials \
                      of its own, never a node's"
@@ -597,6 +607,17 @@ fn same_file(a: &str, b: &str) -> bool {
             (std::fs::canonicalize(a), std::fs::canonicalize(b)),
             (Ok(a), Ok(b)) if a == b
         )
+}
+
+/// Runs blocking file work (reading a password file, creating a key file,
+/// resolving paths) on the runtime's blocking pool, so no async task blocks
+/// its thread. The error names no file content.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> ControlPlaneResult<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| ControlPlaneError::Invalid("a file operation did not complete".to_owned()))
 }
 
 fn node_id(text: &str) -> Result<ClusterNodeId, Fail> {
@@ -725,7 +746,7 @@ async fn upgrade_layout(env: Env<'_>, step: &str, rest: &[&str]) -> Done {
     let (valued, what): (&[&str], &str) = match step {
         "status" => {
             Parsed::new(rest, 0, &[], &[])?;
-            let connection = Connection::from_env(env)?;
+            let connection = Connection::from_env(env).await?;
             connection.members(&connection.operator()?).await?;
             return status(&connection.upgrade()?).await;
         }
@@ -746,7 +767,7 @@ async fn upgrade_layout(env: Env<'_>, step: &str, rest: &[&str]) -> Done {
         _ => None,
     };
     let mode = parsed.confirmed(what)?;
-    let connection = Connection::from_env(env)?;
+    let connection = Connection::from_env(env).await?;
     connection.members(&connection.operator()?).await?;
     let tool = connection.probed().await?.upgrade()?;
     let backup = backup.unwrap_or_default();
@@ -834,7 +855,7 @@ async fn init(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
     } else {
         Mode::Apply
     };
-    let connection = Connection::from_env(env)?;
+    let connection = Connection::from_env(env).await?;
     let operator = connection.operator()?;
     connection.members(&operator).await?;
     let fresh = connection.probed().await?.upgrade()?.check_fresh().await?;
@@ -876,8 +897,9 @@ async fn provision(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
         Mode::Apply
     };
     // Read even in a dry run, so it fails as the change would.
-    let password = read_password(Path::new(password_file))?;
-    let connection = Connection::from_env(env)?;
+    let path = PathBuf::from(password_file);
+    let password = blocking(move || read_password(&path)).await??;
+    let connection = Connection::from_env(env).await?;
     let operator = Operator::new(connection.probed().await?.store()?);
     connection.members(&operator).await?;
     let mut lines = Lines::starting(mode);
@@ -974,7 +996,7 @@ async fn provisioned(
 async fn exclude(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
     let node = node_id(parsed.positional[0])?;
     let mode = parsed.confirmed("exclude")?;
-    let connection = Connection::from_env(env)?;
+    let connection = Connection::from_env(env).await?;
     let operator = connection.operator()?;
     provisioned(&connection, &operator, &node).await?;
     let mut lines = Lines::starting(mode);
@@ -1063,7 +1085,7 @@ async fn assign_adoption(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
     let g = argument(GraphId::new(parsed.positional[0]))?;
     let candidate = node_id(parsed.positional[1])?;
     let mode = parsed.confirmed("assign-adoption")?;
-    let connection = Connection::from_env(env)?;
+    let connection = Connection::from_env(env).await?;
     let operator = Operator::new(connection.probed().await?.store()?);
     let owner = operator.catalog_owner(&g).await?;
     if owner == candidate {
@@ -1155,13 +1177,12 @@ where
     }
 }
 
-/// `generate-key <path>`: writes a new Ed25519 key pair (PKCS #8 v2, DER)
+/// `generate-key <path>` (on the blocking pool, see [`blocking`]): writes a new Ed25519 key pair (PKCS #8 v2, DER)
 /// to the new file `path`, readable by its owner only on Unix, and prints
 /// its public key and key id, never the private key. Never replaces a file:
 /// a key in use is retired by rotation, not overwritten.
-fn generate_key(parsed: &Parsed<'_>) -> Done {
+fn generate_key(path: &Path) -> Done {
     use ring::signature::{Ed25519KeyPair, KeyPair};
-    let path = Path::new(parsed.positional[0]);
     if path.exists() {
         return Err(refused(format!(
             "{} exists: generate-key never replaces a key file; choose a new path or move \

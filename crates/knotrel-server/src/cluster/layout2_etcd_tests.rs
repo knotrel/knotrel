@@ -514,7 +514,11 @@ fn field<'a>(text: &'a str, name: &str) -> &'a str {
 /// password file and its key file.
 async fn provision_with_commands(env: &Env, name: &str) -> (PathBuf, PathBuf) {
     let key = env.secrets.join(format!("cli-{name}.key"));
-    let _ = std::fs::remove_file(&key);
+    let stale = key.clone();
+    tokio::task::spawn_blocking(move || std::fs::remove_file(stale))
+        .await
+        .unwrap()
+        .ok();
     let generated = cluster_command(env, &["generate-key", key.to_str().unwrap()])
         .await
         .unwrap();

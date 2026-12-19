@@ -1288,6 +1288,24 @@ fn refused<T: std::fmt::Debug>(result: Result<T, crate::OperatorCommandError>, t
     }
 }
 
+/// Removes a file a previous run left, off the async task.
+async fn remove_stale(path: &std::path::Path) {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || std::fs::remove_file(path))
+        .await
+        .expect("the removal finishes")
+        .ok();
+}
+
+/// Reads a file, off the async task.
+async fn read_file(path: &std::path::Path) -> Vec<u8> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || std::fs::read(path))
+        .await
+        .expect("the read finishes")
+        .expect("the file reads")
+}
+
 /// The value of `name: value` in a command's output.
 fn field<'a>(text: &'a str, name: &str) -> &'a str {
     text.lines()
@@ -1341,7 +1359,7 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
     check_upgraded(&env, &keys, &before).await;
     // A fourth node: its key, then its provisioning.
     let key_file = env.secrets.join("n4.pk8");
-    let _ = std::fs::remove_file(&key_file);
+    remove_stale(&key_file).await;
     let generated = cli(&env, &["generate-key", key_file.to_str().unwrap()])
         .await
         .unwrap();
@@ -1361,7 +1379,7 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
     .unwrap();
     assert_eq!(field(&provisioned, "members"), "4");
     assert_eq!(field(&provisioned, "kid"), field(&generated, "kid"));
-    let pkcs8 = std::fs::read(&key_file).unwrap();
+    let pkcs8 = read_file(&key_file).await;
     let n4 = start(layout2_client(&env, "n4", &pkcs8), "n4").await;
     n4.create_active(&gid("n4-graph"), TenantId::local_default(), None)
         .await;
@@ -1425,7 +1443,7 @@ async fn init_sets_up_a_fresh_cluster_and_refuses_layout1() {
     assert_eq!(field(&status, "layout_id"), layout_id);
     // A node on it, provisioned with its key.
     let key_file = env.secrets.join("init-n1.pk8");
-    let _ = std::fs::remove_file(&key_file);
+    remove_stale(&key_file).await;
     let generated = cli(&env, &["generate-key", key_file.to_str().unwrap()])
         .await
         .unwrap();
@@ -1443,7 +1461,7 @@ async fn init_sets_up_a_fresh_cluster_and_refuses_layout1() {
     )
     .await
     .unwrap();
-    let pkcs8 = std::fs::read(&key_file).unwrap();
+    let pkcs8 = read_file(&key_file).await;
     let n1 = start(layout2_client(&env, "n1", &pkcs8), "n1").await;
     assert_eq!(
         n1.create_active(&gid("fresh"), TenantId::local_default(), None)
@@ -1483,7 +1501,7 @@ async fn assign_adoption_excludes_the_owner_then_names_the_candidate() {
     let mut nodes = Vec::new();
     for name in ["a", "b"] {
         let key_file = env.secrets.join(format!("adopt-{name}.pk8"));
-        let _ = std::fs::remove_file(&key_file);
+        remove_stale(&key_file).await;
         let generated = cli(&env, &["generate-key", key_file.to_str().unwrap()])
             .await
             .unwrap();
@@ -1501,7 +1519,7 @@ async fn assign_adoption_excludes_the_owner_then_names_the_candidate() {
         )
         .await
         .unwrap();
-        let pkcs8 = std::fs::read(&key_file).unwrap();
+        let pkcs8 = read_file(&key_file).await;
         nodes.push(start(layout2_client(&env, name, &pkcs8), name).await);
     }
     let [a, b] = &nodes[..] else { unreachable!() };
