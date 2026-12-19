@@ -46,13 +46,16 @@
 //! limits and malformed envelopes.
 
 mod common;
+#[path = "common/listening.rs"]
+mod listening;
 
 use common::feeder::{ExternalFeederClient, HttpResponse};
+use listening::{ANY_LOOPBACK_PORT, ServerLog};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt::Write as _,
-    net::{SocketAddr, TcpListener},
+    net::SocketAddr,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
@@ -1199,21 +1202,22 @@ struct Server {
     child: Child,
     client: ExternalFeederClient,
     stderr_path: std::path::PathBuf,
+    log: ServerLog,
 }
 
 impl Server {
     async fn spawn(spec: ServerSpec) -> Self {
-        // Reserve a free loopback port (the listener is closed before spawn).
-        let address: SocketAddr = TcpListener::bind("127.0.0.1:0")
-            .and_then(|l| l.local_addr())
-            .expect("reserve a loopback port");
+        // The server binds a port of its own and logs it; see `listening`.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let log = ServerLog::new("soak");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_knotrel-server"));
         for (k, _) in std::env::vars() {
             if k.starts_with("KNOTREL_") {
                 cmd.env_remove(k);
             }
         }
-        cmd.env("KNOTREL_ADDR", address.to_string())
+        cmd.env("KNOTREL_ADDR", ANY_LOOPBACK_PORT)
+            .env("LOG_FORMAT", "json")
             .env(
                 "KNOTREL_MODE",
                 if spec.managed {
@@ -1234,15 +1238,17 @@ impl Server {
         let stderr_path = std::env::temp_dir().join(format!(
             "knotrel_soak_{}_{}.stderr",
             std::process::id(),
-            address.port()
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let stderr = std::fs::File::create(&stderr_path).expect("create stderr capture");
-        cmd.stdout(Stdio::null()).stderr(Stdio::from(stderr));
+        cmd.stdout(log.stdio()).stderr(Stdio::from(stderr));
         let child = cmd.spawn().expect("spawn knotrel-server");
         let mut server = Self {
             child,
-            client: ExternalFeederClient::new(address, "soak"),
+            // Pointed at the bound address once the server logs it.
+            client: ExternalFeederClient::new(SocketAddr::from(([127, 0, 0, 1], 0)), "soak"),
             stderr_path,
+            log,
         };
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1252,7 +1258,13 @@ impl Server {
                     server.stderr_tail()
                 );
             }
-            if let Ok(r) = server.client.raw_request("GET", "/health", &[], "").await
+            if server.client.address.port() == 0
+                && let Some(bound) = server.log.address()
+            {
+                server.client.address = bound;
+            }
+            if server.client.address.port() != 0
+                && let Ok(r) = server.client.raw_request("GET", "/health", &[], "").await
                 && r.status == 200
             {
                 return server;
