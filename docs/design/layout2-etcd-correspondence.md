@@ -155,7 +155,16 @@ the gate's figures are unchanged. In it:
   which leaves an incomplete assignment that decision 2 lets the tool
   replace.
 
-SPLIT_RESULTS
+**Results.** 10,000 seeds of each of the 8 classes in this mode, all with
+no violation of any gate property.
+- Two classes adopt. In Adoption, 5,342 candidate sides were prepared
+  after the record and all applied; in NodeFaults, 5,164 were prepared and
+  all applied.
+- A candidate whose re-read no longer allowed its side (the record
+  replaced, or the graph moved on) prepared nothing and wrote nothing.
+  These cases are not counted.
+- The other six classes never reach an adoption, so the mode does not
+  change their runs. They are included as a check.
 
 On etcd, `concurrent_operators_assign_one_holder` runs two tool instances
 assigning one graph to two candidates. Decision 2 lets a second record
