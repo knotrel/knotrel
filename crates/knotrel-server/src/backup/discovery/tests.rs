@@ -26,7 +26,7 @@ use crate::auth::{Authentication, GatewayIdentity};
 use crate::graphs::Graphs;
 use crate::migration::requests::round;
 use crate::migration::test_support::{
-    Build, Node, TempDir, create, keep_lease, link, node_built, post_json,
+    Build, Node, TempDir, create, keep_lease, link, node_built, post_json, refused,
 };
 
 /// Logs every event to nowhere for the current thread, so the fields of
@@ -367,9 +367,7 @@ async fn nodes_that_are_down_hang_or_answer_wrongly_make_the_listing_partial() {
     let backup = back_up(&n0, &id).await;
 
     // n1 is down: nothing listens at its internal URL.
-    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let down = format!("http://{}", closed.local_addr().unwrap());
-    drop(closed);
+    let (_held, down) = refused();
     let _n1 = node_at(&plane, "n1", down).await;
     // n2 accepts connections and never answers.
     let hanging = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
