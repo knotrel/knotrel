@@ -356,7 +356,16 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
         moved.body
     );
     assert_eq!(moved.code(), "wrong_node");
-    assert!(reasons(&n1).await.is_empty(), "{:?}", reasons(&n1).await);
+    // n1 may still be claiming the graph it created: wait until it is ready.
+    let ready_by = Instant::now() + Duration::from_secs(15);
+    loop {
+        let causes = reasons(&n1).await;
+        if causes.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < ready_by, "n1 not ready: {causes:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 
     // The exclusion: n1 stops serving before the operator's wait ends.
     let started = Instant::now();
