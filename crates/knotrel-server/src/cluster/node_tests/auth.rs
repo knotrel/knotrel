@@ -259,6 +259,7 @@ async fn a_transition_node_records_that_it_saw_authentication_on() {
         etcd_auth: EtcdAuthMode::Transition,
         telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
         internal_tls: None,
+        layout: None,
         internal_loopback: false,
     };
     let error = verify_etcd_auth(&link, &dir).await.unwrap_err();
@@ -303,6 +304,7 @@ fn link_to(plane: Arc<ScriptedPlane>, mode: EtcdAuthMode) -> ControlPlaneLink {
         etcd_auth: mode,
         telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
         internal_tls: None,
+        layout: None,
         internal_loopback: false,
     }
 }

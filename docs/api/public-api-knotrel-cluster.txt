@@ -382,6 +382,7 @@ impl core::marker::UnsafeUnpin for knotrel_cluster::CutoverPosition
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CutoverPosition
 impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CutoverPosition
 pub knotrel_cluster::CutoverPosition::0: u64
+pub const knotrel_cluster::DEFAULT_MAX_TXN_OPS: usize = 128usize
 pub struct knotrel_cluster::DestinationMove { /* private fields */ }
 impl core::fmt::Debug for knotrel_cluster::DestinationMove
 impl core::marker::Freeze for knotrel_cluster::DestinationMove
@@ -611,7 +612,24 @@ impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
 impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
 pub fn knotrel_cluster::EtcdControlPlane::connect(config: knotrel_cluster::EtcdConfig) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
 pub fn knotrel_cluster::EtcdControlPlane::connect_with_auth(config: knotrel_cluster::EtcdConfig, auth: knotrel_cluster::EtcdAuth) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
+pub fn knotrel_cluster::EtcdControlPlane::layout_version(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<u64>>
 pub fn knotrel_cluster::EtcdControlPlane::with_observer(self, observer: alloc::sync::Arc<dyn knotrel_cluster::EtcdObserver>) -> Self
+pub struct knotrel_cluster::EtcdLayout2 { /* private fields */ }
+impl core::fmt::Debug for knotrel_cluster::EtcdLayout2
+impl !core::marker::Freeze for knotrel_cluster::EtcdLayout2
+impl core::marker::Send for knotrel_cluster::EtcdLayout2
+impl core::marker::Sync for knotrel_cluster::EtcdLayout2
+impl core::marker::Unpin for knotrel_cluster::EtcdLayout2
+impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdLayout2
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdLayout2
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdLayout2
+impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdLayout2
+pub fn knotrel_cluster::EtcdLayout2::admission(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Layout2Admission>>
+pub fn knotrel_cluster::EtcdLayout2::check_write_role(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::WriteRoleCheck>>
+pub fn knotrel_cluster::EtcdLayout2::connect(etcd: knotrel_cluster::EtcdControlPlane, key: knotrel_cluster::NodeSigningKey, max_txn_ops: usize) -> Self
+pub fn knotrel_cluster::EtcdLayout2::is_excluded(&self) -> bool
+pub fn knotrel_cluster::EtcdLayout2::max_txn_ops(&self) -> usize
+pub fn knotrel_cluster::EtcdLayout2::node_id(&self) -> &knotrel_cluster::ClusterNodeId
 pub trait knotrel_cluster::EtcdObserver: core::marker::Send + core::marker::Sync + core::fmt::Debug
 pub fn knotrel_cluster::EtcdObserver::authentication(&self, reason: knotrel_cluster::EtcdAuthReason, outcome: knotrel_cluster::EtcdAuthOutcome)
 pub fn knotrel_cluster::EtcdObserver::request(&self, rpc: knotrel_cluster::EtcdRpc, outcome: knotrel_cluster::EtcdOutcome, elapsed: core::time::Duration)
@@ -736,6 +754,25 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::GraphState
 pub knotrel_cluster::GraphState::Active
 pub knotrel_cluster::GraphState::Deleting
 pub knotrel_cluster::GraphState::Loading
+pub struct knotrel_cluster::Layout2Admission
+impl core::clone::Clone for knotrel_cluster::Layout2Admission
+impl core::cmp::Eq for knotrel_cluster::Layout2Admission
+impl core::cmp::PartialEq for knotrel_cluster::Layout2Admission
+impl core::fmt::Debug for knotrel_cluster::Layout2Admission
+impl core::marker::Freeze for knotrel_cluster::Layout2Admission
+impl core::marker::Send for knotrel_cluster::Layout2Admission
+impl core::marker::StructuralPartialEq for knotrel_cluster::Layout2Admission
+impl core::marker::Sync for knotrel_cluster::Layout2Admission
+impl core::marker::Unpin for knotrel_cluster::Layout2Admission
+impl core::marker::UnsafeUnpin for knotrel_cluster::Layout2Admission
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Layout2Admission
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Layout2Admission
+pub knotrel_cluster::Layout2Admission::key: core::option::Option<knotrel_cluster::SigningKeyState>
+pub knotrel_cluster::Layout2Admission::layout_id: u64
+pub knotrel_cluster::Layout2Admission::limit: usize
+pub knotrel_cluster::Layout2Admission::members: usize
+pub fn knotrel_cluster::Layout2Admission::near_limit(&self) -> bool
+pub knotrel_cluster::Layout2Admission::provisioned: bool
 pub struct knotrel_cluster::LeaseGrant
 impl core::clone::Clone for knotrel_cluster::LeaseGrant
 impl core::clone::TrivialClone for knotrel_cluster::LeaseGrant
@@ -817,6 +854,21 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ManualClock
 pub fn knotrel_cluster::ManualClock::advance(&self, by: core::time::Duration)
 pub fn knotrel_cluster::ManualClock::new() -> Self
 pub fn knotrel_cluster::ManualClock::now_ms(&self) -> u64
+pub struct knotrel_cluster::MemberLimit
+impl core::clone::Clone for knotrel_cluster::MemberLimit
+impl core::cmp::Eq for knotrel_cluster::MemberLimit
+impl core::cmp::PartialEq for knotrel_cluster::MemberLimit
+impl core::fmt::Debug for knotrel_cluster::MemberLimit
+impl core::marker::Freeze for knotrel_cluster::MemberLimit
+impl core::marker::Send for knotrel_cluster::MemberLimit
+impl core::marker::StructuralPartialEq for knotrel_cluster::MemberLimit
+impl core::marker::Sync for knotrel_cluster::MemberLimit
+impl core::marker::Unpin for knotrel_cluster::MemberLimit
+impl core::marker::UnsafeUnpin for knotrel_cluster::MemberLimit
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MemberLimit
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MemberLimit
+pub knotrel_cluster::MemberLimit::endpoint: alloc::string::String
+pub knotrel_cluster::MemberLimit::exact: bool
 pub struct knotrel_cluster::MemoryClient { /* private fields */ }
 impl core::clone::Clone for knotrel_cluster::MemoryClient
 impl core::fmt::Debug for knotrel_cluster::MemoryClient
@@ -1014,6 +1066,25 @@ pub knotrel_cluster::NodeRegistration::internal_url: alloc::string::String
 pub knotrel_cluster::NodeRegistration::lease: knotrel_cluster::LeaseId
 pub knotrel_cluster::NodeRegistration::node: knotrel_cluster::ClusterNodeId
 pub fn knotrel_cluster::NodeRegistration::validate(&self) -> core::result::Result<(), knotrel_cluster::ControlPlaneError>
+pub struct knotrel_cluster::NodeSigningKey { /* private fields */ }
+impl core::clone::Clone for knotrel_cluster::NodeSigningKey
+impl core::cmp::Eq for knotrel_cluster::NodeSigningKey
+impl core::cmp::PartialEq for knotrel_cluster::NodeSigningKey
+impl core::fmt::Debug for knotrel_cluster::NodeSigningKey
+impl core::marker::Freeze for knotrel_cluster::NodeSigningKey
+impl core::marker::Send for knotrel_cluster::NodeSigningKey
+impl core::marker::StructuralPartialEq for knotrel_cluster::NodeSigningKey
+impl core::marker::Sync for knotrel_cluster::NodeSigningKey
+impl core::marker::Unpin for knotrel_cluster::NodeSigningKey
+impl core::marker::UnsafeUnpin for knotrel_cluster::NodeSigningKey
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NodeSigningKey
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NodeSigningKey
+pub fn knotrel_cluster::NodeSigningKey::from_pkcs8(node: knotrel_cluster::ClusterNodeId, document: &[u8]) -> knotrel_cluster::ControlPlaneResult<Self>
+pub fn knotrel_cluster::NodeSigningKey::generate_pkcs8() -> knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<u8>>
+pub fn knotrel_cluster::NodeSigningKey::kid(&self) -> &str
+pub fn knotrel_cluster::NodeSigningKey::load(node: knotrel_cluster::ClusterNodeId, path: &std::path::Path) -> knotrel_cluster::ControlPlaneResult<Self>
+pub fn knotrel_cluster::NodeSigningKey::node(&self) -> &knotrel_cluster::ClusterNodeId
+pub fn knotrel_cluster::NodeSigningKey::public_key(&self) -> alloc::vec::Vec<u8>
 pub enum knotrel_cluster::Observed
 impl core::clone::Clone for knotrel_cluster::Observed
 impl core::cmp::Eq for knotrel_cluster::Observed
@@ -1133,6 +1204,24 @@ pub const knotrel_cluster::Room::UNBOUNDED: Self
 pub knotrel_cluster::Room::bytes: core::option::Option<u64>
 pub fn knotrel_cluster::Room::fits(self, graphs: u64, bytes: u64) -> bool
 pub knotrel_cluster::Room::graphs: core::option::Option<u64>
+pub enum knotrel_cluster::SigningKeyState
+impl core::clone::Clone for knotrel_cluster::SigningKeyState
+impl core::clone::TrivialClone for knotrel_cluster::SigningKeyState
+impl core::cmp::Eq for knotrel_cluster::SigningKeyState
+impl core::cmp::PartialEq for knotrel_cluster::SigningKeyState
+impl core::fmt::Debug for knotrel_cluster::SigningKeyState
+impl core::marker::Copy for knotrel_cluster::SigningKeyState
+impl core::marker::Freeze for knotrel_cluster::SigningKeyState
+impl core::marker::Send for knotrel_cluster::SigningKeyState
+impl core::marker::StructuralPartialEq for knotrel_cluster::SigningKeyState
+impl core::marker::Sync for knotrel_cluster::SigningKeyState
+impl core::marker::Unpin for knotrel_cluster::SigningKeyState
+impl core::marker::UnsafeUnpin for knotrel_cluster::SigningKeyState
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::SigningKeyState
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::SigningKeyState
+pub knotrel_cluster::SigningKeyState::Active
+pub knotrel_cluster::SigningKeyState::Retired
+pub knotrel_cluster::SigningKeyState::Revoked
 pub struct knotrel_cluster::SourceMove { /* private fields */ }
 impl core::fmt::Debug for knotrel_cluster::SourceMove
 impl core::marker::Freeze for knotrel_cluster::SourceMove
@@ -1320,4 +1409,24 @@ pub knotrel_cluster::WriteGate::Moving::reads: bool
 pub knotrel_cluster::WriteGate::Moving::retry_after: core::time::Duration
 pub knotrel_cluster::WriteGate::NotOwner
 pub knotrel_cluster::WriteGate::Open
+pub struct knotrel_cluster::WriteRoleCheck
+impl core::clone::Clone for knotrel_cluster::WriteRoleCheck
+impl core::clone::TrivialClone for knotrel_cluster::WriteRoleCheck
+impl core::cmp::Eq for knotrel_cluster::WriteRoleCheck
+impl core::cmp::PartialEq for knotrel_cluster::WriteRoleCheck
+impl core::fmt::Debug for knotrel_cluster::WriteRoleCheck
+impl core::marker::Copy for knotrel_cluster::WriteRoleCheck
+impl core::marker::Freeze for knotrel_cluster::WriteRoleCheck
+impl core::marker::Send for knotrel_cluster::WriteRoleCheck
+impl core::marker::StructuralPartialEq for knotrel_cluster::WriteRoleCheck
+impl core::marker::Sync for knotrel_cluster::WriteRoleCheck
+impl core::marker::Unpin for knotrel_cluster::WriteRoleCheck
+impl core::marker::UnsafeUnpin for knotrel_cluster::WriteRoleCheck
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::WriteRoleCheck
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::WriteRoleCheck
+pub knotrel_cluster::WriteRoleCheck::excluded: bool
+pub knotrel_cluster::WriteRoleCheck::members: core::option::Option<usize>
+pub fn knotrel_cluster::max_nodes_for_max_txn_ops(max_txn_ops: usize) -> usize
+pub fn knotrel_cluster::parse_max_txn_ops(value: core::option::Option<&str>) -> knotrel_cluster::ControlPlaneResult<usize>
+pub async fn knotrel_cluster::probe_max_txn_ops(config: &knotrel_cluster::EtcdConfig, auth: &knotrel_cluster::EtcdAuth, max_txn_ops: usize) -> knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::MemberLimit>>
 pub async fn knotrel_cluster::run_operator_command(args: &[alloc::string::String], env: &dyn core::ops::function::Fn(&str) -> core::option::Option<alloc::string::String> + core::marker::Sync, out: &mut dyn core::io::write::Write + core::marker::Send) -> core::result::Result<(), knotrel_cluster::ControlPlaneError>

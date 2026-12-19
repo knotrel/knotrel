@@ -10,6 +10,8 @@ import { isKnownErrorCode } from '../api/decode';
 import type { ErrorCode } from '../api/wire';
 
 const EXPLANATIONS: Record<ErrorCode, string> = {
+  adoption_not_assigned:
+    'The operator has not assigned this adoption to the node yet (control-plane layout 2): assign it with the operator tool, then retry. Nothing was changed.',
   adoption_refused:
     "The adoption of the lost owner's graph was refused; the message says why. Nothing was changed.",
   authority_mismatch:
@@ -123,6 +125,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   unknown_edge: 'The edge is not registered.',
   unknown_node: 'The node is not registered.',
   unverifiable_duplicate: 'A redelivered feeder event can no longer be verified.',
+  wrong_node:
+    'On control-plane layout 2 only another node can make this change; the message names it. Nothing was changed.',
 };
 
 /** Returns the explanation of a server error, including undocumented codes. */

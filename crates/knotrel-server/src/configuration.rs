@@ -86,6 +86,8 @@ enum Setting {
     ClusterEtcdKeyFile,
     ClusterEtcdAuth,
     ClusterEtcdPasswordFile,
+    ClusterEtcdMaxTxnOps,
+    ClusterSigningKeyFile,
     ClusterCutoverTimeoutMs,
     ClusterTenantMaxGraphs,
     ClusterAntiAffinity,
@@ -96,7 +98,7 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Self; 58] = [
+    const ALL: [Self; 60] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -148,6 +150,8 @@ impl Setting {
         Self::ClusterEtcdKeyFile,
         Self::ClusterEtcdAuth,
         Self::ClusterEtcdPasswordFile,
+        Self::ClusterEtcdMaxTxnOps,
+        Self::ClusterSigningKeyFile,
         Self::ClusterCutoverTimeoutMs,
         Self::ClusterTenantMaxGraphs,
         Self::ClusterAntiAffinity,
@@ -210,6 +214,8 @@ impl Setting {
             Self::ClusterEtcdKeyFile => "KNOTREL_CLUSTER_ETCD_KEY_FILE",
             Self::ClusterEtcdAuth => "KNOTREL_CLUSTER_ETCD_AUTH",
             Self::ClusterEtcdPasswordFile => "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+            Self::ClusterEtcdMaxTxnOps => "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+            Self::ClusterSigningKeyFile => "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
             Self::ClusterCutoverTimeoutMs => "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
             Self::ClusterTenantMaxGraphs => "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
             Self::ClusterAntiAffinity => "KNOTREL_CLUSTER_ANTI_AFFINITY",
@@ -1334,12 +1340,26 @@ impl ServerConfig {
                 let data_dir = self
                     .data_dir()
                     .expect("cluster_prerequisite requires a data directory");
-                crate::cluster::ControlPlaneLink::etcd(&settings, data_dir).map_err(|error| {
-                    ConfigError(format!(
-                        "{}: the etcd TLS credentials cannot be loaded: {error}",
-                        Setting::ClusterEtcdEndpoints
-                    ))
-                })?
+                let key = match settings.signing_key_file() {
+                    Some(path) => Some(
+                        knotrel_cluster::NodeSigningKey::load(
+                            settings.cluster_node_id().clone(),
+                            path,
+                        )
+                        .map_err(|error| {
+                            ConfigError(format!("{}: {error}", Setting::ClusterSigningKeyFile))
+                        })?,
+                    ),
+                    None => None,
+                };
+                crate::cluster::ControlPlaneLink::etcd(&settings, data_dir, key).map_err(
+                    |error| {
+                        ConfigError(format!(
+                            "{}: the etcd TLS credentials cannot be loaded: {error}",
+                            Setting::ClusterEtcdEndpoints
+                        ))
+                    },
+                )?
             }
         };
         link.etcd_auth = settings.etcd_auth;
@@ -1360,11 +1380,21 @@ impl ServerConfig {
     /// cannot be reached now is only logged. Without cluster mode it does
     /// nothing.
     ///
+    /// It then selects the control-plane layout etcd holds (layout 1, or
+    /// layout 2 from 1.8, #409): on layout 2 it checks that etcd
+    /// authentication is `password`, that every etcd member accepts
+    /// transactions of `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` operations, that
+    /// the operator provisioned this node and registered its signing key
+    /// (`KNOTREL_CLUSTER_SIGNING_KEY_FILE`) as active, and that the node
+    /// count fits the limit that setting allows. When etcd cannot be reached
+    /// now, the layout is selected before the first join instead.
+    ///
     /// # Errors
     ///
     /// [`ConfigError`] when the data directory belongs to another etcd
     /// cluster (a wrong endpoint, or a rebuilt or restored etcd), or the
-    /// cluster ID cannot be recorded: the server must not start.
+    /// cluster ID cannot be recorded, or this node must not run on the
+    /// layout etcd holds: the server must not start.
     pub async fn verify_etcd_cluster(&self) -> Result<(), ConfigError> {
         let (Some(link), Some(persistence)) = (
             self.cluster().and_then(ClusterSettings::control_plane_link),
@@ -1380,16 +1410,31 @@ impl ServerConfig {
         match crate::cluster::pin_etcd_cluster(link.plane.as_ref(), persistence).await {
             Ok(id) => {
                 tracing::info!(etcd_cluster = %id, "the etcd cluster is the data directory's");
-                Ok(())
             }
             Err(crate::cluster::PinError::Plane(error)) => {
                 tracing::warn!(%error, "the etcd cluster ID cannot be read yet; it is checked before joining");
-                Ok(())
+                return Ok(());
             }
-            Err(error) => Err(ConfigError(format!(
-                "{}: {error}",
+            Err(error) => {
+                return Err(ConfigError(format!(
+                    "{}: {error}",
+                    Setting::ClusterEtcdEndpoints
+                )));
+            }
+        }
+        let Some(layout) = &link.layout else {
+            return Ok(());
+        };
+        match layout.select().await {
+            Ok(_) => Ok(()),
+            Err(knotrel_cluster::ControlPlaneError::Invalid(reason)) => Err(ConfigError(format!(
+                "{}: {reason}",
                 Setting::ClusterEtcdEndpoints
             ))),
+            Err(error) => {
+                tracing::warn!(%error, "the control-plane layout cannot be read yet; it is selected before joining");
+                Ok(())
+            }
         }
     }
 
@@ -2288,6 +2333,10 @@ pub struct ClusterSettings {
     etcd: Option<EtcdSettings>,
     etcd_auth: EtcdAuthMode,
     etcd_password_file: Option<std::path::PathBuf>,
+    /// etcd's `--max-txn-ops`, as `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` states it.
+    etcd_max_txn_ops: usize,
+    /// The node's handover-receipt key (`KNOTREL_CLUSTER_SIGNING_KEY_FILE`).
+    signing_key_file: Option<std::path::PathBuf>,
     cutover_timeout: Duration,
     tenant_max_graphs: Option<u64>,
     anti_affinity: AntiAffinity,
@@ -2371,6 +2420,8 @@ impl ClusterSettings {
             etcd: None,
             etcd_auth: EtcdAuthMode::None,
             etcd_password_file: None,
+            etcd_max_txn_ops: knotrel_cluster::DEFAULT_MAX_TXN_OPS,
+            signing_key_file: None,
             cutover_timeout: Self::DEFAULT_CUTOVER_TIMEOUT,
             tenant_max_graphs: None,
             anti_affinity: AntiAffinity::None,
@@ -2733,6 +2784,71 @@ impl ClusterSettings {
         self.etcd_password_file.as_deref()
     }
 
+    /// States etcd's `--max-txn-ops` (`KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS`,
+    /// default 128, etcd's default; experimental, new in 1.8). It matters
+    /// only on control-plane layout 2, whose largest transactions grow with
+    /// the node count: at startup a layout-2 node confirms the value on
+    /// every etcd member and refuses to start if a member's limit is lower,
+    /// and it allows at most
+    /// [`knotrel_cluster::max_nodes_for_max_txn_ops`] nodes (41 at 128).
+    /// Raise etcd's flag on every member first, then this setting.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` below 8.
+    pub fn with_etcd_max_txn_ops(mut self, max_txn_ops: usize) -> Result<Self, ConfigError> {
+        if max_txn_ops < 8 {
+            return Err(ConfigError(format!(
+                "{} must be an integer of at least 8",
+                Setting::ClusterEtcdMaxTxnOps
+            )));
+        }
+        self.etcd_max_txn_ops = max_txn_ops;
+        Ok(self)
+    }
+
+    /// etcd's `--max-txn-ops` as this node assumes it
+    /// (`KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS`).
+    pub fn etcd_max_txn_ops(&self) -> usize {
+        self.etcd_max_txn_ops
+    }
+
+    /// Sets the file holding this node's Ed25519 handover-receipt key, a
+    /// PKCS #8 private key in PEM or DER (`KNOTREL_CLUSTER_SIGNING_KEY_FILE`,
+    /// [ADR 0045] decision 3; experimental, new in 1.8). Required on
+    /// control-plane layout 2, where the node signs a receipt for every
+    /// graph it hands over; the operator registers its public part as
+    /// `active` when it provisions the node, and the node refuses to start
+    /// otherwise. Ignored on layout 1. The file is read by
+    /// [`ServerConfig::with_cluster`].
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_CLUSTER_SIGNING_KEY_FILE` for an
+    /// empty path.
+    ///
+    /// [ADR 0045]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0045-signed-handover-receipts.md
+    pub fn with_signing_key_file(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        let path = path.into();
+        if path.as_os_str().is_empty() {
+            return Err(ConfigError(format!(
+                "{} must be a nonempty file path",
+                Setting::ClusterSigningKeyFile
+            )));
+        }
+        self.signing_key_file = Some(path);
+        Ok(self)
+    }
+
+    /// The file holding this node's handover-receipt key
+    /// (`KNOTREL_CLUSTER_SIGNING_KEY_FILE`), if set.
+    pub fn signing_key_file(&self) -> Option<&std::path::Path> {
+        self.signing_key_file.as_deref()
+    }
+
     /// The etcd control plane's settings ([`Self::with_etcd`]).
     pub(crate) fn etcd(&self) -> Option<&EtcdSettings> {
         self.etcd.as_ref()
@@ -2779,6 +2895,16 @@ impl ClusterSettings {
         self.link.as_ref()
     }
 
+    /// Forgets the control plane set by [`Self::with_control_plane_for_test`],
+    /// so [`ServerConfig::with_cluster`] connects to the etcd these settings
+    /// name, as in production (the real-etcd tests of layout 2).
+    #[cfg(all(test, feature = "test-support"))]
+    #[must_use]
+    pub(crate) fn without_control_plane_for_test(mut self) -> Self {
+        self.link = None;
+        self
+    }
+
     /// Uses `plane` as the control plane instead of etcd, with `clock` for
     /// lease deadlines. With `background` false no task joins the cluster
     /// or renews the lease: the test drives them. Test instrumentation:
@@ -2801,6 +2927,7 @@ impl ClusterSettings {
             etcd_auth: EtcdAuthMode::None,
             telemetry: crate::cluster::telemetry::ClusterTelemetry::new(),
             internal_tls: None,
+            layout: None,
             #[cfg(test)]
             internal_loopback: false,
         });
@@ -2818,7 +2945,7 @@ fn cluster_settings(
     settings: &BTreeMap<Setting, String>,
     address: SocketAddr,
 ) -> Result<Option<ClusterSettings>, ConfigError> {
-    const DEPENDENT: [Setting; 17] = [
+    const DEPENDENT: [Setting; 19] = [
         Setting::ClusterNodeId,
         Setting::ClusterAdvertiseUrl,
         Setting::ClusterInternalListen,
@@ -2829,6 +2956,8 @@ fn cluster_settings(
         Setting::ClusterEtcdKeyFile,
         Setting::ClusterEtcdAuth,
         Setting::ClusterEtcdPasswordFile,
+        Setting::ClusterEtcdMaxTxnOps,
+        Setting::ClusterSigningKeyFile,
         Setting::ClusterCutoverTimeoutMs,
         Setting::ClusterTenantMaxGraphs,
         Setting::ClusterAntiAffinity,
@@ -2915,6 +3044,22 @@ fn cluster_settings(
             .get(&Setting::ClusterEtcdPasswordFile)
             .map(std::path::PathBuf::from),
     )?;
+    let cluster = match settings.get(&Setting::ClusterEtcdMaxTxnOps) {
+        Some(value) => {
+            let limit = knotrel_cluster::parse_max_txn_ops(Some(value)).map_err(|_| {
+                ConfigError(format!(
+                    "{} must be an integer of at least 8",
+                    Setting::ClusterEtcdMaxTxnOps
+                ))
+            })?;
+            cluster.with_etcd_max_txn_ops(limit)?
+        }
+        None => cluster,
+    };
+    let cluster = match settings.get(&Setting::ClusterSigningKeyFile) {
+        Some(value) => cluster.with_signing_key_file(value)?,
+        None => cluster,
+    };
     let cluster = match settings.get(&Setting::ClusterCutoverTimeoutMs) {
         Some(value) => {
             let millis = parse_decimal(Setting::ClusterCutoverTimeoutMs, value)?;
@@ -3207,6 +3352,8 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_ETCD_KEY_FILE",
                 "KNOTREL_CLUSTER_ETCD_AUTH",
                 "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
                 "KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS",
                 "KNOTREL_CLUSTER_TENANT_MAX_GRAPHS",
                 "KNOTREL_CLUSTER_ANTI_AFFINITY",
@@ -4685,6 +4832,88 @@ pub(crate) mod tests {
         assert_eq!(EtcdAuthMode::parse("Password"), None);
         assert_eq!(EtcdAuthMode::default().as_str(), "none");
         for path in [password, empty] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn layout_two_settings_are_read_from_the_environment_and_checked() {
+        let (config, dir) = load_cluster("layout2-default", &cluster_variables());
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(
+            cluster.etcd_max_txn_ops(),
+            knotrel_cluster::DEFAULT_MAX_TXN_OPS
+        );
+        assert_eq!(cluster.signing_key_file(), None);
+        assert!(cluster.control_plane_link().unwrap().layout.is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let pkcs8 = knotrel_cluster::NodeSigningKey::generate_pkcs8().unwrap();
+        let key = data_dir_for("layout2-key").with_extension("der");
+        std::fs::write(&key, &pkcs8).unwrap();
+        let garbage = data_dir_for("layout2-garbage").with_extension("der");
+        std::fs::write(&garbage, "not a key").unwrap();
+        let mut pairs = cluster_variables();
+        pairs.push(("KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS", "1024"));
+        pairs.push(("KNOTREL_CLUSTER_SIGNING_KEY_FILE", key.to_str().unwrap()));
+        let (config, dir) = load_cluster("layout2-set", &pairs);
+        let cluster = config.unwrap().cluster().unwrap().clone();
+        assert_eq!(cluster.etcd_max_txn_ops(), 1024);
+        assert_eq!(cluster.signing_key_file(), Some(key.as_path()));
+        let layout = cluster
+            .control_plane_link()
+            .unwrap()
+            .layout
+            .clone()
+            .unwrap();
+        // Nothing is selected before the first request.
+        assert_eq!(layout.state().version(), 0);
+        assert_eq!(layout.state().margin(), None);
+        assert!(format!("{layout:?}").contains("max_txn_ops: 1024"));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let refusals: [(&str, &str, &str); 4] = [
+            (
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+                "4",
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+            ),
+            (
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+                "many",
+                "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
+            ),
+            (
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+                "/nonexistent/knotrel-key",
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+            ),
+            (
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+                garbage.to_str().unwrap(),
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+            ),
+        ];
+        for (name, value, expected) in refusals {
+            let mut pairs = cluster_variables();
+            pairs.push((name, value));
+            let (config, dir) = load_cluster("layout2-refused", &pairs);
+            let message = config.unwrap_err().to_string();
+            assert!(message.contains(expected), "{name}={value}: {message}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        // The builders check their values too.
+        let settings = ClusterSettings::new(
+            "n1",
+            "https://n1.example:8080",
+            "127.0.0.1:7000".parse().unwrap(),
+        )
+        .unwrap();
+        assert!(settings.clone().with_etcd_max_txn_ops(7).is_err());
+        assert!(settings.clone().with_signing_key_file("").is_err());
+        let settings = settings.with_etcd_max_txn_ops(256).unwrap();
+        assert_eq!(settings.etcd_max_txn_ops(), 256);
+        for path in [key, garbage] {
             std::fs::remove_file(path).unwrap();
         }
     }

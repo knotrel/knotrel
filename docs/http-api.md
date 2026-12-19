@@ -893,14 +893,16 @@ code, its status and where it comes from (the same table is in the
 
 Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (experimental, new in 1.5; the same list follows the table in the `ErrorCode` schema). A node without cluster mode never sends them:
 
+- `adoption_not_assigned` (409): new in 1.8, only on control-plane layout 2: `POST /v1/cluster/graphs/{graph_id}/adopt`: the operator has not assigned the adoption to the receiving node yet ([ADR 0047](architecture/0047-operator-records-by-epoch.md)); assign it with the operator tool, then send the request again; nothing was changed
 - `adoption_refused` (409): `POST /v1/cluster/graphs/{graph_id}/adopt`: the receiving node's copy cannot be adopted; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
 - `cluster_node_not_found` (404): `POST` and `DELETE /v1/cluster/nodes/{node}/drain`: no such node is registered, or the identifier is malformed
 - `cluster_unavailable` (503): the routes under `/v1/cluster/`: the cluster catalog cannot be read or written now; nothing was changed ([cluster administration](#cluster-administration-cluster-mode-experimental))
 - `commit_unconfirmed` (503): routes of a created graph that write: the owner lost its lease after applying the change and before the answer; the outcome is unknown
 - `graph_moving` (503): routes of a created graph: the graph is in the write cutover of a planned move (writes, imports, events, gaps, `replace`, `DELETE`); sent with `Retry-After`; nothing applied
-- `graph_not_owned` (421): `POST /v1/graphs` and the owner-only routes of a created graph: another node owns the graph; the body adds `owner`; nothing applied
+- `graph_not_owned` (421): `POST /v1/graphs` and the owner-only routes of a created graph, and on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2) (new in 1.8) also `PATCH` and `DELETE /v1/graphs/{graph_id}`: another node owns the graph; the body adds `owner`; nothing applied
 - `graph_owner_unavailable` (503): graph resource routes and routes of a created graph: no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node
 - `move_refused` (409): `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
+- `wrong_node` (421): new in 1.8, only on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2): `POST` and `DELETE /v1/cluster/nodes/{node}/drain` sent to another node than `{node}`, `POST /v1/cluster/graphs/{graph_id}/move` sent to another node than the graph's owner, and `DELETE /v1/cluster/graphs/{graph_id}/move` sent to another node than the move's destination: only that node may make the change, which the message names; nothing applied
 
 In a batch, per-operation errors appear in the `results` of a 200, without a
 status of their own. Besides the codes above, unregistered paths get 404 and
@@ -949,6 +951,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_CLUSTER_ETCD_CA_FILE`, `KNOTREL_CLUSTER_ETCD_CERT_FILE`, `KNOTREL_CLUSTER_ETCD_KEY_FILE` | Experimental (new in 1.5). Nonempty paths of PEM files: the certificate authorities that sign etcd's server certificates, this node's client certificate chain, and its private key (PKCS #8, PKCS #1 or SEC 1) | none (required in cluster mode) |
 | `KNOTREL_CLUSTER_ETCD_AUTH` | Experimental (new in 1.8). `none`, `password` or `transition`: how this node authenticates to etcd ([etcd authentication](cluster-deployment.md#etcd-authentication)). `none` sends no credentials. `password` authenticates as the etcd user named `KNOTREL_CLUSTER_NODE_ID` with the password in `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`; startup fails when etcd has authentication off, and a node that finds it turned off while running stops serving within 10 seconds and reports `/ready` 503 `unavailable` until it is on again, unless root wrote the rollback record first. `transition` is for turning authentication on in a running cluster: it works without credentials while etcd has authentication off and behaves as `password` once it has seen it on, also after a restart (it keeps a record of that in the data directory, which `none` deletes) | `none` |
 | `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` | Experimental (new in 1.8). Path of a file holding this node's etcd password; one trailing line break is ignored. Required by `password` and `transition`, refused with `none`. Startup fails when the file cannot be read or is empty. While the node runs, a password that etcd refuses is retried with the last password etcd accepted, so writing the new password to the file before changing it in etcd never locks the node out | none (required by `password` and `transition`) |
+| `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` | Experimental (new in 1.8, [control-plane layout 2](cluster-deployment.md#control-plane-layout-2)). ASCII decimal integer, at least 8: the `--max-txn-ops` every etcd member runs with. Used only when etcd holds layout 2: at startup the node checks that every member accepts transactions of that many operations, and refuses to start when one does not or when the node list has more nodes than that limit allows (`3n + 4` operations at most, so 41 nodes at 128). The node warns from 80 % of the limit | `128` |
+| `KNOTREL_CLUSTER_SIGNING_KEY_FILE` | Experimental (new in 1.8, [ADR 0045](architecture/0045-signed-handover-receipts.md)). Nonempty path of this node's Ed25519 signing key, PKCS #8 in PEM or DER; startup fails when the file cannot be read or holds no such key. Required when etcd holds [control-plane layout 2](cluster-deployment.md#control-plane-layout-2), where the operator must have registered its public key as `active` for this node; unused on layout 1 | none (required on layout 2) |
 | `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | Experimental (new in 1.5, [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md)). ASCII decimal integer from 1 through 60000: how long writes to a graph may stay suspended in the cutover of a planned move before the move may be aborted | `5000` |
 | `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` | Experimental (new in 1.5). ASCII decimal integer, at least 1: the most created graphs a tenant may have in the whole cluster, graphs being deleted included. A creation over it answers 409 `graph_quota_exceeded` on any node. Set the same value on every node: each node applies its own value to the creations it receives. `KNOTREL_TENANT_MAX_GRAPHS` keeps counting each node's graphs | unset (no cluster-wide limit) |
 | `KNOTREL_CLUSTER_ANTI_AFFINITY` | Experimental (new in 1.5). `none` or `tenant`: how [placement](#cluster-mode-experimental-new-in-15) spreads new persisted graphs. `none` keeps a graph on the node that receives the creation when it has room. `tenant` sends it to the node with room that holds the fewest of the tenant's graphs (the receiving node on a tie), so losing one node takes as few of a tenant's graphs as possible; it reads up to 4000 of the tenant's catalog entries per creation. Set the same value on every node | `none` |
@@ -2039,6 +2043,12 @@ With `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant`, the owner is instead the node
 with room that holds the fewest of the tenant's graphs, the receiving node
 on a tie.
 
+On [control-plane layout 2](cluster-deployment.md#control-plane-layout-2)
+(experimental, new in 1.8), where each node writes only its own etcd keys,
+the receiving node always owns the graphs it creates: placement on another
+node and anti-affinity do not apply, and the operator balances the cluster
+with moves.
+
 The 201 follows the owner's confirmation: the owner has created the graph
 (a durable graph's empty log included). From another node, the 201 has the
 same body as `GET /v1/graphs/{graph_id}` there, so `status` is `active` and
@@ -2083,7 +2093,10 @@ is desynchronized cannot move either, with the same answer.
   `accounted_bytes` are the owner's own values only on the owner. On another
   node `status` is `loading` until the creation is confirmed and `active`
   afterwards (a failed graph shows `failed` only on its owner),
-  `residency_state` is `resident`, and `accounted_bytes` is absent.
+  `residency_state` is `resident`, and `accounted_bytes` is absent. On
+  [control-plane layout 2](cluster-deployment.md#control-plane-layout-2)
+  (new in 1.8) `PATCH` and `DELETE` change the catalog only on the graph's
+  owner, and answer 421 `graph_not_owned` with the owner hint elsewhere.
 - `DELETE` marks the graph deleted in the catalog, after which no node
   serves it (404). On the owner the graph is then deleted at once (204, or
   202 while admitted work drains). Elsewhere the answer is 202 and the owner
@@ -2184,6 +2197,7 @@ node serves its graphs: 200 `{"status":"ready","reasons":[]}` only when
 | `etcd_unreachable` | The node's last join or lease renewal did not reach etcd. The node may still serve its graphs until its lease ends, but it can neither renew the lease nor claim graphs, and it cannot find the owners of other graphs. |
 | `claiming` | Since it started, the node has not finished completing or aborting its moves and claiming its graphs again. |
 | `cutover_stuck` | A move from this node is in a write cutover that outlasted `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet, so the graph's writes keep getting 503 `graph_moving`. |
+| `excluded` | Only on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2): the operator excluded this node (etcd revoked its write role). It serves and writes nothing, `/ready` answers 503 `unavailable`, and it stays so until it is restarted after being admitted again. |
 
 Otherwise it answers 503. `status` is then the state `/ready` reports when
 `/ready` is not ready (`draining`, for example), and otherwise the first
@@ -2220,7 +2234,11 @@ The routes under `/v1/cluster/` show the cluster as the cluster catalog
 records it, move graphs between nodes, drain nodes, and bring back a lost
 node's graphs. They exist only in cluster mode: without it these paths are
 unknown (404), as in 1.4. Any node answers them, for every node and every
-tenant. With authentication they need the `cluster-admin` role, and they are
+tenant (on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2),
+new in 1.8, a drain is recorded or ended only by the drained node, a move
+requested only by the graph's owner and withdrawn only by its destination;
+elsewhere these routes answer 421 `wrong_node`, and the message names the
+node). With authentication they need the `cluster-admin` role, and they are
 recorded by the `changes` audit level. Without authentication, like every
 other route, they are open to whoever reaches the client listener.
 
@@ -2415,6 +2433,13 @@ snapshot of the same volume taken under the same claim: attach the volume
 as the owner left it. A refusal answers 409 `adoption_refused` and says
 why. When the answer is lost (503 `unavailable`), send the request again:
 it is accepted until the node owns the graph.
+
+On control-plane layout 2 (new in 1.8), only the operator tool writes the
+adoption record ([ADR 0047](architecture/0047-operator-records-by-epoch.md)
+decision 2). Assign the adoption to the receiving node with the operator
+tool first. Until then the route answers 409 `adoption_not_assigned`: the
+node's transaction requires the record naming it, so it attempts no
+take-over and changes nothing.
 
 **Copies kept without serving them.** A node keeps a graph's files without
 serving them when the cluster catalog gave the graph to another node, names

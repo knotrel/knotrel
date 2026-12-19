@@ -32,6 +32,8 @@ cargo llvm-cov --locked --all-features --no-report ${remap[@]+"${remap[@]}"} -p 
 if [[ -n "${KNOTREL_TEST_L2_ENDPOINTS:-}" ]]; then
     cargo llvm-cov --locked --all-features --no-report ${remap[@]+"${remap[@]}"} -p knotrel-cluster --lib -- \
         --ignored --test-threads=1 etcd::layout2::tests::
+    cargo llvm-cov --locked --all-features --no-report ${remap[@]+"${remap[@]}"} -p knotrel-server --lib -- \
+        --ignored --test-threads=1 cluster::layout2_etcd_tests::
 fi
 
 if [[ "${1:-}" == "--html" ]]; then

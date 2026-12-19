@@ -3,11 +3,11 @@
 //! each by its designated writer, here this node.
 //!
 //! Point reads go through the fixpoint (only what the reader rule looks
-//! at); listings, node lists and watches read the whole layout at one
-//! revision and derive the logical state with the model's `materialize`.
-//! A watch reads the whole layout once per etcd revision it receives: correct
-//! but `O(keys)` per change, which the server wiring (W3) replaces with a
-//! mirror fed by one watch.
+//! at); listings and node lists read the whole layout at one revision and
+//! derive the logical state with the model's `materialize`. A watch reads
+//! the whole layout once, at its start revision, and then keeps an
+//! in-memory mirror up to date from one etcd watch, deriving each revision's
+//! changes incrementally ([`super::mirror`]).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -35,8 +35,10 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistrat
 use crate::rules;
 
 use super::super::transport::{Failure, status_failure};
-use super::super::{base64_encode, gateway_error, prefix_end, uint};
-use super::{EtcdLayout2, Store, Who};
+use super::super::{base64_encode, gateway_error, int, kv, prefix_end, uint};
+use super::codec;
+use super::mirror::{KeyChange, Mirror, Stored, invalid_event};
+use super::{EtcdLayout2, Who};
 
 impl EtcdLayout2 {
     /// A point read of the logical state: `look` gets the logical view of
@@ -590,12 +592,13 @@ impl ControlPlane for EtcdLayout2 {
     ) -> BoxFuture<'_, ControlPlaneResult<Box<dyn Watcher>>> {
         Box::pin(async move {
             let store = Arc::clone(&self.store);
-            let (_, previous) = store.logical_at(after.get()).await?;
+            let (snap, ()) = store.whole_at(after.get(), |_| ()).await?;
             let prefix = store.prefix().to_owned();
+            let mirror = Mirror::new(&snap, &prefix, store.max_txn_ops);
             let request = json!({"create_request": {
                 "key": base64_encode(prefix.as_bytes()),
                 "range_end": base64_encode(&prefix_end(&prefix)),
-                "start_revision": (after.get() + 1).to_string(),
+                "start_revision": (snap.revision + 1).to_string(),
             }});
             let body = serde_json::to_vec(&request).expect("a JSON value always encodes");
             let stream = store
@@ -605,31 +608,32 @@ impl ControlPlane for EtcdLayout2 {
                 .await
                 .map_err(Failure::for_read)?;
             let watcher: Box<dyn Watcher> = Box::new(LogicalWatcher {
-                store,
+                prefix,
                 scope,
                 body: stream,
                 buffer: Vec::new(),
                 revisions: VecDeque::new(),
                 pending: VecDeque::new(),
-                previous,
+                mirror,
             });
             Ok(watcher)
         })
     }
 }
 
-/// A watch of the logical changes of layout 2: for each etcd revision under
-/// the prefix, the logical state at that revision is derived and compared
-/// with the previous one.
+/// A watch of the logical changes of layout 2: one etcd watch on the
+/// prefix feeds a [`Mirror`], which derives the logical changes of each
+/// revision incrementally (see [`super::mirror`]).
 struct LogicalWatcher {
-    store: Arc<Store>,
+    prefix: String,
     scope: WatchScope,
     body: Incoming,
     buffer: Vec<u8>,
-    /// Revisions received and not yet derived.
-    revisions: VecDeque<u64>,
+    /// Revisions received and not yet applied, with their key changes, in
+    /// revision order.
+    revisions: VecDeque<(u64, Vec<KeyChange>)>,
     pending: VecDeque<WatchEvent>,
-    previous: Logical,
+    mirror: Mirror,
 }
 
 impl std::fmt::Debug for LogicalWatcher {
@@ -717,9 +721,31 @@ impl LogicalWatcher {
                 .and_then(Json::as_array)
                 .map_or(&[][..], Vec::as_slice)
             {
-                let revision = uint(event.get("kv").and_then(|kv| kv.get("mod_revision")))?;
-                if self.revisions.back() != Some(&revision) {
-                    self.revisions.push_back(revision);
+                // proto3 JSON leaves out the default type, PUT (0).
+                let kind = event.get("type");
+                let deleted = kind.and_then(Json::as_str) == Some("DELETE") || int(kind) == Some(1);
+                let pair = kv(event.get("kv").unwrap_or(&Json::Null))?;
+                let key = String::from_utf8_lossy(&pair.key);
+                // A key under the prefix that is no layout-2 name (a
+                // layout-1 key left read-only by the upgrade) is ignored.
+                let Some(name) = codec::name_of(&self.prefix, &key) else {
+                    continue;
+                };
+                let after = (!deleted).then(|| Stored {
+                    value: pair.value.clone(),
+                    create_rev: pair.create_revision,
+                    mod_rev: pair.mod_revision,
+                    lease: pair.lease,
+                });
+                if pair.mod_revision <= self.mirror.revision() {
+                    return Err(invalid_event("a revision the watch already applied"));
+                }
+                let change = KeyChange { name, after };
+                match self.revisions.back_mut() {
+                    Some((revision, changes)) if *revision == pair.mod_revision => {
+                        changes.push(change);
+                    }
+                    _ => self.revisions.push_back((pair.mod_revision, vec![change])),
                 }
             }
         }
@@ -730,9 +756,8 @@ impl LogicalWatcher {
             if let Some(event) = self.pending.pop_front() {
                 return Ok(event);
             }
-            if let Some(revision) = self.revisions.pop_front() {
-                let (_, logical) = self.store.logical_at(revision).await?;
-                for change in changes(&self.previous, &logical) {
+            if let Some((revision, changes)) = self.revisions.pop_front() {
+                for change in self.mirror.apply(revision, changes)? {
                     if self.scope.matches(&change) {
                         self.pending.push_back(WatchEvent {
                             revision: Revision::new(revision),
@@ -740,7 +765,6 @@ impl LogicalWatcher {
                         });
                     }
                 }
-                self.previous = logical;
                 continue;
             }
             match self.body.frame().await {

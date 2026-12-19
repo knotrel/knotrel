@@ -383,6 +383,50 @@ impl Kv {
         }
     }
 
+    /// A whole store mirroring etcd at `revision` (the routing watch of
+    /// layout 2 on etcd, `etcd::layout2::mirror`): `entries` are every key
+    /// under the prefix and `users` the provisioned nodes. Leases are not
+    /// mirrored: the reader rule the mirror runs never asks about one, and
+    /// etcd deletes a lease's keys when it ends.
+    pub(crate) fn mirror(
+        revision: u64,
+        entries: BTreeMap<String, Entry>,
+        users: BTreeSet<ClusterNodeId>,
+        max_txn_ops: usize,
+    ) -> Self {
+        Self {
+            rev: revision,
+            map: entries,
+            leases: BTreeMap::new(),
+            next_lease: 0,
+            revoked: BTreeSet::new(),
+            users,
+            max_txn_ops,
+            partial: None,
+            #[cfg(test)]
+            recording: recording::Flag::default(),
+        }
+    }
+
+    /// Applies one change etcd reported to a mirror: `entry` is the key's
+    /// new state, `None` once deleted. Returns the previous state.
+    pub(crate) fn mirror_set(&mut self, key: &str, entry: Option<Entry>) -> Option<Entry> {
+        debug_assert!(
+            self.partial.is_none(),
+            "a partial snapshot is never written"
+        );
+        match entry {
+            Some(entry) => self.map.insert(key.to_owned(), entry),
+            None => self.map.remove(key),
+        }
+    }
+
+    /// Moves a mirror to `revision`, with the provisioned nodes `users`.
+    pub(crate) fn mirror_at(&mut self, revision: u64, users: BTreeSet<ClusterNodeId>) {
+        self.rev = self.rev.max(revision);
+        self.users = users;
+    }
+
     /// The record of what this partial snapshot lacks; `None` for a whole
     /// store.
     pub(crate) fn partial_state(&self) -> Option<&Arc<Partial>> {

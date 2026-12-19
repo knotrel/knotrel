@@ -42,9 +42,13 @@
 pub(crate) mod cli;
 pub(crate) mod codec;
 pub(crate) mod exclusion;
+mod mirror;
+pub(crate) mod node;
 pub(crate) mod operator;
 mod plane;
 pub(crate) mod probe;
+#[cfg(feature = "test-support")]
+pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
 pub(crate) mod upgrade;
@@ -105,9 +109,22 @@ pub(crate) struct Store {
     pub(crate) max_txn_ops: usize,
 }
 
-/// A node's client of layout 2 on etcd.
+/// A node's client of layout 2 of the control plane on etcd: per-node write
+/// isolation ([ADR 0037]) with signed handover receipts ([ADR 0045]) and
+/// operator records by epoch ([ADR 0047]), experimental.
+///
+/// Every transition runs the code the #409 model gate checked (see the
+/// module documentation of `etcd::layout2` in the source) and is written
+/// as this node's etcd user, whose role writes only `n/<node>/`. Make one
+/// with [`EtcdLayout2::connect`] when [`EtcdControlPlane::layout_version`]
+/// reads 2; it implements [`ControlPlane`](crate::ControlPlane) like
+/// [`EtcdControlPlane`] does on layout 1.
+///
+/// [ADR 0037]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0037-per-node-write-isolation.md
+/// [ADR 0045]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0045-signed-handover-receipts.md
+/// [ADR 0047]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0047-operator-records-by-epoch.md
 #[derive(Debug)]
-pub(crate) struct EtcdLayout2 {
+pub struct EtcdLayout2 {
     pub(crate) store: Arc<Store>,
     /// The node, whose etcd user the connection authenticates as.
     pub(crate) node: ClusterNodeId,
@@ -115,7 +132,7 @@ pub(crate) struct EtcdLayout2 {
     pub(crate) signer: Option<Signer>,
     /// Set once a write to the node's own prefix was refused for lack of
     /// permission: the operator revoked its role (gate section 9.1, step b).
-    excluded: AtomicBool,
+    pub(crate) excluded: AtomicBool,
     /// Faults the tests inject into the next transaction.
     #[cfg(test)]
     pub(crate) faults: TestFaults,

@@ -12,6 +12,12 @@ publish.workspace = true
 # etcd support and their test-only TLS keys stay in the repository for CI.
 include = ["/Cargo.toml", "/LICENSE.md", "/README.md", "/src/**/*.rs"]
 
+[features]
+default = []
+# Testing-only: the layout-2 operator tool for other crates' tests against a
+# real etcd. Unsupported for production use and disabled by default.
+test-support = []
+
 [dependencies]
 # Transfer tokens (ADR 0029) from the operating system's random source.
 getrandom.workspace = true

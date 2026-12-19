@@ -128,7 +128,6 @@ pub(crate) const LAYOUT_KEY: &str = "admin/layout";
 
 /// The graph a key under `n/<x>/<family>/<g>` or `admin/<family>/<g>`
 /// names, if any.
-#[cfg(test)]
 pub(crate) fn graph_of(key: &str) -> Option<&str> {
     // A graph identifier may contain `/`: it is the whole rest of the key.
     if let Some(rest) = key.strip_prefix("n/") {
@@ -474,10 +473,6 @@ pub(crate) struct Signer {
 #[derive(Clone)]
 enum SigningKey {
     Symbolic(u64),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "node keys are loaded by the server in W3 (#409)")
-    )]
     Ed25519(Arc<Ed25519KeyPair>),
 }
 
@@ -574,10 +569,6 @@ impl Signer {
     /// A signer for `node` from its Ed25519 private key in a PKCS #8 v2
     /// document (ADR 0045 decision 3), as `ring` generates it; the kid is
     /// derived from its public key.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "node keys are loaded by the server in W3 (#409)")
-    )]
     pub(crate) fn ed25519_from_pkcs8(
         node: &ClusterNodeId,
         pkcs8: &[u8],
@@ -593,10 +584,6 @@ impl Signer {
     }
 
     /// The Ed25519 public key, for a signer made from one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "node keys are loaded by the server in W3 (#409)")
-    )]
     pub(crate) fn public_key(&self) -> Option<Vec<u8>> {
         match &self.key {
             SigningKey::Ed25519(pair) => Some(pair.public_key().as_ref().to_vec()),

@@ -1994,6 +1994,10 @@ events, its etcd authentication and its internal TLS. Suggested alerts are in
 | `knotrel_cluster_etcd_authentications_total{reason, outcome}` | counter | tokens the node asked etcd for ([ADR 0035](architecture/0035-per-node-etcd-authentication.md)). `reason` is `initial` (no token was held: the first request, the first after authentication was off, or a request that found the token dropped by another), `refresh` (the token reached half its lifetime) or `stale_token` (etcd refused the token, for example after the auth store changed: the node authenticated again and retried the request once). `outcome` is `success`, `refused` (etcd refused the password file's password and the previous one, or answered another error), `not_enabled` (etcd answered that authentication is off) or `failure` (no answer, or the password file could not be read). Zero without etcd authentication. The requests themselves also count in `knotrel_cluster_etcd_requests_total{rpc="authenticate"}` |
 | `knotrel_cluster_etcd_auth_probes_total{result}` | counter | authentication probes, one every 5 seconds with etcd authentication, by what each found: `enabled`, `migrating` (authentication off, and this `transition` node works without a token), `rolled_back` (off after the rollback record), `disabled` (off without the rollback record: the node fences), `refused` (etcd refused the node's user name and password) or `no_answer` (no answer within 5 seconds, or an unexpected one). Zero without etcd authentication |
 | `knotrel_cluster_etcd_auth_fenced` | gauge | `1` while the node serves and writes nothing because etcd authentication was turned off without a rollback record, until a probe finds it on again; else `0`. Read at each scrape |
+| `knotrel_cluster_excluded` | gauge | `1` once the operator excluded this node from control-plane layout 2 (its etcd write role was revoked, [ADR 0037](architecture/0037-per-node-write-isolation.md) decision 9): the node stopped serving and writing, and stays so until it is restarted after being admitted again; else `0`, and always `0` on layout 1. New in 1.8. Read at each scrape |
+| `knotrel_cluster_control_plane_layout` | gauge | the control-plane layout this node runs on etcd: `1` (shared keys) or `2` (per-node write isolation, [#409](https://github.com/knotrel/knotrel/issues/409)). New in 1.8. Present only once the node selected its layout at startup (or, when etcd could not be read then, before its first join), and only with an etcd control plane. Read at each scrape |
+| `knotrel_cluster_layout2_node_limit` | gauge | on layout 2, the most nodes the control plane admits with `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` (41 at etcd's default `--max-txn-ops` of 128). New in 1.8; present only on layout 2. Read at each scrape |
+| `knotrel_cluster_layout2_node_margin` | gauge | on layout 2, how many more nodes the operator can provision under that limit, as this node last read the node list (at startup and at each maintenance step). The node logs a warning when the node count reaches 80 % of the limit. New in 1.8; present only on layout 2. Read at each scrape |
 | `knotrel_cluster_internal_tls_refusals_total{side, reason}` | counter | peers this node refused on the internal listener with `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` ([ADR 0034](architecture/0034-internal-listener-mutual-tls.md)), new in 1.8. `side` is `listener` (a connection or request this node's listener refused) or `client` (a peer this node refused to talk to). `reason` is `no_certificate`, `invalid_certificate` (not signed by the internal CA, expired, or without the needed key usage), `not_registered` (no live registration names the node), `wrong_host` (not valid for the host of the node's registration), `wildcard`, `other_node` (also valid for another live registration's host), `contested_host` (another, older registration names the same host), `handshake` (any other TLS handshake failure, including plain HTTP) or `mixed_settings` (the peer runs with the other setting). Zero with `off` |
 | `knotrel_cluster_internal_tls_reloads_total{result}` | counter | reloads of the internal TLS files, re-read every 30 seconds with `mutual`, that found them changed: `success` (the new files apply to new connections) or `failure` (they do not load; the previous ones stay). Unchanged files are not counted |
 
@@ -2005,16 +2009,18 @@ depend on and sends a transaction, and starts again when the transaction's
 comparisons fail. Each request counts on its own.
 
 **Labels.** `rpc` has nine values and `outcome` four for the etcd series,
-three for claims and three for renewals; `event` has the 22 names of the
+three for claims and three for renewals; `event` has the 23 names of the
 audit events and `outcome` three; `reason` has three values and `outcome`
 four for authentications; `result` has six for probes; `side` has two
 values and `reason` nine for internal TLS refusals, and `result` two for
 reloads. All are fixed at compile time,
 and no series carries a graph, tenant or node identifier. The bound grows by
 36 request counters, 15 histograms of 14 buckets (plus `+Inf`, a sum and a
-count each), the loss counter, 66 audit counters, 12 authentication
-counters, 6 probe counters, two gauges, 18 internal TLS refusal counters and
-two reload counters: 398 series, and only in cluster mode. The buckets run
+count each), the loss counter, 69 audit counters, 12 authentication
+counters, 6 probe counters, three gauges, 18 internal TLS refusal counters and
+two reload counters: 402 series, and only in cluster mode. A node on etcd
+adds the layout gauge once it selected its layout, and on layout 2 the node
+limit and margin gauges: at most 405 series. The buckets run
 from 1 ms to 30 s, past the 5 s etcd request timeout, as a claim may send
 several requests.
 

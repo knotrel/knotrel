@@ -13,7 +13,11 @@
 //!   resolving its moves and claiming its graphs again
 //!   ([`crate::migration::recovery`], [ADR 0026] decision 5, [ADR 0031]);
 //! - [`Cause::CutoverStuck`]: a move from this node is in a write cutover
-//!   that outlasted its bound, or whose outcome is unknown ([ADR 0028]).
+//!   that outlasted its bound, or whose outcome is unknown ([ADR 0028]);
+//! - [`Cause::Excluded`]: on control-plane layout 2, the operator excluded
+//!   this node (its etcd write role was revoked, [ADR 0037] decision 9): it
+//!   serves nothing and never joins again until it is restarted after being
+//!   admitted again.
 //!
 //! The causes are a closed list today, but readers must treat any other
 //! value as not ready: later causes (such as the fail-closed path of
@@ -32,6 +36,7 @@
 //! [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
 //! [ADR 0028]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0028-planned-migration-and-bounded-cutover.md
 //! [ADR 0031]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0031-owner-loss-and-catalog-cleanup.md
+//! [ADR 0037]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0037-per-node-write-isolation.md
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -50,16 +55,19 @@ pub(crate) enum Cause {
     Claiming,
     /// A move's write cutover outlasted its bound or has an unknown outcome.
     CutoverStuck,
+    /// The operator excluded this node from control-plane layout 2.
+    Excluded,
 }
 
 impl Cause {
     /// Every cause, in reporting order.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 4] = [
+    pub(crate) const ALL: [Self; 5] = [
         Self::NoLease,
         Self::EtcdUnreachable,
         Self::Claiming,
         Self::CutoverStuck,
+        Self::Excluded,
     ];
 
     /// The wire value.
@@ -69,6 +77,7 @@ impl Cause {
             Self::EtcdUnreachable => "etcd_unreachable",
             Self::Claiming => "claiming",
             Self::CutoverStuck => "cutover_stuck",
+            Self::Excluded => "excluded",
         }
     }
 }
@@ -112,9 +121,15 @@ impl Signals {
         self.claiming.store(false, Ordering::Release);
     }
 
-    /// The causes that hold, given whether the node holds a valid lease and
-    /// whether a cutover is stuck, in reporting order.
-    pub(crate) fn causes(&self, valid_lease: bool, cutover_stuck: bool) -> Vec<Cause> {
+    /// The causes that hold, given whether the node holds a valid lease,
+    /// whether a cutover is stuck and whether the node is excluded, in
+    /// reporting order.
+    pub(crate) fn causes(
+        &self,
+        valid_lease: bool,
+        cutover_stuck: bool,
+        excluded: bool,
+    ) -> Vec<Cause> {
         let held = [
             (!valid_lease, Cause::NoLease),
             (
@@ -123,6 +138,7 @@ impl Signals {
             ),
             (self.claiming.load(Ordering::Acquire), Cause::Claiming),
             (cutover_stuck, Cause::CutoverStuck),
+            (excluded, Cause::Excluded),
         ];
         held.into_iter()
             .filter_map(|(holds, cause)| holds.then_some(cause))
@@ -138,14 +154,20 @@ mod tests {
     fn causes_keep_their_order_and_wire_values() {
         let signals = Signals::default();
         assert_eq!(
-            signals.causes(false, true),
+            signals.causes(false, true, false),
             [Cause::NoLease, Cause::Claiming, Cause::CutoverStuck]
         );
         signals.lease_step::<()>(&Err(ControlPlaneError::Unavailable("down".into())));
-        assert_eq!(signals.causes(false, true), Cause::ALL);
+        assert_eq!(signals.causes(false, true, true), Cause::ALL);
         assert_eq!(
             Cause::ALL.map(Cause::as_str),
-            ["no_lease", "etcd_unreachable", "claiming", "cutover_stuck"]
+            [
+                "no_lease",
+                "etcd_unreachable",
+                "claiming",
+                "cutover_stuck",
+                "excluded"
+            ]
         );
         for cause in Cause::ALL {
             assert_eq!(
@@ -160,14 +182,14 @@ mod tests {
         let signals = Signals::default();
         signals.lease_step::<()>(&Err(ControlPlaneError::OutcomeUnknown("timeout".into())));
         assert_eq!(
-            signals.causes(true, false),
+            signals.causes(true, false, false),
             [Cause::EtcdUnreachable, Cause::Claiming]
         );
         signals.lease_step::<()>(&Err(ControlPlaneError::Invalid("refused".into())));
-        assert_eq!(signals.causes(true, false), [Cause::Claiming]);
+        assert_eq!(signals.causes(true, false, false), [Cause::Claiming]);
         signals.lease_step::<()>(&Err(ControlPlaneError::Unavailable("down".into())));
         signals.lease_step(&Ok(()));
         signals.claimed();
-        assert!(signals.causes(true, false).is_empty());
+        assert!(signals.causes(true, false, false).is_empty());
     }
 }

@@ -181,3 +181,5 @@ fi
 cd "$repo"
 echo "## layout 2 on etcd $tag, three members, authentication on"
 cargo test -p knotrel-cluster --locked --lib etcd::layout2::tests -- --ignored --test-threads=1 --nocapture
+echo "## server nodes on layout 2, etcd $tag"
+cargo test -p knotrel-server --locked --features test-support --lib cluster::layout2_etcd_tests -- --ignored --test-threads=1 --nocapture

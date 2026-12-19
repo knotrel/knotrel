@@ -631,7 +631,9 @@ Events: `register`, `lease_lost`, `lease_revoked`, `claim`, `release`,
 `etcd_auth_rollback_record`, `etcd_auth_refused` and, new in 1.8,
 `internal_peer_refused` (the internal listener refused a request whose
 client certificate does not identify the node it comes from;
-[internal mutual TLS](#internal-mutual-tls)).
+[internal mutual TLS](#internal-mutual-tls)) and `excluded` (outcome `lost`:
+the operator excluded the node from
+[control-plane layout 2](#control-plane-layout-2)).
 
 What these events can and cannot show:
 
@@ -647,6 +649,85 @@ With `KNOTREL_METRICS_ENABLED=true`, each node also counts its events by
 `event` and `outcome` in `knotrel_cluster_audit_events_total`, whether or
 not the log target is enabled
 ([observability contract, section 27](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
+
+## Control-plane layout 2
+
+Experimental, new in 1.8 ([#409](https://github.com/knotrel/knotrel/issues/409),
+[ADR 0037](architecture/0037-per-node-write-isolation.md)). In layout 2 each
+node is an etcd user that can write only its own keys (`n/<node>/`), and the
+operator alone writes the shared records (`admin/`). A node with stolen etcd
+credentials can then no longer rewrite another node's claims or the catalog
+entries of graphs it does not hold; handovers between nodes carry signed
+receipts ([ADR 0045](architecture/0045-signed-handover-receipts.md)). The
+same server binary runs both layouts: at startup each node reads the layout
+record `admin/layout` (absent means layout 1) and runs the layout it names.
+Moving a cluster from layout 1 to layout 2 is an offline upgrade with every
+node stopped, done with the operator tool (planned, #409 W4).
+
+### Starting a node on layout 2
+
+A node refuses to start on layout 2 unless:
+
+- `KNOTREL_CLUSTER_ETCD_AUTH=password`
+  ([etcd authentication](#etcd-authentication));
+- `KNOTREL_CLUSTER_SIGNING_KEY_FILE` holds the node's Ed25519 signing key
+  (PKCS #8, PEM or DER), and the operator registered its public key as
+  `active` for this node;
+- every etcd member accepts transactions of
+  `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` operations (default 128, etcd's
+  default `--max-txn-ops`). The node checks each member at startup with a
+  transaction of exactly that size that writes nothing;
+- the operator provisioned the node (its etcd user, its role and its entry
+  in the node list), and the node list has no more nodes than that limit
+  allows.
+
+Each message names the setting or the operator step to fix. When etcd
+cannot be reached at startup, the node runs these checks before it first
+joins instead.
+
+### Node limit
+
+A layout-2 transaction grows with the number of nodes (the largest has
+`3n + 3` operations, plus one comparison on the node list), so etcd's
+`--max-txn-ops` caps the cluster: 41 nodes at the default of 128. Each
+node exports the limit and the margin left under it
+(`knotrel_cluster_layout2_node_limit`, `knotrel_cluster_layout2_node_margin`)
+and logs a warning when the node count reaches 80 % of the limit. To grow
+past it, raise `--max-txn-ops` on every etcd member first, then
+`KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` on every node, then provision more
+nodes.
+
+### Excluding a node
+
+To exclude a node whose credentials may be compromised, the operator
+revokes its etcd write role, then its lease, then waits 10.1 seconds (the
+lease TTL of 10 seconds plus 1 % for clock drift) before reassigning its
+graphs. The node stops serving every graph as soon as it notices: a write
+refused for its role, its write-role check at each lease renewal (every few
+seconds), or its lease gone. It then reports `excluded` on
+`GET /ready/cluster`, answers 503 on `/ready`, sets `knotrel_cluster_excluded`
+to 1, writes the audit event `excluded`, and never joins again until it is
+restarted after being admitted again. A node cut off from etcd that never
+notices stops anyway when its lease deadline passes, which is shorter than
+the operator's wait.
+
+### What changes for clients
+
+- A graph is created on the node that receives the request: a node cannot
+  write a catalog entry naming another owner. Balance with moves.
+- `PATCH` and `DELETE /v1/graphs/{graph_id}` on a node that does not own the
+  graph answer 421 `graph_not_owned` with the owner hint, as data routes do;
+  repeat them on the owner.
+- Only the drained node itself records or ends its drain, only a graph's
+  owner requests its move, and only a move's destination withdraws it.
+  Elsewhere these routes answer 421 `wrong_node`, whose message names the
+  node to send the request to.
+- Adopting a lost owner's graph needs the operator's assignment first
+  ([ADR 0047](architecture/0047-operator-records-by-epoch.md)). Assign it
+  to the node started on the lost owner's data with the operator tool, then
+  send `POST /v1/cluster/graphs/{graph_id}/adopt` to that node. Without the
+  assignment the route answers 409 `adoption_not_assigned` and changes
+  nothing.
 
 ## Sizing
 
@@ -712,8 +793,9 @@ Restart one node at a time:
    While it answers 503, its `reasons` say what the node is waiting for:
    `no_lease` until it has joined (after a crash, until the old lease has
    expired), `claiming` while it completes its moves and claims its graphs,
-   `etcd_unreachable` while it cannot reach etcd, and `cutover_stuck` while a
-   move from it is stuck in its write cutover.
+   `etcd_unreachable` while it cannot reach etcd, `cutover_stuck` while a
+   move from it is stuck in its write cutover, and `excluded` once the
+   operator excluded it from [layout 2](#control-plane-layout-2).
 
    ```sh
    until curl -fsS http://n1.example:8080/ready/cluster; do sleep 1; done

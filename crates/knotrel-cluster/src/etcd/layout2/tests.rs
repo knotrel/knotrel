@@ -275,6 +275,37 @@ async fn join(env: &Env, operator: &Operator, name: &str) -> Node {
     }
 }
 
+/// Registers `node` again under a new lease if its registration is gone;
+/// whether it is registered now.
+async fn register_again(node: &Node) -> bool {
+    match node.cp.node(node.id.clone()).await {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(_) => return false,
+    }
+    let Ok(grant) = node
+        .cp
+        .grant_lease(LeaseTtl::from_secs(TTL_SECS).unwrap())
+        .await
+    else {
+        return false;
+    };
+    eprintln!(
+        "{}: lease lost during the faults; registering again",
+        node.id
+    );
+    node.cp
+        .register_node(NodeRegistration {
+            node: node.id.clone(),
+            lease: grant.lease,
+            client_url: format!("https://{}.internal:8443", node.id),
+            internal_url: format!("https://{}.internal:9443", node.id),
+            advertised: String::new(),
+        })
+        .await
+        .is_ok()
+}
+
 async fn create(node: &Node, g: &GraphId) -> ControlPlaneResult<CreateOutcome> {
     let registration = node.cp.node(node.id.clone()).await?.expect("registered");
     node.cp
@@ -757,6 +788,15 @@ async fn writes_survive_leader_changes_and_partitions() {
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let _ = a.cp.keep_alive(a.lease).await;
+                // A leader kill followed by a partition can outlast the
+                // test lease (5 s, the request timeout): the node then
+                // registers again under a new lease, as a server joins
+                // again after a lease loss.
+                assert!(Instant::now() < deadline, "{g} not created in 60 s");
+                if !register_again(&a).await {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
                 match create(&a, &g).await {
                     Ok(_) => break,
                     // A resent creation whose first attempt applied.
@@ -1161,4 +1201,208 @@ async fn model_traces_replay_identically() {
         "replayed {events} events, {transactions} transactions; (model, etcd) outcomes: {totals:?}"
     );
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The write-role check of a node's maintenance step (#409 W3): it reads
+/// the node count and writes nothing while the role is granted, and finds
+/// the revocation of step (a) before the lease is revoked.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn the_write_role_check_finds_a_revoked_role_and_writes_nothing() {
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let _b = join(&env, &operator, "b").await;
+    let before = a.cp.current_revision().await.unwrap();
+    let check = a.cp.check_write_role().await.expect("checks");
+    assert!(!check.excluded);
+    assert_eq!(check.members, Some(2));
+    assert_eq!(
+        a.cp.current_revision().await.unwrap(),
+        before,
+        "the check wrote"
+    );
+    assert!(!a.cp.is_excluded());
+    // Step (a) alone: the role revoked, the lease still alive.
+    let root = env.client("root", ROOT_PASSWORD);
+    root.call(
+        "/v3/auth/user/revoke",
+        &json!({"name": a.id.as_str(), "role": node_role(&a.id)}),
+    )
+    .await
+    .expect("revokes the role");
+    let check = a.cp.check_write_role().await.expect("checks");
+    assert!(check.excluded, "{check:?}");
+    assert!(a.cp.is_excluded());
+    // The lease is still there: the node found its exclusion before the
+    // lease revocation, and its keep-alives are refused locally.
+    assert!(a.cp.keep_alive(a.lease).await.is_err());
+    let lease = root
+        .call("/v3/lease/timetolive", &json!({"ID": a.lease.get()}))
+        .await
+        .expect("reads the lease");
+    assert!(
+        lease["TTL"].as_str().is_some_and(|ttl| ttl != "-1"),
+        "{lease}"
+    );
+}
+
+/// Admissions racing to the node limit at etcd's default `--max-txn-ops` of
+/// 128: 45 operator tools provision 45 nodes at once, and exactly 41 are
+/// admitted (3n + 4 <= 128). A node started on the 41 then fits its
+/// largest transaction.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn admissions_race_to_the_default_limit_of_41() {
+    let env = env();
+    reset(&env).await;
+    let limit = super::node::max_nodes_for_max_txn_ops(128);
+    assert_eq!(limit, 41);
+    let tools: Vec<Operator> = (0..45).map(|_| env.operator(128)).collect();
+    let nodes: Vec<ClusterNodeId> = (0..45).map(|i| id(&format!("r{i:02}"))).collect();
+    let started = Instant::now();
+    let results = futures_join_all(
+        tools
+            .iter()
+            .zip(&nodes)
+            .map(|(tool, x)| tool.provision(x, "password", None)),
+    )
+    .await;
+    let raced = results.iter().filter(|result| result.is_ok()).count();
+    eprintln!(
+        "admitted {raced} of 45 in the race, in {:?}",
+        started.elapsed()
+    );
+    assert!(raced <= limit, "{results:?}");
+    // A tool that is not answered (its list write lost too many compares,
+    // or etcd refused a user or role change made while 44 others changed
+    // the auth store: "revision of auth store is old") tries again, as an
+    // operator would; provisioning is idempotent. It ends admitted or
+    // refused for the limit.
+    let mut results = results;
+    for (at, result) in results.iter_mut().enumerate() {
+        let mut tries = 0;
+        while matches!(
+            result,
+            Err(ControlPlaneError::Unavailable(_) | ControlPlaneError::OutcomeUnknown(_))
+        ) {
+            tries += 1;
+            assert!(tries <= 10, "{}: {result:?}", nodes[at]);
+            *result = tools[at].provision(&nodes[at], "password", None).await;
+        }
+    }
+    let admitted = results.iter().filter(|result| result.is_ok()).count();
+    eprintln!("admitted {admitted} of 45 after the undecided tools retried");
+    assert_eq!(admitted, limit, "{results:?}");
+    for refused in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert!(
+            matches!(refused, ControlPlaneError::Invalid(m) if m.contains("at most 41 nodes")),
+            "{refused:?}"
+        );
+    }
+    let snap = tools[0].store.base().await.expect("reads");
+    assert_eq!(snap.members.len(), limit);
+    // Every admission from 80 % of the limit (33 of 41) carries the warning.
+    let warned = results.iter().flatten().filter(|p| p.warn).count();
+    assert_eq!(warned, limit - 32, "{warned}");
+}
+
+/// The incremental watch of the logical view (#409 W3) through leader
+/// moves, a leader kill and a partitioned member: a reader that applies
+/// its events, and watches again from the last revision it received when
+/// the watch breaks, ends with the catalog a whole read returns.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn the_watch_follows_the_catalog_through_faults() {
+    use crate::model::{Change, WatchScope};
+    use std::collections::BTreeMap;
+
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let start = b.cp.current_revision().await.unwrap();
+    let total = 16;
+    let reader = Arc::clone(&b.cp);
+    let follow = tokio::spawn(async move {
+        let mut catalog = BTreeMap::new();
+        let mut last = start;
+        let mut breaks = 0;
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut watcher = reader.watch(WatchScope::Catalog, last).await.ok();
+        while Instant::now() < deadline {
+            let Some(current) = watcher.as_mut() else {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                watcher = reader.watch(WatchScope::Catalog, last).await.ok();
+                continue;
+            };
+            match tokio::time::timeout(Duration::from_secs(2), current.next()).await {
+                Ok(Ok(event)) => {
+                    assert!(event.revision >= last, "revisions go back");
+                    last = event.revision;
+                    match event.change {
+                        Change::Graph(entry) => {
+                            catalog.insert(entry.value.graph.clone(), entry);
+                        }
+                        Change::GraphRemoved(graph) => {
+                            catalog.remove(&graph);
+                        }
+                        other => panic!("outside the scope: {other:?}"),
+                    }
+                }
+                Ok(Err(_)) => {
+                    breaks += 1;
+                    watcher = None;
+                }
+                Err(_) if catalog.len() == total => break,
+                Err(_) => {}
+            }
+        }
+        (catalog, breaks)
+    });
+    let faults: [(&str, &[&str]); 4] = [
+        ("leader-move.sh", &[]),
+        ("leader-kill.sh", &[]),
+        ("partition.sh", &["2", "on"]),
+        ("partition.sh", &["2", "off"]),
+    ];
+    for (round, (hook, args)) in faults.iter().enumerate() {
+        let hooks = env.clone();
+        let (hook, args): (String, Vec<String>) = (
+            (*hook).to_owned(),
+            args.iter().map(|arg| (*arg).to_owned()).collect(),
+        );
+        let fault = std::thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            hooks.hook(&hook, &args);
+        });
+        for i in 0..total / faults.len() {
+            let g = gid(&format!("w{round}-{i}"));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let _ = a.cp.keep_alive(a.lease).await;
+                let _ = b.cp.keep_alive(b.lease).await;
+                match create(&a, &g).await {
+                    Ok(_) | Err(ControlPlaneError::Conflict(Conflict::GraphExists)) => break,
+                    Err(
+                        ControlPlaneError::OutcomeUnknown(_) | ControlPlaneError::Unavailable(_),
+                    ) => {}
+                    Err(other) => panic!("{g}: {other:?}"),
+                }
+                assert!(Instant::now() < deadline, "{g} not created in 60 s");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        fault.join().expect("hook thread");
+    }
+    let (catalog, breaks) = follow.await.expect("follower");
+    eprintln!("watch breaks: {breaks}");
+    let page = b.cp.all_graphs(None, 1000).await.expect("lists");
+    assert_eq!(page.entries.len(), total);
+    let read: BTreeMap<_, _> = page
+        .entries
+        .into_iter()
+        .map(|entry| (entry.value.graph.clone(), entry))
+        .collect();
+    assert_eq!(catalog, read);
 }

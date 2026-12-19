@@ -1060,6 +1060,7 @@ experimental knotrel_cluster::EtcdControlPlane
 experimental knotrel_cluster::EtcdControlPlane::connect
 experimental knotrel_cluster::EtcdControlPlane::connect_with_auth
 experimental knotrel_cluster::EtcdControlPlane::with_observer
+experimental knotrel_cluster::EtcdControlPlane::layout_version
 experimental impl core::fmt::Debug for knotrel_cluster::EtcdControlPlane
 internal     impl !core::marker::Freeze for knotrel_cluster::EtcdControlPlane
 experimental impl core::marker::Send for knotrel_cluster::EtcdControlPlane
@@ -1069,6 +1070,114 @@ internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdControlPlan
 experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdControlPlane
 experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
 experimental impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
+experimental knotrel_cluster::DEFAULT_MAX_TXN_OPS
+experimental knotrel_cluster::EtcdLayout2
+experimental knotrel_cluster::EtcdLayout2::admission
+experimental knotrel_cluster::EtcdLayout2::check_write_role
+experimental knotrel_cluster::EtcdLayout2::connect
+experimental knotrel_cluster::EtcdLayout2::is_excluded
+experimental knotrel_cluster::EtcdLayout2::max_txn_ops
+experimental knotrel_cluster::EtcdLayout2::node_id
+experimental impl core::fmt::Debug for knotrel_cluster::EtcdLayout2
+internal     impl !core::marker::Freeze for knotrel_cluster::EtcdLayout2
+experimental impl core::marker::Send for knotrel_cluster::EtcdLayout2
+experimental impl core::marker::Sync for knotrel_cluster::EtcdLayout2
+experimental impl core::marker::Unpin for knotrel_cluster::EtcdLayout2
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdLayout2
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdLayout2
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdLayout2
+experimental impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdLayout2
+experimental knotrel_cluster::Layout2Admission
+experimental knotrel_cluster::Layout2Admission::key
+experimental knotrel_cluster::Layout2Admission::layout_id
+experimental knotrel_cluster::Layout2Admission::limit
+experimental knotrel_cluster::Layout2Admission::members
+experimental knotrel_cluster::Layout2Admission::near_limit
+experimental knotrel_cluster::Layout2Admission::provisioned
+experimental impl core::clone::Clone for knotrel_cluster::Layout2Admission
+experimental impl core::cmp::Eq for knotrel_cluster::Layout2Admission
+experimental impl core::cmp::PartialEq for knotrel_cluster::Layout2Admission
+experimental impl core::fmt::Debug for knotrel_cluster::Layout2Admission
+internal     impl core::marker::Freeze for knotrel_cluster::Layout2Admission
+experimental impl core::marker::Send for knotrel_cluster::Layout2Admission
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::Layout2Admission
+experimental impl core::marker::Sync for knotrel_cluster::Layout2Admission
+experimental impl core::marker::Unpin for knotrel_cluster::Layout2Admission
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Layout2Admission
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Layout2Admission
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Layout2Admission
+experimental knotrel_cluster::MemberLimit
+experimental knotrel_cluster::MemberLimit::endpoint
+experimental knotrel_cluster::MemberLimit::exact
+experimental impl core::clone::Clone for knotrel_cluster::MemberLimit
+experimental impl core::cmp::Eq for knotrel_cluster::MemberLimit
+experimental impl core::cmp::PartialEq for knotrel_cluster::MemberLimit
+experimental impl core::fmt::Debug for knotrel_cluster::MemberLimit
+internal     impl core::marker::Freeze for knotrel_cluster::MemberLimit
+experimental impl core::marker::Send for knotrel_cluster::MemberLimit
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::MemberLimit
+experimental impl core::marker::Sync for knotrel_cluster::MemberLimit
+experimental impl core::marker::Unpin for knotrel_cluster::MemberLimit
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::MemberLimit
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::MemberLimit
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::MemberLimit
+experimental knotrel_cluster::NodeSigningKey
+experimental knotrel_cluster::NodeSigningKey::from_pkcs8
+experimental knotrel_cluster::NodeSigningKey::generate_pkcs8
+experimental knotrel_cluster::NodeSigningKey::kid
+experimental knotrel_cluster::NodeSigningKey::load
+experimental knotrel_cluster::NodeSigningKey::node
+experimental knotrel_cluster::NodeSigningKey::public_key
+experimental impl core::clone::Clone for knotrel_cluster::NodeSigningKey
+experimental impl core::cmp::Eq for knotrel_cluster::NodeSigningKey
+experimental impl core::cmp::PartialEq for knotrel_cluster::NodeSigningKey
+experimental impl core::fmt::Debug for knotrel_cluster::NodeSigningKey
+internal     impl core::marker::Freeze for knotrel_cluster::NodeSigningKey
+experimental impl core::marker::Send for knotrel_cluster::NodeSigningKey
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::NodeSigningKey
+experimental impl core::marker::Sync for knotrel_cluster::NodeSigningKey
+experimental impl core::marker::Unpin for knotrel_cluster::NodeSigningKey
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::NodeSigningKey
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NodeSigningKey
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NodeSigningKey
+experimental knotrel_cluster::SigningKeyState
+experimental knotrel_cluster::SigningKeyState::Active
+experimental knotrel_cluster::SigningKeyState::Retired
+experimental knotrel_cluster::SigningKeyState::Revoked
+experimental impl core::clone::Clone for knotrel_cluster::SigningKeyState
+internal     impl core::clone::TrivialClone for knotrel_cluster::SigningKeyState
+experimental impl core::cmp::Eq for knotrel_cluster::SigningKeyState
+experimental impl core::cmp::PartialEq for knotrel_cluster::SigningKeyState
+experimental impl core::fmt::Debug for knotrel_cluster::SigningKeyState
+experimental impl core::marker::Copy for knotrel_cluster::SigningKeyState
+internal     impl core::marker::Freeze for knotrel_cluster::SigningKeyState
+experimental impl core::marker::Send for knotrel_cluster::SigningKeyState
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::SigningKeyState
+experimental impl core::marker::Sync for knotrel_cluster::SigningKeyState
+experimental impl core::marker::Unpin for knotrel_cluster::SigningKeyState
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::SigningKeyState
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::SigningKeyState
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::SigningKeyState
+experimental knotrel_cluster::WriteRoleCheck
+experimental knotrel_cluster::WriteRoleCheck::excluded
+experimental knotrel_cluster::WriteRoleCheck::members
+experimental impl core::clone::Clone for knotrel_cluster::WriteRoleCheck
+internal     impl core::clone::TrivialClone for knotrel_cluster::WriteRoleCheck
+experimental impl core::cmp::Eq for knotrel_cluster::WriteRoleCheck
+experimental impl core::cmp::PartialEq for knotrel_cluster::WriteRoleCheck
+experimental impl core::fmt::Debug for knotrel_cluster::WriteRoleCheck
+experimental impl core::marker::Copy for knotrel_cluster::WriteRoleCheck
+internal     impl core::marker::Freeze for knotrel_cluster::WriteRoleCheck
+experimental impl core::marker::Send for knotrel_cluster::WriteRoleCheck
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::WriteRoleCheck
+experimental impl core::marker::Sync for knotrel_cluster::WriteRoleCheck
+experimental impl core::marker::Unpin for knotrel_cluster::WriteRoleCheck
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::WriteRoleCheck
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::WriteRoleCheck
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::WriteRoleCheck
+experimental knotrel_cluster::max_nodes_for_max_txn_ops
+experimental knotrel_cluster::parse_max_txn_ops
+experimental knotrel_cluster::probe_max_txn_ops
 experimental knotrel_cluster::EtcdAuthOutcome
 experimental knotrel_cluster::EtcdAuthOutcome::ALL
 experimental knotrel_cluster::EtcdAuthOutcome::Failure
@@ -3220,6 +3329,10 @@ experimental knotrel_server::ClusterSettings::etcd_password_file
 experimental knotrel_server::ClusterSettings::with_etcd_auth
 experimental knotrel_server::ClusterSettings::internal_tls
 experimental knotrel_server::ClusterSettings::with_internal_mutual_tls
+experimental knotrel_server::ClusterSettings::etcd_max_txn_ops
+experimental knotrel_server::ClusterSettings::signing_key_file
+experimental knotrel_server::ClusterSettings::with_etcd_max_txn_ops
+experimental knotrel_server::ClusterSettings::with_signing_key_file
 stable       knotrel_server::ConfigError
 stable       impl core::clone::Clone for knotrel_server::ConfigError
 stable       impl core::cmp::Eq for knotrel_server::ConfigError
