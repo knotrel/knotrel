@@ -6,10 +6,11 @@ checks that the etcd backend of control-plane layout 2 does what the model
 of the [W1 gate](layout2-model-gate.md) verified. W3 (server and API) and
 W4 (upgrade tool) wait for it.
 
-Nothing here changes the production path. The backend
-(`crates/knotrel-cluster/src/etcd/layout2/`) is compiled into the same
-binary as layout 1, since rollback needs layout 1, but no server code
-selects it yet; W3 wires it.
+The backend (`crates/knotrel-cluster/src/etcd/layout2/`) is compiled into
+the same binary as layout 1, since rollback needs layout 1. W2 left the
+production path unchanged; W3 wires it into the server, which selects the
+layout from the layout record at startup (`crates/knotrel-server/src/cluster/layout.rs`).
+The W3 additions are marked "W3" below.
 
 **Result.** No substantive divergence was found. The differences listed in
 section 4 refuse the same transactions as the model or more, and none
@@ -117,8 +118,31 @@ v3.6.5 alike:
   not revoked. With the role revoked, the node cannot attach a key to it,
   and in the model the claim gap concerns only keys.
 - **Detection on the keep-alive stream.** The node side of a lease seen
-  ended is the server's lease-loss path, which W3 connects to this backend
-  as it is connected to layout 1.
+  ended is the server's lease-loss path, connected to this backend as it is
+  to layout 1 (W3).
+- **Detection while not writing (W3).** The model's node sees a role
+  revoke at its next step even when it writes nothing. A server node that
+  only serves reads would see it only through its lease. W3 adds an active
+  check at every maintenance step (every 3 seconds): a transaction whose
+  compare never holds, with a put under `n/x/` in its success branch and a
+  read of `admin/members` in its failure branch. etcd checks the
+  permissions of both branches before it evaluates the compare, so a
+  revoked role is refused with "permission denied" and a granted one
+  writes nothing (`the_write_role_check_finds_a_revoked_role_and_writes_nothing`).
+  On any detection the server node drops its lease and claims at once,
+  reports `excluded`, and never joins again in the process. Its local
+  deadline is the renewal time plus the TTL minus 1 second of drift, so a
+  node that never sees the revocation stops before the operator's wait of
+  TTL × (1 + ρ) ends, as step (c) assumes. The TTL here is the one the
+  node asks for, `EXCLUSION_LEASE_TTL` (10 s). The server takes its lease
+  TTL from that constant, and the unit test
+  `the_lease_ttl_is_the_one_the_exclusion_wait_assumes` checks it. The
+  local deadline never counts a larger TTL that etcd grants (etcd raises
+  a TTL below about 1.5 election timeouts to that value), so a lease that
+  outlives the wait in etcd still does not extend the node's own deadline
+  (`a_larger_granted_ttl_does_not_lengthen_the_deadline`). The server test
+  `layout2_nodes_start_route_and_stop_when_excluded` checks that a node
+  stops before that wait ends.
 - **ADR 0047 decisions 2, 6 and 8, and ADR 0043 decision 6.**
   - Decision 2 (`ops::operator_assignable`) guards `Operator::write_record`
     and, through the compared record key, the candidate's claim.
@@ -171,6 +195,14 @@ assigning one graph to two candidates. Decision 2 lets a second record
 replace the first while it is incomplete, so both records may land, but
 exactly one candidate adopts, and the loser's later attempt is refused.
 
+The server (W3) maps a candidate side refused for want of a record naming
+it (`Conflict::NotOwner` on layout 2) to 409 `adoption_not_assigned`. The
+refused side wrote nothing, because the record check comes before any write
+is prepared. The server test `layout2_nodes_start_route_and_stop_when_excluded`
+starts a node on the excluded node's data directory. It checks that the
+adoption is refused and that the catalog entry is unchanged, then that it
+succeeds once the tool has assigned it.
+
 ### 4.2 The node set: `admin/members`
 
 The model's transactions compare the keys of every node's namespace that
@@ -211,9 +243,15 @@ record. `ops::max_nodes_on_etcd(L)` is `max_nodes_for(L − 1)`, which gives
   `concurrent_admissions_stop_at_the_limit`, 8 nodes race against a limit
   of 5 (setting 20) and exactly 5 are admitted. An unprovisioned node has
   no etcd user, so it cannot register past the limit.
-- **Left to W3**, which wires the backend into the server: the startup
-  probe that refuses to start when a member's limit is below the setting,
-  and the node's warning log and margin metric (gate section 10).
+- **Startup and margin (W3).** A server node on layout 2 runs the probe on
+  every member at startup and refuses to start when a member's limit is
+  below `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS`, or when the node list is longer
+  than the setting allows. It logs a warning from 80 % of the limit, at
+  startup and whenever its maintenance step reads the count across it, and
+  exports the limit and the margin
+  (`knotrel_cluster_layout2_node_limit`, `knotrel_cluster_layout2_node_margin`).
+  In `admissions_race_to_the_default_limit_of_41`, 45 tools race at the
+  default of 128 and exactly 41 nodes are admitted.
 - **The limit is real.** In `forty_one_nodes_fit_the_default_limit`, 41
   nodes create, claim and activate a graph in 120 to 133 ms. With a 42nd
   node provisioned past the check, etcd refuses the creation with "too
@@ -225,11 +263,21 @@ record. `ops::max_nodes_on_etcd(L)` is `max_nodes_for(L − 1)`, which gives
 ### 4.4 The watch
 
 The watch over the logical view (`LogicalWatcher`) opens one etcd watch on
-the whole prefix. For each revision it computes the logical view at that
-revision with the model's reader and reports the difference from the
-previous one. It is correct by construction, since it uses the same reader
-as the reads, but it costs O(keys) per change. An incremental version is a
-W3 optimisation, not a correctness matter.
+the whole prefix. W2 recomputed the whole logical view at each revision,
+O(keys) per change. W3 makes it incremental (`etcd/layout2/mirror.rs`): the
+watcher keeps a mirror of the keys, applies each revision's events, and
+recomputes, with the model's reader, only the graphs and nodes whose keys
+or record values changed, or every one when a key they all depend on
+changed (`admin/members`, `admin/layout`, `admin/keys/`). It then reports
+the difference of those graphs and nodes. The cost per revision is
+proportional to the keys of the graphs it touches, plus O(log keys) per
+event; a change to a global key still costs O(keys), and those are
+operator writes. The test `the_mirror_matches_whole_reads` replays the
+recorded simulator runs of every class and checks after each revision that
+the mirror equals the whole read and that the reported changes equal the
+difference of whole reads. `the_watch_follows_the_catalog_through_faults`
+follows the catalog on real etcd through leader moves, a leader kill and a
+partition.
 
 ## 5. Faults on real etcd
 
@@ -252,6 +300,10 @@ v3.6.5:
 | `requests_sent_before_a_revocation_are_refused_after_it` | permission checked at apply time |
 | `an_operator_record_between_read_and_take_over_refuses_it` | the gate's mutation 4 schedule (gate section 5): an assignment between the destination's read and its take-over refuses the take-over |
 | `model_traces_replay_identically` | section 2 |
+| `the_write_role_check_finds_a_revoked_role_and_writes_nothing` | W3: the maintenance check reads the node count, writes nothing, and finds a role revoked before its lease |
+| `admissions_race_to_the_default_limit_of_41` | W3: 45 concurrent admissions at 128, exactly 41 admitted |
+| `the_watch_follows_the_catalog_through_faults` | W3: the incremental watch through leader moves, a leader kill and a partition |
+| `layout2_nodes_start_route_and_stop_when_excluded` (server) | W3: the startup refusals, the routes only a designated node serves, an excluded node stopping before the operator's wait ends, and an adoption refused (`adoption_not_assigned`, nothing written) until the tool assigns it |
 
 The natural fault runs produced no unknown outcome, so lost answers and
 held requests are injected deterministically (`TestFault`).

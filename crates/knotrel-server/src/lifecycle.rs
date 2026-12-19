@@ -730,12 +730,14 @@ async fn readiness_answer(
 }
 
 /// Whether this cluster node stopped serving because etcd authentication
-/// was turned off without a rollback record (ADR 0035): `/ready` answers
-/// 503 `unavailable` until a probe finds it on again.
+/// was turned off without a rollback record (ADR 0035), or because the
+/// operator excluded it from control-plane layout 2 (ADR 0037 decision 9):
+/// `/ready` answers 503 `unavailable` until a probe finds authentication on
+/// again, and for good after an exclusion.
 fn cluster_fenced(service: &Service) -> bool {
     service
         .cluster()
-        .is_some_and(crate::cluster::ClusterNode::auth_fenced)
+        .is_some_and(|cluster| cluster.auth_fenced() || cluster.excluded())
 }
 
 /// Returns the label `/ready` would report, without changing any state.

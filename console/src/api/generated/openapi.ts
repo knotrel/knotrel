@@ -563,6 +563,8 @@ export interface paths {
      *     catalog, after which no node serves it. On the owner the deletion then proceeds as above;
      *     elsewhere the answer is 202 and the owner completes it, or 204 when no node holds the
      *     graph and the answering node removes it. 503 `graph_moving` while the graph is moving.
+     *     On control-plane layout 2 (new in 1.8) only the graph's owner marks it deleted; another
+     *     node answers 421 `graph_not_owned` with the owner hint and deletes nothing.
      */
     delete: operations['delete_graph'];
     options?: never;
@@ -581,6 +583,8 @@ export interface paths {
      *
      *     In cluster mode (experimental, new in 1.5) any node applies the patch as a transaction on
      *     the cluster catalog, guarded by the record's revision, so `If-Match` works on any node.
+     *     On control-plane layout 2 (new in 1.8) only the graph's owner applies it; another node
+     *     answers 421 `graph_not_owned` with the owner hint and changes nothing.
      */
     patch: operations['update_graph'];
     trace?: never;
@@ -1523,7 +1527,9 @@ export interface paths {
     /**
      * Request a move of one graph to another node
      * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-     *     path is unknown (404 with an empty body), as in 1.4. Any node records the request.
+     *     path is unknown (404 with an empty body), as in 1.4. Any node records the request; on
+     *     control-plane layout 2 (new in 1.8) only the graph's owner does, and another node answers
+     *     421 `wrong_node`.
      *
      *     Records a request to move the graph to `destination` and reserves room for it there, by
      *     the capacity the destination advertises. The destination then carries the move out on
@@ -1539,7 +1545,9 @@ export interface paths {
     /**
      * Withdraw a graph's move request
      * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-     *     path is unknown (404 with an empty body), as in 1.4. Any node answers.
+     *     path is unknown (404 with an empty body), as in 1.4. Any node answers; on control-plane
+     *     layout 2 (new in 1.8) only the move's destination withdraws it, and another node answers
+     *     421 `wrong_node`.
      *
      *     Removes the graph's move request, `pending` or `failed`, and the room it reserved. A move
      *     the destination has begun is not withdrawn (409): it ends on its own, moved or not.
@@ -1565,7 +1573,9 @@ export interface paths {
     /**
      * Drain a node
      * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-     *     path is unknown (404 with an empty body), as in 1.4. Any node records the drain.
+     *     path is unknown (404 with an empty body), as in 1.4. Any node records the drain; on
+     *     control-plane layout 2 (new in 1.8) only the drained node does, and another node answers
+     *     421 `wrong_node`.
      *
      *     Marks the node as being drained. From then on no new graph goes to it: creations are
      *     placed on other nodes, and moves to it are refused. The node then moves each of its
@@ -1585,7 +1595,9 @@ export interface paths {
     /**
      * End a node's drain
      * @description Experimental, new in 1.5, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
-     *     path is unknown (404 with an empty body), as in 1.4. Any node answers.
+     *     path is unknown (404 with an empty body), as in 1.4. Any node answers; on control-plane
+     *     layout 2 (new in 1.8) only the drained node ends its drain, and another node answers 421
+     *     `wrong_node`.
      *
      *     Ends the node's drain, if any: the node takes new graphs again. Moves already requested
      *     go on; withdraw them on `DELETE /v1/cluster/graphs/{graph_id}/move`. Ending a drain that
@@ -2202,6 +2214,9 @@ export interface components {
      *       lease, is not registered, or the control plane cannot be reached); nothing was applied.
      *     - `commit_unconfirmed` (503): the owner's lease ran out while a write was committing; the
      *       outcome is unknown, so retry with the same `Idempotency-Key`.
+     *     - `adoption_not_assigned` (409): new in 1.8, only on control-plane layout 2: the operator
+     *       has not assigned the adoption to the receiving node yet (ADR 0047); assign it with the
+     *       operator tool, then send the request again. Nothing was changed.
      *     - `adoption_refused` (409): an adoption of a lost owner's graph is refused; the message
      *       says why. Nothing was changed.
      *     - `cluster_node_not_found` (404): the cluster administration routes name a node that is
@@ -2210,9 +2225,13 @@ export interface components {
      *       read the cluster catalog; nothing was changed.
      *     - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
      *       why. Nothing was changed.
+     *     - `wrong_node` (421): new in 1.8, only on control-plane layout 2: only the node the
+     *       message names may make this change (a drain on the drained node, a move request on the
+     *       graph's owner, a withdrawal on the move's destination). Nothing was changed.
      * @enum {string}
      */
     ErrorCode:
+      | 'adoption_not_assigned'
       | 'adoption_refused'
       | 'authority_mismatch'
       | 'backup_corrupt'
@@ -2298,7 +2317,8 @@ export interface components {
       | 'uninitialized'
       | 'unknown_edge'
       | 'unknown_node'
-      | 'unverifiable_duplicate';
+      | 'unverifiable_duplicate'
+      | 'wrong_node';
     ErrorOutcome: {
       expected_sequence?: components['schemas']['FeederU64'];
       /**
@@ -2386,6 +2406,9 @@ export interface components {
        *       claiming its graphs again.
        *     - `cutover_stuck`: a move from this node is in a write cutover that outlasted
        *       `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS`, or whose outcome is not known yet.
+       *     - `excluded` (new in 1.8, only on control-plane layout 2): the operator excluded
+       *       this node (etcd revoked its write role); it serves and writes nothing until it
+       *       is restarted after being admitted again, and `/ready` answers 503.
        */
       reasons: string[];
     };
@@ -3129,6 +3152,22 @@ export interface components {
         'application/json': components['schemas']['GraphNotOwnedOutcome'];
       };
     };
+    /** @description Experimental, new in 1.8, only in cluster mode on control-plane layout 2, where each node writes only its own etcd keys: only the node the message names may make this change (`wrong_node`), and nothing was applied here. Send the same request to that node. A drain is recorded or ended only by the drained node, a move requested only by the graph's owner, and withdrawn only by its destination. Never given on layout 1. */
+    WrongNode: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        /**
+         * @example {
+         *       "result": "error",
+         *       "code": "wrong_node",
+         *       "message": "on control-plane layout 2 only node n2 can request its own drain, and nothing was applied here; send the same request to that node"
+         *     }
+         */
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
     /** @description Only with `KNOTREL_AUTH=gateway-identity`: the identity is missing or invalid, or the peer is not trusted (`unauthenticated`). The message is fixed and never echoes a header value. */
     Unauthenticated: {
       headers: {
@@ -3549,9 +3588,9 @@ export interface operations {
        * @description The node does not serve its graphs now. `status` is the state `/ready` reports when
        *     `/ready` is not ready, and otherwise the first cluster reason. `reasons` lists every
        *     cluster reason that holds, in order: `no_lease`, `etcd_unreachable`, `claiming`,
-       *     `cutover_stuck`. Treat any other value as not ready: reasons may be added. A node
-       *     stopped because etcd authentication was turned off unexpectedly answers `unavailable`,
-       *     as `/ready` does.
+       *     `cutover_stuck`, `excluded` (new in 1.8). Treat any other value as not ready: reasons
+       *     may be added. A node stopped because etcd authentication was turned off unexpectedly,
+       *     or excluded from control-plane layout 2, answers `unavailable`, as `/ready` does.
        */
       503: {
         headers: {
@@ -4960,6 +4999,7 @@ export interface operations {
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
       412: components['responses']['GraphPreconditionFailed'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
       /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or the catalog of a catalogued graph could not be published (`unavailable`; nothing deleted). */
@@ -5020,6 +5060,7 @@ export interface operations {
       412: components['responses']['GraphPreconditionFailed'];
       413: components['responses']['GraphMalformed'];
       415: components['responses']['GraphMalformed'];
+      421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphInvalid'];
       429: components['responses']['RateLimited'];
       /** @description Draining (`shutting_down`), request timeout (`request_timeout`), or the catalog of a catalogued graph could not be published (`unavailable`; nothing changed). */
@@ -6735,6 +6776,7 @@ export interface operations {
         };
       };
       409: components['responses']['MoveRefused'];
+      421: components['responses']['WrongNode'];
       /** @description The body is not a JSON object with `destination` only, or `destination` is not a node identifier (`invalid_request`). */
       422: {
         headers: {
@@ -6787,6 +6829,7 @@ export interface operations {
         };
       };
       409: components['responses']['MoveRefused'];
+      421: components['responses']['WrongNode'];
       429: components['responses']['RateLimited'];
       /** @description `cluster_unavailable`: the cluster catalog cannot be read or written now; nothing was changed. `unavailable`: the answer was lost, so the request may or may not be removed; read the graph to learn which. Also draining (`shutting_down`) or `request_timeout`. */
       503: {
@@ -6841,6 +6884,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['Forbidden'];
       404: components['responses']['ClusterNodeNotFound'];
+      421: components['responses']['WrongNode'];
       /** @description The body is neither empty nor a JSON object with `force` only (`invalid_request`). */
       422: {
         headers: {
@@ -6884,6 +6928,7 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['Forbidden'];
       404: components['responses']['ClusterNodeNotFound'];
+      421: components['responses']['WrongNode'];
       429: components['responses']['RateLimited'];
       /** @description `cluster_unavailable`: the cluster catalog cannot be written now; nothing was changed. `unavailable`: the answer was lost, so the drain may or may not be ended; read the nodes to learn which, or send the request again. Also draining (`shutting_down`) or `request_timeout`. */
       503: {
@@ -6936,19 +6981,12 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
-      /** @description The adoption is refused (`adoption_refused`); the message says why: this node keeps no adoptable copy of the graph (none, or a quarantined one), the copy was not recorded by the graph's owner or is older than its newest claim, the owner is registered, the graph is being deleted, this node owns it already, a node holds a claim on it, or the cluster changed meanwhile. Nothing was changed. */
+      /** @description The adoption is refused (`adoption_refused`); the message says why: this node keeps no adoptable copy of the graph (none, or a quarantined one), the copy was not recorded by the graph's owner or is older than its newest claim, the owner is registered, the graph is being deleted, this node owns it already, a node holds a claim on it, or the cluster changed meanwhile. Nothing was changed. On control-plane layout 2 (new in 1.8) the operator must first assign the adoption to this node with the operator tool (ADR 0047); until then the answer is `adoption_not_assigned`, the node attempts no take-over, and nothing was changed. */
       409: {
         headers: {
           [name: string]: unknown;
         };
         content: {
-          /**
-           * @example {
-           *       "result": "error",
-           *       "code": "adoption_refused",
-           *       "message": "the owner is registered; only a lost owner's graph is adopted"
-           *     }
-           */
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };

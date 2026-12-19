@@ -379,6 +379,9 @@ async fn request_drain(
     let Ok(DrainBody { force }) = body else {
         return crate::graphs::invalid("the body must be empty or a JSON object with force only");
     };
+    if cluster.layout2() && node != *cluster.node_id() {
+        return super::wrong_node(&node, "request its own drain");
+    }
     let drain = Drain {
         node,
         force,
@@ -416,6 +419,9 @@ async fn end_drain(
     let Ok(node) = ClusterNodeId::new(node) else {
         return node_not_found();
     };
+    if cluster.layout2() && node != *cluster.node_id() {
+        return super::wrong_node(&node, "end its own drain");
+    }
     let event = super::audit::Event::new(super::audit::Kind::DrainEnd, &cluster);
     let target = node.clone();
     match cluster.plane().clear_drain(node).await {
@@ -636,6 +642,10 @@ async fn request_move(
             *response.status_mut() = StatusCode::ACCEPTED;
             response
         }
+        // Layout 2: the graph's owner alone requests its move.
+        Err(ControlPlaneError::Conflict(Conflict::NotOwner { owner })) => {
+            super::wrong_node(&owner, "request this graph's move (its owner)")
+        }
         Err(error) => move_failure(&error),
     }
 }
@@ -676,6 +686,10 @@ async fn withdraw_move(
     }
     match plane.remove_move(graph, request.revision).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        // Layout 2: the destination alone writes the request's end.
+        Err(ControlPlaneError::Conflict(Conflict::NotOwner { owner })) => {
+            super::wrong_node(&owner, "withdraw this move (its destination)")
+        }
         Err(error) => move_failure(&error),
     }
 }

@@ -13,7 +13,7 @@ publish.workspace = true
 default = []
 # Internal testing-only instrumentation feature for lifecycle and worker fault-injection.
 # Unsupported for production use and disabled by default.
-test-support = ["knotrel-runtime/test-support"]
+test-support = ["knotrel-runtime/test-support", "knotrel-cluster/test-support"]
 
 [dependencies]
 # Cluster mode (experimental, new in 1.5), off by default; a single-node server opens no connection (ADR 0032).

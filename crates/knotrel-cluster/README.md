@@ -65,6 +65,16 @@ live in one external authority, an etcd v3 cluster
   reports whether authentication is still on (`AuthProbe`); after it finds
   authentication turned off without the operator's rollback record, the
   client refuses every other request until it is on again.
+- `EtcdLayout2` (new in 1.8, unreleased): control-plane layout 2, where
+  each node is an etcd user that writes only its own keys and the operator
+  alone writes the shared records (#409, ADR 0037).
+  `EtcdControlPlane::layout_version` reads which layout etcd holds;
+  `NodeSigningKey` loads the node's Ed25519 handover-signing key;
+  `probe_max_txn_ops` and `max_nodes_for_max_txn_ops` bound the node count
+  by etcd's `--max-txn-ops` (41 nodes at its default of 128);
+  `EtcdLayout2::check_write_role` lets a node find that the operator
+  excluded it, and `EXCLUSION_WAIT` is the operator's wait after an
+  exclusion.
 - `DestinationMove`, `SourceMove` and `MigrationObserver`: the coordinator
   of a planned move. The destination opens the move, commits once its copy
   reaches the source's final position, and claims the next epoch only after

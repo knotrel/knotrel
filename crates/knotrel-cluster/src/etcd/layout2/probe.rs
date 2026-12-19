@@ -28,14 +28,16 @@ use super::codec;
 /// The name of the (never written) key the probe compares.
 const PROBE_NAME: &str = "admin/max-txn-ops-probe";
 
-/// What the probe found on one member.
+/// What [`probe_max_txn_ops`](crate::probe_max_txn_ops) found on one etcd
+/// member: it accepts transactions of the configured size.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MemberLimit {
-    pub(crate) endpoint: String,
+pub struct MemberLimit {
+    /// The member's client URL, as `KNOTREL_CLUSTER_ETCD_ENDPOINTS` lists it.
+    pub endpoint: String,
     /// Whether the member refused L + 1 compares: its limit is exactly L.
     /// `false` means it accepts more than the setting says (safe: the
     /// setting under-states it).
-    pub(crate) exact: bool,
+    pub exact: bool,
 }
 
 /// The parsed setting: etcd's default when unset.

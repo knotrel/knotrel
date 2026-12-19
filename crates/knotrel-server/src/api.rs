@@ -210,6 +210,10 @@ pub(crate) const MAX_SOURCE_POSITION_BYTES: usize = 256;
 /// Serialized as [`ErrorCode::as_str`], the single spelling of every code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ErrorCode {
+    /// An adoption on control-plane layout 2 that the operator has not
+    /// assigned to the receiving node yet (ADR 0047; cluster mode,
+    /// experimental, new in 1.8).
+    AdoptionNotAssigned,
     /// An operator's adoption of a lost owner's graph is refused (cluster
     /// mode, experimental, new in 1.5).
     AdoptionRefused,
@@ -317,11 +321,16 @@ pub(crate) enum ErrorCode {
     UnknownEdge,
     UnknownNode,
     UnverifiableDuplicate,
+    /// On control-plane layout 2, only another node may make this change:
+    /// send the request to the node the message names (cluster mode,
+    /// experimental, new in 1.8).
+    WrongNode,
 }
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 86] = [
+    pub(crate) const ALL: [Self; 88] = [
+        Self::AdoptionNotAssigned,
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
         Self::BackupCorrupt,
@@ -408,10 +417,12 @@ impl ErrorCode {
         Self::UnknownEdge,
         Self::UnknownNode,
         Self::UnverifiableDuplicate,
+        Self::WrongNode,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
+            Self::AdoptionNotAssigned => "adoption_not_assigned",
             Self::AdoptionRefused => "adoption_refused",
             Self::AuthorityMismatch => "authority_mismatch",
             Self::BackupCorrupt => "backup_corrupt",
@@ -498,6 +509,7 @@ impl ErrorCode {
             Self::UnknownEdge => "unknown_edge",
             Self::UnknownNode => "unknown_node",
             Self::UnverifiableDuplicate => "unverifiable_duplicate",
+            Self::WrongNode => "wrong_node",
         }
     }
 }
@@ -3403,6 +3415,7 @@ mod tests {
         assert_eq!(
             ErrorCode::ALL.map(ErrorCode::as_str),
             [
+                "adoption_not_assigned",
                 "adoption_refused",
                 "authority_mismatch",
                 "backup_corrupt",
@@ -3489,6 +3502,7 @@ mod tests {
                 "unknown_edge",
                 "unknown_node",
                 "unverifiable_duplicate",
+                "wrong_node",
             ]
         );
     }

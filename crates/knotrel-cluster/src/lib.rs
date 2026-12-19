@@ -52,6 +52,18 @@
 //! other request, lease keep-alives included, until authentication is on
 //! again.
 //!
+//! **Control-plane layout 2 (new in 1.8, unreleased).** [`EtcdLayout2`]
+//! implements [`ControlPlane`] on an etcd where each node is a user that can
+//! write only its own keys, and the operator alone writes the shared records
+//! ([#409](https://github.com/knotrel/knotrel/issues/409),
+//! [ADR 0037](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0037-per-node-write-isolation.md)).
+//! [`EtcdControlPlane::layout_version`] reads which layout etcd holds;
+//! [`NodeSigningKey`] is the node's handover-signing key;
+//! [`probe_max_txn_ops`] and [`max_nodes_for_max_txn_ops`] bound the node
+//! count by etcd's `--max-txn-ops` (41 at 128); and
+//! [`EtcdLayout2::check_write_role`] lets a node find its exclusion, whose
+//! timing is [`EXCLUSION_WAIT`].
+//!
 //! The crate depends on no other Knotrel crate: identifiers are plain
 //! validated text, and graph records are opaque to it.
 //!
@@ -162,7 +174,15 @@ mod tests;
 
 pub use auth::{AuthProbe, EtcdAuth, EtcdAuthMode};
 pub use error::{Conflict, ControlPlaneError};
+pub use etcd::layout2::EtcdLayout2;
 pub use etcd::layout2::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
+pub use etcd::layout2::node::{
+    DEFAULT_MAX_TXN_OPS, Layout2Admission, NodeSigningKey, SigningKeyState, WriteRoleCheck,
+    max_nodes_for_max_txn_ops, parse_max_txn_ops, probe_max_txn_ops,
+};
+pub use etcd::layout2::probe::MemberLimit;
+#[cfg(feature = "test-support")]
+pub use etcd::layout2::testing::{Layout2Operator, ProvisionedNode};
 pub use etcd::{
     EtcdAuthOutcome, EtcdAuthReason, EtcdConfig, EtcdControlPlane, EtcdObserver, EtcdOutcome,
     EtcdRpc,

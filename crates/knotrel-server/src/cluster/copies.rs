@@ -363,13 +363,28 @@ pub(super) async fn adopt(
                 epoch: epoch.get().to_string(),
             })
         }
-        Err(error) => adoption_failure(&error),
+        Err(error) => adoption_failure(&cluster, &error),
     }
 }
 
 /// The answer to a failed adoption.
-fn adoption_failure(error: &ControlPlaneError) -> Response {
+fn adoption_failure(cluster: &ClusterNode, error: &ControlPlaneError) -> Response {
     let refusal = match error {
+        // On layout 2 only the operator tool writes the adoption record
+        // (ADR 0047 decision 2); the adopter's transaction compares it and
+        // writes nothing when the record does not name this node.
+        ControlPlaneError::Conflict(Conflict::NotOwner { .. }) if cluster.layout2() => {
+            return error_response(
+                StatusCode::CONFLICT,
+                ErrorCode::AdoptionNotAssigned,
+                format!(
+                    "the operator has not assigned this adoption to node {}: assign it with the \
+                     operator tool (control-plane layout 2, ADR 0047), then send this again; \
+                     nothing was changed",
+                    cluster.node_id()
+                ),
+            );
+        }
         ControlPlaneError::Conflict(conflict) => match conflict {
             Conflict::GraphNotFound => return crate::graphs::not_found(),
             Conflict::ClaimHeld { .. } => "a node holds a claim on the graph",

@@ -473,8 +473,11 @@ fn adopted_copies_are_checked_against_the_catalog() {
     assert!(check(&this, &stamp("n1", 4), &entry).is_err());
 }
 
-#[test]
-fn adoption_failures_are_told_apart() {
+#[tokio::test]
+async fn adoption_failures_are_told_apart() {
+    // A layout-1 node; the layout-2 refusal is in the etcd test
+    // `layout2_nodes_start_route_and_stop_when_excluded`.
+    let n3 = node(&MemoryControlPlane::new(), "n3").await;
     let conflict = |conflict| ControlPlaneError::Conflict(conflict);
     let cases = [
         (conflict(Conflict::GraphNotFound), StatusCode::NOT_FOUND),
@@ -502,6 +505,10 @@ fn adoption_failures_are_told_apart() {
         ),
     ];
     for (error, status) in cases {
-        assert_eq!(adoption_failure(&error).status(), status, "{error}");
+        assert_eq!(
+            adoption_failure(n3.cluster(), &error).status(),
+            status,
+            "{error}"
+        );
     }
 }

@@ -30,6 +30,7 @@ export type EngineName = Schemas['ServerInfo']['engine'];
 
 /** All known error codes, kept in sync with the OpenAPI enumeration by a unit test. */
 export const ERROR_CODES = [
+  'adoption_not_assigned',
   'adoption_refused',
   'authority_mismatch',
   'backup_corrupt',
@@ -116,6 +117,7 @@ export const ERROR_CODES = [
   'unknown_edge',
   'unknown_node',
   'unverifiable_duplicate',
+  'wrong_node',
 ] as const satisfies readonly ErrorCode[];
 
 /** Every synchronization status value. */
