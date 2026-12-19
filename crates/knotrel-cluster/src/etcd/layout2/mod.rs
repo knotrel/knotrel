@@ -45,6 +45,7 @@ mod plane;
 pub(crate) mod probe;
 #[cfg(test)]
 mod tests;
+pub(crate) mod upgrade;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

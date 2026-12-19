@@ -30,6 +30,8 @@ use crate::model::{
 use crate::plane::{ControlPlane, ControlPlaneResult};
 use crate::token::TransferToken;
 
+mod upgrade;
+
 const ROOT_PASSWORD: &str = "root-test-password";
 const LAYOUT_ID: u64 = 7;
 const TTL_SECS: u64 = 5;
@@ -108,6 +110,15 @@ impl Env {
 /// Resets etcd: authentication off, no user or role but root, no lease, no
 /// key under the prefix; then authentication on and layout 2 set up.
 async fn reset(env: &Env) -> Operator {
+    wipe(env).await;
+    let operator = env.operator(128);
+    operator.set_up(LAYOUT_ID).await.expect("sets up layout 2");
+    operator
+}
+
+/// Resets etcd: authentication off, no user or role but root, no lease, no
+/// key under the prefix; then authentication on, with root only.
+async fn wipe(env: &Env) {
     let anonymous = env.anonymous();
     let probe = anonymous
         .call(
@@ -181,9 +192,6 @@ async fn reset(env: &Env) -> Operator {
     ] {
         anonymous.call(path, &body).await.expect("sets up root");
     }
-    let operator = env.operator(128);
-    operator.set_up(LAYOUT_ID).await.expect("sets up layout 2");
-    operator
 }
 
 fn id(name: &str) -> ClusterNodeId {

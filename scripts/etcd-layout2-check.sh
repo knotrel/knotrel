@@ -6,9 +6,10 @@
 #
 # Usage: scripts/etcd-layout2-check.sh <directory> [etcd image tag] [base port]
 #
-# Creates only the network `knotrel-l2-<tag>` and the containers
+# Creates only the network `knotrel-l2-<tag>`, the containers
 # `knotrel-l2-<tag>-e1..e3` (host ports base+1..base+3, default 24940), and
-# removes exactly those at the end. The tests reset authentication, users,
+# for the upgrade tests the container and volume `knotrel-l2-<tag>-restore`
+# (host port base+9); removes exactly those at the end. The tests reset authentication, users,
 # roles, leases and the keys under /knotrel/ themselves.
 #
 # Fault hooks the tests call (each prints what it did):
@@ -16,6 +17,10 @@
 #   leader-kill.sh            kills the leader and restarts it after 3 s
 #   partition.sh <i> on|off   cuts member e<i> off its peers and the clients,
 #                             or reconnects it
+#   restore.sh                saves a snapshot of e1 and restores it into a
+#                             throwaway member `knotrel-l2-<tag>-restore`
+#                             (host port base+9), for the verified backup of
+#                             the layout upgrade (ADR 0037 decision 9, step 2)
 set -euo pipefail
 
 dir="${1:?usage: etcd-layout2-check.sh <directory> [etcd image tag] [base port]}"
@@ -24,7 +29,8 @@ base="${3:-24940}"
 mkdir -p "$dir"
 dir="$(cd "$dir" && pwd)"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
-id="knotrel-l2-${tag//./-}"
+# KNOTREL_L2_ID names the network and containers instead (parallel runs).
+id="${KNOTREL_L2_ID:-knotrel-l2-${tag//./-}}"
 cd "$dir"
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=knotrel-l2-ca" \
@@ -53,6 +59,8 @@ cleanup() {
         done
     fi
     for i in 1 2 3; do docker rm -f -v "$id-e$i" >/dev/null 2>&1 || true; done
+    docker rm -f -v "$id-restore" >/dev/null 2>&1 || true
+    docker volume rm "$id-restore" >/dev/null 2>&1 || true
     docker network rm "$id" >/dev/null 2>&1 || true
 }
 # KNOTREL_L2_KEEP=1 starts the members, prints the test variables and
@@ -125,12 +133,47 @@ case "\$2" in
   off) docker network connect --alias "e\$1" "$id" "$id-e\$1" && echo "hook: e\$1 reconnected" ;;
 esac
 HOOK
-chmod +x leader.sh leader-move.sh leader-kill.sh partition.sh
+cat > restore.sh <<HOOK
+#!/usr/bin/env bash
+# Saves a snapshot of e1, checks it, restores it into a throwaway member and
+# leaves that member running on 127.0.0.1:$((base + 9)).
+set -euo pipefail
+docker rm -f -v "$id-restore" >/dev/null 2>&1 || true
+docker volume rm "$id-restore" >/dev/null 2>&1 || true
+docker exec "$id-e1" etcdctl --endpoints=https://e1:2379 $etcdctl_flags \
+  snapshot save /var/lib/etcd/backup.db >/dev/null 2>&1
+docker cp "$id-e1:/var/lib/etcd/backup.db" "$dir/backup.db" >/dev/null
+chmod 644 "$dir/backup.db"
+docker exec "$id-e1" etcdutl snapshot status /var/lib/etcd/backup.db -w simple
+docker volume create "$id-restore" >/dev/null
+docker run --rm -v "$dir:/tls:ro" -v "$id-restore:/var/lib/etcd" \
+  "gcr.io/etcd-development/etcd:$tag" /usr/local/bin/etcdutl snapshot restore /tls/backup.db \
+  --data-dir /var/lib/etcd/restored --name r --initial-cluster r=http://localhost:2380 \
+  --initial-advertise-peer-urls http://localhost:2380 >/dev/null 2>&1
+docker run -d --name "$id-restore" -p "127.0.0.1:$((base + 9)):2379" \
+  -v "$dir:/tls:ro" -v "$id-restore:/var/lib/etcd" \
+  "gcr.io/etcd-development/etcd:$tag" /usr/local/bin/etcd \
+  --name r --data-dir /var/lib/etcd/restored \
+  --listen-client-urls https://0.0.0.0:2379 --advertise-client-urls https://localhost:2379 \
+  --listen-peer-urls http://localhost:2380 --initial-advertise-peer-urls http://localhost:2380 \
+  --initial-cluster r=http://localhost:2380 --max-txn-ops 128 \
+  --cert-file /tls/server.pem --key-file /tls/server-key.pem \
+  --client-cert-auth --trusted-ca-file /tls/ca.pem >/dev/null
+for _ in \$(seq 1 60); do
+  curl -sf --cacert "$dir/ca.pem" --cert "$dir/client.pem" --key "$dir/client-key.pem" \
+    "https://127.0.0.1:$((base + 9))/health" >/dev/null && { echo "hook: backup restored"; exit 0; }
+  sleep 0.5
+done
+docker logs "$id-restore" >&2
+exit 1
+HOOK
+chmod +x leader.sh leader-move.sh leader-kill.sh partition.sh restore.sh
 
 export KNOTREL_TEST_L2_ENDPOINTS="https://127.0.0.1:$((base + 1)),https://127.0.0.1:$((base + 2)),https://127.0.0.1:$((base + 3))"
 export KNOTREL_TEST_L2_CA="$dir/ca.pem" KNOTREL_TEST_L2_CERT="$dir/client.pem" \
     KNOTREL_TEST_L2_KEY="$dir/client-key.pem" KNOTREL_TEST_L2_HOOKS="$dir" \
-    KNOTREL_TEST_L2_TAG="$tag" KNOTREL_TEST_L2_REQUIRED=1
+    KNOTREL_TEST_L2_TAG="$tag" KNOTREL_TEST_L2_REQUIRED=1 \
+    KNOTREL_TEST_L2_RESTORE="https://127.0.0.1:$((base + 9))"
 if [[ -n "${KNOTREL_L2_KEEP:-}" ]]; then
     env | grep '^KNOTREL_TEST_L2_' | sed 's/^/export /'
     exit 0
