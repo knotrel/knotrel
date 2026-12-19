@@ -1051,9 +1051,17 @@ impl Upgrade {
     }
 
     /// A refusal is final; anything else (lost answer, unavailable) is
-    /// decided again from a new read.
+    /// decided again from a new read. A stale token that the client's one
+    /// renewal did not cure (roles changed again in between, as when two
+    /// tools freeze at once) applied nothing, so it is retried too.
     fn write_error(failure: Failure) -> ControlPlaneError {
         match failure {
+            Failure::Status { code, message }
+                if code == 16
+                    || (code == 3 && message.contains("revision of auth store is old")) =>
+            {
+                ControlPlaneError::Unavailable(format!("etcd: {message}"))
+            }
             Failure::Status { code, message } if !matches!(code, 1 | 2 | 4 | 10 | 14) => {
                 ControlPlaneError::Invalid(format!("etcd refused the upgrade tool: {message}"))
             }
@@ -2296,6 +2304,31 @@ mod tests {
         ] {
             assert!(decode_state("k", bad).is_err());
         }
+    }
+
+    #[test]
+    fn a_stale_token_is_retried_and_a_refusal_is_final() {
+        let status = |code, message: &str| Failure::Status {
+            code,
+            message: message.to_owned(),
+        };
+        let stale = status(3, "etcdserver: revision of auth store is old");
+        assert!(matches!(
+            Upgrade::write_error(stale),
+            ControlPlaneError::Unavailable(_)
+        ));
+        assert!(matches!(
+            Upgrade::write_error(status(16, "etcdserver: invalid auth token")),
+            ControlPlaneError::Unavailable(_)
+        ));
+        assert!(matches!(
+            Upgrade::write_error(status(7, "etcdserver: permission denied")),
+            ControlPlaneError::Invalid(_)
+        ));
+        assert!(matches!(
+            Upgrade::write_error(status(3, "etcdserver: too many operations in txn request")),
+            ControlPlaneError::Invalid(_)
+        ));
     }
 
     #[test]
