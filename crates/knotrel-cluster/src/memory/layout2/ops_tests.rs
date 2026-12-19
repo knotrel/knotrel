@@ -258,7 +258,7 @@ fn a_contested_graph_takes_no_write() {
             source_received: Epoch::ZERO,
             move_id: 0,
             position: CutoverPosition(0),
-            record_digest: 0,
+            record_digest: super::super::values::Digest::from_u64(0),
             kid: signer.kid.clone(),
         }));
         fixture
@@ -677,7 +677,7 @@ fn the_reader_ignores_values_no_honest_node_writes() {
         source_received: Epoch::ZERO,
         move_id: 0,
         position: CutoverPosition(0),
-        record_digest: 0,
+        record_digest: super::super::values::Digest::from_u64(0),
         kid: signer.kid.clone(),
     });
     receipt.payload.kid = Kid("unknown".to_owned());

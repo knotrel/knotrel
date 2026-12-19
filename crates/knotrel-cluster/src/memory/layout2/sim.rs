@@ -561,29 +561,7 @@ fn revoke_with_anchors_under(
     confirmed: Option<&[Receipt]>,
     faults: &[OpFault],
 ) -> (Vec<GraphId>, Vec<(OpFault, bool)>, bool) {
-    let confirmed = confirmed.map(<[Receipt]>::to_vec);
-    let mut txns = Vec::new();
-    for g in graphs {
-        let view = || Reader::new(&plane.kv, &plane.ring).revoking(kid.clone(), confirmed.clone());
-        if let Current::Holder {
-            node: holder,
-            record,
-            justification: Justification::Receipt(receipt),
-            ..
-        } = view().current(g)
-            && receipt.payload.kid == *kid
-            && let Ok(txn) = ops::operator_write_with(
-                view(),
-                plane,
-                OperatorKind::Anchor,
-                g,
-                Epoch::new(record.received.get() - 1),
-                &holder,
-            )
-        {
-            txns.push((g.clone(), txn));
-        }
-    }
+    let txns = ops::anchor_writes(plane, graphs, kid, confirmed);
     let mut anchored = Vec::new();
     let mut requests = Vec::new();
     let mut faults = faults.iter().copied();
@@ -3092,7 +3070,7 @@ impl World {
                 source_received: Epoch::new(self.rng.below(4)),
                 move_id: self.rng.below(50),
                 position: CutoverPosition(self.rng.below(5)),
-                record_digest: self.rng.below(3),
+                record_digest: super::values::Digest::from_u64(self.rng.below(3)),
                 kid: signer.kid.clone(),
             };
             pool.push(signer.sign(payload));
@@ -4318,6 +4296,17 @@ pub(crate) fn run(class: Class, seed: u64, defect: Option<Defect>, leak: LeakRes
     world.interleave_claims = INTERLEAVE.with(std::cell::Cell::get);
     world.resolve_unconfirmed = RESOLVE.with(std::cell::Cell::get);
     world.run()
+}
+
+/// [`run`] with the store's events recorded, for the replay against etcd
+/// (`etcd::layout2::replay`).
+pub(crate) fn run_recorded(class: Class, seed: u64) -> (Outcome, Vec<super::kv::recording::Event>) {
+    super::kv::recording::start_with_next_store();
+    let mut world = World::new(class, seed, None, LeakResponse::None);
+    world.interleave_claims = INTERLEAVE.with(std::cell::Cell::get);
+    world.resolve_unconfirmed = RESOLVE.with(std::cell::Cell::get);
+    let outcome = world.run();
+    (outcome, super::kv::recording::take())
 }
 
 thread_local! {

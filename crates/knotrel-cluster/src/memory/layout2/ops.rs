@@ -53,10 +53,10 @@ use crate::rules::{Plan, TenantState, Write};
 use crate::token::TransferToken;
 
 use super::kv::{Cmp, Kv, Op, Principal, Txn, TxnError};
-use super::reader::{Current, LogicalView, Reader};
+use super::reader::{Current, Justification, LogicalView, Reader};
 use super::values::{
-    KeyState, Keyring, LAYOUT_KEY, MigrationVal, MoveVal, OperatorKind, OperatorRecord, Payload,
-    Phase, Record, Reply, Signer, TenantVal, Value, claim_key, drain_key, graph_key, mark_key,
+    KeyState, Keyring, Kid, LAYOUT_KEY, MigrationVal, MoveVal, OperatorKind, OperatorRecord, Payload,
+    Phase, Receipt, Record, Reply, Signer, TenantVal, Value, claim_key, drain_key, graph_key, mark_key,
     migration_key, move_key, node_key, operator_record_key, reply_key, reservations_key,
     signing_key_key, tenant_key,
 };
@@ -126,6 +126,26 @@ impl Plane {
         );
         self.generations.insert(node.clone(), 1);
         self.signers.insert(node.clone(), signer);
+    }
+
+    /// The plane of one node's etcd snapshot: `kv` (a partial snapshot,
+    /// see [`Kv::partial`]), the public keys it read, and the node's own
+    /// signer, if it has one. The etcd implementation runs [`prepare`] on
+    /// it and translates the transactions; nothing is applied to it.
+    pub(crate) fn for_snapshot(kv: Kv, ring: Keyring, signer: Option<Signer>, layout_id: u64) -> Self {
+        let signers: BTreeMap<ClusterNodeId, Signer> = signer
+            .into_iter()
+            .map(|signer| (signer.node.clone(), signer))
+            .collect();
+        Self {
+            kv,
+            ring,
+            generations: signers.keys().map(|node| (node.clone(), 1)).collect(),
+            signers,
+            layout_id,
+            #[cfg(test)]
+            mutation: None,
+        }
     }
 
     /// The key `node` signs with.
@@ -296,6 +316,21 @@ impl Ops {
     }
 }
 
+/// How a transition treats an adoption ([`ControlPlane::adopt`](crate::ControlPlane::adopt)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Adoption {
+    /// Not an adoption.
+    No,
+    /// The operator record and the adopter's record, as two transactions
+    /// of one transition: the in-memory control plane and the model.
+    Combined,
+    /// The adopter's side only, after the operator tool wrote the record
+    /// (etcd, where only root writes `admin/`): the record (g, e) must
+    /// already name the writer at e, and the adopter's transaction
+    /// compares it (ADR 0047 decision 2, "the candidate").
+    CandidateOnly,
+}
+
 /// Reads the rule's view and translates its plan into transactions by
 /// `writer`; `adopt` marks [`ControlPlane::adopt`](crate::ControlPlane::adopt).
 ///
@@ -307,11 +342,45 @@ pub(crate) fn prepare<T: Send + 'static>(
     scope: &Scope,
     rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
 ) -> ControlPlaneResult<Prepared<T>> {
+    let adoption = if adopt {
+        Adoption::Combined
+    } else {
+        Adoption::No
+    };
+    prepare_with(plane, writer, adoption, scope, rule).0
+}
+
+/// [`prepare`], with the adoption mode spelled out, also returning what
+/// the rule asked about outside `scope` (empty when the scope was enough).
+pub(crate) fn prepare_with<T: Send + 'static>(
+    plane: &Plane,
+    writer: &ClusterNodeId,
+    adoption: Adoption,
+    scope: &Scope,
+    rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
+) -> (ControlPlaneResult<Prepared<T>>, super::reader::OutOfScope) {
     let reader = plane.reader();
     let mut nodes = scope.nodes.clone();
     nodes.push(writer.clone());
     let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes);
-    let plan = rule(&view)?;
+    let result = rule(&view);
+    let out_of_scope = view.out_of_scope();
+    drop(view);
+    (
+        result.and_then(|plan| translate(plane, &reader, writer, adoption, plan)),
+        out_of_scope,
+    )
+}
+
+/// The second half of [`prepare_with`]: the plan's writes as transactions.
+fn translate<T: Send + 'static>(
+    plane: &Plane,
+    reader: &Reader<'_>,
+    writer: &ClusterNodeId,
+    adoption: Adoption,
+    plan: Plan<T>,
+) -> ControlPlaneResult<Prepared<T>> {
+    let adopt = adoption != Adoption::No;
     if plan.writes.is_empty() {
         return Ok(Prepared {
             txns: Vec::new(),
@@ -376,18 +445,37 @@ pub(crate) fn prepare<T: Send + 'static>(
                         operator_record_key(&plane.ring, OperatorKind::Adoption, g, logical_epoch);
                     // The target key is compared too: a concurrent operator
                     // write at this epoch fails the transaction.
-                    let _ = reader.get(&key);
-                    operator_assignable(&reader, g, logical_epoch, writer).map_err(gap)?;
-                    ops.operator = Some((
-                        key,
-                        OperatorRecord {
-                            kind: OperatorKind::Adoption,
-                            node: writer.clone(),
-                            epoch: logical_epoch,
-                            accept_data_loss: false,
-                        },
-                    ));
-                    let epoch = assignment_epoch(plane, &reader, g, logical_epoch)?;
+                    let existing = reader.get(&key);
+                    operator_assignable(reader, g, logical_epoch, writer).map_err(gap)?;
+                    if adoption == Adoption::CandidateOnly {
+                        // The operator tool wrote the record; it must name
+                        // this node at the logical epoch. Not removed from
+                        // the compares below, so a rival record written
+                        // meanwhile fails the transaction.
+                        let named = matches!(
+                            existing.map(|entry| &entry.value),
+                            Some(Value::Operator(operator))
+                                if operator.node == *writer && operator.epoch == logical_epoch
+                        );
+                        if !named {
+                            let owner = match &record.phase {
+                                Phase::Handed { to, .. } => to.clone(),
+                                _ => h.clone(),
+                            };
+                            return Err(conflict(Conflict::NotOwner { owner }));
+                        }
+                    } else {
+                        ops.operator = Some((
+                            key,
+                            OperatorRecord {
+                                kind: OperatorKind::Adoption,
+                                node: writer.clone(),
+                                epoch: logical_epoch,
+                                accept_data_loss: false,
+                            },
+                        ));
+                    }
+                    let epoch = assignment_epoch(plane, reader, g, logical_epoch)?;
                     let mut mine = carried(&record, entry);
                     mine.epoch = epoch;
                     mine.received = entry.epoch;
@@ -496,7 +584,7 @@ pub(crate) fn prepare<T: Send + 'static>(
                             }));
                         }
                         // max(e, the highest epoch observed) + 1.
-                        let epoch = epoch_above_every_record(&reader, g, *at)?;
+                        let epoch = epoch_above_every_record(reader, g, *at)?;
                         let mut mine = carried(&record, entry);
                         mine.epoch = epoch;
                         mine.received = entry.epoch;
@@ -866,7 +954,6 @@ pub(crate) fn operator_assignable(
 /// naming `node` at epoch `e` for `g` (ADR 0047 decisions 1, 2 and 4: one
 /// rule for adoptions, promotions and anchors). It compares the target key
 /// and every record of `g` it read.
-#[cfg(test)]
 pub(crate) fn operator_write(
     plane: &Plane,
     kind: OperatorKind,
@@ -880,7 +967,6 @@ pub(crate) fn operator_write(
 /// [`operator_write`], judging the condition with `reader`: for an anchor
 /// before a revocation, the reader's revocation view, in which forged
 /// receipts under the key no longer count (ADR 0047 decision 6).
-#[cfg(test)]
 pub(crate) fn operator_write_with(
     reader: Reader<'_>,
     plane: &Plane,
@@ -915,7 +1001,6 @@ pub(crate) fn operator_write_with(
 /// tombstoned. The transaction compares every key the check read, so the
 /// condition holds when it applies. `unconditional` skips the check (a
 /// defect the gate must catch). Cost: one justification per node, O(nodes).
-#[cfg(test)]
 pub(crate) fn operator_cleanup(
     plane: &Plane,
     g: &GraphId,
@@ -956,6 +1041,45 @@ pub(crate) fn operator_cleanup(
     })
 }
 
+/// The anchors a revocation of `kid` writes first (ADR 0047 decision 6),
+/// one operator transaction per graph of `graphs`: for each graph, the
+/// record that will be current once the key is revoked (in the view where
+/// receipts under `kid` count only if in `confirmed`, all of them if
+/// `None`) is anchored when a receipt under `kid` justifies it. The write
+/// condition is judged in the same view. All are built from the same
+/// state; the operator tool sends them in order, then the revoked state.
+pub(crate) fn anchor_writes(
+    plane: &Plane,
+    graphs: &[GraphId],
+    kid: &Kid,
+    confirmed: Option<&[Receipt]>,
+) -> Vec<(GraphId, Txn)> {
+    let confirmed = confirmed.map(<[Receipt]>::to_vec);
+    let view = || Reader::new(&plane.kv, &plane.ring).revoking(kid.clone(), confirmed.clone());
+    let mut txns = Vec::new();
+    for g in graphs {
+        if let Current::Holder {
+            node: holder,
+            record,
+            justification: Justification::Receipt(receipt),
+            ..
+        } = view().current(g)
+            && receipt.payload.kid == *kid
+            && let Ok(txn) = operator_write_with(
+                view(),
+                plane,
+                OperatorKind::Anchor,
+                g,
+                Epoch::new(record.received.get() - 1),
+                &holder,
+            )
+        {
+            txns.push((g.clone(), txn));
+        }
+    }
+    txns
+}
+
 /// The largest node count whose layout-2 transactions all fit etcd's
 /// `--max-txn-ops` limit. For n registered nodes the largest transactions
 /// have max(compares, operations) = 3n + 3 (creating a graph), 2n + 7 (a
@@ -964,12 +1088,18 @@ pub(crate) fn operator_cleanup(
 /// default of 128 that is 41 nodes. The preventive check this models
 /// (planned for W2): a node refuses to register when the node count after
 /// its registration would exceed it, and the server checks it at startup.
-#[cfg(test)]
 pub(crate) fn max_nodes_for(max_txn_ops: usize) -> usize {
     let creation = max_txn_ops.saturating_sub(3) / 3;
     let take_over = max_txn_ops.saturating_sub(7) / 2;
     let operator = max_txn_ops.saturating_sub(1) / 2;
     creation.min(take_over).min(operator)
+}
+
+/// [`max_nodes_for`] on etcd, where every layout-2 transaction also
+/// compares the node list `admin/members` (one more compare): sizes
+/// 3n + 4, 2n + 8 and 2n + 2, so 41 nodes at the default of 128.
+pub(crate) fn max_nodes_on_etcd(max_txn_ops: usize) -> usize {
+    max_nodes_for(max_txn_ops.saturating_sub(1))
 }
 
 /// The compares of a transaction under a deliberate mutation (tests only).

@@ -148,6 +148,9 @@ mod error;
 mod etcd;
 mod ids;
 mod memory;
+// Layout 2's shared code (keys, values, reader rule, transitions), which
+// the in-memory and etcd control planes both run.
+pub(crate) use memory::layout2;
 mod migration;
 mod model;
 mod plane;

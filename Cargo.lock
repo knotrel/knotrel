@@ -437,6 +437,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "knotrel-storage",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

@@ -131,7 +131,6 @@ pub(crate) struct Reader<'a> {
     /// The view after a planned revocation (ADR 0047 decision 6): receipts
     /// under this key count only if listed (`None`: every receipt counts,
     /// as ADR 0045 decision 3 anchors them all).
-    #[cfg(test)]
     revoking: Option<(super::values::Kid, Option<Vec<Receipt>>)>,
 }
 
@@ -142,7 +141,6 @@ impl<'a> Reader<'a> {
             ring,
             reads: RefCell::new(BTreeMap::new()),
             track: true,
-            #[cfg(test)]
             revoking: None,
         }
     }
@@ -151,7 +149,6 @@ impl<'a> Reader<'a> {
     /// revoked: only those in `confirmed` (every one, if `None`) keep
     /// justifying their record. Used by the operator tool to choose and
     /// check anchors.
-    #[cfg(test)]
     pub(crate) fn revoking(
         mut self,
         kid: super::values::Kid,
@@ -163,14 +160,12 @@ impl<'a> Reader<'a> {
 
     /// Whether `receipt` survives the planned revocation, if any.
     fn survives_revocation(&self, receipt: &Receipt) -> bool {
-        #[cfg(test)]
-        if let Some((kid, confirmed)) = &self.revoking
-            && receipt.payload.kid == *kid
-        {
-            return confirmed.as_ref().is_none_or(|log| log.contains(receipt));
+        match &self.revoking {
+            Some((kid, confirmed)) if receipt.payload.kid == *kid => {
+                confirmed.as_ref().is_none_or(|log| log.contains(receipt))
+            }
+            _ => true,
         }
-        let _ = receipt;
-        true
     }
 
     /// A reader whose reads are not compared: for bounds only.
@@ -684,6 +679,23 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// The graphs, tenants and nodes a rule asked a [`LogicalView`] about that
+/// were outside its scope (answered as absent). The etcd implementation
+/// widens the scope and runs the rule again until there are none; the
+/// in-memory control plane gives every known name, so it never sees one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutOfScope {
+    pub(crate) graphs: std::collections::BTreeSet<GraphId>,
+    pub(crate) tenants: std::collections::BTreeSet<TenantId>,
+    pub(crate) nodes: std::collections::BTreeSet<ClusterNodeId>,
+}
+
+impl OutOfScope {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.graphs.is_empty() && self.tenants.is_empty() && self.nodes.is_empty()
+    }
+}
+
 /// The logical values a rule of `rules.rs` reads, computed lazily from a
 /// tracked reader so that only what the rule looks at is compared.
 pub(crate) struct LogicalView<'r, 'a> {
@@ -696,6 +708,7 @@ pub(crate) struct LogicalView<'r, 'a> {
     drains: BTreeMap<ClusterNodeId, OnceCell<Option<Versioned<Drain>>>>,
     reservations: BTreeMap<ClusterNodeId, OnceCell<Vec<Reservation>>>,
     tenants: BTreeMap<TenantId, OnceCell<Option<TenantState>>>,
+    out_of_scope: RefCell<OutOfScope>,
 }
 
 impl<'r, 'a> LogicalView<'r, 'a> {
@@ -732,12 +745,41 @@ impl<'r, 'a> LogicalView<'r, 'a> {
                 .iter()
                 .map(|t| (t.clone(), OnceCell::new()))
                 .collect(),
+            out_of_scope: RefCell::new(OutOfScope::default()),
         }
     }
 
+    /// What the rule asked about outside the view's scope.
+    pub(crate) fn out_of_scope(&self) -> OutOfScope {
+        self.out_of_scope.borrow().clone()
+    }
+
+    fn graph_cell<'c, T>(
+        &self,
+        cells: &'c BTreeMap<GraphId, OnceCell<T>>,
+        g: &GraphId,
+    ) -> Option<&'c OnceCell<T>> {
+        let cell = cells.get(g);
+        if cell.is_none() {
+            self.out_of_scope.borrow_mut().graphs.insert(g.clone());
+        }
+        cell
+    }
+
+    fn node_cell<'c, T>(
+        &self,
+        cells: &'c BTreeMap<ClusterNodeId, OnceCell<T>>,
+        x: &ClusterNodeId,
+    ) -> Option<&'c OnceCell<T>> {
+        let cell = cells.get(x);
+        if cell.is_none() {
+            self.out_of_scope.borrow_mut().nodes.insert(x.clone());
+        }
+        cell
+    }
+
     pub(crate) fn shown_migration(&self, g: &GraphId) -> Option<&ShownMigration> {
-        self.migrations
-            .get(g)?
+        self.graph_cell(&self.migrations, g)?
             .get_or_init(|| self.reader.migration(g))
             .as_ref()
     }
@@ -745,15 +787,13 @@ impl<'r, 'a> LogicalView<'r, 'a> {
 
 impl View for LogicalView<'_, '_> {
     fn entry(&self, graph: &GraphId) -> Option<&Versioned<CatalogEntry>> {
-        self.entries
-            .get(graph)?
+        self.graph_cell(&self.entries, graph)?
             .get_or_init(|| self.reader.entry(graph))
             .as_ref()
     }
 
     fn claim(&self, graph: &GraphId) -> Option<&Versioned<Claim>> {
-        self.claims
-            .get(graph)?
+        self.graph_cell(&self.claims, graph)?
             .get_or_init(|| self.reader.claim(graph))
             .as_ref()
     }
@@ -767,35 +807,37 @@ impl View for LogicalView<'_, '_> {
     }
 
     fn node(&self, node: &ClusterNodeId) -> Option<&Versioned<NodeRegistration>> {
-        self.nodes
-            .get(node)?
+        self.node_cell(&self.nodes, node)?
             .get_or_init(|| self.reader.node(node))
             .as_ref()
     }
 
     fn tenant(&self, tenant: &TenantId) -> Option<&TenantState> {
-        self.tenants
-            .get(tenant)?
-            .get_or_init(|| self.reader.tenant(tenant))
-            .as_ref()
+        let Some(cell) = self.tenants.get(tenant) else {
+            self.out_of_scope
+                .borrow_mut()
+                .tenants
+                .insert(tenant.clone());
+            return None;
+        };
+        cell.get_or_init(|| self.reader.tenant(tenant)).as_ref()
     }
 
     fn reservations(&self, node: &ClusterNodeId) -> &[Reservation] {
-        self.reservations.get(node).map_or(&[], |cell| {
-            cell.get_or_init(|| self.reader.reservations(node))
-        })
+        self.node_cell(&self.reservations, node)
+            .map_or(&[], |cell| {
+                cell.get_or_init(|| self.reader.reservations(node))
+            })
     }
 
     fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>> {
-        self.moves
-            .get(graph)?
+        self.graph_cell(&self.moves, graph)?
             .get_or_init(|| self.reader.move_request(graph).map(|shown| shown.request))
             .as_ref()
     }
 
     fn drain(&self, node: &ClusterNodeId) -> Option<&Versioned<Drain>> {
-        self.drains
-            .get(node)?
+        self.node_cell(&self.drains, node)?
             .get_or_init(|| self.reader.drain(node))
             .as_ref()
     }

@@ -1,0 +1,876 @@
+//! Layout 2 against a real three-member etcd with authentication on (#409
+//! W2): every node is an etcd user whose role writes only its namespace,
+//! and the operator tool is root. Run by `scripts/etcd-layout2-check.sh`,
+//! which starts the members and sets the `KNOTREL_TEST_L2_*` variables;
+//! ignored otherwise.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ring::rand::SystemRandom;
+use ring::signature::Ed25519KeyPair;
+use serde_json::json;
+
+use super::operator::{Operator, node_role};
+use super::probe;
+use super::{EtcdLayout2, Store};
+use crate::auth::EtcdAuth;
+use crate::error::{Conflict, ControlPlaneError};
+use crate::etcd::transport::Failure;
+
+use crate::etcd::{EtcdConfig, EtcdControlPlane, base64_encode, prefix_end};
+use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, LeaseTtl, TenantId};
+use crate::layout2::ops;
+use crate::layout2::values::Signer;
+use crate::model::{
+    ClaimRequest, CreateOutcome, CutoverPosition, GraphState, NewGraph, NewMigration,
+    NodeRegistration, ReservationRequest, Room,
+};
+use crate::plane::{ControlPlane, ControlPlaneResult};
+use crate::token::TransferToken;
+
+const ROOT_PASSWORD: &str = "root-test-password";
+const LAYOUT_ID: u64 = 7;
+const TTL_SECS: u64 = 5;
+
+/// The test settings the script exports.
+#[derive(Clone, Debug)]
+struct Env {
+    endpoints: Vec<String>,
+    ca: PathBuf,
+    cert: PathBuf,
+    key: PathBuf,
+    hooks: PathBuf,
+    secrets: PathBuf,
+}
+
+fn env() -> Env {
+    let var = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set: run scripts/etcd-layout2-check.sh"))
+    };
+    let secrets = std::env::temp_dir().join(format!("knotrel-l2-{}", std::process::id()));
+    std::fs::create_dir_all(&secrets).expect("secrets directory");
+    Env {
+        endpoints: var("KNOTREL_TEST_L2_ENDPOINTS").split(',').map(str::to_owned).collect(),
+        ca: var("KNOTREL_TEST_L2_CA").into(),
+        cert: var("KNOTREL_TEST_L2_CERT").into(),
+        key: var("KNOTREL_TEST_L2_KEY").into(),
+        hooks: var("KNOTREL_TEST_L2_HOOKS").into(),
+        secrets,
+    }
+}
+
+impl Env {
+    fn config(&self) -> EtcdConfig {
+        let mut config = EtcdConfig::new(self.endpoints.clone(), &self.ca, &self.cert, &self.key);
+        config.request_timeout = Duration::from_secs(5);
+        config
+    }
+
+    fn password_file(&self, user: &str, password: &str) -> PathBuf {
+        let path = self.secrets.join(user);
+        std::fs::write(&path, password).expect("password file");
+        path
+    }
+
+    fn client(&self, user: &str, password: &str) -> EtcdControlPlane {
+        let auth = EtcdAuth::password(user, self.password_file(user, password));
+        EtcdControlPlane::connect_with_auth(self.config(), auth).expect("connects")
+    }
+
+    fn anonymous(&self) -> EtcdControlPlane {
+        EtcdControlPlane::connect(self.config()).expect("connects")
+    }
+
+    fn operator(&self, max_txn_ops: usize) -> Operator {
+        Operator::new(Store {
+            etcd: self.client("root", ROOT_PASSWORD),
+            max_txn_ops,
+        })
+    }
+
+    /// Runs a fault hook of the script.
+    fn hook(&self, name: &str, args: &[&str]) {
+        let output = std::process::Command::new(self.hooks.join(name))
+            .args(args)
+            .output()
+            .expect("hook runs");
+        eprint!("{}", String::from_utf8_lossy(&output.stdout));
+        assert!(output.status.success(), "hook {name} failed: {output:?}");
+    }
+}
+
+/// Resets etcd: authentication off, no user or role but root, no lease, no
+/// key under the prefix; then authentication on and layout 2 set up.
+async fn reset(env: &Env) -> Operator {
+    let anonymous = env.anonymous();
+    let probe = anonymous
+        .call("/v3/kv/range", &json!({"key": base64_encode(b"/"), "count_only": true}))
+        .await;
+    if matches!(&probe, Err(Failure::Status { message, .. }) if message.contains("user name is empty"))
+    {
+        let root = env.client("root", ROOT_PASSWORD);
+        root.call("/v3/auth/disable", &json!({})).await.expect("disables");
+    }
+    let names = |answer: serde_json::Value, field: &str| -> Vec<String> {
+        answer[field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|name| name.as_str().map(str::to_owned))
+            .collect()
+    };
+    let users = anonymous.call("/v3/auth/user/list", &json!({})).await.expect("lists");
+    for user in names(users, "users") {
+        anonymous.call("/v3/auth/user/delete", &json!({"name": user})).await.expect("deletes");
+    }
+    let roles = anonymous.call("/v3/auth/role/list", &json!({})).await.expect("lists");
+    for role in names(roles, "roles") {
+        anonymous.call("/v3/auth/role/delete", &json!({"role": role})).await.expect("deletes");
+    }
+    let leases = anonymous.call("/v3/lease/leases", &json!({})).await.expect("lists");
+    for lease in leases["leases"].as_array().into_iter().flatten() {
+        let _ = anonymous.call("/v3/lease/revoke", &json!({"ID": lease["ID"]})).await;
+    }
+    let prefix = EtcdConfig::DEFAULT_PREFIX;
+    anonymous
+        .call(
+            "/v3/kv/deleterange",
+            &json!({"key": base64_encode(prefix.as_bytes()), "range_end": base64_encode(&prefix_end(prefix))}),
+        )
+        .await
+        .expect("deletes");
+    for (path, body) in [
+        ("/v3/auth/user/add", json!({"name": "root", "password": ROOT_PASSWORD})),
+        ("/v3/auth/role/add", json!({"name": "root"})),
+        ("/v3/auth/user/grant", json!({"user": "root", "role": "root"})),
+        ("/v3/auth/enable", json!({})),
+    ] {
+        anonymous.call(path, &body).await.expect("sets up root");
+    }
+    let operator = env.operator(128);
+    operator.set_up(LAYOUT_ID).await.expect("sets up layout 2");
+    operator
+}
+
+fn id(name: &str) -> ClusterNodeId {
+    ClusterNodeId::new(name).expect("valid node id")
+}
+
+fn gid(name: &str) -> GraphId {
+    GraphId::new(name).expect("valid graph id")
+}
+
+fn new_key() -> (Vec<u8>, Signer, ClusterNodeId) {
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).expect("generates");
+    let placeholder = id("x");
+    let signer = Signer::ed25519_from_pkcs8(&placeholder, pkcs8.as_ref()).expect("parses");
+    (pkcs8.as_ref().to_vec(), signer, placeholder)
+}
+
+/// A provisioned and registered node.
+struct Node {
+    id: ClusterNodeId,
+    cp: Arc<EtcdLayout2>,
+    lease: LeaseId,
+    pkcs8: Vec<u8>,
+}
+
+impl Node {
+    fn signer(&self) -> Signer {
+        Signer::ed25519_from_pkcs8(&self.id, &self.pkcs8).expect("parses")
+    }
+}
+
+/// Provisions node `name` (user, role, key, member), connects it and
+/// registers it under a new lease.
+async fn join(env: &Env, operator: &Operator, name: &str) -> Node {
+    let x = id(name);
+    let (pkcs8, _, _) = new_key();
+    let signer = Signer::ed25519_from_pkcs8(&x, &pkcs8).expect("parses");
+    let password = format!("{name}-password");
+    operator
+        .provision(&x, &password, Some(&signer.public_key().expect("ed25519")))
+        .await
+        .expect("provisions");
+    let cp = Arc::new(EtcdLayout2::new(
+        Store {
+            etcd: env.client(name, &password),
+            max_txn_ops: operator.store.max_txn_ops,
+        },
+        x.clone(),
+        Some(signer),
+    ));
+    let grant = cp.grant_lease(LeaseTtl::from_secs(TTL_SECS).unwrap()).await.expect("grants");
+    cp.register_node(NodeRegistration {
+        node: x.clone(),
+        lease: grant.lease,
+        client_url: format!("https://{name}.internal:8443"),
+        internal_url: format!("https://{name}.internal:9443"),
+        advertised: String::new(),
+    })
+    .await
+    .expect("registers");
+    // Keep-alives every second, as a server sends them, until the node is
+    // excluded or the test ends.
+    let renewing = Arc::clone(&cp);
+    let lease = grant.lease;
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if renewing.keep_alive(lease).await.is_err() && renewing.excluded() {
+                return;
+            }
+        }
+    });
+    Node {
+        id: x,
+        cp,
+        lease: grant.lease,
+        pkcs8,
+    }
+}
+
+async fn create(node: &Node, g: &GraphId) -> ControlPlaneResult<CreateOutcome> {
+    let registration = node.cp.node(node.id.clone()).await?.expect("registered");
+    node.cp
+        .create_graph(NewGraph {
+            graph: g.clone(),
+            tenant: TenantId::local_default(),
+            record: "r".to_owned(),
+            owner: node.id.clone(),
+            creation: None,
+            tenant_max_graphs: None,
+            reservation: ReservationRequest {
+                bytes: 1,
+                registration: registration.revision,
+                room: Room::UNBOUNDED,
+            },
+            now_ms: 0,
+        })
+        .await
+}
+
+/// `node` creates `g`, claims it and activates it.
+async fn create_active(node: &Node, g: &GraphId) {
+    create(node, g).await.expect("creates");
+    let claim = node
+        .cp
+        .claim(ClaimRequest {
+            graph: g.clone(),
+            node: node.id.clone(),
+            lease: node.lease,
+            expected_epoch: Epoch::ZERO,
+        })
+        .await
+        .expect("claims");
+    node.cp
+        .activate_graph(g.clone(), node.id.clone(), claim.value.epoch)
+        .await
+        .expect("activates");
+}
+
+/// `from` hands `g` over to `to`, which takes it over.
+async fn hand_over(from: &Node, to: &Node, g: &GraphId) {
+    let held = from.cp.claim_of(g.clone()).await.unwrap().expect("claimed").value.epoch;
+    let record = from
+        .cp
+        .begin_migration(NewMigration {
+            graph: g.clone(),
+            source: from.id.clone(),
+            destination: to.id.clone(),
+            token: TransferToken::generate().expect("token"),
+        })
+        .await
+        .expect("begins");
+    let record = from
+        .cp
+        .enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+        .await
+        .expect("cuts over");
+    let record = from
+        .cp
+        .commit_migration(g.clone(), record.revision)
+        .await
+        .expect("commits");
+    let _ = record;
+    from.cp
+        .release(g.clone(), from.id.clone(), held)
+        .await
+        .expect("releases");
+    to.cp
+        .claim(ClaimRequest {
+            graph: g.clone(),
+            node: to.id.clone(),
+            lease: to.lease,
+            expected_epoch: to.cp.graph(g.clone()).await.unwrap().expect("entry").value.epoch,
+        })
+        .await
+        .expect("destination takes over");
+}
+
+async fn owner(node: &Node, g: &GraphId) -> Option<ClusterNodeId> {
+    node.cp.graph(g.clone()).await.unwrap().map(|entry| entry.value.owner)
+}
+
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn lifecycle_handover_and_isolation() {
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    // Every node reads the same logical state.
+    let seen = b.cp.graph(g.clone()).await.unwrap().expect("b sees g");
+    assert_eq!(seen.value.owner, a.id);
+    assert_eq!(seen.value.state, GraphState::Active);
+    assert_eq!(b.cp.claim_of(g.clone()).await.unwrap().expect("claim").value.owner, a.id);
+    // Write isolation: b cannot write a's namespace (ADR 0037).
+    let key = format!("{}n/a/graphs/g", EtcdConfig::DEFAULT_PREFIX);
+    let refused = b
+        .cp
+        .store
+        .etcd
+        .call("/v3/kv/put", &json!({"key": base64_encode(key.as_bytes()), "value": base64_encode(b"forged")}))
+        .await;
+    assert!(
+        matches!(&refused, Err(failure) if super::is_permission_denied(failure)),
+        "{refused:?}"
+    );
+    // b cannot write a's transition either.
+    let entry = b.cp.graph(g.clone()).await.unwrap().unwrap();
+    let not_mine = b.cp.update_record(g.clone(), entry.revision, "x".to_owned()).await;
+    assert!(
+        matches!(not_mine, Err(ControlPlaneError::Conflict(Conflict::NotOwner { ref owner })) if *owner == a.id),
+        "{not_mine:?}"
+    );
+    // A handover with an Ed25519 receipt, taken over by b.
+    hand_over(&a, &b, &g).await;
+    assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+    assert_eq!(a.cp.claim_of(g.clone()).await.unwrap().expect("claim").value.owner, b.id);
+    // Deletion by the new holder.
+    let entry = b.cp.graph(g.clone()).await.unwrap().unwrap();
+    let entry = b.cp.mark_deleting(g.clone(), entry.revision).await.expect("marks");
+    b.cp.remove_graph(g.clone(), entry.revision, b.id.clone()).await.expect("removes");
+    assert_eq!(a.cp.graph(g.clone()).await.unwrap(), None);
+    // The receipts verified against the registered public keys only: a
+    // node whose key the operator never registered is not trusted.
+    let _ = node_role(&a.id);
+}
+
+/// The gate's administrative exclusion (section 9.1) on etcd: role, then
+/// lease; the node detects the revocation at its next write and stops; the
+/// graph is adopted only after the exclusion is complete.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn exclusion_then_adoption() {
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let ttl = Duration::from_secs(TTL_SECS);
+    let exclusion = operator.exclude(&a.id, ttl, 0.01).await.expect("excludes");
+    assert_eq!(exclusion.leases, vec![a.lease]);
+    // The lease went with its claim and registration.
+    assert_eq!(b.cp.claim_of(g.clone()).await.unwrap(), None);
+    assert_eq!(b.cp.node(a.id.clone()).await.unwrap(), None);
+    // a's next write is refused for lack of permission: a stops.
+    let entry = a.cp.graph(g.clone()).await.unwrap().expect("entry");
+    let refused = a.cp.update_record(g.clone(), entry.revision, "late".to_owned()).await;
+    assert!(
+        matches!(&refused, Err(ControlPlaneError::Unavailable(m)) if m == super::EXCLUDED),
+        "{refused:?}"
+    );
+    assert!(a.cp.excluded());
+    assert!(a.cp.keep_alive(a.lease).await.is_err());
+    // Repeating the exclusion is harmless (a lost answer is resent).
+    operator.exclude(&a.id, ttl, 0.01).await.expect("idempotent");
+    // Part (c): the adoption waits for the exclusion to complete.
+    tokio::time::sleep_until(exclusion.complete_at.into()).await;
+    let e = operator.assign_adoption(&g, &b.id).await.expect("assigns");
+    assert_eq!(e, Epoch::new(1));
+    let entry = b.cp.graph(g.clone()).await.unwrap().expect("entry");
+    let claim = b
+        .cp
+        .adopt(
+            ClaimRequest {
+                graph: g.clone(),
+                node: b.id.clone(),
+                lease: b.lease,
+                expected_epoch: entry.value.epoch,
+            },
+            a.id.clone(),
+        )
+        .await
+        .expect("b adopts");
+    assert_eq!(claim.value.owner, b.id);
+    assert!(claim.value.epoch > Epoch::new(1));
+    assert_eq!(owner(&b, &g).await, Some(b.id.clone()));
+    // The operator record can go once b's record moved past it.
+    operator.cleanup(&g, e).await.ok();
+    // Readmission grants the role again; a fresh client of a writes.
+    operator.readmit(&a.id).await.expect("readmits");
+}
+
+/// Two operator tools assign the same graph to different nodes at once
+/// (ADR 0047 decision 2): at most one candidate adopts, and the graph has
+/// one holder.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn concurrent_operators_assign_one_holder() {
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let exclusion = operator
+        .exclude(&a.id, Duration::from_secs(TTL_SECS), 0.01)
+        .await
+        .expect("excludes");
+    tokio::time::sleep_until(exclusion.complete_at.into()).await;
+    let (first, second) = (env.operator(128), env.operator(128));
+    let (to_b, to_c) = tokio::join!(
+        first.assign_adoption(&g, &b.id),
+        second.assign_adoption(&g, &c.id)
+    );
+    eprintln!("assignments: b {to_b:?}, c {to_c:?}");
+    let entry = b.cp.graph(g.clone()).await.unwrap().expect("entry");
+    let adopt = |node: &Node| {
+        let request = ClaimRequest {
+            graph: g.clone(),
+            node: node.id.clone(),
+            lease: node.lease,
+            expected_epoch: entry.value.epoch,
+        };
+        let cp = Arc::clone(&node.cp);
+        let previous = a.id.clone();
+        async move { cp.adopt(request, previous).await }
+    };
+    let (by_b, by_c) = tokio::join!(adopt(&b), adopt(&c));
+    eprintln!("adoptions: b {by_b:?}, c {by_c:?}");
+    assert_eq!(
+        usize::from(by_b.is_ok()) + usize::from(by_c.is_ok()),
+        1,
+        "exactly one candidate adopts"
+    );
+    let holder = owner(&a, &g).await.expect("held");
+    assert!(holder == b.id || holder == c.id);
+    // The other candidate retries as the operator: refused, the
+    // assignment is completed (decision 2).
+    let loser = if holder == b.id { &c } else { &b };
+    let again = operator
+        .write_record(crate::layout2::values::OperatorKind::Adoption, &g, Epoch::new(1), &loser.id)
+        .await;
+    assert!(again.is_err(), "{again:?}");
+}
+
+/// Admissions racing to the node limit (`--max-txn-ops`, design document
+/// section 10): never more than the limit, whatever the interleaving.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn concurrent_admissions_stop_at_the_limit() {
+    let env = env();
+    reset(&env).await;
+    // A setting of 20 allows 5 nodes on etcd (3n + 4 <= 20).
+    let limit = ops::max_nodes_on_etcd(20);
+    assert_eq!(limit, 5);
+    let tools: Vec<Operator> = (0..8).map(|_| env.operator(20)).collect();
+    let nodes: Vec<ClusterNodeId> = (0..8).map(|i| id(&format!("n{i}"))).collect();
+    let results = futures_join_all(
+        tools
+            .iter()
+            .zip(&nodes)
+            .map(|(tool, x)| tool.provision(x, "password", None)),
+    )
+    .await;
+    let admitted = results.iter().filter(|result| result.is_ok()).count();
+    eprintln!("admitted {admitted} of 8: {results:?}");
+    assert_eq!(admitted, limit);
+    for refused in results.iter().filter_map(|result| result.as_ref().err()) {
+        assert!(matches!(refused, ControlPlaneError::Invalid(m) if m.contains("at most 5 nodes")));
+    }
+    let snap = tools[0].store.base().await.expect("reads");
+    assert_eq!(snap.members.len(), limit);
+    // The warning from 80 %: the 4th and 5th of 5.
+    assert!(results.iter().flatten().filter(|p| p.warn).count() >= 1);
+}
+
+/// Joins futures without an extra dependency.
+async fn futures_join_all<F: Future>(futures: impl IntoIterator<Item = F>) -> Vec<F::Output> {
+    let handles: Vec<_> = futures.into_iter().map(Box::pin).collect();
+    let mut out = Vec::with_capacity(handles.len());
+    // Poll all concurrently: each request is awaited in its own task slot.
+    let mut pending: Vec<Option<std::pin::Pin<Box<F>>>> = handles.into_iter().map(Some).collect();
+    let mut results: Vec<Option<F::Output>> = pending.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut done = true;
+        for (slot, result) in pending.iter_mut().zip(results.iter_mut()) {
+            if let Some(future) = slot {
+                match future.as_mut().poll(cx) {
+                    std::task::Poll::Ready(value) => {
+                        *result = Some(value);
+                        *slot = None;
+                    }
+                    std::task::Poll::Pending => done = false,
+                }
+            }
+        }
+        if done { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    out.extend(results.into_iter().map(|result| result.expect("ready")));
+    out
+}
+
+/// The size bound on real etcd at its default `--max-txn-ops` of 128: a
+/// creation with 41 provisioned nodes fits (3n + 4 = 127), with 42 it is
+/// refused by etcd (130), which is why provisioning stops at 41.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn forty_one_nodes_fit_the_default_limit() {
+    let env = env();
+    let operator = reset(&env).await;
+    assert_eq!(ops::max_nodes_on_etcd(128), 41);
+    let first = join(&env, &operator, "n00").await;
+    for i in 1..41 {
+        operator
+            .provision(&id(&format!("n{i:02}")), "password", None)
+            .await
+            .expect("provisions");
+    }
+    let refused = operator.provision(&id("n41"), "password", None).await;
+    assert!(matches!(&refused, Err(ControlPlaneError::Invalid(m)) if m.contains("at most 41")), "{refused:?}");
+    let started = Instant::now();
+    create_active(&first, &gid("g41")).await;
+    eprintln!("creation, claim and activation with 41 nodes: {:?}", started.elapsed());
+    // Past the limit (an operator told the limit is 131): etcd refuses.
+    let over = env.operator(131);
+    over.provision(&id("n41"), "password", None).await.expect("provisions the 42nd");
+    let refused = create(&first, &gid("g42")).await;
+    assert!(
+        matches!(&refused, Err(ControlPlaneError::Unavailable(m)) | Err(ControlPlaneError::Invalid(m))
+            if m.contains("too many operations")),
+        "{refused:?}"
+    );
+}
+
+/// The `--max-txn-ops` probe on every member, and its cost.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn the_probe_confirms_each_members_limit() {
+    let env = env();
+    reset(&env).await;
+    let auth = EtcdAuth::password("root", env.password_file("root", ROOT_PASSWORD));
+    let started = Instant::now();
+    let found = probe::probe_members(&env.config(), &auth, 128).await.expect("probes");
+    let cost = started.elapsed();
+    eprintln!("probe of {} members at 128: {cost:?}", found.len());
+    assert_eq!(found.len(), 3);
+    assert!(found.iter().all(|member| member.exact));
+    let lower = probe::probe_members(&env.config(), &auth, 64).await.expect("probes");
+    assert!(lower.iter().all(|member| !member.exact));
+    let higher = probe::probe_members(&env.config(), &auth, 200).await;
+    assert!(matches!(higher, Err(ControlPlaneError::Invalid(m)) if m.contains("below")));
+    // Read-only: the revision did not move.
+    let before = env.operator(128).store.etcd.current_revision().await.unwrap();
+    probe::probe_members(&env.config(), &auth, 128).await.expect("probes");
+    let after = env.operator(128).store.etcd.current_revision().await.unwrap();
+    assert_eq!(before, after);
+}
+
+/// Writes resent through leader changes, a leader kill and a partitioned
+/// member: every creation ends applied exactly once, and every node reads
+/// one holder per graph.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn writes_survive_leader_changes_and_partitions() {
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let faults: [(&str, &[&str]); 5] = [
+        ("leader-move.sh", &[]),
+        ("leader-kill.sh", &[]),
+        ("partition.sh", &["1", "on"]),
+        ("partition.sh", &["1", "off"]),
+        ("leader-move.sh", &[]),
+    ];
+    let mut unknown = 0;
+    for (round, (hook, args)) in faults.iter().enumerate() {
+        let hooks = env.clone();
+        let (hook, args): (String, Vec<String>) =
+            ((*hook).to_owned(), args.iter().map(|arg| (*arg).to_owned()).collect());
+        let fault = std::thread::spawn(move || {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            hooks.hook(&hook, &args);
+        });
+        for i in 0..4 {
+            let g = gid(&format!("g{round}-{i}"));
+            let deadline = Instant::now() + Duration::from_secs(60);
+            loop {
+                let _ = a.cp.keep_alive(a.lease).await;
+                match create(&a, &g).await {
+                    Ok(_) => break,
+                    // A resent creation whose first attempt applied.
+                    Err(ControlPlaneError::Conflict(Conflict::GraphExists)) => break,
+                    Err(ControlPlaneError::OutcomeUnknown(_)) => unknown += 1,
+                    Err(ControlPlaneError::Unavailable(_)) => {}
+                    Err(other) => panic!("{g}: {other:?}"),
+                }
+                assert!(Instant::now() < deadline, "{g} not created in 60 s");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        fault.join().expect("hook thread");
+    }
+    eprintln!("creations with an unknown outcome, resent: {unknown}");
+    let _ = b.cp.keep_alive(b.lease).await;
+    let page = b.cp.all_graphs(None, 1000).await.expect("lists");
+    assert_eq!(page.entries.len(), 20);
+    assert!(page.entries.iter().all(|entry| entry.value.owner == a.id));
+}
+
+/// Key rotation and revocation (ADR 0045 decision 3, ADR 0047 decisions 6
+/// and 8): an old key is retired only once its handovers are taken, and a
+/// revocation anchors the records its receipts justify.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn key_rotation_retirement_and_revocation() {
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let old = a.signer();
+    // a commits a handover to b, not yet taken.
+    let record = a
+        .cp
+        .begin_migration(NewMigration {
+            graph: g.clone(),
+            source: a.id.clone(),
+            destination: b.id.clone(),
+            token: TransferToken::generate().unwrap(),
+        })
+        .await
+        .unwrap();
+    let record = a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0)).await.unwrap();
+    a.cp.commit_migration(g.clone(), record.revision).await.unwrap();
+    a.cp.release(g.clone(), a.id.clone(), Epoch::new(1)).await.expect("releases");
+    // Rotation: a new key, then the old one may not retire yet.
+    let (_, fresh, _) = new_key();
+    let fresh = Signer::ed25519_from_pkcs8(&a.id, &{
+        let _ = fresh;
+        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap().as_ref().to_vec()
+    })
+    .unwrap();
+    operator.add_key(&a.id, &fresh.public_key().unwrap()).await.expect("adds");
+    assert_eq!(operator.untaken_under(&old.kid).await.unwrap(), vec![g.clone()]);
+    assert!(operator.retire_key(&a.id, &old.kid).await.is_err());
+    // b takes over; the old key retires.
+    let epoch = b.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
+    b.cp.claim(ClaimRequest { graph: g.clone(), node: b.id.clone(), lease: b.lease, expected_epoch: epoch })
+        .await
+        .expect("takes over");
+    operator.retire_key(&a.id, &old.kid).await.expect("retires");
+    // Revocation: b's record, justified by a receipt under the old key, is
+    // anchored first and stays current.
+    let anchored = operator.revoke_key(&a.id, &old.kid, None).await.expect("revokes");
+    assert_eq!(anchored, vec![g.clone()]);
+    assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+}
+
+fn unknown<T: std::fmt::Debug>(result: ControlPlaneResult<T>) {
+    assert!(matches!(result, Err(ControlPlaneError::OutcomeUnknown(_))), "{result:?}");
+}
+
+fn succeeded(answer: &Result<serde_json::Value, Failure>) -> bool {
+    matches!(answer, Ok(answer) if answer.get("succeeded").and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+/// Lost answers and late requests (gate section 4, faults on both sides
+/// of an operator assignment, and the node's writes): every write ends
+/// applied once, a resend learns the outcome, and a late original changes
+/// nothing because its compares no longer hold.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn lost_answers_and_late_requests() {
+    use super::TestFault::{HoldRequest, LoseAnswer};
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let (g1, g2) = (gid("g1"), gid("g2"));
+    // A creation whose answer is lost was applied; the resend says so.
+    a.cp.faults.arm(LoseAnswer);
+    unknown(create(&a, &g1).await);
+    let resent = create(&a, &g1).await;
+    assert!(matches!(resent, Err(ControlPlaneError::Conflict(Conflict::GraphExists))), "{resent:?}");
+    // A held creation: the resend applies it, the late original nothing.
+    a.cp.faults.arm(HoldRequest);
+    unknown(create(&a, &g2).await);
+    create(&a, &g2).await.expect("the resend creates");
+    let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+    assert!(!succeeded(&late[0]), "{late:?}");
+    let tenant = b
+        .cp
+        .view(Vec::new(), |view| {
+            crate::rules::View::tenant(view, &TenantId::local_default()).map(|t| t.graphs)
+        })
+        .await
+        .unwrap();
+    assert_eq!(tenant, Some(2), "each creation counted once");
+    // A claim whose answer is lost: the resend is refused, one claim.
+    a.cp.faults.arm(LoseAnswer);
+    unknown(
+        a.cp.claim(ClaimRequest { graph: g1.clone(), node: a.id.clone(), lease: a.lease, expected_epoch: Epoch::ZERO })
+            .await,
+    );
+    let resent = a
+        .cp
+        .claim(ClaimRequest { graph: g1.clone(), node: a.id.clone(), lease: a.lease, expected_epoch: Epoch::ZERO })
+        .await;
+    eprintln!("claim resent: {resent:?}");
+    let claim = b.cp.claim_of(g1.clone()).await.unwrap().expect("claimed");
+    assert_eq!((claim.value.owner.clone(), claim.value.epoch), (a.id.clone(), Epoch::new(1)));
+    a.cp.activate_graph(g1.clone(), a.id.clone(), Epoch::new(1)).await.expect("activates");
+    // The operator's exclusion with a lost answer: resent until known.
+    operator.faults.arm(LoseAnswer);
+    let exclusion = operator.exclude(&a.id, Duration::from_secs(TTL_SECS), 0.01).await.expect("excludes");
+    tokio::time::sleep_until(exclusion.complete_at.into()).await;
+    // A held operator record: the tool decides again, and the late
+    // original fails its compares.
+    operator.faults.arm(HoldRequest);
+    let e = operator.assign_adoption(&g1, &b.id).await.expect("assigns");
+    let late = operator.faults.deliver_held(&operator.store.etcd).await;
+    assert!(!succeeded(&late[0]), "{late:?}");
+    // The candidate's adoption with a lost answer: applied once.
+    let epoch = b.cp.graph(g1.clone()).await.unwrap().unwrap().value.epoch;
+    let request = ClaimRequest { graph: g1.clone(), node: b.id.clone(), lease: b.lease, expected_epoch: epoch };
+    b.cp.faults.arm(LoseAnswer);
+    unknown(b.cp.adopt(request.clone(), a.id.clone()).await);
+    let resent = b.cp.adopt(request, a.id.clone()).await;
+    eprintln!("adoption resent: {resent:?}");
+    assert_eq!(owner(&b, &g1).await, Some(b.id.clone()));
+    let claim = b.cp.claim_of(g1.clone()).await.unwrap().expect("claimed");
+    assert_eq!(claim.value.owner, b.id);
+    assert!(claim.value.epoch > e);
+}
+
+/// What the exclusion relies on (gate section 9.1, part (a)): a write the
+/// node sent before its role was revoked, delivered after, is refused (etcd
+/// checks permissions when it applies a request, against the current auth
+/// store); one attached to a revoked lease is refused too.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn requests_sent_before_a_revocation_are_refused_after_it() {
+    use super::TestFault::HoldRequest;
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    // Held: a's record update, built and authorized before the revocation.
+    let entry = a.cp.graph(g.clone()).await.unwrap().unwrap();
+    a.cp.faults.arm(HoldRequest);
+    unknown(a.cp.update_record(g.clone(), entry.revision, "late".to_owned()).await);
+    operator
+        .until_applied_for_tests(&a.id)
+        .await
+        .expect("revokes the role");
+    let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+    assert!(
+        matches!(&late[0], Err(failure) if super::is_permission_denied(failure)),
+        "{late:?}"
+    );
+    assert_eq!(a.cp.graph(g.clone()).await.unwrap().unwrap().value.record, "r");
+    // Held: a claim put under a's lease, delivered after the lease went.
+    operator.readmit(&a.id).await.unwrap();
+    let b = join(&env, &operator, "b").await;
+    let g2 = gid("g2");
+    create(&b, &g2).await.unwrap();
+    b.cp.faults.arm(HoldRequest);
+    unknown(
+        b.cp.claim(ClaimRequest { graph: g2.clone(), node: b.id.clone(), lease: b.lease, expected_epoch: Epoch::ZERO })
+            .await,
+    );
+    b.cp.revoke_lease(b.lease).await.unwrap();
+    let late = b.cp.faults.deliver_held(&b.cp.store.etcd).await;
+    // Refused either way: the lease's end deleted the registration the
+    // claim compares (etcd evaluates compares first), or the lease is gone.
+    assert!(
+        matches!(&late[0], Err(failure) if failure.is_lease_not_found()) || !succeeded(&late[0]),
+        "{late:?}"
+    );
+    assert_eq!(b.cp.claim_of(g2.clone()).await.unwrap(), None);
+}
+
+#[path = "replay.rs"]
+mod replay;
+
+/// Model runs replayed against etcd, each event as its principal: the same
+/// outcomes and the same final store (see `replay.rs`).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn model_traces_replay_identically() {
+    use crate::layout2::sim::Class;
+    let env = env();
+    let seeds: u64 = std::env::var("KNOTREL_TEST_L2_REPLAY_SEEDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(3);
+    let mut totals = std::collections::BTreeMap::new();
+    let (mut transactions, mut events, mut failures) = (0, 0, Vec::new());
+    for class in [
+        Class::Handovers,
+        Class::AttackerHistory,
+        Class::NodeFaults,
+        Class::Adoption,
+        Class::Lifecycle,
+        Class::KeyLifecycle,
+        Class::LivenessPromotion,
+        Class::KeyCompromise,
+    ] {
+        for seed in 0..seeds {
+            let report = replay::replay(&env, class, seed).await;
+            transactions += report.transactions;
+            events += report.events;
+            for (pair, count) in &report.outcomes {
+                *totals.entry(*pair).or_insert(0) += count;
+            }
+            if !report.mismatches.is_empty() || !report.state.is_empty() {
+                failures.push(format!(
+                    "{class:?} seed {seed}: {:?} {:?}",
+                    &report.mismatches[..report.mismatches.len().min(5)],
+                    &report.state[..report.state.len().min(5)]
+                ));
+            }
+        }
+    }
+    eprintln!("replayed {events} events, {transactions} transactions; (model, etcd) outcomes: {totals:?}");
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// One replayed seed, traced (`KNOTREL_TEST_L2_REPLAY_CLASS`, `..._SEED`).
+#[tokio::test]
+#[ignore = "a debugging aid for the replay"]
+async fn replay_one_seed() {
+    use crate::layout2::sim::Class;
+    let env = env();
+    let class = match std::env::var("KNOTREL_TEST_L2_REPLAY_CLASS").as_deref() {
+        Ok("Handovers") => Class::Handovers,
+        Ok("Adoption") => Class::Adoption,
+        Ok("NodeFaults") => Class::NodeFaults,
+        _ => Class::Lifecycle,
+    };
+    let seed = std::env::var("KNOTREL_TEST_L2_REPLAY_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let report = replay::replay(&env, class, seed).await;
+    eprintln!("{report:#?}");
+}

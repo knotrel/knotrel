@@ -20,16 +20,24 @@
 //! | `admin/keys/<x>/<kid>` | x's signing key and its state | operator |
 //! | `admin/layout` | layout version and layout identifier | operator |
 //!
-//! **Signatures are symbolic.** A receipt's tag is a keyed digest of the
-//! canonical payload under a secret that only the signer's [`Signer`]
-//! holds. The model gives the attacker a signer for its own key only (or a
-//! leaked key in the key-compromise class), so it cannot produce another
-//! node's tag; it can copy any tag it reads. This is the usual symbolic
-//! (Dolev-Yao) treatment: it checks the protocol, not Ed25519, which the
-//! implementation takes from `ring` (ADR 0045 decision 4).
+//! **Signatures.** In production a receipt carries an Ed25519 signature
+//! (RFC 8032, from `ring`) over its canonical payload, made with the
+//! source's private key, and readers verify it with the public key that
+//! the operator registered at `admin/keys/<x>/<kid>` (ADR 0045 decisions 3
+//! and 4). The model's simulation uses **symbolic** signatures instead: a
+//! receipt's tag is a keyed digest of the same canonical payload under a
+//! secret that only the signer's [`Signer`] holds. The model gives the
+//! attacker a signer for its own key only (or a leaked key in the
+//! key-compromise class), so it cannot produce another node's tag; it can
+//! copy any tag it reads. This is the usual symbolic (Dolev-Yao)
+//! treatment: it checks the protocol, not Ed25519. Both kinds go through
+//! the same [`Keyring::verifies`] and [`Signer::sign`].
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
+use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 
 use crate::ids::{ClusterNodeId, Epoch, GraphId, TenantId};
 use crate::model::{
@@ -185,19 +193,46 @@ pub(crate) struct Record {
     pub(crate) phase: Phase,
 }
 
+/// The domain tag of a record body digest.
+const RECORD_BODY_DOMAIN: &str = "knotrel/v1/record-body";
+
 impl Record {
     /// The digest of the record body that a receipt binds (ADR 0045
-    /// decision 4, field 12): what the destination copies.
-    pub(crate) fn body_digest(&self) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        (
-            self.graph.as_str(),
-            self.tenant.name(),
-            self.record.as_str(),
-            self.created_at_ms,
-        )
-            .hash(&mut hasher);
-        hasher.finish()
+    /// decision 4, field 12): what the destination copies. SHA-256 over
+    /// the canonical encoding of the domain tag, the graph, the tenant
+    /// (empty text for the local default tenant), the record and the
+    /// creation time, in the encoding of [`Payload::canonical`].
+    pub(crate) fn body_digest(&self) -> Digest {
+        let mut out = Vec::with_capacity(64 + self.record.len());
+        put_text(&mut out, RECORD_BODY_DOMAIN);
+        put_text(&mut out, self.graph.as_str());
+        put_text(&mut out, self.tenant.name().unwrap_or(""));
+        put_text(&mut out, &self.record);
+        out.extend_from_slice(&self.created_at_ms.to_be_bytes());
+        Digest::sha256(&out)
+    }
+}
+
+/// A SHA-256 digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Digest(pub(crate) [u8; 32]);
+
+impl Digest {
+    /// The SHA-256 of `bytes`.
+    pub(crate) fn sha256(bytes: &[u8]) -> Self {
+        let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+        let mut out = [0; 32];
+        out.copy_from_slice(digest.as_ref());
+        Self(out)
+    }
+
+    /// A digest that no record body has, for the simulation's forged
+    /// receipts: `value` in its last eight bytes.
+    #[cfg(test)]
+    pub(crate) fn from_u64(value: u64) -> Self {
+        let mut out = [0; 32];
+        out[24..].copy_from_slice(&value.to_be_bytes());
+        Self(out)
     }
 }
 
@@ -316,6 +351,10 @@ pub(crate) enum Value {
         version: u64,
         id: u64,
     },
+    /// A value that is none of the above: in etcd, bytes that do not
+    /// decode. It exists, so a creation refuses a graph whose keys hold
+    /// it, but no reader rule accepts it.
+    Opaque(Vec<u8>),
 }
 
 // ----- Receipts ---------------------------------------------------------------
@@ -341,7 +380,7 @@ pub(crate) struct Payload {
     pub(crate) source_received: Epoch,
     pub(crate) move_id: u64,
     pub(crate) position: CutoverPosition,
-    pub(crate) record_digest: u64,
+    pub(crate) record_digest: Digest,
     pub(crate) kid: Kid,
 }
 
@@ -354,8 +393,9 @@ fn put_text(out: &mut Vec<u8>, text: &str) {
 impl Payload {
     /// The canonical encoding: fields in order, none optional, integers as
     /// unsigned 64-bit big-endian, text as a 32-bit big-endian length and
-    /// its UTF-8 bytes. The local default tenant is encoded as the empty
-    /// text, which no named tenant can be.
+    /// its UTF-8 bytes, the record digest as its 32 bytes. The local
+    /// default tenant is encoded as the empty text, which no named tenant
+    /// can be.
     pub(crate) fn canonical(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(256);
         put_text(&mut out, RECEIPT_DOMAIN);
@@ -369,26 +409,38 @@ impl Payload {
         out.extend_from_slice(&self.source_received.get().to_be_bytes());
         out.extend_from_slice(&self.move_id.to_be_bytes());
         out.extend_from_slice(&self.position.0.to_be_bytes());
-        out.extend_from_slice(&self.record_digest.to_be_bytes());
+        out.extend_from_slice(&self.record_digest.0);
         put_text(&mut out, &self.kid.0);
         out
     }
 }
 
-/// A signed receipt: the payload and the signer's tag over its canonical
-/// encoding.
+/// A signed receipt: the payload and the signer's signature over its
+/// canonical encoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Receipt {
     pub(crate) payload: Payload,
-    pub(crate) tag: u64,
+    pub(crate) signature: Signature,
 }
 
-/// The secrets of every signing key, as the hardware of each node would
-/// hold them. Honest code verifies through it (standing in for a public
-/// key check); only a [`Signer`] signs.
+/// A receipt's signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Signature {
+    /// An Ed25519 signature (64 bytes).
+    Ed25519(Vec<u8>),
+    /// The model's symbolic tag (see the module documentation).
+    Symbolic(u64),
+}
+
+/// What verifies receipts: the registered Ed25519 public keys, and, in the
+/// model, the secrets of every symbolic key, as the hardware of each node
+/// would hold them. Honest code verifies through it; only a [`Signer`]
+/// signs.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Keyring {
     secrets: BTreeMap<Kid, (ClusterNodeId, u64)>,
+    /// Ed25519 public keys by kid, with the node they are registered for.
+    public: BTreeMap<Kid, (ClusterNodeId, Vec<u8>)>,
     /// A deliberate mutation of the reader rule, for checking that the
     /// gate catches it (tests only).
     pub(crate) mutation: Option<ReaderMutation>,
@@ -407,11 +459,49 @@ pub(crate) enum ReaderMutation {
 }
 
 /// The capability to sign with one key.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct Signer {
     pub(crate) node: ClusterNodeId,
     pub(crate) kid: Kid,
-    secret: u64,
+    key: SigningKey,
+}
+
+/// The private part of a [`Signer`].
+#[derive(Clone)]
+enum SigningKey {
+    Symbolic(u64),
+    Ed25519(Arc<Ed25519KeyPair>),
+}
+
+impl std::fmt::Debug for Signer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never the private key.
+        f.debug_struct("Signer")
+            .field("node", &self.node)
+            .field("kid", &self.kid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Signer {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node && self.kid == other.kid
+    }
+}
+
+impl Eq for Signer {}
+
+/// The kid of an Ed25519 public key (ADR 0045 decision 3): the first 16
+/// bytes of its SHA-256, in lowercase hexadecimal.
+pub(crate) fn kid_of(public_key: &[u8]) -> Kid {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Digest::sha256(public_key);
+    let mut text = String::with_capacity(32);
+    for byte in &digest.0[..16] {
+        text.push(char::from(HEX[usize::from(byte >> 4)]));
+        text.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    Kid(text)
 }
 
 fn tag(secret: u64, payload: &Payload) -> u64 {
@@ -432,28 +522,78 @@ impl Keyring {
         Signer {
             node: node.clone(),
             kid,
-            secret,
+            key: SigningKey::Symbolic(secret),
         }
     }
 
-    /// Whether `receipt`'s tag was made with the key its payload names, and
-    /// that key belongs to the payload's source.
+    /// Registers the Ed25519 public key `public_key` of `node`, as its key
+    /// record at `admin/keys/<node>/<kid>` holds it. A key whose kid is not
+    /// the kid of the public key is ignored: it never verifies.
+    pub(crate) fn add_public(&mut self, node: &ClusterNodeId, kid: &Kid, public_key: Vec<u8>) {
+        if kid_of(&public_key) == *kid {
+            self.public.insert(kid.clone(), (node.clone(), public_key));
+        }
+    }
+
+    /// Whether `receipt`'s signature was made with the key its payload
+    /// names, and that key belongs to the payload's source.
     pub(crate) fn verifies(&self, receipt: &Receipt) -> bool {
         if self.mutation == Some(ReaderMutation::AcceptAnyReceipt) {
             return true;
         }
-        self.secrets
-            .get(&receipt.payload.kid)
-            .is_some_and(|(node, secret)| {
-                *node == receipt.payload.source && tag(*secret, &receipt.payload) == receipt.tag
-            })
+        let payload = &receipt.payload;
+        match &receipt.signature {
+            Signature::Symbolic(given) => {
+                self.secrets.get(&payload.kid).is_some_and(|(node, secret)| {
+                    *node == payload.source && tag(*secret, payload) == *given
+                })
+            }
+            Signature::Ed25519(signature) => {
+                self.public.get(&payload.kid).is_some_and(|(node, public)| {
+                    *node == payload.source
+                        && UnparsedPublicKey::new(&ED25519, public)
+                            .verify(&payload.canonical(), signature)
+                            .is_ok()
+                })
+            }
+        }
     }
 }
 
 impl Signer {
+    /// A signer for `node` from its Ed25519 private key in a PKCS #8 v2
+    /// document (ADR 0045 decision 3), as `ring` generates it; the kid is
+    /// derived from its public key.
+    pub(crate) fn ed25519_from_pkcs8(
+        node: &ClusterNodeId,
+        pkcs8: &[u8],
+    ) -> Result<Self, &'static str> {
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8)
+            .or_else(|_| Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8))
+            .map_err(|_| "not an Ed25519 private key in PKCS #8")?;
+        Ok(Self {
+            node: node.clone(),
+            kid: kid_of(pair.public_key().as_ref()),
+            key: SigningKey::Ed25519(Arc::new(pair)),
+        })
+    }
+
+    /// The Ed25519 public key, for a signer made from one.
+    pub(crate) fn public_key(&self) -> Option<Vec<u8>> {
+        match &self.key {
+            SigningKey::Ed25519(pair) => Some(pair.public_key().as_ref().to_vec()),
+            SigningKey::Symbolic(_) => None,
+        }
+    }
+
     pub(crate) fn sign(&self, payload: Payload) -> Receipt {
-        let tag = tag(self.secret, &payload);
-        Receipt { payload, tag }
+        let signature = match &self.key {
+            SigningKey::Symbolic(secret) => Signature::Symbolic(tag(*secret, &payload)),
+            SigningKey::Ed25519(pair) => {
+                Signature::Ed25519(pair.sign(&payload.canonical()).as_ref().to_vec())
+            }
+        };
+        Receipt { payload, signature }
     }
 }
 
@@ -485,7 +625,7 @@ mod tests {
             source_received: Epoch::new(1),
             move_id: 11,
             position: CutoverPosition(5),
-            record_digest: 9,
+            record_digest: Digest::from_u64(9),
             kid: kid.clone(),
         }
     }
@@ -504,6 +644,71 @@ mod tests {
         let mut changed = genuine.clone();
         changed.payload.handed_epoch = Epoch::new(4);
         assert!(!ring.verifies(&changed));
+    }
+
+    #[test]
+    fn ed25519_receipts_verify_under_the_registered_public_key_only() {
+        let rng = ring::rand::SystemRandom::new();
+        let n = ClusterNodeId::new("n").unwrap();
+        let a = ClusterNodeId::new("a").unwrap();
+        let key = |rng| Ed25519KeyPair::generate_pkcs8(rng).unwrap();
+        let signer = Signer::ed25519_from_pkcs8(&n, key(&rng).as_ref()).unwrap();
+        let other = Signer::ed25519_from_pkcs8(&a, key(&rng).as_ref()).unwrap();
+        let public = signer.public_key().unwrap();
+        assert_eq!(kid_of(&public), signer.kid);
+        assert_eq!(signer.kid.0.len(), 32);
+        let receipt = signer.sign(payload("n", &signer.kid));
+        let mut ring = Keyring::default();
+        // Not registered yet.
+        assert!(!ring.verifies(&receipt));
+        // A public key registered under a kid that is not its own is ignored.
+        ring.add_public(&n, &other.kid, public.clone());
+        assert!(!ring.verifies(&receipt));
+        ring.add_public(&n, &signer.kid, public.clone());
+        assert!(ring.verifies(&receipt));
+        // Registered for another node: the source does not match.
+        let mut elsewhere = Keyring::default();
+        elsewhere.add_public(&a, &signer.kid, public);
+        assert!(!elsewhere.verifies(&receipt));
+        // Any change of a field breaks the signature.
+        let mut changed = receipt.clone();
+        changed.payload.move_id += 1;
+        assert!(!ring.verifies(&changed));
+        // Another node's key signing a payload that names n's kid.
+        let forged = other.sign(payload("n", &signer.kid));
+        assert!(!ring.verifies(&forged));
+        // A canonical encoding is 32 bytes of digest, not 8.
+        assert!(receipt.payload.canonical().ends_with(signer.kid.0.as_bytes()));
+    }
+
+    #[test]
+    fn the_body_digest_binds_every_body_field() {
+        let record = Record {
+            graph: GraphId::new("g").unwrap(),
+            tenant: TenantId::local_default(),
+            record: "{}".into(),
+            created_at_ms: 5,
+            state: GraphState::Active,
+            epoch: Epoch::new(3),
+            received: Epoch::new(1),
+            receipt: None,
+            phase: Phase::Holding,
+        };
+        let base = record.body_digest();
+        let mut changed = record.clone();
+        changed.record = "{ }".into();
+        assert_ne!(changed.body_digest(), base);
+        let mut changed = record.clone();
+        changed.created_at_ms = 6;
+        assert_ne!(changed.body_digest(), base);
+        let mut changed = record.clone();
+        changed.tenant = TenantId::named("t").unwrap();
+        assert_ne!(changed.body_digest(), base);
+        // The epochs and the state are not part of the body.
+        let mut same = record;
+        same.epoch = Epoch::new(9);
+        same.state = GraphState::Deleting;
+        assert_eq!(same.body_digest(), base);
     }
 
     #[test]
