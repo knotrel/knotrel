@@ -163,8 +163,8 @@ no violation of any gate property.
 - A candidate whose re-read no longer allowed its side (the record
   replaced, or the graph moved on) prepared nothing and wrote nothing.
   These cases are not counted.
-- The other six classes never reach an adoption, so the mode does not
-  change their runs. They are included as a check.
+- The other six classes prepared no candidate side in this mode. They
+  are included as a check.
 
 On etcd, `concurrent_operators_assign_one_holder` runs two tool instances
 assigning one graph to two candidates. Decision 2 lets a second record
