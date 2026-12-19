@@ -284,6 +284,7 @@ because the class is Experimental.
 | `EtcdAuth`, `EtcdAuthMode`, `AuthProbe`, `EtcdControlPlane::connect_with_auth`, `ControlPlane::probe_auth` | Experimental | Per-node etcd authentication with a password file and tokens, and the probe that detects authentication turned off (new in 1.8, [ADR 0035](architecture/0035-per-node-etcd-authentication.md)) |
 | `ControlPlane::nodes_with_creation`, `CreatedRegistration` | Experimental | Registrations with the revision that created each, for the rule that the older of two registrations naming one host keeps it (new in 1.8, [ADR 0033](architecture/0033-node-identity-and-certificate-binding.md) decision 3); the default implementation answers no revision |
 | `EtcdObserver`, `EtcdRpc`, `EtcdOutcome`, `EtcdAuthReason`, `EtcdAuthOutcome` | Experimental | Observation of each request the etcd client sends (its gateway call, outcome and duration) and of each authentication (its reason and outcome), closed sets for metric labels (new in 1.8) |
+| `run_operator_command` | Experimental | The operator commands of control-plane layout 2 behind `knotrel-server cluster ...`: the layout upgrade of [ADR 0037](architecture/0037-per-node-write-isolation.md) decision 9, node provisioning, exclusion and signing-key generation (new in 1.8, [#409](https://github.com/knotrel/knotrel/issues/409)); its words and output may change |
 
 ## Rust: `knotrel-client`
 

@@ -1534,6 +1534,7 @@ internal     impl core::marker::UnsafeUnpin for knotrel_cluster::Observed
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Observed
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Observed
 experimental knotrel_cluster::RequestDigest
+experimental knotrel_cluster::run_operator_command
 experimental knotrel_cluster::RequestDigest::MAX_LEN
 experimental knotrel_cluster::RequestDigest::as_bytes
 experimental knotrel_cluster::RequestDigest::new

@@ -243,6 +243,27 @@ pub(crate) struct RolledBack {
     pub(crate) dropped: Vec<GraphId>,
 }
 
+/// Where the cluster stands, as [`Upgrade::status`] reads it.
+#[derive(Clone, Debug)]
+pub(crate) struct Status {
+    /// The revision of the read.
+    pub(crate) revision: u64,
+    /// The layout version in force, or why it is not known.
+    pub(crate) version: Result<u64, String>,
+    /// The layout id of `admin/layout`, when it decodes.
+    pub(crate) layout_id: Option<u64>,
+    /// The state record, when an operation is under way or done.
+    pub(crate) state: Option<UpgradeState>,
+    /// Graphs in the layout-1 catalog.
+    pub(crate) layout1_graphs: usize,
+    /// Layout-2 keys.
+    pub(crate) layout2_keys: usize,
+    /// Keys attached to a lease (nodes still running).
+    pub(crate) leased: usize,
+    /// The digest of the layout-1 keys, as the backup must give it.
+    pub(crate) layout1_digest: String,
+}
+
 // ----- The manifest -------------------------------------------------------------
 
 /// A tenant's count and creation entries, the entries in a canonical order.
@@ -456,7 +477,8 @@ pub(crate) enum Stage {
 }
 
 impl Stage {
-    fn name(self) -> &'static str {
+    /// The stage's name in the state record and in the tool's output.
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Frozen => "frozen",
             Self::Switched => "switched",
@@ -1435,6 +1457,24 @@ impl Upgrade {
             "key": base64_encode(start.as_bytes()),
             "range_end": base64_encode(&prefix_end(&start)),
         }})
+    }
+
+    /// Reads where the cluster stands; writes nothing.
+    pub(crate) async fn status(&self) -> ControlPlaneResult<Status> {
+        let read = self.read().await?;
+        Ok(Status {
+            revision: read.revision,
+            version: read.version().map_err(|error| error.to_string()),
+            layout_id: match &read.layout {
+                Some(Ok(record)) => Some(record.id),
+                _ => None,
+            },
+            state: read.state.as_ref().map(|(state, _)| state.clone()),
+            layout1_graphs: read.entries.len(),
+            layout2_keys: read.l2.len(),
+            leased: read.leased.len(),
+            layout1_digest: read.layout1_digest.clone(),
+        })
     }
 
     // ----- The upgrade ----------------------------------------------------------

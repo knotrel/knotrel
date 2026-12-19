@@ -8,6 +8,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    // `knotrel-server cluster ...` runs an operator command of control-plane
+    // layout 2 (#409) and exits; any other invocation starts the server,
+    // configured by the environment only, exactly as before.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("cluster") {
+        operator_command(&args[1..]).await;
+    }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let json_format = std::env::var("LOG_FORMAT")
         .map(|v| v.eq_ignore_ascii_case("json"))
@@ -74,6 +81,23 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     }
 }
 
+/// Runs `knotrel-server cluster <args>` and exits: status 0 when it
+/// succeeded, [`EXIT_OPERATOR_FAILED`] with the reason on standard error
+/// otherwise.
+async fn operator_command(args: &[String]) -> ! {
+    let env = |name: &str| std::env::var(name).ok();
+    let mut out = std::io::stdout();
+    match knotrel_cluster::run_operator_command(args, &env, &mut out).await {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            eprintln!("knotrel-server cluster: {error}");
+            std::process::exit(EXIT_OPERATOR_FAILED);
+        }
+    }
+}
+
+/// Exit status when an operator command fails.
+const EXIT_OPERATOR_FAILED: i32 = 1;
 /// Exit status when the drain deadline passes with connections still open.
 const EXIT_DEADLINE_EXCEEDED: i32 = 2;
 /// Exit status when a second signal forces an immediate stop (128 + SIGINT).

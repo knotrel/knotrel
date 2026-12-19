@@ -1231,3 +1231,139 @@ async fn upgrade_duration_by_graph_count() {
         );
     }
 }
+
+/// Runs `knotrel-server cluster <args>` as the operator, with the
+/// environment of the test etcd.
+async fn cli(env: &Env, args: &[&str]) -> ControlPlaneResult<String> {
+    let root_password = env.password_file("root-cli", ROOT_PASSWORD);
+    let settings: BTreeMap<&str, String> = [
+        ("KNOTREL_CLUSTER_ETCD_ENDPOINTS", env.endpoints.join(",")),
+        ("KNOTREL_CLUSTER_ETCD_CA_FILE", env.ca.display().to_string()),
+        (
+            "KNOTREL_CLUSTER_ETCD_CERT_FILE",
+            env.cert.display().to_string(),
+        ),
+        (
+            "KNOTREL_CLUSTER_ETCD_KEY_FILE",
+            env.key.display().to_string(),
+        ),
+        (
+            "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE",
+            root_password.display().to_string(),
+        ),
+    ]
+    .into();
+    let lookup = |name: &str| settings.get(name).cloned();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let mut out = Vec::new();
+    crate::run_operator_command(&args, &lookup, &mut out).await?;
+    let text = String::from_utf8(out).expect("UTF-8");
+    eprint!("$ cluster {}\n{text}", args.join(" "));
+    Ok(text)
+}
+
+/// The value of `name: value` in a command's output.
+fn field<'a>(text: &'a str, name: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+        .unwrap_or_else(|| panic!("no {name} in {text}"))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The operator commands end to end, as `knotrel-server cluster` runs
+/// them: status, prepare, run, provision, generate-key, exclude, finalize.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
+    let env = env();
+    let keys = layout1(&env, &NAMES).await;
+    let before = history(&env).await;
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(field(&status, "layout"), "1");
+    assert_eq!(field(&status, "operation"), "none");
+    let node_args: Vec<String> = keys
+        .iter()
+        .map(|(_, key)| format!("{}={}", key.node, hex(&key.public_key)))
+        .collect();
+    let mut prepare = vec!["upgrade-layout", "prepare"];
+    for arg in &node_args {
+        prepare.extend(["--node", arg.as_str()]);
+    }
+    let prepared = cli(&env, &prepare).await.unwrap();
+    let backup = field(&prepared, "backup_digest").to_owned();
+    assert_eq!(field(&prepared, "manifest_digest").len(), 64);
+    assert_eq!(field(&prepared, "graphs"), before.len().to_string());
+    // The digest a restored backup's status prints is the one to pass.
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(field(&status, "operation"), "frozen");
+    assert_eq!(field(&status, "backup_digest"), backup);
+    let mut run = prepare.clone();
+    run[1] = "run";
+    let wrong = "0".repeat(64);
+    let mut wrong_run = run.clone();
+    wrong_run.extend(["--backup-digest", wrong.as_str()]);
+    invalid(cli(&env, &wrong_run).await, "backup digest");
+    run.extend(["--backup-digest", backup.as_str()]);
+    let upgraded = cli(&env, &run).await.unwrap();
+    assert_eq!(field(&upgraded, "stage"), "live");
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(field(&status, "layout"), "2");
+    assert_eq!(field(&status, "operation"), "live");
+    check_upgraded(&env, &keys, &before).await;
+    // A fourth node: its key, then its provisioning.
+    let key_file = env.secrets.join("n4.pk8");
+    let _ = std::fs::remove_file(&key_file);
+    let generated = cli(&env, &["generate-key", key_file.to_str().unwrap()])
+        .await
+        .unwrap();
+    let password_file = env.password_file("n4", &password("n4"));
+    let provisioned = cli(
+        &env,
+        &[
+            "provision",
+            "n4",
+            "--password-file",
+            password_file.to_str().unwrap(),
+            "--public-key",
+            field(&generated, "public_key"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(field(&provisioned, "members"), "4");
+    assert_eq!(field(&provisioned, "kid"), field(&generated, "kid"));
+    let pkcs8 = std::fs::read(&key_file).unwrap();
+    let n4 = start(layout2_client(&env, "n4", &pkcs8), "n4").await;
+    n4.create_active(&gid("n4-graph"), TenantId::local_default(), None)
+        .await;
+    n4.stop().await;
+    // Its exclusion: the write role goes, and the command returns once
+    // TTL × (1 + ρ) has passed.
+    let started = std::time::Instant::now();
+    let excluded = cli(&env, &["exclude", "n4"]).await.unwrap();
+    assert_eq!(field(&excluded, "excluded"), "complete");
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    assert_eq!(roles_of(&env, "n4").await, sorted_roles(&["knotrel-read"]));
+    // Finalization with the backup digest.
+    invalid(
+        cli(
+            &env,
+            &["upgrade-layout", "finalize", "--backup-digest", &wrong],
+        )
+        .await,
+        "backup digest",
+    );
+    cli(
+        &env,
+        &["upgrade-layout", "finalize", "--backup-digest", &backup],
+    )
+    .await
+    .unwrap();
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(field(&status, "layout"), "2");
+    assert_eq!(field(&status, "operation"), "none");
+    assert_eq!(field(&status, "layout1_graphs"), "0");
+}

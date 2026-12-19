@@ -1317,3 +1317,4 @@ pub knotrel_cluster::WriteGate::Moving::reads: bool
 pub knotrel_cluster::WriteGate::Moving::retry_after: core::time::Duration
 pub knotrel_cluster::WriteGate::NotOwner
 pub knotrel_cluster::WriteGate::Open
+pub async fn knotrel_cluster::run_operator_command(args: &[alloc::string::String], env: &dyn core::ops::function::Fn(&str) -> core::option::Option<alloc::string::String> + core::marker::Sync, out: &mut dyn core::io::write::Write + core::marker::Send) -> core::result::Result<(), knotrel_cluster::ControlPlaneError>
