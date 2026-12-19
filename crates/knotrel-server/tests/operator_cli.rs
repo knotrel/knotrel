@@ -21,8 +21,11 @@ use listening::{ANY_LOOPBACK_PORT, ServerLog};
 fn command(args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_knotrel-server"));
     command.args(args).env_clear();
-    if let Ok(profile) = std::env::var("LLVM_PROFILE_FILE") {
-        command.env("LLVM_PROFILE_FILE", profile);
+    // Windows needs SYSTEMROOT for sockets, and the temporary directory.
+    for name in ["LLVM_PROFILE_FILE", "SYSTEMROOT", "TEMP", "TMP"] {
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
     }
     command
 }
