@@ -17,7 +17,7 @@ use crate::plane::ControlPlaneResult;
 use super::super::transport::Failure;
 use super::super::{EtcdConfig, EtcdControlPlane, base64_encode, prefix_end};
 use super::Store;
-use super::node::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL};
+use super::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL};
 use super::operator::Operator;
 
 /// The outcome of [`Layout2Operator::provision`].

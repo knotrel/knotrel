@@ -40,6 +40,7 @@
 //! model's, which [`ops::max_nodes_on_etcd`] accounts for.
 
 pub(crate) mod codec;
+pub(crate) mod exclusion;
 mod mirror;
 pub(crate) mod node;
 pub(crate) mod operator;

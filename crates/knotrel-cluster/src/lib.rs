@@ -175,10 +175,10 @@ mod tests;
 pub use auth::{AuthProbe, EtcdAuth, EtcdAuthMode};
 pub use error::{Conflict, ControlPlaneError};
 pub use etcd::layout2::EtcdLayout2;
+pub use etcd::layout2::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
 pub use etcd::layout2::node::{
-    DEFAULT_MAX_TXN_OPS, EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT,
-    Layout2Admission, NodeSigningKey, SigningKeyState, WriteRoleCheck, max_nodes_for_max_txn_ops,
-    parse_max_txn_ops, probe_max_txn_ops,
+    DEFAULT_MAX_TXN_OPS, Layout2Admission, NodeSigningKey, SigningKeyState, WriteRoleCheck,
+    max_nodes_for_max_txn_ops, parse_max_txn_ops, probe_max_txn_ops,
 };
 pub use etcd::layout2::probe::MemberLimit;
 #[cfg(feature = "test-support")]

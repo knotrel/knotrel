@@ -12,7 +12,7 @@
 //! - [`EtcdLayout2::admission`] checks that this node is provisioned within
 //!   the limit with an active key, and [`EtcdLayout2::check_write_role`]
 //!   detects an exclusion without writing (gate section 9.1, step b);
-//! - [`EXCLUSION_WAIT`] is the wait of step c.
+//! - [`EXCLUSION_WAIT`](crate::EXCLUSION_WAIT) is the wait of step c.
 //!
 //! All of it is experimental, like cluster mode.
 //!
@@ -20,7 +20,6 @@
 
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use serde_json::{Value as Json, json};
 
@@ -39,25 +38,6 @@ use super::{EtcdLayout2, Store, codec, is_permission_denied};
 /// etcd's default `--max-txn-ops`, the default of
 /// `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS`.
 pub const DEFAULT_MAX_TXN_OPS: usize = crate::layout2::kv::DEFAULT_MAX_TXN_OPS;
-
-/// The lease time-to-live the exclusion wait assumes: the node lease of a
-/// Knotrel server, 10 seconds.
-pub const EXCLUSION_LEASE_TTL: Duration = Duration::from_secs(10);
-
-/// The clock-rate drift ρ the exclusion wait tolerates, in parts per
-/// million: 1 %, as the #409 model gate checked it.
-pub const EXCLUSION_DRIFT_PPM: u32 = 10_000;
-
-/// How long after both revocations of an exclusion are known applied the
-/// operator tool waits before it counts the exclusion complete (gate
-/// section 9.1, step c): TTL × (1 + ρ) = 10,100 ms. The excluded node's last
-/// local deadline was set at most one TTL of its own clock ahead, which a
-/// clock running at least at rate 1 − ρ reaches within this wait. Only then
-/// may an adoption, a promotion or a key revocation that depends on the
-/// exclusion go ahead.
-pub const EXCLUSION_WAIT: Duration = Duration::from_millis(
-    EXCLUSION_LEASE_TTL.as_millis() as u64 * (1_000_000 + EXCLUSION_DRIFT_PPM as u64) / 1_000_000,
-);
 
 /// The largest node count a layout-2 cluster supports with etcd's
 /// `--max-txn-ops` at `max_txn_ops`: creating a graph is one transaction of
@@ -432,8 +412,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_exclusion_wait_is_one_ttl_plus_the_drift_margin() {
-        assert_eq!(EXCLUSION_WAIT, Duration::from_millis(10_100));
+    fn the_default_limit_is_41_nodes() {
         assert_eq!(max_nodes_for_max_txn_ops(DEFAULT_MAX_TXN_OPS), 41);
     }
 
