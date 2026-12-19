@@ -41,6 +41,7 @@
 
 pub(crate) mod cli;
 pub(crate) mod codec;
+pub(crate) mod exclusion;
 pub(crate) mod operator;
 mod plane;
 pub(crate) mod probe;

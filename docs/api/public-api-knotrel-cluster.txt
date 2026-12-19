@@ -444,6 +444,9 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Drain
 pub knotrel_cluster::Drain::force: bool
 pub knotrel_cluster::Drain::node: knotrel_cluster::ClusterNodeId
 pub knotrel_cluster::Drain::requested_at_ms: u64
+pub const knotrel_cluster::EXCLUSION_DRIFT_PPM: u32 = 10_000u32
+pub const knotrel_cluster::EXCLUSION_LEASE_TTL: core::time::Duration
+pub const knotrel_cluster::EXCLUSION_WAIT: core::time::Duration
 pub struct knotrel_cluster::Epoch(_);
 impl core::clone::Clone for knotrel_cluster::Epoch
 impl core::clone::TrivialClone for knotrel_cluster::Epoch
