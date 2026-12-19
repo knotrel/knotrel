@@ -662,7 +662,10 @@ receipts ([ADR 0045](architecture/0045-signed-handover-receipts.md)). The
 same server binary runs both layouts: at startup each node reads the layout
 record `admin/layout` (absent means layout 1) and runs the layout it names.
 Moving a cluster from layout 1 to layout 2 is an offline upgrade with every
-node stopped, done with the operator tool (planned, #409 W4).
+node stopped, done with the operator tool, `knotrel-server cluster
+upgrade-layout` (#409 W4); a new cluster starts on layout 2 with
+`knotrel-server cluster init`. `knotrel-server cluster help` lists the
+operator commands and the variables they read.
 
 ### Starting a node on layout 2
 
@@ -724,8 +727,10 @@ the operator's wait.
   node to send the request to.
 - Adopting a lost owner's graph needs the operator's assignment first
   ([ADR 0047](architecture/0047-operator-records-by-epoch.md)). Assign it
-  to the node started on the lost owner's data with the operator tool, then
-  send `POST /v1/cluster/graphs/{graph_id}/adopt` to that node. Without the
+  to the node started on the lost owner's data with
+  `knotrel-server cluster assign-adoption <graph_id> <node>`, which first
+  excludes the lost owner and waits out its lease plus the drift margin,
+  then send `POST /v1/cluster/graphs/{graph_id}/adopt` to that node. Without the
   assignment the route answers 409 `adoption_not_assigned` and changes
   nothing.
 

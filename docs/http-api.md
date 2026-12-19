@@ -2437,7 +2437,7 @@ it is accepted until the node owns the graph.
 On control-plane layout 2 (new in 1.8), only the operator tool writes the
 adoption record ([ADR 0047](architecture/0047-operator-records-by-epoch.md)
 decision 2). Assign the adoption to the receiving node with the operator
-tool first. Until then the route answers 409 `adoption_not_assigned`: the
+tool first (`knotrel-server cluster assign-adoption <graph_id> <node>`). Until then the route answers 409 `adoption_not_assigned`: the
 node's transaction requires the record naming it, so it attempts no
 take-over and changes nothing.
 

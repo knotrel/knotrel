@@ -195,19 +195,8 @@ impl Connection {
             .filter(|user| !user.trim().is_empty())
             .unwrap_or_else(|| "root".to_owned());
         let password_file = required("KNOTREL_OPERATOR_ETCD_PASSWORD_FILE")?;
-        let max_txn_ops = match env("KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS") {
-            None => 128,
-            Some(text) => text
-                .trim()
-                .parse::<usize>()
-                .ok()
-                .filter(|ops| *ops > 0)
-                .ok_or_else(|| {
-                    ControlPlaneError::Invalid(format!(
-                        "KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS must be a positive integer, not {text:?}"
-                    ))
-                })?,
-        };
+        let max_txn_ops =
+            super::node::parse_max_txn_ops(env("KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS").as_deref())?;
         Ok(Self {
             config,
             auth: EtcdAuth::password(user, password_file),
@@ -812,7 +801,9 @@ mod tests {
                 .to_owned(),
             )
         };
-        assert!(message(run(&["upgrade-layout", "status"], &ops)).contains("positive integer"));
+        assert!(
+            message(run(&["upgrade-layout", "status"], &ops)).contains("integer of at least 8")
+        );
     }
 
     #[test]
