@@ -2093,3 +2093,61 @@ fn simulated_authentication_refuses_what_etcd_would() {
         Err(ControlPlaneError::Unavailable(_))
     ));
 }
+
+/// Layout 2 (ADR 0037, ADR 0045, ADR 0047): the same transitions write
+/// per-node keys, which `KNOTREL_TEST_CONTROL_PLANE_LAYOUT=2` selects for
+/// whole suites.
+#[test]
+fn layout_2_writes_each_record_under_its_node() {
+    let plane = MemoryControlPlane::per_node(ManualClock::new());
+    let a = Node::join(&plane, "a");
+    let g = active_graph(&a, "g1");
+    assert_eq!(entry(&a.cp, &g).value.owner, a.id);
+    let state = plane.shared.state.lock().unwrap();
+    let store = state.per_node.as_ref().expect("layout 2");
+    let keys: Vec<String> = store.kv.range("n/a/").map(|(key, _)| key.clone()).collect();
+    for key in [
+        "n/a/graphs/g1",
+        "n/a/created/g1",
+        "n/a/claims/g1",
+        "n/a/node",
+    ] {
+        assert!(keys.iter().any(|k| k == key), "{key} in {keys:?}");
+    }
+}
+
+/// Layout 2: a transition whose designated writer does not exist (here the
+/// holder of a graph nobody holds) may only write nothing; a write is a
+/// role gap. Rules read the logical view, transfer tokens included.
+#[test]
+fn layout_2_refuses_a_write_without_a_designated_writer() {
+    let plane = MemoryControlPlane::per_node(ManualClock::new());
+    let a = Node::join(&plane, "a");
+    let b = Node::join(&plane, "b");
+    let g = active_graph(&a, "g1");
+    let (_, token) = begin(&a, &b, &g);
+    let missing = graph("missing");
+    let mut state = plane.shared.state.lock().unwrap();
+    let read = state
+        .transact_per_node(
+            Who::Holder(missing.clone()),
+            std::slice::from_ref(&g),
+            |view| Ok(rules::Plan::raw(Vec::new(), view.token(&g).cloned())),
+        )
+        .expect("a rule that writes nothing");
+    assert_eq!(read, Some(token));
+    let refused = state.transact_per_node(Who::Holder(missing.clone()), &[], |_| {
+        Ok(rules::Plan::raw(
+            vec![rules::Write::DeleteClaim(missing.clone())],
+            (),
+        ))
+    });
+    assert!(
+        matches!(&refused, Err(ControlPlaneError::Invalid(message)) if message.contains("role gap")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        state.claimed(&missing).unwrap_err(),
+        ControlPlaneError::Conflict(Conflict::ClaimNotHeld)
+    );
+}
