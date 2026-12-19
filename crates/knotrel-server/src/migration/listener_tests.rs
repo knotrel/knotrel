@@ -236,9 +236,7 @@ async fn the_transport_reports_what_went_wrong() {
     }
 
     // Nothing listens.
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = format!("http://{}", free.local_addr().unwrap());
-    drop(free);
+    let (_held, closed) = refused();
     let peer = HttpPeer::plain_for_test(&closed, request.clone()).unwrap();
     assert!(matches!(peer.open().await, Err(PeerError::Unavailable(_))));
     // A token that cannot be a header value, and a source that hangs up.

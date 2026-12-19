@@ -236,6 +236,16 @@ pub(crate) async fn listening(plane: &MemoryControlPlane, name: &str) -> Node {
     node_built(plane, name, build).await
 }
 
+/// A URL that refuses connections for as long as the returned socket lives:
+/// the socket holds the port, bound and not listening, so no other test can
+/// take it while the test that refuses on it runs.
+pub(crate) fn refused() -> (tokio::net::TcpSocket, String) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let url = format!("http://{}", socket.local_addr().unwrap());
+    (socket, url)
+}
+
 /// A node built as `build` says.
 pub(crate) async fn node_built(plane: &MemoryControlPlane, name: &str, mut build: Build) -> Node {
     let dir = build
