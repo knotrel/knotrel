@@ -110,6 +110,7 @@ fn cluster_help_prints_the_commands_and_serves_nothing() {
     assert!(output.status.success(), "{output:?}");
     let text = String::from_utf8(output.stdout).unwrap();
     for word in [
+        "  init",
         "upgrade-layout prepare",
         "upgrade-layout run",
         "provision",

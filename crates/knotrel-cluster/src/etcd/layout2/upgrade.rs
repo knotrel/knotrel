@@ -243,6 +243,18 @@ pub(crate) struct RolledBack {
     pub(crate) dropped: Vec<GraphId>,
 }
 
+/// What [`Upgrade::check_fresh`] found: where `cluster init` may set up
+/// layout 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fresh {
+    /// Nothing under the prefix: set up layout 2 with this new identifier.
+    Empty(u64),
+    /// Layout 2 is already in force with this identifier: setting it up
+    /// again completes a setup that was interrupted, and changes nothing
+    /// else.
+    Layout2(u64),
+}
+
 /// Where the cluster stands, as [`Upgrade::status`] reads it.
 #[derive(Clone, Debug)]
 pub(crate) struct Status {
@@ -1457,6 +1469,60 @@ impl Upgrade {
             "key": base64_encode(start.as_bytes()),
             "range_end": base64_encode(&prefix_end(&start)),
         }})
+    }
+
+    /// Checks that layout 2 may be set up on a fresh cluster (`cluster
+    /// init`): etcd authentication is on (ADR 0037 decision 9), and the
+    /// prefix holds no key at all, or layout 2 is already in force. Writes
+    /// nothing. Refuses a prefix with layout-1 data, leased keys, an
+    /// operation under way, or layout-2 keys without `admin/layout`: those
+    /// clusters move with the upgrade instead.
+    pub(crate) async fn check_fresh(&self) -> ControlPlaneResult<Fresh> {
+        let status = self.auth_read("/v3/auth/status", &json!({})).await?;
+        if status.get("enabled").and_then(Json::as_bool) != Some(true) {
+            return Err(ControlPlaneError::Invalid(
+                "etcd authentication is off: layout 2 runs only with \
+                 KNOTREL_CLUSTER_ETCD_AUTH=password (ADR 0037 decision 9)"
+                    .to_owned(),
+            ));
+        }
+        let read = self.read().await?;
+        if read.version()? == 2 {
+            return match &read.layout {
+                Some(Ok(record)) => Ok(Fresh::Layout2(record.id)),
+                _ => unreachable!("version 2 comes from a decoded admin/layout"),
+            };
+        }
+        let mut problems = Vec::new();
+        if !read.l1_data.is_empty() || !read.in_flight.is_empty() {
+            problems.push(format!(
+                "{} layout-1 keys: run `cluster upgrade-layout` instead",
+                read.l1_data.len() + read.in_flight.len()
+            ));
+        }
+        if !read.leased.is_empty() {
+            problems.push(format!("{} keys attached to a lease", read.leased.len()));
+        }
+        if read.state.is_some() {
+            problems.push(format!("an operation is under way ({UPGRADE_NAME})"));
+        }
+        if !read.l2.is_empty() {
+            problems.push(format!(
+                "{} layout-2 keys without admin/layout",
+                read.l2.len()
+            ));
+        }
+        if !read.unknown.is_empty() || !read.corrupt.is_empty() {
+            problems.push(format!(
+                "{} keys of no known kind",
+                read.unknown.len() + read.corrupt.len()
+            ));
+        }
+        if problems.is_empty() {
+            Ok(Fresh::Empty(new_layout_id()?))
+        } else {
+            Err(refusal("the prefix is not empty", &problems))
+        }
     }
 
     /// Reads where the cluster stands; writes nothing.

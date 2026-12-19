@@ -26,7 +26,6 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use crate::auth::EtcdAuth;
 use crate::error::ControlPlaneError;
@@ -36,22 +35,25 @@ use crate::layout2::values::kid_of;
 use crate::plane::ControlPlaneResult;
 
 use super::Store;
+use super::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
 use super::operator::Operator;
 use super::probe;
-use super::upgrade::{NodeKey, Upgrade};
+use super::upgrade::{Fresh, NodeKey, Upgrade};
 
-/// The lease TTL and clock-drift bound ρ the nodes run with: the upgrade
-/// and an exclusion wait TTL × (1 + ρ).
-// Placeholder until W3's public exclusion constants land on main; replace
-// both with them then (#409).
-const LEASE_TTL: Duration = Duration::from_secs(10);
-const DRIFT: f64 = 0.01;
+/// The clock-drift bound ρ of [`EXCLUSION_DRIFT_PPM`] as a fraction.
+fn drift() -> f64 {
+    f64::from(EXCLUSION_DRIFT_PPM) / 1_000_000.0
+}
 
 /// The usage text `help` prints and a usage error ends with.
 const USAGE: &str = "\
 usage: knotrel-server cluster <command>
 
 commands (connect as etcd's root user; see the environment below):
+  init
+      sets up layout 2 on a new cluster: refuses unless etcd authentication
+      is on and the prefix holds no key (or layout 2 already); nodes then
+      run with KNOTREL_CLUSTER_ETCD_AUTH=password
   upgrade-layout status
       where the cluster stands; writes nothing. Prints the layout version,
       the state of an upgrade under way and the backup digest
@@ -142,6 +144,7 @@ pub async fn run_operator_command(
     let text = match words.as_slice() {
         [] | ["help" | "--help" | "-h"] => USAGE.to_owned(),
         ["generate-key", path] => generate_key(Path::new(path))?,
+        ["init"] => init(env).await?,
         ["upgrade-layout", "status"] => status(&Connection::from_env(env)?.upgrade()?).await?,
         ["upgrade-layout", step, rest @ ..] => upgrade_layout(env, step, rest).await?,
         ["provision", node, rest @ ..] => provision(env, node, rest).await?,
@@ -215,7 +218,7 @@ impl Connection {
     }
 
     fn upgrade(&self) -> ControlPlaneResult<Upgrade> {
-        Ok(Upgrade::new(self.store()?, LEASE_TTL, DRIFT))
+        Ok(Upgrade::new(self.store()?, EXCLUSION_LEASE_TTL, drift()))
     }
 
     /// Checks that every member accepts transactions of `max_txn_ops`
@@ -470,6 +473,26 @@ async fn upgrade_layout(
     Ok(text)
 }
 
+async fn init(env: &(dyn Fn(&str) -> Option<String> + Sync)) -> ControlPlaneResult<String> {
+    let connection = Connection::from_env(env)?;
+    let fresh = connection.probed().await?.upgrade()?.check_fresh().await?;
+    let (layout_id, already) = match fresh {
+        Fresh::Empty(id) => (id, false),
+        Fresh::Layout2(id) => (id, true),
+    };
+    Operator::new(connection.store()?).set_up(layout_id).await?;
+    let mut text = String::new();
+    let _ = writeln!(text, "layout: 2");
+    let _ = writeln!(text, "layout_id: {layout_id}");
+    let _ = writeln!(text, "already_set_up: {already}");
+    let _ = writeln!(
+        text,
+        "next: `cluster provision` each node, then start the nodes with \
+         KNOTREL_CLUSTER_ETCD_AUTH=password"
+    );
+    Ok(text)
+}
+
 async fn provision(
     env: &(dyn Fn(&str) -> Option<String> + Sync),
     node: &str,
@@ -525,20 +548,17 @@ async fn exclude(
     let node = node_id(node)?;
     let connection = Connection::from_env(env)?;
     let operator = Operator::new(connection.store()?);
-    let exclusion = operator.exclude(&node, LEASE_TTL, DRIFT).await?;
+    let exclusion = operator
+        .exclude(&node, EXCLUSION_LEASE_TTL, drift())
+        .await?;
     let leases: Vec<String> = exclusion
         .leases
         .iter()
         .map(|lease| lease.get().to_string())
         .collect();
-    // Step (c): complete once the old lease's deadline plus the drift
-    // margin has passed.
-    tokio::time::sleep(
-        exclusion
-            .complete_at
-            .saturating_duration_since(Instant::now()),
-    )
-    .await;
+    // Step (c): both revocations are known applied once `exclude`
+    // returned; the exclusion is complete EXCLUSION_WAIT later.
+    tokio::time::sleep(EXCLUSION_WAIT).await;
     let mut text = String::new();
     let _ = writeln!(text, "node: {node}");
     let leases = if leases.is_empty() {

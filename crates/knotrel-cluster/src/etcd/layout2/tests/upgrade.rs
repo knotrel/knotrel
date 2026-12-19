@@ -1367,3 +1367,68 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
     assert_eq!(field(&status, "operation"), "none");
     assert_eq!(field(&status, "layout1_graphs"), "0");
 }
+
+/// `cluster init` on a new cluster: layout 2 set up once, a node
+/// provisioned and serving on it; a second run changes nothing; a
+/// layout-1 cluster is refused and left as it was.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn init_sets_up_a_fresh_cluster_and_refuses_layout1() {
+    let env = env();
+    wipe(&env).await;
+    let first = cli(&env, &["init"]).await.unwrap();
+    assert_eq!(field(&first, "already_set_up"), "false");
+    let layout_id = field(&first, "layout_id").to_owned();
+    let again = cli(&env, &["init"]).await.unwrap();
+    assert_eq!(field(&again, "already_set_up"), "true");
+    assert_eq!(field(&again, "layout_id"), layout_id);
+    let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
+    assert_eq!(field(&status, "layout"), "2");
+    assert_eq!(field(&status, "layout_id"), layout_id);
+    // A node on it, provisioned with its key.
+    let key_file = env.secrets.join("init-n1.pk8");
+    let _ = std::fs::remove_file(&key_file);
+    let generated = cli(&env, &["generate-key", key_file.to_str().unwrap()])
+        .await
+        .unwrap();
+    let password_file = env.password_file("n1", &password("n1"));
+    cli(
+        &env,
+        &[
+            "provision",
+            "n1",
+            "--password-file",
+            password_file.to_str().unwrap(),
+            "--public-key",
+            field(&generated, "public_key"),
+        ],
+    )
+    .await
+    .unwrap();
+    let pkcs8 = std::fs::read(&key_file).unwrap();
+    let n1 = start(layout2_client(&env, "n1", &pkcs8), "n1").await;
+    assert_eq!(
+        n1.create_active(&gid("fresh"), TenantId::local_default(), None)
+            .await,
+        Epoch::new(1)
+    );
+    n1.stop().await;
+    // A layout-1 cluster moves with the upgrade instead.
+    layout1(&env, &NAMES).await;
+    history(&env).await;
+    let digest = upgrade::layout1_digest(&tool(&env, Duration::ZERO).store)
+        .await
+        .unwrap();
+    invalid(cli(&env, &["init"]).await, "layout-1 keys");
+    assert_eq!(
+        upgrade::layout1_digest(&tool(&env, Duration::ZERO).store)
+            .await
+            .unwrap(),
+        digest
+    );
+    assert!(
+        get_raw(&env, crate::layout2::values::LAYOUT_KEY)
+            .await
+            .is_none()
+    );
+}
