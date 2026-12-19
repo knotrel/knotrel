@@ -133,7 +133,14 @@ v3.6.5 alike:
   reports `excluded`, and never joins again in the process. Its local
   deadline is the renewal time plus the TTL minus 1 second of drift, so a
   node that never sees the revocation stops before the operator's wait of
-  TTL × (1 + ρ) ends, as step (c) assumes. The server test
+  TTL × (1 + ρ) ends, as step (c) assumes. The TTL here is the one the
+  node asks for, `EXCLUSION_LEASE_TTL` (10 s). The server takes its lease
+  TTL from that constant, and the unit test
+  `the_lease_ttl_is_the_one_the_exclusion_wait_assumes` checks it. The
+  local deadline never counts a larger TTL that etcd grants (etcd raises
+  a TTL below about 1.5 election timeouts to that value), so a lease that
+  outlives the wait in etcd still does not extend the node's own deadline
+  (`a_larger_granted_ttl_does_not_lengthen_the_deadline`). The server test
   `layout2_nodes_start_route_and_stop_when_excluded` checks that a node
   stops before that wait ends.
 - **ADR 0047 decisions 2, 6 and 8, and ADR 0043 decision 6.**

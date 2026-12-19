@@ -128,9 +128,15 @@ pub(crate) struct LeaseTiming {
 impl LeaseTiming {
     /// The production timing: a 10 s lease renewed every 3 s, with a 1 s
     /// drift margin (a clock-rate error of up to 10 % is tolerated).
+    ///
+    /// The time-to-live is [`knotrel_cluster::EXCLUSION_LEASE_TTL`], the one
+    /// the operator's exclusion wait of layout 2 assumes: with
+    /// [`ClusterNode::deadline_from`] clamping every deadline to it, an
+    /// excluded node's last deadline ends within that wait.
     pub(crate) fn standard() -> Self {
         Self {
-            ttl: LeaseTtl::from_secs(10).expect("10 s is a valid lease time-to-live"),
+            ttl: LeaseTtl::from_secs(knotrel_cluster::EXCLUSION_LEASE_TTL.as_secs())
+                .expect("the exclusion lease TTL is a valid lease time-to-live"),
             renew_every: Duration::from_secs(3),
             drift: Duration::from_secs(1),
         }
@@ -1395,7 +1401,16 @@ impl ClusterNode {
     }
 
     /// The local deadline of a renewal sent at `sent` that granted `ttl`.
+    ///
+    /// The deadline never counts more than the time-to-live the node asked
+    /// for, even when the control plane granted more (etcd raises a TTL
+    /// below its minimum, about 1.5 election timeouts, to that minimum). A
+    /// local deadline shorter than the lease only stops the node earlier,
+    /// so it stays safe, and it keeps the bound the layout-2 exclusion wait
+    /// assumes: an excluded node has stopped by sent + the asked TTL on its
+    /// own clock (gate section 9.1).
     fn deadline_from(&self, sent: Instant, ttl: LeaseTtl) -> Instant {
+        let ttl = ttl.min(self.inner.link.timing.ttl);
         (sent + ttl.as_duration())
             .checked_sub(self.inner.link.timing.drift)
             .unwrap_or(sent)
@@ -3067,6 +3082,33 @@ mod node_tests {
         let (_, _, body) = parts(answer(unavailable, &tenant, cutover).unwrap()).await;
         assert_eq!(body["code"], "graph_owner_unavailable");
         assert_eq!(retry_after(Duration::ZERO), "1");
+    }
+
+    #[test]
+    fn the_lease_ttl_is_the_one_the_exclusion_wait_assumes() {
+        let timing = LeaseTiming::standard();
+        assert_eq!(
+            timing.ttl.as_duration(),
+            knotrel_cluster::EXCLUSION_LEASE_TTL
+        );
+        assert!(timing.ttl.as_duration() < knotrel_cluster::EXCLUSION_WAIT);
+    }
+
+    #[test]
+    fn a_larger_granted_ttl_does_not_lengthen_the_deadline() {
+        let plane = MemoryControlPlane::new();
+        let mut node = build("n1", "granted-ttl");
+        node.timing = Some(LeaseTiming::standard());
+        let node = node.service(&plane);
+        let cluster = node.cluster();
+        let sent = Instant::now();
+        let asked = cluster.deadline_from(sent, LeaseTiming::standard().ttl);
+        let granted_more = cluster.deadline_from(sent, LeaseTtl::from_secs(15).unwrap());
+        assert_eq!(granted_more, asked);
+        assert_eq!(asked, sent + Duration::from_secs(9));
+        // A shorter grant still shortens it.
+        let granted_less = cluster.deadline_from(sent, LeaseTtl::from_secs(5).unwrap());
+        assert_eq!(granted_less, sent + Duration::from_secs(4));
     }
 
     #[test]
