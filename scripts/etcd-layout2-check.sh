@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# Runs the layout-2 etcd tests (crates/knotrel-cluster/src/etcd/layout2/tests.rs,
+# #409 W2) against a three-member etcd that requires TLS client certificates
+# and runs with authentication on: every node is an etcd user of its own,
+# whose role writes only its namespace (ADR 0037).
+#
+# Usage: scripts/etcd-layout2-check.sh <directory> [etcd image tag] [base port]
+#
+# Creates only the network `knotrel-l2-<tag>` and the containers
+# `knotrel-l2-<tag>-e1..e3` (host ports base+1..base+3, default 24940), and
+# removes exactly those at the end. The tests reset authentication, users,
+# roles, leases and the keys under /knotrel/ themselves.
+#
+# Fault hooks the tests call (each prints what it did):
+#   leader-move.sh            moves the leader to another member
+#   leader-kill.sh            kills the leader and restarts it after 3 s
+#   partition.sh <i> on|off   cuts member e<i> off its peers and the clients,
+#                             or reconnects it
+set -euo pipefail
+
+dir="${1:?usage: etcd-layout2-check.sh <directory> [etcd image tag] [base port]}"
+tag="${2:-v3.6.5}"
+base="${3:-24940}"
+mkdir -p "$dir"
+dir="$(cd "$dir" && pwd)"
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+id="knotrel-l2-${tag//./-}"
+cd "$dir"
+
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=knotrel-l2-ca" \
+    -keyout ca-key.pem -out ca.pem 2>/dev/null
+openssl req -newkey rsa:2048 -nodes -subj "/CN=etcd" \
+    -keyout server-key.pem -out server.csr 2>/dev/null
+printf 'subjectAltName=DNS:localhost,DNS:e1,DNS:e2,DNS:e3,IP:127.0.0.1\nextendedKeyUsage=serverAuth,clientAuth\n' > server.ext
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 2 \
+    -extfile server.ext -out server.pem 2>/dev/null
+# No common name: with authentication on, etcd's gateway refuses a client
+# certificate that has one.
+openssl ecparam -name prime256v1 -genkey -noout -out client-ec.pem
+openssl pkcs8 -topk8 -nocrypt -in client-ec.pem -out client-key.pem
+openssl req -new -key client-key.pem -subj "/O=knotrel-node" -out client.csr
+printf 'extendedKeyUsage=clientAuth\n' > client.ext
+openssl x509 -req -in client.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 2 \
+    -extfile client.ext -out client.pem 2>/dev/null
+chmod 644 ./*.pem
+
+cleanup() {
+    local status=$?
+    if [[ $status -ne 0 ]]; then
+        for i in 1 2 3; do
+            echo "## log of $id-e$i"
+            docker logs --tail 200 "$id-e$i" 2>&1 || true
+        done
+    fi
+    for i in 1 2 3; do docker rm -f -v "$id-e$i" >/dev/null 2>&1 || true; done
+    docker network rm "$id" >/dev/null 2>&1 || true
+}
+# KNOTREL_L2_KEEP=1 starts the members, prints the test variables and
+# leaves them running (for local work); remove them with
+# `docker rm -f knotrel-l2-<tag>-e1 ... && docker network rm knotrel-l2-<tag>`.
+[[ -n "${KNOTREL_L2_KEEP:-}" ]] || trap cleanup EXIT
+cleanup
+docker network create "$id" >/dev/null
+for i in 1 2 3; do
+    docker run -d --name "$id-e$i" --network "$id" --network-alias "e$i" \
+        -p "127.0.0.1:$((base + i)):2379" -v "$dir:/tls:ro" \
+        "gcr.io/etcd-development/etcd:$tag" /usr/local/bin/etcd \
+        --name "e$i" --data-dir /var/lib/etcd \
+        --listen-client-urls https://0.0.0.0:2379 --advertise-client-urls "https://e$i:2379" \
+        --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls "http://e$i:2380" \
+        --initial-cluster "e1=http://e1:2380,e2=http://e2:2380,e3=http://e3:2380" \
+        --initial-cluster-state new --initial-cluster-token "$id" \
+        --max-txn-ops 128 \
+        --cert-file /tls/server.pem --key-file /tls/server-key.pem \
+        --client-cert-auth --trusted-ca-file /tls/ca.pem >/dev/null
+done
+for _ in $(seq 1 60); do
+    ok=0
+    for i in 1 2 3; do
+        curl -sf --cacert ca.pem --cert client.pem --key client-key.pem \
+            "https://127.0.0.1:$((base + i))/health" >/dev/null && ok=$((ok + 1))
+    done
+    [[ $ok == 3 ]] && break
+    sleep 1
+done
+[[ $ok == 3 ]] || { docker logs "$id-e1" >&2; exit 1; }
+
+etcdctl_flags="--cacert /tls/ca.pem --cert /tls/client.pem --key /tls/client-key.pem --user root:root-test-password"
+cat > leader.sh <<HOOK
+#!/usr/bin/env bash
+# Prints the current leader's container suffix and another member's ID.
+for i in 1 2 3; do
+  out=\$(docker exec "$id-e\$i" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \
+    $etcdctl_flags endpoint status -w json 2>/dev/null) && break
+done
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1]); leader = d[0]["Status"]["leader"]
+lead = next(e["Endpoint"] for e in d if e["Status"]["header"]["member_id"] == leader)
+other = next(e["Status"]["header"]["member_id"] for e in d if e["Status"]["header"]["member_id"] != leader)
+print(lead.split("//")[1].split(":")[0], format(other, "x"))' "\$out"
+HOOK
+cat > leader-move.sh <<HOOK
+#!/usr/bin/env bash
+read -r lead other < <("$dir/leader.sh")
+echo "hook: move leader \$lead -> \$other"
+docker exec "$id-\$lead" etcdctl --endpoints="https://\$lead:2379" $etcdctl_flags \\
+  move-leader "\$other" 2>&1 | grep -v level
+HOOK
+cat > leader-kill.sh <<HOOK
+#!/usr/bin/env bash
+read -r lead other < <("$dir/leader.sh")
+echo "hook: kill leader \$lead"
+docker kill "$id-\$lead" >/dev/null
+sleep 3
+docker start "$id-\$lead" >/dev/null
+echo "hook: restarted \$lead"
+HOOK
+cat > partition.sh <<HOOK
+#!/usr/bin/env bash
+# partition.sh <i> on|off: e<i> loses (or regains) its network: its peers
+# and the clients lose it.
+case "\$2" in
+  on) docker network disconnect "$id" "$id-e\$1" && echo "hook: e\$1 partitioned" ;;
+  off) docker network connect --alias "e\$1" "$id" "$id-e\$1" && echo "hook: e\$1 reconnected" ;;
+esac
+HOOK
+chmod +x leader.sh leader-move.sh leader-kill.sh partition.sh
+
+export KNOTREL_TEST_L2_ENDPOINTS="https://127.0.0.1:$((base + 1)),https://127.0.0.1:$((base + 2)),https://127.0.0.1:$((base + 3))"
+export KNOTREL_TEST_L2_CA="$dir/ca.pem" KNOTREL_TEST_L2_CERT="$dir/client.pem" \
+    KNOTREL_TEST_L2_KEY="$dir/client-key.pem" KNOTREL_TEST_L2_HOOKS="$dir" \
+    KNOTREL_TEST_L2_TAG="$tag" KNOTREL_TEST_L2_REQUIRED=1
+if [[ -n "${KNOTREL_L2_KEEP:-}" ]]; then
+    env | grep '^KNOTREL_TEST_L2_' | sed 's/^/export /'
+    exit 0
+fi
+cd "$repo"
+echo "## layout 2 on etcd $tag, three members, authentication on"
+cargo test -p knotrel-cluster --locked --lib etcd::layout2::tests -- --ignored --test-threads=1 --nocapture

@@ -24,11 +24,23 @@
 //! - **`--max-txn-ops`:** etcd refuses a transaction whose compares, or
 //!   whose operations, number more than the limit (default 128).
 //!
+//! # Partial snapshots
+//!
+//! The etcd implementation runs the same reader and transaction code on a
+//! [`Kv::partial`] snapshot: the keys, prefixes and leases it read from
+//! etcd at one revision. Every point read, range or lease lookup that the
+//! snapshot cannot answer is recorded as a [`Miss`] (and answered as
+//! absent); the caller reads what is missing at the same revision and runs
+//! the code again, until a run misses nothing. Such a run read only what
+//! the snapshot holds, so its result is the result on the whole store at
+//! that revision. Clones share the record of misses.
+//!
 //! Complexity: point operations are `O(log n)` in the number of keys;
 //! lease expiry scans every key (`O(n)`), which is acceptable for test
 //! infrastructure.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::ids::{ClusterNodeId, LeaseId};
 
@@ -128,6 +140,93 @@ pub(crate) struct LeaseState {
     pub(crate) expires_at_ms: u64,
 }
 
+/// What a partial snapshot could not answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Misses {
+    /// Point keys never read.
+    pub(crate) keys: BTreeSet<String>,
+    /// Prefixes never ranged over.
+    pub(crate) prefixes: BTreeSet<String>,
+    /// Leases whose liveness was never asked.
+    pub(crate) leases: BTreeSet<LeaseId>,
+}
+
+impl Misses {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.prefixes.is_empty() && self.leases.is_empty()
+    }
+}
+
+/// One lookup a partial snapshot could not answer.
+#[derive(Debug)]
+enum Miss<'a> {
+    Key(&'a str),
+    Prefix(&'a str),
+    Lease(LeaseId),
+}
+
+/// What a partial snapshot holds, and what it was asked for and lacks.
+#[derive(Debug, Default)]
+pub(crate) struct Partial {
+    /// Point keys read (present or absent).
+    pub(crate) keys: BTreeSet<String>,
+    /// Prefixes read completely.
+    pub(crate) prefixes: BTreeSet<String>,
+    /// Leases whose liveness was asked (the live ones are in the store's
+    /// leases).
+    pub(crate) leases: BTreeSet<LeaseId>,
+    misses: Mutex<Misses>,
+}
+
+impl Partial {
+    /// What a snapshot read: `keys` (present or absent), whole
+    /// `prefixes`, and the liveness of `leases`.
+    pub(crate) fn new(
+        keys: BTreeSet<String>,
+        prefixes: BTreeSet<String>,
+        leases: BTreeSet<LeaseId>,
+    ) -> Self {
+        Self {
+            keys,
+            prefixes,
+            leases,
+            misses: Mutex::default(),
+        }
+    }
+
+    fn covers(&self, key: &str) -> bool {
+        self.keys.contains(key) || self.covered_by_prefix(key)
+    }
+
+    fn covered_by_prefix(&self, key: &str) -> bool {
+        // Few prefixes are read per snapshot (one per node namespace at
+        // most), so a linear scan is enough.
+        self.prefixes
+            .iter()
+            .any(|prefix| key.starts_with(prefix.as_str()))
+    }
+
+    fn miss(&self, miss: Miss<'_>) {
+        let mut misses = self.misses.lock().unwrap_or_else(PoisonError::into_inner);
+        match miss {
+            Miss::Key(key) => {
+                misses.keys.insert(key.to_owned());
+            }
+            Miss::Prefix(prefix) => {
+                misses.prefixes.insert(prefix.to_owned());
+            }
+            Miss::Lease(lease) => {
+                misses.leases.insert(lease);
+            }
+        }
+    }
+
+    /// The misses recorded so far, emptied.
+    pub(crate) fn take_misses(&self) -> Misses {
+        std::mem::take(&mut *self.misses.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
 /// The store.
 #[derive(Clone, Debug)]
 pub(crate) struct Kv {
@@ -141,6 +240,90 @@ pub(crate) struct Kv {
     /// reader enumerates node namespaces from this set.
     users: BTreeSet<ClusterNodeId>,
     pub(crate) max_txn_ops: usize,
+    /// Set for a partial snapshot (see the module documentation).
+    partial: Option<Arc<Partial>>,
+    /// Whether this store records its events (tests; never a clone).
+    #[cfg(test)]
+    recording: recording::Flag,
+}
+
+/// The event log of a store, for replaying a model run against etcd
+/// (`etcd::layout2::replay`). Only the store [`recording::start`] marks
+/// records, never one of its clones (the adapter projects transactions
+/// on clones).
+#[cfg(test)]
+pub(crate) mod recording {
+    use std::cell::RefCell;
+
+    use super::{ClusterNodeId, LeaseId, Principal, Txn, TxnError, Value};
+
+    /// One event of the store, with the result the model gave it.
+    #[derive(Clone, Debug)]
+    pub(crate) enum Event {
+        AddUser(ClusterNodeId),
+        WriteRole(ClusterNodeId, bool),
+        Grant {
+            lease: LeaseId,
+            ttl_ms: u64,
+        },
+        Revoke {
+            actor: Principal,
+            lease: LeaseId,
+            result: Result<Vec<String>, TxnError>,
+        },
+        EndLease {
+            lease: LeaseId,
+            keys: Vec<String>,
+        },
+        Seed {
+            key: String,
+            value: Value,
+        },
+        Apply {
+            txn: Txn,
+            result: Result<u64, TxnError>,
+        },
+    }
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Flag(pub(crate) bool);
+
+    impl Clone for Flag {
+        fn clone(&self) -> Self {
+            Self(false)
+        }
+    }
+
+    thread_local! {
+        static LOG: RefCell<Option<Vec<Event>>> = const { RefCell::new(None) };
+        static NEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Starts recording on this thread: the next store created records.
+    pub(crate) fn start_with_next_store() {
+        NEXT.with(|next| next.set(true));
+        LOG.with(|log| *log.borrow_mut() = Some(Vec::new()));
+    }
+
+    /// Whether a new store records (once per start).
+    pub(super) fn new_store() -> Flag {
+        Flag(NEXT.with(|next| next.replace(false)))
+    }
+
+    /// Stops recording on this thread and returns the events.
+    pub(crate) fn take() -> Vec<Event> {
+        LOG.with(|log| log.borrow_mut().take()).unwrap_or_default()
+    }
+
+    pub(super) fn push(flag: &Flag, event: impl FnOnce() -> Event) {
+        if flag.0 {
+            LOG.with(|log| {
+                if let Some(log) = log.borrow_mut().as_mut() {
+                    log.push(event());
+                }
+            });
+        }
+    }
 }
 
 impl Default for Kv {
@@ -153,21 +336,74 @@ impl Default for Kv {
             revoked: BTreeSet::new(),
             users: BTreeSet::new(),
             max_txn_ops: DEFAULT_MAX_TXN_OPS,
+            partial: None,
+            #[cfg(test)]
+            recording: recording::new_store(),
         }
     }
 }
 
 impl Kv {
+    /// A partial snapshot at `revision`: `entries` are the keys found
+    /// among those `partial` lists, `live_leases` the leases found alive
+    /// (with their time to live) among those it asked about, and `users`
+    /// the provisioned nodes. Nothing in it is ever written back: the etcd
+    /// implementation only reads it and translates the transactions built
+    /// from it.
+    pub(crate) fn partial(
+        revision: u64,
+        entries: BTreeMap<String, Entry>,
+        live_leases: BTreeMap<LeaseId, u64>,
+        users: BTreeSet<ClusterNodeId>,
+        max_txn_ops: usize,
+        partial: Arc<Partial>,
+    ) -> Self {
+        Self {
+            rev: revision,
+            map: entries,
+            leases: live_leases
+                .into_iter()
+                .map(|(lease, ttl_ms)| {
+                    (
+                        lease,
+                        LeaseState {
+                            ttl_ms,
+                            expires_at_ms: u64::MAX,
+                        },
+                    )
+                })
+                .collect(),
+            next_lease: 0,
+            revoked: BTreeSet::new(),
+            users,
+            max_txn_ops,
+            partial: Some(partial),
+            #[cfg(test)]
+            recording: recording::Flag::default(),
+        }
+    }
+
+    /// The record of what this partial snapshot lacks; `None` for a whole
+    /// store.
+    pub(crate) fn partial_state(&self) -> Option<&Arc<Partial>> {
+        self.partial.as_ref()
+    }
+
     pub(crate) fn revision(&self) -> u64 {
         self.rev
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<&Entry> {
+        if let Some(partial) = &self.partial
+            && !partial.covers(key)
+        {
+            partial.miss(Miss::Key(key));
+        }
         self.map.get(key)
     }
 
     pub(crate) fn mod_rev(&self, key: &str) -> u64 {
-        self.map.get(key).map_or(0, |entry| entry.mod_rev)
+        self.get(key).map_or(0, |entry| entry.mod_rev)
     }
 
     /// Every key under `prefix`, in key order.
@@ -175,6 +411,11 @@ impl Kv {
         &'a self,
         prefix: &'a str,
     ) -> impl Iterator<Item = (&'a String, &'a Entry)> + 'a {
+        if let Some(partial) = &self.partial
+            && !partial.covered_by_prefix(prefix)
+        {
+            partial.miss(Miss::Prefix(prefix));
+        }
         self.map
             .range(prefix.to_owned()..)
             .take_while(move |(key, _)| key.starts_with(prefix))
@@ -186,12 +427,17 @@ impl Kv {
 
     /// Creates a node's etcd user (the operator's provisioning step).
     pub(crate) fn add_user(&mut self, node: ClusterNodeId) {
+        #[cfg(test)]
+        recording::push(&self.recording, || recording::Event::AddUser(node.clone()));
         self.users.insert(node);
     }
 
     /// Removes or restores a node's write role (`user revoke-role`).
     #[cfg(test)]
     pub(crate) fn set_write_role(&mut self, node: &ClusterNodeId, granted: bool) {
+        recording::push(&self.recording, || {
+            recording::Event::WriteRole(node.clone(), granted)
+        });
         if granted {
             self.revoked.remove(node);
         } else {
@@ -215,6 +461,11 @@ impl Kv {
                 expires_at_ms: now_ms.saturating_add(ttl_ms),
             },
         );
+        #[cfg(test)]
+        recording::push(&self.recording, || recording::Event::Grant {
+            lease,
+            ttl_ms,
+        });
         lease
     }
 
@@ -224,7 +475,16 @@ impl Kv {
     }
 
     pub(crate) fn lease_alive(&self, lease: LeaseId) -> bool {
+        self.asked_lease(lease);
         self.leases.contains_key(&lease)
+    }
+
+    fn asked_lease(&self, lease: LeaseId) {
+        if let Some(partial) = &self.partial
+            && !partial.leases.contains(&lease)
+        {
+            partial.miss(Miss::Lease(lease));
+        }
     }
 
     /// Renews `lease`, whoever asks: etcd does not authorize keep-alives.
@@ -239,6 +499,23 @@ impl Kv {
     /// longer exists succeeds. Returns the keys deleted.
     #[cfg(test)]
     pub(crate) fn revoke(
+        &mut self,
+        actor: &Principal,
+        lease: LeaseId,
+    ) -> Result<Vec<String>, TxnError> {
+        let flag = std::mem::take(&mut self.recording);
+        let result = self.revoke_unrecorded(actor, lease);
+        self.recording = flag;
+        recording::push(&self.recording, || recording::Event::Revoke {
+            actor: actor.clone(),
+            lease,
+            result: result.clone(),
+        });
+        result
+    }
+
+    #[cfg(test)]
+    fn revoke_unrecorded(
         &mut self,
         actor: &Principal,
         lease: LeaseId,
@@ -259,6 +536,16 @@ impl Kv {
 
     /// Ends `lease` as etcd's clock or root would: no permission check.
     pub(crate) fn end_lease(&mut self, lease: LeaseId) -> Vec<String> {
+        let keys = self.end_lease_unrecorded(lease);
+        #[cfg(test)]
+        recording::push(&self.recording, || recording::Event::EndLease {
+            lease,
+            keys: keys.clone(),
+        });
+        keys
+    }
+
+    fn end_lease_unrecorded(&mut self, lease: LeaseId) -> Vec<String> {
         if self.leases.remove(&lease).is_none() {
             return Vec::new();
         }
@@ -299,6 +586,11 @@ impl Kv {
     /// at the current revision (at least 1, so that it never reads as
     /// absent in a compare).
     pub(crate) fn seed(&mut self, key: String, value: Value) {
+        #[cfg(test)]
+        recording::push(&self.recording, || recording::Event::Seed {
+            key: key.clone(),
+            value: value.clone(),
+        });
         let rev = self.rev.max(1);
         let create_rev = self.map.get(&key).map_or(rev, |entry| entry.create_rev);
         self.map.insert(
@@ -331,7 +623,7 @@ impl Kv {
             if let Op::Put {
                 lease: Some(lease), ..
             } = op
-                && !self.leases.contains_key(lease)
+                && !self.lease_alive(*lease)
             {
                 return Err(TxnError::LeaseNotFound(*lease));
             }
@@ -350,6 +642,16 @@ impl Kv {
     /// nothing. A transaction with no operation changes nothing and keeps
     /// the revision, as etcd does.
     pub(crate) fn apply(&mut self, txn: &Txn) -> Result<u64, TxnError> {
+        let result = self.apply_unrecorded(txn);
+        #[cfg(test)]
+        recording::push(&self.recording, || recording::Event::Apply {
+            txn: txn.clone(),
+            result: result.clone(),
+        });
+        result
+    }
+
+    fn apply_unrecorded(&mut self, txn: &Txn) -> Result<u64, TxnError> {
         self.check(txn)?;
         if txn.ops.is_empty() {
             return Ok(self.rev);
@@ -487,6 +789,52 @@ mod tests {
         };
         kv.max_txn_ops = DEFAULT_MAX_TXN_OPS;
         assert!(kv.apply(&duplicate).is_ok());
+    }
+
+    #[test]
+    fn a_partial_snapshot_records_what_it_lacks() {
+        let state = Arc::new(Partial {
+            keys: ["n/a/x".to_owned(), "n/a/gone".to_owned()].into(),
+            prefixes: ["n/b/".to_owned()].into(),
+            leases: [LeaseId::new(7)].into(),
+            ..Partial::default()
+        });
+        let entry = |rev| Entry {
+            value: Value::Mark,
+            create_rev: rev,
+            mod_rev: rev,
+            lease: None,
+        };
+        let kv = Kv::partial(
+            9,
+            [
+                ("n/a/x".to_owned(), entry(3)),
+                ("n/b/y".to_owned(), entry(4)),
+            ]
+            .into(),
+            [(LeaseId::new(7), 10_000)].into(),
+            [node("a"), node("b")].into(),
+            DEFAULT_MAX_TXN_OPS,
+            Arc::clone(&state),
+        );
+        // Covered: no miss.
+        assert_eq!(kv.mod_rev("n/a/x"), 3);
+        assert_eq!(kv.mod_rev("n/a/gone"), 0);
+        assert_eq!(kv.mod_rev("n/b/y"), 4);
+        assert_eq!(kv.range("n/b/").count(), 1);
+        assert_eq!(kv.range("n/b/y").count(), 1);
+        assert!(kv.lease_alive(LeaseId::new(7)));
+        assert!(state.take_misses().is_empty());
+        // Not covered: answered as absent, and recorded, by clones too.
+        let clone = kv.clone();
+        assert!(clone.get("n/a/other").is_none());
+        assert_eq!(clone.range("n/c/").count(), 0);
+        assert!(!clone.lease_alive(LeaseId::new(8)));
+        let misses = state.take_misses();
+        assert_eq!(misses.keys, ["n/a/other".to_owned()].into());
+        assert_eq!(misses.prefixes, ["n/c/".to_owned()].into());
+        assert_eq!(misses.leases, [LeaseId::new(8)].into());
+        assert!(state.take_misses().is_empty());
     }
 
     #[test]

@@ -29,7 +29,7 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, Watcher};
 use crate::rules::{self, TenantState, View, Write};
 use crate::token::TransferToken;
 
-mod layout2;
+pub(crate) mod layout2;
 #[cfg(test)]
 mod tests;
 
@@ -1003,7 +1003,7 @@ impl State {
 
 /// Appends the changes from `old` to `new`: a put for every new or
 /// changed value, a removal for every value gone.
-fn diff<K: Ord + Clone, V: PartialEq + Clone>(
+pub(crate) fn diff<K: Ord + Clone, V: PartialEq + Clone>(
     old: &BTreeMap<K, V>,
     new: &BTreeMap<K, V>,
     changes: &mut Vec<Change>,

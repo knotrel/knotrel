@@ -27,7 +27,7 @@ pub(crate) mod reader;
 pub(crate) mod values;
 
 #[cfg(test)]
-mod sim;
+pub(crate) mod sim;
 
 use std::collections::{BTreeMap, HashMap};
 

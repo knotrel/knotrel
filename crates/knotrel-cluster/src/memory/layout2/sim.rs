@@ -561,29 +561,7 @@ fn revoke_with_anchors_under(
     confirmed: Option<&[Receipt]>,
     faults: &[OpFault],
 ) -> (Vec<GraphId>, Vec<(OpFault, bool)>, bool) {
-    let confirmed = confirmed.map(<[Receipt]>::to_vec);
-    let mut txns = Vec::new();
-    for g in graphs {
-        let view = || Reader::new(&plane.kv, &plane.ring).revoking(kid.clone(), confirmed.clone());
-        if let Current::Holder {
-            node: holder,
-            record,
-            justification: Justification::Receipt(receipt),
-            ..
-        } = view().current(g)
-            && receipt.payload.kid == *kid
-            && let Ok(txn) = ops::operator_write_with(
-                view(),
-                plane,
-                OperatorKind::Anchor,
-                g,
-                Epoch::new(record.received.get() - 1),
-                &holder,
-            )
-        {
-            txns.push((g.clone(), txn));
-        }
-    }
+    let txns = ops::anchor_writes(plane, graphs, kid, confirmed);
     let mut anchored = Vec::new();
     let mut requests = Vec::new();
     let mut faults = faults.iter().copied();
@@ -632,6 +610,10 @@ pub(crate) struct Outcome {
     pub(crate) promotion_attempts: u64,
     pub(crate) promotions_refused_by_lost_alive: u64,
     pub(crate) promotions_while_alive: u64,
+    /// Split adoptions (`World::split_adoption`): candidate transactions
+    /// prepared after the operator record, and those that applied.
+    pub(crate) split_adoptions_prepared: u64,
+    pub(crate) split_adoptions_applied: u64,
     pub(crate) promotions_after_role_revoke: u64,
     pub(crate) promotions_after_lease_revoke_only: u64,
     /// Steps at which a node served while still the current holder but
@@ -751,6 +733,10 @@ struct World {
     /// Every claim, take-over and adoption is held for at least eight
     /// steps between its read and its transaction (mutation 4 runs).
     interleave_claims: bool,
+    /// Adoptions as on etcd (#409 W2): the operator record alone, then up
+    /// to three other steps, then the candidate's own read and transaction
+    /// (`Adoption::CandidateOnly`) instead of the model's combined one.
+    split_adoption: bool,
 }
 
 fn id(name: &str) -> ClusterNodeId {
@@ -868,6 +854,7 @@ impl World {
             outcome: Outcome::default(),
             trace: false,
             interleave_claims: false,
+            split_adoption: false,
         }
     }
 
@@ -2519,6 +2506,49 @@ impl World {
                     node.alive_deadline = 0;
                     node.faults.clear();
                 }
+            } else if self.split_adoption && !candidate_txns.is_empty() {
+                // As on etcd: the tool told the candidate after its record
+                // applied, other steps ran meanwhile, and the candidate
+                // reads again and writes its side alone
+                // (`Adoption::CandidateOnly`).
+                for _ in 0..self.rng.below(4) {
+                    let y = self.rng.pick(&self.honest).clone();
+                    self.honest_step(&y);
+                    self.check_event(Some((Transition::Claim, &y)));
+                }
+                let node = self.node(&x);
+                if node.up && node.lease == Some(lease) {
+                    let request = ClaimRequest {
+                        graph: g.clone(),
+                        node: x.clone(),
+                        lease,
+                        expected_epoch: entry.value.epoch,
+                    };
+                    let scope = self.scope(Some(&g));
+                    let previous = lost.clone();
+                    match ops::prepare_with(
+                        &self.plane,
+                        &x,
+                        ops::Adoption::CandidateOnly,
+                        &scope,
+                        |view| rules::claim(view, request, Some(&previous)),
+                    )
+                    .0
+                    {
+                        Ok(prepared) => {
+                            self.outcome.split_adoptions_prepared += 1;
+                            for txn in &prepared.txns {
+                                ok &= self.plane.kv.apply(txn).is_ok();
+                            }
+                        }
+                        Err(_) => ok = false,
+                    }
+                } else {
+                    ok = false;
+                }
+                if ok {
+                    self.outcome.split_adoptions_applied += 1;
+                }
             } else {
                 for txn in candidate_txns {
                     ok &= self.plane.kv.apply(txn).is_ok();
@@ -3092,7 +3122,7 @@ impl World {
                 source_received: Epoch::new(self.rng.below(4)),
                 move_id: self.rng.below(50),
                 position: CutoverPosition(self.rng.below(5)),
-                record_digest: self.rng.below(3),
+                record_digest: super::values::Digest::from_u64(self.rng.below(3)),
                 kid: signer.kid.clone(),
             };
             pool.push(signer.sign(payload));
@@ -4317,7 +4347,20 @@ pub(crate) fn run(class: Class, seed: u64, defect: Option<Defect>, leak: LeakRes
     let mut world = World::new(class, seed, defect, leak);
     world.interleave_claims = INTERLEAVE.with(std::cell::Cell::get);
     world.resolve_unconfirmed = RESOLVE.with(std::cell::Cell::get);
+    world.split_adoption = SPLIT.with(std::cell::Cell::get);
     world.run()
+}
+
+/// [`run`] with the store's events recorded, for the replay against etcd
+/// (`etcd::layout2::replay`).
+pub(crate) fn run_recorded(class: Class, seed: u64) -> (Outcome, Vec<super::kv::recording::Event>) {
+    super::kv::recording::start_with_next_store();
+    let mut world = World::new(class, seed, None, LeakResponse::None);
+    world.interleave_claims = INTERLEAVE.with(std::cell::Cell::get);
+    world.resolve_unconfirmed = RESOLVE.with(std::cell::Cell::get);
+    world.split_adoption = SPLIT.with(std::cell::Cell::get);
+    let outcome = world.run();
+    (outcome, super::kv::recording::take())
 }
 
 thread_local! {
@@ -4326,6 +4369,8 @@ thread_local! {
     /// Whether the revocation resolves the graphs the key's owner cannot
     /// confirm first (ADR 0047 decision 6; false: the rule before the fix).
     static RESOLVE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Adoptions split as on etcd (see `World::split_adoption`).
+    static SPLIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn env_u64(name: &str, default: u64) -> u64 {
@@ -4348,6 +4393,8 @@ pub(crate) struct Sweep {
     pub(crate) promotion_attempts: u64,
     pub(crate) refused_by_lost_alive: u64,
     pub(crate) while_alive: u64,
+    pub(crate) split_adoptions_prepared: u64,
+    pub(crate) split_adoptions_applied: u64,
     pub(crate) after_role_revoke: u64,
     pub(crate) after_lease_revoke_only: u64,
     pub(crate) claim_gap_after_operator_lease_revoke: u64,
@@ -4383,6 +4430,8 @@ pub(crate) fn sweep(
         out.promotions += outcome.promotions;
         out.promotion_attempts += outcome.promotion_attempts;
         out.refused_by_lost_alive += outcome.promotions_refused_by_lost_alive;
+        out.split_adoptions_prepared += outcome.split_adoptions_prepared;
+        out.split_adoptions_applied += outcome.split_adoptions_applied;
         out.while_alive += outcome.promotions_while_alive;
         out.after_role_revoke += outcome.promotions_after_role_revoke;
         out.after_lease_revoke_only += outcome.promotions_after_lease_revoke_only;
@@ -4476,6 +4525,13 @@ fn report(label: &str, sweep: &Sweep, start: u64) {
             sweep.unconfirmed_stopped,
             sweep.unheld_adopted,
             sweep.unheld_moved_on
+        );
+    }
+    if sweep.split_adoptions_prepared > 0 {
+        let _ = write!(
+            line,
+            "\tsplit-adoptions {}/{}",
+            sweep.split_adoptions_applied, sweep.split_adoptions_prepared
         );
     }
     if sweep.promotion_attempts > 0 {
@@ -4664,13 +4720,20 @@ mod tests {
     fn sweep_class() {
         let class = env_class();
         let interleave = std::env::var("KNOTREL_GATE_INTERLEAVE").as_deref() == Ok("1");
+        let split = std::env::var("KNOTREL_GATE_SPLIT_ADOPTION").as_deref() == Ok("1");
         INTERLEAVE.with(|on| on.set(interleave));
+        SPLIT.with(|on| on.set(split));
         RESOLVE.with(|on| on.set(env_resolve()));
         let range = seeds(10_000);
         let result = sweep(class, range.clone(), env_defect(), env_leak());
-        let label = format!("{class:?}{}", if interleave { " interleaved" } else { "" });
+        let label = format!(
+            "{class:?}{}{}",
+            if interleave { " interleaved" } else { "" },
+            if split { " split adoption" } else { "" }
+        );
         report(&label, &result, range.start);
         INTERLEAVE.with(|on| on.set(false));
+        SPLIT.with(|on| on.set(false));
         if let Some((seed, violation)) = result.violations.first() {
             panic!("class {class:?} seed {seed}: {violation}");
         }
@@ -4684,6 +4747,7 @@ mod tests {
         let leak = env_leak();
         let mut world = World::new(class, seed, env_defect(), leak);
         world.interleave_claims = std::env::var("KNOTREL_GATE_INTERLEAVE").as_deref() == Ok("1");
+        world.split_adoption = std::env::var("KNOTREL_GATE_SPLIT_ADOPTION").as_deref() == Ok("1");
         world.resolve_unconfirmed = env_resolve();
         world.trace = true;
         let outcome = world.run();

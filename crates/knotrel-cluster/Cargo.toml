@@ -15,6 +15,9 @@ include = ["/Cargo.toml", "/LICENSE.md", "/README.md", "/src/**/*.rs"]
 [dependencies]
 # Transfer tokens (ADR 0029) from the operating system's random source.
 getrandom.workspace = true
+# Signed handover receipts of layout 2 (ADR 0045 decision 3): Ed25519 and
+# SHA-256, from the `ring` already locked through rustls.
+ring = { version = "0.17", default-features = false, features = ["alloc"] }
 # The etcd implementation talks to etcd's JSON gateway (the /v3 HTTP API of
 # every etcd v3 server) over HTTP/1.1 with TLS client certificates. It uses
 # the HTTP stack the server already ships instead of a gRPC client, whose
