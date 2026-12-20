@@ -238,6 +238,44 @@ impl Layout {
             _ => None,
         }
     }
+
+    /// Parses any key of this layout into its kind, the inverse of
+    /// [`Self::key`]; `None` for a key outside the prefix, of no kind this
+    /// layout stores, or whose segments do not decode (the layout upgrade of
+    /// ADR 0037 decision 9 refuses such keys).
+    pub(crate) fn parse_any(&self, key: &str) -> Option<Key> {
+        let rest = key.strip_prefix(&self.prefix)?;
+        let (kind, name) = rest.split_once('/')?;
+        let graph = || GraphId::new(percent_decode(name)?).ok();
+        let node = || ClusterNodeId::new(name).ok();
+        match kind {
+            "graphs" => Some(Key::Entry(graph()?)),
+            "claims" => Some(Key::Claim(graph()?)),
+            "migrations" => Some(Key::Migration(graph()?)),
+            "tokens" => Some(Key::Token(graph()?)),
+            "moves" => Some(Key::Move(graph()?)),
+            "nodes" => Some(Key::Node(node()?)),
+            "reservations" => Some(Key::Reservations(node()?)),
+            "drains" => Some(Key::Drain(node()?)),
+            "tenants" => Some(Key::Tenant(tenant_of_segment(name, percent_decode)?)),
+            "index" => {
+                let (tenant, graph) = name.split_once('/')?;
+                let tenant = tenant_of_segment(tenant, |hex| String::from_utf8(unhex(hex)?).ok())?;
+                let graph = GraphId::new(String::from_utf8(unhex(graph)?).ok()?).ok()?;
+                Some(Key::Index(tenant, graph))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The tenant of a key segment: `l` for the local default tenant, `n` and
+/// the name, encoded with `decode`, for a named one.
+fn tenant_of_segment(segment: &str, decode: impl Fn(&str) -> Option<String>) -> Option<TenantId> {
+    if segment == "l" {
+        return Some(TenantId::local_default());
+    }
+    TenantId::named(decode(segment.strip_prefix('n')?)?).ok()
 }
 
 /// The smallest key after every key that starts with `prefix` (etcd's
@@ -749,6 +787,41 @@ mod tests {
             layout.index_prefix(&TenantId::local_default()),
             layout.index_prefix(&TenantId::named("l").unwrap())
         );
+    }
+
+    #[test]
+    fn every_kind_of_key_parses_back() {
+        let layout = Layout::new("/knotrel/");
+        let graph = GraphId::new("a/b%c é").unwrap();
+        let node = ClusterNodeId::new("n-1").unwrap();
+        let named = TenantId::named("acme corp/é").unwrap();
+        for key in [
+            Key::Entry(graph.clone()),
+            Key::Claim(graph.clone()),
+            Key::Migration(graph.clone()),
+            Key::Token(graph.clone()),
+            Key::Move(graph.clone()),
+            Key::Node(node.clone()),
+            Key::Reservations(node.clone()),
+            Key::Drain(node.clone()),
+            Key::Tenant(TenantId::local_default()),
+            Key::Tenant(named.clone()),
+            Key::Index(TenantId::local_default(), graph.clone()),
+            Key::Index(named.clone(), graph.clone()),
+        ] {
+            assert_eq!(layout.parse_any(&layout.key(&key)), Some(key));
+        }
+        for unknown in [
+            "/knotrel/admin/etcd-auth",
+            "/knotrel/n/n1/graphs/g",
+            "/knotrel/graphs",
+            "/knotrel/tenants/x",
+            "/knotrel/index/l/zz",
+            "/knotrel/nodes/not valid",
+            "/other/graphs/g",
+        ] {
+            assert_eq!(layout.parse_any(unknown), None, "{unknown}");
+        }
     }
 
     #[test]

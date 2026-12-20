@@ -662,7 +662,14 @@ receipts ([ADR 0045](architecture/0045-signed-handover-receipts.md)). The
 same server binary runs both layouts: at startup each node reads the layout
 record `admin/layout` (absent means layout 1) and runs the layout it names.
 Moving a cluster from layout 1 to layout 2 is an offline upgrade with every
-node stopped, done with the operator tool (planned, #409 W4).
+node stopped, done with the operator commands (`knotrel-server cluster
+upgrade-layout`); a new cluster starts on layout 2 with `knotrel-server
+cluster init`. The operator commands also provision and exclude nodes,
+generate signing keys and assign adoptions. They run with the operator's
+own etcd credentials, never a node's; the
+[cluster operations guide](cluster-operations.md) describes each command
+with examples, and the procedures to recover from an interrupted upgrade, a
+failed provisioning or a lost node.
 
 ### Starting a node on layout 2
 
@@ -699,8 +706,10 @@ nodes.
 
 ### Excluding a node
 
-To exclude a node whose credentials may be compromised, the operator
-revokes its etcd write role, then its lease, then waits 10.1 seconds (the
+To exclude a node whose credentials may be compromised, run
+`knotrel-server cluster exclude <node> --yes`
+([cluster operations](cluster-operations.md#commands)). It
+revokes the node's etcd write role, then its lease, then waits 10.1 seconds (the
 lease TTL of 10 seconds plus 1 % for clock drift) before reassigning its
 graphs. The node stops serving every graph as soon as it notices: a write
 refused for its role, its write-role check at each lease renewal (every few
@@ -724,8 +733,11 @@ the operator's wait.
   node to send the request to.
 - Adopting a lost owner's graph needs the operator's assignment first
   ([ADR 0047](architecture/0047-operator-records-by-epoch.md)). Assign it
-  to the node started on the lost owner's data with the operator tool, then
-  send `POST /v1/cluster/graphs/{graph_id}/adopt` to that node. Without the
+  to the node started on the lost owner's data with
+  `knotrel-server cluster assign-adoption <graph_id> <node> --yes`
+  ([cluster operations](cluster-operations.md#a-lost-node-exclusion-then-adoption)), which first
+  excludes the lost owner and waits out its lease plus the drift margin,
+  then send `POST /v1/cluster/graphs/{graph_id}/adopt` to that node. Without the
   assignment the route answers 409 `adoption_not_assigned` and changes
   nothing.
 

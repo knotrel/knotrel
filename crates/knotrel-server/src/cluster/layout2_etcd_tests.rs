@@ -478,3 +478,148 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     let entry = n3.cluster().plane().graph(graph).await.unwrap().unwrap();
     assert_eq!(entry.value.owner.as_str(), "n3");
 }
+
+/// Runs `knotrel-server cluster <args>` as the operator against this etcd
+/// (#409 W4) and returns its output.
+async fn cluster_command(env: &Env, args: &[&str]) -> Result<String, String> {
+    let root = env.file("root-cli", ROOT_PASSWORD.as_bytes());
+    let endpoints = env.endpoints.join(",");
+    let lookup = |name: &str| match name {
+        "KNOTREL_CLUSTER_ETCD_ENDPOINTS" => Some(endpoints.clone()),
+        "KNOTREL_CLUSTER_ETCD_CA_FILE" => Some(env.ca.display().to_string()),
+        "KNOTREL_OPERATOR_ETCD_CERT_FILE" => Some(env.cert.display().to_string()),
+        "KNOTREL_OPERATOR_ETCD_KEY_FILE" => Some(env.key.display().to_string()),
+        "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE" => Some(root.display().to_string()),
+        _ => None,
+    };
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let mut out = Vec::new();
+    knotrel_cluster::run_operator_command(&args, &lookup, &mut out)
+        .await
+        .map_err(|error| error.to_string())?;
+    let text = String::from_utf8(out).unwrap();
+    eprint!("$ cluster {}\n{text}", args.join(" "));
+    Ok(text)
+}
+
+/// The value of `name: value` in a command's output.
+fn field<'a>(text: &'a str, name: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name}: ")))
+        .unwrap_or_else(|| panic!("no {name} in {text}"))
+}
+
+/// Provisions node `name` with the operator commands, as an operator
+/// would: its key with `generate-key`, then `provision`. Returns its
+/// password file and its key file.
+async fn provision_with_commands(env: &Env, name: &str) -> (PathBuf, PathBuf) {
+    let key = env.secrets.join(format!("cli-{name}.key"));
+    let stale = key.clone();
+    tokio::task::spawn_blocking(move || std::fs::remove_file(stale))
+        .await
+        .unwrap()
+        .ok();
+    let generated = cluster_command(env, &["generate-key", key.to_str().unwrap()])
+        .await
+        .unwrap();
+    let password = env.file(
+        &format!("cli-{name}.password"),
+        format!("{name}-password").as_bytes(),
+    );
+    let provisioned = cluster_command(
+        env,
+        &[
+            "provision",
+            name,
+            "--password-file",
+            password.to_str().unwrap(),
+            "--public-key",
+            field(&generated, "public_key"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(field(&provisioned, "kid"), field(&generated, "kid"));
+    (password, key)
+}
+
+/// The operator commands with server nodes (#409 W4): `cluster init` on a
+/// set-up cluster, nodes provisioned with `generate-key` and `provision`,
+/// and the adoption of a lost owner's graph: the node started on the lost
+/// owner's data is refused until `cluster assign-adoption` names it, then
+/// adopts through the API.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_commands_set_up_provision_and_assign_an_adoption() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    // Layout 2 set up (a fresh `cluster init` is tested in knotrel-cluster):
+    // `cluster init` again changes nothing.
+    env.reset().await;
+    let set_up = cluster_command(&env, &["init"]).await.unwrap();
+    assert_eq!(field(&set_up, "already_set_up"), "true");
+    assert_eq!(field(&set_up, "layout_id"), LAYOUT_ID.to_string());
+    let (p1, k1) = provision_with_commands(&env, "n1").await;
+    let n1_dir = Arc::new(TempDir::new("l2-cli-n1"));
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
+    assert!(n1.cluster().layout2());
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let graph = GraphId::new(id.clone()).unwrap();
+    // n1 is lost: its process ends, and a node starts on its data.
+    tokio::task::spawn_blocking(move || n1_runtime.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(n1);
+    let (p3, k3) = provision_with_commands(&env, "n3").await;
+    let n3 = env.node_on("n3", p3, k3, Some(n1_dir)).await;
+    let path = format!("/v1/cluster/graphs/{id}/adopt");
+    // Refused, and nothing written: first while n1's lease still holds its
+    // claim (`adoption_refused`), then, once it lapsed, for want of the
+    // operator's assignment.
+    let before = n3.cluster().plane().graph(graph.clone()).await.unwrap();
+    let lapsed_by = Instant::now() + Duration::from_secs(30);
+    loop {
+        let refused = send(&n3, "POST", &path, None, None).await;
+        assert_eq!(refused.status, StatusCode::CONFLICT, "{:?}", refused.body);
+        if refused.code() == "adoption_not_assigned" {
+            break;
+        }
+        assert_eq!(refused.code(), "adoption_refused", "{:?}", refused.body);
+        assert!(Instant::now() < lapsed_by, "n1's claim never lapsed");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let after = n3.cluster().plane().graph(graph.clone()).await.unwrap();
+    assert_eq!(after, before, "a refused adoption wrote nothing");
+    // Without --yes the command refuses; its dry run plans the exclusion
+    // of n1 and the record, and writes neither.
+    let unconfirmed = cluster_command(&env, &["assign-adoption", &id, "n3"])
+        .await
+        .unwrap_err();
+    assert!(unconfirmed.contains("pass --yes"), "{unconfirmed}");
+    let plan = cluster_command(&env, &["assign-adoption", &id, "n3", "--dry-run"])
+        .await
+        .unwrap();
+    assert_eq!(field(&plan, "lost_owner"), "n1");
+    assert_eq!(field(&plan, "role_to_revoke"), "knotrel-node-n1");
+    let refused = send(&n3, "POST", &path, None, None).await;
+    assert_eq!(
+        refused.code(),
+        "adoption_not_assigned",
+        "{:?}",
+        refused.body
+    );
+    // The command excludes n1, waits, then names n3.
+    let started = Instant::now();
+    let assigned = cluster_command(&env, &["assign-adoption", &id, "n3", "--yes"])
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= knotrel_cluster::EXCLUSION_WAIT);
+    assert_eq!(field(&assigned, "lost_owner"), "n1");
+    assert_eq!(field(&assigned, "excluded"), "complete");
+    let adopted = send(&n3, "POST", &path, None, None).await;
+    assert_eq!(adopted.status, StatusCode::OK, "{:?}", adopted.body);
+    assert_eq!(adopted.body["owner"], "n3");
+    let entry = n3.cluster().plane().graph(graph).await.unwrap().unwrap();
+    assert_eq!(entry.value.owner.as_str(), "n3");
+}

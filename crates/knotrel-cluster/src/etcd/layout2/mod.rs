@@ -39,6 +39,7 @@
 //! same graph unseen). Transactions are one compare larger than the
 //! model's, which [`ops::max_nodes_on_etcd`] accounts for.
 
+pub(crate) mod cli;
 pub(crate) mod codec;
 pub(crate) mod exclusion;
 mod mirror;
@@ -50,6 +51,7 @@ pub(crate) mod probe;
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
+pub(crate) mod upgrade;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

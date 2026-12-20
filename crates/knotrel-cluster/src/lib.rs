@@ -175,6 +175,7 @@ mod tests;
 pub use auth::{AuthProbe, EtcdAuth, EtcdAuthMode};
 pub use error::{Conflict, ControlPlaneError};
 pub use etcd::layout2::EtcdLayout2;
+pub use etcd::layout2::cli::{OperatorCommandError, OperatorErrorKind, run_operator_command};
 pub use etcd::layout2::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
 pub use etcd::layout2::node::{
     DEFAULT_MAX_TXN_OPS, Layout2Admission, NodeSigningKey, SigningKeyState, WriteRoleCheck,

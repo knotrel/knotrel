@@ -1109,6 +1109,42 @@ pub knotrel_cluster::Observed::Cutover::abort_after: std::time::Instant
 pub knotrel_cluster::Observed::Cutover::record: knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>
 pub knotrel_cluster::Observed::NoMigration
 pub knotrel_cluster::Observed::Uncertain
+pub struct knotrel_cluster::OperatorCommandError { /* private fields */ }
+impl core::clone::Clone for knotrel_cluster::OperatorCommandError
+impl core::cmp::Eq for knotrel_cluster::OperatorCommandError
+impl core::cmp::PartialEq for knotrel_cluster::OperatorCommandError
+impl core::error::Error for knotrel_cluster::OperatorCommandError
+impl core::fmt::Debug for knotrel_cluster::OperatorCommandError
+impl core::fmt::Display for knotrel_cluster::OperatorCommandError
+impl core::marker::Freeze for knotrel_cluster::OperatorCommandError
+impl core::marker::Send for knotrel_cluster::OperatorCommandError
+impl core::marker::StructuralPartialEq for knotrel_cluster::OperatorCommandError
+impl core::marker::Sync for knotrel_cluster::OperatorCommandError
+impl core::marker::Unpin for knotrel_cluster::OperatorCommandError
+impl core::marker::UnsafeUnpin for knotrel_cluster::OperatorCommandError
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::OperatorCommandError
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::OperatorCommandError
+pub fn knotrel_cluster::OperatorCommandError::exit_code(&self) -> u8
+pub fn knotrel_cluster::OperatorCommandError::kind(&self) -> knotrel_cluster::OperatorErrorKind
+pub enum knotrel_cluster::OperatorErrorKind
+impl core::clone::Clone for knotrel_cluster::OperatorErrorKind
+impl core::clone::TrivialClone for knotrel_cluster::OperatorErrorKind
+impl core::cmp::Eq for knotrel_cluster::OperatorErrorKind
+impl core::cmp::PartialEq for knotrel_cluster::OperatorErrorKind
+impl core::fmt::Debug for knotrel_cluster::OperatorErrorKind
+impl core::hash::Hash for knotrel_cluster::OperatorErrorKind
+impl core::marker::Copy for knotrel_cluster::OperatorErrorKind
+impl core::marker::Freeze for knotrel_cluster::OperatorErrorKind
+impl core::marker::Send for knotrel_cluster::OperatorErrorKind
+impl core::marker::StructuralPartialEq for knotrel_cluster::OperatorErrorKind
+impl core::marker::Sync for knotrel_cluster::OperatorErrorKind
+impl core::marker::Unpin for knotrel_cluster::OperatorErrorKind
+impl core::marker::UnsafeUnpin for knotrel_cluster::OperatorErrorKind
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::OperatorErrorKind
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::OperatorErrorKind
+pub knotrel_cluster::OperatorErrorKind::Refused
+pub knotrel_cluster::OperatorErrorKind::Undecided
+pub knotrel_cluster::OperatorErrorKind::Usage
 pub struct knotrel_cluster::RequestDigest(_);
 impl core::clone::Clone for knotrel_cluster::RequestDigest
 impl core::cmp::Eq for knotrel_cluster::RequestDigest
@@ -1429,3 +1465,4 @@ pub knotrel_cluster::WriteRoleCheck::members: core::option::Option<usize>
 pub fn knotrel_cluster::max_nodes_for_max_txn_ops(max_txn_ops: usize) -> usize
 pub fn knotrel_cluster::parse_max_txn_ops(value: core::option::Option<&str>) -> knotrel_cluster::ControlPlaneResult<usize>
 pub async fn knotrel_cluster::probe_max_txn_ops(config: &knotrel_cluster::EtcdConfig, auth: &knotrel_cluster::EtcdAuth, max_txn_ops: usize) -> knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::MemberLimit>>
+pub async fn knotrel_cluster::run_operator_command(args: &[alloc::string::String], env: &dyn core::ops::function::Fn(&str) -> core::option::Option<alloc::string::String> + core::marker::Sync, out: &mut dyn core::io::write::Write + core::marker::Send) -> core::result::Result<(), knotrel_cluster::OperatorCommandError>

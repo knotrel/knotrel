@@ -4084,6 +4084,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// The operator's credentials (`knotrel-server cluster`, #409 W4) are no
+    /// server setting: a node given one refuses to start, so they stay off
+    /// the nodes.
+    #[test]
+    fn operator_credentials_fail_a_server_startup() {
+        for name in [
+            "KNOTREL_OPERATOR_ETCD_USER",
+            "KNOTREL_OPERATOR_ETCD_PASSWORD_FILE",
+            "KNOTREL_OPERATOR_ETCD_CERT_FILE",
+            "KNOTREL_OPERATOR_ETCD_KEY_FILE",
+        ] {
+            let error = ServerConfig::from_variables([(name.into(), "x".into())]).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("unknown setting: {name}")),
+                "{name}: {error}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn non_unicode_console_values_are_ignored() {
