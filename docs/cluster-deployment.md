@@ -142,6 +142,8 @@ can no longer open the data directory.
 | `KNOTREL_CLUSTER_ETCD_KEY_FILE` | This node's private key (PEM: PKCS #8, PKCS #1 or SEC 1) | no |
 | `KNOTREL_CLUSTER_ETCD_AUTH` | `none`, `password` or `transition` ([etcd authentication](#etcd-authentication)) | yes, except during a change of mode (default `none`) |
 | `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE` | This node's etcd password file, with `password` or `transition` | no |
+| `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` | Layout 2 only: the `--max-txn-ops` every etcd member runs with, at least 8 ([node limit](#node-limit)) | yes (default `128`) |
+| `KNOTREL_CLUSTER_SIGNING_KEY_FILE` | Layout 2 only: this node's Ed25519 signing key, PKCS #8 in PEM or DER ([starting a node on layout 2](#starting-a-node-on-layout-2)) | no (required on layout 2) |
 | `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | How long writes to a moving graph may stay suspended before the move may be aborted: 1 to 60000 | recommended (default `5000`) |
 | `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` | The most created graphs a tenant may have in the whole cluster | yes (default: no limit) |
 | `KNOTREL_CLUSTER_ANTI_AFFINITY` | `none`, or `tenant` to spread each tenant's new persisted graphs over the nodes | yes (default `none`) |
@@ -428,14 +430,16 @@ kinds of keys apart:
 - **Operator records** under `/knotrel/admin/`. Only etcd's root user can
   write them; no node can.
 
-It does not isolate everything yet:
+On control-plane layout 1, the layout every cluster has used since 1.5,
+it does not isolate everything:
 
 - Every node can still write the ownership claims, catalog entries, moves
-  and transfer tokens of any graph. Isolating those needs a new key layout,
-  planned for a later release.
+  and transfer tokens of any graph. [Control-plane layout 2](#control-plane-layout-2)
+  (experimental, new in 1.8) closes this: each node writes only its own
+  keys.
 - etcd does not check credentials on lease keep-alives, so any client with
   an accepted certificate can keep any lease alive. Only root ending the
-  lease (`etcdctl lease revoke`) stops it.
+  lease (`etcdctl lease revoke`) stops it. This holds on both layouts.
 
 ### Settings
 
@@ -472,7 +476,11 @@ restart.
 
 ### Users and roles
 
-Each node's user gets three roles:
+This section is for layout 1. On layout 2 the operator commands create the
+users and roles instead
+([etcd users and roles on layout 2](#etcd-users-and-roles-on-layout-2)).
+
+On layout 1, each node's user gets three roles:
 
 - `knotrel-read`: read access to everything under `/knotrel/`;
 - `knotrel-write`: write access to everything under `/knotrel/` except
@@ -580,6 +588,10 @@ trying every 5 seconds.
 
 ### Revoking a node
 
+This section is for layout 1. On layout 2, run
+`knotrel-server cluster exclude <node> --yes` instead
+([excluding a node](#excluding-a-node)).
+
 Each procedure needs etcd's root user. A node's lease ID is in its
 registration: `etcdctl get /knotrel/nodes/n1 --write-out=json` shows it as a
 decimal `lease`, and `etcdctl lease revoke` takes it in hexadecimal
@@ -669,7 +681,45 @@ generate signing keys and assign adoptions. They run with the operator's
 own etcd credentials, never a node's; the
 [cluster operations guide](cluster-operations.md) describes each command
 with examples, and the procedures to recover from an interrupted upgrade, a
-failed provisioning or a lost node.
+failed provisioning or a lost node. Layout 2 and the operator commands are
+experimental in 1.8.0: the commands, their options and their output may
+change in a later release.
+
+Every node of a layout-2 cluster runs 1.8 or later. To go back to an
+earlier version, first return the cluster to layout 1
+([rolling back to layout 1](cluster-operations.md#rolling-back-to-layout-1)),
+which is possible until the upgrade is finalized; after that, only the
+backup taken before the upgrade brings layout 1 back.
+
+### etcd users and roles on layout 2
+
+The operator commands create the users and roles of layout 2; do not create
+them by hand. Under the default key prefix `/knotrel/`:
+
+| Who | Role | Access |
+| --- | --- | --- |
+| Every node | `knotrel-read` | read everything under `/knotrel/` |
+| Node `<id>` | `knotrel-node-<id>` | read and write the keys under `/knotrel/n/<id>/`, and nothing else |
+| The operator | etcd's `root` | everything, including the shared records under `/knotrel/admin/` |
+
+`cluster init` creates `knotrel-read`; `cluster provision <id>` creates the
+user `<id>` and the role `knotrel-node-<id>` and grants both roles. The
+upgrade from layout 1 revokes the layout-1 roles of
+[users and roles](#users-and-roles) when it starts, points each
+`knotrel-node-<id>` at the node's new prefix when it switches, and deletes
+`knotrel-write` when it is finalized. To check a node's access as etcd's
+root user:
+
+```sh
+etcdctl user get n1
+etcdctl role get knotrel-node-n1
+```
+
+`etcdctl user get n1` lists the roles `knotrel-node-n1` and `knotrel-read`.
+`etcdctl role get knotrel-node-n1` shows the same single range under both
+`KV Read` and `KV Write`: `[/knotrel/n/n1/, /knotrel/n/n10) (prefix
+/knotrel/n/n1/)`. An excluded node keeps its user and `knotrel-read`, but
+not `knotrel-node-<id>`.
 
 ### Starting a node on layout 2
 
@@ -699,10 +749,18 @@ A layout-2 transaction grows with the number of nodes (the largest has
 `--max-txn-ops` caps the cluster: 41 nodes at the default of 128. Each
 node exports the limit and the margin left under it
 (`knotrel_cluster_layout2_node_limit`, `knotrel_cluster_layout2_node_margin`)
-and logs a warning when the node count reaches 80 % of the limit. To grow
+and logs a warning when the node count reaches 80 % of the limit.
+
+| etcd `--max-txn-ops` | Most nodes on layout 2 |
+| --- | --- |
+| 128 (etcd's default) | 41 |
+| 256 | 84 |
+| 512 | 169 |
+
+From 16 up, the limit is `(max-txn-ops − 4) / 3`, rounded down. To grow
 past it, raise `--max-txn-ops` on every etcd member first, then
-`KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` on every node, then provision more
-nodes.
+`KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` on every node and in the operator's
+environment, then provision more nodes.
 
 ### Excluding a node
 
@@ -719,6 +777,12 @@ to 1, writes the audit event `excluded`, and never joins again until it is
 restarted after being admitted again. A node cut off from etcd that never
 notices stops anyway when its lease deadline passes, which is shorter than
 the operator's wait.
+
+etcd has no quota per user, so a compromised node can still fill etcd's
+storage by writing under its own prefix, and etcd then refuses writes from
+every node. Monitor etcd's database size against its quota, as the
+[etcd section](#etcd) asks; a node whose keys under `/knotrel/n/<id>/`
+keep growing is a reason to exclude it.
 
 ### What changes for clients
 
@@ -964,6 +1028,13 @@ Nothing moves a graph on its own. While its owner is down, a graph answers
   backup directory's sets to another node's backup directory.
 - **Delete** the graph from any node, with `graph-admin` on its tenant. If
   the lost node comes back, it quarantines its copy of the deleted graph.
+
+On [control-plane layout 2](#control-plane-layout-2), moving a lost node's
+data to another node needs the operator first: `knotrel-server cluster
+assign-adoption <graph_id> <node> --yes` excludes the lost node, waits until
+it can no longer write, and names the adopting node; only then does the
+adoption route accept the graph
+([a lost node](cluster-operations.md#a-lost-node-exclusion-then-adoption)).
 
 A copy that a node finds the catalog has given to another node, recorded
 under an older epoch, or no longer listed at all is **quarantined**: kept on

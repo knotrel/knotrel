@@ -29,8 +29,10 @@ setting, binds no port, starts no background task and writes no log.
 The commands need etcd authentication turned on
 ([etcd authentication](cluster-deployment.md#etcd-authentication)) and an
 etcd user with the `root` role for the operator. Turning authentication on
-creates the `root` user, so `root` is the default. The commands create
-everything else: the nodes' users, their roles and the records of layout 2.
+creates the `root` user, so `root` is the default. On a new cluster, the
+commands create everything else: the nodes' users, their roles and the
+records of layout 2. An upgrade from layout 1 keeps the nodes' existing
+etcd users and passwords and changes only their roles.
 
 ### The operator's credentials
 
@@ -82,6 +84,9 @@ exits with status 2.
 instead. A dry run reads the cluster, makes every check the command would
 make, prints what it would do and writes nothing. Its output starts with
 `dry_run: true`. When the dry run refuses, the command would refuse too.
+To apply what a dry run printed, run the same command with `--yes` in place
+of `--dry-run`; `init` and `provision` take no `--yes`, so run them without
+`--dry-run`.
 
 **Secrets.** Passwords and keys come only from files. No output or error
 contains a password, a private key or a file's content; an error names the
@@ -169,7 +174,9 @@ next: start node n1 with KNOTREL_CLUSTER_NODE_ID=n1, its password file and KNOTR
 `provision` refuses a node past it, and adds a `warning:` line from 80 % of
 it ([node limit](cluster-deployment.md#node-limit)).
 
-Running `provision` again for a provisioned node gives it its write role
+A node provisioned without `--public-key` cannot start on layout 2: it
+refuses to start and names the key id the operator has to register. Running
+`provision` again for a provisioned node gives it its write role
 back and registers a `--public-key` it does not have yet. It never changes
 an existing etcd user's password: change that with `etcdctl user passwd`.
 
@@ -221,11 +228,11 @@ record naming `<node>`. Then send
 Until the record exists, that route answers 409 `adoption_not_assigned`.
 
 ```bash
-knotrel-server cluster assign-adoption orders-2026 n3 --yes
+knotrel-server cluster assign-adoption g_85699ce2-4026-48e4-9f73-a0d2c035b4ea n3 --yes
 ```
 
 ```text
-graph: orders-2026
+graph: g_85699ce2-4026-48e4-9f73-a0d2c035b4ea
 lost_owner: n1
 candidate: n3
 exclusion_attempts: 1
@@ -233,7 +240,7 @@ leases_revoked: none
 excluded: complete
 record_epoch: 4
 record_attempts: 1
-next: node n3 adopts the graph (POST /v1/cluster/graphs/orders-2026/adopt on it); n1 stays excluded
+next: node n3 adopts the graph (POST /v1/cluster/graphs/g_85699ce2-4026-48e4-9f73-a0d2c035b4ea/adopt on it); n1 stays excluded
 ```
 
 It refuses when `<node>` already owns the graph, when either node is not
@@ -309,6 +316,13 @@ Then start n4 as in the previous procedure.
 The upgrade is offline: every node is stopped from `prepare` until `run`
 has finished.
 
+It starts from a cluster that already runs with etcd authentication on:
+every node on 1.8 or later, with its own etcd user and password file
+([turning authentication on in a running cluster](cluster-deployment.md#turning-authentication-on-in-a-running-cluster)).
+`upgrade-layout` creates no etcd user. A cluster still on an earlier
+version first moves to 1.8 with a rolling upgrade and turns authentication
+on, then upgrades its layout.
+
 1. Generate a signing key for each node (`generate-key`) and note its
    public key.
 2. Stop every node. Wait until `upgrade-layout status` shows
@@ -334,8 +348,9 @@ has finished.
    knotrel-server cluster upgrade-layout run $NODES --backup-digest <digest> --yes
    ```
 
-6. Set `KNOTREL_CLUSTER_ETCD_AUTH=password` and the signing key on every
-   node, and start them. Check that they serve.
+6. Set `KNOTREL_CLUSTER_SIGNING_KEY_FILE` on every node (each keeps
+   `KNOTREL_CLUSTER_ETCD_AUTH=password` and its password file), and start
+   them. Check that they serve.
 7. When you no longer want to roll back: take and verify a new backup as in
    step 4, then
    `knotrel-server cluster upgrade-layout finalize --backup-digest <digest> --yes`.
