@@ -870,6 +870,8 @@ pub(crate) struct GraphState {
     // Handed from `declare_barrier` to the worker, which observes it after
     // releasing the lock.
     completed_catchup: Option<CompletedCatchup>,
+    /// The empty overlay tables of the last planned group, for the next one.
+    pub(crate) spare_overlay: crate::plan::SpareOverlay,
     /// The snapshot the current generation was restored from at startup;
     /// `None` after an import.
     restored: Option<crate::snapshot::RestoredSnapshot>,
@@ -1065,6 +1067,7 @@ impl GraphState {
             sync: GraphSync::new(dedup_capacity),
             catchup: None,
             completed_catchup: None,
+            spare_overlay: crate::plan::SpareOverlay::default(),
             restored: None,
             id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
             durable: None,
@@ -1079,6 +1082,7 @@ impl GraphState {
             sync: opened.sync,
             catchup: None,
             completed_catchup: None,
+            spare_overlay: crate::plan::SpareOverlay::default(),
             restored: None,
             id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
             durable: Some(opened.log),
@@ -1146,6 +1150,7 @@ impl GraphState {
         operations: Vec<Operation>,
         encoded: Vec<u8>,
         stamp: Option<knotrel_storage::wal::IdempotencyStamp>,
+        answers: Vec<Outcome>,
         telemetry: Option<&ServiceTelemetry>,
         instance_id: &str,
     ) -> DurableAnswer {
@@ -1167,7 +1172,7 @@ impl GraphState {
             }
         }
         let before = log.position();
-        let outcomes = self.apply_counted(operations, telemetry);
+        let outcomes = self.apply_counted(operations, answers, telemetry);
         let changes = crate::durable::changes(&outcomes);
         let log = self.durable.as_mut().expect("a durable graph has a log");
         if changes > 0 {
@@ -1184,24 +1189,51 @@ impl GraphState {
         self.applied(outcomes, instance_id)
     }
 
-    /// Applies `operations` in order, counting each one.
+    /// Applies `operations` in order, counting each one, and returns their
+    /// outcomes in `answers`. The request's own thread allocates that buffer:
+    /// one writer runs the batches of a whole group, and a thread keeps the
+    /// free pages of the largest group it ran.
     pub(crate) fn apply_counted(
         &mut self,
         operations: Vec<Operation>,
+        mut answers: Vec<Outcome>,
         telemetry: Option<&ServiceTelemetry>,
     ) -> Vec<Outcome> {
-        operations
-            .into_iter()
-            .map(|operation| match telemetry {
-                None => self.apply(operation),
-                Some(telemetry) => {
+        answers.clear();
+        answers.extend(operations.into_iter().map(|operation| match telemetry {
+            None => self.apply(operation),
+            Some(telemetry) => {
+                let op = GraphOp::of(&operation);
+                let outcome = self.apply(operation);
+                telemetry.count_operation(op, &outcome);
+                outcome
+            }
+        }));
+        answers
+    }
+
+    /// Applies `operations`, replacing each planned outcome in `answers` by
+    /// the real one; `false` as soon as one differs from its plan.
+    pub(crate) fn apply_expecting(
+        &mut self,
+        operations: Vec<Operation>,
+        answers: &mut [Outcome],
+        telemetry: Option<&ServiceTelemetry>,
+    ) -> bool {
+        operations.len() == answers.len()
+            && operations
+                .into_iter()
+                .zip(answers)
+                .all(|(operation, planned)| {
                     let op = GraphOp::of(&operation);
                     let outcome = self.apply(operation);
-                    telemetry.count_operation(op, &outcome);
-                    outcome
-                }
-            })
-            .collect()
+                    if let Some(telemetry) = telemetry {
+                        telemetry.count_operation(op, &outcome);
+                    }
+                    let agreed = crate::durable::same_outcome(planned, &outcome);
+                    *planned = outcome;
+                    agreed
+                })
     }
 
     /// The answer of a retry: the outcomes stored with its key.

@@ -88,6 +88,13 @@ pub struct PlanOverlay {
 }
 
 impl PlanOverlay {
+    /// Forgets every change and keeps the tables.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.edges.clear();
+        (self.added, self.removed) = (0, 0);
+    }
+
     /// Heap bytes of the overlay's tables, estimated from their capacity.
     #[must_use]
     pub fn allocated_bytes(&self) -> usize {

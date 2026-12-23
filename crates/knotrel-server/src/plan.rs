@@ -4,20 +4,28 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use knotrel_core::{BatchOp, PlanBase, PlanOverlay};
 use knotrel_runtime::{DurabilityError, GroupPlan, Growth, LogAppender, PlannedBatch};
 use knotrel_storage::wal::{CommitPosition, IdempotencyLookup, IdempotencyStamp, LogRecord};
 
 use crate::api::{Operation, Outcome};
-use crate::durable::{changes, decode_outcomes, encode_outcomes, outcomes_bound, same_outcome};
+use crate::durable::{changes, decode_outcomes, encode_outcomes, outcomes_bound};
 use crate::graph::Topology;
 use crate::service::{DurableAnswer, GraphState, Service};
+
+/// Where a graph keeps its overlay tables between groups, so that every
+/// thread that runs a group does not grow, free and keep its own.
+pub(crate) type SpareOverlay = Arc<Mutex<PlanOverlay>>;
+
+/// Larger overlay tables are freed after their group.
+const SPARE_BYTES: usize = 4 << 20;
 
 /// The planned group of a durable graph.
 pub(crate) struct DurablePlan {
     overlay: PlanOverlay,
+    spare: SpareOverlay,
     appender: LogAppender,
     /// The position after the last planned record.
     position: CommitPosition,
@@ -30,6 +38,16 @@ pub(crate) struct DurablePlan {
     grown_keys: usize,
 }
 
+impl Drop for DurablePlan {
+    fn drop(&mut self) {
+        if self.overlay.allocated_bytes() <= SPARE_BYTES {
+            self.overlay.clear();
+            *self.spare.lock().unwrap_or_else(PoisonError::into_inner) =
+                std::mem::take(&mut self.overlay);
+        }
+    }
+}
+
 impl DurablePlan {
     /// `None` for a graph whose groups always commit under the lock: not
     /// durable, failed, or on an engine the planner does not know.
@@ -40,7 +58,13 @@ impl DurablePlan {
             Topology::Lifecycle(graph) => graph.plannable(),
         };
         plannable.then(|| Self {
-            overlay: PlanOverlay::default(),
+            overlay: std::mem::take(
+                &mut *state
+                    .spare_overlay
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner),
+            ),
+            spare: Arc::clone(&state.spare_overlay),
             appender: log.appender(),
             position: log.position(),
             records: Vec::new(),
@@ -105,9 +129,9 @@ impl GroupPlan<GraphState> for DurablePlan {
 
 /// What the planner decided for one batch.
 enum Decision {
-    /// Apply it, expecting these outcomes; the index of its record, if it
-    /// changes the graph.
-    Apply(Vec<Outcome>, Option<usize>),
+    /// Apply it, expecting the outcomes in `answers`; the index of its
+    /// record, if it changes the graph.
+    Apply(Option<usize>),
     /// A retry of a committed or planned request.
     Replay(Vec<Outcome>),
     /// The key belongs to another request.
@@ -123,6 +147,8 @@ pub(crate) struct DurableWrite {
     /// Whether the graph publishes the default graph's gauges.
     pub(crate) gauges: bool,
     pub(crate) instance_id: Arc<str>,
+    /// The outcomes, allocated by the request's own thread.
+    answers: Vec<Outcome>,
     decision: Option<Decision>,
 }
 
@@ -136,6 +162,7 @@ impl DurableWrite {
         instance_id: Arc<str>,
     ) -> Self {
         Self {
+            answers: Vec::with_capacity(operations.len()),
             operations,
             encoded,
             stamp,
@@ -181,6 +208,7 @@ impl PlannedBatch<GraphState> for DurableWrite {
             self.operations,
             self.encoded,
             self.stamp,
+            self.answers,
             telemetry,
             &self.instance_id,
         );
@@ -221,19 +249,16 @@ impl PlannedBatch<GraphState> for DurableWrite {
             return;
         }
         let overlay = &mut plan.overlay;
-        let outcomes: Vec<Outcome> = match state.graph.topology() {
+        let operations = self.operations.iter();
+        match state.graph.topology() {
             Topology::Plain(graph) => self
-                .operations
-                .iter()
-                .map(|operation| predict(overlay, graph, operation))
-                .collect(),
+                .answers
+                .extend(operations.map(|operation| predict(overlay, graph, operation))),
             Topology::Lifecycle(graph) => self
-                .operations
-                .iter()
-                .map(|operation| predict(overlay, graph, operation))
-                .collect(),
-        };
-        let changed = changes(&outcomes);
+                .answers
+                .extend(operations.map(|operation| predict(overlay, graph, operation))),
+        }
+        let changed = changes(&self.answers);
         let record = (changed > 0).then(|| {
             let index = plan.records.len();
             let before = plan.position;
@@ -246,11 +271,11 @@ impl PlannedBatch<GraphState> for DurableWrite {
                 after: plan.position,
                 operations: std::mem::take(&mut self.encoded),
                 idempotency: self.stamp.take(),
-                outcomes: encode_outcomes(&outcomes),
+                outcomes: encode_outcomes(&self.answers),
             });
             index
         });
-        self.decision = Some(Decision::Apply(outcomes, record));
+        self.decision = Some(Decision::Apply(record));
     }
 
     fn apply(self, state: &mut GraphState, plan: &mut dyn Any) -> Option<DurableAnswer> {
@@ -259,14 +284,9 @@ impl PlannedBatch<GraphState> for DurableWrite {
         let answer = match self.decision.expect("a planned batch has its decision") {
             Decision::KeyReused => DurableAnswer::KeyReused,
             Decision::Replay(outcomes) => state.replayed(outcomes, &self.instance_id),
-            Decision::Apply(planned, record) => {
-                let outcomes = state.apply_counted(self.operations, telemetry);
-                let agreed = outcomes.len() == planned.len()
-                    && outcomes
-                        .iter()
-                        .zip(&planned)
-                        .all(|(outcome, planned)| same_outcome(planned, outcome));
-                if !agreed {
+            Decision::Apply(record) => {
+                let mut outcomes = self.answers;
+                if !state.apply_expecting(self.operations, &mut outcomes, telemetry) {
                     return None;
                 }
                 let log = state.durable.as_mut()?;
