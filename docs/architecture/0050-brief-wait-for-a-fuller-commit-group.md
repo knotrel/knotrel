@@ -1,10 +1,10 @@
 # ADR 0050: a brief wait for a fuller commit group
 
-Status: Proposed on 2026-12-23 for
-[#446](https://github.com/knotrel/knotrel/issues/446). The maintainer asked
-for a draft of this change on 2026-12-23 and has not approved it.
+Status: Accepted on 2026-12-23 for
+[#446](https://github.com/knotrel/knotrel/issues/446), milestone 1.8.0. The
+maintainer approved it that day, knowing that only one Mac was measured.
 
-If accepted, it adds one point to decision 4 of
+It adds one point to decision 4 of
 [ADR 0019](0019-durable-writes.md), under which the worker holding the lock
 may also apply the write jobs **already queued** on the graph. That text does
 not say that a group may be delayed to gather more of them. Everything else in
@@ -20,7 +20,7 @@ syncs/s on the reference Mac, which caps four such writers at about 660
 updates/s. Offered 720 updates/s, the server falls behind, and queries wait
 for about two syncs.
 
-## Decision (proposed)
+## Decision
 
 1. **One writer at a time has the graph's turn.** It gathers the group, then
    takes the exclusive lock and runs every write queued by then. A writer
