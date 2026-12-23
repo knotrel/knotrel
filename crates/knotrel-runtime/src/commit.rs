@@ -614,10 +614,15 @@ fn run_group<S: GroupCommit + 'static>(
         std::mem::take(&mut queue.items)
     };
     sample.waited = started.elapsed();
-    let writes = batch.len();
+    let mut writes = batch.len();
+    // Cleared when the state turns out not to plan.
+    let mut plan = plan;
     while let Some(first) = batch.front() {
-        if plan && first.plannable() && commit_planned(cell, &mut batch, &mut sample) {
-            continue;
+        if plan && first.plannable() {
+            if commit_planned(cell, &mut batch, &mut sample) {
+                continue;
+            }
+            plan = false;
         }
         // Today's way, for the batches up to the next one that can be
         // planned; all of them if the state cannot plan.
@@ -626,9 +631,22 @@ fn run_group<S: GroupCommit + 'static>(
             .skip(1)
             .position(|queued| plan && queued.plannable())
             .map_or(batch.len(), |next| next + 1);
-        let locked = batch.drain(..end).collect();
+        let mut locked: Vec<Queued<S>> = batch.drain(..end).collect();
         let guard = cell.slot.write();
         let held = Instant::now();
+        // As on the path without a token, the group is every write queued
+        // when the lock is obtained: readers may have held it for long.
+        if batch.is_empty() {
+            let mut queue = cell.group.lock();
+            while queue
+                .items
+                .front()
+                .is_some_and(|queued| !(plan && queued.plannable()))
+            {
+                locked.extend(queue.items.pop_front());
+                writes += 1;
+            }
+        }
         commit_locked(cell, guard, locked, &mut sample);
         sample.exclusive += held.elapsed();
     }

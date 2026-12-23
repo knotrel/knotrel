@@ -521,6 +521,57 @@ async fn a_crash_between_the_sync_and_the_apply_keeps_the_group() {
     }
 }
 
+/// Writes that queue while the group's writer waits for the exclusive lock
+/// behind a reader belong to that group, as on the path without a token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_queued_behind_a_reader_commit_in_one_group() {
+    for engine in PLANNED {
+        for (switches, planned) in [
+            ((false, 0), false),
+            ((false, 300), false),
+            ((false, 300), true),
+            ((true, 0), false),
+            ((true, 300), false),
+        ] {
+            let dir = GraphDir::new("plan-behind-reader");
+            let gate = Gate::new();
+            let limits = GraphLimits::default();
+            let service = gated(&dir, Arc::clone(&gate) as _, engine, limits, switches);
+            // On its own thread: the guard must not cross an await.
+            let (held_tx, held_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let reader = std::thread::spawn({
+                let graph = service.graph.clone();
+                move || {
+                    graph
+                        .read_now(|_| {
+                            held_tx.send(()).unwrap();
+                            release_rx.recv().unwrap();
+                        })
+                        .unwrap();
+                }
+            });
+            held_rx.recv().unwrap();
+            let writes: Vec<_> = (0..6)
+                .map(|i| {
+                    let mut operations = vec![link(2 * i, 2 * i + 1)];
+                    if !planned {
+                        operations.push(connected(2 * i, 2 * i + 1));
+                    }
+                    send(&service, (operations, None))
+                })
+                .collect();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            release_tx.send(()).unwrap();
+            reader.join().unwrap();
+            for write in writes {
+                write.await.unwrap().unwrap();
+            }
+            assert_eq!(gate.syncs(), 1, "{engine:?} {switches:?} {planned}");
+        }
+    }
+}
+
 /// A checkpoint and a direct write that arrive during a sync: the checkpoint
 /// covers the durable state only, the write waits for the group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
