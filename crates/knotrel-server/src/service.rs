@@ -857,7 +857,7 @@ pub(crate) struct ServiceInner {
 /// clears the mark only on normal completion, while still holding the lock.
 /// Queued jobs therefore cannot observe state left by a panicked worker.
 pub(crate) struct GraphState {
-    graph: ServiceGraph,
+    pub(crate) graph: ServiceGraph,
     /// Revision, generation, source cursor, feeder session and lease,
     /// synchronization status and deduplication window: the runtime's
     /// concrete synchronization state of this graph (WP-R PR 3 of #156).
@@ -878,7 +878,7 @@ pub(crate) struct GraphState {
     id: std::borrow::Cow<'static, str>,
     /// The commit path of a durable (`knotrel/wal`) graph (ADR 0019); `None`
     /// for every other graph. Its position is `sync`'s version.
-    durable: Option<knotrel_runtime::DurableLog>,
+    pub(crate) durable: Option<knotrel_runtime::DurableLog>,
 }
 
 /// Group commit of a durable graph's writes (ADR 0019 decision 4): one sync
@@ -891,6 +891,10 @@ impl knotrel_runtime::GroupCommit for GraphState {
         self.durable
             .as_mut()
             .map_or(Ok(()), |log| log.sync().map(drop))
+    }
+
+    fn plan_group(&self) -> Option<Box<dyn knotrel_runtime::GroupPlan<Self>>> {
+        crate::plan::DurablePlan::new(self).map(|plan| Box::new(plan) as _)
     }
 }
 
@@ -932,7 +936,7 @@ impl GraphState {
     /// The upfront bound of a durable batch: the engine's bound for `ops`,
     /// plus, with an idempotency key, the window entry the record adds:
     /// key, digest and the bound of `operations` outcomes (#295).
-    fn durable_growth(
+    pub(crate) fn durable_growth(
         &self,
         ops: &[knotrel_core::BatchOp],
         stamp: Option<(u64, u64)>,
@@ -1137,7 +1141,7 @@ impl GraphState {
     /// changed the graph its record, carrying the stamp, is staged. A batch
     /// that changes nothing writes no record and stores no key. A staging
     /// error fails the log, so the group's commit fails too.
-    fn apply_durable(
+    pub(crate) fn apply_durable(
         &mut self,
         operations: Vec<Operation>,
         encoded: Vec<u8>,
@@ -1153,34 +1157,17 @@ impl GraphState {
                     // The record's outcomes were checked when it was read
                     // or encoded by this build; an undecodable one is a
                     // conflict rather than a fabricated answer.
-                    return crate::durable::decode_outcomes(&entry.outcomes).map_or(
-                        DurableAnswer::KeyReused,
-                        |outcomes| {
-                            DurableAnswer::Replayed(ExecutionResult {
-                                outcomes,
-                                metadata: self
-                                    .response_metadata(ServerMode::Standalone, instance_id),
-                            })
-                        },
-                    );
+                    return crate::durable::decode_outcomes(&entry.outcomes)
+                        .map_or(DurableAnswer::KeyReused, |outcomes| {
+                            self.replayed(outcomes, instance_id)
+                        });
                 }
                 IdempotencyLookup::Conflict(_) => return DurableAnswer::KeyReused,
                 IdempotencyLookup::Absent => {}
             }
         }
         let before = log.position();
-        let outcomes: Vec<Outcome> = operations
-            .into_iter()
-            .map(|operation| match telemetry {
-                None => self.apply(operation),
-                Some(telemetry) => {
-                    let op = GraphOp::of(&operation);
-                    let outcome = self.apply(operation);
-                    telemetry.count_operation(op, &outcome);
-                    outcome
-                }
-            })
-            .collect();
+        let outcomes = self.apply_counted(operations, telemetry);
         let changes = crate::durable::changes(&outcomes);
         let log = self.durable.as_mut().expect("a durable graph has a log");
         if changes > 0 {
@@ -1194,7 +1181,43 @@ impl GraphState {
             // An error fails the log; the group's commit reports it.
             let _ = log.stage(record);
         }
-        let checkpoint_due = log.checkpoint_due();
+        self.applied(outcomes, instance_id)
+    }
+
+    /// Applies `operations` in order, counting each one.
+    pub(crate) fn apply_counted(
+        &mut self,
+        operations: Vec<Operation>,
+        telemetry: Option<&ServiceTelemetry>,
+    ) -> Vec<Outcome> {
+        operations
+            .into_iter()
+            .map(|operation| match telemetry {
+                None => self.apply(operation),
+                Some(telemetry) => {
+                    let op = GraphOp::of(&operation);
+                    let outcome = self.apply(operation);
+                    telemetry.count_operation(op, &outcome);
+                    outcome
+                }
+            })
+            .collect()
+    }
+
+    /// The answer of a retry: the outcomes stored with its key.
+    pub(crate) fn replayed(&self, outcomes: Vec<Outcome>, instance_id: &str) -> DurableAnswer {
+        DurableAnswer::Replayed(ExecutionResult {
+            outcomes,
+            metadata: self.response_metadata(ServerMode::Standalone, instance_id),
+        })
+    }
+
+    /// The answer of a batch that has just been applied and logged.
+    pub(crate) fn applied(&self, outcomes: Vec<Outcome>, instance_id: &str) -> DurableAnswer {
+        let checkpoint_due = self
+            .durable
+            .as_ref()
+            .is_some_and(knotrel_runtime::DurableLog::checkpoint_due);
         DurableAnswer::Applied {
             result: ExecutionResult {
                 outcomes,
@@ -2599,7 +2622,7 @@ fn import_refusal(error: AdmitError, is_default: bool) -> FeederError {
 }
 
 /// Publishes the live graph's counts while the caller holds its lock.
-fn publish_graph_counts(telemetry: Option<&ServiceTelemetry>, state: &GraphState) {
+pub(crate) fn publish_graph_counts(telemetry: Option<&ServiceTelemetry>, state: &GraphState) {
     if let Some(telemetry) = telemetry {
         telemetry.publish_graph_counts(&state.graph);
     }
@@ -3714,6 +3737,11 @@ impl Service {
             .map_err(|retry_after| ServiceError::Cluster(ClusterRefusal::Moving { retry_after }))
     }
 
+    /// The telemetry a durable write counts in: the default graph's only.
+    pub(crate) fn durable_telemetry(&self, gauges: bool) -> Option<&ServiceTelemetry> {
+        self.telemetry.as_deref().filter(|_| gauges)
+    }
+
     /// The durable write path of a request containing a mutation (ADR 0019).
     ///
     /// The batch runs under the exclusive lock inside a group commit
@@ -3740,16 +3768,11 @@ impl Service {
             _ => RequestKind::Batch,
         };
         let encoded = encode_operations(request, &operations);
-        let ops = batch_ops(&operations);
         let stamp = key.map(|key| knotrel_storage::wal::IdempotencyStamp {
             request_digest: request_digest(&encoded),
             key,
         });
         let ticket = self.admit_write(target)?;
-        let stamp_bytes = stamp
-            .as_ref()
-            .map(|stamp| (stamp.key.len() as u64, stamp.request_digest.len() as u64));
-        let operation_count = operations.len();
         let (admitted, job_guard) = self.admit_on(target, Lane::Shared)?;
         let job = admitted.start().await;
         let worker_target = target.clone();
@@ -3778,17 +3801,15 @@ impl Service {
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let worker = service.clone();
             let gauges = worker_target.is_default();
-            let answer = job.write_group_fenced(
-                &timer,
-                move |state| state.durable_growth(&ops, stamp_bytes, operation_count),
-                move |state| {
-                    let telemetry = worker.telemetry.as_deref().filter(|_| gauges);
-                    let answer =
-                        state.apply_durable(operations, encoded, stamp, telemetry, &instance_id);
-                    publish_graph_counts(telemetry, state);
-                    answer
-                },
+            let write = crate::plan::DurableWrite::new(
+                operations,
+                encoded,
+                stamp,
+                worker,
+                gauges,
+                instance_id,
             );
+            let answer = job.write_planned_fenced(&timer, write);
             lifecycle.check_worker_post_lock_hook();
             panic_guard.success = true;
             match answer {

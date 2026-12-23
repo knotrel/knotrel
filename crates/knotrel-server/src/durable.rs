@@ -390,7 +390,7 @@ pub(crate) fn decode_outcomes(bytes: &[u8]) -> Result<Vec<Outcome>, String> {
 
 /// Whether two outcomes agree for replay: same kind, flags and error code.
 /// Error messages and expected sequences are informative and not compared.
-fn same_outcome(logged: &Outcome, replayed: &Outcome) -> bool {
+pub(crate) fn same_outcome(logged: &Outcome, replayed: &Outcome) -> bool {
     match (logged, replayed) {
         (Outcome::Error { code: a, .. }, Outcome::Error { code: b, .. }) => a == b,
         (Outcome::Changed { changed: a }, Outcome::Changed { changed: b }) => a == b,

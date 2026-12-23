@@ -913,6 +913,11 @@ impl LifecycleGraph {
         self.limits
     }
 
+    /// The limits the catalog enforces, the engine's included.
+    pub(crate) fn catalog_limits(&self) -> GraphLimits {
+        self.checks
+    }
+
     /// Returns the engine that answers connectivity.
     #[must_use]
     pub fn engine(&self) -> EngineConfig {

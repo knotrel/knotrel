@@ -113,6 +113,7 @@ mod record;
 mod registry;
 mod residency;
 mod snapshot;
+mod switches;
 mod sync;
 mod tenant;
 
@@ -125,7 +126,11 @@ pub use catalog::{
     Persistence, StartupReport,
 };
 pub use commit::{GroupCommit, GroupWriteError};
+#[doc(hidden)]
+pub use commit::{GroupPlan, PlannedBatch};
 pub use deletion::{Deletion, DrainOutcome};
+#[doc(hidden)]
+pub use durable::LogAppender;
 pub use durable::{
     CheckpointError, CheckpointReport, CheckpointTicket, DurabilityError, DurableLog,
     DurableOptions, DurableStores, Recovered, RecoveryError, RecoveryReport, recover,

@@ -302,7 +302,16 @@ pub(crate) struct GraphCell<S> {
     pub(crate) residency_core: Option<Arc<ResidencyCore<S>>>,
     /// Writes waiting for a group commit ([`Job::write_group`]), in
     /// admission order; drained by whichever of them takes the lock first.
-    pub(crate) group: parking_lot::Mutex<std::collections::VecDeque<crate::commit::Queued<S>>>,
+    pub(crate) group: parking_lot::Mutex<crate::commit::GroupQueue<S>>,
+    /// Wakes the writer waiting for a fuller group.
+    pub(crate) filled: parking_lot::Condvar,
+    /// The commit token (research prototype of ADR 0049): `true` while a
+    /// writer holds it. Order: token, then graph lock.
+    pub(crate) turn: parking_lot::Mutex<bool>,
+    /// Wakes the writers waiting for the token or for their answer.
+    pub(crate) turn_free: parking_lot::Condvar,
+    /// The two research switches.
+    pub(crate) switches: crate::switches::Switches,
     /// Ownership fencing (`fence.rs`); `None` for the default graph and in
     /// a runtime without fencing.
     fencing: Option<Fencing>,
@@ -386,7 +395,11 @@ impl<S> GraphCell<S> {
             flight: parking_lot::Mutex::new(None),
             load_failure: parking_lot::Mutex::new(None),
             residency_core,
-            group: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            group: parking_lot::Mutex::new(crate::commit::GroupQueue::default()),
+            filled: parking_lot::Condvar::new(),
+            turn: parking_lot::Mutex::new(false),
+            turn_free: parking_lot::Condvar::new(),
+            switches: crate::switches::Switches::from_env(),
             fencing,
             quarantined: AtomicBool::new(false),
         }
@@ -604,6 +617,12 @@ impl<S> GraphCell<S> {
         // Declared first so it runs last: after the guard is released.
         let _released = ReleaseNotice(observer);
         observer.before_lock();
+        // Between a planned group's plan and its apply no other write may
+        // change the state it was planned on.
+        let _turn = self
+            .switches
+            .plan()
+            .then(|| crate::commit::Turn::take(self, || false));
         let mut guard = self.slot.write();
         observer.lock_acquired();
         if guard.failed || self.failed.load(Ordering::Acquire) {
@@ -1018,6 +1037,15 @@ impl<S> GraphHandle<S> {
             GraphUnavailable,
             |never| match never {},
         )
+    }
+}
+
+impl<S> GraphHandle<S> {
+    /// Sets the two research switches of ADR 0049 on this graph, instead of
+    /// the process's environment. Call it before the graph is written.
+    #[doc(hidden)]
+    pub fn set_commit_switches(&self, plan: bool, wait: std::time::Duration) {
+        self.cell().switches.set(plan, wait);
     }
 }
 

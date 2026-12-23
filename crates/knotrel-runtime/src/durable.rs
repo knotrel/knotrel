@@ -97,6 +97,16 @@ impl DurabilityError {
     pub fn cause(&self) -> &WalError {
         &self.cause
     }
+
+    /// The graph could not apply a planned group whose records are durable
+    /// (research prototype of ADR 0049); it must be recovered from disk.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn diverged() -> Self {
+        Self {
+            cause: WalError::InvalidRecord("a planned batch was not applied as planned".into()),
+        }
+    }
 }
 
 impl fmt::Display for DurabilityError {
@@ -301,6 +311,40 @@ impl DurableLog {
         }
     }
 
+    /// A handle that appends and syncs records planned but not yet applied,
+    /// with no graph lock (research prototype of ADR 0049). The caller holds
+    /// the graph's commit token, so nothing else writes to the log.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn appender(&self) -> LogAppender {
+        LogAppender {
+            shared: Arc::clone(&self.shared),
+            position: self.position,
+        }
+    }
+
+    /// Records that `record`, already durable through a [`LogAppender`], has
+    /// just been applied: moves the position and adds its key to the window.
+    ///
+    /// # Errors
+    ///
+    /// A [`DurabilityError`] if the record does not continue the applied
+    /// position or its key is already in the window; the log is then failed.
+    #[doc(hidden)]
+    pub fn adopt(&mut self, record: &LogRecord) -> Result<(), DurabilityError> {
+        self.check()?;
+        if record.before != self.position {
+            return Err(self.fail(WalError::PositionMismatch {
+                expected: self.position,
+                found: record.before,
+            }));
+        }
+        self.position = record.after;
+        self.window
+            .observe(record)
+            .map_err(|error| self.fail(error))
+    }
+
     /// Log bytes written after the newest published checkpoint: the sizes of
     /// the segments holding a record after it (so it can exceed the records'
     /// own size by up to one segment).
@@ -365,6 +409,56 @@ impl DurableLog {
         let error = DurabilityError { cause };
         self.failure = Some(error.clone());
         error
+    }
+}
+
+/// Appends and syncs planned records outside the graph lock; see
+/// [`DurableLog::appender`].
+#[doc(hidden)]
+pub struct LogAppender {
+    shared: Arc<Shared>,
+    position: CommitPosition,
+}
+
+impl fmt::Debug for LogAppender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogAppender")
+            .field("graph_id", &self.shared.graph_id)
+            .field("position", &self.position)
+            .finish()
+    }
+}
+
+impl LogAppender {
+    /// Appends `records` in order, then syncs once. Does nothing without
+    /// records.
+    ///
+    /// # Errors
+    ///
+    /// A [`DurabilityError`] for any refusal or failure of the log: whether
+    /// the records are durable is unknown, and the graph must be failed.
+    pub fn persist(&mut self, records: &[LogRecord]) -> Result<(), DurabilityError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let failed = |cause| DurabilityError { cause };
+        for record in records {
+            if record.before != self.position {
+                return Err(failed(WalError::PositionMismatch {
+                    expected: self.position,
+                    found: record.before,
+                }));
+            }
+            self.shared.log.append(record).map_err(failed)?;
+            self.position = record.after;
+        }
+        match self.shared.log.sync().map_err(failed)? {
+            durable if durable == self.position => Ok(()),
+            durable => Err(failed(WalError::PositionMismatch {
+                expected: self.position,
+                found: durable,
+            })),
+        }
     }
 }
 

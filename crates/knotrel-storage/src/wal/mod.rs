@@ -677,7 +677,21 @@ impl IdempotencyWindow {
     /// at its peak. The entry it may evict is not subtracted. O(1).
     #[must_use]
     pub fn insert_bound(&self, key_bytes: u64, digest_bytes: u64, outcome_bytes: u64) -> u64 {
-        let len = self.by_position.len();
+        self.insert_bound_after(0, key_bytes, digest_bytes, outcome_bytes)
+    }
+
+    /// [`Self::insert_bound`] once `pending` other entries were inserted
+    /// (research prototype of ADR 0049).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn insert_bound_after(
+        &self,
+        pending: usize,
+        key_bytes: u64,
+        digest_bytes: u64,
+        outcome_bytes: u64,
+    ) -> u64 {
+        let len = self.by_position.len() + pending;
         let nodes = btree_bytes(len + 1).saturating_sub(btree_bytes(len));
         let items = len + 1;
         let table = if items <= self.by_key.capacity() {
