@@ -860,6 +860,54 @@ pub(crate) fn open_stores(
     })
 }
 
+/// PROTOTYPE (knotrel#455): opens the published files of a bulk import and
+/// serves `graph`, the engine they were written from, instead of building it
+/// again. The checkpoint is still read back and verified.
+pub(crate) fn open_imported(
+    graph_id: &str,
+    wal: &Path,
+    snapshots: &Path,
+    graph: ServiceGraph,
+    config: &ServerConfig,
+) -> Result<OpenedGraph, String> {
+    let options = options(config);
+    let (log, _) = LocalLogStore::open(wal, graph_id, log_options(options))
+        .map_err(|error| error.to_string())?;
+    let mut graph = Some(graph);
+    let recovered = knotrel_runtime::recover(
+        DurableStores {
+            graph_id: graph_id.to_owned(),
+            log: Arc::new(log),
+            checkpoints: Arc::new(checkpoint_store(snapshots)?),
+            options,
+        },
+        |image, position| {
+            let image = image.ok_or("no checkpoint")?;
+            let graph = graph.take().ok_or("already used")?;
+            if image.nodes().len() != graph.node_count()
+                || image.edges().len() != graph.edge_count()
+            {
+                return Err("the checkpoint is not the imported graph".into());
+            }
+            let mut sync = GraphSync::new(config.dedup_window_size());
+            sync.restore_version(StateVersion::from(position.get()));
+            Ok((graph, sync))
+        },
+        |_, _| Err("an imported graph has an empty log".into()),
+    )
+    .map_err(|error| error.to_string())?;
+    let Recovered {
+        state, log, report, ..
+    } = recovered;
+    let (graph, sync) = state;
+    Ok(OpenedGraph {
+        graph,
+        sync,
+        log,
+        report,
+    })
+}
+
 /// Removes the segments retention allows once `log` is recovered from the
 /// checkpoint at `restored` (`None`: replayed from the graph's creation, so
 /// nothing is removed), given the checkpoint store's `retained` floor; returns

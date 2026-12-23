@@ -120,6 +120,7 @@ mod abuse;
 mod api;
 pub mod auth;
 mod backup;
+mod bulk;
 mod cluster;
 mod configuration;
 mod durable;
@@ -476,6 +477,10 @@ fn build_router_from_service(
         .route(
             api::GraphRoute::Replace.as_str(),
             post(backup::replace).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            "/v1/graphs/{graph_id}/import",
+            post(bulk::import).layer(DefaultBodyLimit::disable()),
         )
         .route(api::Route::Backups.as_str(), get(backup::list))
         .route(api::Route::Backup.as_str(), get(backup::get))

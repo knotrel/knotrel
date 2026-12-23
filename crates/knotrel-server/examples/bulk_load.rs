@@ -68,6 +68,14 @@ struct Options {
     work_dir: PathBuf,
     env: Vec<(String, String)>,
     graceful: bool,
+    bulk: bool,
+    kills: usize,
+}
+
+/// The routes of the loaded graph: the default graph, or a created one.
+struct Routes {
+    batch: String,
+    stats: String,
 }
 
 fn options() -> Result<Options, Error> {
@@ -84,6 +92,8 @@ fn options() -> Result<Options, Error> {
         work_dir: std::env::temp_dir(),
         env: Vec::new(),
         graceful: false,
+        bulk: false,
+        kills: 0,
     };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -111,6 +121,8 @@ fn options() -> Result<Options, Error> {
                 options.env.push((name.into(), value.into()));
             }
             "--graceful" => options.graceful = true,
+            "--bulk" => options.bulk = true,
+            "--kills" => options.kills = value()?.parse()?,
             other => return Err(format!("unknown argument {other}").into()),
         }
     }
@@ -150,12 +162,13 @@ fn generate(nodes: u64, edges: usize, seed: u64) -> Dataset {
     for (a, b) in &list {
         let _ = writeln!(text, "e,{a},{b}");
     }
-    let sha256 = knotrel_storage::sha256(text.as_bytes())
-        .iter()
-        .fold(String::new(), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        });
+    let sha256 =
+        knotrel_storage::sha256(text.as_bytes())
+            .iter()
+            .fold(String::new(), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
     let mut parent: Vec<u64> = (0..nodes).collect();
     fn root(parent: &mut [u64], mut node: u64) -> u64 {
         while parent[node as usize] != node {
@@ -347,18 +360,17 @@ impl Server {
         let text = String::from_utf8(output.stdout).ok()?;
         let mut fields = text.split_whitespace();
         let rss = fields.next()?.parse().ok()?;
-        let cpu = fields
-            .next()?
-            .split(':')
-            .try_fold(0.0, |total, part| Some(total * 60.0 + part.parse::<f64>().ok()?))?;
+        let cpu = fields.next()?.split(':').try_fold(0.0, |total, part| {
+            Some(total * 60.0 + part.parse::<f64>().ok()?)
+        })?;
         Some((rss, cpu))
     }
 }
 
 /// Checks the counts and the seeded queries.
-fn verify(address: SocketAddr, dataset: &Dataset) -> Result<(), Error> {
+fn verify(address: SocketAddr, routes: &Routes, dataset: &Dataset) -> Result<(), Error> {
     let mut client = Client::connect(address)?;
-    let (_, stats) = client.send("GET", "/v1/stats", b"")?;
+    let (_, stats) = client.send("GET", &routes.stats, b"")?;
     let stats: serde_json::Value = serde_json::from_slice(&stats)?;
     if stats["node_count"].as_u64() != Some(dataset.nodes)
         || stats["edge_count"].as_u64() != Some(dataset.edges.len() as u64)
@@ -371,7 +383,7 @@ fn verify(address: SocketAddr, dataset: &Dataset) -> Result<(), Error> {
         .map(|(a, b, _)| format!("{{\"op\":\"connected\",\"source\":\"{a}\",\"target\":\"{b}\"}}"))
         .collect();
     let body = format!("{{\"operations\":[{}]}}", operations.join(","));
-    let (_, answer) = client.send("POST", "/v1/batch", body.as_bytes())?;
+    let (_, answer) = client.send("POST", &routes.batch, body.as_bytes())?;
     let answer: serde_json::Value = serde_json::from_slice(&answer)?;
     for (index, (a, b, connected)) in dataset.queries.iter().enumerate() {
         if answer["results"][index]["connected"].as_bool() != Some(*connected) {
@@ -395,14 +407,113 @@ fn disk_bytes(dir: &Path) -> u64 {
     })
 }
 
-fn run(options: &Options, dataset: &Dataset, phases: &[Vec<Vec<u8>>; 2]) -> Result<String, Error> {
+/// The import body of the bulk prototype: one JSON array per line, a node
+/// `["1"]` or an edge `["1","2"]`.
+fn import_body(dataset: &Dataset) -> Vec<u8> {
+    let mut text = String::new();
+    for node in 0..dataset.nodes {
+        let _ = writeln!(text, "[\"{node}\"]");
+    }
+    for (a, b) in &dataset.edges {
+        let _ = writeln!(text, "[\"{a}\",\"{b}\"]");
+    }
+    text.into_bytes()
+}
+
+/// Creates a durable graph and returns its identifier.
+fn create_graph(address: SocketAddr) -> Result<String, Error> {
+    let (status, answer) =
+        Client::connect(address)?.send("POST", "/v1/graphs", b"{\"mode\":\"durable\"}")?;
+    let answer: serde_json::Value = serde_json::from_slice(&answer)?;
+    match answer["graph_id"].as_str() {
+        Some(id) if status == 201 => Ok(id.to_owned()),
+        _ => Err(format!("creation answered {status}: {answer}").into()),
+    }
+}
+
+/// Kills the server at `kills` evenly spaced times of an import, from its
+/// start to a quarter past its uninterrupted duration, restarts it and checks
+/// that the graph is empty or complete, and complete if the import had been
+/// acknowledged. Returns `(empty, complete, acknowledged)`.
+fn kill_sweep(options: &Options, dataset: &Dataset) -> Result<(usize, usize, usize), Error> {
+    let body = import_body(dataset);
+    let data = options
+        .work_dir
+        .join(format!("knotrel-bulk-kill-{}", std::process::id()));
+    let mut whole = Duration::ZERO;
+    let (mut empty, mut complete, mut acknowledged) = (0, 0, 0);
+    for kill in 0..=options.kills {
+        let _ = std::fs::remove_dir_all(&data);
+        let (mut server, _) = Server::start(options, &data)?;
+        let address = server.address;
+        let id = create_graph(address)?;
+        let path = format!("/v1/graphs/{id}/import");
+        let started = Instant::now();
+        let answered = std::thread::scope(|scope| {
+            let request = scope.spawn(|| {
+                Client::connect(address)
+                    .and_then(|mut client| client.send("POST", &path, &body))
+                    .is_ok_and(|(status, _)| status == 201)
+            });
+            if kill > 0 {
+                let at = whole.mul_f64(1.25 * kill as f64 / options.kills as f64);
+                std::thread::sleep(at.saturating_sub(started.elapsed()));
+                let _ = server.child.kill();
+            }
+            request.join().unwrap_or(false)
+        });
+        if kill == 0 {
+            if !answered {
+                return Err("the uninterrupted import failed".into());
+            }
+            whole = started.elapsed();
+            continue;
+        }
+        let _ = server.child.wait();
+        let (server, _) = Server::start(options, &data)?;
+        let routes = Routes {
+            batch: format!("/v1/graphs/{id}/batch"),
+            stats: format!("/v1/graphs/{id}/stats"),
+        };
+        let (_, stats) = Client::connect(server.address)?.send("GET", &routes.stats, b"")?;
+        let stats: serde_json::Value = serde_json::from_slice(&stats)?;
+        acknowledged += usize::from(answered);
+        if stats["node_count"].as_u64() == Some(0) && stats["edge_count"].as_u64() == Some(0) {
+            if answered {
+                return Err("an acknowledged import was lost".into());
+            }
+            empty += 1;
+        } else {
+            verify(server.address, &routes, dataset)?;
+            complete += 1;
+        }
+    }
+    std::fs::remove_dir_all(&data).ok();
+    Ok((empty, complete, acknowledged))
+}
+
+fn run(options: &Options, dataset: &Dataset, phases: &[Vec<Vec<u8>>]) -> Result<String, Error> {
     let data = options
         .work_dir
         .join(format!("knotrel-bulk-load-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&data);
     let (server, _) = Server::start(options, &data)?;
     let pid = server.child.id();
-    let (stop, peak) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
+    let mut routes = Routes {
+        batch: "/v1/batch".into(),
+        stats: "/v1/stats".into(),
+    };
+    let mut import = String::new();
+    if options.bulk {
+        let id = create_graph(server.address)?;
+        routes.batch = format!("/v1/graphs/{id}/batch");
+        routes.stats = format!("/v1/graphs/{id}/stats");
+        import = format!("/v1/graphs/{id}/import");
+    }
+    let (stop, peak) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    );
     let sampler = std::thread::spawn({
         let (stop, peak) = (Arc::clone(&stop), Arc::clone(&peak));
         move || {
@@ -415,15 +526,28 @@ fn run(options: &Options, dataset: &Dataset, phases: &[Vec<Vec<u8>>; 2]) -> Resu
         }
     });
     let started = Instant::now();
-    let loaded = phases
-        .iter()
-        .try_for_each(|bodies| load(server.address, bodies, options.clients));
+    let mut stages = "null".to_owned();
+    let loaded = if options.bulk {
+        Client::connect(server.address)?
+            .send("POST", &import, &phases[0][0])
+            .and_then(|(status, answer)| {
+                stages = String::from_utf8_lossy(&answer).into_owned();
+                match status {
+                    201 => Ok(()),
+                    _ => Err(format!("import answered {status}: {stages}").into()),
+                }
+            })
+    } else {
+        phases
+            .iter()
+            .try_for_each(|bodies| load(server.address, bodies, options.clients))
+    };
     let load_seconds = started.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
     let _ = sampler.join();
     loaded?;
     let cpu = Server::usage(pid).map_or(0.0, |(_, cpu)| cpu);
-    verify(server.address, dataset)?;
+    verify(server.address, &routes, dataset)?;
     let disk = disk_bytes(&data);
     if options.graceful {
         let mut server = server;
@@ -434,7 +558,7 @@ fn run(options: &Options, dataset: &Dataset, phases: &[Vec<Vec<u8>>; 2]) -> Resu
     }
     let restart = if options.durable {
         let (server, ready) = Server::start(options, &data)?;
-        verify(server.address, dataset)?;
+        verify(server.address, &routes, dataset)?;
         format!("{:.3}", ready.as_secs_f64())
     } else {
         "null".into()
@@ -443,8 +567,12 @@ fn run(options: &Options, dataset: &Dataset, phases: &[Vec<Vec<u8>>; 2]) -> Resu
     Ok(format!(
         "{{\"mode\":\"{}\",\"engine\":\"{}\",\"nodes\":{},\"edges\":{},\"seed\":{},\"dataset_sha256\":\"{}\",\
          \"clients\":{},\"ops_per_batch\":{},\"batches\":{},\"load_s\":{load_seconds:.3},\
-         \"server_cpu_s\":{cpu:.2},\"peak_rss_mib\":{},\"disk_mib\":{},\"restart_ready_s\":{restart}}}",
-        if options.durable { "durable" } else { "standalone" },
+         \"server_cpu_s\":{cpu:.2},\"peak_rss_mib\":{},\"disk_mib\":{},\"restart_ready_s\":{restart},\"import\":{stages}}}",
+        if options.durable {
+            "durable"
+        } else {
+            "standalone"
+        },
         options.engine,
         dataset.nodes,
         dataset.edges.len(),
@@ -452,7 +580,7 @@ fn run(options: &Options, dataset: &Dataset, phases: &[Vec<Vec<u8>>; 2]) -> Resu
         dataset.sha256,
         options.clients,
         options.ops,
-        phases[0].len() + phases[1].len(),
+        phases.iter().map(Vec::len).sum::<usize>(),
         peak.load(Ordering::Relaxed) / 1024,
         disk / (1024 * 1024),
     ))
@@ -461,7 +589,20 @@ fn run(options: &Options, dataset: &Dataset, phases: &[Vec<Vec<u8>>; 2]) -> Resu
 fn main() -> Result<(), Error> {
     let options = options()?;
     let dataset = generate(options.nodes, options.edges, options.seed);
-    let phases = batches(&dataset, options.ops);
+    if options.kills > 0 {
+        let (empty, complete, acknowledged) = kill_sweep(&options, &dataset)?;
+        println!(
+            "{{\"dataset_sha256\":\"{}\",\"kills\":{},\"empty\":{empty},\"complete\":{complete},\
+             \"acknowledged\":{acknowledged}}}",
+            dataset.sha256, options.kills
+        );
+        return Ok(());
+    }
+    let phases = if options.bulk {
+        vec![vec![import_body(&dataset)]]
+    } else {
+        Vec::from(batches(&dataset, options.ops))
+    };
     for _ in 0..options.runs {
         println!("{}", run(&options, &dataset, &phases)?);
     }
