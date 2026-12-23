@@ -134,7 +134,7 @@ prototyped, so its figures are measured; those of C to F are not.
 | Option | Extra memory, share of the graph | Extra CPU | Query p50 at the server | Update ceiling, 4 writers |
 | --- | --- | --- | --- | --- |
 | A. Nothing after #457 | 0 | 0 | 5.9 ms (measured) | about 660/s (655 measured) |
-| **B. Plan, sync, then apply** (proposed) | plan at most 1.1 MiB in the load, but peak process memory +13 to +19 % (measured) | about 0.09 µs per operation (measured) | 0.03 ms (measured) | about 660/s (measured) |
+| **B. Plan, sync, then apply** (proposed) | plan at most 1.1 MiB in the load, but peak process memory +13 to +19 % before a fix, below main after it (measured) | about 0.09 µs per operation (measured) | 0.03 ms (measured) | about 660/s (measured) |
 | C. Two copies of the engine | about +100 % | every update applied twice | about 0.04 ms | about 660/s |
 | D. Copy-on-write pages | 1 to 5 %, plus new containers | page copies on each update, one more indirection on each read | about 0.04 to 0.05 ms | about 660/s |
 | E. In-place apply with an undo view | below 0.1 % | one check per visited node on each read | about 0.04 to 0.05 ms | about 660/s |
@@ -157,7 +157,8 @@ wait shrinks with the share of time spent syncing.
   and one of 256 pending jobs about 10 to 25 MB. The load with 16 connections
   measured at most 1.1 MiB for the plan and its records. The peak memory of the
   process nevertheless grew by 30 to 59 MiB with that load, which this estimate
-  missed; see Prototype results. The queued requests and their
+  missed; a later fix removed it. See Prototype results. The queued requests
+  and their
   encoded records, already in memory today, are of the same order. A bound on
   the operations per group keeps this small, and the memory budget must count
   it.
@@ -306,9 +307,23 @@ One of the three rounds with the wait alone left 2.8 % of the requests unsent.
   by up to 8 % between equal runs with both switches off, but every run of B
   was above every run without it. The plan itself held at most 1.1 MiB. With
   one connection instead of 16 (2 rounds) the difference was -1.5 % and
-  +5.3 %, which suggests that it comes with many large batches at once. Making
-  the allocator return freed memory at once (2 rounds) did not remove it:
-  +9.0 % and +20.1 %. The cause is not known.
+  +5.3 %, which suggests that it comes with many large batches at once.
+- **Cause of the memory, found later the same day.** The live bytes at the peak
+  were the same in every variant, about 101 MiB on `compact-bfs` and 371 MiB on
+  `cluster-forest`. The extra was free space kept by the allocator. The thread
+  that ran a group allocated the answers of all its batches (32 to 64 KiB each)
+  and the overlay tables (up to 1 MiB), and up to 16 threads each kept such
+  pages. With one connection a single thread does all the work, so the
+  difference disappears; with both switches the groups and the tables are
+  larger. The extra follows the group size and the number of threads, not the
+  graph. Part of it stayed after 20 s without requests, and the memory budget
+  does not count it.
+- **After a fix on the research branch** (each request brings the buffer of its
+  answer, and a graph reuses one set of tables), 10 rounds against main gave a
+  mean of -3.9 % and -8.9 % for B, and -2.0 % and -11.7 % for both switches, on
+  `cluster-forest` and `compact-bfs`. The upper ends of the 95 % intervals were
+  below zero, so the memory check would now be a go. The load time was not
+  measured again.
 - **The wait and the update ceiling.** Four writers sending as fast as they
   can went from about 690 to 1,090 updates/s with a Rust client, and from about
   660 to 770 with a Python one, probably because its writers often return
@@ -324,16 +339,16 @@ One of the three rounds with the wait alone left 2.8 % of the requests unsent.
 ## Recommendation
 
 **Keep B as the direction, but do not adopt it yet.** The prototype removes
-the wait of the queries and passed every correctness check. It fails the
-memory threshold on both engines, and the load on `compact-bfs` is between the
-two columns. The next step is to find and remove the extra memory on the
-prototype, then to repeat only the load and memory checks. F would avoid the
+the wait of the queries and passed every correctness check. It first failed the
+memory threshold on both engines; after a small fix it is below main. The load
+on `compact-bfs` was between the two columns and has to be measured again with
+that fix. F would avoid the
 planner, but it leaves queries waiting for about half a sync.
 
 **Consider the wait for a fuller group on its own, first.** It is a much
 smaller change that leaves the order of apply, sync and visibility as it is,
-and in this workload it removed the unsent requests by itself. Its memory
-also needs to be checked again.
+and in this workload it removed the unsent requests by itself. It is proposed in
+[#459](https://github.com/knotrel/knotrel/pull/459).
 
 **The prototype.** On a research branch: decision 1 for batches of
 `link`, `cut` and `add_node`, without lifecycle, cluster mode or metrics, on
@@ -369,7 +384,7 @@ better target, before the replication work builds on the current lock.
 
 ## Decision requested
 
-1. Whether to look for the cause of the extra memory of B on the prototype,
-   and to repeat the load and memory checks, before any decision on the
-   product.
-2. Whether to propose the wait for a fuller group as a change of its own.
+1. Whether to repeat the load check of B with the memory fix, before any
+   decision on the product.
+2. The wait for a fuller group is decided in
+   [#459](https://github.com/knotrel/knotrel/pull/459), not here.
