@@ -2,8 +2,10 @@
 
 Status: Proposed on 2026-12-23 for
 [#446](https://github.com/knotrel/knotrel/issues/446). The maintainer asked
-for this draft on 2026-12-23 and has approved no decision in it. Nothing here
-is implemented or prototyped.
+for this draft on 2026-12-23 and has approved no decision in it. A prototype
+was built and measured the same day on a research branch, with the
+maintainer's approval; see [Prototype results](#prototype-results). Nothing
+here is part of the product.
 
 If accepted, it supersedes one point of
 [ADR 0019](0019-durable-writes.md): the second paragraph of decision 3, by
@@ -126,12 +128,13 @@ Sizes come from the published heap measurement of the same graph shape
 knotrel-benchmarks): **39.3 MB for `cluster-forest`** and **9.8 MB for
 `compact-bfs`**. The structures agree at larger sizes: for 1M nodes and 2M
 edges they give about 385 to 470 MB and 93 to 109 MB. **Every other number in
-this section is an estimate unless it is marked as measured.**
+this section is an estimate unless it is marked as measured.** Option B was
+prototyped, so its figures are measured; those of C to F are not.
 
 | Option | Extra memory, share of the graph | Extra CPU | Query p50 at the server | Update ceiling, 4 writers |
 | --- | --- | --- | --- | --- |
 | A. Nothing after #457 | 0 | 0 | 5.9 ms (measured) | about 660/s (655 measured) |
-| **B. Plan, sync, then apply** (proposed) | below 0.1 % for single updates | 3 or more hash lookups per operation | about 0.04 ms | about 660/s |
+| **B. Plan, sync, then apply** (proposed) | plan at most 1.1 MiB in the load, but peak process memory +13 to +19 % (measured) | about 0.09 µs per operation (measured) | 0.03 ms (measured) | about 660/s (measured) |
 | C. Two copies of the engine | about +100 % | every update applied twice | about 0.04 ms | about 660/s |
 | D. Copy-on-write pages | 1 to 5 %, plus new containers | page copies on each update, one more indirection on each read | about 0.04 to 0.05 ms | about 660/s |
 | E. In-place apply with an undo view | below 0.1 % | one check per visited node on each read | about 0.04 to 0.05 ms | about 660/s |
@@ -140,8 +143,8 @@ this section is an estimate unless it is marked as measured.**
 The 0.04 ms is the 35 µs measured without durability, plus the short waits for
 an apply. An update costs at most about 15 µs on `cluster-forest` (its
 measured feeder catch-up of 69,000 to 75,000 events/s, which includes other
-work). At 655 updates/s the exclusive lock would be held for about 1 % of the
-time instead of 95 %.
+work). At about 680 updates/s the prototype held the exclusive lock for
+0.4 % of the time, against 96 % with both switches off (one run each).
 
 **A. Do nothing more.** No risk and no cost. Queries keep waiting for about
 two syncs. This is enough for read-mostly graphs: below the update ceiling the
@@ -151,13 +154,17 @@ wait shrinks with the share of time spent syncing.
 - *Memory:* the overlay holds the nodes and edges of one group, tens of bytes
   per operation. The largest group with default settings (32 pending jobs of
   1,024 operations each) would take about 1 to 3 MB for the length of a sync,
-  and one of 256 pending jobs about 10 to 25 MB. The queued requests and their
+  and one of 256 pending jobs about 10 to 25 MB. The load with 16 connections
+  measured at most 1.1 MiB for the plan and its records. The peak memory of the
+  process nevertheless grew by 30 to 59 MiB with that load, which this estimate
+  missed; see Prototype results. The queued requests and their
   encoded records, already in memory today, are of the same order. A bound on
   the operations per group keeps this small, and the memory budget must count
   it.
-- *CPU:* two node lookups and one edge lookup per operation, about 0.05 to
-  0.2 µs. For 5 million operations that is 0.25 to 1 s on a load that takes
-  7.4 s with 16 connections (measured). On `compact-bfs` the edge lookup is a
+- *CPU:* two node lookups and one edge lookup per operation, estimated at 0.05 to
+  0.2 µs. Measured on the load of 5 million operations: +0.45 s on 7.38 s with
+  `cluster-forest` and +0.43 s on 3.38 s with `compact-bfs`, about 0.09 µs per
+  operation. On `compact-bfs` the edge lookup is a
   binary search in the adjacency list. With a memory budget set, much of this
   work is already done by `growth_bound`.
 - *Engines:* the same planner for all four.
@@ -206,21 +213,22 @@ policy is not considered here.
 
 ## What this does not solve
 
-- **The update ceiling.** The log completes about 330 syncs/s. Four writers
-  that each wait for their answer split into two halves that alternate, so a
-  sync carries about 2 writes: about 660 updates/s. None of the options
-  changes that.
-- **Most of the remaining unsent requests.** The test offers about 715
+- **The update ceiling.** The log completes about 330 syncs/s, and with four
+  writers that each wait for their answer a sync carries about 2 writes: about
+  660 updates/s. None of the options changes that. The prototype of B measured
+  646 to 675 updates/s with four writers sending as fast as they can, against
+  624 to 658 with both switches off.
+- **Most of the remaining unsent requests.** The test offers about 720
   updates/s, above that ceiling. The four writer lanes are therefore always
   busy, and updates pile up in the client until its budget of 256 is full.
-  With B, queries would answer in well under a millisecond, but an estimated
-  7 to 8 % of the requests would still not be sent (8.9 % today). The median
-  update, counted from its intended time, would get slower: about 380 ms
-  instead of 40 ms, because the whole budget would then hold updates.
-- **What would.** Letting a group wait a fraction of a millisecond for the
-  writers just answered could bring about 4 writes per sync and an estimated
-  1,200 updates/s. It keeps every guarantee, but it can slow a lone writer. It
-  is independent of this ADR and needs its own decision.
+  With B alone 5.3 % of the requests were still not sent (8.4 % with both
+  switches off; the estimate was 7 to 8 %). The median update, counted from its
+  intended time, got slower as expected: 316 ms instead of 37 ms (the estimate
+  was 380 ms), because the whole budget then holds updates.
+- **What does.** Letting a group wait up to 0.3 ms for the writers just
+  answered. It keeps every guarantee and is independent of this ADR. It was
+  measured as a separate switch and needs its own decision. The first estimate
+  of 4 writes per sync and 1,200 updates/s was too high; see Prototype results.
 - **Long queries.** On `compact-bfs` a query can run for milliseconds. An
   apply waits for the queries already running, and new queries wait behind it.
   That stays as today.
@@ -255,21 +263,87 @@ policy is not considered here.
 - **API.** No route, field or setting changes. `docs/http-api.md` describes
   the sync under the write lock and must be updated with the implementation.
 
+## Prototype results
+
+Measured on 2026-12-23 on the reference Mac, with two independent switches:
+B, and the wait for a fuller group. These are short diagnostic runs, not a
+campaign result. "Off" is the prototype with both switches off; one run of
+main at `c0a9b86` agreed with it. The 1-minute load average before each run
+was 3.1 to 5.0 for the query workload and 1.5 to 2.4 for the loads.
+
+**The wait.** The first writer of a group waits until as many writes are queued
+as there were writers around the end of the previous group, at most 0.3 ms
+after that end. 0.3 ms is about a tenth of a sync, so a wait in vain costs
+little. A lone writer expects only its own write and never waits.
+
+| Median of 3 rounds | Off | B | Wait | Both |
+| --- | ---: | ---: | ---: | ---: |
+| Query p50 / p99 at the server, ms | 5.86 / 8.86 | 0.029 / 0.071 | 1.32 / 3.39 | 0.029 / 0.063 |
+| Query p50 / p99 from the intended time, ms | 15.9 / 20.6 | 0.034 / 0.137 | 1.33 / 3.50 | 0.034 / 0.118 |
+| Updates/s (about 720 offered) | 657 | 682 | 720 | 720 |
+| Requests not sent | 8.4 % | 5.3 % | 0.0 % | 0.0 % |
+| Update p50 from the intended time, ms | 37 | 316 | 5.4 | 5.3 |
+| Server CPU, cores | 0.69 | 0.37 | 0.44 | 0.38 |
+
+One of the three rounds with the wait alone left 2.8 % of the requests unsent.
+
+**Against the thresholds.** Changes are between medians, relative to off.
+
+| Check | B | Both | Result for B |
+| --- | ---: | ---: | --- |
+| Query p50 at the server | 0.029 ms | 0.029 ms | go |
+| Query p99 at the server | 0.071 ms | 0.063 ms | go |
+| Updates/s, wait switch off | +3.8 % | not applicable | go |
+| Commit time of a single writer, median | 0.0 % | 0.0 % | go |
+| Load, `cluster-forest` | +6.1 % | +6.0 % | go |
+| Load, `compact-bfs` | +12.6 % | +10.1 % | in between |
+| Peak memory, `cluster-forest` | +12.7 % | +10.5 % | **no-go** |
+| Peak memory, `compact-bfs` | +19.0 % | +44.5 % | **no-go** |
+| Planner against engine, 10 million operations per engine | no difference | no difference | go |
+| Kill and failed-sync tests | no violation | no violation | go |
+
+- **Memory.** The wait alone also used more: +5.0 % and +7.5 %. The peak varied
+  by up to 8 % between equal runs with both switches off, but every run of B
+  was above every run without it. The plan itself held at most 1.1 MiB. With
+  one connection instead of 16 (2 rounds) the difference was -1.5 % and
+  +5.3 %, which suggests that it comes with many large batches at once. Making
+  the allocator return freed memory at once (2 rounds) did not remove it:
+  +9.0 % and +20.1 %. The cause is not known.
+- **The wait and the update ceiling.** Four writers sending as fast as they
+  can went from about 690 to 1,090 updates/s with a Rust client, and from about
+  660 to 770 with a Python one, probably because its writers often return
+  after the 0.3 ms. Under the
+  workload above a group carried 2.2 writes, because all the updates offered
+  were already served.
+- **A lone writer** measured 3.00 ms with every switch setting.
+- **A defect found on the way.** With the wait alone, the first version took
+  the queue before it had the graph lock, so writes that queued meanwhile went
+  to a second group. An existing test caught it. The figures are from the
+  corrected version.
+
 ## Recommendation
 
-**Choose B, and decide on the product change only after a prototype.** It is
-the only option that removes the wait, adds almost no memory and leaves the
-engines alone.
+**Keep B as the direction, but do not adopt it yet.** The prototype removes
+the wait of the queries and passed every correctness check. It fails the
+memory threshold on both engines, and the load on `compact-bfs` is between the
+two columns. The next step is to find and remove the extra memory on the
+prototype, then to repeat only the load and memory checks. F would avoid the
+planner, but it leaves queries waiting for about half a sync.
 
-**Smallest prototype.** On a research branch: decision 1 for batches of
+**Consider the wait for a fuller group on its own, first.** It is a much
+smaller change that leaves the order of apply, sync and visibility as it is,
+and in this workload it removed the unsent requests by itself. Its memory
+also needs to be checked again.
+
+**The prototype.** On a research branch: decision 1 for batches of
 `link`, `cut` and `add_node`, without lifecycle, cluster mode or metrics, on
 `cluster-forest` and `compact-bfs`. Everything else takes today's path. The
 short wait for a fuller group is a separate switch, so that each effect is
 measured alone and together.
 
-**Measurements needed (none has been run).** Same workload as in Context,
-alternating with main, at least 3 rounds, plus the 1M-node, 4M-edge load with
-16 connections.
+**Checks and thresholds, set before the prototype and unchanged.** Same
+workload as in Context, alternating with main, at least 3 rounds, plus the
+1M-node, 4M-edge load with 16 connections.
 
 | Check | Go | No-go |
 | --- | --- | --- |
@@ -295,6 +369,7 @@ better target, before the replication work builds on the current lock.
 
 ## Decision requested
 
-1. Whether to build the prototype of B, with the thresholds above.
-2. If so, whether it includes the wait for a fuller group, which is the part
-   that acts on the unsent requests.
+1. Whether to look for the cause of the extra memory of B on the prototype,
+   and to repeat the load and memory checks, before any decision on the
+   product.
+2. Whether to propose the wait for a fuller group as a change of its own.
