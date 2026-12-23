@@ -232,6 +232,13 @@ impl<S> Default for GroupQueue<S> {
     }
 }
 
+impl<S> GroupQueue<S> {
+    /// Writes waiting for a group.
+    pub(crate) fn len(&self) -> usize {
+        self.items.len()
+    }
+}
+
 /// The commit token of a graph (ADR 0049), given back when dropped. It is
 /// taken before the graph lock, never under it.
 pub(crate) struct Turn<'a, S>(&'a GraphCell<S>);

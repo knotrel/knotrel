@@ -1047,6 +1047,14 @@ impl<S> GraphHandle<S> {
     pub fn set_commit_switches(&self, plan: bool, wait: std::time::Duration) {
         self.cell().switches.set(plan, wait);
     }
+
+    /// Writes queued for a group and not yet taken by one, for the
+    /// prototype's tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn queued_writes(&self) -> usize {
+        self.cell().group.lock().len()
+    }
 }
 
 /// Testing-only access. **Unsupported**: exists only with the

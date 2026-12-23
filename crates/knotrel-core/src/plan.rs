@@ -207,3 +207,54 @@ impl PlanOverlay {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The engine's own element limit, lowered so that small graphs reach
+    /// it, below, at and above the configured limits.
+    #[test]
+    fn the_engine_cap_is_predicted_with_and_without_limits() {
+        for cap in [3, 5, 9] {
+            crate::cluster_forest::with_max_elements(cap, || {
+                for limits in 0..16_u64 {
+                    let limits = GraphLimits {
+                        max_nodes: (limits & 3 != 0).then(|| (limits & 3) as usize * 3),
+                        max_edges: (limits >> 2 != 0).then(|| (limits >> 2) as usize * 3),
+                    };
+                    let mut graph =
+                        ConnectivityGraph::with_limits(EngineConfig::ClusterForest, limits);
+                    let mut state = 455 + cap as u64;
+                    for _ in 0..300 {
+                        let mut overlay = PlanOverlay::default();
+                        let ops: Vec<_> = (0..7)
+                            .map(|_| {
+                                state = state
+                                    .wrapping_mul(6_364_136_223_846_793_005)
+                                    .wrapping_add(1_442_695_040_888_963_407);
+                                (state >> 60, (state >> 50) % 9, (state >> 40) % 9)
+                            })
+                            .collect();
+                        let planned: Vec<_> = ops
+                            .iter()
+                            .map(|&(kind, a, b)| match kind {
+                                0..=1 => overlay.add_node(&graph, a),
+                                2..=6 => overlay.cut(&graph, a, b),
+                                _ => overlay.link(&graph, a, b),
+                            })
+                            .collect();
+                        for (&(kind, a, b), planned) in ops.iter().zip(planned) {
+                            let applied = match kind {
+                                0..=1 => graph.add_node(a),
+                                2..=6 => graph.cut(a, b),
+                                _ => graph.link(a, b),
+                            };
+                            assert_eq!(planned, applied, "cap {cap} {limits:?} {kind} {a} {b}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+}

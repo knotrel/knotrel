@@ -12,6 +12,10 @@ use knotrel_runtime::{DurableOptions, DurableStores};
 use knotrel_storage::wal::{CommitPosition, LocalLogOptions, LocalLogStore, LogStore};
 use std::path::{Path, PathBuf};
 
+/// The ADR 0049 prototype.
+#[path = "plan_tests.rs"]
+mod plan_tests;
+
 const ENGINES: [EngineConfig; 4] = [
     EngineConfig::CompactBfs,
     EngineConfig::EulerTour,
