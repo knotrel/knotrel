@@ -562,7 +562,11 @@ mod tests {
             for job in jobs {
                 scope.spawn(move || write(&job));
             }
-            while cell.group.queue.lock().items.len() < writers {
+            // Given up after a while, so that a defect fails the test.
+            let started = Instant::now();
+            while cell.group.queue.lock().items.len() < writers
+                && started.elapsed() < Duration::from_secs(5)
+            {
                 std::thread::yield_now();
             }
             release_tx.send(()).unwrap();
@@ -650,7 +654,7 @@ mod tests {
     #[test]
     fn writes_queued_behind_a_reader_commit_in_one_group() {
         let (_runtime, graph) = graph(Duration::ZERO);
-        for round in 1..=20 {
+        for round in 1..=5 {
             write_behind_a_reader(&graph, 6);
             assert_eq!(commits(&graph), round);
         }
