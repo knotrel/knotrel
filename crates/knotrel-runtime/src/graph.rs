@@ -301,8 +301,8 @@ pub(crate) struct GraphCell<S> {
     /// `None` when the runtime has no residency.
     pub(crate) residency_core: Option<Arc<ResidencyCore<S>>>,
     /// Writes waiting for a group commit ([`Job::write_group`]), in
-    /// admission order; drained by whichever of them takes the lock first.
-    pub(crate) group: parking_lot::Mutex<std::collections::VecDeque<crate::commit::Queued<S>>>,
+    /// admission order, and the turn to run them.
+    pub(crate) group: crate::commit::Group<S>,
     /// Ownership fencing (`fence.rs`); `None` for the default graph and in
     /// a runtime without fencing.
     fencing: Option<Fencing>,
@@ -386,7 +386,7 @@ impl<S> GraphCell<S> {
             flight: parking_lot::Mutex::new(None),
             load_failure: parking_lot::Mutex::new(None),
             residency_core,
-            group: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            group: crate::commit::Group::default(),
             fencing,
             quarantined: AtomicBool::new(false),
         }
