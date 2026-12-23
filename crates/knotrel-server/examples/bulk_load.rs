@@ -425,7 +425,7 @@ fn create_graph(address: SocketAddr) -> Result<String, Error> {
     let (status, answer) =
         Client::connect(address)?.send("POST", "/v1/graphs", b"{\"mode\":\"durable\"}")?;
     let answer: serde_json::Value = serde_json::from_slice(&answer)?;
-    match answer["graph_id"].as_str() {
+    match answer["id"].as_str() {
         Some(id) if status == 201 => Ok(id.to_owned()),
         _ => Err(format!("creation answered {status}: {answer}").into()),
     }
