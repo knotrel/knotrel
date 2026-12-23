@@ -1550,6 +1550,9 @@ already queued on the graph share one sync (group commit), each as its own
 atomic batch with its own record. A request that changes nothing writes no
 record. A crash after the sync and before the response can leave the mutation
 applied: retry it with the same `Idempotency-Key`.
+To load a large graph, send its batches over 8 to 16 parallel connections, so
+that they share syncs (effective from 1.8); batches on different connections
+are applied in no fixed order.
 
 **Mutation idempotency.** `POST /v1/graphs/{graph_id}/operations` and
 `POST /v1/graphs/{graph_id}/batch` on a durable graph (`POST /v1/operations`
