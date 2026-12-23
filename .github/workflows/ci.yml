@@ -20,8 +20,11 @@ jobs:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
+      # macOS runs after the merge and on demand, not on pull requests: hosted
+      # macOS runners are scarce and jobs were cancelled before they started.
+      # A release needs it green (docs/releases/release-procedure.md, 3.5).
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
