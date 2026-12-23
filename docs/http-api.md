@@ -642,7 +642,8 @@ first three in standalone mode)
 ([contract section 11](observability-contract.md#11-fourth-m62-increment-graph-job-queue-lock-wait-and-execution-histograms-released-in-v040)).
 They cover:
 - **queue:** submission to the blocking pool until the worker starts;
-- **lock wait:** the worker's wait for the graph lock;
+- **lock wait:** the worker's wait for the graph lock (for a write on a
+  durable graph, from 1.8, also its wait for the group that commits it);
 - **execution:** the time it holds the lock.
 
 Workers record them even after the caller timed out or was cancelled.
@@ -1547,7 +1548,10 @@ the change is synced to disk; it was not visible to any reader before that.
 The worker applies the batch under the graph's write lock, appends its record
 and syncs the log while still holding the lock (sync policy `always`). Writes
 already queued on the graph share one sync (group commit), each as its own
-atomic batch with its own record. A request that changes nothing writes no
+atomic batch with its own record. From 1.8, a group may wait briefly for the
+writers of the previous one to return, for at most a tenth of the previous
+sync's duration and never more than 1 ms; a single writer never waits, and
+reads are not held up meanwhile. A request that changes nothing writes no
 record. A crash after the sync and before the response can leave the mutation
 applied: retry it with the same `Idempotency-Key`.
 To load a large graph, send its batches over 8 to 16 parallel connections, so
