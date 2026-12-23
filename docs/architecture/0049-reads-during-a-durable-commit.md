@@ -177,12 +177,12 @@ then they switch.
 - *Complexity:* moderate and independent of the engine, but the writer must
   wait for the readers of the old copy.
 
-**D. Copy-on-write pages.** The engine's arrays are split into shared pages, and a
-version is a list of pages. The memory cost is low, but `cluster-forest` keeps
-its state in vectors and two hash maps, and the maps would need
-  another structure to be split this way. All containers of all engines would be rewritten, and every read would pay the
-indirection. A walk to the root touches scattered nodes, so one update copies
-tens of 4 KiB pages.
+**D. Copy-on-write pages.** The engine's arrays are split into shared pages,
+and a version is a list of pages. The memory cost is low, but `cluster-forest`
+keeps its state in vectors and two hash maps, and the maps would need another
+structure to be split this way. All containers of all engines would be
+rewritten, and every read would pay the indirection. A walk to the root
+touches scattered nodes, so one update copies tens of 4 KiB pages.
 
 **E. Undo view.** The group is applied in place and the old values are kept
 until the sync ends. Readers check them at each step.
