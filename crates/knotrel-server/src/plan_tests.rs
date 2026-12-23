@@ -548,11 +548,12 @@ async fn checkpoints_and_direct_writes_during_a_sync() {
         });
         service.checkpoint(&Target::Default).await.unwrap().unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!direct.is_finished(), "a direct write waits for the token");
+        let early = direct.is_finished();
         // Without the pending record, the checkpoint alone has one edge.
         let unsynced = gate.inner.crash();
         assert_eq!(unsynced.durable_position().get(), 1);
         gate.open();
+        assert!(!early, "a direct write waits for the token");
         write.await.unwrap().unwrap();
         assert_eq!(direct.join().unwrap(), Some(2));
         close(service).await;
