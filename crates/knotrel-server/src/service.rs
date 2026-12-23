@@ -1137,11 +1137,17 @@ impl GraphState {
     /// changed the graph its record, carrying the stamp, is staged. A batch
     /// that changes nothing writes no record and stores no key. A staging
     /// error fails the log, so the group's commit fails too.
+    ///
+    /// `outcomes` is an empty buffer for the answer, allocated by the
+    /// request's own thread: one writer runs the batches of a whole group,
+    /// and the allocator keeps the free pages of the largest group each
+    /// thread ran.
     fn apply_durable(
         &mut self,
         operations: Vec<Operation>,
         encoded: Vec<u8>,
         stamp: Option<knotrel_storage::wal::IdempotencyStamp>,
+        mut outcomes: Vec<Outcome>,
         telemetry: Option<&ServiceTelemetry>,
         instance_id: &str,
     ) -> DurableAnswer {
@@ -1169,18 +1175,15 @@ impl GraphState {
             }
         }
         let before = log.position();
-        let outcomes: Vec<Outcome> = operations
-            .into_iter()
-            .map(|operation| match telemetry {
-                None => self.apply(operation),
-                Some(telemetry) => {
-                    let op = GraphOp::of(&operation);
-                    let outcome = self.apply(operation);
-                    telemetry.count_operation(op, &outcome);
-                    outcome
-                }
-            })
-            .collect();
+        outcomes.extend(operations.into_iter().map(|operation| match telemetry {
+            None => self.apply(operation),
+            Some(telemetry) => {
+                let op = GraphOp::of(&operation);
+                let outcome = self.apply(operation);
+                telemetry.count_operation(op, &outcome);
+                outcome
+            }
+        }));
         let changes = crate::durable::changes(&outcomes);
         let log = self.durable.as_mut().expect("a durable graph has a log");
         if changes > 0 {
@@ -3778,13 +3781,21 @@ impl Service {
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let worker = service.clone();
             let gauges = worker_target.is_default();
+            // Allocated here, not by the writer that runs the group.
+            let outcomes = Vec::with_capacity(operation_count);
             let answer = job.write_group_fenced(
                 &timer,
                 move |state| state.durable_growth(&ops, stamp_bytes, operation_count),
                 move |state| {
                     let telemetry = worker.telemetry.as_deref().filter(|_| gauges);
-                    let answer =
-                        state.apply_durable(operations, encoded, stamp, telemetry, &instance_id);
+                    let answer = state.apply_durable(
+                        operations,
+                        encoded,
+                        stamp,
+                        outcomes,
+                        telemetry,
+                        &instance_id,
+                    );
                     publish_graph_counts(telemetry, state);
                     answer
                 },
