@@ -11,7 +11,12 @@
 //! settles the graph's accounted bytes and releases the reservations, all
 //! before releasing the lock. A job whose write another job already ran
 //! finds its result delivered when it gets the lock: deliveries happen before
-//! the lock is released, so no job waits for anything but the lock.
+//! the lock is released, so no job waits for anything but the lock. It then
+//! leaves the queue alone. Every write still queued has its own job waiting
+//! for the lock, so none is stranded, and the first of those jobs runs them
+//! all in one group. If the served job drained the queue instead, it would
+//! commit only the few writes that arrived since, once per served job, and
+//! groups would shrink to about one write whatever the number of writers.
 //!
 //! **Invariant.** Every result is delivered under the lock that ran its
 //! batch, after the commit that covers it. A write whose batch did not run
@@ -245,18 +250,26 @@ impl<S: GroupCommit + 'static> Job<S> {
             }
         });
         cell.group.lock().push_back(queued);
-        run_group(cell, observer);
+        run_group(cell, observer, || slot.lock().is_some());
         slot.lock().take()
     }
 }
 
-/// Takes the lock and runs every queued write of `cell`, then commits once.
-fn run_group<S: GroupCommit>(cell: &GraphCell<S>, observer: &impl LockObserver) {
+/// Takes the lock and, unless this job's own write was `delivered` by another
+/// job meanwhile, runs every queued write of `cell`, then commits once.
+fn run_group<S: GroupCommit>(
+    cell: &GraphCell<S>,
+    observer: &impl LockObserver,
+    delivered: impl FnOnce() -> bool,
+) {
     // Declared first so it runs last: after the guard is released.
     let _released = ReleaseNotice(observer);
     observer.before_lock();
     let mut guard = cell.slot.write();
     observer.lock_acquired();
+    if delivered() {
+        return;
+    }
     // Drained under the graph lock, so the order of the queue is the order
     // in which the batches run.
     let batch: Vec<Queued<S>> = cell.group.lock().drain(..).collect();
