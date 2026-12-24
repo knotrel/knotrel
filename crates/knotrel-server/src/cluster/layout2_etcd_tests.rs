@@ -1601,8 +1601,14 @@ async fn source_lost(in_cutover: bool) {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
     let intent = crate::migration::transfer::intent_file(&n2_dir.0, &id);
-    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
-    std::fs::write(&intent, token.expose_hex()).unwrap();
+    let (hex, file) = (token.expose_hex(), intent.clone());
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(&file, hex)
+    })
+    .await
+    .unwrap()
+    .unwrap();
     crash(n1, n1_runtime, &n2).await;
     let open = migration(&n2, &id).await.expect("the record stays open");
     assert_eq!(
