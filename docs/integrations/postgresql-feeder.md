@@ -368,6 +368,30 @@ one is published. If the feeder dies in the middle, the next start either
 resumes the old lineage (if Knotrel still holds it and its slot still exists)
 or rebuilds again; an unused new slot is removed by the next cleanup.
 
+**An import that fails.** Each attempt first drops the slots left by earlier
+attempts, except the slot of the graph Knotrel holds. A feeder that keeps
+retrying therefore uses at most two slots.
+
+**An import whose effect is unknown.** If the answer is lost, or Knotrel answers
+`503 request_timeout`, Knotrel may still publish the graph. The feeder keeps
+its lease and checks Knotrel's source position for up to
+`KNOTREL_FEEDER_REQUEST_TIMEOUT_MS`. If the import was published, the feeder
+continues from it. Otherwise it registers a new epoch, which prevents a later
+publication of the old import, checks the position once more, and rebuilds only
+if that import was not applied.
+
+**Limits on the import.** The whole graph is sent in one request, so three
+settings must fit its size:
+
+| Setting | Where | Effect when too small |
+| --- | --- | --- |
+| `KNOTREL_MAX_IMPORT_BODY_BYTES` (64 MiB) | Knotrel server | the import is refused and the feeder stops with exit code 4 |
+| `KNOTREL_REQUEST_TIMEOUT_MS` (30000) | Knotrel server | Knotrel answers `503 request_timeout`; the feeder waits as above, then tries again |
+| `KNOTREL_FEEDER_IMPORT_TIMEOUT_MS` (300000) | feeder | the feeder stops waiting for the answer, then does the same |
+
+Set `KNOTREL_REQUEST_TIMEOUT_MS` above the time a full import takes. The time
+includes receiving the request, so allow for the network.
+
 ### 8.8 History no longer available
 
 If the slot is invalidated (its WAL exceeded `max_slot_wal_keep_size` and was
@@ -399,6 +423,7 @@ lapse.
 - **Ownership.** The feeder creates slots named `<prefix>_<suffix>` and
   considers every slot with that prefix in its database its own. It drops
   such a slot only when it is inactive and is not the slot it streams from.
+  Before a new bootstrap it also keeps the slot of the graph Knotrel holds.
   It never drops a slot without its prefix. The prefix must be reserved for
   one feeder (one Knotrel server) per database.
 - **Retention bound.** A slot retains WAL until confirmed. The feeder refuses
@@ -485,6 +510,8 @@ dropped (compiled in all builds, inert unless set).
 | `knotrel_restart_rebuilds`: Knotrel killed and restarted under writes | C1, C6, C8 |
 | `slot_invalidated_declares_gap_and_rebuilds`: 200 MB of WAL with a 64 MB bound while the feeder is stopped | C7, C1 |
 | `truncate_rebuilds` | C1 |
+| `failed_imports_keep_the_slots_bounded`: repeated refused imports, for the first graph and for a replacement | C8, C1 |
+| `an_applied_import_with_a_lost_answer_is_not_repeated` | C1, C5 |
 | `foreign_slots_untouched_and_slot_count_bounded`, `unbounded_retention_is_refused` | C8 |
 | `retyped_column_stops_then_recovers_by_rebuild`, `dropped_column_stops_with_clear_error`, `startup_rejects_unsupported_schema` | C9 |
 
