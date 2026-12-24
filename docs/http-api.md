@@ -2620,7 +2620,31 @@ before it reads anything about the graph.
 | `GET /internal/v1/transfers/{graph_id}/records?after=<n>` | The next records, `application/octet-stream`; optional `up_to` and `max_bytes` (at most 4 MiB, plus one record) |
 | `POST /internal/v1/transfers/{graph_id}/cutover` | The write cutover: `{"cutover_position": "<decimal>"}` |
 | `GET /internal/v1/transfers/{graph_id}/image` | The snapshot a `source_managed` graph moves as, `application/octet-stream` |
+| `POST /internal/v1/transfers/{graph_id}/begin` | New in 1.8, [layout 2](cluster-deployment.md#control-plane-layout-2) only: the source opens the migration record for the destination; `{"revision": "<decimal>"}` |
+| `POST /internal/v1/transfers/{graph_id}/commit` | New in 1.8, layout 2 only: the source commits the move, the record at the revision of `X-Knotrel-Migration-Revision`; `{"revision": "<decimal>"}` |
+| `POST /internal/v1/transfers/{graph_id}/abort` | New in 1.8, layout 2 only: the source aborts the move before the commit and clears the record; `{"revision": "<decimal>"}` |
+| `POST /internal/v1/transfers/{graph_id}/clear` | New in 1.8, layout 2 only: the source clears the record once the move ended (aborted, or committed and claimed by the destination); `{}` |
 | `GET /internal/v1/backups?tenant=&graph_id=&limit=` | New in 1.8: this node's backups of one tenant, metadata only (no backup file), for [backups in a cluster](#backups-in-a-cluster); no transfer headers: the asking node names itself in `X-Knotrel-Node`, and its client certificate must identify that node, else 403 `listing_refused`; 409 `cluster_discovery_disabled` with `KNOTREL_CLUSTER_INTERNAL_TLS=off` |
+
+On control-plane layout 2 each node writes only its own keys, so the
+migration record is written by the move's source. The destination, which
+coordinates the move, sends the four steps the source writes to the source's
+listener with the same transfer headers. `begin` opens the record with the
+token the destination generated, only for a pending move request the source
+recorded as the graph's owner that names that destination, at the epoch the
+headers name: a node cannot make itself a move's destination. `commit` and
+`abort` are written only for the open migration's token. A step repeated
+after a lost answer is refused with the move's outcome. A refusal that
+changed nothing is 409 `migration_conflict`, with the control plane's
+conflict in the error's `conflict` field (for example
+`move_request_not_found`, `migration_committed` or `revision_mismatch`) and,
+for some conflicts, a `detail`. An unknown outcome is 503
+`migration_outcome_unknown`, which the destination settles by reading the
+record. On layout 1 these routes answer 403 `transfer_refused`, and the
+destination writes the record itself. The destination writes its token to
+the move's intent file in its data directory (readable by its user only)
+before `begin`, so that after a restart it can still have the source abort
+the move.
 
 A durable graph moves as its newest checkpoint and the later log records:
 the first three routes, then the cutover. A `source_managed` graph with

@@ -795,6 +795,17 @@ keep growing is a reason to exclude it.
   owner requests its move, and only a move's destination withdraws it.
   Elsewhere these routes answer 421 `wrong_node`, whose message names the
   node to send the request to.
+- A planned move or a drain works as on layout 1, but the migration record
+  is written by the source: the destination still coordinates the move,
+  and has the source open, commit, abort and clear the record over the
+  internal listener
+  ([internal routes](http-api.md#internal-listener-cluster-mode-experimental)).
+  The source opens a record only for a pending move request it recorded
+  as the graph's owner that names that destination, and a request
+  withdrawn before then never starts. If the source cannot be reached, a
+  move that has not committed stays open until the source is back: the
+  source aborts it when it restarts, or, during the cutover, once its
+  cutover bound passes.
 - Adopting a lost owner's graph needs the operator's assignment first
   ([ADR 0047](architecture/0047-operator-records-by-epoch.md)). Assign it
   to the node started on the lost owner's data with
