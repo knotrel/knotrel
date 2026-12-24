@@ -639,10 +639,18 @@ mod tests {
             queue.until = Some(Instant::now() + Duration::from_secs(60));
         }
         let started = Instant::now();
+        let [first, second] = &jobs;
         std::thread::scope(|scope| {
-            for job in &jobs {
-                scope.spawn(move || write(job));
+            scope.spawn(move || write(first));
+            // The second writer comes once the first one waits for it: two
+            // writes queued at the same time leave nothing to wait for.
+            // Given up after a while, so that a defect fails the test.
+            while first.cell().group.queue.lock().wanted == 0
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
             }
+            scope.spawn(move || write(second));
         });
         assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(commits(&graph), 1);
