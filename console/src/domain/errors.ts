@@ -71,6 +71,7 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   idempotency_window_full:
     'The tenant already holds the maximum number of remembered idempotency keys; retry later or without a new key.',
   import_in_progress: 'An import is in progress; retry after it completes.',
+  import_stalled: 'The import body stopped arriving; nothing was changed. Send it again.',
   inspection_disabled:
     'The data browser needs the inspection routes: server 0.8 or later with KNOTREL_INSPECTION=true.',
   inspection_unsupported:

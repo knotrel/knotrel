@@ -35,9 +35,10 @@ use std::sync::Arc;
 use knotrel_runtime::{
     CataloguedGraph, DurableOptions, DurableStores, GraphSync, Persistence, Recovered, StateVersion,
 };
+use knotrel_storage::checkpoint::{CheckpointState, CheckpointStore};
 use knotrel_storage::wal::{
-    CommitPosition, DEFAULT_SEGMENT_BYTES, LocalLogOptions, LocalLogStore, LogRecord, LogStore,
-    WalError,
+    CommitPosition, DEFAULT_SEGMENT_BYTES, IdempotencyWindow, LocalLogOptions, LocalLogStore,
+    LogRecord, LogStore, WalError,
 };
 use knotrel_storage::{
     EdgeRecord, GraphConfig, GraphIdentity, LocalStore, LocalStoreOptions, LogicalImage,
@@ -504,14 +505,23 @@ pub(crate) fn replay(
 
 /// The graph configuration recorded in a durable graph's checkpoints.
 fn config(graph: &ServiceGraph) -> GraphConfig {
-    let limits = graph.limits();
+    graph_config(graph.engine(), graph.limits(), graph.is_lifecycle())
+}
+
+/// The configuration recorded in the checkpoints of a durable graph with
+/// these settings.
+fn graph_config(
+    engine: knotrel_core::EngineConfig,
+    limits: knotrel_core::GraphLimits,
+    lifecycle: bool,
+) -> GraphConfig {
     GraphConfig {
-        engine: graph.engine().as_str().to_owned(),
+        engine: engine.as_str().to_owned(),
         authority: AUTHORITY.to_owned(),
         persistence: PERSISTENCE.to_owned(),
         max_nodes: limits.max_nodes.map(|limit| limit as u64),
         max_edges: limits.max_edges.map(|limit| limit as u64),
-        topology_lifecycle: graph.is_lifecycle(),
+        topology_lifecycle: lifecycle,
     }
 }
 
@@ -626,16 +636,135 @@ pub(crate) fn open(
     config: &ServerConfig,
 ) -> Result<GraphState, String> {
     let id = graph.id.as_str();
-    let opened = open_dirs(
-        id,
-        &graph.dirs.wal,
-        &graph.dirs.snapshots,
-        *settings,
-        options(config),
-        config.dedup_window_size(),
-    )?;
+    let opened = reopen(id, &graph.dirs, *settings, config)?;
     tracing::info!(graph_id = id, report = ?opened.report, "durable graph recovered");
     Ok(GraphState::durable(opened, id))
+}
+
+/// Recovers graph `id` from its files in `dirs` ([`open_dirs`]) with the
+/// options of `config`. Blocking.
+///
+/// # Errors
+///
+/// As [`open_dirs`].
+pub(crate) fn reopen(
+    id: &str,
+    dirs: &knotrel_runtime::GraphDirs,
+    settings: GraphSettings,
+    config: &ServerConfig,
+) -> Result<OpenedGraph, String> {
+    open_dirs(
+        id,
+        &dirs.wal,
+        &dirs.snapshots,
+        settings,
+        options(config),
+        config.dedup_window_size(),
+    )
+}
+
+/// The canonical image of a bulk import of `nodes` and `edges` into graph
+/// `id` of `tenant`, at `position`. Blocking.
+///
+/// # Errors
+///
+/// [`knotrel_storage::StoreError::InvalidImage`] if a node or an edge
+/// repeats, or an edge's endpoint is not a node.
+pub(crate) fn import_image(
+    id: &str,
+    tenant: Option<&str>,
+    settings: &GraphSettings,
+    position: CommitPosition,
+    nodes: Vec<NodeRecord>,
+    edges: Vec<EdgeRecord>,
+) -> Result<LogicalImage, knotrel_storage::StoreError> {
+    CheckpointCopy {
+        graph_id: id.to_owned(),
+        tenant_id: tenant.map(str::to_owned),
+        config: graph_config(settings.engine, settings.limits, settings.lifecycle),
+        position,
+        nodes,
+        edges,
+    }
+    .into_image()
+}
+
+/// Writes and syncs in `dirs` the files of a graph whose only content is
+/// `image`: a checkpoint at `position`, and an empty log that starts there.
+/// Blocking.
+///
+/// # Errors
+///
+/// The reason; the directory is then incomplete and must be removed.
+pub(crate) fn stage_import(
+    id: &str,
+    dirs: &knotrel_runtime::GraphDirs,
+    image: &LogicalImage,
+    position: CommitPosition,
+) -> Result<(), String> {
+    dirs.create().map_err(|error| error.to_string())?;
+    LocalLogStore::create(&dirs.wal, id, position, LocalLogOptions::default())
+        .map_err(|error| format!("cannot create the log in {}: {error}", dirs.wal.display()))?;
+    let state = CheckpointState {
+        position,
+        window: IdempotencyWindow::new(),
+    };
+    checkpoint_store(&dirs.snapshots)?
+        .publish_checkpoint(&state, &mut image.source())
+        .map(drop)
+        .map_err(|error| format!("cannot write the checkpoint: {error}"))
+}
+
+/// Opens the files of [`stage_import`] in `dirs` and pairs them with
+/// `graph`, the engine built from the same image, instead of building it
+/// again. The checkpoint is read back and verified. Blocking.
+///
+/// # Errors
+///
+/// The reason: a file cannot be read, or does not hold the imported graph.
+pub(crate) fn open_imported(
+    id: &str,
+    dirs: &knotrel_runtime::GraphDirs,
+    graph: ServiceGraph,
+    config: &ServerConfig,
+) -> Result<OpenedGraph, String> {
+    let options = options(config);
+    let (log, _) = LocalLogStore::open(&dirs.wal, id, log_options(options))
+        .map_err(|error| format!("cannot open the log of graph {id}: {error}"))?;
+    let mut graph = Some(graph);
+    let recovered = knotrel_runtime::recover(
+        DurableStores {
+            graph_id: id.to_owned(),
+            log: Arc::new(log),
+            checkpoints: Arc::new(checkpoint_store(&dirs.snapshots)?),
+            options,
+        },
+        |image, position| {
+            let counts = |graph: &ServiceGraph| (graph.node_count(), graph.edge_count());
+            let graph = graph
+                .take_if(|graph| {
+                    image.is_some_and(|image| {
+                        (image.nodes().len(), image.edges().len()) == counts(graph)
+                    })
+                })
+                .ok_or("the checkpoint does not hold the imported graph")?;
+            let mut sync = GraphSync::new(config.dedup_window_size());
+            sync.restore_version(StateVersion::from(position.get()));
+            Ok((graph, sync))
+        },
+        |_, _| Err("the log of an imported graph is not empty".into()),
+    )
+    .map_err(|error| format!("cannot open imported graph {id}: {error}"))?;
+    let Recovered {
+        state, log, report, ..
+    } = recovered;
+    let (graph, sync) = state;
+    Ok(OpenedGraph {
+        graph,
+        sync,
+        log,
+        report,
+    })
 }
 
 /// The commit path options of `config`.
@@ -681,14 +810,7 @@ pub(crate) fn open_default(
         lifecycle: config.topology_lifecycle(),
         inspection: config.inspection(),
     };
-    let opened = open_dirs(
-        id,
-        &dirs.wal,
-        &dirs.snapshots,
-        settings,
-        options(config),
-        config.dedup_window_size(),
-    )?;
+    let opened = reopen(id, dirs, settings, config)?;
     tracing::info!(graph_id = id, report = ?opened.report, "durable graph recovered");
     Ok(opened)
 }

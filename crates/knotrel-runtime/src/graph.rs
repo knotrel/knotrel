@@ -286,9 +286,10 @@ pub(crate) struct GraphCell<S> {
     pub(crate) record: parking_lot::Mutex<GraphRecord>,
     /// Fixed at creation.
     pub(crate) residency: Residency,
-    /// `residency::{RESIDENT, UNLOADING, UNLOADED, LOADING}`; see the unload
-    /// protocol in `residency.rs`. Always `RESIDENT` for a `Resident` graph.
-    pub(crate) residency_state: AtomicU8,
+    /// `residency::{RESIDENT, UNLOADED, LOADING}` or the marker of the
+    /// eviction unloading the graph; see the unload protocol in
+    /// `residency.rs`. Always `RESIDENT` for a `Resident` graph.
+    pub(crate) residency_state: AtomicU64,
     /// Milliseconds since the runtime started, at the last job that made
     /// the graph resident (least recently used order).
     pub(crate) last_used: AtomicU64,
@@ -376,7 +377,7 @@ impl<S> GraphCell<S> {
             account,
             record: parking_lot::Mutex::new(record),
             residency,
-            residency_state: AtomicU8::new(if unloaded {
+            residency_state: AtomicU64::new(if unloaded {
                 residency::UNLOADED
             } else {
                 residency::RESIDENT

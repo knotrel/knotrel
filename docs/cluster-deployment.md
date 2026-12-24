@@ -832,6 +832,8 @@ keep growing is a reason to exclude it.
   graph, its data directory included, while the source still serves it.
   Keep enough free capacity on the other nodes to move one node's graphs
   away before you take that node out.
+  With a memory budget, the source loads a `bounded` graph to move it and
+  keeps it in memory until the move ends.
 - **Failure domains.** Without replication, a lost node makes its graphs
   unavailable. `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant` spreads each tenant's
   graphs so that one node holds as few of them as possible.

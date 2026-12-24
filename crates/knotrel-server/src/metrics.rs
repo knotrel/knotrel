@@ -211,7 +211,7 @@ impl Rejection {
     /// Whether the series exists in `mode`. `busy` on a feeder lane exists
     /// only in source-managed mode; every other series exists in both
     /// modes, including `import_capacity`, which predates the `lane` label
-    /// and is kept at zero in standalone mode.
+    /// and which the bulk import of either mode can count (ADR 0048).
     fn exists_in(self, mode: ServerMode) -> bool {
         match self {
             Self::BusyFeederData | Self::BusyFeederControl => mode == ServerMode::SourceManaged,

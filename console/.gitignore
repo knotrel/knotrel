@@ -7,3 +7,4 @@ test-results/
 .pack/
 .artifacts/
 archive-digest/
+*.tsbuildinfo
