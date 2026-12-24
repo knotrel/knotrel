@@ -1,9 +1,12 @@
 # ADR 0048: bulk import of an empty durable graph
 
-Status: Proposed on 2026-12-23 for
-[#455](https://github.com/knotrel/knotrel/issues/455). No decision has been
-approved by the maintainer. Nothing here is implemented: a research prototype
-exists on the branch `feature/455-durable-bulk-load`.
+Status: Accepted on 2026-12-24 for
+[#455](https://github.com/knotrel/knotrel/issues/455)
+([#456](https://github.com/knotrel/knotrel/pull/456)), planned for 1.8.0. On
+that date the maintainer decided that a dedicated bulk import ships in 1.8.0,
+along the design of this ADR. Decisions 1 to 6 were not reviewed one by one
+with the maintainer: they are implemented as written, and a change to any of
+them goes back to the maintainer.
 
 Related: [ADR 0019](0019-durable-writes.md) (durable writes), whose decisions
 this ADR does not change; [ADR 0021](0021-backup-restore-and-format-upgrade.md)
