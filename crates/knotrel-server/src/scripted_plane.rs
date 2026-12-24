@@ -107,6 +107,10 @@ macro_rules! scripted {
                 &self,
                 graph: kc::GraphId,
             ) -> kc::BoxFuture<'_, kc::ControlPlaneResult<Option<kc::Versioned<kc::MoveRequest>>>> {
+                self.step("move_request");
+                if let Some(error) = self.scripted("move_request") {
+                    return Box::pin(std::future::ready(Err(error)));
+                }
                 match self.move_request.lock().clone() {
                     Some(request) => Box::pin(std::future::ready(Ok(Some(request)))),
                     None => self.inner.move_request(graph),
