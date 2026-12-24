@@ -2719,9 +2719,14 @@ step, made with its node signing key (`KNOTREL_CLUSTER_SIGNING_KEY_FILE`), in
 [ADR 0052](architecture/0052-signed-transfer-steps-on-layout-2.md),
 proposed). The signature covers the step, the cluster's layout identifier,
 the graph, the epoch, the source, the destination, a digest of the token and
-the revision the step expects. Before it reads or writes anything for the
-step, the source reads the destination's key record from etcd and accepts
-only an active key of that destination; in both internal TLS modes. A
+a revision: for `begin`, that of the pending move request it answers, so a
+captured `begin` never answers a later request of the same move; otherwise
+the revision the step expects. Before it reads the graph or writes anything
+for the step, the source reads the destination's key record from etcd at
+its current revision and accepts only an active key of that destination; in
+both internal TLS modes. A `begin` repeated with the same request and token
+after its move ended is refused with 409 `migration_conflict`
+(`migration_aborted`). A
 missing, malformed or wrong signature, another node's key, a retired or
 revoked key, or a signature of another step answers 403 `transfer_refused`;
 a source that cannot read etcd answers 503 `transfer_unavailable` and never

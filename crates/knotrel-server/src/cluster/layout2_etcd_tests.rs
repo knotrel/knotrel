@@ -865,18 +865,39 @@ async fn step(
     request: &knotrel_cluster::TransferRequest,
     revision: Option<knotrel_cluster::Revision>,
 ) -> (StatusCode, serde_json::Value) {
-    let signature = match (
-        step.parse::<knotrel_cluster::TransferStep>(),
-        knotrel_cluster::TransferToken::from_hex(&request.token),
-    ) {
-        (Ok(parsed), Ok(_)) => Some(sign(source, signer, parsed, request, revision).await),
+    let parsed = step.parse::<knotrel_cluster::TransferStep>();
+    let token = knotrel_cluster::TransferToken::from_hex(&request.token);
+    let signature = match (parsed, token) {
+        (Ok(parsed), Ok(_)) => {
+            // A begin signs its pending move request's revision.
+            let named = if parsed == knotrel_cluster::TransferStep::Begin {
+                pending_request_of(source, request).await
+            } else {
+                revision
+            };
+            Some(sign(source, signer, parsed, request, named).await)
+        }
         _ => None,
     };
     step_signed(source, step, request, revision, signature.as_ref()).await
 }
 
+/// The revision of the pending move request of `request`'s graph, as its
+/// source `source` reads it, which a begin signs; `None` without one.
+async fn pending_request_of(
+    source: &Node,
+    request: &knotrel_cluster::TransferRequest,
+) -> Option<knotrel_cluster::Revision> {
+    let plane = source.cluster().plane();
+    let found = plane.move_request(request.graph.clone()).await.unwrap();
+    found
+        .filter(|found| found.value.state == knotrel_cluster::MoveRequestState::Pending)
+        .map(|found| found.revision)
+}
+
 /// `signer`'s signature, made by its plane, of step `step` of the move
-/// `request` names from `source`, expecting the record at `revision`.
+/// `request` names from `source`, naming `revision` (for a begin, its
+/// pending move request's).
 async fn sign(
     source: &Node,
     signer: &Node,
@@ -1356,10 +1377,12 @@ async fn layout2_an_import_waits_for_a_move_the_source_opened() {
 /// Signed steps (ADR 0052) with `off`: while n1 holds a move request
 /// naming n2, a step without n2's signature, with a damaged one, another
 /// node's (n3's), another step's, or one signed for another revision is
-/// refused with 403 `transfer_refused` and writes nothing; n2's own
-/// signature opens and aborts the move. Once the destination has failed
-/// the request after the abort, as it does, the captured begin opens
-/// nothing again.
+/// refused with 403 `transfer_refused` and writes nothing, and so is a
+/// begin not signed for the pending request; n2's own signature opens and
+/// aborts the move. The captured begin then opens nothing: while the
+/// request is still pending (the destination did not learn the abort's
+/// outcome), once the destination failed it, and once the same move is
+/// requested again, when the real destination's new begin succeeds.
 #[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn layout2_a_step_without_the_destinations_signature_writes_nothing() {
@@ -1410,13 +1433,17 @@ async fn layout2_a_step_without_the_destinations_signature_writes_nothing() {
         assert_eq!(body["error"]["code"], "transfer_refused", "{body}");
     };
 
-    // begin: missing, damaged, n3's, and n2's signature of another step.
-    let begin = sign(&n1, &n2, TransferStep::Begin, &to_n2, None).await;
+    // begin: missing, damaged, n3's, n2's signature of another step, and
+    // n2's begin signed without the pending request.
+    let first = pending_request_of(&n1, &to_n2).await.expect("pending");
+    let begin = sign(&n1, &n2, TransferStep::Begin, &to_n2, Some(first)).await;
+    let unbound = sign(&n1, &n2, TransferStep::Begin, &to_n2, None).await;
+    refused(step_signed(&n1, "begin", &to_n2, None, Some(&unbound)).await);
     refused(step_signed(&n1, "begin", &to_n2, None, None).await);
     let mut damaged = begin.clone();
     damaged.signature[10] ^= 0x40;
     refused(step_signed(&n1, "begin", &to_n2, None, Some(&damaged)).await);
-    let by_n3 = sign(&n1, &n3, TransferStep::Begin, &request("n3"), None).await;
+    let by_n3 = sign(&n1, &n3, TransferStep::Begin, &request("n3"), Some(first)).await;
     refused(step_signed(&n1, "begin", &to_n2, None, Some(&by_n3)).await);
     let clear = sign(&n1, &n2, TransferStep::Clear, &to_n2, None).await;
     refused(step_signed(&n1, "begin", &to_n2, None, Some(&clear)).await);
@@ -1439,11 +1466,17 @@ async fn layout2_a_step_without_the_destinations_signature_writes_nothing() {
     refused(step_signed(&n1, "commit", &to_n2, at, Some(&abort)).await);
     assert_eq!(migration(&n1, &id).await, Some(opened.clone()));
 
-    // n2's abort; then n2 fails the request, as a destination does after
-    // an abort, and the captured begin opens nothing.
+    // n2's abort. While the request is still pending, as when n2 did not
+    // learn the abort's outcome, the captured begin opens nothing.
     let (status, body) = step_signed(&n1, "abort", &to_n2, at, Some(&abort)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     cleared(&n1, &id, Duration::from_secs(30)).await;
+    let (status, body) = step_signed(&n1, "begin", &to_n2, None, Some(&begin)).await;
+    assert_eq!(conflict(&body), "migration_aborted", "{status} {body}");
+    assert_eq!(migration(&n1, &id).await, None);
+
+    // n2 fails the request, as a destination does after an abort: the
+    // captured begin opens nothing.
     let pending = n2
         .cluster()
         .plane()
@@ -1460,6 +1493,37 @@ async fn layout2_a_step_without_the_destinations_signature_writes_nothing() {
     let (status, body) = step_signed(&n1, "begin", &to_n2, None, Some(&begin)).await;
     assert_eq!(conflict(&body), "move_request_not_found", "{status} {body}");
     assert_eq!(migration(&n1, &id).await, None);
+
+    // The same move requested again, at the same epoch: the captured
+    // begin names the old request and is refused; n2's new begin, with a
+    // new token, opens the record.
+    let again = send(
+        &n1,
+        "POST",
+        &move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(again.status, StatusCode::ACCEPTED, "{:?}", again.body);
+    let second = pending_request_of(&n1, &to_n2)
+        .await
+        .expect("pending again");
+    assert_ne!(second, first);
+    refused(step_signed(&n1, "begin", &to_n2, None, Some(&begin)).await);
+    assert_eq!(migration(&n1, &id).await, None);
+    let fresh = TransferToken::generate().unwrap();
+    let real = TransferRequest {
+        token: fresh.expose_hex(),
+        ..to_n2.clone()
+    };
+    let (status, body) = step(&n1, &n2, "begin", &real, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let reopened = migration(&n1, &id).await.expect("open");
+    assert_eq!(reopened.value.epoch, Epoch::new(1));
+    let real_abort = Some(reopened.revision);
+    let (status, body) = step(&n1, &n2, "abort", &real, real_abort).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     crash(n1, n1_runtime, &n2).await;
 }
 

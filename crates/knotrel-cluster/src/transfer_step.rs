@@ -96,8 +96,11 @@ impl std::str::FromStr for TransferStep {
 }
 
 /// What a destination signs for one step: the step, the move it belongs
-/// to, a digest of its transfer token and the record revision it expects.
-/// The signing plane adds the layout identifier and the key identifier.
+/// to, a digest of its transfer token and a revision: for
+/// [`TransferStep::Begin`], that of the pending move request it answers, so
+/// a captured `begin` never answers a later request of the same move; for
+/// the other steps, the record revision they expect. The signing plane adds
+/// the layout identifier and the key identifier.
 ///
 /// The token itself is never kept: only its SHA-256, so the statement can
 /// be logged or shown.
@@ -135,15 +138,18 @@ pub struct TransferStepStatement {
     pub destination: ClusterNodeId,
     /// The SHA-256 of the transfer token's 32 bytes.
     pub token_digest: [u8; 32],
-    /// The record revision the step expects; `None` for
-    /// [`TransferStep::Begin`], which expects no record.
+    /// For [`TransferStep::Begin`], the revision of the pending move
+    /// request it answers (the request's revision stays the same while it
+    /// is pending, and a new request has a new one); for the other steps,
+    /// the record revision they expect. `None` is signed as 0, which no
+    /// etcd revision is.
     pub expected_revision: Option<Revision>,
 }
 
 impl TransferStepStatement {
     /// The statement of `step` for the move of `graph` at `epoch` from
-    /// `source` to `destination` with transfer token `token`, expecting
-    /// the record at `expected_revision`.
+    /// `source` to `destination` with transfer token `token`, naming
+    /// `expected_revision` (see the field).
     #[must_use]
     pub fn new(
         step: TransferStep,

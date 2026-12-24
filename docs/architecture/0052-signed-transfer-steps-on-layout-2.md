@@ -66,19 +66,24 @@ ownership". On layout 2 with `off` neither holds.
      cluster never verifies;
    - the graph, the epoch, the source and the destination;
    - the SHA-256 of the transfer token;
-   - the record revision the step expects, or 0 for `begin`, which expects
-     none;
+   - for `begin`, the revision of the pending move request it answers,
+     which stays the same while the request is pending (a new request,
+     even of the same move, has a new one); for the other steps, the
+     record revision they expect;
    - the key identifier.
-3. **What the source accepts.** Before it reads or writes anything for the
-   step, the source reads, from etcd, the destination's key record
-   `admin/keys/<destination>/<kid>` and the layout record. It accepts the
+3. **What the source accepts.** Before it reads the graph or writes
+   anything for the step, the source reads, from etcd at its current
+   revision (never from a cache), the destination's key record
+   `admin/keys/<destination>/<kid>` and the layout record, and for `begin`
+   the pending move request it recorded naming that destination. So a key
+   retired or revoked is refused from the next step on. It accepts the
    step only if:
    - the key record names the destination and is **active** (a retired or
      revoked key is refused);
    - the key identifier is that of the public key the record holds;
    - the signature verifies over the statement the source builds itself
-     from the request, its own node identifier and its own layout
-     identifier.
+     from the request, its own node identifier, its own layout identifier
+     and, for `begin`, the request it read.
 
    A missing, malformed or wrong signature, another node's key, another
    step's or another move's signature, a retired or revoked key: refused,
@@ -99,21 +104,33 @@ ownership". On layout 2 with `off` neither holds.
   against any other move it is refused, because the token differs.
 - `begin` while its move is open: it answers the open record, as a repeat
   after a lost answer does today.
-- `begin` after its move was aborted: refused while the move request is
-  failed or gone, which is what the destination does after an abort. If
-  the abort's outcome was unknown, the request stays pending while the
-  destination settles it; a replay in that window reopens the move with
-  the old token, and the destination's next `begin`, with a new token, is
-  refused. Only a party that captured the request can do this, which with
-  `off` means reading the internal traffic (condition 3 excludes it) and
-  with `mutual` is impossible.
+- `begin` for a later request of the same move (an abort keeps the epoch,
+  and the operator may request the same move again): refused, because
+  the signature names the earlier request.
+- `begin` after its move ended, for the same request: the source keeps,
+  in memory, the request revision and token digest of each `begin` it
+  accepted, and refuses a repeat whose move is no longer open (409
+  `migration_aborted`), even while the request is still pending because
+  the destination did not learn the abort's outcome. Once the destination
+  failed or removed the request, it is refused anyway.
+- The one gap: a source restarted between that abort and the
+  destination's failure of the request has forgotten the `begin`, and a
+  replay then reopens the move with the old token. The destination's own
+  next `begin` is refused, and it cannot abort that record (the token
+  differs); the record ends when the token holder's cutover runs out (the
+  source aborts once the bound passes) or when the source restarts again
+  (a restarted source aborts every copying move). Only a party that
+  captured the request can do this, which with `off` means reading the
+  internal traffic (condition 3 excludes it) and with `mutual` is
+  impossible.
 
 **What remains.** The `cutover` route and the transfer routes (checkpoint,
 log, snapshot) still rely on the token alone with `off`, as on layout 1.
 After `begin` the token is in the source's migration record, which every
-node can read. A node holding it can still pull the graph's data and
-trigger the cutover (writes suspended up to the bound), as on layout 1;
-it can no longer commit, abort or open a move.
+node can read. A node holding it can still pull the graph's data, and can
+suspend the graph's writes for up to the cutover bound each time it
+triggers a cutover, as on layout 1; it can no longer commit, abort or
+open a move.
 
 ## Alternatives considered
 

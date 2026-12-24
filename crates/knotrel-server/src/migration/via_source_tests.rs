@@ -130,9 +130,11 @@ fn the_debug_form_never_shows_the_token() {
 
 #[tokio::test]
 async fn begin_records_the_token_first_and_an_unreachable_source_leaves_the_outcome_unknown() {
-    let plane: Arc<dyn ControlPlane> = Arc::new(crate::scripted_plane::ScriptedPlane::new(
+    let scripted = crate::scripted_plane::ScriptedPlane::new(
         knotrel_cluster::MemoryControlPlane::new().connect(),
-    ));
+    );
+    scripted.answer_move_request(pending("n1", "n2"));
+    let plane: Arc<dyn ControlPlane> = Arc::new(scripted);
     let recorded = Arc::new(Mutex::new(None::<String>));
     let record = Arc::clone(&recorded);
     // Nothing listens on port 1.
@@ -215,12 +217,70 @@ async fn begin_records_the_token_first_and_an_unreachable_source_leaves_the_outc
     ));
 }
 
+/// A pending request of graph `g` from `source` to `destination`, at
+/// revision 5.
+fn pending(source: &str, destination: &str) -> Versioned<knotrel_cluster::MoveRequest> {
+    Versioned {
+        value: knotrel_cluster::MoveRequest {
+            graph: GraphId::new("g").unwrap(),
+            source: node(source),
+            destination: node(destination),
+            requested_at_ms: 0,
+            state: knotrel_cluster::MoveRequestState::Pending,
+        },
+        revision: Revision::new(5),
+    }
+}
+
+/// A begin answers the pending move request from the source to this node
+/// (ADR 0052): without one, or with one to another node, nothing is sent.
+#[tokio::test]
+async fn a_begin_without_its_move_request_is_not_sent() {
+    for request in [None, Some(pending("n1", "n3")), Some(pending("n4", "n2"))] {
+        let scripted = crate::scripted_plane::ScriptedPlane::new(
+            knotrel_cluster::MemoryControlPlane::new().connect(),
+        );
+        if let Some(request) = request {
+            scripted.answer_move_request(request);
+        }
+        let via = ViaSource::new(
+            Arc::new(scripted),
+            &InternalClient::plain(),
+            Some((node("n1"), "http://127.0.0.1:1".to_owned())),
+            node("n2"),
+            Epoch::new(1),
+            None,
+            Box::new(|_| Ok(())),
+        );
+        let begun = via
+            .begin_migration(NewMigration {
+                graph: GraphId::new("g").unwrap(),
+                source: node("n1"),
+                destination: node("n2"),
+                token: knotrel_cluster::TransferToken::generate().unwrap(),
+            })
+            .await;
+        assert_eq!(
+            begun.map(|_| ()),
+            Err(ControlPlaneError::Conflict(Conflict::MoveRequestNotFound))
+        );
+    }
+}
+
 /// A destination whose plane cannot sign the step (ADR 0052) sends
 /// nothing: the step fails before any request leaves the node.
 #[tokio::test]
 async fn a_step_that_cannot_be_signed_is_not_sent() {
-    let plane: Arc<dyn ControlPlane> =
-        Arc::new(knotrel_cluster::MemoryControlPlane::new().connect());
+    let scripted = crate::scripted_plane::ScriptedPlane::new(
+        knotrel_cluster::MemoryControlPlane::new().connect(),
+    );
+    scripted.answer_move_request(pending("n1", "n2"));
+    scripted.fail(
+        "sign_transfer_step",
+        ControlPlaneError::Invalid("no key".to_owned()),
+        2,
+    );
+    let plane: Arc<dyn ControlPlane> = Arc::new(scripted);
     // Nothing listens on port 1: a request sent would be an unknown outcome.
     let via = ViaSource::new(
         plane,

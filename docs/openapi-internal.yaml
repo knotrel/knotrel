@@ -356,7 +356,8 @@ paths:
           description: |
             `migration_conflict`, nothing written: `move_request_not_found` (no pending move
             request of this source names this destination, for example once withdrawn),
-            `not_owner`, `epoch_mismatch`, `graph_not_found`, `migration_open` or another
+            `migration_aborted` (this request was begun with this token before, and that move
+            ended), `not_owner`, `epoch_mismatch`, `graph_not_found`, `migration_open` or another
             conflict of the source's control plane.
           content:
             application/json:
@@ -635,10 +636,12 @@ components:
         The destination's Ed25519 signature of the step, 128 lowercase hexadecimal characters
         (layout 2, ADR 0052, proposed). It signs, under the domain `knotrel/v1/transfer-step`,
         the step, the cluster's layout identifier, the graph, the epoch, the source, the
-        destination, the SHA-256 of the transfer token, the revision of
-        `X-Knotrel-Migration-Revision` (0 without one) and the key identifier. The source
-        checks it, before it reads or writes anything for the step, against the destination's
-        key record, which must be active; in both internal TLS modes.
+        destination, the SHA-256 of the transfer token, a revision and the key identifier. The
+        revision is, for `begin`, that of the pending move request the step answers (not sent:
+        the source reads the request), and otherwise that of
+        `X-Knotrel-Migration-Revision` (0 without one). The source checks it, before it reads
+        the graph or writes anything for the step, against the destination's key record read
+        at etcd's current revision, which must be active; in both internal TLS modes.
       schema:
         type: string
         pattern: '^[0-9a-f]{128}$'

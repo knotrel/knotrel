@@ -116,6 +116,9 @@ impl ViaSource {
     /// The request carries this node's signature of the step (ADR 0052,
     /// proposed), made by the node's plane with its signing key; a step
     /// that cannot be signed is not sent.
+    /// For `begin`, `revision` is the revision of the pending move request
+    /// it answers: it is signed, not sent, and the source signs the request
+    /// it reads.
     async fn send(
         &self,
         graph: &GraphId,
@@ -142,6 +145,7 @@ impl ViaSource {
             revision,
         );
         let signature = self.plane.sign_transfer_step(statement).await?;
+        let sent = revision.filter(|_| step != TransferStep::Begin);
         let request = TransferRequest {
             graph: graph.clone(),
             epoch: self.epoch,
@@ -153,10 +157,31 @@ impl ViaSource {
         // The request may have been delivered: the caller settles the
         // outcome by reading the record.
         let (status, body) = peer
-            .coordinate(step, revision, &signature)
+            .coordinate(step, sent, &signature)
             .await
             .map_err(ControlPlaneError::OutcomeUnknown)?;
         answer(status, &body)
+    }
+
+    /// The revision of the pending move request of `graph` from the source
+    /// to this node, which a `begin` answers and signs (ADR 0052), read from
+    /// the node's plane.
+    ///
+    /// # Errors
+    ///
+    /// [`Conflict::MoveRequestNotFound`] without one; the plane's error.
+    async fn requested(&self, graph: &GraphId) -> ControlPlaneResult<Revision> {
+        let source = self.source.as_ref().map(|(source, _)| source);
+        match self.plane.move_request(graph.clone()).await? {
+            Some(requested)
+                if requested.value.state == knotrel_cluster::MoveRequestState::Pending
+                    && Some(&requested.value.source) == source
+                    && requested.value.destination == self.destination =>
+            {
+                Ok(requested.revision)
+            }
+            _ => Err(ControlPlaneError::Conflict(Conflict::MoveRequestNotFound)),
+        }
     }
 
     /// The record after a step the source answered at `revision`, read from
@@ -358,7 +383,10 @@ impl ControlPlane for ViaSource {
                 ControlPlaneError::Unavailable(format!("the move cannot be recorded here: {error}"))
             })?;
             *self.token.lock() = Some(token);
-            let revision = self.send(&request.graph, TransferStep::Begin, None).await?;
+            let requested = self.requested(&request.graph).await?;
+            let revision = self
+                .send(&request.graph, TransferStep::Begin, Some(requested))
+                .await?;
             self.record_at(request.graph, revision).await
         })
     }

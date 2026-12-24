@@ -133,6 +133,54 @@ struct Internal {
     /// Internal mutual TLS: every request's client certificate must
     /// identify the node it needs. `None` with `off`.
     tls: Option<Arc<InternalTls>>,
+    /// The `begin` steps this node, as a layout-2 source, accepted
+    /// ([`Begun`]).
+    begun: Arc<parking_lot::Mutex<Begun>>,
+}
+
+/// The `begin` steps a layout-2 source accepted, per graph: the revision of
+/// the move request they answered and the digests of their tokens
+/// (ADR 0052). A `begin` whose request and token were accepted before is
+/// answered with the open record if that token's record is still open, and
+/// refused otherwise: the move it opened ended, and a captured request
+/// replayed after an abort, even one whose outcome the destination did not
+/// learn, opens nothing.
+///
+/// Only the latest request of each graph is kept (a later request has
+/// another revision, and the signature binds `begin` to its request), with
+/// at most [`MAX_BEGUN`] tokens: O(graphs moved from this node) space, O(1)
+/// work per step. The state lives in memory: a restarted source aborts every
+/// copying move it finds ([`super::recovery`]), and only that restart
+/// forgets it.
+#[derive(Default)]
+struct Begun(std::collections::HashMap<GraphId, (Revision, Vec<[u8; 32]>)>);
+
+/// The most tokens [`Begun`] keeps for one move request. A destination
+/// begins a request once, and again only after an outcome it could not
+/// read; the oldest token is forgotten first.
+const MAX_BEGUN: usize = 16;
+
+impl Begun {
+    /// Whether `token` began the move request at `request` of `graph`.
+    fn contains(&self, graph: &GraphId, request: Revision, token: &[u8; 32]) -> bool {
+        self.0
+            .get(graph)
+            .is_some_and(|(at, tokens)| *at == request && tokens.contains(token))
+    }
+
+    /// Records that `token` began the move request at `request` of `graph`.
+    fn insert(&mut self, graph: GraphId, request: Revision, token: [u8; 32]) {
+        let entry = self.0.entry(graph).or_insert((request, Vec::new()));
+        if entry.0 != request {
+            *entry = (request, Vec::new());
+        }
+        if !entry.1.contains(&token) {
+            if entry.1.len() == MAX_BEGUN {
+                entry.1.remove(0);
+            }
+            entry.1.push(token);
+        }
+    }
 }
 
 /// The routes of the internal listener, for a node with data directory
@@ -170,6 +218,7 @@ pub(crate) fn router(
             exports,
             data_dir,
             tls,
+            begun: Arc::default(),
         })
         .merge(listing)
 }
@@ -684,15 +733,22 @@ fn coordinating(internal: &Internal) -> Result<&crate::cluster::ClusterNode, Ref
 /// The request of step `step`: the presented transfer request, on a
 /// layout-2 node, once the client certificate identifies its destination
 /// (with `mutual`) and, in both modes, the destination's signature of the
-/// step verifies ([`signed`]). Nothing is read or written for the step
-/// before.
+/// step verifies ([`signed`]), with the statement it signs. The graph is
+/// not read and nothing is written for the step before.
 async fn step_request<'a>(
     internal: &'a Internal,
     peer: Option<&PeerChain>,
     step: TransferStep,
     graph_id: &str,
     headers: &HeaderMap,
-) -> Result<(&'a crate::cluster::ClusterNode, TransferRequest), Refusal> {
+) -> Result<
+    (
+        &'a crate::cluster::ClusterNode,
+        TransferRequest,
+        TransferStepStatement,
+    ),
+    Refusal,
+> {
     let request = presented(graph_id, headers)?;
     let cluster = coordinating(internal)?;
     identified(
@@ -703,16 +759,42 @@ async fn step_request<'a>(
         &request.graph,
     )
     .await?;
-    signed(cluster, step, &request, headers).await?;
-    Ok((cluster, request))
+    let statement = signed(cluster, step, &request, headers).await?;
+    Ok((cluster, request, statement))
+}
+
+/// The revision of the pending move request a `begin` of `request`
+/// answers: one this node recorded, as the graph's owner, that names the
+/// request's destination. A `begin` signs it (ADR 0052), so a captured
+/// `begin` never answers a later request of the same move. Without one,
+/// 409 `move_request_not_found`; the graph is not read.
+async fn pending_request(
+    cluster: &crate::cluster::ClusterNode,
+    request: &TransferRequest,
+) -> Result<Revision, Refusal> {
+    let me = cluster.node_id();
+    let requested = cluster.plane().move_request(request.graph.clone()).await?;
+    match requested {
+        Some(requested)
+            if requested.value.state == MoveRequestState::Pending
+                && requested.value.source == *me
+                && requested.value.destination == request.destination
+                && request.destination != *me =>
+        {
+            Ok(requested.revision)
+        }
+        _ => Err(Refusal::conflict(&Conflict::MoveRequestNotFound)),
+    }
 }
 
 /// Checks the destination's signature of step `step` of `request`
 /// ([ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md),
-/// proposed): this node builds the signed statement itself, from the
-/// request, its own identifier as the source and the revision the step
-/// expects, and the control plane checks it against the destination's
-/// active key record, read from the store.
+/// proposed) and returns the statement it signs: this node builds it
+/// itself, from the request, its own identifier as the source and the
+/// revision the step names (for `begin`, that of the pending move request
+/// it reads, [`pending_request`]; otherwise the revision the step
+/// expects), and the control plane checks it against the destination's
+/// active key record, read from the store at its current revision.
 ///
 /// A malformed token answers 400 `invalid_transfer_request`. A missing or
 /// malformed signature, or one the plane refuses, answers 403
@@ -723,7 +805,7 @@ async fn signed(
     step: TransferStep,
     request: &TransferRequest,
     headers: &HeaderMap,
-) -> Result<(), Refusal> {
+) -> Result<TransferStepStatement, Refusal> {
     let refused = || Refusal::from(ExportError::Refused);
     let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let token = TransferToken::from_hex(&request.token)
@@ -732,9 +814,10 @@ async fn signed(
         return Err(refused());
     };
     let signature = TransferStepSignature::from_hex(kid, signature).map_err(|_| refused())?;
-    let expected = match headers.get(REVISION_HEADER) {
-        None => None,
-        Some(_) => Some(expected_revision(headers)?),
+    let expected = match (step, headers.get(REVISION_HEADER)) {
+        (TransferStep::Begin, _) => Some(pending_request(cluster, request).await?),
+        (_, None) => None,
+        (_, Some(_)) => Some(expected_revision(headers)?),
     };
     let statement = TransferStepStatement::new(
         step,
@@ -747,10 +830,10 @@ async fn signed(
     );
     match cluster
         .plane()
-        .verify_transfer_step(statement, signature)
+        .verify_transfer_step(statement.clone(), signature)
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(statement),
         Err(ControlPlaneError::Conflict(_) | ControlPlaneError::Invalid(_)) => {
             tracing::warn!(
                 graph_id = request.graph.as_str(),
@@ -832,16 +915,18 @@ async fn open_step(
 /// opens the migration record of the graph to the presented destination,
 /// with the presented token, at the presented epoch. Only for a pending
 /// move request this node recorded, as the graph's owner, that names this
-/// destination: a node cannot make itself a move's destination. Answers
-/// the record's revision; repeated with the same token after a lost
-/// answer, it answers the open record that token opened.
+/// destination: a node cannot make itself a move's destination. The
+/// destination's signature names that request ([`pending_request`]).
+/// Answers the record's revision; repeated with the same token after a lost
+/// answer, it answers the open record that token opened, and once that
+/// move ended it is refused with `migration_aborted` ([`Begun`]).
 async fn begin_step(
     State(internal): State<Internal>,
     peer: Option<Extension<PeerChain>>,
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(
+    let (cluster, request, statement) = step_request(
         &internal,
         peer.as_deref(),
         TransferStep::Begin,
@@ -860,13 +945,26 @@ async fn begin_step(
     {
         return Ok(written(&record));
     }
-    let requested = plane.move_request(request.graph.clone()).await?;
-    let requested = requested.is_some_and(|requested| {
-        requested.value.state == MoveRequestState::Pending
-            && requested.value.source == *me
-            && requested.value.destination == request.destination
-    });
-    if !requested || request.destination == *me {
+    // The signed request; `step_request` read it pending.
+    let at = statement
+        .expected_revision
+        .expect("a begin's statement names its move request");
+    // A begin of this request and token accepted before, whose record is no
+    // longer open: the move it opened ended, and a replay opens nothing.
+    if internal
+        .begun
+        .lock()
+        .contains(&request.graph, at, &statement.token_digest)
+    {
+        tracing::warn!(
+            graph_id = request.graph.as_str(),
+            destination = request.destination.as_str(),
+            "a begin repeated after its move ended was refused"
+        );
+        return Err(Refusal::conflict(&Conflict::MigrationAborted));
+    }
+    // Still the signed request: a later one has another revision.
+    if pending_request(cluster, &request).await? != at {
         return Err(Refusal::conflict(&Conflict::MoveRequestNotFound));
     }
     let entry = plane
@@ -890,7 +988,16 @@ async fn begin_step(
         destination: request.destination.clone(),
         token,
     };
-    let record = plane.begin_migration(new).await.map_err(step_error)?;
+    let begun = plane.begin_migration(new).await;
+    // Begun, or maybe begun: a later begin of this request and token opens
+    // nothing new once that move ended.
+    if matches!(&begun, Ok(_) | Err(ControlPlaneError::OutcomeUnknown(_))) {
+        internal
+            .begun
+            .lock()
+            .insert(request.graph.clone(), at, statement.token_digest);
+    }
+    let record = begun.map_err(step_error)?;
     tracing::info!(graph = %request.graph, destination = %request.destination, epoch = request.epoch.get(), "migration record opened for the destination");
     Ok(written(&record))
 }
@@ -905,7 +1012,7 @@ async fn commit_step(
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(
+    let (cluster, request, _) = step_request(
         &internal,
         peer.as_deref(),
         TransferStep::Commit,
@@ -933,7 +1040,7 @@ async fn abort_step(
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(
+    let (cluster, request, _) = step_request(
         &internal,
         peer.as_deref(),
         TransferStep::Abort,
@@ -967,7 +1074,7 @@ async fn clear_step(
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(
+    let (cluster, request, _) = step_request(
         &internal,
         peer.as_deref(),
         TransferStep::Clear,
