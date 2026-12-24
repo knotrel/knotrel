@@ -552,6 +552,75 @@ async fn exclusion_then_adoption() {
     operator.readmit(&a.id).await.expect("readmits");
 }
 
+/// ADR 0051 on etcd: a holder excluded during its cutover. Its commit,
+/// built before the exclusion and delivered after, is refused for lack of
+/// permission; once the exclusion is complete the graph is adopted over the
+/// open cutover, and readers no longer show the abandoned move.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_holder_excluded_in_its_cutover_cannot_commit_and_is_adopted() {
+    use super::TestFault::HoldRequest;
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let record =
+        a.cp.begin_migration(NewMigration {
+            graph: g.clone(),
+            source: a.id.clone(),
+            destination: b.id.clone(),
+            token: TransferToken::generate().expect("token"),
+        })
+        .await
+        .expect("begins");
+    let record =
+        a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+            .await
+            .expect("cuts over");
+    // Held: a's commit, built and authorized before the exclusion.
+    a.cp.faults.arm(HoldRequest);
+    unknown(a.cp.commit_migration(g.clone(), record.revision).await);
+    let ttl = Duration::from_secs(TTL_SECS);
+    let exclusion = operator.exclude(&a.id, ttl, 0.01).await.expect("excludes");
+    let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+    assert!(
+        matches!(&late[0], Err(failure) if super::is_permission_denied(failure)),
+        "{late:?}"
+    );
+    let open =
+        c.cp.migration(g.clone())
+            .await
+            .unwrap()
+            .expect("still open");
+    assert!(
+        matches!(open.value.state, crate::MigrationState::Cutover { .. }),
+        "{open:?}"
+    );
+    // Once the exclusion is complete, the adoption ignores the cutover.
+    tokio::time::sleep_until(exclusion.complete_at.into()).await;
+    operator.assign_adoption(&g, &c.id).await.expect("assigns");
+    let entry = c.cp.graph(g.clone()).await.unwrap().expect("entry");
+    let claim =
+        c.cp.adopt(
+            ClaimRequest {
+                graph: g.clone(),
+                node: c.id.clone(),
+                lease: c.lease,
+                expected_epoch: entry.value.epoch,
+            },
+            a.id.clone(),
+        )
+        .await
+        .expect("c adopts over the abandoned cutover");
+    assert_eq!(claim.value.owner, c.id);
+    assert_eq!(owner(&b, &g).await, Some(c.id.clone()));
+    assert_eq!(b.cp.migration(g.clone()).await.unwrap(), None);
+    operator.readmit(&a.id).await.expect("readmits");
+}
+
 /// Two operator tools assign the same graph to different nodes at once
 /// (ADR 0047 decision 2): at most one candidate adopts, and the graph has
 /// one holder.

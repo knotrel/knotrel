@@ -78,9 +78,10 @@ pub(crate) enum Mutation {
     /// previous holder's open cutover, whether or not its exclusion is
     /// complete.
     CutoverWithoutExclusion,
-    /// ADR 0051 without its compares: an adoption's transactions compare
-    /// only the adopter's own keys, not the previous holder's records or
-    /// the operator record.
+    /// ADR 0051 without its compares: the adopter's transaction compares
+    /// only its own keys, not the previous holder's records or the
+    /// operator record (the operator's own transaction keeps its compares,
+    /// ADR 0047 decision 2).
     AdoptionWithoutCompares,
     /// Both of the above at once: an adoption over any open cutover, with
     /// transactions that compare only the adopter's own keys.
@@ -967,7 +968,6 @@ fn translate<T: Send + 'static>(
         cmps,
         writer,
         tenant_of_take_over.is_some() && !adopt,
-        adopt,
     );
     let mut txns = Vec::new();
     let mut pre_written = BTreeSet::new();
@@ -1010,6 +1010,21 @@ fn translate<T: Send + 'static>(
         })
         .filter(|cmp| !pre_written.contains(&cmp.key) || ops.fresh.contains(&cmp.key))
         .collect();
+    // A gate mutant: the adopter's transaction compares only its own keys
+    // (the operator's record transaction keeps its compares).
+    #[cfg(test)]
+    let cmps = if adopt
+        && plane
+            .mutation
+            .is_some_and(Mutation::drops_adoption_compares)
+    {
+        let prefix = format!("n/{writer}/");
+        cmps.into_iter()
+            .filter(|cmp| cmp.key.starts_with(&prefix))
+            .collect()
+    } else {
+        cmps
+    };
     txns.push(Txn {
         actor: Principal::Node(writer.clone()),
         cmps,
@@ -1206,14 +1221,9 @@ fn mutated(
     mut cmps: Vec<Cmp>,
     writer: &ClusterNodeId,
     take_over: bool,
-    adopt: bool,
 ) -> Vec<Cmp> {
     match mutation {
         Some(Mutation::ClaimWithoutRecordCompares) if take_over => {
-            let prefix = format!("n/{writer}/");
-            cmps.retain(|cmp| cmp.key.starts_with(&prefix));
-        }
-        Some(mutation) if adopt && mutation.drops_adoption_compares() => {
             let prefix = format!("n/{writer}/");
             cmps.retain(|cmp| cmp.key.starts_with(&prefix));
         }

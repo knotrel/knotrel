@@ -54,6 +54,13 @@ holder's own migration if all of these hold:
 
 No key, value or format is added.
 
+**What gives safety.** The claim and lease rule: an adoption, like every
+claim, requires the previous holder's claim to be gone, and a node serves,
+reads included, only while it holds its claim and its local lease deadline
+has not passed (`ClusterNode::serves`). The exclusion's wait outlasts that
+deadline. The condition on the exclusion and the compares are guards on top
+of it.
+
 **Why a commit by the old holder and the adoption can never both
 succeed.**
 - Once the exclusion is complete, the old holder has no write role, so etcd
@@ -62,16 +69,33 @@ succeed.**
   compares the old holder's migration record and graph record. Both changed
   when the commit applied, so the adoption writes nothing. The destination
   then takes the graph over as usual.
-- If the adoption applied first, a commit could only apply against a record
-  that is no longer current. The reader ranks records by their received
-  epoch, and the adopter's record is above the old holder's. And the old
-  holder cannot write anyway.
+- If the adoption applied first, the old holder can no longer write. A
+  commit would also apply against a record that is no longer current: the
+  reader ranks records by their received epoch, and the adopter's is above
+  the old holder's.
 
-**Why the exclusion is still required, not just the compares.** During a
-cutover the source keeps serving reads while it holds its claim (ADR 0028
-decision 5). A source that is only unreachable may still hold its claim
-and serve reads. The exclusion revokes its lease, which ends the claim, and
-its wait outlasts the node's local deadline.
+**What each guard is worth** (the #409 model gate, which models the reads a
+source serves during a cutover; details and counts in section 5 of the
+[gate document](../design/layout2-model-gate.md)):
+- **Without the exclusion condition** (an adoption as soon as the holder is
+  unreachable): caught (P1a). The operator's lease revoke removes the claim
+  at once, but a partitioned source still serves reads until its local
+  deadline. Adopting before the exclusion's wait makes two nodes serve.
+- **Without the compares alone:** not caught. The excluded holder has no
+  write role, so nothing it sends applies; the compares are redundant given
+  the exclusion and the claim and lease rule. They cover assumptions the
+  model does not represent: an operator who writes an adoption record
+  without completing the exclusion, or a role revoke that did not apply.
+  A clock three times outside the bound ρ produced no violation either,
+  with or without them.
+- **Without the exclusion condition and the compares:** caught (P1a), as
+  without the exclusion.
+- **Without the claim condition, the exclusion and the compares:** caught
+  (P1a). With the exclusion put back, not caught: the exclusion alone
+  prevents it. With the compares put back, caught: the compares alone do
+  not.
+
+The approved rule keeps both guards.
 
 **The abandoned move.** After the adoption, readers no longer show the old
 holder's migration (ADR 0037: only the current holder's record, or the

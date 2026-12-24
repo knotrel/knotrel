@@ -4496,6 +4496,7 @@ pub(crate) fn cutover_runs_recorded(
         AfterCutover::Excluded { partitioned: false },
         AfterCutover::Excluded { partitioned: true },
         AfterCutover::CommitFirst,
+        AfterCutover::CommitAnswerLost,
         AfterCutover::Partitioned,
         AfterCutover::Down,
     ]
@@ -6265,6 +6266,8 @@ mod exclusion {
         Excluded { partitioned: bool },
         /// a commits, then the operator excludes it.
         CommitFirst,
+        /// a's commit applies but its answer is lost; nobody is excluded.
+        CommitAnswerLost,
         /// a is partitioned and never excluded.
         Partitioned,
         /// a is down and never excluded.
@@ -6283,6 +6286,9 @@ mod exclusion {
         over_cutover: u64,
         /// Whether a's commit, tried after the adoption, applied.
         late_commit_applied: bool,
+        /// Whether a still served reads right after a commit whose answer
+        /// it lost.
+        reads_after_lost_commit: bool,
     }
 
     /// a serves g1 and moves it to b until the cutover; then `after`, with
@@ -6342,6 +6348,7 @@ mod exclusion {
             "a's move is in cutover: {:?}",
             state(&w)
         );
+        let mut reads_after_lost_commit = false;
         match after {
             AfterCutover::Excluded { partitioned } => {
                 if partitioned {
@@ -6356,6 +6363,15 @@ mod exclusion {
                 w.healing = false;
                 assert!(matches!(state(&w), Some(MigrationState::Committed { .. })));
                 w.exclude(&a);
+            }
+            AfterCutover::CommitAnswerLost => {
+                w.healing = true;
+                w.node_mut(&a).faults.push(FaultKind::LostAnswer);
+                w.act(&a, &g, Action::Commit, la);
+                w.check_event(Some((Transition::Commit, &a)));
+                w.healing = false;
+                assert!(matches!(state(&w), Some(MigrationState::Committed { .. })));
+                reads_after_lost_commit = w.serving_reads(&a, &g).is_some();
             }
             AfterCutover::Partitioned => w.node_mut(&a).partitioned_until = w.now + 3 * TTL_MS,
             AfterCutover::Down => {
@@ -6417,6 +6433,7 @@ mod exclusion {
             refused_in_cutover: w.outcome.adoptions_refused_in_cutover,
             over_cutover: w.outcome.adoptions_over_cutover,
             late_commit_applied,
+            reads_after_lost_commit,
         }
     }
 
@@ -6445,6 +6462,21 @@ mod exclusion {
         assert_eq!(run.violation, None);
         assert_eq!(run.holder, Some(id("b")));
         assert_eq!(run.over_cutover, 0);
+    }
+
+    /// A source that lost its commit's answer keeps serving reads (the
+    /// server's gate closes writes only) until it reads the outcome or its
+    /// local deadline passes; the destination takes over only once the
+    /// source's claim is gone, so no two nodes serve (P1a).
+    #[test]
+    fn a_source_that_lost_its_commit_answer_serves_reads_until_it_learns_it() {
+        let run = after_cutover(None, AfterCutover::CommitAnswerLost, 11);
+        assert!(
+            run.reads_after_lost_commit,
+            "a stopped before learning its commit"
+        );
+        assert_eq!(run.violation, None);
+        assert_eq!(run.holder, Some(id("b")));
     }
 
     #[test]
