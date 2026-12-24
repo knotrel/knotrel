@@ -48,12 +48,12 @@ The server does not provide any of the following:
 
 | Resource | Bound |
 | --- | --- |
-| Request body | 1 MiB, fixed; larger bodies get 413. `POST /v1/feeder/import` is bounded instead by `KNOTREL_MAX_IMPORT_BODY_BYTES` (default 64 MiB): a declared `Content-Length` above it gets 413 before any body byte is read, and a body (chunked included) that grows past it while received gets 413 too. Only the limit answers 413: a body that cannot be read to its end for another reason (client abort, malformed chunked encoding, receive error) gets 400 `invalid_request` (`request body could not be read`), on every route |
+| Request body | 1 MiB, fixed; larger bodies get 413. `POST /v1/feeder/import` is bounded instead by `KNOTREL_MAX_IMPORT_BODY_BYTES` (default 64 MiB), and the [bulk import](#bulk-import-experimental-new-in-18) by the graph limits only: a declared `Content-Length` above it gets 413 before any body byte is read, and a body (chunked included) that grows past it while received gets 413 too. Only the limit answers 413: a body that cannot be read to its end for another reason (client abort, malformed chunked encoding, receive error) gets 400 `invalid_request` (`request body could not be read`), on every route |
 | Batch length | 1–1024 operations, fixed |
 | Queued plus running graph jobs | `KNOTREL_MAX_PENDING_JOBS`, default 32; excess gets 503 `busy`. In source-managed mode, plus `KNOTREL_FEEDER_RESERVED_JOBS` (default 4) for feeder events, barriers and gaps and 2 for feeder sessions and heartbeats; excess on either feeder lane also gets 503 `busy`. `503 import_in_progress` means only that another import holds the single import permit |
 | Graph nodes / edges | `KNOTREL_MAX_NODES` / `KNOTREL_MAX_EDGES`; default 100 000 nodes and 500 000 edges, `unlimited` is an explicit opt-out |
 | Header read and keep-alive idle time | `KNOTREL_HEADER_READ_TIMEOUT_MS`, default 5000 ms |
-| Request time (body receipt plus handling) | `KNOTREL_REQUEST_TIMEOUT_MS`, default 30000 ms |
+| Request time (body receipt plus handling) | `KNOTREL_REQUEST_TIMEOUT_MS`, default 30000 ms. Not applied to the [bulk import](#bulk-import-experimental-new-in-18), whose body may pause for at most `KNOTREL_IMPORT_STALL_TIMEOUT_MS`, default 30000 ms |
 | Concurrent connections | `KNOTREL_MAX_CONNECTIONS`, default 1024; excess gets 503 `too_many_connections` |
 | Feeder source positions | event `source_position` and `prev_source_position`, import `source_position`, `barrier_source_position` (when present): 1 to 256 **bytes** of UTF-8; otherwise 422 `invalid_request`, after the earlier checks of the request (see `applied_source_position` under "Graph identity") |
 | Feeder `event_id` | at most 64 **bytes** of UTF-8; otherwise 422 `invalid_request` |
@@ -440,7 +440,7 @@ query load can never refuse them:
 | Shared | queries, stats, inspection (and every graph job in standalone mode) | `KNOTREL_MAX_PENDING_JOBS` (32) |
 | Feeder data | `/v1/feeder/events`, `/v1/feeder/barrier`, `/v1/feeder/gap` | `KNOTREL_FEEDER_RESERVED_JOBS` (4) |
 | Feeder control | `/v1/feeder/session`, `/v1/feeder/heartbeat` | 2 |
-| Import | `/v1/feeder/import` | 1 |
+| Import | `/v1/feeder/import`, and in every mode the [bulk import](#bulk-import-experimental-new-in-18) | 1 |
 
 A full lane refuses only its own requests, always with `503 busy`: a full
 shared lane answers `busy` to queries while heartbeats and events are still
@@ -789,7 +789,8 @@ immediate exit.
   allowed to receive a complete request head, including the wait for the next
   request on a keep-alive connection. A silent, slow-header or idle connection
   is closed. There is no separate idle setting.
-- **Request.** `KNOTREL_REQUEST_TIMEOUT_MS` bounds body receipt plus handling.
+- **Request.** `KNOTREL_REQUEST_TIMEOUT_MS` bounds body receipt plus handling,
+  on every route except the [bulk import](#bulk-import-experimental-new-in-18).
   When exceeded the client gets 503 `request_timeout` with `Connection: close`.
   Cancelling the handler does not cancel a graph job that was already handed to
   a worker, so **the outcome of a timed-out mutation is unknown**. Reading the
@@ -817,7 +818,7 @@ code, its status and where it comes from (the same table is in the
 | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
 | `backup_corrupt` | 422 | backups: a backup file is missing, truncated, altered or undecodable; nothing was written (experimental, new in 1.4) |
 | `backup_exists` | 409 | `POST /v1/graphs/{graph_id}/backups`: a set with this `backup_id` exists (experimental, new in 1.4) |
-| `backup_in_progress` | 409 | `POST /v1/graphs/{graph_id}/backups`: another backup of this graph runs (experimental, new in 1.4) |
+| `backup_in_progress` | 409 | `POST /v1/graphs/{graph_id}/backups`: another backup of this graph runs (experimental, new in 1.4); bulk import: a backup, replace or import of this graph runs (new in 1.8) |
 | `backup_incomplete` | 409 | backups: the set has no manifest and is not a backup (experimental, new in 1.4) |
 | `backup_not_found` | 404 | backups: no backup with this ID visible to the caller's tenant (experimental, new in 1.4) |
 | `backup_unsupported` | 409 | backups: a graph kind that cannot be backed up or restored, or a set over a server limit (experimental, new in 1.4) |
@@ -829,24 +830,25 @@ code, its status and where it comes from (the same table is in the
 | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
 | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
 | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
-| `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4) |
-| `edge_limit_exceeded` | 422 | operations, batch items, events, import |
+| `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4); bulk import: the disk failed while the files were being exchanged, the outcome is unknown and the graph fails (new in 1.8) |
+| `edge_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
 | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
 | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
 | `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the route's role ([authentication](#authentication-opt-in)) |
 | `generation_exhausted` | 409 | import: the generation counter cannot advance |
-| `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
+| `graph_already_initialized` | 409 | import: `create_only` on an initialized graph; bulk import: the graph was written before (new in 1.8) |
 | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
 | `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
 | `graph_load_failed` | 503 | per-graph routes, only with `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR`: loading the unloaded `bounded` graph from its files failed; it stays unloaded, the next request tries again, other graphs are unaffected (experimental, new in 1.4) |
 | `graph_not_found` | 404 | [graph resources](#graph-resources-experimental-new-in-13) and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
 | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached (experimental); in cluster mode also the tenant's `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` in the whole cluster (new in 1.5) |
-| `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global [memory budget](#memory-budgets-and-residency-experimental-new-in-14); nothing is changed (experimental, new in 1.4) |
+| `graph_too_large` | 409 | `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global [memory budget](#memory-budgets-and-residency-experimental-new-in-14); nothing is changed (experimental, new in 1.4) |
 | `graph_unavailable` | 409 | [per-graph routes](#per-graph-data-routes-experimental-new-in-14): the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
 | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
 | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental); operations, batch on a `durable` graph: the key was committed with a different request (experimental, new in 1.4) |
 | `idempotency_window_full` | 409 | `POST /v1/graphs` of a persisted graph: the tenant already has 256 creation keys within their 24 hours (experimental, new in 1.4) |
-| `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
+| `import_in_progress` | 503 | import, bulk import: another import of either kind holds the import permit (before the body is read) |
+| `import_stalled` | 408 | bulk import: no part of the body arrived for `KNOTREL_IMPORT_STALL_TIMEOUT_MS`; nothing changed (experimental, new in 1.8) |
 | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
 | `inspection_unsupported` | 409 | `GET /v1/nodes/{node}/edges`, `GET /v1/edges` on an engine without adjacency (experimental) |
 | `invalid_batch_size` | 422 | batch: not 1–1024 operations |
@@ -856,26 +858,26 @@ code, its status and where it comes from (the same table is in the
 | `invalid_instance_id` | 400 | every feeder route: `X-Knotrel-Instance-Id` missing or not a valid header value |
 | `invalid_lease_duration` | 400 | session: `lease_duration_ms` outside 1000–60000 |
 | `invalid_node` | 422 | events, import: a node the graph refuses for a reason other than a limit; with lifecycle support, a conflicting duplicate node in an import |
-| `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection and graph resource query errors (422) |
+| `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection and graph resource query errors (422); bulk import: an unreadable body (400), wrong `Content-Type` (415), a malformed or inconsistent line (422) |
 | `lease_expired` | 409 | import, events, gap, barrier: the feeder lease expired |
 | `loading` | 503 | operations in source-managed mode while a baseline loads; in a batch, every item of a 200 |
-| `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
-| `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: only the global [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
-| `mode_conflict` | 409 | every feeder route in standalone mode |
-| `node_limit_exceeded` | 422 | operations, batch items, events, import |
+| `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
+| `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: only the global [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
+| `mode_conflict` | 409 | every feeder route in standalone mode; bulk import: the graph is not durable (new in 1.8) |
+| `node_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
 | `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
 | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
 | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
 | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
 | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity's budget is spent, or the identity table is full; sent with `Retry-After` ([rate limits](#rate-limits)) |
-| `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
-| `self_loop` | 422 | operations, batch items, events, import |
+| `request_timeout` | 503 | any route except the bulk import: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
+| `self_loop` | 422 | operations, batch items, events, import, bulk import |
 | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
 | `session_required` | 409 | heartbeat, import, events, gap, barrier: no registered session |
 | `shutting_down` | 503 | every request except `GET`/`HEAD` on `/health`, `/ready` and `/metrics`, while draining (also unknown routes and other methods on those paths) |
 | `snapshot_failed` | 503 | snapshots: encoding or the snapshot store failed (disk full, permissions); earlier snapshots and the graph are unchanged (experimental) |
-| `snapshot_in_progress` | 409 | snapshots: another snapshot is being taken (experimental) |
+| `snapshot_in_progress` | 409 | snapshots: another snapshot is being taken (experimental); bulk import: a checkpoint of this graph is being published (new in 1.8) |
 | `snapshots_disabled` | 409 | snapshots: no `KNOTREL_SNAPSHOT_DIR` or `KNOTREL_DATA_DIR`, or a created graph whose persistence is not `snapshot` (experimental) |
 | `source_epoch_mismatch` | 409 | events: different `source_epoch`; desynchronizes |
 | `source_mismatch` | 409 | events: different `source_id` |
@@ -977,6 +979,7 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_HEADER_READ_TIMEOUT_MS` | ASCII decimal milliseconds from 1 through 3600000 | `5000` |
 | `KNOTREL_REQUEST_TIMEOUT_MS` | ASCII decimal milliseconds from 1 through 3600000 | `30000` |
 | `KNOTREL_SHUTDOWN_TIMEOUT_MS` | ASCII decimal milliseconds from 1 through 3600000 | `10000` |
+| `KNOTREL_IMPORT_STALL_TIMEOUT_MS` | Experimental (new in 1.8). The longest time a [bulk import](#bulk-import-experimental-new-in-18) waits for the next part of its body. ASCII decimal milliseconds from 1 through 3600000 | `30000` |
 
 Unknown variables in the reserved `KNOTREL_` namespace, empty or non-Unicode
 values, unsupported engines and invalid addresses/limits fail startup. Within
@@ -1147,14 +1150,14 @@ the `default` graph belongs to no tenant.
 | `feeder-data` | `POST /v1/feeder/events` |
 | `import` | `POST /v1/feeder/import` |
 | `read` | also `GET /v1/graphs` and `GET /v1/graphs/{graph_id}`; on a created graph, `POST /v1/graphs/{graph_id}/operations` and `/batch` (queries) and `GET /v1/graphs/{graph_id}/stats` (new in 1.4) |
-| `mutate` | also for `POST /v1/graphs/{graph_id}/operations` and `/batch` containing an operation that is not a query (new in 1.4) |
+| `mutate` | also for `POST /v1/graphs/{graph_id}/operations` and `/batch` containing an operation that is not a query (new in 1.4); alone, `POST /v1/import` and `POST /v1/graphs/{graph_id}/import` (new in 1.8) |
 | `inspect` | also `GET /v1/graphs/{graph_id}/nodes`, `/nodes/{node}`, `/nodes/{node}/edges`, `/edges` (new in 1.4) |
 | `graph-admin` | `POST /v1/graphs`, `PATCH` and `DELETE /v1/graphs/{graph_id}`; `POST /v1/snapshots` (new in 1.3); `POST /v1/graphs/{graph_id}/snapshots` (new in 1.4) |
 | `tenant-admin` | the `tenant` parameter of the graph resource and per-graph routes (acting on another tenant), together with the operation's own role |
 | `cluster-admin` | only in cluster mode: the [cluster administration routes](#cluster-administration-cluster-mode-experimental) under `/v1/cluster/`, which see every node and every tenant's graphs (experimental, new in 1.5). Without cluster mode the role does not exist: like any unknown role, it answers 401 `unauthenticated`, as in 1.4 |
 
 Probes and metrics need an identity too. A mutation needs both `read` and
-`mutate`.
+`mutate`; a bulk import needs `mutate` only.
 
 ### Order, errors and logs
 
@@ -1554,9 +1557,11 @@ sync's duration and never more than 1 ms; a single writer never waits, and
 reads are not held up meanwhile. A request that changes nothing writes no
 record. A crash after the sync and before the response can leave the mutation
 applied: retry it with the same `Idempotency-Key`.
-To load a large graph, send its batches over 8 to 16 parallel connections, so
-that they share syncs (effective from 1.8); batches on different connections
-are applied in no fixed order.
+To load a large graph into an empty one, use the
+[bulk import](#bulk-import-experimental-new-in-18). To add much to a graph that
+has content, send its batches over 8 to 16 parallel connections, so that they
+share syncs (effective from 1.8); batches on different connections are applied
+in no fixed order.
 
 **Mutation idempotency.** `POST /v1/graphs/{graph_id}/operations` and
 `POST /v1/graphs/{graph_id}/batch` on a durable graph (`POST /v1/operations`
@@ -1632,6 +1637,70 @@ every engine.
 | `idempotency_key_reused` | 422 | the key was committed on this graph with a different request (also returned by `POST /v1/graphs`) |
 
 <a id="memory-budgets-and-residency-planned-for-140"></a>
+
+### Bulk import (experimental, new in 1.8)
+
+`POST /v1/graphs/{graph_id}/import` loads a whole graph into a `durable` graph
+that was never written, in one request; `POST /v1/import` does the same for the
+durable default graph (`KNOTREL_MODE=durable`). It is much faster than sending
+the same content as batches, because the graph is built once and synced to disk
+once ([ADR 0048](architecture/0048-bulk-import-of-durable-graphs.md)).
+
+The body has one node or edge per line, as a JSON array of node IDs:
+
+```text
+["1"]
+["2"]
+["3"]
+["1","2"]
+```
+
+```bash
+curl -X POST -H 'Content-Type: application/x-ndjson' -T graph.ndjson \
+  http://127.0.0.1:8080/v1/graphs/$GRAPH_ID/import
+```
+
+```json
+{"graph_id":"g_...","node_count":3,"edge_count":1,"state_version":"4"}
+```
+
+- **Content.** Both ends of every edge must be listed as nodes; the order of the
+  lines does not matter. A repeated node or edge (`["1","2"]` and `["2","1"]`
+  are the same edge), a self-loop, a line over 1024 bytes and a body without
+  nodes are refused with 422, and the message names the line where one line is
+  at fault. Empty lines are ignored. All nodes and edges are enabled.
+- **All or nothing.** 201 means that the complete graph is on disk and serving.
+  After a refusal the graph is empty as before and can be imported again. After
+  a crash at any moment it is empty or complete, never partial.
+- **Only an empty graph.** A graph that was ever written, even if it is empty
+  again, answers 409 `graph_already_initialized`. The graph answers reads and
+  writes while the body arrives; if one of those writes changes it, the import
+  is refused and the write stays.
+- **No answer.** If the connection breaks, or the answer is 503
+  `durability_failed` or `commit_unconfirmed`, read the graph's
+  `state_version` with `GET .../stats`. `"0"` means that nothing was imported:
+  send the request again. Otherwise it equals the nodes plus the edges of the
+  import. After `durability_failed`, restart the server first. There is no
+  `Idempotency-Key`, and repeating a successful import is refused with 409.
+- **Limits.** `KNOTREL_MAX_NODES` and `KNOTREL_MAX_EDGES` apply: raise them for a
+  larger graph. The body has no size limit, and the request time limit does not
+  apply. If no part of the body arrives for `KNOTREL_IMPORT_STALL_TIMEOUT_MS`,
+  the answer is 408 `import_stalled` and nothing changed. A gateway in front of
+  the server may have limits of its own.
+- **Memory.** Until it is published, the import is held in memory beside the
+  graph being built, so the peak is well above the size of the finished graph:
+  plan for more than three times with `compact-bfs`, whose graphs are the
+  smallest, and up to twice with the other engines. With
+  `KNOTREL_MEMORY_BUDGET` this is reserved in the budgets as the body arrives,
+  and an import that does not fit is refused. Without a budget nothing bounds it
+  but the graph limits.
+- **One at a time.** The server runs one import at a time, over all graphs and
+  tenants; another gets 503 `import_in_progress`. A client that sends slowly but
+  steadily keeps the others waiting, so give `mutate` only to clients you trust
+  with that.
+- **Cluster mode.** Send it to the graph's owner. It is refused while the graph
+  is moving to another node (503 `graph_moving`); an upload does not delay a
+  move.
 
 ## Memory budgets and residency (experimental, new in 1.4)
 
@@ -3302,6 +3371,7 @@ release. The wire contract is in [openapi.yaml](openapi.yaml) (tag `Graphs`).
 | `GET /v1/graphs/{graph_id}/nodes/{node}` | `inspect` | `GET /v1/nodes/{node}` |
 | `GET /v1/graphs/{graph_id}/nodes/{node}/edges` | `inspect` | `GET /v1/nodes/{node}/edges` |
 | `GET /v1/graphs/{graph_id}/edges` | `inspect` | `GET /v1/edges` |
+| `POST /v1/graphs/{graph_id}/import` (`durable` graphs, new in 1.8) | `mutate` | `POST /v1/import` ([bulk import](#bulk-import-experimental-new-in-18)) |
 | `POST /v1/graphs/{graph_id}/snapshots` (persistence `snapshot`, [persisted graphs](#persisted-graphs-experimental-new-in-14)) | `graph-admin` | `POST /v1/snapshots` |
 
 Each route acts on the graph `graph_id` created through `POST /v1/graphs`,

@@ -120,6 +120,7 @@ mod abuse;
 mod api;
 pub mod auth;
 mod backup;
+mod bulk;
 mod cluster;
 mod configuration;
 mod durable;
@@ -347,6 +348,8 @@ fn build_router_from_service(
     }
     // In cluster mode a restarted node resolves the moves it took part in.
     migration::recovery::start(&service, &graph_resources);
+    // In cluster mode a restarted node removes its lost standalone graphs.
+    cluster::leftovers::start(&service);
     // In cluster mode a node carries out the moves requested to it.
     migration::requests::start(&service, &graph_resources);
     migration::drain::start(&service);
@@ -390,6 +393,10 @@ fn build_router_from_service(
         .route(
             api::Route::Batch.as_str(),
             post(api::batch).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::Route::Import.as_str(),
+            post(bulk::import).layer(DefaultBodyLimit::disable()),
         )
         .route(
             api::Route::FeederSession.as_str(),
@@ -476,6 +483,10 @@ fn build_router_from_service(
         .route(
             api::GraphRoute::Replace.as_str(),
             post(backup::replace).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::Import.as_str(),
+            post(graph_data::import).layer(DefaultBodyLimit::disable()),
         )
         .route(api::Route::Backups.as_str(), get(backup::list))
         .route(api::Route::Backup.as_str(), get(backup::get))

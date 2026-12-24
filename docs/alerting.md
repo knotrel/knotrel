@@ -183,11 +183,17 @@ may claim them about 10 seconds after its last renewal
 | `KnotrelClusterEtcdStaleTokens` | warning | more than 10 refused tokens in 10 min, for 10 min |
 | `KnotrelClusterRegistrationRefused` | warning | the control plane refused the node's registration, in the last 10 min |
 | `KnotrelClusterTransitionOutcomeUnknown` | warning | a control-plane change other than a lease loss got no answer, in the last 15 min |
+| `KnotrelClusterNodeExcluded` | warning | the operator excluded the node from the cluster |
+| `KnotrelClusterInternalTlsRefusals` | warning | the node refused a peer on the internal listener or as a client, in the last 10 min, per `reason` |
+| `KnotrelClusterInternalTlsReloadFailed` | warning | changed internal TLS files did not load, in the last hour |
 
 The three `EtcdAuth` and `EtcdStaleTokens` rules apply only to nodes with
 etcd authentication
 ([cluster deployment](cluster-deployment.md#etcd-authentication)); their
-series stay at zero otherwise.
+series stay at zero otherwise. The two `InternalTls` rules apply only with
+`KNOTREL_CLUSTER_INTERNAL_TLS=mutual`
+([cluster deployment](cluster-deployment.md)), and `NodeExcluded` only on
+control-plane layout 2.
 
 ### KnotrelClusterLeaseInvalid
 
@@ -316,6 +322,42 @@ no action.
 Many of them point to an etcd that is slow or partitioned: check the etcd
 alerts. The audit events with the outcome `lost` name the graph and the
 step.
+
+### KnotrelClusterNodeExcluded
+
+An operator revoked this node's right to write to etcd with
+`knotrel-server cluster exclude`. The node serves none of its graphs, `/ready`
+answers 503, and it does not join again until it is admitted and restarted
+([cluster operations](cluster-operations.md#commands)). Expected while the
+node is being replaced: silence the alert or stop the node. If nobody
+excluded it, treat the operator's etcd credentials as compromised.
+
+### KnotrelClusterInternalTlsRefusals
+
+This node refused another node, or something else on the internal network,
+because of its certificate or its TLS setting. Moves between the two nodes
+fail meanwhile. Start from `reason`:
+
+- `mixed_settings`: one node runs with internal TLS and the other without.
+  Expected only while you turn it on or off.
+- `invalid_certificate`, `wrong_host`, `wildcard`, `other_node`: the peer's
+  certificate is expired, from another CA, or issued for the wrong host.
+- `not_registered`: the peer holds no live registration, because it lost its
+  lease or was revoked.
+- `contested_host`: two registrations name the same host.
+- `no_certificate`, `handshake`: often a program that is not a Knotrel node,
+  such as a health check or a port scan.
+
+When the listener refuses a request because of its certificate, the audit
+event `internal_peer_refused` names the node the peer claimed to be.
+
+### KnotrelClusterInternalTlsReloadFailed
+
+The internal TLS files changed, but the new ones do not load: usually the
+certificate and the key do not match, or a file was read half written. The
+node keeps its previous certificate and logs a warning. Fix the files before
+that certificate expires; the node reads them again within 30 seconds. The
+alert clears one hour after the last failure.
 
 ## Not alerted
 
