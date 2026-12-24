@@ -1189,6 +1189,94 @@ async fn layout2_the_source_writes_each_step_for_its_requested_destination_only(
     crash(n1, n1_runtime, &n2).await;
 }
 
+/// `POST /v1/graphs/{id}/import` on `node` with an NDJSON body.
+async fn import(node: &Node, id: &str, body: &str) -> (StatusCode, serde_json::Value) {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/v1/graphs/{id}/import"))
+        .header("content-type", "application/x-ndjson")
+        .body(axum::body::Body::from(body.to_owned()))
+        .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// The bulk import (#464) and the source's migration steps agree on layout
+/// 2: a move that the source opened for its destination, through the begin
+/// step, refuses an import of the graph (503 `graph_moving`) and changes
+/// nothing; once the move is aborted and cleared, the import goes ahead.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_an_import_waits_for_a_move_the_source_opened() {
+    use knotrel_cluster::{Epoch, TransferRequest, TransferToken};
+
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-import-n1"));
+    let n2_dir = Arc::new(TempDir::new("l2-import-n2"));
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
+    let idle = Role {
+        idle: true,
+        ..Role::default()
+    };
+    let n2 = env
+        .node_with("n2", p2, k2, Some(Arc::clone(&n2_dir)), idle)
+        .await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let token = TransferToken::generate().unwrap();
+    let request = TransferRequest {
+        graph: GraphId::new(id.clone()).unwrap(),
+        epoch: Epoch::new(1),
+        destination: ClusterNodeId::new("n2").unwrap(),
+        token: token.expose_hex(),
+    };
+    let move_path = format!("/v1/cluster/graphs/{id}/move");
+    let requested = send(
+        &n1,
+        "POST",
+        &move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(
+        requested.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        requested.body
+    );
+    let (status, body) = step(&n1, "begin", &request, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let opened = migration(&n1, &id).await.expect("open");
+
+    let ndjson = "[\"1\"]\n[\"2\"]\n[\"1\",\"2\"]\n";
+    let (status, refused) = import(&n1, &id, ndjson).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["code"], "graph_moving", "{refused}");
+    assert_eq!(position(&n1, &id).await, (0, 0));
+    assert_eq!(migration(&n1, &id).await, Some(opened.clone()));
+
+    let (status, body) = step(&n1, "abort", &request, Some(opened.revision)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cleared(&n1, &id, Duration::from_secs(30)).await;
+    let (status, body) = import(&n1, &id, ndjson).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(position(&n1, &id).await.1, 1, "the imported edge");
+    crash(n1, n1_runtime, &n2).await;
+}
+
 /// Internal mutual TLS on layout 2: a requested move between two nodes
 /// with mutual TLS completes, the source's steps identifying the
 /// destination by its certificate; a move request between a node with
