@@ -931,6 +931,10 @@ mod lost_lease_tests;
 mod fault_tests;
 
 #[cfg(test)]
+#[path = "lifetime_tests.rs"]
+mod lifetime_tests;
+
+#[cfg(test)]
 #[path = "etcd_tests.rs"]
 mod etcd_tests;
 
