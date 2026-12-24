@@ -114,10 +114,20 @@ token and its reserved place, as it does after any adoption.
 
 ## Consequences
 
+- Safety rests on the exclusion's wait: it must not be shortened or
+  skipped. The operator tool enforces it: `assign-adoption` excludes the
+  node and waits `EXCLUSION_WAIT` (TTL × (1 + ρ) = 10,100 ms) after both
+  revocations applied before it writes the adoption record
+  (`knotrel-cluster`, `etcd/layout2/cli.rs`, `excluded`).
 - The recovery of a graph whose owner was lost mid-move is the same as for
   any lost owner (`assign-adoption`, then the adoption route), described in
   the [deployment guide](../cluster-deployment.md#when-a-node-is-lost).
-- The model gate checks the rule with a scripted scenario (holder excluded
-  during a cutover, before and after its commit, partitioned, and with an
-  incomplete exclusion) and counts the adoptions refused in a cutover.
-- A real-etcd test covers a source lost during the cutover.
+- The model gate checks the rule with a scripted scenario (the holder
+  excluded during a cutover, reachable or partitioned; committing first;
+  losing its commit's answer; partitioned or down without an exclusion),
+  the mutants above, and a new run at its documented bounds with no
+  violation (section 12 of the gate document).
+- Real-etcd tests cover a holder whose commit is refused after its
+  exclusion and whose graph is then adopted over the cutover, the replay
+  of the scripted runs, and a server whose source is lost during the
+  cutover.
