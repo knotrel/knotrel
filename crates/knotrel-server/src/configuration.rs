@@ -1376,6 +1376,9 @@ impl ServerConfig {
         #[cfg(test)]
         {
             link.internal_loopback = settings.internal_loopback;
+            if settings.idle {
+                link.background = false;
+            }
         }
         settings.link = Some(link);
         self.cluster = Some(settings);
@@ -2384,6 +2387,11 @@ pub struct ClusterSettings {
     /// 127.0.0.1, so tests can name nodes by hosts that do not resolve.
     #[cfg(test)]
     internal_loopback: bool,
+    /// Whether the node runs without background tasks on etcd, as with
+    /// [`Self::with_control_plane_for_test`] and `background` false
+    /// (test instrumentation).
+    #[cfg(test)]
+    idle: bool,
     /// The connection to the control plane: built from `etcd` by
     /// [`ServerConfig::with_cluster`], or injected by a test.
     link: Option<crate::cluster::ControlPlaneLink>,
@@ -2463,6 +2471,8 @@ impl ClusterSettings {
             backup_discovery: false,
             #[cfg(test)]
             internal_loopback: false,
+            #[cfg(test)]
+            idle: false,
             link: None,
         })
     }
@@ -2663,6 +2673,15 @@ impl ClusterSettings {
     /// The internal TLS files, with [`InternalTlsMode::Mutual`].
     pub(crate) fn internal_tls_files(&self) -> Option<&crate::internal::tls::TlsFiles> {
         self.internal_tls_files.as_ref()
+    }
+
+    /// Runs the node on etcd without background tasks: no task joins the
+    /// cluster, renews the lease, recovers or carries out move requests;
+    /// the test drives them (test instrumentation).
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn without_background_for_test(mut self) -> Self {
+        self.idle = true;
+        self
     }
 
     /// Connects this node's internal client to every peer at 127.0.0.1,

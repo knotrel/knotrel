@@ -74,6 +74,61 @@ pub(crate) enum Mutation {
     /// the logical epoch plus one, even below a stored record whose
     /// justification a revocation removed.
     AssignmentAtLogicalEpoch,
+    /// ADR 0051 without its condition: every adoption may ignore the
+    /// previous holder's open cutover, whether or not its exclusion is
+    /// complete.
+    CutoverWithoutExclusion,
+    /// ADR 0051 without its compares: the adopter's transaction compares
+    /// only its own keys, not the previous holder's records or the
+    /// operator record (the operator's own transaction keeps its compares,
+    /// ADR 0047 decision 2).
+    AdoptionWithoutCompares,
+    /// Both of the above at once: an adoption over any open cutover, with
+    /// transactions that compare only the adopter's own keys.
+    CutoverWithoutExclusionOrCompares,
+    /// The claim condition broken too: an adoption also ignores the
+    /// previous holder's remaining claim, with no exclusion and no compares.
+    AdoptionWithoutClaim,
+    /// [`Self::AdoptionWithoutClaim`] with the exclusion put back.
+    AdoptionWithoutClaimWithExclusion,
+    /// [`Self::AdoptionWithoutClaim`] with the compares put back.
+    AdoptionWithoutClaimWithCompares,
+}
+
+#[cfg(test)]
+impl Mutation {
+    /// Whether an adoption may ignore the open cutover of a holder whose
+    /// exclusion is not complete.
+    pub(crate) fn ignores_exclusion(self) -> bool {
+        matches!(
+            self,
+            Self::CutoverWithoutExclusion
+                | Self::CutoverWithoutExclusionOrCompares
+                | Self::AdoptionWithoutClaim
+                | Self::AdoptionWithoutClaimWithCompares
+        )
+    }
+
+    /// Whether an adoption's transactions compare only the adopter's keys.
+    fn drops_adoption_compares(self) -> bool {
+        matches!(
+            self,
+            Self::AdoptionWithoutCompares
+                | Self::CutoverWithoutExclusionOrCompares
+                | Self::AdoptionWithoutClaim
+                | Self::AdoptionWithoutClaimWithExclusion
+        )
+    }
+
+    /// Whether an adoption ignores the previous holder's claim.
+    pub(crate) fn ignores_claim(self) -> bool {
+        matches!(
+            self,
+            Self::AdoptionWithoutClaim
+                | Self::AdoptionWithoutClaimWithExclusion
+                | Self::AdoptionWithoutClaimWithCompares
+        )
+    }
 }
 
 /// The layout-2 store with its signing keys.
@@ -329,10 +384,17 @@ pub(crate) enum Adoption {
     /// The operator record and the adopter's record, as two transactions
     /// of one transition: the in-memory control plane and the model.
     Combined,
+    /// [`Self::Combined`], once the operator has completed the previous
+    /// holder's exclusion (gate section 9.1): the adoption may ignore that
+    /// holder's open cutover (ADR 0051).
+    #[cfg(test)]
+    CombinedAfterExclusion,
     /// The adopter's side only, after the operator tool wrote the record
     /// (etcd, where only root writes `admin/`): the record (g, e) must
     /// already name the writer at e, and the adopter's transaction
-    /// compares it (ADR 0047 decision 2, "the candidate").
+    /// compares it (ADR 0047 decision 2, "the candidate"). The operator
+    /// tool writes an adoption record only once the previous holder's
+    /// exclusion is complete, so the record proves it (ADR 0051).
     CandidateOnly,
 }
 
@@ -355,6 +417,24 @@ pub(crate) fn prepare<T: Send + 'static>(
     prepare_with(plane, writer, adoption, scope, rule).0
 }
 
+/// [`prepare`] for an adoption, saying whether the operator has completed
+/// the previous holder's exclusion ([`Adoption::CombinedAfterExclusion`]).
+#[cfg(test)]
+pub(crate) fn prepare_adoption<T: Send + 'static>(
+    plane: &Plane,
+    writer: &ClusterNodeId,
+    excluded: bool,
+    scope: &Scope,
+    rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
+) -> ControlPlaneResult<Prepared<T>> {
+    let adoption = if excluded {
+        Adoption::CombinedAfterExclusion
+    } else {
+        Adoption::Combined
+    };
+    prepare_with(plane, writer, adoption, scope, rule).0
+}
+
 /// [`prepare`], with the adoption mode spelled out, also returning what
 /// the rule asked about outside `scope` (empty when the scope was enough).
 pub(crate) fn prepare_with<T: Send + 'static>(
@@ -367,7 +447,19 @@ pub(crate) fn prepare_with<T: Send + 'static>(
     let reader = plane.reader();
     let mut nodes = scope.nodes.clone();
     nodes.push(writer.clone());
-    let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes);
+    let excluded = adoption == Adoption::CandidateOnly;
+    #[cfg(test)]
+    let excluded = excluded
+        || adoption == Adoption::CombinedAfterExclusion
+        || (adoption != Adoption::No && plane.mutation.is_some_and(Mutation::ignores_exclusion));
+    let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes).excluding(excluded);
+    #[cfg(test)]
+    let view = {
+        let mut view = view;
+        view.claim_ignored =
+            adoption != Adoption::No && plane.mutation.is_some_and(Mutation::ignores_claim);
+        view
+    };
     let result = rule(&view);
     let out_of_scope = view.out_of_scope();
     drop(view);
@@ -918,6 +1010,21 @@ fn translate<T: Send + 'static>(
         })
         .filter(|cmp| !pre_written.contains(&cmp.key) || ops.fresh.contains(&cmp.key))
         .collect();
+    // A gate mutant: the adopter's transaction compares only its own keys
+    // (the operator's record transaction keeps its compares).
+    #[cfg(test)]
+    let cmps = if adopt
+        && plane
+            .mutation
+            .is_some_and(Mutation::drops_adoption_compares)
+    {
+        let prefix = format!("n/{writer}/");
+        cmps.into_iter()
+            .filter(|cmp| cmp.key.starts_with(&prefix))
+            .collect()
+    } else {
+        cmps
+    };
     txns.push(Txn {
         actor: Principal::Node(writer.clone()),
         cmps,

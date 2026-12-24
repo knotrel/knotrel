@@ -360,6 +360,7 @@ pub(super) async fn prepared<'a>(
         record,
         root,
         rounds: 2,
+        plane: Arc::clone(cluster.plane()),
     }
 }
 
