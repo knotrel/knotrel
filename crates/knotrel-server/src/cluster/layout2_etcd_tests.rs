@@ -1,7 +1,8 @@
 //! Server nodes on control-plane layout 2 against a real three-member etcd
 //! with authentication on (#409 W3): the startup checks of a layout-2
 //! node, the routes that only a designated node may serve, and the
-//! exclusion, which must stop the node before the operator's wait ends.
+//! exclusion, which must stop the node before the operator's wait ends,
+//! and planned moves and drains carried out end to end.
 //!
 //! Run by `scripts/etcd-layout2-check.sh`, which starts the members and
 //! sets the `KNOTREL_TEST_L2_*` variables; ignored otherwise, and without
@@ -18,7 +19,9 @@ use knotrel_cluster::{
 };
 use serde_json::json;
 
-use crate::migration::test_support::{Build, Node, TempDir, config_with, create, node_built, send};
+use crate::migration::test_support::{
+    Build, Node, TempDir, config_with, create, link, node_built, post_json, send,
+};
 use crate::{ClusterSettings, EtcdAuthMode};
 
 const ROOT_PASSWORD: &str = "root-test-password";
@@ -145,6 +148,8 @@ impl Env {
         let build = Build {
             dir,
             background: true,
+            // Moves copy over the internal listener.
+            listening: true,
             server: Some(Box::new(|config| config.with_metrics_enabled(true))),
             settings: Some(Box::new(self.settings(
                 EtcdAuthMode::Password,
@@ -622,4 +627,164 @@ async fn operator_commands_set_up_provision_and_assign_an_adoption() {
     assert_eq!(adopted.body["owner"], "n3");
     let entry = n3.cluster().plane().graph(graph).await.unwrap().unwrap();
     assert_eq!(entry.value.owner.as_str(), "n3");
+}
+
+/// The owner and epoch of graph `id` in the catalog, as `node` reads it.
+async fn owner(node: &Node, id: &str) -> (String, u64) {
+    let graph = GraphId::new(id).unwrap();
+    let entry = node.cluster().plane().graph(graph).await.unwrap().unwrap();
+    (
+        entry.value.owner.as_str().to_owned(),
+        entry.value.epoch.get(),
+    )
+}
+
+/// Waits up to `limit` for graph `id` to be owned by `name` at `epoch`.
+async fn owned_by(node: &Node, id: &str, name: &str, epoch: u64, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let now = owner(node, id).await;
+        if now == (name.to_owned(), epoch) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let graph = GraphId::new(id).unwrap();
+            let plane = node.cluster().plane();
+            let request = plane.move_request(graph.clone()).await;
+            let migration = plane.migration(graph).await;
+            panic!(
+                "{id} still at {now:?}, not ({name}, {epoch}), after {limit:?}; \
+                 move request {request:?}; migration {migration:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Checks that `node` serves graph `id` with the edges `sources` (each
+/// `source -> source + 1`), and accepts a new write `extra -> extra + 1`.
+async fn serves_with(node: &Node, id: &str, sources: &[u64], extra: u64) {
+    let path = format!("/v1/graphs/{id}/operations");
+    for &source in sources {
+        let query = json!({
+            "op": "connected",
+            "source": source.to_string(),
+            "target": (source + 1).to_string(),
+        });
+        let (status, body) = post_json(&node.app, &path, query).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["connected"], true,
+            "edge {source} after the move: {body}"
+        );
+    }
+    link(node, id, extra).await;
+}
+
+/// The state version (a durable graph's log position) and edge count of
+/// graph `id` on its owner `node`.
+async fn position(node: &Node, id: &str) -> (u64, u64) {
+    let reply = send(node, "GET", &format!("/v1/graphs/{id}/stats"), None, None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let version = reply.body["state_version"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (version, reply.body["edge_count"].as_u64().unwrap())
+}
+
+// Ignored by default: it needs the three-member etcd of
+// scripts/etcd-layout2-check.sh, which runs it with --ignored.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_requested_move_and_a_drain_complete() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1 = env.node("n1", p1, k1).await;
+    let n2 = env.node("n2", p2, k2).await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let mut sources: Vec<u64> = (0..5).map(|i| i * 2).collect();
+    for &source in &sources {
+        link(&n1, &id, source).await;
+    }
+    assert_eq!(owner(&n1, &id).await, ("n1".to_owned(), 1));
+    let before = position(&n1, &id).await;
+
+    // A move requested on the owner, carried out by the destination.
+    let moved = send(
+        &n1,
+        "POST",
+        &format!("/v1/cluster/graphs/{id}/move"),
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::ACCEPTED, "{:?}", moved.body);
+    owned_by(&n1, &id, "n2", 2, Duration::from_secs(60)).await;
+    // The new owner continues from P: the same position and content.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(&n2, "GET", &format!("/v1/graphs/{id}/stats"), None, None)
+        .await
+        .status
+        != StatusCode::OK
+    {
+        assert!(
+            Instant::now() < deadline,
+            "n2 does not serve the moved graph"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(position(&n2, &id).await, before);
+    serves_with(&n2, &id, &sources, 100).await;
+    sources.push(100);
+    assert_eq!(position(&n2, &id).await, (before.0 + 1, before.1 + 1));
+    let graph = GraphId::new(id.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while n2
+        .cluster()
+        .plane()
+        .move_request(graph.clone())
+        .await
+        .unwrap()
+        .is_some()
+        || n2
+            .cluster()
+            .plane()
+            .migration(graph.clone())
+            .await
+            .unwrap()
+            .is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the move's records are not cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A drain of n2, recorded and ended by n2 itself: its graph moves back.
+    let drained = send(&n2, "POST", "/v1/cluster/nodes/n2/drain", None, None).await;
+    assert_eq!(drained.status, StatusCode::ACCEPTED, "{:?}", drained.body);
+    owned_by(&n2, &id, "n1", 3, Duration::from_secs(90)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(&n1, "GET", &format!("/v1/graphs/{id}/stats"), None, None)
+        .await
+        .status
+        != StatusCode::OK
+    {
+        assert!(
+            Instant::now() < deadline,
+            "n1 does not serve the graph again"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(position(&n1, &id).await, (before.0 + 1, before.1 + 1));
+    serves_with(&n1, &id, &sources, 200).await;
+    let ended = send(&n2, "DELETE", "/v1/cluster/nodes/n2/drain", None, None).await;
+    assert!(ended.status.is_success(), "{:?}", ended.body);
 }
