@@ -535,7 +535,7 @@ fn check_content_type(headers: &HeaderMap) -> Result<(), Refused> {
     ))
 }
 
-/// 408 `request_timeout`: no byte of the body arrived for `limit`.
+/// 408 `import_stalled`: no byte of the body arrived for `limit`.
 fn stalled(limit: Duration) -> Refused {
     tracing::warn!(
         limit_ms = limit.as_millis(),
@@ -543,7 +543,7 @@ fn stalled(limit: Duration) -> Refused {
     );
     let mut response = refuse(
         StatusCode::REQUEST_TIMEOUT,
-        ErrorCode::RequestTimeout,
+        ErrorCode::ImportStalled,
         format!(
             "no part of the import body arrived for {} ms; nothing was changed",
             limit.as_millis()

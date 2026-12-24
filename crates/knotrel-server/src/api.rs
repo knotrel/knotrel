@@ -280,6 +280,7 @@ pub(crate) enum ErrorCode {
     IdempotencyKeyReused,
     IdempotencyWindowFull,
     ImportInProgress,
+    ImportStalled,
     InspectionDisabled,
     InspectionUnsupported,
     InvalidBatchSize,
@@ -335,7 +336,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 88] = [
+    pub(crate) const ALL: [Self; 89] = [
         Self::AdoptionNotAssigned,
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
@@ -378,6 +379,7 @@ impl ErrorCode {
         Self::IdempotencyKeyReused,
         Self::IdempotencyWindowFull,
         Self::ImportInProgress,
+        Self::ImportStalled,
         Self::InspectionDisabled,
         Self::InspectionUnsupported,
         Self::InvalidBatchSize,
@@ -470,6 +472,7 @@ impl ErrorCode {
             Self::IdempotencyKeyReused => "idempotency_key_reused",
             Self::IdempotencyWindowFull => "idempotency_window_full",
             Self::ImportInProgress => "import_in_progress",
+            Self::ImportStalled => "import_stalled",
             Self::InspectionDisabled => "inspection_disabled",
             Self::InspectionUnsupported => "inspection_unsupported",
             Self::InvalidBatchSize => "invalid_batch_size",
@@ -3464,6 +3467,7 @@ mod tests {
                 "idempotency_key_reused",
                 "idempotency_window_full",
                 "import_in_progress",
+                "import_stalled",
                 "inspection_disabled",
                 "inspection_unsupported",
                 "invalid_batch_size",

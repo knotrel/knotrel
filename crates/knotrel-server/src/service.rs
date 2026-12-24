@@ -2611,7 +2611,7 @@ fn count_feeder_rejection(telemetry: Option<&ServiceTelemetry>, error: &FeederEr
 /// The refusal of an import's admission: a created graph that started
 /// deleting after its lookup is gone; anything else (never produced by the
 /// default graph, which is never loading or deleting) is `unavailable`.
-pub(crate) fn import_refusal(error: AdmitError, is_default: bool) -> FeederError {
+fn import_refusal(error: AdmitError, is_default: bool) -> FeederError {
     match error {
         AdmitError::Deleting if !is_default => FeederError::GraphGone,
         AdmitError::Loading => FeederError::Loading,

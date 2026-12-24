@@ -185,7 +185,7 @@ fn a_body_that_stops_is_refused_and_gives_the_permit_back() {
     stalled.write_all(b"[\"1\"]\n").unwrap();
     let (status, refused) = answer(stalled).unwrap();
     assert_eq!(status, 408, "{refused}");
-    assert!(refused.contains("request_timeout"), "{refused}");
+    assert!(refused.contains("import_stalled"), "{refused}");
 
     // A client that goes away before the end changes nothing either.
     let mut gone = server.open_import(1000);

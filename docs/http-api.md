@@ -848,6 +848,7 @@ code, its status and where it comes from (the same table is in the
 | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental); operations, batch on a `durable` graph: the key was committed with a different request (experimental, new in 1.4) |
 | `idempotency_window_full` | 409 | `POST /v1/graphs` of a persisted graph: the tenant already has 256 creation keys within their 24 hours (experimental, new in 1.4) |
 | `import_in_progress` | 503 | import, bulk import: another import of either kind holds the import permit (before the body is read) |
+| `import_stalled` | 408 | bulk import: no part of the body arrived for `KNOTREL_IMPORT_STALL_TIMEOUT_MS`; nothing changed (experimental, new in 1.8) |
 | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
 | `inspection_unsupported` | 409 | `GET /v1/nodes/{node}/edges`, `GET /v1/edges` on an engine without adjacency (experimental) |
 | `invalid_batch_size` | 422 | batch: not 1–1024 operations |
@@ -870,7 +871,7 @@ code, its status and where it comes from (the same table is in the
 | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
 | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
 | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity's budget is spent, or the identity table is full; sent with `Retry-After` ([rate limits](#rate-limits)) |
-| `request_timeout` | 408, 503 | any route except the bulk import: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown (503); bulk import: the body stopped arriving for `KNOTREL_IMPORT_STALL_TIMEOUT_MS`, nothing changed (408, new in 1.8) |
+| `request_timeout` | 503 | any route except the bulk import: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
 | `self_loop` | 422 | operations, batch items, events, import, bulk import |
 | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
 | `session_required` | 409 | heartbeat, import, events, gap, barrier: no registered session |
@@ -1684,7 +1685,7 @@ curl -X POST -H 'Content-Type: application/x-ndjson' -T graph.ndjson \
 - **Limits.** `KNOTREL_MAX_NODES` and `KNOTREL_MAX_EDGES` apply: raise them for a
   larger graph. The body has no size limit, and the request time limit does not
   apply. If no part of the body arrives for `KNOTREL_IMPORT_STALL_TIMEOUT_MS`,
-  the answer is 408 `request_timeout` and nothing changed. A gateway in front of
+  the answer is 408 `import_stalled` and nothing changed. A gateway in front of
   the server may have limits of its own.
 - **Memory.** Until it is published, the import is held in memory beside the
   graph being built: expect a peak of about twice the graph's size. With
