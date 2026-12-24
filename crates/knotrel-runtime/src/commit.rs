@@ -4,14 +4,46 @@
 //!
 //! # Protocol
 //!
-//! [`Job::write_group`] pushes its write onto the graph's queue, then takes
-//! the exclusive lock. Whoever holds the lock first drains the whole queue:
-//! for each write it reserves the batch's growth (ADR 0023) and runs the
-//! batch; then it calls [`GroupCommit::commit`] once, delivers every result,
-//! settles the graph's accounted bytes and releases the reservations, all
-//! before releasing the lock. A job whose write another job already ran
-//! finds its result delivered when it gets the lock: deliveries happen before
-//! the lock is released, so no job waits for anything but the lock.
+//! [`Job::write_group`] pushes its write onto the graph's queue, then waits
+//! for the graph's *turn*, which one writer has at a time. The writer that
+//! gets the turn may wait briefly for a fuller group (see below), takes the
+//! exclusive lock and drains the whole queue: for each write it reserves the
+//! batch's growth (ADR 0023) and runs the batch; then it calls
+//! [`GroupCommit::commit`] once, delivers every result, settles the graph's
+//! accounted bytes and releases the reservations, all before releasing the
+//! lock and then the turn. A job whose write another job already ran finds
+//! its result delivered when the turn is given back, and leaves without
+//! taking the turn or the lock: deliveries happen before both are released.
+//! Every write still queued has its own job waiting for the turn, so none is
+//! stranded, and the first of those jobs runs them all in one group.
+//!
+//! The queue is drained only once the lock is held. Drained earlier, writes
+//! that queue while the writer waits for the lock behind a reader would need
+//! a second commit.
+//!
+//! The turn is only for group writes. Every other job takes the lock alone,
+//! as before, and nothing takes the turn while holding the lock.
+//!
+//! # Waiting for a fuller group
+//!
+//! Writers that each wait for their answer return shortly after a commit. A
+//! group that started at once would miss them, and they would alternate in
+//! two halves, each commit carrying half of the writes it could. So the
+//! writer with the turn waits, holding no graph lock, until as many writes
+//! are queued as there were writers around the end of the previous group:
+//! those it answered plus those already queued then. The wait ends at the
+//! latest a tenth of the previous commit's duration after that group's end,
+//! and never later than [`MAX_WAIT`] after it ([`wait_limit`]).
+//!
+//! - A lone writer expects one write, its own, and never waits.
+//! - A writer that arrives after the limit does not wait either.
+//! - When a writer has left, one group waits in vain, for at most the limit,
+//!   and the next one expects one writer less.
+//! - Writers that need longer than the limit to return cost each group at
+//!   most the limit, a tenth of a commit.
+//!
+//! The limit follows the commit because a fixed one would be wrong on other
+//! disks: 0.3 ms is a tenth of a 3 ms sync, and three times a 0.1 ms one.
 //!
 //! **Invariant.** Every result is delivered under the lock that ran its
 //! batch, after the commit that covers it. A write whose batch did not run
@@ -33,13 +65,24 @@
 //! commit per critical section instead of one per write.
 
 use std::any::Any;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::budget::Reservation;
 use crate::fence::{FencedError, Refusal, Ticket};
 use crate::graph::{GraphCell, Job, LockObserver, PanicMarker, ReleaseNotice};
 use crate::residency::{Growth, MemoryError};
+
+/// The longest wait for a fuller group, whatever the last commit took.
+const MAX_WAIT: Duration = Duration::from_millis(1);
+
+/// How long after the end of a group the next one may wait for the writers
+/// seen around that end, when its commit took `commit`.
+fn wait_limit(commit: Duration) -> Duration {
+    (commit / 10).min(MAX_WAIT)
+}
 
 /// A state whose applied writes are made durable together, once per critical
 /// section ([`Job::write_group`]).
@@ -109,6 +152,123 @@ pub(crate) struct Applied {
 pub(crate) type Queued<S> =
     Box<dyn FnOnce(&GraphCell<S>, Result<(&mut S, Ticket), Refusal>) -> Applied + Send>;
 
+/// The writes waiting on a graph, and what the wait for a fuller group needs.
+pub(crate) struct GroupQueue<S> {
+    items: VecDeque<Queued<S>>,
+    /// Writers seen around the end of the previous group: those it answered
+    /// plus those already queued then.
+    expected: usize,
+    /// Until when the next group may wait for them; `None` before the first
+    /// group.
+    until: Option<Instant>,
+    /// The number of writes a waiting writer asked for; `0` when none waits.
+    wanted: usize,
+    /// How many groups waited, and how many of those waited in vain.
+    #[cfg(test)]
+    waits: (usize, usize),
+}
+
+impl<S> Default for GroupQueue<S> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            expected: 0,
+            until: None,
+            wanted: 0,
+            #[cfg(test)]
+            waits: (0, 0),
+        }
+    }
+}
+
+/// Group commit of one graph: its queue and the turn to run it.
+pub(crate) struct Group<S> {
+    queue: parking_lot::Mutex<GroupQueue<S>>,
+    /// Signalled when the queue holds the writes a waiting writer wants.
+    filled: parking_lot::Condvar,
+    /// Whether a writer has the turn.
+    turn: parking_lot::Mutex<bool>,
+    /// Signalled when the turn is given back.
+    turn_free: parking_lot::Condvar,
+}
+
+impl<S> Default for Group<S> {
+    fn default() -> Self {
+        Self {
+            queue: parking_lot::Mutex::default(),
+            filled: parking_lot::Condvar::new(),
+            turn: parking_lot::Mutex::new(false),
+            turn_free: parking_lot::Condvar::new(),
+        }
+    }
+}
+
+impl<S> Group<S> {
+    /// Queues a write, waking a writer that waits for exactly this many.
+    fn push(&self, queued: Queued<S>) {
+        let mut queue = self.queue.lock();
+        queue.items.push_back(queued);
+        if queue.wanted > 0 && queue.items.len() >= queue.wanted {
+            self.filled.notify_one();
+        }
+    }
+
+    /// Waits for the turn, or until `delivered`: another writer then ran this
+    /// job's write, and the job leaves without the turn. Every result is
+    /// delivered before the turn is given back, so none is missed.
+    fn take_turn(&self, delivered: impl Fn() -> bool) -> Option<Turn<'_, S>> {
+        let mut taken = self.turn.lock();
+        loop {
+            if delivered() {
+                return None;
+            }
+            if !*taken {
+                *taken = true;
+                return Some(Turn(self));
+            }
+            self.turn_free.wait(&mut taken);
+        }
+    }
+
+    /// Waits for a fuller group (see the module documentation).
+    fn wait(&self) {
+        let mut queue = self.queue.lock();
+        let Some(until) = queue.until else { return };
+        if queue.items.len() >= queue.expected || Instant::now() >= until {
+            return;
+        }
+        queue.wanted = queue.expected;
+        let mut in_vain = false;
+        while !in_vain && queue.items.len() < queue.expected {
+            in_vain = self.filled.wait_until(&mut queue, until).timed_out();
+        }
+        queue.wanted = 0;
+        #[cfg(test)]
+        {
+            queue.waits.0 += 1;
+            queue.waits.1 += usize::from(in_vain);
+        }
+    }
+
+    /// Notes the end of a group of `answered` writes whose commit took
+    /// `commit`.
+    fn ended(&self, answered: usize, commit: Duration) {
+        let mut queue = self.queue.lock();
+        queue.expected = answered + queue.items.len();
+        queue.until = Some(Instant::now() + wait_limit(commit));
+    }
+}
+
+/// The turn to run a graph's queued writes, given back when dropped.
+struct Turn<'a, S>(&'a Group<S>);
+
+impl<S> Drop for Turn<'_, S> {
+    fn drop(&mut self) {
+        *self.0.turn.lock() = false;
+        self.0.turn_free.notify_all();
+    }
+}
+
 /// What happened to one queued write.
 enum Landed<R, E> {
     /// Ran and committed, under the accepted lease.
@@ -128,13 +288,17 @@ impl<S: GroupCommit + 'static> Job<S> {
     /// Runs a write batch under the exclusive lock with group commit (ADR
     /// 0019 decision 4). Blocking: run it on a worker thread.
     ///
-    /// The write is queued on the graph, then the lock is taken. Whoever
-    /// holds the lock first runs every queued write in admission order, each
-    /// as its own atomic batch, calls [`GroupCommit::commit`] once for all of
-    /// them, delivers every result, settles the graph's accounted bytes and
+    /// The write is queued on the graph. One writer at a time takes the
+    /// lock, runs every queued write in admission order, each as its own
+    /// atomic batch, calls [`GroupCommit::commit`] once for all of them,
+    /// delivers every result, settles the graph's accounted bytes and
     /// releases the reservations, all before releasing the lock. A job whose
-    /// write another job already ran finds its result delivered when it gets
-    /// the lock. A failed commit fails the graph before the lock is released.
+    /// write another job ran returns its result without taking the lock. A
+    /// failed commit fails the graph before the lock is released.
+    ///
+    /// Before it takes the lock, that writer may wait for the writers of the
+    /// previous group to return: at most a tenth of the previous commit's
+    /// duration, and at most 1 ms. A lone writer never waits.
     ///
     /// `growth` runs under the lock on the state left by the earlier batches
     /// of the group, and its [`Growth`] is reserved as by
@@ -244,22 +408,34 @@ impl<S: GroupCommit + 'static> Job<S> {
                 _reservation: reservation,
             }
         });
-        cell.group.lock().push_back(queued);
-        run_group(cell, observer);
+        cell.group.push(queued);
+        run_group(cell, observer, || slot.lock().is_some());
         slot.lock().take()
     }
 }
 
-/// Takes the lock and runs every queued write of `cell`, then commits once.
-fn run_group<S: GroupCommit>(cell: &GraphCell<S>, observer: &impl LockObserver) {
+/// Takes the turn and the lock and, unless this job's own write was
+/// `delivered` by another job meanwhile, runs every queued write of `cell`,
+/// then commits once.
+fn run_group<S: GroupCommit>(
+    cell: &GraphCell<S>,
+    observer: &impl LockObserver,
+    delivered: impl Fn() -> bool,
+) {
     // Declared first so it runs last: after the guard is released.
     let _released = ReleaseNotice(observer);
     observer.before_lock();
+    // Declared before the guard, so given back after the lock is released.
+    let Some(_turn) = cell.group.take_turn(delivered) else {
+        observer.lock_acquired();
+        return;
+    };
+    cell.group.wait();
     let mut guard = cell.slot.write();
     observer.lock_acquired();
     // Drained under the graph lock, so the order of the queue is the order
-    // in which the batches run.
-    let batch: Vec<Queued<S>> = cell.group.lock().drain(..).collect();
+    // in which the batches run, and the group is every write queued by now.
+    let batch: Vec<Queued<S>> = cell.group.queue.lock().items.drain(..).collect();
     if guard.failed || cell.failed_flag() {
         cell.mark_failed();
         return;
@@ -284,12 +460,15 @@ fn run_group<S: GroupCommit>(cell: &GraphCell<S>, observer: &impl LockObserver) 
             return;
         }
     };
+    let writes = batch.len();
     slot.failed = true;
     let applied: Vec<Applied> = batch
         .into_iter()
         .map(|queued| queued(cell, Ok((&mut *state, ticket))))
         .collect();
+    let committing = Instant::now();
     let committed = state.commit();
+    let commit = committing.elapsed();
     if committed.is_err() {
         cell.mark_failed();
     }
@@ -309,4 +488,190 @@ fn run_group<S: GroupCommit>(cell: &GraphCell<S>, observer: &impl LockObserver) 
     cell.settle_from(state);
     drop(reservations);
     slot.failed = false;
+    drop(guard);
+    cell.group.ended(writes, commit);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AdmissionLimits, GraphHandle, Lane, Runtime, RuntimeConfig, TenantId, TenantQuotas,
+    };
+    use std::sync::mpsc;
+
+    /// Counts its commits, each lasting `commit`.
+    struct Counter {
+        commits: usize,
+        commit: Duration,
+    }
+
+    impl GroupCommit for Counter {
+        type Error = String;
+
+        fn commit(&mut self) -> Result<(), String> {
+            self.commits += 1;
+            std::thread::sleep(self.commit);
+            Ok(())
+        }
+    }
+
+    fn graph(commit: Duration) -> (Runtime<Counter>, GraphHandle<Counter>) {
+        let quotas = TenantQuotas::new(4, 64, 16).unwrap();
+        let runtime = Runtime::new(RuntimeConfig::default().with_tenant_quotas(quotas));
+        let limits = AdmissionLimits::new(64, 4, 2).unwrap();
+        let state = Counter { commits: 0, commit };
+        let graph = runtime
+            .create(&TenantId::new("t").unwrap(), limits, state)
+            .unwrap();
+        (runtime, graph)
+    }
+
+    fn job(graph: &GraphHandle<Counter>) -> Job<Counter> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(graph.admit(Lane::Shared).unwrap().start())
+    }
+
+    fn write(job: &Job<Counter>) {
+        job.write_group(&(), |_| Growth::NONE, |_| ()).unwrap();
+    }
+
+    fn commits(graph: &GraphHandle<Counter>) -> usize {
+        graph.read_now(|state| state.commits).unwrap()
+    }
+
+    /// Runs `writers` writes at once, queued behind a reader that holds the
+    /// lock until all of them are.
+    fn write_behind_a_reader(graph: &GraphHandle<Counter>, writers: usize) {
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                graph
+                    .read_now(|_| {
+                        held_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                    })
+                    .unwrap();
+            });
+            held_rx.recv().unwrap();
+            let jobs: Vec<_> = (0..writers).map(|_| job(graph)).collect();
+            let cell = Arc::clone(jobs[0].cell());
+            for job in jobs {
+                scope.spawn(move || write(&job));
+            }
+            // Given up after a while, so that a defect fails the test.
+            let started = Instant::now();
+            while cell.group.queue.lock().items.len() < writers
+                && started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::yield_now();
+            }
+            release_tx.send(()).unwrap();
+        });
+    }
+
+    #[test]
+    fn the_wait_is_a_tenth_of_a_commit_up_to_a_millisecond() {
+        for (commit, limit) in [
+            (0, 0),
+            (100, 10),
+            (3_000, 300),
+            (10_000, 1_000),
+            (900_000, 1_000),
+        ] {
+            assert_eq!(
+                wait_limit(Duration::from_micros(commit)),
+                Duration::from_micros(limit)
+            );
+        }
+    }
+
+    #[test]
+    fn a_lone_writer_never_waits() {
+        // A limit of 1 ms: far longer than the pause between two writes.
+        let (_runtime, graph) = graph(Duration::from_millis(10));
+        let job = job(&graph);
+        for _ in 0..50 {
+            write(&job);
+        }
+        assert_eq!(commits(&graph), 50);
+        assert_eq!(job.cell().group.queue.lock().waits, (0, 0));
+    }
+
+    #[test]
+    fn a_departed_writer_costs_one_bounded_wait() {
+        let (_runtime, graph) = graph(Duration::from_millis(20));
+        write_behind_a_reader(&graph, 3);
+        assert_eq!(commits(&graph), 1);
+        let job = job(&graph);
+        let queue = &job.cell().group.queue;
+        assert_eq!(queue.lock().expected, 3);
+        // Two of the three have left. The window restarts here, so that a
+        // slow host does not let it pass before the write.
+        let started = Instant::now();
+        queue.lock().until = Some(started + Duration::from_millis(50));
+        write(&job);
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert_eq!(queue.lock().waits, (1, 1));
+        assert_eq!(queue.lock().expected, 1);
+        for _ in 0..10 {
+            write(&job);
+        }
+        assert_eq!(queue.lock().waits, (1, 1));
+        // What the group itself allows is the limit of its commit.
+        let ended = Instant::now();
+        job.cell().group.ended(2, Duration::from_millis(3));
+        let until = queue.lock().until.unwrap();
+        assert!(until - ended >= Duration::from_micros(300));
+        assert!(until <= Instant::now() + Duration::from_micros(300));
+    }
+
+    #[test]
+    fn a_group_starts_as_soon_as_the_expected_writers_are_back() {
+        let (_runtime, graph) = graph(Duration::ZERO);
+        let jobs = [job(&graph), job(&graph)];
+        {
+            let mut queue = jobs[0].cell().group.queue.lock();
+            queue.expected = 2;
+            queue.until = Some(Instant::now() + Duration::from_secs(60));
+        }
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            for job in &jobs {
+                scope.spawn(move || write(job));
+            }
+        });
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(commits(&graph), 1);
+        assert_eq!(jobs[0].cell().group.queue.lock().waits, (1, 0));
+    }
+
+    /// The writes that queue while the group's writer waits for the lock
+    /// behind a reader belong to its group.
+    #[test]
+    fn writes_queued_behind_a_reader_commit_in_one_group() {
+        let (_runtime, graph) = graph(Duration::ZERO);
+        for round in 1..=5 {
+            write_behind_a_reader(&graph, 6);
+            assert_eq!(commits(&graph), round);
+        }
+    }
+
+    #[test]
+    fn a_panic_gives_the_turn_back() {
+        let (_runtime, graph) = graph(Duration::ZERO);
+        let (panics, later) = (job(&graph), job(&graph));
+        std::thread::spawn(move || {
+            let _ = panics.write_group(&(), |_| Growth::NONE, |_| panic!("batch"));
+        })
+        .join()
+        .unwrap_err();
+        assert_eq!(
+            later.write_group(&(), |_| Growth::NONE, |_| ()),
+            Err(GroupWriteError::Unavailable)
+        );
+    }
 }
