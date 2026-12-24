@@ -4439,6 +4439,35 @@ pub(crate) fn run_recorded(class: Class, seed: u64) -> (Outcome, Vec<super::kv::
     (outcome, super::kv::recording::take())
 }
 
+/// The scripted runs of ADR 0051 (a holder lost during its cutover, in
+/// each case of `exclusion::after_cutover`) with the store's events
+/// recorded, for the replay against etcd: each case's name, its violation
+/// if any, and its events.
+#[cfg(test)]
+pub(crate) fn cutover_runs_recorded(
+    seed: u64,
+) -> Vec<(String, Option<String>, Vec<super::kv::recording::Event>)> {
+    use exclusion::AfterCutover;
+    [
+        AfterCutover::Excluded { partitioned: false },
+        AfterCutover::Excluded { partitioned: true },
+        AfterCutover::CommitFirst,
+        AfterCutover::Partitioned,
+        AfterCutover::Down,
+    ]
+    .into_iter()
+    .map(|after| {
+        super::kv::recording::start_with_next_store();
+        let run = exclusion::after_cutover(None, after, seed);
+        (
+            format!("{after:?}"),
+            run.violation,
+            super::kv::recording::take(),
+        )
+    })
+    .collect()
+}
+
 thread_local! {
     /// Interleaving runs for mutation 4 (see `World::interleave_claims`).
     static INTERLEAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -6168,7 +6197,7 @@ mod exclusion {
     /// What happens to g1 after its holder a entered the cutover of a move
     /// to b.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum AfterCutover {
+    pub(super) enum AfterCutover {
         /// The operator excludes a, partitioned from etcd or not.
         Excluded { partitioned: bool },
         /// a commits, then the operator excludes it.
@@ -6179,8 +6208,8 @@ mod exclusion {
         Down,
     }
 
-    struct CutoverRun {
-        violation: Option<String>,
+    pub(super) struct CutoverRun {
+        pub(super) violation: Option<String>,
         /// The holder of g1 at the end.
         holder: Option<ClusterNodeId>,
         /// When another node first held g1, and when a's exclusion was
@@ -6196,7 +6225,11 @@ mod exclusion {
     /// a serves g1 and moves it to b until the cutover; then `after`, with
     /// every honest node stepping and the adoption tried at every step for
     /// three TTLs.
-    fn after_cutover(defect: Option<Defect>, after: AfterCutover, seed: u64) -> CutoverRun {
+    pub(super) fn after_cutover(
+        defect: Option<Defect>,
+        after: AfterCutover,
+        seed: u64,
+    ) -> CutoverRun {
         let mut w = World::new(Class::Adoption, seed, defect, LeakResponse::None);
         w.operator_faults = false;
         w.setup();

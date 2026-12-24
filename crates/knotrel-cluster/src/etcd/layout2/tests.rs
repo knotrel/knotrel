@@ -1158,6 +1158,30 @@ async fn an_operator_record_between_read_and_take_over_refuses_it() {
 #[path = "replay.rs"]
 mod replay;
 
+/// The ADR 0051 scripted runs (a holder lost during its cutover: excluded,
+/// committed first, partitioned, down) replayed against etcd: the same
+/// outcomes and the same final store.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn cutover_adoption_traces_replay_identically() {
+    let env = env();
+    let mut failures = Vec::new();
+    for seed in 0..3 {
+        for (case, violation, events) in crate::layout2::sim::cutover_runs_recorded(seed) {
+            assert_eq!(violation, None, "{case} seed {seed}");
+            let report = replay::replay_events(&env, events).await;
+            if !report.mismatches.is_empty() || !report.state.is_empty() {
+                failures.push(format!(
+                    "{case} seed {seed}: {:?} {:?}",
+                    &report.mismatches[..report.mismatches.len().min(5)],
+                    &report.state[..report.state.len().min(5)]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Model runs replayed against etcd, each event as its principal: the same
 /// outcomes and the same final store (see `replay.rs`).
 #[tokio::test]
