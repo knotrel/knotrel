@@ -56,6 +56,12 @@ pub(crate) trait View {
     fn holder_excluded(&self) -> bool {
         false
     }
+    /// A gate mutant: whether an adoption ignores a remaining claim (tests
+    /// only).
+    #[cfg(test)]
+    fn claim_ignored(&self) -> bool {
+        false
+    }
 }
 
 /// One write of a plan.
@@ -638,7 +644,11 @@ pub(crate) fn claim(
             current: entry.value.epoch,
         });
     }
-    if let Some(claim) = view.claim(&request.graph) {
+    #[cfg(test)]
+    let claim_ignored = previous_owner.is_some() && view.claim_ignored();
+    #[cfg(not(test))]
+    let claim_ignored = false;
+    if let Some(claim) = view.claim(&request.graph).filter(|_| !claim_ignored) {
         return conflict(Conflict::ClaimHeld {
             owner: claim.value.owner.clone(),
             epoch: claim.value.epoch,

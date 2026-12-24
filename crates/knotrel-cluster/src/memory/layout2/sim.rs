@@ -638,6 +638,9 @@ pub(crate) struct Outcome {
     /// checked against every other node's service.
     pub(crate) p1a_checks: u64,
     pub(crate) p1a_acks: u64,
+    /// P1a: checks that found a source serving reads only, frozen in a
+    /// cutover.
+    pub(crate) p1a_frozen_reads: u64,
     /// P1b: checks inside a revocation interval (a server without its
     /// claim), and checks of a victim of a leaked key before revocation.
     pub(crate) p1b_leak_residual: u64,
@@ -922,12 +925,20 @@ impl World {
     }
 
     fn serving(&self, x: &ClusterNodeId, g: &GraphId) -> Option<Epoch> {
+        let belief = self.node(x).beliefs.get(g)?;
+        self.serving_reads(x, g).filter(|_| !belief.frozen)
+    }
+
+    /// The epoch at which `x` serves reads of `g`: as [`Self::serving`],
+    /// and also while its writes are frozen in a cutover. The server keeps
+    /// serving reads until it learns the move's outcome or its local
+    /// deadline passes (ADR 0028 decision 5; `ClusterNode::serves`).
+    fn serving_reads(&self, x: &ClusterNodeId, g: &GraphId) -> Option<Epoch> {
         let node = self.node(x);
         let belief = node.beliefs.get(g)?;
         let local = node.local(self.now);
         let alive_ok = self.class != Class::LivenessPromotion || local < node.alive_deadline;
-        (node.up && belief.claimed && !belief.frozen && local < node.deadline && alive_ok)
-            .then_some(belief.epoch)
+        (node.up && belief.claimed && local < node.deadline && alive_ok).then_some(belief.epoch)
     }
 
     fn busy(&self, x: &ClusterNodeId, g: &GraphId) -> bool {
@@ -1898,7 +1909,9 @@ impl World {
                     x,
                     Some(g),
                     Transition::Commit,
-                    Effect::None,
+                    // A source that learns its commit stops serving the
+                    // graph, reads included (`migration::source`).
+                    Effect::Released { graph: g.clone() },
                     false,
                     |view| rules::commit_migration(view, &graph, expected),
                 );
@@ -2419,7 +2432,13 @@ impl World {
             let Some(entry) = reader.entry(&g) else {
                 continue;
             };
-            if reader.claim(&g).is_some() || entry.value.state == GraphState::Deleting {
+            let claim_ignored = matches!(
+                self.defect,
+                Some(Defect::Plane(mutation)) if mutation.ignores_claim()
+            );
+            if (reader.claim(&g).is_some() && !claim_ignored)
+                || entry.value.state == GraphState::Deleting
+            {
                 continue;
             }
             let lost = entry.value.owner.clone();
@@ -2433,7 +2452,11 @@ impl World {
             let excluded = self.exclusion_complete(&lost);
             // ADR 0051 without its condition: the operator also adopts a
             // graph whose holder it merely cannot reach, mid-cutover.
-            let unreachable = self.defect == Some(Defect::Plane(Mutation::CutoverWithoutExclusion))
+            let mutation = match self.defect {
+                Some(Defect::Plane(mutation)) => Some(mutation),
+                _ => None,
+            };
+            let unreachable = mutation.is_some_and(Mutation::ignores_exclusion)
                 && in_cutover
                 && !self.node(&lost).reachable(self.now);
             if self.node(&lost).up && !excluded && !unreachable {
@@ -3800,10 +3823,11 @@ impl World {
             // A graph created again starts a new history.
             self.served_max.remove(g);
         }
+        // Reads count: a source frozen in a cutover still serves them.
         let serving: Vec<(ClusterNodeId, Epoch)> = self
             .honest
             .iter()
-            .filter_map(|x| self.serving(x, g).map(|e| (x.clone(), e)))
+            .filter_map(|x| self.serving_reads(x, g).map(|e| (x.clone(), e)))
             .collect();
         if serving.is_empty() {
             return None;
@@ -3814,6 +3838,21 @@ impl World {
             return None;
         }
         let (x, epoch) = serving.first().cloned()?;
+        let reads_only = self.serving(&x, g).is_none();
+        if reads_only {
+            self.outcome.p1a_frozen_reads += 1;
+            // No read of an older epoch once another node served a later one.
+            if self.honest_custody(g)
+                && let Some((later, y)) = self.served_max.get(g).cloned()
+                && y != x
+                && later >= epoch
+            {
+                self.fail(format!(
+                    "P1a: {x} serves reads of {g} at {epoch} after {y} served it at {later}"
+                ));
+                return None;
+            }
+        }
         if self.honest_custody(g) {
             let higher = self
                 .served_max
@@ -3866,6 +3905,11 @@ impl World {
         if current_ok && !claim_ok && in_interval && no_claim {
             self.outcome.claim_gap_after_operator_lease_revoke += 1;
             return Some(x);
+        }
+        // A frozen source may have committed without learning it: its
+        // record is handed, but no other node served since (checked above).
+        if reads_only && claim_ok {
+            return None;
         }
         if !(current_ok && claim_ok) {
             if self.class == Class::KeyCompromise && self.leaked.is_some() {
@@ -4439,6 +4483,36 @@ pub(crate) fn run_recorded(class: Class, seed: u64) -> (Outcome, Vec<super::kv::
     (outcome, super::kv::recording::take())
 }
 
+/// The scripted runs of ADR 0051 (a holder lost during its cutover, in
+/// each case of `exclusion::after_cutover`) with the store's events
+/// recorded, for the replay against etcd: each case's name, its violation
+/// if any, and its events.
+#[cfg(test)]
+pub(crate) fn cutover_runs_recorded(
+    seed: u64,
+) -> Vec<(String, Option<String>, Vec<super::kv::recording::Event>)> {
+    use exclusion::AfterCutover;
+    [
+        AfterCutover::Excluded { partitioned: false },
+        AfterCutover::Excluded { partitioned: true },
+        AfterCutover::CommitFirst,
+        AfterCutover::CommitAnswerLost,
+        AfterCutover::Partitioned,
+        AfterCutover::Down,
+    ]
+    .into_iter()
+    .map(|after| {
+        super::kv::recording::start_with_next_store();
+        let run = exclusion::after_cutover(None, after, seed);
+        (
+            format!("{after:?}"),
+            run.violation,
+            super::kv::recording::take(),
+        )
+    })
+    .collect()
+}
+
 thread_local! {
     /// Interleaving runs for mutation 4 (see `World::interleave_claims`).
     static INTERLEAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -4482,6 +4556,7 @@ pub(crate) struct Sweep {
     pub(crate) unheld_moved_on: u64,
     pub(crate) p1a_checks: u64,
     pub(crate) p1a_acks: u64,
+    pub(crate) p1a_frozen_reads: u64,
     pub(crate) p1b_leak_residual: u64,
     pub(crate) p1c_intervals: u64,
     pub(crate) p1c_detected: u64,
@@ -4523,6 +4598,7 @@ pub(crate) fn sweep(
         out.unheld_moved_on += outcome.unheld_moved_on;
         out.p1a_checks += outcome.p1a_checks;
         out.p1a_acks += outcome.p1a_acks;
+        out.p1a_frozen_reads += outcome.p1a_frozen_reads;
         out.p1b_leak_residual += outcome.p1b_leak_residual;
         out.p1c_intervals += outcome.p1c_intervals;
         out.p1c_detected += outcome.p1c_detected;
@@ -4573,9 +4649,10 @@ fn report(label: &str, sweep: &Sweep, start: u64) {
     );
     let _ = write!(
         line,
-        "\tP1a checks {} acks {}\tP1b interval {} leak-residual {}",
+        "\tP1a checks {} acks {} frozen-reads {}\tP1b interval {} leak-residual {}",
         sweep.p1a_checks,
         sweep.p1a_acks,
+        sweep.p1a_frozen_reads,
         sweep.claim_gap_after_operator_lease_revoke,
         sweep.p1b_leak_residual
     );
@@ -4786,6 +4863,22 @@ mod tests {
             Ok("exclusion-no-wait") => Some(Defect::ExclusionWithoutWait),
             Ok("cleanup-unconditional") => Some(Defect::CleanupWithoutCondition),
             Ok("alive-resume-without-read") => Some(Defect::AliveResumeWithoutRead),
+            Ok("cutover-without-exclusion") => {
+                Some(Defect::Plane(Mutation::CutoverWithoutExclusion))
+            }
+            Ok("adoption-without-compares") => {
+                Some(Defect::Plane(Mutation::AdoptionWithoutCompares))
+            }
+            Ok("cutover-without-exclusion-or-compares") => {
+                Some(Defect::Plane(Mutation::CutoverWithoutExclusionOrCompares))
+            }
+            Ok("adoption-without-claim") => Some(Defect::Plane(Mutation::AdoptionWithoutClaim)),
+            Ok("adoption-without-claim-with-exclusion") => {
+                Some(Defect::Plane(Mutation::AdoptionWithoutClaimWithExclusion))
+            }
+            Ok("adoption-without-claim-with-compares") => {
+                Some(Defect::Plane(Mutation::AdoptionWithoutClaimWithCompares))
+            }
             _ => None,
         }
     }
@@ -6168,19 +6261,21 @@ mod exclusion {
     /// What happens to g1 after its holder a entered the cutover of a move
     /// to b.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum AfterCutover {
+    pub(super) enum AfterCutover {
         /// The operator excludes a, partitioned from etcd or not.
         Excluded { partitioned: bool },
         /// a commits, then the operator excludes it.
         CommitFirst,
+        /// a's commit applies but its answer is lost; nobody is excluded.
+        CommitAnswerLost,
         /// a is partitioned and never excluded.
         Partitioned,
         /// a is down and never excluded.
         Down,
     }
 
-    struct CutoverRun {
-        violation: Option<String>,
+    pub(super) struct CutoverRun {
+        pub(super) violation: Option<String>,
         /// The holder of g1 at the end.
         holder: Option<ClusterNodeId>,
         /// When another node first held g1, and when a's exclusion was
@@ -6191,14 +6286,35 @@ mod exclusion {
         over_cutover: u64,
         /// Whether a's commit, tried after the adoption, applied.
         late_commit_applied: bool,
+        /// Whether a still served reads right after a commit whose answer
+        /// it lost.
+        reads_after_lost_commit: bool,
     }
 
     /// a serves g1 and moves it to b until the cutover; then `after`, with
     /// every honest node stepping and the adoption tried at every step for
     /// three TTLs.
-    fn after_cutover(defect: Option<Defect>, after: AfterCutover, seed: u64) -> CutoverRun {
+    pub(super) fn after_cutover(
+        defect: Option<Defect>,
+        after: AfterCutover,
+        seed: u64,
+    ) -> CutoverRun {
+        after_cutover_with(defect, after, seed, false)
+    }
+
+    /// [`after_cutover`]; with `slow`, a's clock runs three times slower
+    /// than the bound ρ allows (outside the gate's assumption).
+    fn after_cutover_with(
+        defect: Option<Defect>,
+        after: AfterCutover,
+        seed: u64,
+        slow: bool,
+    ) -> CutoverRun {
         let mut w = World::new(Class::Adoption, seed, defect, LeakResponse::None);
         w.operator_faults = false;
+        if slow {
+            w.node_mut(&id("a")).drift_ppm = -3 * RHO_PPM as i64;
+        }
         w.setup();
         w.trace = std::env::var("KNOTREL_TRACE_CUTOVER").is_ok();
         let (a, b, g) = (id("a"), id("b"), gid("g1"));
@@ -6232,6 +6348,7 @@ mod exclusion {
             "a's move is in cutover: {:?}",
             state(&w)
         );
+        let mut reads_after_lost_commit = false;
         match after {
             AfterCutover::Excluded { partitioned } => {
                 if partitioned {
@@ -6246,6 +6363,15 @@ mod exclusion {
                 w.healing = false;
                 assert!(matches!(state(&w), Some(MigrationState::Committed { .. })));
                 w.exclude(&a);
+            }
+            AfterCutover::CommitAnswerLost => {
+                w.healing = true;
+                w.node_mut(&a).faults.push(FaultKind::LostAnswer);
+                w.act(&a, &g, Action::Commit, la);
+                w.check_event(Some((Transition::Commit, &a)));
+                w.healing = false;
+                assert!(matches!(state(&w), Some(MigrationState::Committed { .. })));
+                reads_after_lost_commit = w.serving_reads(&a, &g).is_some();
             }
             AfterCutover::Partitioned => w.node_mut(&a).partitioned_until = w.now + 3 * TTL_MS,
             AfterCutover::Down => {
@@ -6307,6 +6433,7 @@ mod exclusion {
             refused_in_cutover: w.outcome.adoptions_refused_in_cutover,
             over_cutover: w.outcome.adoptions_over_cutover,
             late_commit_applied,
+            reads_after_lost_commit,
         }
     }
 
@@ -6337,6 +6464,21 @@ mod exclusion {
         assert_eq!(run.over_cutover, 0);
     }
 
+    /// A source that lost its commit's answer keeps serving reads (the
+    /// server's gate closes writes only) until it reads the outcome or its
+    /// local deadline passes; the destination takes over only once the
+    /// source's claim is gone, so no two nodes serve (P1a).
+    #[test]
+    fn a_source_that_lost_its_commit_answer_serves_reads_until_it_learns_it() {
+        let run = after_cutover(None, AfterCutover::CommitAnswerLost, 11);
+        assert!(
+            run.reads_after_lost_commit,
+            "a stopped before learning its commit"
+        );
+        assert_eq!(run.violation, None);
+        assert_eq!(run.holder, Some(id("b")));
+    }
+
     #[test]
     fn a_holder_merely_partitioned_or_down_still_blocks_the_adoption() {
         let partitioned = after_cutover(None, AfterCutover::Partitioned, 11);
@@ -6353,35 +6495,85 @@ mod exclusion {
         assert_eq!(down.over_cutover, 0);
     }
 
+    /// Whether `defect` breaks a run of each case, over 40 seeds: the
+    /// cases where a violation appears.
+    fn caught(defect: Defect, slow: bool) -> Vec<AfterCutover> {
+        [
+            AfterCutover::Excluded { partitioned: false },
+            AfterCutover::Excluded { partitioned: true },
+            AfterCutover::CommitFirst,
+            AfterCutover::Partitioned,
+            AfterCutover::Down,
+        ]
+        .into_iter()
+        .filter(|after| {
+            (0..40).any(|seed| {
+                after_cutover_with(Some(defect), *after, seed, slow)
+                    .violation
+                    .is_some()
+            })
+        })
+        .collect()
+    }
+
+    /// The ADR 0051 mutants. Without the exclusion's wait, the adopter
+    /// serves while the excluded source, partitioned, still serves reads
+    /// under its local deadline (P1a). Without the compares alone nothing
+    /// breaks: the excluded holder can no longer write. Without the claim
+    /// condition too, the exclusion still prevents the violation; the
+    /// compares do not.
     #[test]
-    #[ignore = "exploration"]
-    fn explore_cutover_mutants() {
-        for defect in [
-            Defect::Plane(Mutation::CutoverWithoutExclusion),
-            Defect::Plane(Mutation::AdoptionWithoutCompares),
+    fn the_adr_0051_mutants() {
+        use Mutation::*;
+        let partitioned = AfterCutover::Excluded { partitioned: true };
+        for mutation in [CutoverWithoutExclusion, CutoverWithoutExclusionOrCompares] {
+            assert_eq!(
+                caught(Defect::Plane(mutation), false),
+                [partitioned],
+                "{mutation:?}"
+            );
+        }
+        assert_eq!(caught(Defect::Plane(AdoptionWithoutCompares), false), []);
+        for mutation in [AdoptionWithoutClaim, AdoptionWithoutClaimWithCompares] {
+            assert_eq!(
+                caught(Defect::Plane(mutation), false),
+                [partitioned, AfterCutover::Partitioned],
+                "{mutation:?}"
+            );
+        }
+        assert_eq!(
+            caught(Defect::Plane(AdoptionWithoutClaimWithExclusion), false),
+            []
+        );
+    }
+
+    #[test]
+    #[ignore = "exploration: a clock outside the bound"]
+    fn explore_a_slow_clock() {
+        for after in [
+            AfterCutover::Excluded { partitioned: false },
+            AfterCutover::Excluded { partitioned: true },
         ] {
-            for after in [
-                AfterCutover::Excluded { partitioned: false },
-                AfterCutover::Excluded { partitioned: true },
-                AfterCutover::CommitFirst,
-                AfterCutover::Partitioned,
-                AfterCutover::Down,
-            ] {
-                let mut caught = Vec::new();
-                let mut over = 0;
-                for seed in 0..40 {
-                    let run = after_cutover(Some(defect), after, seed);
-                    over += run.over_cutover;
-                    if let Some(v) = run.violation {
-                        caught.push((seed, v.chars().take(160).collect::<String>()));
-                    }
-                }
-                eprintln!(
-                    "EXPLORE {defect:?} {after:?}: over-cutover {over} caught {} first {:?}",
-                    caught.len(),
-                    caught.first()
-                );
-            }
+            let plain = (0..40)
+                .filter(|seed| {
+                    after_cutover_with(None, after, *seed, true)
+                        .violation
+                        .is_some()
+                })
+                .count();
+            let m2 = (0..40)
+                .filter(|seed| {
+                    after_cutover_with(
+                        Some(Defect::Plane(Mutation::AdoptionWithoutCompares)),
+                        after,
+                        *seed,
+                        true,
+                    )
+                    .violation
+                    .is_some()
+                })
+                .count();
+            eprintln!("SLOW {after:?}: no mutant {plain}/40, without compares {m2}/40");
         }
     }
 }

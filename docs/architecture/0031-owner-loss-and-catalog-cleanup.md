@@ -4,6 +4,9 @@ Status: Accepted on 2026-12-05 (knotrel/knotrel#292), as part of the
 maintainer's decision of 2026-12-05: no automatic failover, and a new owner
 starts from a state that contains every confirmed commit. Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161).
+Amended on 2026-12-24 for adoptions on control-plane layout 2 by
+[ADR 0051](0051-adoption-over-an-excluded-holders-cutover.md): the open
+cutover of an excluded holder no longer blocks the adoption.
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (no failover),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (claims and epochs),

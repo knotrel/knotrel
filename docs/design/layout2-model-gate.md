@@ -16,6 +16,12 @@ same day, at the maintainer's request:
 On 2026-12-19 the maintainer approved the wording of P1b's exception
 proposed in section 9.7; section 1 now states it.
 
+On 2026-12-24 the model gained the reads a source serves during a cutover,
+and the rule of [ADR 0051](../architecture/0051-adoption-over-an-excluded-holders-cutover.md)
+(an adoption over an excluded holder's open cutover). The gate ran again at
+the bounds of section 4. Section 12 has the results; they replace those of
+section 4 for the current sources.
+
 Every count of section 4 was measured again on the final sources of
 section 11. W2 to W4 (the etcd implementation) wait for the maintainer's
 decision on this gate.
@@ -166,7 +172,11 @@ KNOTREL_GATE_CLASS=Adoption KNOTREL_GATE_SEED_START=0 KNOTREL_GATE_SEEDS=2000 KN
   report-only row:
   - `exclusion-lease-only`, `exclusion-no-role`, `exclusion-no-detection`
     and `exclusion-no-wait`;
-  - `cleanup-unconditional` and `alive-resume-without-read`.
+  - `cleanup-unconditional` and `alive-resume-without-read`;
+  - the ADR 0051 mutants of section 12: `cutover-without-exclusion`,
+    `adoption-without-compares`, `cutover-without-exclusion-or-compares`,
+    `adoption-without-claim`, `adoption-without-claim-with-exclusion` and
+    `adoption-without-claim-with-compares`.
 - `debug_seed` replays one seed with a trace, from `KNOTREL_GATE_CLASS` and
   `KNOTREL_GATE_SEED_START`.
 
@@ -449,6 +459,8 @@ builds that schedule. Under the rule, the destination's transaction is
 refused. Under either mutation it lands, and the graph becomes contested
 while the promoted node serves. The gate catches both mutations through
 this test; the sweeps only report them.
+
+**The ADR 0051 mutants** are in section 12.
 
 **Regression tests for ADR 0047**, each failing on the ADR 0045 rule:
 - `operator_record_overwrite::the_adr_0045_rule_lets_an_incomplete_adoption_revive_an_earlier_holder`
@@ -901,3 +913,176 @@ results are discarded.
      epoch.
    - At the revocation, the checker now marks a graph unheld only if the
      revocation changes its current record or its holder is stopped.
+
+## 12. ADR 0051: adoption over an excluded holder's cutover (2026-12-24)
+
+[ADR 0051](../architecture/0051-adoption-over-an-excluded-holders-cutover.md)
+lets an adoption on layout 2 go ahead over the previous holder's own open
+cutover once that holder's exclusion is complete. Without it, a source
+lost for good during a cutover blocks its graph for ever: only the source
+may end its migration record (ADR 0037 decision 3).
+
+### 12.1 What changed in the model
+
+- **The rule** (`rules::claim`, shared with the etcd backend): the cutover
+  refusal is skipped when the view says the operator record proves the
+  previous holder's exclusion (`View::holder_excluded`). Only a layout-2
+  adoption says so: `Adoption::CandidateOnly` on etcd, whose record the
+  operator tool writes only after the exclusion (`cli.rs`,
+  `assign_adoption` after `excluded`, which waits
+  `tokio::time::sleep(EXCLUSION_WAIT)`), and the model's
+  `Adoption::CombinedAfterExclusion` when the exclusion is complete. Every
+  other view, layout 1 included, keeps the refusal.
+- **Counters:** refused adoptions, those refused in a cutover, and
+  adoptions applied over a cutover.
+- **Reads during a cutover.** The server keeps serving reads during a
+  cutover: it gates writes only (`migration/source.rs`, the gate's
+  `Closed` states; `SourceStatus::Uncertain` keeps writes closed and reads
+  open, line 191 on `main`). A node serves a graph only while it holds the
+  claim and its local lease deadline has not passed (`ClusterNode::serves`,
+  `cluster.rs` line 1134 on `main`). Before this change the model counted a
+  frozen source as not serving at all. Now `World::serving_reads` counts it
+  until its local deadline, and P1 checks it:
+  - two nodes serving, reads included, fail P1a;
+  - a frozen source serving reads of an epoch below one another node
+    served fails P1a;
+  - a frozen source that still holds its claim is exempt from P1b's
+    current-holder clause: it may have committed without learning it (its
+    record is then handed), and the destination cannot claim before the
+    source's claim is gone.
+
+### 12.2 Two violations without a mutant, and why they were the model's
+
+With reads modelled, two runs failed P1b before any mutant:
+- the scripted `exclusion::a_commit_before_the_exclusion_keeps_the_destination_s_take_over`:
+  "a serves g1 at 1 but is not the current holder with the claim";
+- interleaved NodeFaults seed 102, step 15: "b serves g2 at 1 but is not
+  the current holder with the claim".
+
+In both, a source had committed **and received the answer**, but the model
+gave the commit no effect on the source (`Effect::None`): the source kept
+believing it held the graph until its next read, and now counted as
+serving reads. The server does not do that. On learning the commit it stops
+serving the graph, reads included, before it releases the claim
+(`migration/source.rs` line 557 on `main`: "Stop serving the graph, reads
+included, before the claim goes."). The model's commit now carries the
+effect of a release (`Effect::Released`), applied only when the answer
+arrives. Both failures went away.
+
+The change does not hide the case where the answer is lost:
+`exclusion::a_source_that_lost_its_commit_answer_serves_reads_until_it_learns_it`
+forces a lost answer and checks that the source still serves reads after
+its commit. It also checks that the destination takes over only after the
+source's claim is gone, and that no property fails.
+
+### 12.3 The scripted scenario
+
+`exclusion::after_cutover`: a serves g1 and moves it to b until the
+cutover; then the case below, with every honest node stepping and the
+adoption tried at every step for three TTLs.
+
+| Case | Test | Result |
+| --- | --- | --- |
+| a excluded, reachable or partitioned | `a_holder_excluded_during_its_cutover_is_adopted_after_the_exclusion_only` | adopted over the cutover, never before the exclusion is complete; a's late commit does not apply; no violation |
+| a commits, then is excluded | `a_commit_before_the_exclusion_keeps_the_destination_s_take_over` | b takes the graph over; no adoption |
+| a's commit answer is lost | `a_source_that_lost_its_commit_answer_serves_reads_until_it_learns_it` | a serves reads until it learns the outcome; b takes over after a's claim is gone; no violation |
+| a partitioned, not excluded | `a_holder_merely_partitioned_or_down_still_blocks_the_adoption` | no adoption |
+| a down, not excluded | same | refused in the cutover, counted; no adoption |
+
+The same runs, recorded, replay identically on a real three-member etcd
+(`etcd::layout2::tests::cutover_adoption_traces_replay_identically`, seeds
+0 to 2, etcd 3.6.5). On etcd, a commit built before the exclusion and
+delivered after it is refused for lack of permission, and the graph is
+then adopted over the cutover
+(`etcd::layout2::tests::a_holder_excluded_in_its_cutover_cannot_commit_and_is_adopted`).
+
+### 12.4 The mutants
+
+The scripted test `exclusion::the_adr_0051_mutants` runs each mutant in
+every case of 12.3 for seeds 0 to 39, and asserts the cases where a
+violation appears. The random sweeps report them (Adoption class, 1,000
+seeds each). There, an adoption over a cutover happens only 6 to 12 times,
+and no mutant caused a violation. As for mutations 3 and 4, the gate
+catches these mutants through the scripted test.
+
+| Mutant | Scripted (seeds 0 to 39) | Sweep, 1,000 seeds | Why |
+| --- | --- | ---: | --- |
+| `CutoverWithoutExclusion`: an adoption as soon as the holder is unreachable | **caught**, P1a, "excluded while partitioned" | 0 | The lease revoke removes the claim at once; the partitioned source still serves reads until its local deadline; adopting before the exclusion's wait makes two nodes serve. |
+| `AdoptionWithoutCompares`: the adopter's transaction compares only its own keys | **not caught** | 0 | The excluded holder has no write role, so nothing it sends applies. The compares are redundant given the exclusion and the claim and lease rule. |
+| `CutoverWithoutExclusionOrCompares` | **caught**, P1a, as without the exclusion | 0 | As without the exclusion. |
+| `AdoptionWithoutClaim`: the claim condition, the exclusion and the compares all off | **caught**, P1a, "excluded while partitioned" and "partitioned" | 0 | The adopter serves while the holder still serves. |
+| `AdoptionWithoutClaimWithExclusion`: the exclusion put back | **not caught** | 0 | The exclusion alone prevents it: its wait outlasts the holder's local deadline. |
+| `AdoptionWithoutClaimWithCompares`: the compares put back | **caught**, P1a, as `AdoptionWithoutClaim` | 0 | The compares alone do not prevent it. |
+
+A first version of the compare mutants also removed the compares of the
+operator's own record transaction (ADR 0047 decision 2). Its sweeps failed
+P4 ("two operator tool instances both wrote an operator record ... from one
+read"), a different guard; the mutants now leave that transaction alone.
+
+**What gives safety, then.** The claim and lease rule, with the exclusion's
+wait: an adoption needs the previous holder's claim gone, a node serves
+only before its local deadline, and the wait outlasts that deadline. The
+compares are a further guard. They cover assumptions the model does not
+represent, and remain untested here:
+- an operator who writes an adoption record without completing the
+  exclusion;
+- a role revoke that did not take effect (the real-etcd test above shows
+  that it does).
+
+A clock three times slower than ρ allows (the model sets it per node,
+`exclusion::explore_a_slow_clock`, ignored) produced no violation in 80
+runs, with or without the compares.
+
+### 12.5 Results at the bounds of section 4
+
+Every class ran 10,000 seeds, in batches of 2,000; each interleaved run
+2,000 seeds. Run from 2026-12-24T17:12:29Z to 17:31:34Z.
+
+| Class | Seeds | Transactions | Violations | P1a checks | P1a acknowledged writes | P1a frozen reads | P1b: revocation interval | P1b: leaked-key residual | P1c intervals | Detected | By deadline | Served after | Longest | Refused adoptions (in cutover) | Adoptions over a cutover |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Handovers | 10,000 | 649,037 | 0 | 1,362,060 | 105,569 | 28,441 | 0 | 0 | 0 | — | — | — | — | 0 (0) | 0 |
+| AttackerHistory | 10,000 | 571,292 | 0 | 1,060,895 | 68,540 | 37,295 | 0 | 0 | 0 | — | — | — | — | 0 (0) | 0 |
+| NodeFaults | 10,000 | 579,602 | 0 | 993,760 | 85,159 | 26,267 | 10,782 | 0 | 9,074 | 2,420 | 1,035 | 1,915 | 9,610 ms | 11,253 (234) | 80 |
+| Adoption | 10,000 | 572,052 | 0 | 992,139 | 85,363 | 26,788 | 10,970 | 0 | 9,057 | 2,417 | 1,039 | 1,931 | 9,567 ms | 11,697 (304) | 82 |
+| Lifecycle | 10,000 | 563,017 | 0 | 963,866 | 86,809 | 16,021 | 0 | 0 | 0 | — | — | — | — | 0 (0) | 0 |
+| KeyLifecycle | 10,000 | 588,067 | 0 | 1,257,597 | 99,447 | 26,776 | 0 | 0 | 0 | — | — | — | — | 0 (0) | 0 |
+| LivenessPromotion | 10,000 | 780,444 | 0 | 591,353 | 74,239 | 11,887 | 317 | 0 | 1,635 | 404 | 43 | 89 | 5,422 ms | 0 (0) | 0 |
+| KeyCompromise, log available | 10,000 | 794,891 | 0 | 1,967,065 | 139,782 | 51,628 | 0 | 6,517 | 0 | — | — | — | — | 0 (0) | 0 |
+| KeyCompromise, log lost | 10,000 | 794,856 | 0 | 1,965,145 | 139,610 | 51,619 | 247 | 6,517 | 72 | 39 | 14 | 36 | 9,394 ms | 80 (0) | 0 |
+| KeyCompromise, half lost | 10,000 | 794,999 | 0 | 1,967,109 | 139,678 | 51,666 | 114 | 6,517 | 37 | 23 | 7 | 18 | 8,237 ms | 14 (0) | 0 |
+| Handovers interleaved | 2,000 | 116,850 | 0 | 131,847 | 15,321 | 2,942 | 0 | 0 | 0 | — | — | — | — | 0 (0) | 0 |
+| AttackerHistory interleaved | 2,000 | 102,142 | 0 | 104,799 | 9,126 | 4,402 | 0 | 0 | 0 | — | — | — | — | 0 (0) | 0 |
+| NodeFaults interleaved | 2,000 | 107,303 | 0 | 118,738 | 13,588 | 3,418 | 1,138 | 0 | 1,818 | 470 | 105 | 210 | 8,963 ms | 2,501 (49) | 19 |
+| Adoption interleaved | 2,000 | 106,778 | 0 | 119,123 | 13,688 | 3,258 | 1,170 | 0 | 1,837 | 486 | 103 | 210 | 8,986 ms | 2,693 (32) | 6 |
+| LivenessPromotion interleaved | 2,000 | 147,695 | 0 | 80,738 | 12,795 | 1,562 | 67 | 0 | 329 | 90 | 7 | 17 | 5,422 ms | 0 (0) | 0 |
+
+- **No violation** of any property in any class.
+- **No interval reached the bound** of 10,100 ms: the longest was
+  9,610 ms.
+- "P1a frozen reads" counts the checks that found a source serving reads
+  only, frozen in a cutover.
+
+**Sources** (`crates/knotrel-cluster/src/` at commit `c4ab07c`):
+
+| File | SHA-256 |
+| --- | --- |
+| `memory/layout2/kv.rs` | `87f9e3703fe69a85bce190e4818cfc37bdb4cc6845b6c88994b0331df023a145` |
+| `memory/layout2/mod.rs` | `e4f68e14cb5e3505f751b5c8d9267467c52f0f7b760250f0d752e39c1f1da1a7` |
+| `memory/layout2/ops.rs` | `4cc90fd3a4cbe43033c047f53ff0d824818c1ca5c0e4890c8be20cf793217472` |
+| `memory/layout2/ops_tests.rs` | `b1bd41b7fdcabd922383851df57ed0f940524e9be87d5d46c80de15b4813af5e` |
+| `memory/layout2/reader.rs` | `f66697ff87593c4e7d24f888855584c4c37ba1fab1c4082fed6f577457d55449` |
+| `memory/layout2/sim.rs` | `2d1be1e900856cce82ce449cea144966b7e3a83c0716c5a3ba43de8df6e0203b` |
+| `memory/layout2/values.rs` | `408eeb80307b67277f1718314beea60d5ed512e18dae7e46842c152afcefbcda` |
+| `memory/mod.rs` | `b8465f5698b64f16cf6dd5a11b20a4edeef4185a858faad3bbf06803b0faff53` |
+| `memory/tests.rs` | `584c56d64a85f2279554d6d7ef0ffa1645aad6106613a7312146885d7487285a` |
+| `rules.rs` | `003b2ead8e84c3a994f3cc1e284afd34033234272970433d403c5c7725ed009b` |
+
+After the run, only test code changed: the compare mutants (`ops.rs`, under
+`#[cfg(test)]`), the lost-answer case and its test (`sim.rs`, the
+`exclusion` test module), and the real-etcd test. No path the sweeps run
+without a mutant changed.
+
+**Raw evidence:** the reports and logs of every run above and of the
+mutant sweeps, the sweep script and the aggregation, with a `SHA256SUMS`
+file (138 files) whose SHA-256 is
+`2f6078a29ca6f92166ad340c7f65acc2fa875047279f13cb3795a427bada370d`.
