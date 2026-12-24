@@ -192,6 +192,7 @@ pub const knotrel_server::ServerConfig::DEFAULT_DEDUP_WINDOW_SIZE: usize = 10_00
 pub const knotrel_server::ServerConfig::DEFAULT_FEEDER_RESERVED_JOBS: usize = 4
 pub const knotrel_server::ServerConfig::DEFAULT_GRAPH_LIMITS: knotrel_core::GraphLimits
 pub const knotrel_server::ServerConfig::DEFAULT_HEADER_READ_TIMEOUT: core::time::Duration
+pub const knotrel_server::ServerConfig::DEFAULT_IMPORT_STALL_TIMEOUT: core::time::Duration
 pub const knotrel_server::ServerConfig::DEFAULT_MAX_CONCURRENT_LOADS: usize = 2
 pub const knotrel_server::ServerConfig::DEFAULT_MAX_CONNECTIONS: usize = 1024
 pub const knotrel_server::ServerConfig::DEFAULT_MAX_EDGES: usize = 500_000
@@ -229,6 +230,7 @@ pub fn knotrel_server::ServerConfig::from_env() -> core::result::Result<Self, kn
 pub fn knotrel_server::ServerConfig::graph_limits(&self) -> knotrel_core::GraphLimits
 pub fn knotrel_server::ServerConfig::graph_memory_budget(&self) -> core::option::Option<u64>
 pub fn knotrel_server::ServerConfig::header_read_timeout(&self) -> core::time::Duration
+pub fn knotrel_server::ServerConfig::import_stall_timeout(&self) -> core::time::Duration
 pub fn knotrel_server::ServerConfig::inspection(&self) -> bool
 pub fn knotrel_server::ServerConfig::is_exposed(&self) -> bool
 pub fn knotrel_server::ServerConfig::max_concurrent_loads(&self) -> usize
@@ -268,6 +270,7 @@ pub fn knotrel_server::ServerConfig::with_graph_limits(self, limits: knotrel_cor
 pub fn knotrel_server::ServerConfig::with_graph_loads(self, concurrent: usize, queued: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_graph_memory_budget(self, bytes: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_header_read_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ServerConfig::with_import_stall_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_inspection(self, enabled: bool) -> Self
 #[cfg(feature = "test-support")] pub fn knotrel_server::ServerConfig::with_load_delay_for_test(self, delay: core::time::Duration) -> Self
 pub fn knotrel_server::ServerConfig::with_max_concurrent_queries(self, limit: core::option::Option<usize>) -> core::result::Result<Self, knotrel_server::ConfigError>

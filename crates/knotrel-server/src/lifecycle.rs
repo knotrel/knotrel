@@ -796,7 +796,21 @@ pub(crate) fn is_metrics_scrape(request: &Request) -> bool {
             .is_some_and(|matched| matched.as_str() == Route::Metrics.as_str())
 }
 
-fn close_connection(response: &mut Response) {
+/// Whether the request matched a bulk import route.
+fn is_bulk_import(request: &Request) -> bool {
+    request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .is_some_and(|matched| {
+            [
+                Route::Import.as_str(),
+                crate::api::GraphRoute::Import.as_str(),
+            ]
+            .contains(&matched.as_str())
+        })
+}
+
+pub(crate) fn close_connection(response: &mut Response) {
     response
         .headers_mut()
         .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -872,11 +886,17 @@ pub(crate) struct TimeoutPolicy {
 /// Dropping the handler future cancels body reads and queued admission, but a
 /// graph job already handed to a worker still completes: after a timeout the
 /// client cannot tell whether its mutation was applied.
+///
+/// A bulk import is exempt (ADR 0048 decision 5): its body has its own limit
+/// on making no progress ([`crate::bulk`]).
 pub(crate) async fn request_timeout(
     State(policy): State<TimeoutPolicy>,
     request: Request,
     next: Next,
 ) -> Response {
+    if is_bulk_import(&request) {
+        return next.run(request).await;
+    }
     let completed = if policy.mark_timeouts {
         let flag = Arc::new(AtomicBool::new(false));
         // Pinned in this frame rather than boxed. The handler is dropped at

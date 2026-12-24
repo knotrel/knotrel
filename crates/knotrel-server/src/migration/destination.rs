@@ -6,7 +6,9 @@
 //! moves as its log:
 //!
 //! 1. opens the migration record ([`DestinationMove::begin`]) with a new
-//!    transfer token;
+//!    transfer token; on control-plane layout 2, where only the source
+//!    writes the record, the source opens it, and later commits, aborts and
+//!    clears it, at this node's request ([`ViaSource`]);
 //! 2. copies the source's newest checkpoint and the later log records over
 //!    the source's internal listener ([`HttpPeer`], [`CopyDriver`]), while
 //!    the source keeps serving; a gap (the source checkpointed again) starts
@@ -72,6 +74,7 @@ use super::image::Kind;
 use super::peer::HttpPeer;
 use super::source::warn_failed;
 use super::transfer::{CopyDriver, CopyError, PeerError, TransferPeer, copy_dir, intent_file};
+use super::via_source::ViaSource;
 use crate::graphs::Graphs;
 use crate::service::{GraphState, Service};
 
@@ -171,6 +174,9 @@ struct Move<'a> {
     root: &'a Path,
     /// How many reads a cutover or a commit waits for: [`SETTLE_ROUNDS`].
     rounds: usize,
+    /// The plane the move's steps go to: the node's own, or on layout 2 a
+    /// [`ViaSource`] that sends the steps the source writes to the source.
+    plane: Arc<dyn ControlPlane>,
 }
 
 /// Moves graph `graph_id` from its owner to this node (see the
@@ -216,7 +222,7 @@ pub(crate) async fn migrate(
     {
         return Err(refused(&reason));
     }
-    let this = Move::of(service, graphs, cluster, id, &entry)
+    let mut this = Move::of(service, graphs, cluster, id, &entry)
         .ok_or_else(|| refused("only durable and external/snapshot graphs move"))?;
     if this.kept() {
         // A copy this node handed over earlier, quarantined: the catalog
@@ -233,9 +239,22 @@ pub(crate) async fn migrate(
             "the move cannot be recorded here: {error}"
         )));
     }
-    let plane = Arc::clone(cluster.plane());
+    if cluster.layout2() {
+        // Only the source writes the record (ADR 0037 decision 3).
+        let source = Some((registration.node.clone(), registration.internal_url.clone()));
+        let (root, id) = (this.root.to_path_buf(), this.id.as_str().to_owned());
+        this.plane = Arc::new(ViaSource::new(
+            Arc::clone(cluster.plane()),
+            cluster.internal_client(),
+            source,
+            cluster.node_id().clone(),
+            entry.epoch,
+            None,
+            Box::new(move |token| write_intent(&root, &id, token.as_bytes())),
+        ));
+    }
     let begun = DestinationMove::begin(
-        plane.as_ref(),
+        this.plane(),
         graph.clone(),
         entry.owner,
         cluster.node_id().clone(),
@@ -245,9 +264,11 @@ pub(crate) async fn migrate(
         .graph(&this.id);
     let mut mv = match begun {
         Ok(mv) => {
-            event
-                .epoch(mv.epoch())
-                .applied("migration record opened by the destination");
+            event.epoch(mv.epoch()).applied(if cluster.layout2() {
+                "migration record opened by the source for the destination"
+            } else {
+                "migration record opened by the destination"
+            });
             mv
         }
         Err(error) => {
@@ -300,7 +321,7 @@ pub(crate) async fn migrate(
 /// ([`take_over_committed`]).
 ///
 /// [`ClusterNode::reserve_move`]: crate::cluster::ClusterNode::reserve_move
-pub(super) async fn recover(
+pub(crate) async fn recover(
     service: &Service,
     graphs: &Graphs,
     id: knotrel_runtime::GraphId,
@@ -314,7 +335,7 @@ pub(super) async fn recover(
         .layout()
         .root();
     let graph = crate::cluster::cluster_graph(&id);
-    let plane = Arc::clone(cluster.plane());
+    let plane = coordinator(cluster, root, &id, &graph).await;
     let recovered =
         DestinationMove::recover(plane.as_ref(), graph.clone(), cluster.node_id()).await;
     let entry = cluster.entry(graph).await;
@@ -327,7 +348,12 @@ pub(super) async fn recover(
         cluster.release_move_slot(&id);
         return discard(root, id.as_str()).await;
     };
-    let this = entry.and_then(|entry| Move::of(service, graphs, cluster, id.clone(), &entry.value));
+    let this = entry
+        .and_then(|entry| Move::of(service, graphs, cluster, id.clone(), &entry.value))
+        .map(|this| Move {
+            plane: Arc::clone(&plane),
+            ..this
+        });
     match (mv.status(), this) {
         // The installation reserves the graph's place first.
         (DestinationStatus::Committed, Some(this)) => match this.take_over(&mut mv).await {
@@ -417,6 +443,7 @@ impl<'a> Move<'a> {
             kind,
             root: data_dir.catalog().layout().root(),
             rounds: SETTLE_ROUNDS,
+            plane: Arc::clone(cluster.plane()),
         })
     }
 }
@@ -445,15 +472,9 @@ impl Move<'_> {
             .is_some()
     }
 
-    /// Writes the move's intent file durably ([`intent_file`]).
+    /// Writes the move's intent file durably ([`intent_file`]), empty.
     fn record_intent(&self) -> std::io::Result<()> {
-        let file = intent_file(self.root, self.id.as_str());
-        let dir = file
-            .parent()
-            .expect("an intent file is in the migrations directory");
-        std::fs::create_dir_all(dir)?;
-        std::fs::File::create(&file)?.sync_all()?;
-        sync_dir(dir)
+        write_intent(self.root, self.id.as_str(), b"")
     }
 
     /// Removes the move's intent file once the move ended.
@@ -475,9 +496,9 @@ impl Move<'_> {
         Ok(epoch)
     }
 
-    /// The plane.
+    /// The plane the move's steps go to.
     fn plane(&self) -> &dyn ControlPlane {
-        self.cluster.plane().as_ref()
+        self.plane.as_ref()
     }
 
     /// The copy's directory.
@@ -726,6 +747,76 @@ impl Move<'_> {
     }
 }
 
+/// Writes the intent file of the move of graph `id` to this node, under
+/// data directory `root`, durably, with `contents`: nothing, or on layout 2
+/// the move's transfer token ([`ViaSource`]), readable by this node's user
+/// only.
+fn write_intent(root: &Path, id: &str, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let file = intent_file(root, id);
+    let dir = file
+        .parent()
+        .expect("an intent file is in the migrations directory");
+    std::fs::create_dir_all(dir)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut written = options.open(&file)?;
+    written.write_all(contents)?;
+    written.sync_all()?;
+    sync_dir(dir)
+}
+
+/// The transfer token in the intent file of the move of graph `id` to this
+/// node, under data directory `root`, if it records one.
+fn intent_token(root: &Path, id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(intent_file(root, id)).ok()?;
+    let token = text.trim();
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+/// The plane a restarted node's move of graph `id` (`graph` in the
+/// catalog) goes to: on layout 2, when a migration record names this node
+/// as destination, a [`ViaSource`] to the record's source, with the token
+/// of the move's intent file under data directory `root`; otherwise the
+/// node's own. Costs, on layout 2, a read of the record and one of the
+/// source's registration.
+async fn coordinator(
+    cluster: &crate::cluster::ClusterNode,
+    root: &Path,
+    id: &knotrel_runtime::GraphId,
+    graph: &knotrel_cluster::GraphId,
+) -> Arc<dyn ControlPlane> {
+    let plane = Arc::clone(cluster.plane());
+    if !cluster.layout2() {
+        return plane;
+    }
+    let Ok(Some(record)) = plane.migration(graph.clone()).await else {
+        return plane;
+    };
+    if record.value.destination != *cluster.node_id() {
+        return plane;
+    }
+    let source = match plane.node(record.value.source.clone()).await {
+        Ok(registration) => registration.map(|registration| {
+            let registration = registration.value;
+            (registration.node, registration.internal_url)
+        }),
+        // A later round reads it again.
+        Err(_) => return plane,
+    };
+    Arc::new(ViaSource::new(
+        Arc::clone(&plane),
+        cluster.internal_client(),
+        source,
+        cluster.node_id().clone(),
+        record.value.epoch,
+        intent_token(root, id.as_str()),
+        Box::new(|_| Ok(())),
+    ))
+}
+
 /// Removes the intent file of the move of graph `id` to this node, under
 /// data directory `root`, once the move ended.
 fn forget_intent(root: &Path, id: &str) {
@@ -929,6 +1020,10 @@ mod lost_lease_tests;
 #[cfg(test)]
 #[path = "fault_tests.rs"]
 mod fault_tests;
+
+#[cfg(test)]
+#[path = "lifetime_tests.rs"]
+mod lifetime_tests;
 
 #[cfg(test)]
 #[path = "etcd_tests.rs"]

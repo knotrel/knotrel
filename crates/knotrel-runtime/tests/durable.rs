@@ -1375,3 +1375,63 @@ fn queued_group_writes_are_refused_when_the_writer_ahead_panics() {
     assert!(handle.is_failed());
     assert_eq!(counting.syncs.load(Ordering::SeqCst), 0);
 }
+
+/// A state that records, for every group commit, which thread ran it and
+/// which threads own the writes it covers.
+#[derive(Default)]
+struct Owners {
+    group: Vec<std::thread::ThreadId>,
+    commits: usize,
+    foreign: usize,
+}
+
+impl GroupCommit for Owners {
+    type Error = std::convert::Infallible;
+
+    fn commit(&mut self) -> Result<(), Self::Error> {
+        // Long enough for the served writers to come back with a new write.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        self.commits += 1;
+        if !self.group.contains(&std::thread::current().id()) {
+            self.foreign += 1;
+        }
+        self.group.clear();
+        Ok(())
+    }
+}
+
+/// Writers that keep writing are committed in groups: a writer whose write
+/// another job already committed leaves without a commit of its own, instead
+/// of committing the few writes that arrived since (knotrel#455).
+#[test]
+fn a_served_writer_never_commits_the_writes_of_others() {
+    const WRITERS: usize = 8;
+    const WRITES: usize = 40;
+    let quotas = TenantQuotas::new(4, 64, 16).unwrap();
+    let runtime: Runtime<Owners> =
+        Runtime::new(RuntimeConfig::default().with_tenant_quotas(quotas));
+    let limits = AdmissionLimits::new(64, 4, 2).unwrap();
+    let handle = runtime
+        .create(&TenantId::new("t").unwrap(), limits, Owners::default())
+        .unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..WRITERS {
+            scope.spawn(|| {
+                let owner = std::thread::current().id();
+                for _ in 0..WRITES {
+                    let job = block_on(handle.admit(Lane::Shared).unwrap().start());
+                    job.write_group(
+                        &(),
+                        |_| Growth::NONE,
+                        move |state: &mut Owners| state.group.push(owner),
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+    let (commits, foreign) = handle
+        .read_now(|state| (state.commits, state.foreign))
+        .unwrap();
+    assert_eq!(foreign, 0, "of {commits} commits");
+}

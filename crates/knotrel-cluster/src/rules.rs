@@ -49,6 +49,19 @@ pub(crate) trait View {
     fn move_request(&self, graph: &GraphId) -> Option<&Versioned<MoveRequest>>;
     fn drain(&self, node: &ClusterNodeId) -> Option<&Versioned<Drain>>;
     fn lease_alive(&self, lease: LeaseId) -> bool;
+    /// Whether the adoption this view prepares rests on an operator record
+    /// written after the previous holder's exclusion was complete, which
+    /// its transaction compares (ADR 0051). Only a layout-2 adoption says
+    /// so; every other view, layout 1 included, keeps the default.
+    fn holder_excluded(&self) -> bool {
+        false
+    }
+    /// A gate mutant: whether an adoption ignores a remaining claim (tests
+    /// only).
+    #[cfg(test)]
+    fn claim_ignored(&self) -> bool {
+        false
+    }
 }
 
 /// One write of a plan.
@@ -631,15 +644,25 @@ pub(crate) fn claim(
             current: entry.value.epoch,
         });
     }
-    if let Some(claim) = view.claim(&request.graph) {
+    #[cfg(test)]
+    let claim_ignored = previous_owner.is_some() && view.claim_ignored();
+    #[cfg(not(test))]
+    let claim_ignored = false;
+    if let Some(claim) = view.claim(&request.graph).filter(|_| !claim_ignored) {
         return conflict(Conflict::ClaimHeld {
             owner: claim.value.owner.clone(),
             epoch: claim.value.epoch,
         });
     }
-    if open_migration(view, &request.graph)
-        .is_some_and(|record| matches!(record.value.state, MigrationState::Cutover { .. }))
-    {
+    // ADR 0051: an adoption over the previous holder's own open cutover
+    // goes ahead once that holder's exclusion is complete. It can no longer
+    // commit, and the adoption's transaction compares its record.
+    let abandoned = |record: &Versioned<MigrationRecord>| {
+        view.holder_excluded() && previous_owner.is_some_and(|owner| *owner == record.value.source)
+    };
+    if open_migration(view, &request.graph).is_some_and(|record| {
+        matches!(record.value.state, MigrationState::Cutover { .. }) && !abandoned(record)
+    }) {
         return conflict(Conflict::MigrationInCutover);
     }
     if !view.lease_alive(request.lease) {

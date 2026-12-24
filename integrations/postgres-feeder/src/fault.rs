@@ -7,6 +7,9 @@
 //!   acknowledgement;
 //! - `lose_events_response` discards a successful Knotrel answer, as if the
 //!   connection had dropped after Knotrel applied the events;
+//! - `lose_import_response` does the same with a successful import answer;
+//! - `lose_import_outcome` also makes the feeder give up waiting for the
+//!   import, as if it had been applied only after the wait;
 //! - `slow_bootstrap` pauses the bootstrap after the image is read for three
 //!   lease durations, as a large image would.
 //!
@@ -24,6 +27,8 @@ pub const POINTS: &[&str] = &[
     "after_events_applied",
     "after_ack",
     "lose_events_response",
+    "lose_import_response",
+    "lose_import_outcome",
     "slow_bootstrap",
 ];
 

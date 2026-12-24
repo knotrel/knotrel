@@ -115,6 +115,8 @@ covers what is easy to miss. Check every item on the exact candidate commit.
   candidate (or re-measured); raw evidence stored with checksums.
 - **CI and dry run:** all CI on all three platforms and the release dry run
   passed on the final commit; the deployment and rebuild smoke test repeated.
+  Pull requests do not run the macOS jobs: see section 3.5 of
+  `docs/releases/release-procedure.md`.
 - **Tags:** signed tag (`git tag -s`, `git verify-tag`) in knotrel and the
   matching tag in knotrel-benchmarks.
 - **After publication:** remove "unreleased" labels, update installation
