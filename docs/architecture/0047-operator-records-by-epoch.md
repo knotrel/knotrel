@@ -7,8 +7,7 @@ ADR 0045 decision 2.3. The maintainer chose the direction: keep the
 justifications of earlier assignments, distinguish operator records by graph
 and epoch, and never let an incomplete operation invalidate an earlier valid
 assignment. Final approval waits for the review of the points listed in the
-[review note](../design/adr-0047-operator-records/README.md). Nothing is
-implemented.
+[review note](../design/adr-0047-operator-records/README.md).
 
 On 2026-12-18 the maintainer approved the ADR, subject to one check by the
 #409 gate: after a revocation without the signed log, no earlier owner returns
@@ -17,6 +16,8 @@ that still served. On 2026-12-18 the maintainer approved the fix, now in
 decisions 2 and 6: the operator confirms or stops each holder before
 revoking, and every operator assignment takes an epoch above every stored
 record of the graph.
+
+Implemented for 1.8.0 with [ADR 0037](0037-per-node-write-isolation.md).
 
 It supersedes:
 - [ADR 0045](0045-signed-handover-receipts.md) decision 2.3 (operator
