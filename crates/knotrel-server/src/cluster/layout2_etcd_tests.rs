@@ -1378,3 +1378,99 @@ async fn source_lost(in_cutover: bool) {
     assert!(!intent.exists());
     assert!(!crate::migration::transfer::copy_dir(&n2_dir.0, &id).exists());
 }
+
+/// A restarted owner removes its lost `standalone` graphs on layout 2 (ADR
+/// 0031 decision 5): it writes only its own keys, as its etcd role allows,
+/// and leaves the tombstone that keeps the identifier from being used
+/// again (ADR 0045 decision 6).
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_owner_removes_its_standalone_graphs() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-leftovers-n1"));
+    let (n1, runtime) = env
+        .process("n1", p1.clone(), k1.clone(), Arc::clone(&n1_dir))
+        .await;
+    let n2 = env.node("n2", p2, k2).await;
+    let unpersisted = json!({"mode": "source_managed", "persistence": "none"});
+    let mut lost = Vec::new();
+    for _ in 0..2 {
+        lost.push(create(&n1, json!({"mode": "standalone"})).await);
+    }
+    let durable = create(&n1, json!({"mode": "durable"})).await;
+    let managed = create(&n1, unpersisted).await;
+    let other = create(&n2, json!({"mode": "standalone"})).await;
+    let plane = Arc::clone(n2.cluster().plane());
+    let read = async |id: &str| plane.graph(GraphId::new(id).unwrap()).await.unwrap();
+    let others = read(&other).await;
+
+    // A graceful stop revokes the lease, so the restart need not wait for
+    // its expiry.
+    n1.cluster().leave().await;
+    tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(n1);
+    for id in &lost {
+        assert!(read(id).await.is_some(), "the entry outlives the process");
+    }
+    let (n1, runtime) = env.process("n1", p1, k1, n1_dir).await;
+    let gone_by = Instant::now() + Duration::from_secs(30);
+    for id in &lost {
+        while read(id).await.is_some() {
+            assert!(Instant::now() < gone_by, "{id} is still catalogued");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for node in [&n1, &n2] {
+            let reply = send(node, "GET", &format!("/v1/graphs/{id}"), None, None).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
+        }
+        // The tombstone refuses a creation under the same identifier, as a
+        // deleted graph; an identifier never used would be created.
+        let n1_id = ClusterNodeId::new("n1").unwrap();
+        let registration = plane.node(n1_id.clone()).await.unwrap().unwrap();
+        let record = read(&durable).await.unwrap().value.record;
+        let again = n1
+            .cluster()
+            .plane()
+            .create_graph(knotrel_cluster::NewGraph {
+                graph: GraphId::new(id.as_str()).unwrap(),
+                tenant: knotrel_cluster::TenantId::local_default(),
+                record,
+                owner: n1_id,
+                creation: None,
+                tenant_max_graphs: None,
+                reservation: knotrel_cluster::ReservationRequest {
+                    bytes: 0,
+                    registration: registration.revision,
+                    room: knotrel_cluster::Room::UNBOUNDED,
+                },
+                now_ms: 0,
+            });
+        let refused = again.await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                knotrel_cluster::ControlPlaneError::Conflict(
+                    knotrel_cluster::Conflict::GraphNotFound
+                )
+            ),
+            "{refused:?}"
+        );
+    }
+    // The other graphs of n1 come back, and n2's is untouched.
+    for id in [&durable, &managed] {
+        while read(id).await.unwrap().value.epoch.get() < 2 {
+            assert!(Instant::now() < gone_by, "{id} is not claimed again");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(read(&other).await, others);
+    drop(n1);
+    runtime.shutdown_background();
+}
