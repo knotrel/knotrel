@@ -5,9 +5,9 @@ etcd v3 on 2026-12-05 (Q1). Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161).
 Decision 3 amended by the maintainer on 2026-12-07
 ([amendment](#amendment-of-2026-12-07)).
-A further amendment of decision 3 is proposed in
-[ADR 0035](0035-per-node-etcd-authentication.md), pending approval
-([pending amendment](#pending-amendment-adr-0035-proposed-on-2026-12-17)).
+Decision 3 amended again on 2026-12-24 by
+[ADR 0035](0035-per-node-etcd-authentication.md)
+([amendment](#amendment-of-2026-12-24-adr-0035)).
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (what the control plane
@@ -70,10 +70,10 @@ write any Knotrel key. Per-node key isolation is deferred to
 [#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
 ([#223](https://github.com/knotrel/knotrel/issues/223)).
 
-## Pending amendment (ADR 0035, proposed on 2026-12-17)
+## Amendment of 2026-12-24 (ADR 0035)
 
-Not approved. It applies only if [ADR 0035](0035-per-node-etcd-authentication.md)
-is accepted. Decision 3 would read:
+The maintainer accepted [ADR 0035](0035-per-node-etcd-authentication.md).
+Decision 3 now reads:
 
 3. **Access to etcd** uses TLS with client certificates. Optionally
    (`KNOTREL_CLUSTER_ETCD_AUTH=password`), it also uses etcd's user

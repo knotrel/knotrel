@@ -348,6 +348,8 @@ fn build_router_from_service(
     }
     // In cluster mode a restarted node resolves the moves it took part in.
     migration::recovery::start(&service, &graph_resources);
+    // In cluster mode a restarted node removes its lost standalone graphs.
+    cluster::leftovers::start(&service);
     // In cluster mode a node carries out the moves requested to it.
     migration::requests::start(&service, &graph_resources);
     migration::drain::start(&service);
