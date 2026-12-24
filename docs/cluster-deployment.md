@@ -1060,6 +1060,15 @@ migration open. On layout 2:
   ([ADR 0051](architecture/0051-adoption-over-an-excluded-holders-cutover.md)). The
   destination drops its copy, as above. A node that is only unreachable
   still blocks the adoption: if it comes back, it settles the move itself.
+
+  Do not shorten or skip the exclusion's wait (TTL × (1 + ρ), 10.1 s with
+  the defaults), for example by writing the adoption record by hand: it is
+  what guarantees that the lost node has stopped serving the graph, reads
+  included, before another node serves it. `assign-adoption` enforces it:
+  it writes the adoption record only once the role and lease revocations
+  have applied and the wait has passed (`excluded` in
+  `crates/knotrel-cluster/src/etcd/layout2/cli.rs`). If the command is
+  interrupted, run it again; it repeats the exclusion and the wait.
 - **Committed:** the destination takes the graph over as usual; nothing to
   adopt.
 
