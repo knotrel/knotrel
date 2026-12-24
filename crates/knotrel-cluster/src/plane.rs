@@ -608,7 +608,7 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     ///
     /// # Errors
     ///
-    /// [`ControlPlaneError::Invalid`](crate::ControlPlaneError::Invalid) on
+    /// [`ControlPlaneError::Invalid`] on
     /// a plane that does not sign steps (layout 1, the in-memory plane), on
     /// a node without a signing key, or for a statement whose destination is
     /// another node; the store's error if the layout record cannot be read.
@@ -636,9 +636,9 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// [`Conflict::TransferRefused`](crate::Conflict::TransferRefused) if the
     /// key is unknown, not the destination's, retired or revoked, or the
     /// signature does not verify;
-    /// [`ControlPlaneError::Unavailable`](crate::ControlPlaneError::Unavailable)
+    /// [`ControlPlaneError::Unavailable`]
     /// if the store cannot be read;
-    /// [`ControlPlaneError::Invalid`](crate::ControlPlaneError::Invalid) on a
+    /// [`ControlPlaneError::Invalid`] on a
     /// plane that does not verify steps, or for a statement whose source is
     /// another node.
     fn verify_transfer_step(
