@@ -664,7 +664,7 @@ async fn a_restarted_owner_removes_its_standalone_graphs() {
     for id in &lost {
         assert!(read(id).await.is_some(), "the entry outlives the process");
     }
-    let (n1, _runtime) = env.process("n1", p1, k1, n1_dir).await;
+    let (n1, runtime) = env.process("n1", p1, k1, n1_dir).await;
     let gone_by = Instant::now() + Duration::from_secs(30);
     for id in &lost {
         while read(id).await.is_some() {
@@ -675,7 +675,8 @@ async fn a_restarted_owner_removes_its_standalone_graphs() {
             let reply = send(node, "GET", &format!("/v1/graphs/{id}"), None, None).await;
             assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
         }
-        // The tombstone refuses a creation under the same identifier.
+        // The tombstone refuses a creation under the same identifier, as a
+        // deleted graph; an identifier never used would be created.
         let n1_id = ClusterNodeId::new("n1").unwrap();
         let registration = plane.node(n1_id.clone()).await.unwrap().unwrap();
         let record = read(&durable).await.unwrap().value.record;
@@ -701,7 +702,7 @@ async fn a_restarted_owner_removes_its_standalone_graphs() {
             matches!(
                 refused,
                 knotrel_cluster::ControlPlaneError::Conflict(
-                    knotrel_cluster::Conflict::GraphExists
+                    knotrel_cluster::Conflict::GraphNotFound
                 )
             ),
             "{refused:?}"
@@ -715,4 +716,6 @@ async fn a_restarted_owner_removes_its_standalone_graphs() {
         }
     }
     assert_eq!(read(&other).await, others);
+    drop(n1);
+    runtime.shutdown_background();
 }
