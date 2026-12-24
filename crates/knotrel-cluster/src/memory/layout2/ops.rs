@@ -74,6 +74,14 @@ pub(crate) enum Mutation {
     /// the logical epoch plus one, even below a stored record whose
     /// justification a revocation removed.
     AssignmentAtLogicalEpoch,
+    /// ADR 0051 without its condition: every adoption may ignore the
+    /// previous holder's open cutover, whether or not its exclusion is
+    /// complete.
+    CutoverWithoutExclusion,
+    /// ADR 0051 without its compares: an adoption's transactions compare
+    /// only the adopter's own keys, not the previous holder's records or
+    /// the operator record.
+    AdoptionWithoutCompares,
 }
 
 /// The layout-2 store with its signing keys.
@@ -329,10 +337,17 @@ pub(crate) enum Adoption {
     /// The operator record and the adopter's record, as two transactions
     /// of one transition: the in-memory control plane and the model.
     Combined,
+    /// [`Self::Combined`], once the operator has completed the previous
+    /// holder's exclusion (gate section 9.1): the adoption may ignore that
+    /// holder's open cutover (ADR 0051).
+    #[cfg(test)]
+    CombinedAfterExclusion,
     /// The adopter's side only, after the operator tool wrote the record
     /// (etcd, where only root writes `admin/`): the record (g, e) must
     /// already name the writer at e, and the adopter's transaction
-    /// compares it (ADR 0047 decision 2, "the candidate").
+    /// compares it (ADR 0047 decision 2, "the candidate"). The operator
+    /// tool writes an adoption record only once the previous holder's
+    /// exclusion is complete, so the record proves it (ADR 0051).
     CandidateOnly,
 }
 
@@ -355,6 +370,24 @@ pub(crate) fn prepare<T: Send + 'static>(
     prepare_with(plane, writer, adoption, scope, rule).0
 }
 
+/// [`prepare`] for an adoption, saying whether the operator has completed
+/// the previous holder's exclusion ([`Adoption::CombinedAfterExclusion`]).
+#[cfg(test)]
+pub(crate) fn prepare_adoption<T: Send + 'static>(
+    plane: &Plane,
+    writer: &ClusterNodeId,
+    excluded: bool,
+    scope: &Scope,
+    rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
+) -> ControlPlaneResult<Prepared<T>> {
+    let adoption = if excluded {
+        Adoption::CombinedAfterExclusion
+    } else {
+        Adoption::Combined
+    };
+    prepare_with(plane, writer, adoption, scope, rule).0
+}
+
 /// [`prepare`], with the adoption mode spelled out, also returning what
 /// the rule asked about outside `scope` (empty when the scope was enough).
 pub(crate) fn prepare_with<T: Send + 'static>(
@@ -367,7 +400,12 @@ pub(crate) fn prepare_with<T: Send + 'static>(
     let reader = plane.reader();
     let mut nodes = scope.nodes.clone();
     nodes.push(writer.clone());
-    let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes);
+    let excluded = adoption == Adoption::CandidateOnly;
+    #[cfg(test)]
+    let excluded = excluded
+        || adoption == Adoption::CombinedAfterExclusion
+        || (adoption != Adoption::No && plane.mutation == Some(Mutation::CutoverWithoutExclusion));
+    let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes).excluding(excluded);
     let result = rule(&view);
     let out_of_scope = view.out_of_scope();
     drop(view);
@@ -876,6 +914,7 @@ fn translate<T: Send + 'static>(
         cmps,
         writer,
         tenant_of_take_over.is_some() && !adopt,
+        adopt,
     );
     let mut txns = Vec::new();
     let mut pre_written = BTreeSet::new();
@@ -1114,9 +1153,14 @@ fn mutated(
     mut cmps: Vec<Cmp>,
     writer: &ClusterNodeId,
     take_over: bool,
+    adopt: bool,
 ) -> Vec<Cmp> {
     match mutation {
         Some(Mutation::ClaimWithoutRecordCompares) if take_over => {
+            let prefix = format!("n/{writer}/");
+            cmps.retain(|cmp| cmp.key.starts_with(&prefix));
+        }
+        Some(Mutation::AdoptionWithoutCompares) if adopt => {
             let prefix = format!("n/{writer}/");
             cmps.retain(|cmp| cmp.key.starts_with(&prefix));
         }
