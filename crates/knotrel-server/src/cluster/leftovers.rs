@@ -120,7 +120,7 @@ impl Leftovers {
             let page = match cluster.plane().all_graphs(after.clone(), self.page).await {
                 Ok(page) => page,
                 Err(error) => {
-                    tracing::debug!(%error, "the catalog cannot be read for lost standalone graphs");
+                    tracing::warn!(%error, "the catalog cannot be read for lost standalone graphs");
                     break;
                 }
             };
@@ -143,7 +143,7 @@ impl Leftovers {
                 Ok(true) => {}
                 Ok(false) => self.found.push(graph),
                 Err(error) => {
-                    tracing::debug!(%graph, %error, "removing a lost standalone graph is tried again");
+                    tracing::warn!(%graph, %error, "removing a lost standalone graph is tried again");
                     self.found.push(graph);
                 }
             }
