@@ -112,8 +112,15 @@ async fn draining_waits_for_the_last_ticket() {
 }
 
 /// The node's view of `id`: the runtime tenant, the cluster graph and the
-/// durable log.
-fn parts(node: &Node, id: &str) -> (knotrel_runtime::TenantId, GraphId, Arc<dyn LogStore>) {
+/// graph's handle.
+fn parts(
+    node: &Node,
+    id: &str,
+) -> (
+    knotrel_runtime::TenantId,
+    GraphId,
+    knotrel_runtime::GraphHandle<crate::service::GraphState>,
+) {
     let handle = node
         .service
         .runtime()
@@ -122,11 +129,7 @@ fn parts(node: &Node, id: &str) -> (knotrel_runtime::TenantId, GraphId, Arc<dyn 
             &crate::graphs::graph_id(id).unwrap(),
         )
         .unwrap();
-    let (log, _) = handle
-        .read_now(crate::service::GraphState::durable_stores)
-        .unwrap()
-        .unwrap();
-    (handle.tenant().clone(), GraphId::new(id).unwrap(), log)
+    (handle.tenant().clone(), GraphId::new(id).unwrap(), handle)
 }
 
 #[tokio::test]
@@ -138,7 +141,7 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
     // Not delivered: recorded again by the follow task.
     let id = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &id, 0).await;
-    let (tenant, _, log) = parts(&n0, &id);
+    let (tenant, _, handle) = parts(&n0, &id);
     let (mut dest, request) = begin(&n1, &id).await;
     n0.client.inject(Fault::Unavailable);
     let status = cut_over(
@@ -146,7 +149,7 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
         &n0.exports,
         dest.record().clone(),
         tenant,
-        Final::Log(log),
+        Final::Log(handle),
     )
     .await;
     assert_eq!(status, SourceStatus::Draining);
@@ -169,7 +172,7 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
 
     // Recorded, but the answer was lost: writes wait one second at a time.
     let id = create(&n0, json!({"mode": "durable"})).await;
-    let (tenant, _, log) = parts(&n0, &id);
+    let (tenant, _, handle) = parts(&n0, &id);
     let (mut dest, _) = begin(&n1, &id).await;
     n0.client.inject(Fault::LostAnswer);
     let status = cut_over(
@@ -177,7 +180,7 @@ async fn an_undelivered_or_unknown_position_is_settled_by_the_follow_task() {
         &n0.exports,
         dest.record().clone(),
         tenant,
-        Final::Log(log),
+        Final::Log(handle),
     )
     .await;
     assert_eq!(status, SourceStatus::Uncertain);
@@ -200,14 +203,14 @@ async fn only_the_source_of_a_copying_move_cuts_over() {
     let n0 = node(&plane, "n0").await;
     let n1 = node(&plane, "n1").await;
     let id = create(&n0, json!({"mode": "durable"})).await;
-    let (tenant, _, log) = parts(&n0, &id);
+    let (tenant, _, handle) = parts(&n0, &id);
     let (dest, _) = begin(&n1, &id).await;
     let status = cut_over(
         &n1.service,
         &n1.exports,
         dest.record().clone(),
         tenant,
-        Final::Log(log),
+        Final::Log(handle),
     )
     .await;
     assert_eq!(status, SourceStatus::Lost);
@@ -220,7 +223,7 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
     let n1 = node(&plane, "n1").await;
     let cluster = n0.service.cluster().unwrap();
     let id = create(&n0, json!({"mode": "durable"})).await;
-    let (tenant, graph, log) = parts(&n0, &id);
+    let (tenant, graph, handle) = parts(&n0, &id);
     let (mut dest, _) = begin(&n1, &id).await;
     // The cutover is recorded by hand, so no follow task runs.
     let n0_id = ClusterNodeId::new("n0").unwrap();
@@ -244,7 +247,7 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
         tenant: tenant.clone(),
         graph: graph.clone(),
         epoch: source.record().value.epoch,
-        last: Some(Final::Log(log)),
+        last: Some(Final::Log(handle)),
     };
     let catalogued = || cluster.data_dir().catalog().snapshot().graph(&id).is_some();
     n0.client.set_reachable(false);
@@ -257,6 +260,8 @@ async fn the_claim_is_released_once_the_control_plane_answers() {
     n0.client.set_reachable(true);
     assert!(n1.client.claim_of(graph.clone()).await.unwrap().is_some());
     assert!(cutover.settle(&mut source).await);
+    // As the follow task does once it settled: its handle pins the graph.
+    drop(cutover);
     assert!(n1.client.claim_of(graph).await.unwrap().is_none());
     // Released, the copy stays quarantined while the destination has not
     // claimed the graph: it may not have installed its own yet.
@@ -277,7 +282,7 @@ async fn a_handed_over_copy_is_not_deleted_once_the_service_is_gone() {
     let n0 = node(&plane, "n0").await;
     let cluster = n0.service.cluster().unwrap().clone();
     let id = create(&n0, json!({"mode": "durable"})).await;
-    let (tenant, graph, log) = parts(&n0, &id);
+    let (tenant, graph, handle) = parts(&n0, &id);
     let gone = node(&plane, "n9").await.service.downgrade();
     assert!(gone.upgrade().is_none());
     let cutover = Cutover {
@@ -287,7 +292,7 @@ async fn a_handed_over_copy_is_not_deleted_once_the_service_is_gone() {
         tenant,
         graph,
         epoch: Epoch::new(1),
-        last: Some(Final::Log(log)),
+        last: Some(Final::Log(handle)),
     };
     cutover.remove_copy();
     tokio::task::yield_now().await;

@@ -63,6 +63,8 @@
 //! when the catalog names another owner or epoch, or has no entry for the
 //! graph ([ADR 0026] decision 5, [ADR 0031]). A local copy is deleted only
 //! on a deletion record, never because an entry is missing.
+//! The `standalone` graphs of the earlier process, which have no local copy,
+//! are removed from the catalog ([`leftovers`]).
 //!
 //! # The etcd cluster of a data directory
 //!
@@ -105,6 +107,7 @@ pub(crate) mod admin;
 pub(crate) mod audit;
 pub(crate) mod copies;
 pub(crate) mod layout;
+pub(crate) mod leftovers;
 pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
@@ -1664,6 +1667,13 @@ impl ClusterNode {
         let claims = self.inner.state.claims.lock();
         let (_, epoch) = claims.recorded.get(graph)?;
         Some(self.stamp(*epoch))
+    }
+
+    /// Whether this process claimed `graph`, or was about to, since it
+    /// started and has not forgotten it: held now, or to be claimed again
+    /// at the next join after a lost lease.
+    pub(crate) fn recorded(&self, graph: &str) -> bool {
+        self.inner.state.claims.lock().recorded.contains_key(graph)
     }
 
     /// Forgets the claim of `graph` (after a release or a deletion).
