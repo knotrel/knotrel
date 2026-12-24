@@ -64,7 +64,7 @@ use crate::plane::ControlPlaneResult;
 use crate::rules::{self, Plan};
 use crate::token::TransferToken;
 
-use super::kv::{Cmp, Op, Principal, Txn};
+use super::kv::{Cmp, Op, Principal, Txn, TxnError};
 use super::ops::{self, Mutation, Plane, Scope};
 use super::reader::{Current, Justification, LogicalView, Reader};
 use super::values::{
@@ -6302,14 +6302,9 @@ mod exclusion {
         after_cutover_with(defect, after, seed, false)
     }
 
-    /// [`after_cutover`]; with `slow`, a's clock runs three times slower
-    /// than the bound ρ allows (outside the gate's assumption).
-    fn after_cutover_with(
-        defect: Option<Defect>,
-        after: AfterCutover,
-        seed: u64,
-        slow: bool,
-    ) -> CutoverRun {
+    /// a serves g1 and moves it to b until the cutover; returns the world
+    /// and a's lease.
+    fn into_cutover(defect: Option<Defect>, seed: u64, slow: bool) -> (World, LeaseId) {
         let mut w = World::new(Class::Adoption, seed, defect, LeakResponse::None);
         w.operator_faults = false;
         if slow {
@@ -6348,6 +6343,24 @@ mod exclusion {
             "a's move is in cutover: {:?}",
             state(&w)
         );
+        (w, la)
+    }
+
+    /// [`after_cutover`]; with `slow`, a's clock runs three times slower
+    /// than the bound ρ allows (outside the gate's assumption).
+    fn after_cutover_with(
+        defect: Option<Defect>,
+        after: AfterCutover,
+        seed: u64,
+        slow: bool,
+    ) -> CutoverRun {
+        let (mut w, la) = into_cutover(defect, seed, slow);
+        let (a, b, g) = (id("a"), id("b"), gid("g1"));
+        let state = |w: &World| {
+            w.reader()
+                .migration(&g)
+                .map(|shown| shown.record.value.state)
+        };
         let mut reads_after_lost_commit = false;
         match after {
             AfterCutover::Excluded { partitioned } => {
@@ -6493,6 +6506,330 @@ mod exclusion {
         );
         assert!(down.refused_in_cutover > 0, "the refusals are counted");
         assert_eq!(down.over_cutover, 0);
+    }
+
+    /// What a does after its readmission, relative to c's adoption from an
+    /// adoption record written while a was excluded (ADR 0051 decision 1:
+    /// the record outlives the exclusion).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AfterReadmission {
+        /// c adopts before a rejoins.
+        AdoptFirst,
+        /// a rejoins (new lease, registration), then c adopts.
+        RejoinFirst,
+        /// a rejoins and aborts its move, then c adopts.
+        AbortFirst,
+        /// a rejoins and commits its move, then c adopts.
+        CommitFirst,
+        /// a rejoins and claims g1 again, then c adopts.
+        ClaimFirst,
+        /// a rejoins, aborts its move and claims g1 again, then c adopts.
+        AbortThenClaim,
+        /// c adopts, then a rejoins and commits its move afresh.
+        AdoptThenCommit,
+        /// c adopts, then a rejoins and aborts its move.
+        AdoptThenAbort,
+        /// c adopts, then a rejoins and claims g1.
+        AdoptThenClaim,
+    }
+
+    struct ReadmissionRun {
+        violation: Option<String>,
+        holder: Option<ClusterNodeId>,
+        /// Whether c's adoption applied.
+        adopted: bool,
+        /// Whether a's own action (abort, commit, claim) applied.
+        acted: bool,
+        /// Whether a's commit, built at the cutover and delivered after
+        /// c's adoption attempt, applied.
+        late_commit_applied: bool,
+        /// Why the rules refused a's claim, when they did.
+        claim_refused: Option<String>,
+        /// Why the rules refused c's adoption, when they did.
+        adoption_refused: Option<String>,
+    }
+
+    /// a is excluded in its cutover; the operator's record names c; c does
+    /// not adopt; the operator readmits a. Then `order`, then a's commit,
+    /// held since the cutover, arrives; then every honest node steps for
+    /// two TTLs.
+    fn readmitted(order: AfterReadmission, seed: u64) -> ReadmissionRun {
+        use AfterReadmission::*;
+        let (mut w, _) = into_cutover(None, seed, false);
+        let (a, c, g) = (id("a"), id("c"), gid("g1"));
+        // a's commit, prepared now, delivered last.
+        let held = {
+            let shown = w.reader().migration(&g).expect("open");
+            let expected = shown.record.revision;
+            let graph = g.clone();
+            let scope = w.scope(Some(&g));
+            ops::prepare(&w.plane, &a, false, &scope, |view| {
+                rules::commit_migration(view, &graph, expected)
+            })
+            .expect("a can commit")
+            .txns
+        };
+        w.healing = true;
+        w.exclude(&a);
+        while !w.exclusion_complete(&a) {
+            w.advance(500);
+            for x in w.honest.clone() {
+                w.honest_step(&x);
+                w.check_event(Some((Transition::Claim, &x)));
+            }
+        }
+        // The operator's half only: the record naming c.
+        let entry = w.reader().entry(&g).expect("entry");
+        let lc = w.node(&c).lease.expect("c's lease");
+        let request = |lease| ClaimRequest {
+            graph: g.clone(),
+            node: c.clone(),
+            lease,
+            expected_epoch: entry.value.epoch,
+        };
+        let scope = w.scope(Some(&g));
+        let prepared = ops::prepare_adoption(&w.plane, &c, true, &scope, |view| {
+            rules::claim(view, request(lc), Some(&a))
+        })
+        .expect("adoption over the excluded holder's cutover");
+        assert!(w.plane.kv.apply(&prepared.txns[0]).is_ok());
+        w.readmit(&a);
+        assert!(!w.role_revoked.contains(&a));
+        let adoption_refused = std::cell::RefCell::new(None);
+        let adopt = |w: &mut World| -> bool {
+            let Some(lease) = w.node(&c).lease else {
+                return false;
+            };
+            let scope = w.scope(Some(&g));
+            let previous = a.clone();
+            let result =
+                ops::prepare_with(&w.plane, &c, ops::Adoption::CandidateOnly, &scope, |view| {
+                    rules::claim(view, request(lease), Some(&previous))
+                })
+                .0;
+            let applied = match result {
+                Ok(prepared) => prepared
+                    .txns
+                    .iter()
+                    .all(|txn| w.plane.kv.apply(txn).is_ok()),
+                Err(error) => {
+                    *adoption_refused.borrow_mut() = Some(format!("{error:?}"));
+                    false
+                }
+            };
+            if applied {
+                // As `adopt_lost`: c restores a's durable data and serves
+                // under the lease it claimed with.
+                let data = w.durable(&a, &g);
+                let epoch = w
+                    .reader()
+                    .claim(&g)
+                    .filter(|claim| claim.value.owner == c && claim.value.lease == lease)
+                    .map(|claim| claim.value.epoch);
+                let node = w.node_mut(&c);
+                node.data.insert(g.clone(), data);
+                if let Some(epoch) = epoch {
+                    let belief = node.beliefs.entry(g.clone()).or_default();
+                    belief.claimed = true;
+                    belief.frozen = false;
+                    belief.epoch = epoch;
+                }
+                w.after_operator(Transition::Adopt, Some((&g, &c)));
+            }
+            w.check_event(Some((Transition::Adopt, &c)));
+            applied
+        };
+        let rejoin = |w: &mut World| {
+            for _ in 0..4 {
+                let registered = w.node(&a).lease.is_some_and(|lease| {
+                    w.plane.kv.lease_alive(lease)
+                        && w.reader().node(&a).is_some_and(|r| r.value.lease == lease)
+                });
+                if registered {
+                    return;
+                }
+                w.honest_step(&a);
+            }
+            panic!("a did not rejoin");
+        };
+        let act = |w: &mut World, action: Action, transition| -> bool {
+            let lease = w.node(&a).lease.expect("a's new lease");
+            let before = w.plane.kv.revision();
+            w.act(&a, &g, action, lease);
+            w.check_event(Some((transition, &a)));
+            w.plane.kv.revision() != before
+        };
+        let claim_refusal = |w: &World| -> Option<String> {
+            let lease = w.node(&a).lease.expect("a's new lease");
+            let entry = w.reader().entry(&g).expect("entry");
+            let request = ClaimRequest {
+                graph: g.clone(),
+                node: a.clone(),
+                lease,
+                expected_epoch: entry.value.epoch,
+            };
+            let scope = w.scope(Some(&g));
+            ops::prepare(&w.plane, &a, false, &scope, |view| {
+                rules::claim(view, request, None)
+            })
+            .err()
+            .map(|error| format!("{error:?}"))
+        };
+        let mut claim_refused = None;
+        let mut acted = false;
+        let adopted = match order {
+            AdoptFirst => {
+                let adopted = adopt(&mut w);
+                rejoin(&mut w);
+                adopted
+            }
+            RejoinFirst => {
+                rejoin(&mut w);
+                adopt(&mut w)
+            }
+            AbortFirst => {
+                rejoin(&mut w);
+                acted = act(&mut w, Action::Abort, Transition::Abort);
+                adopt(&mut w)
+            }
+            CommitFirst => {
+                rejoin(&mut w);
+                acted = act(&mut w, Action::Commit, Transition::Commit);
+                adopt(&mut w)
+            }
+            ClaimFirst => {
+                rejoin(&mut w);
+                claim_refused = claim_refusal(&w);
+                acted = act(&mut w, Action::Claim, Transition::Claim);
+                adopt(&mut w)
+            }
+            AbortThenClaim => {
+                rejoin(&mut w);
+                assert!(act(&mut w, Action::Abort, Transition::Abort), "a aborts");
+                claim_refused = claim_refusal(&w);
+                acted = act(&mut w, Action::Claim, Transition::Claim);
+                adopt(&mut w)
+            }
+            AdoptThenCommit | AdoptThenAbort | AdoptThenClaim => {
+                let adopted = adopt(&mut w);
+                rejoin(&mut w);
+                let (action, transition) = match order {
+                    AdoptThenCommit => (Action::Commit, Transition::Commit),
+                    AdoptThenAbort => (Action::Abort, Transition::Abort),
+                    _ => {
+                        claim_refused = claim_refusal(&w);
+                        (Action::Claim, Transition::Claim)
+                    }
+                };
+                acted = act(&mut w, action, transition);
+                adopted
+            }
+        };
+        // It read a's claim, which the exclusion's lease revoke deleted:
+        // its compares fail even though a has its write role again.
+        let late = held
+            .iter()
+            .map(|txn| w.plane.kv.apply(txn))
+            .collect::<Vec<_>>();
+        assert!(
+            late.iter()
+                .all(|r| matches!(r, Err(TxnError::CompareFailed))),
+            "{late:?}"
+        );
+        let late_commit_applied = late.iter().all(Result::is_ok);
+        w.check_event(Some((Transition::Commit, &a)));
+        for _ in 0..(2 * TTL_MS / 500) {
+            if w.outcome.violation.is_some() {
+                break;
+            }
+            w.advance(500);
+            w.check_event(None);
+            for x in w.honest.clone() {
+                w.honest_step(&x);
+                w.check_event(Some((Transition::Claim, &x)));
+            }
+        }
+        w.healing = false;
+        let holder = match w.reader().current(&g) {
+            Current::Holder { node, .. } => Some(node),
+            _ => None,
+        };
+        ReadmissionRun {
+            violation: w.outcome.violation.clone(),
+            holder,
+            adopted,
+            acted,
+            late_commit_applied,
+            claim_refused,
+            adoption_refused: adoption_refused.into_inner(),
+        }
+    }
+
+    /// ADR 0051: an adoption record written after a's exclusion stays
+    /// after a's readmission. Whatever a does first, no two nodes serve
+    /// g1, a's held commit never applies once c adopted, and c adopts only
+    /// while a holds no claim and has not ended its move.
+    #[test]
+    fn an_adoption_record_that_outlives_the_exclusion_stays_safe() {
+        use AfterReadmission::*;
+        for order in [
+            AdoptFirst,
+            RejoinFirst,
+            AbortFirst,
+            CommitFirst,
+            ClaimFirst,
+            AbortThenClaim,
+            AdoptThenCommit,
+            AdoptThenAbort,
+            AdoptThenClaim,
+        ] {
+            for seed in 0..20 {
+                let run = readmitted(order, seed);
+                eprintln!(
+                    "{order:?} seed {seed}: adopted {} ({:?}) acted {} (claim refused {:?}) late commit {} holder {:?} violation {:?}",
+                    run.adopted,
+                    run.adoption_refused,
+                    run.acted,
+                    run.claim_refused,
+                    run.late_commit_applied,
+                    run.holder,
+                    run.violation
+                );
+                assert_eq!(run.violation, None, "{order:?} seed {seed}");
+                assert!(!run.late_commit_applied, "{order:?} seed {seed}");
+                let refused = |why: &str| {
+                    run.adoption_refused
+                        .as_deref()
+                        .is_some_and(|r| r.contains(why))
+                };
+                match order {
+                    CommitFirst => {
+                        assert!(run.acted && !run.adopted && refused("NotOwner"));
+                        assert_eq!(run.holder, Some(id("b")));
+                    }
+                    AbortThenClaim => {
+                        // a's new claim moved the epoch past the record's:
+                        // the record can never be used again.
+                        assert!(run.acted && !run.adopted && refused("EpochMismatch"));
+                        assert_eq!(run.holder, Some(id("a")));
+                    }
+                    ClaimFirst => {
+                        assert!(!run.acted, "a claims over its own open cutover");
+                        assert!(
+                            run.claim_refused
+                                .as_deref()
+                                .is_some_and(|r| r.contains("MigrationInCutover"))
+                        );
+                        assert!(run.adopted);
+                        assert_eq!(run.holder, Some(id("c")));
+                    }
+                    _ => {
+                        assert!(run.adopted, "{order:?} seed {seed}");
+                        assert_eq!(run.holder, Some(id("c")), "{order:?} seed {seed}");
+                    }
+                }
+            }
+        }
     }
 
     /// Whether `defect` breaks a run of each case, over 40 seeds: the
