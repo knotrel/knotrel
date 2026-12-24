@@ -1,13 +1,17 @@
 # ADR 0051: adoption over an excluded holder's cutover
 
-Status: Proposed, direction approved on 2026-12-24, for
+Status: Accepted on 2026-12-24, for
 [#409](https://github.com/knotrel/knotrel/issues/409) (1.8.0), through the
 release coordinator. The coordinator described the change as: the operator
 may assign the graph to another node only after **excluding the lost node
 completely**; a node that is only unreachable still blocks it. The
 maintainer's answer, verbatim: "Approvo, correggi la regola con la nuova
-ADR" ("I approve; fix the rule with the new ADR"). The final text awaits the
-maintainer's acceptance.
+ADR" ("I approve; fix the rule with the new ADR"). The maintainer accepted
+this text the same day, asked "Approvi il testo della ADR 0051, la firma del
+nodo per gli spostamenti e l'aggiunta della nuova prova con le 8 finestre al
+piano della 1.8.0?" ("Do you approve the text of ADR 0051, the node
+signature for moves and the addition of the new test with the 8 windows to
+the 1.8.0 plan?"), with the answer, verbatim: "approvo" ("I approve").
 
 It amends, on control-plane layout 2 only:
 - [ADR 0026](0026-ownership-epochs-and-fencing.md) decision 3, the claim
