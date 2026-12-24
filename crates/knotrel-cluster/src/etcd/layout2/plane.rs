@@ -585,6 +585,84 @@ impl ControlPlane for EtcdLayout2 {
         })
     }
 
+    fn sign_transfer_step(
+        &self,
+        statement: crate::TransferStepStatement,
+    ) -> BoxFuture<'_, ControlPlaneResult<crate::TransferStepSignature>> {
+        Box::pin(async move {
+            if statement.destination != self.node {
+                return Err(ControlPlaneError::Invalid(format!(
+                    "layout 2: node {} cannot sign a step as node {}",
+                    self.node, statement.destination
+                )));
+            }
+            let Some(signer) = self.signer.as_ref() else {
+                return Err(ControlPlaneError::Invalid(
+                    "layout 2: this node has no signing key".to_owned(),
+                ));
+            };
+            let snap = self.store.base().await?;
+            if snap.layout_id == 0 {
+                return Err(ControlPlaneError::Unavailable(
+                    "layout 2: the layout record cannot be read".to_owned(),
+                ));
+            }
+            let bytes = statement.canonical(snap.layout_id, &signer.kid.0);
+            let signature = signer.sign_bytes(&bytes).ok_or_else(|| {
+                ControlPlaneError::Invalid("layout 2: the signing key is not Ed25519".to_owned())
+            })?;
+            Ok(crate::TransferStepSignature {
+                kid: signer.kid.0.clone(),
+                signature,
+            })
+        })
+    }
+
+    fn verify_transfer_step(
+        &self,
+        statement: crate::TransferStepStatement,
+        signature: crate::TransferStepSignature,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        use crate::layout2::values::{KeyState, Kid, Value, kid_of, signing_key_key};
+        Box::pin(async move {
+            if statement.source != self.node {
+                return Err(ControlPlaneError::Invalid(format!(
+                    "layout 2: node {} cannot check a step written by node {}",
+                    self.node, statement.source
+                )));
+            }
+            // Read now, never from a cache: a key revoked or retired a
+            // moment ago is refused at once. A store that cannot be read is
+            // an error, and the step is refused.
+            let snap = self.store.base().await?;
+            if snap.layout_id == 0 {
+                return Err(ControlPlaneError::Unavailable(
+                    "layout 2: the layout record cannot be read".to_owned(),
+                ));
+            }
+            let kid = Kid(signature.kid.clone());
+            let name = signing_key_key(&statement.destination, &kid);
+            let active = matches!(
+                snap.entries.get(&name).map(|entry| &entry.value),
+                Some(Value::Key(KeyState::Active))
+            );
+            let refused = || ControlPlaneError::Conflict(Conflict::TransferRefused);
+            if !active {
+                return Err(refused());
+            }
+            let Some(public) = snap.public_key(&name) else {
+                return Err(refused());
+            };
+            if kid_of(&public) != kid {
+                return Err(refused());
+            }
+            let bytes = statement.canonical(snap.layout_id, &kid.0);
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public)
+                .verify(&bytes, &signature.signature)
+                .map_err(|_| refused())
+        })
+    }
+
     fn watch(
         &self,
         scope: WatchScope,

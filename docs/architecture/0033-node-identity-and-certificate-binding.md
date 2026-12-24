@@ -13,6 +13,8 @@ authorized, in [#432](https://github.com/knotrel/knotrel/pull/432),
 [#433](https://github.com/knotrel/knotrel/pull/433) and
 [#434](https://github.com/knotrel/knotrel/pull/434). The time from a
 revocation to the last answer against a real etcd is not measured yet.
+On control-plane layout 2, [ADR 0052](0052-signed-transfer-steps-on-layout-2.md)
+(proposed) changes how decision 7 describes the transfer token.
 
 One decision per ADR. The ADRs from #402:
 

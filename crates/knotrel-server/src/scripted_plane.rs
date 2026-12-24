@@ -94,6 +94,22 @@ macro_rules! scripted {
                 }
             }
 
+            /// A placeholder signature (key `00`, 64 zero bytes): the
+            /// in-memory client signs no step, and tests of the sending
+            /// destination need one.
+            fn sign_transfer_step(
+                &self,
+                _statement: kc::TransferStepStatement,
+            ) -> kc::BoxFuture<'_, kc::ControlPlaneResult<kc::TransferStepSignature>> {
+                match self.scripted("sign_transfer_step") {
+                    Some(error) => Box::pin(std::future::ready(Err(error))),
+                    None => Box::pin(std::future::ready(Ok(kc::TransferStepSignature {
+                        kid: "00".to_owned(),
+                        signature: vec![0; 64],
+                    }))),
+                }
+            }
+
             $(fn $name(&self, $($arg: $ty),*) -> kc::BoxFuture<'_, kc::ControlPlaneResult<$out>> {
                 self.step(stringify!($name));
                 match self.scripted(stringify!($name)) {

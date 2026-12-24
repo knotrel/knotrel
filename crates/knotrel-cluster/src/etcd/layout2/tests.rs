@@ -1088,6 +1088,156 @@ async fn key_rotation_retirement_and_revocation() {
     assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
 }
 
+/// Signed transfer steps (ADR 0052): the source accepts a step only with
+/// the named destination's signature of that very step, under an active
+/// key it reads from etcd; a retired or revoked key, another node's key,
+/// another step's, move's, revision's or epoch's signature, or a damaged
+/// one is refused, and a source that cannot read etcd refuses too.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn signed_transfer_steps_need_the_destinations_active_key() {
+    use crate::{TransferStep, TransferStepStatement};
+
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let token = TransferToken::generate().unwrap();
+    let statement = |step, destination: &Node, token: &TransferToken, revision| {
+        TransferStepStatement::new(
+            step,
+            gid("g"),
+            Epoch::new(1),
+            a.id.clone(),
+            destination.id.clone(),
+            token,
+            revision,
+        )
+    };
+    let begin = statement(TransferStep::Begin, &b, &token, None);
+    let refused = |result: ControlPlaneResult<()>| {
+        assert!(
+            matches!(
+                result,
+                Err(ControlPlaneError::Conflict(Conflict::TransferRefused))
+            ),
+            "{result:?}"
+        );
+    };
+
+    // The destination's own signature of the step verifies.
+    let signed = b.cp.sign_transfer_step(begin.clone()).await.unwrap();
+    assert_eq!(signed.kid, b.signer().kid.0);
+    a.cp.verify_transfer_step(begin.clone(), signed.clone())
+        .await
+        .expect("verifies");
+
+    // A damaged signature, another node's, another step's, and a
+    // signature of another token, revision or epoch: refused.
+    let mut damaged = signed.clone();
+    damaged.signature[0] ^= 1;
+    refused(a.cp.verify_transfer_step(begin.clone(), damaged).await);
+    let by_c =
+        c.cp.sign_transfer_step(statement(TransferStep::Begin, &c, &token, None))
+            .await
+            .unwrap();
+    refused(a.cp.verify_transfer_step(begin.clone(), by_c).await);
+    let at = Some(crate::ids::Revision::new(7));
+    let commit =
+        b.cp.sign_transfer_step(statement(TransferStep::Commit, &b, &token, at))
+            .await
+            .unwrap();
+    refused(
+        a.cp.verify_transfer_step(
+            statement(TransferStep::Abort, &b, &token, at),
+            commit.clone(),
+        )
+        .await,
+    );
+    let other = TransferToken::generate().unwrap();
+    refused(
+        a.cp.verify_transfer_step(
+            statement(TransferStep::Commit, &b, &other, at),
+            commit.clone(),
+        )
+        .await,
+    );
+    let later = Some(crate::ids::Revision::new(8));
+    refused(
+        a.cp.verify_transfer_step(statement(TransferStep::Commit, &b, &token, later), commit)
+            .await,
+    );
+    let mut next_epoch = begin.clone();
+    next_epoch.epoch = Epoch::new(2);
+    refused(a.cp.verify_transfer_step(next_epoch, signed.clone()).await);
+
+    // Neither node signs or checks a step for another node.
+    assert!(matches!(
+        c.cp.sign_transfer_step(begin.clone()).await,
+        Err(ControlPlaneError::Invalid(_))
+    ));
+    assert!(matches!(
+        b.cp.verify_transfer_step(begin.clone(), signed.clone())
+            .await,
+        Err(ControlPlaneError::Invalid(_))
+    ));
+
+    // A source that cannot read etcd refuses; it never skips the check.
+    let blind = EtcdLayout2::new(
+        Store {
+            etcd: env.client("a", "not-a-password"),
+            max_txn_ops: operator.store.max_txn_ops,
+        },
+        a.id.clone(),
+        None,
+    );
+    let unread = blind
+        .verify_transfer_step(begin.clone(), signed.clone())
+        .await;
+    assert!(
+        matches!(unread, Err(ref error) if !matches!(error, ControlPlaneError::Conflict(_))),
+        "{unread:?}"
+    );
+
+    // Rotation: b's new key signs; once the old one is retired, its
+    // signatures are refused, even one made before.
+    let fresh = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    let rotated = Signer::ed25519_from_pkcs8(&b.id, &fresh).unwrap();
+    operator
+        .add_key(&b.id, &rotated.public_key().unwrap())
+        .await
+        .expect("adds");
+    operator
+        .retire_key(&b.id, &b.signer().kid)
+        .await
+        .expect("retires");
+    refused(a.cp.verify_transfer_step(begin.clone(), signed).await);
+    let b2 = EtcdLayout2::new(
+        Store {
+            etcd: env.client("b", "b-password"),
+            max_txn_ops: operator.store.max_txn_ops,
+        },
+        b.id.clone(),
+        Some(rotated.clone()),
+    );
+    let renewed = b2.sign_transfer_step(begin.clone()).await.unwrap();
+    assert_eq!(renewed.kid, rotated.kid.0);
+    a.cp.verify_transfer_step(begin.clone(), renewed.clone())
+        .await
+        .expect("the new key verifies");
+
+    // Revocation: refused at once.
+    operator
+        .revoke_key(&b.id, &rotated.kid, None)
+        .await
+        .expect("revokes");
+    refused(a.cp.verify_transfer_step(begin, renewed).await);
+}
+
 fn unknown<T: std::fmt::Debug>(result: ControlPlaneResult<T>) {
     assert!(
         matches!(result, Err(ControlPlaneError::OutcomeUnknown(_))),

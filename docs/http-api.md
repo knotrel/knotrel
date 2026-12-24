@@ -2710,7 +2710,23 @@ conflict in the error's `conflict` field (for example
 for some conflicts, a `detail`. An unknown outcome is 503
 `migration_outcome_unknown`, which the destination settles by reading the
 record. On layout 1 these routes answer 403 `transfer_refused`, and the
-destination writes the record itself. The destination writes its token to
+destination writes the record itself.
+
+Each of the four steps also carries the destination's signature of that
+step, made with its node signing key (`KNOTREL_CLUSTER_SIGNING_KEY_FILE`), in
+`X-Knotrel-Transfer-Step-Kid` (the key identifier) and
+`X-Knotrel-Transfer-Step-Signature` (128 hexadecimal characters;
+[ADR 0052](architecture/0052-signed-transfer-steps-on-layout-2.md),
+proposed). The signature covers the step, the cluster's layout identifier,
+the graph, the epoch, the source, the destination, a digest of the token and
+the revision the step expects. Before it reads or writes anything for the
+step, the source reads the destination's key record from etcd and accepts
+only an active key of that destination; in both internal TLS modes. A
+missing, malformed or wrong signature, another node's key, a retired or
+revoked key, or a signature of another step answers 403 `transfer_refused`;
+a source that cannot read etcd answers 503 `transfer_unavailable` and never
+skips the check. The other transfer routes, the cutover included, carry no
+signature: they rely on the token, as on layout 1. The destination writes its token to
 the move's intent file in its data directory (readable by its user only)
 before `begin`, so that after a restart it can still have the source abort
 the move.

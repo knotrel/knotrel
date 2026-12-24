@@ -130,8 +130,9 @@ fn the_debug_form_never_shows_the_token() {
 
 #[tokio::test]
 async fn begin_records_the_token_first_and_an_unreachable_source_leaves_the_outcome_unknown() {
-    let plane: Arc<dyn ControlPlane> =
-        Arc::new(knotrel_cluster::MemoryControlPlane::new().connect());
+    let plane: Arc<dyn ControlPlane> = Arc::new(crate::scripted_plane::ScriptedPlane::new(
+        knotrel_cluster::MemoryControlPlane::new().connect(),
+    ));
     let recorded = Arc::new(Mutex::new(None::<String>));
     let record = Arc::clone(&recorded);
     // Nothing listens on port 1.
@@ -212,4 +213,38 @@ async fn begin_records_the_token_first_and_an_unreachable_source_leaves_the_outc
             .await,
         Err(ControlPlaneError::Unavailable(_))
     ));
+}
+
+/// A destination whose plane cannot sign the step (ADR 0052) sends
+/// nothing: the step fails before any request leaves the node.
+#[tokio::test]
+async fn a_step_that_cannot_be_signed_is_not_sent() {
+    let plane: Arc<dyn ControlPlane> =
+        Arc::new(knotrel_cluster::MemoryControlPlane::new().connect());
+    // Nothing listens on port 1: a request sent would be an unknown outcome.
+    let via = ViaSource::new(
+        plane,
+        &InternalClient::plain(),
+        Some((node("n1"), "http://127.0.0.1:1".to_owned())),
+        node("n2"),
+        Epoch::new(1),
+        None,
+        Box::new(|_| Ok(())),
+    );
+    let request = NewMigration {
+        graph: GraphId::new("g").unwrap(),
+        source: node("n1"),
+        destination: node("n2"),
+        token: knotrel_cluster::TransferToken::generate().unwrap(),
+    };
+    let begun = via.begin_migration(request.clone()).await;
+    assert!(
+        matches!(begun, Err(ControlPlaneError::Invalid(_))),
+        "{begun:?}"
+    );
+    let aborted = via.abort_migration(request.graph, Revision::new(1)).await;
+    assert!(
+        matches!(aborted, Err(ControlPlaneError::Invalid(_))),
+        "{aborted:?}"
+    );
 }

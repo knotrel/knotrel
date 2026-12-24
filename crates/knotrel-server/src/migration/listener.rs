@@ -61,7 +61,7 @@ use axum::routing::{get, post};
 use knotrel_cluster::{
     ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch, GraphId, MigrationRecord,
     MigrationState, MoveRequestState, NewMigration, Revision, SourceStatus, TransferRequest,
-    TransferToken, Versioned,
+    TransferStep, TransferStepSignature, TransferStepStatement, TransferToken, Versioned,
 };
 use knotrel_runtime::{GraphHandle, Lane, ResidencyState};
 use knotrel_storage::wal::CommitPosition;
@@ -90,6 +90,12 @@ pub(crate) const TOKEN_HEADER: &str = "x-knotrel-transfer-token";
 /// The header with the migration record's revision a step expects, a
 /// decimal integer (layout 2's source-written steps).
 pub(crate) const REVISION_HEADER: &str = "x-knotrel-migration-revision";
+/// The header with the identifier of the key that signed a layout-2 step
+/// (ADR 0052, proposed).
+pub(crate) const STEP_KID_HEADER: &str = "x-knotrel-transfer-step-kid";
+/// The header with the destination's signature of a layout-2 step, 128
+/// hexadecimal characters (ADR 0052, proposed).
+pub(crate) const STEP_SIGNATURE_HEADER: &str = "x-knotrel-transfer-step-signature";
 
 /// The route that opens a transfer.
 pub(crate) const OPEN_ROUTE: &str = "/internal/v1/transfers/{graph_id}";
@@ -675,11 +681,15 @@ fn coordinating(internal: &Internal) -> Result<&crate::cluster::ClusterNode, Ref
     Ok(cluster)
 }
 
-/// The request of a step: the presented transfer request, once the client
-/// certificate identifies its destination, on a layout-2 node.
+/// The request of step `step`: the presented transfer request, on a
+/// layout-2 node, once the client certificate identifies its destination
+/// (with `mutual`) and, in both modes, the destination's signature of the
+/// step verifies ([`signed`]). Nothing is read or written for the step
+/// before.
 async fn step_request<'a>(
     internal: &'a Internal,
     peer: Option<&PeerChain>,
+    step: TransferStep,
     graph_id: &str,
     headers: &HeaderMap,
 ) -> Result<(&'a crate::cluster::ClusterNode, TransferRequest), Refusal> {
@@ -693,7 +703,65 @@ async fn step_request<'a>(
         &request.graph,
     )
     .await?;
+    signed(cluster, step, &request, headers).await?;
     Ok((cluster, request))
+}
+
+/// Checks the destination's signature of step `step` of `request`
+/// ([ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md),
+/// proposed): this node builds the signed statement itself, from the
+/// request, its own identifier as the source and the revision the step
+/// expects, and the control plane checks it against the destination's
+/// active key record, read from the store.
+///
+/// A malformed token answers 400 `invalid_transfer_request`. A missing or
+/// malformed signature, or one the plane refuses, answers 403
+/// `transfer_refused`; a store that cannot be read answers 503
+/// `transfer_unavailable`. Either way the step reads and writes nothing.
+async fn signed(
+    cluster: &crate::cluster::ClusterNode,
+    step: TransferStep,
+    request: &TransferRequest,
+    headers: &HeaderMap,
+) -> Result<(), Refusal> {
+    let refused = || Refusal::from(ExportError::Refused);
+    let text = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let token = TransferToken::from_hex(&request.token)
+        .map_err(|_| invalid(&format!("missing or invalid {TOKEN_HEADER}")))?;
+    let (Some(kid), Some(signature)) = (text(STEP_KID_HEADER), text(STEP_SIGNATURE_HEADER)) else {
+        return Err(refused());
+    };
+    let signature = TransferStepSignature::from_hex(kid, signature).map_err(|_| refused())?;
+    let expected = match headers.get(REVISION_HEADER) {
+        None => None,
+        Some(_) => Some(expected_revision(headers)?),
+    };
+    let statement = TransferStepStatement::new(
+        step,
+        request.graph.clone(),
+        request.epoch,
+        cluster.node_id().clone(),
+        request.destination.clone(),
+        &token,
+        expected,
+    );
+    match cluster
+        .plane()
+        .verify_transfer_step(statement, signature)
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(ControlPlaneError::Conflict(_) | ControlPlaneError::Invalid(_)) => {
+            tracing::warn!(
+                graph_id = request.graph.as_str(),
+                destination = request.destination.as_str(),
+                step = step.as_str(),
+                "a layout-2 step was refused: its signature does not verify against the destination's active key"
+            );
+            Err(refused())
+        }
+        Err(other) => Err(other.into()),
+    }
 }
 
 /// The record revision a step expects ([`REVISION_HEADER`]).
@@ -773,7 +841,14 @@ async fn begin_step(
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let (cluster, request) = step_request(
+        &internal,
+        peer.as_deref(),
+        TransferStep::Begin,
+        &graph_id,
+        &headers,
+    )
+    .await?;
     let me = cluster.node_id();
     let token = TransferToken::from_hex(&request.token)
         .map_err(|_| invalid(&format!("missing or invalid {TOKEN_HEADER}")))?;
@@ -830,7 +905,14 @@ async fn commit_step(
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let (cluster, request) = step_request(
+        &internal,
+        peer.as_deref(),
+        TransferStep::Commit,
+        &graph_id,
+        &headers,
+    )
+    .await?;
     let expected = expected_revision(&headers)?;
     open_step(cluster, &request).await?;
     let record = cluster
@@ -851,7 +933,14 @@ async fn abort_step(
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let (cluster, request) = step_request(
+        &internal,
+        peer.as_deref(),
+        TransferStep::Abort,
+        &graph_id,
+        &headers,
+    )
+    .await?;
     let expected = expected_revision(&headers)?;
     open_step(cluster, &request).await?;
     let record = cluster
@@ -878,7 +967,14 @@ async fn clear_step(
     Path(graph_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, Refusal> {
-    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let (cluster, request) = step_request(
+        &internal,
+        peer.as_deref(),
+        TransferStep::Clear,
+        &graph_id,
+        &headers,
+    )
+    .await?;
     let record = cluster.plane().migration(request.graph.clone()).await?;
     let ours = record.is_some_and(|record| {
         record.value.destination == request.destination && record.value.epoch == request.epoch

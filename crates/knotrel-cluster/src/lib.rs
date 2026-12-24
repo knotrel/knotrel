@@ -168,6 +168,7 @@ mod model;
 mod plane;
 mod rules;
 mod token;
+mod transfer_step;
 
 #[cfg(test)]
 mod tests;
@@ -208,3 +209,4 @@ pub use model::{
 };
 pub use plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistration, Watcher};
 pub use token::TransferToken;
+pub use transfer_step::{TransferStep, TransferStepSignature, TransferStepStatement};

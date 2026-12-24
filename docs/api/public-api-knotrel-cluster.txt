@@ -232,8 +232,10 @@ pub fn knotrel_cluster::ControlPlane::remove_move(&self, graph: knotrel_cluster:
 pub fn knotrel_cluster::ControlPlane::request_move(&self, request: knotrel_cluster::NewMoveRequest) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MoveRequest>>>
 pub fn knotrel_cluster::ControlPlane::reservations(&self, node: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Reservation>>>
 pub fn knotrel_cluster::ControlPlane::revoke_lease(&self, lease: knotrel_cluster::LeaseId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
+pub fn knotrel_cluster::ControlPlane::sign_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::TransferStepSignature>>
 pub fn knotrel_cluster::ControlPlane::update_record(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision, record: alloc::string::String) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>>
 pub fn knotrel_cluster::ControlPlane::verify_transfer(&self, request: knotrel_cluster::TransferRequest) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>>>
+pub fn knotrel_cluster::ControlPlane::verify_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement, signature: knotrel_cluster::TransferStepSignature) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
 pub fn knotrel_cluster::ControlPlane::watch(&self, scope: knotrel_cluster::WatchScope, after: knotrel_cluster::Revision) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::boxed::Box<dyn knotrel_cluster::Watcher>>>
 pub enum knotrel_cluster::ControlPlaneError
 impl core::clone::Clone for knotrel_cluster::ControlPlaneError
@@ -1353,6 +1355,67 @@ pub knotrel_cluster::TransferRequest::destination: knotrel_cluster::ClusterNodeI
 pub knotrel_cluster::TransferRequest::epoch: knotrel_cluster::Epoch
 pub knotrel_cluster::TransferRequest::graph: knotrel_cluster::GraphId
 pub knotrel_cluster::TransferRequest::token: alloc::string::String
+pub enum knotrel_cluster::TransferStep
+impl core::clone::Clone for knotrel_cluster::TransferStep
+impl core::clone::TrivialClone for knotrel_cluster::TransferStep
+impl core::cmp::Eq for knotrel_cluster::TransferStep
+impl core::cmp::PartialEq for knotrel_cluster::TransferStep
+impl core::fmt::Debug for knotrel_cluster::TransferStep
+impl core::fmt::Display for knotrel_cluster::TransferStep
+impl core::hash::Hash for knotrel_cluster::TransferStep
+impl core::marker::Copy for knotrel_cluster::TransferStep
+impl core::marker::Freeze for knotrel_cluster::TransferStep
+impl core::marker::Send for knotrel_cluster::TransferStep
+impl core::marker::StructuralPartialEq for knotrel_cluster::TransferStep
+impl core::marker::Sync for knotrel_cluster::TransferStep
+impl core::marker::Unpin for knotrel_cluster::TransferStep
+impl core::marker::UnsafeUnpin for knotrel_cluster::TransferStep
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TransferStep
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TransferStep
+impl core::str::traits::FromStr for knotrel_cluster::TransferStep
+pub knotrel_cluster::TransferStep::Abort
+pub knotrel_cluster::TransferStep::Begin
+pub knotrel_cluster::TransferStep::Clear
+pub knotrel_cluster::TransferStep::Commit
+pub const fn knotrel_cluster::TransferStep::as_str(self) -> &'static str
+pub struct knotrel_cluster::TransferStepSignature
+impl core::clone::Clone for knotrel_cluster::TransferStepSignature
+impl core::cmp::Eq for knotrel_cluster::TransferStepSignature
+impl core::cmp::PartialEq for knotrel_cluster::TransferStepSignature
+impl core::fmt::Debug for knotrel_cluster::TransferStepSignature
+impl core::marker::Freeze for knotrel_cluster::TransferStepSignature
+impl core::marker::Send for knotrel_cluster::TransferStepSignature
+impl core::marker::StructuralPartialEq for knotrel_cluster::TransferStepSignature
+impl core::marker::Sync for knotrel_cluster::TransferStepSignature
+impl core::marker::Unpin for knotrel_cluster::TransferStepSignature
+impl core::marker::UnsafeUnpin for knotrel_cluster::TransferStepSignature
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TransferStepSignature
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TransferStepSignature
+pub fn knotrel_cluster::TransferStepSignature::from_hex(kid: &str, signature: &str) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
+pub knotrel_cluster::TransferStepSignature::kid: alloc::string::String
+pub knotrel_cluster::TransferStepSignature::signature: alloc::vec::Vec<u8>
+pub fn knotrel_cluster::TransferStepSignature::signature_hex(&self) -> alloc::string::String
+pub struct knotrel_cluster::TransferStepStatement
+impl core::clone::Clone for knotrel_cluster::TransferStepStatement
+impl core::cmp::Eq for knotrel_cluster::TransferStepStatement
+impl core::cmp::PartialEq for knotrel_cluster::TransferStepStatement
+impl core::fmt::Debug for knotrel_cluster::TransferStepStatement
+impl core::marker::Freeze for knotrel_cluster::TransferStepStatement
+impl core::marker::Send for knotrel_cluster::TransferStepStatement
+impl core::marker::StructuralPartialEq for knotrel_cluster::TransferStepStatement
+impl core::marker::Sync for knotrel_cluster::TransferStepStatement
+impl core::marker::Unpin for knotrel_cluster::TransferStepStatement
+impl core::marker::UnsafeUnpin for knotrel_cluster::TransferStepStatement
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TransferStepStatement
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TransferStepStatement
+pub knotrel_cluster::TransferStepStatement::destination: knotrel_cluster::ClusterNodeId
+pub knotrel_cluster::TransferStepStatement::epoch: knotrel_cluster::Epoch
+pub knotrel_cluster::TransferStepStatement::expected_revision: core::option::Option<knotrel_cluster::Revision>
+pub knotrel_cluster::TransferStepStatement::graph: knotrel_cluster::GraphId
+pub fn knotrel_cluster::TransferStepStatement::new(step: knotrel_cluster::TransferStep, graph: knotrel_cluster::GraphId, epoch: knotrel_cluster::Epoch, source: knotrel_cluster::ClusterNodeId, destination: knotrel_cluster::ClusterNodeId, token: &knotrel_cluster::TransferToken, expected_revision: core::option::Option<knotrel_cluster::Revision>) -> Self
+pub knotrel_cluster::TransferStepStatement::source: knotrel_cluster::ClusterNodeId
+pub knotrel_cluster::TransferStepStatement::step: knotrel_cluster::TransferStep
+pub knotrel_cluster::TransferStepStatement::token_digest: [u8; 32]
 pub struct knotrel_cluster::TransferToken(_);
 impl core::clone::Clone for knotrel_cluster::TransferToken
 impl core::cmp::Eq for knotrel_cluster::TransferToken

@@ -394,6 +394,8 @@ impl ControlPlane for LayoutPlane {
         fn clear_migration(&self, graph: GraphId, expected: Revision) -> ();
         fn migration(&self, graph: GraphId) -> Option<Versioned<MigrationRecord>>;
         fn verify_transfer(&self, request: TransferRequest) -> Versioned<MigrationRecord>;
+        fn sign_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement) -> knotrel_cluster::TransferStepSignature;
+        fn verify_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement, signature: knotrel_cluster::TransferStepSignature) -> ();
         fn watch(&self, scope: WatchScope, after: Revision) -> Box<dyn Watcher>;
     }
 }
