@@ -1047,6 +1047,25 @@ it can no longer write, and names the adopting node; only then does the
 adoption route accept the graph
 ([a lost node](cluster-operations.md#a-lost-node-exclusion-then-adoption)).
 
+A node lost **during a move** of one of its graphs leaves the graph's
+migration open. On layout 2:
+
+- **Copying:** the steps above. The destination finds the graph adopted
+  and drops its copy, its token file and its reserved place.
+- **Cutover:** writes were suspended at the lost node, and only it can end
+  the move. The adoption is refused (409 `adoption_refused`, "a move of
+  the graph is in cutover") until
+  `assign-adoption` has completed the node's exclusion. After that, the
+  adoption goes ahead and the move is abandoned
+  ([ADR 0051](architecture/0051-adoption-over-an-excluded-holders-cutover.md)). The
+  destination drops its copy, as above. A node that is only unreachable
+  still blocks the adoption: if it comes back, it settles the move itself.
+- **Committed:** the destination takes the graph over as usual; nothing to
+  adopt.
+
+On layout 1 an open cutover still blocks the adoption until the lost node
+returns.
+
 A copy that a node finds the catalog has given to another node, recorded
 under an older epoch, or no longer listed at all is **quarantined**: kept on
 disk for the operator, never served and never adopted. Remove it once you
