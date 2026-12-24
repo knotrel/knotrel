@@ -45,6 +45,7 @@ enum Setting {
     HeaderReadTimeoutMs,
     RequestTimeoutMs,
     ShutdownTimeoutMs,
+    ImportStallTimeoutMs,
     Mode,
     MaxImportBodyBytes,
     DedupWindowSize,
@@ -98,7 +99,7 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Self; 60] = [
+    const ALL: [Self; 61] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -109,6 +110,7 @@ impl Setting {
         Self::HeaderReadTimeoutMs,
         Self::RequestTimeoutMs,
         Self::ShutdownTimeoutMs,
+        Self::ImportStallTimeoutMs,
         Self::Mode,
         Self::MaxImportBodyBytes,
         Self::DedupWindowSize,
@@ -173,6 +175,7 @@ impl Setting {
             Self::HeaderReadTimeoutMs => "KNOTREL_HEADER_READ_TIMEOUT_MS",
             Self::RequestTimeoutMs => "KNOTREL_REQUEST_TIMEOUT_MS",
             Self::ShutdownTimeoutMs => "KNOTREL_SHUTDOWN_TIMEOUT_MS",
+            Self::ImportStallTimeoutMs => "KNOTREL_IMPORT_STALL_TIMEOUT_MS",
             Self::Mode => "KNOTREL_MODE",
             Self::MaxImportBodyBytes => "KNOTREL_MAX_IMPORT_BODY_BYTES",
             Self::DedupWindowSize => "KNOTREL_DEDUP_WINDOW_SIZE",
@@ -254,6 +257,7 @@ pub struct ServerConfig {
     header_read_timeout: Duration,
     request_timeout: Duration,
     shutdown_timeout: Duration,
+    import_stall_timeout: Duration,
     mode: ServerMode,
     max_import_body_bytes: usize,
     dedup_window_size: usize,
@@ -331,6 +335,7 @@ impl Default for ServerConfig {
             header_read_timeout: Self::DEFAULT_HEADER_READ_TIMEOUT,
             request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
             shutdown_timeout: Self::DEFAULT_SHUTDOWN_TIMEOUT,
+            import_stall_timeout: Self::DEFAULT_IMPORT_STALL_TIMEOUT,
             mode: ServerMode::default(),
             max_import_body_bytes: Self::DEFAULT_MAX_IMPORT_BODY_BYTES,
             dedup_window_size: Self::DEFAULT_DEDUP_WINDOW_SIZE,
@@ -438,6 +443,9 @@ impl ServerConfig {
     pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
     /// Default time admitted requests may take to finish after shutdown begins.
     pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default time the body of a bulk import may make no progress
+    /// (experimental, new in 1.8).
+    pub const DEFAULT_IMPORT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
     /// Largest accepted timeout; timeouts must be positive so every wait is bounded.
     pub const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
     /// Graph limits applied by [`Self::default`], [`Self::new`] and [`Self::from_env`].
@@ -508,6 +516,7 @@ impl ServerConfig {
             header_read_timeout: Self::DEFAULT_HEADER_READ_TIMEOUT,
             request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
             shutdown_timeout: Self::DEFAULT_SHUTDOWN_TIMEOUT,
+            import_stall_timeout: Self::DEFAULT_IMPORT_STALL_TIMEOUT,
             mode: ServerMode::default(),
             max_import_body_bytes: Self::DEFAULT_MAX_IMPORT_BODY_BYTES,
             dedup_window_size: Self::DEFAULT_DEDUP_WINDOW_SIZE,
@@ -1502,6 +1511,18 @@ impl ServerConfig {
         Ok(self)
     }
 
+    /// Replaces how long the body of a bulk import may make no progress
+    /// (`KNOTREL_IMPORT_STALL_TIMEOUT_MS`, experimental, new in 1.8).
+    ///
+    /// A bulk import is not covered by [`Self::with_request_timeout`]: it may
+    /// take as long as its body keeps arriving.
+    ///
+    /// Returns [`ConfigError`] unless the value is positive and at most [`Self::MAX_TIMEOUT`].
+    pub fn with_import_stall_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
+        self.import_stall_timeout = check_timeout(Setting::ImportStallTimeoutMs, timeout)?;
+        Ok(self)
+    }
+
     /// Returns the maximum number of simultaneously served connections.
     pub fn max_connections(&self) -> usize {
         self.max_connections
@@ -1520,6 +1541,12 @@ impl ServerConfig {
     /// Returns the drain deadline applied after a shutdown request.
     pub fn shutdown_timeout(&self) -> Duration {
         self.shutdown_timeout
+    }
+
+    /// Returns how long the body of a bulk import may make no progress
+    /// (experimental, new in 1.8).
+    pub fn import_stall_timeout(&self) -> Duration {
+        self.import_stall_timeout
     }
 
     /// Replaces the immutable graph cardinality limits; zero is valid, None is unlimited.
@@ -1548,7 +1575,9 @@ impl ServerConfig {
     /// `KNOTREL_MAX_CONNECTIONS` (default 1024) is a positive integer.
     /// `KNOTREL_HEADER_READ_TIMEOUT_MS` (5000), `KNOTREL_REQUEST_TIMEOUT_MS` (30000) and
     /// `KNOTREL_SHUTDOWN_TIMEOUT_MS` (10000) are positive millisecond counts of at most
-    /// one hour. `KNOTREL_METRICS_ENABLED` and
+    /// one hour, and so is `KNOTREL_IMPORT_STALL_TIMEOUT_MS` (30000, new in
+    /// 1.8), how long the body of a bulk import may make no progress.
+    /// `KNOTREL_METRICS_ENABLED` and
     /// `KNOTREL_TOPOLOGY_LIFECYCLE` are exactly `true` or `false` (default).
     /// `KNOTREL_MAX_CONCURRENT_QUERIES` (unset by default, meaning no bound) is
     /// a positive integer of at most `KNOTREL_MAX_PENDING_JOBS`; see
@@ -1866,6 +1895,10 @@ impl ServerConfig {
             .with_shutdown_timeout(timeout(
                 Setting::ShutdownTimeoutMs,
                 defaults.shutdown_timeout,
+            )?)?
+            .with_import_stall_timeout(timeout(
+                Setting::ImportStallTimeoutMs,
+                defaults.import_stall_timeout,
             )?)?;
         let config = match settings.get(&Setting::WalCheckpointBytes) {
             // Saturated: anything over the limit is refused the same way.
@@ -3311,6 +3344,7 @@ pub(crate) mod tests {
                 "KNOTREL_HEADER_READ_TIMEOUT_MS",
                 "KNOTREL_REQUEST_TIMEOUT_MS",
                 "KNOTREL_SHUTDOWN_TIMEOUT_MS",
+                "KNOTREL_IMPORT_STALL_TIMEOUT_MS",
                 "KNOTREL_MODE",
                 "KNOTREL_MAX_IMPORT_BODY_BYTES",
                 "KNOTREL_DEDUP_WINDOW_SIZE",
@@ -3642,17 +3676,20 @@ pub(crate) mod tests {
         assert_eq!(defaults.header_read_timeout(), Duration::from_secs(5));
         assert_eq!(defaults.request_timeout(), Duration::from_secs(30));
         assert_eq!(defaults.shutdown_timeout(), Duration::from_secs(10));
+        assert_eq!(defaults.import_stall_timeout(), Duration::from_secs(30));
         let loaded = ServerConfig::from_variables([
             ("KNOTREL_MAX_CONNECTIONS".into(), "3".into()),
             ("KNOTREL_HEADER_READ_TIMEOUT_MS".into(), "1".into()),
             ("KNOTREL_REQUEST_TIMEOUT_MS".into(), "250".into()),
             ("KNOTREL_SHUTDOWN_TIMEOUT_MS".into(), "3600000".into()),
+            ("KNOTREL_IMPORT_STALL_TIMEOUT_MS".into(), "75".into()),
         ])
         .unwrap();
         assert_eq!(loaded.max_connections(), 3);
         assert_eq!(loaded.header_read_timeout(), Duration::from_millis(1));
         assert_eq!(loaded.request_timeout(), Duration::from_millis(250));
         assert_eq!(loaded.shutdown_timeout(), Duration::from_secs(3600));
+        assert_eq!(loaded.import_stall_timeout(), Duration::from_millis(75));
         let common = [
             "",
             "0",
@@ -3669,6 +3706,7 @@ pub(crate) mod tests {
             ("KNOTREL_HEADER_READ_TIMEOUT_MS", "3600001"),
             ("KNOTREL_REQUEST_TIMEOUT_MS", "3600001"),
             ("KNOTREL_SHUTDOWN_TIMEOUT_MS", "3600001"),
+            ("KNOTREL_IMPORT_STALL_TIMEOUT_MS", "3600001"),
         ];
         for (key, over_limit) in cases {
             for value in common.into_iter().chain([over_limit]) {

@@ -23,6 +23,7 @@ pub(crate) enum Route {
     Stats,
     Operations,
     Batch,
+    Import,
     FeederSession,
     FeederHeartbeat,
     FeederImport,
@@ -50,7 +51,7 @@ pub(crate) enum Route {
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 32] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::Health,
         Self::Ready,
         Self::ClusterReady,
@@ -59,6 +60,7 @@ impl Route {
         Self::Stats,
         Self::Operations,
         Self::Batch,
+        Self::Import,
         Self::FeederSession,
         Self::FeederHeartbeat,
         Self::FeederImport,
@@ -95,6 +97,7 @@ impl Route {
             Self::Stats => "/v1/stats",
             Self::Operations => "/v1/operations",
             Self::Batch => "/v1/batch",
+            Self::Import => "/v1/import",
             Self::FeederSession => "/v1/feeder/session",
             Self::FeederHeartbeat => "/v1/feeder/heartbeat",
             Self::FeederImport => "/v1/feeder/import",
@@ -146,10 +149,11 @@ pub(crate) enum GraphRoute {
     Snapshots,
     Backups,
     Replace,
+    Import,
 }
 
 impl GraphRoute {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Operations,
         Self::Batch,
         Self::Stats,
@@ -166,6 +170,7 @@ impl GraphRoute {
         Self::Snapshots,
         Self::Backups,
         Self::Replace,
+        Self::Import,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -186,6 +191,7 @@ impl GraphRoute {
             Self::Snapshots => "/v1/graphs/{graph_id}/snapshots",
             Self::Backups => "/v1/graphs/{graph_id}/backups",
             Self::Replace => "/v1/graphs/{graph_id}/replace",
+            Self::Import => "/v1/graphs/{graph_id}/import",
         }
     }
 }
@@ -3335,6 +3341,7 @@ mod tests {
                 "/v1/stats",
                 "/v1/operations",
                 "/v1/batch",
+                "/v1/import",
                 "/v1/feeder/session",
                 "/v1/feeder/heartbeat",
                 "/v1/feeder/import",

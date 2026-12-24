@@ -216,6 +216,46 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/import': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Load a whole graph into an empty durable graph
+     * @description Experimental, new in 1.8 (ADR 0048). Loads a whole graph into the durable default graph
+     *     (`KNOTREL_MODE=durable`)
+     *     that was never written (state version `"0"`), as one durable step: a 201 means that the
+     *     complete graph is synced to disk, and any other answer except those named below that it
+     *     is unchanged.
+     *
+     *     The body has one JSON array per line: `["1"]` is a node, `["1","2"]` an edge. Both ends
+     *     of every edge are listed as nodes, in any order; empty lines are ignored; a line is at
+     *     most 1024 bytes. A repeated node or edge is refused. The graph limits apply. The body
+     *     has no size limit of its own and is read as it arrives, `Content-Length` or chunked.
+     *
+     *     `KNOTREL_REQUEST_TIMEOUT_MS` does not apply. A body that stops arriving for
+     *     `KNOTREL_IMPORT_STALL_TIMEOUT_MS` (default 30 s) answers 408. One import runs at a time
+     *     on the server, feeder imports included. The graph answers reads and writes while the
+     *     body arrives; a write in the meantime makes the import answer 409.
+     *
+     *     **Outcome.** The state version after an import is its nodes plus its edges, never `"0"`.
+     *     After no answer, 503 `durability_failed` or 503 `commit_unconfirmed`, read the state
+     *     version: `"0"` means that nothing was imported and the request can be sent again. After
+     *     a crash the graph is empty or complete, never partial. There is no `Idempotency-Key`: a
+     *     request repeated after a success answers 409 `graph_already_initialized`.
+     */
+    post: operations['import_graph_content'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/v1/feeder/session': {
     parameters: {
       query?: never;
@@ -685,6 +725,49 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/graphs/{graph_id}/import': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Load a whole graph into an empty durable graph
+     * @description Experimental, new in 1.8 (ADR 0048). Loads a whole graph into a `durable` graph created
+     *     through `POST /v1/graphs`
+     *     that was never written (state version `"0"`), as one durable step: a 201 means that the
+     *     complete graph is synced to disk, and any other answer except those named below that it
+     *     is unchanged.
+     *
+     *     The body has one JSON array per line: `["1"]` is a node, `["1","2"]` an edge. Both ends
+     *     of every edge are listed as nodes, in any order; empty lines are ignored; a line is at
+     *     most 1024 bytes. A repeated node or edge is refused. The graph limits apply. The body
+     *     has no size limit of its own and is read as it arrives, `Content-Length` or chunked.
+     *
+     *     `KNOTREL_REQUEST_TIMEOUT_MS` does not apply. A body that stops arriving for
+     *     `KNOTREL_IMPORT_STALL_TIMEOUT_MS` (default 30 s) answers 408. One import runs at a time
+     *     on the server, feeder imports included. The graph answers reads and writes while the
+     *     body arrives; a write in the meantime makes the import answer 409.
+     *
+     *     **Outcome.** The state version after an import is its nodes plus its edges, never `"0"`.
+     *     After no answer, 503 `durability_failed` or 503 `commit_unconfirmed`, read the state
+     *     version: `"0"` means that nothing was imported and the request can be sent again. After
+     *     a crash the graph is empty or complete, never partial. There is no `Idempotency-Key`: a
+     *     request repeated after a success answers 409 `graph_already_initialized`.
+     */
+    post: operations['import_created_graph_content'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/v1/graphs/{graph_id}/snapshots': {
     parameters: {
       query?: never;
@@ -758,7 +841,7 @@ export interface paths {
      *
      *     Other graphs (standalone, `external/none`, the default graph) answer 409
      *     `backup_unsupported`. One backup or replace at a time per graph (409
-     *     `backup_in_progress`). The request body is optional.
+     *     `backup_in_progress`), bulk imports included. The request body is optional.
      */
     post: operations['create_graph_backup'];
     delete?: never;
@@ -2126,7 +2209,7 @@ export interface components {
      *     | `authority_mismatch` | 409 | session, heartbeat, import, events, gap, barrier: the graph is a `knotrel/wal` graph, which takes no feeder (new in 1.4) |
      *     | `backup_corrupt` | 422 | backups: a backup file is missing, truncated, altered or undecodable; nothing was written (experimental, new in 1.4) |
      *     | `backup_exists` | 409 | `POST /v1/graphs/{graph_id}/backups`: a set with this `backup_id` exists (experimental, new in 1.4) |
-     *     | `backup_in_progress` | 409 | `POST /v1/graphs/{graph_id}/backups`: another backup of this graph runs (experimental, new in 1.4) |
+     *     | `backup_in_progress` | 409 | `POST /v1/graphs/{graph_id}/backups`: another backup of this graph runs (experimental, new in 1.4); bulk import: a backup, replace or import of this graph runs (new in 1.8) |
      *     | `backup_incomplete` | 409 | backups: the set has no manifest and is not a backup (experimental, new in 1.4) |
      *     | `backup_not_found` | 404 | backups: no backup with this ID visible to the caller's tenant (experimental, new in 1.4) |
      *     | `backup_unsupported` | 409 | backups: a graph kind that cannot be backed up or restored, or a set over a server limit (experimental, new in 1.4) |
@@ -2138,24 +2221,24 @@ export interface components {
      *     | `conflicting_duplicate` | 409 | events: retained sequence with a different `event_id` or payload, or a retained `event_id` reused; desynchronizes |
      *     | `desynchronized` | 503 | operations in source-managed mode while the graph is desynchronized; in a batch, every item of a 200 |
      *     | `direct_mutation_disabled` | 409 | operations, batch: a mutation in source-managed mode (per-graph routes: in a `source_managed` graph) |
-     *     | `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4) |
-     *     | `edge_limit_exceeded` | 422 | operations, batch items, events, import |
+     *     | `durability_failed` | 503 | operations, batch on a `knotrel/wal` graph: the log could not be synced; the write is not acknowledged and the graph fails (new in 1.4); bulk import: the disk failed while the files were being exchanged, the outcome is unknown and the graph fails (new in 1.8) |
+     *     | `edge_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
      *     | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
      *     | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
      *     | `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the operation's role |
      *     | `generation_exhausted` | 409 | import: the generation counter cannot advance |
-     *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph |
+     *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph; bulk import: the graph was written before (new in 1.8) |
      *     | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
      *     | `graph_id_taken` | 409 | restore with `keep_graph_id`: a catalogued graph holds the backup's `GraphId` (experimental, new in 1.4) |
      *     | `graph_load_failed` | 503 | per-graph routes, only with `KNOTREL_MEMORY_BUDGET` and `KNOTREL_DATA_DIR`: loading the unloaded `bounded` graph from its files failed; it stays unloaded, the next request tries again, other graphs are unaffected (experimental, new in 1.4) |
      *     | `graph_not_found` | 404 | graph resources and per-graph routes: no graph with this ID visible to the caller's tenant (another tenant's, deleting, unknown or malformed; experimental) |
      *     | `graph_quota_exceeded` | 409 | `POST /v1/graphs`: the tenant's `KNOTREL_TENANT_MAX_GRAPHS`, or for a persisted graph the server's `KNOTREL_MAX_GRAPHS`, is reached; in cluster mode also the tenant's `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` (experimental) |
-     *     | `graph_too_large` | 409 | `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global memory budget; nothing is changed (experimental, new in 1.4) |
+     *     | `graph_too_large` | 409 | `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: the new graph's bytes alone exceed its graph, tenant or global memory budget; nothing is changed (experimental, new in 1.4) |
      *     | `graph_unavailable` | 409 | per-graph routes: the created graph has failed and refuses all work until deleted (experimental, new in 1.4) |
      *     | `graph_uninitialized` | 409 | events, gap, barrier, snapshots: no baseline imported |
      *     | `idempotency_key_reused` | 422 | `POST /v1/graphs`: the `Idempotency-Key` was used with a different body (experimental); operations, batch on a `durable` graph: the key was committed with a different request (experimental, new in 1.4) |
      *     | `idempotency_window_full` | 409 | `POST /v1/graphs` of a persisted graph: the tenant already has 256 creation keys within their 24 hours (experimental, new in 1.4) |
-     *     | `import_in_progress` | 503 | import: another import holds the import permit (before the body is read) |
+     *     | `import_in_progress` | 503 | import, bulk import: another import of either kind holds the import permit (before the body is read) |
      *     | `inspection_disabled` | 409 | inspection routes, inspection off (experimental) |
      *     | `inspection_unsupported` | 409 | `GET /v1/nodes/{node}/edges`, `GET /v1/edges` on an engine without adjacency (experimental) |
      *     | `invalid_batch_size` | 422 | batch: not 1–1024 operations |
@@ -2165,26 +2248,26 @@ export interface components {
      *     | `invalid_instance_id` | 400 | every feeder route: `X-Knotrel-Instance-Id` missing or not a valid header value |
      *     | `invalid_lease_duration` | 400 | session: `lease_duration_ms` outside 1000–60000 |
      *     | `invalid_node` | 422 | events, import: a node the graph refuses for a reason other than a limit; with lifecycle support, a conflicting duplicate node in an import |
-     *     | `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection and graph resource query errors (422) |
+     *     | `invalid_request` | 400, 413, 415, 422 | every JSON route: malformed JSON or a body that could not be read before its end, such as a client abort or malformed chunked encoding (400), body over 1 MiB on routes other than import (413), wrong `Content-Type` (415), shape, ID or bound violations (422); inspection and graph resource query errors (422); bulk import: an unreadable body (400), wrong `Content-Type` (415), a malformed or inconsistent line (422) |
      *     | `lease_expired` | 409 | import, events, gap, barrier: the feeder lease expired |
      *     | `loading` | 503 | operations in source-managed mode while a baseline loads; in a batch, every item of a 200 |
-     *     | `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's memory budget has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
-     *     | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, only with `KNOTREL_MEMORY_BUDGET`: only the global memory budget has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
-     *     | `mode_conflict` | 409 | every feeder route in standalone mode |
-     *     | `node_limit_exceeded` | 422 | operations, batch items, events, import |
+     *     | `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's memory budget has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
+     *     | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: only the global memory budget has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
+     *     | `mode_conflict` | 409 | every feeder route in standalone mode; bulk import: the graph is not durable (new in 1.8) |
+     *     | `node_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
      *     | `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
      *     | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
      *     | `payload_too_large` | 413 | import: body over `KNOTREL_MAX_IMPORT_BODY_BYTES`, declared by `Content-Length` or received; never another body read failure |
      *     | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
      *     | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
      *     | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity exceeded its rate, or the identity table is full; with `Retry-After` (experimental) |
-     *     | `request_timeout` | 503 | any route: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
-     *     | `self_loop` | 422 | operations, batch items, events, import |
+     *     | `request_timeout` | 408, 503 | any route except the bulk import: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown (503); bulk import: the body stopped arriving for `KNOTREL_IMPORT_STALL_TIMEOUT_MS`, nothing changed (408, new in 1.8) |
+     *     | `self_loop` | 422 | operations, batch items, events, import, bulk import |
      *     | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
      *     | `session_required` | 409 | heartbeat, import, events, gap, barrier: no registered session |
      *     | `shutting_down` | 503 | every request except `GET`/`HEAD` on `/health`, `/ready` and `/metrics`, while draining (also unknown routes and other methods on those paths) |
      *     | `snapshot_failed` | 503 | snapshots: encoding or the snapshot store failed; earlier snapshots are unchanged (experimental) |
-     *     | `snapshot_in_progress` | 409 | snapshots: another snapshot is being taken (experimental) |
+     *     | `snapshot_in_progress` | 409 | snapshots: another snapshot is being taken (experimental); bulk import: a checkpoint of this graph is being published (new in 1.8) |
      *     | `snapshots_disabled` | 409 | snapshots: no `KNOTREL_SNAPSHOT_DIR` (experimental) |
      *     | `source_epoch_mismatch` | 409 | events: different `source_epoch`; desynchronizes |
      *     | `source_mismatch` | 409 | events: different `source_id` |
@@ -2687,6 +2770,15 @@ export interface components {
         bytes_read: number;
         duration_ms: number;
       };
+    };
+    /** @description The outcome of a bulk import (experimental, new in 1.8). */
+    BulkImported: {
+      /** @description The graph's identifier; `default` for the default graph. */
+      graph_id: string;
+      node_count: number;
+      edge_count: number;
+      /** @description The graph's state version after the import, its nodes plus its edges. */
+      state_version: string;
     };
     /** @description A durable snapshot of the default graph (experimental, new in 1.3). */
     SnapshotCreated: {
@@ -3416,6 +3508,42 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
+    /** @description `request_timeout`: no part of the body arrived for `KNOTREL_IMPORT_STALL_TIMEOUT_MS`. Nothing changed; the connection is closed. */
+    BulkImportStalled: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description Nothing changed. `graph_already_initialized`: the graph was written before (its state version is not `"0"`), also when a write came while the body arrived or an earlier import succeeded; `mode_conflict`: the graph is not durable; `backup_in_progress`: a backup, replace or import of this graph runs; `snapshot_in_progress`: a checkpoint of this graph is being published, retry; `graph_unavailable`: the created graph has failed. With `KNOTREL_MEMORY_BUDGET` also `graph_too_large` or `memory_budget_exceeded`: the import does not fit in a memory budget. */
+    BulkImportConflict: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description Nothing changed. `invalid_request`: a malformed or too long line, a repeated node or edge, an edge whose end is not listed as a node, a body without nodes, or a malformed `tenant` parameter; `self_loop`: an edge from a node to itself; `node_limit_exceeded` or `edge_limit_exceeded`: more than `KNOTREL_MAX_NODES` or `KNOTREL_MAX_EDGES`. Messages name the line where one line is at fault, never its content. */
+    BulkImportInvalid: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
+    /** @description Nothing changed, except after `durability_failed` and `commit_unconfirmed`, whose outcome is unknown until the state version is read. `import_in_progress`: another import runs on this server; `busy`: the tenant has its `KNOTREL_TENANT_MAX_PENDING_JOBS` of pending jobs; `memory_busy`: the global memory budget has no room now, sent with `Retry-After`; `unavailable`: the graph is loading or failed, or its new files could not be written; `durability_failed`: the files were being exchanged when the disk failed, and the graph fails until the server restarts; `shutting_down`. In cluster mode also `graph_moving`, `graph_owner_unavailable` and `commit_unconfirmed`. */
+    BulkImportUnavailable: {
+      headers: {
+        [name: string]: unknown;
+      };
+      content: {
+        'application/json': components['schemas']['ErrorOutcome'];
+      };
+    };
   };
   parameters: {
     /** @description Experimental, new in 1.4 (ADR 0019). Only on a `durable` graph (on the default graph with `KNOTREL_MODE=durable`), for a request containing a mutation; ignored otherwise. 1 to 64 bytes of printable ASCII, at most once (otherwise 422 `invalid_request`). The last 10 000 distinct keys of each durable graph are kept, ordered by commit, across restarts and checkpoints: the same key with the same request answers the recorded outcome and applies nothing; with a different request, 422 `idempotency_key_reused`. An evicted key is no longer deduplicated. */
@@ -4056,6 +4184,67 @@ export interface operations {
           'application/json': components['schemas']['ErrorOutcome'];
         };
       };
+    };
+  };
+  import_graph_content: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        /**
+         * @example ["1"]
+         *     ["2"]
+         *     ["1","2"]
+         */
+        'application/x-ndjson': string;
+      };
+    };
+    responses: {
+      /** @description The complete graph is synced to disk and serving. */
+      201: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['BulkImported'];
+        };
+      };
+      /** @description `invalid_request`: the body could not be read to its end. Nothing changed. */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      408: components['responses']['BulkImportStalled'];
+      409: components['responses']['BulkImportConflict'];
+      /** @description `invalid_request`: the `Content-Type` is not `application/x-ndjson`. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      422: components['responses']['BulkImportInvalid'];
+      429: components['responses']['RateLimited'];
+      503: components['responses']['BulkImportUnavailable'];
     };
   };
   feeder_session: {
@@ -5188,6 +5377,81 @@ export interface operations {
       421: components['responses']['GraphNotOwned'];
       422: components['responses']['GraphDataInvalid'];
       503: components['responses']['GraphDataUnavailable'];
+    };
+  };
+  import_created_graph_content: {
+    parameters: {
+      query?: {
+        /**
+         * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
+         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
+         *     otherwise). Without authentication, or when malformed, it answers 422
+         *     `invalid_request`.
+         */
+        tenant?: components['parameters']['TenantSelection'];
+      };
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        /**
+         * @example ["1"]
+         *     ["2"]
+         *     ["1","2"]
+         */
+        'application/x-ndjson': string;
+      };
+    };
+    responses: {
+      /** @description The complete graph is synced to disk and serving. */
+      201: {
+        headers: {
+          ETag: components['headers']['ETag'];
+          'X-Knotrel-Instance-Id': components['headers']['X-Knotrel-Instance-Id'];
+          'X-Knotrel-Graph-Id': components['headers']['X-Knotrel-Graph-Id'];
+          'X-Knotrel-Generation': components['headers']['X-Knotrel-Generation'];
+          'X-Knotrel-State-Version': components['headers']['X-Knotrel-State-Version'];
+          'X-Knotrel-Source-Position': components['headers']['X-Knotrel-Source-Position'];
+          'X-Knotrel-Sync-Status': components['headers']['X-Knotrel-Sync-Status'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['BulkImported'];
+        };
+      };
+      /** @description `invalid_request`: the body could not be read to its end. Nothing changed. */
+      400: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['GraphForbidden'];
+      404: components['responses']['GraphNotFound'];
+      408: components['responses']['BulkImportStalled'];
+      409: components['responses']['BulkImportConflict'];
+      /** @description `invalid_request`: the `Content-Type` is not `application/x-ndjson`. */
+      415: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      421: components['responses']['GraphNotOwned'];
+      422: components['responses']['BulkImportInvalid'];
+      429: components['responses']['RateLimited'];
+      503: components['responses']['BulkImportUnavailable'];
     };
   };
   create_graph_snapshot: {

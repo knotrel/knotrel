@@ -61,7 +61,6 @@ use std::time::{Duration, Instant};
 use knotrel_cluster::{
     CutoverBound, CutoverPosition, Epoch, MigrationRecord, SourceMove, SourceStatus, Versioned,
 };
-use knotrel_storage::wal::LogStore;
 use parking_lot::Mutex;
 
 use super::transfer::Exports;
@@ -255,10 +254,11 @@ impl Gates {
     }
 }
 
-/// Admits a replace of `graph`, which this node serves, in cluster mode:
-/// refused while a move of the graph from this node is open, copying
-/// included, since the copy follows the graph's log. The ticket is held
-/// until the replace ends, so a cutover waits for it.
+/// Admits a replace of `graph`'s files, by a backup or an import, on this
+/// node, which serves it, in cluster mode: refused while a move of the graph
+/// from this node is open, copying included, since the copy follows the
+/// graph's log. The ticket is held until the replace ends, so a cutover
+/// waits for it.
 ///
 /// # Errors
 ///
@@ -302,8 +302,10 @@ struct Cutover {
 /// How the source records the final position P once every admitted write
 /// ended (ADR 0028 decision 3).
 pub(crate) enum Final {
-    /// A durable graph: P is its log's durable position.
-    Log(Arc<dyn LogStore>),
+    /// A durable graph: P is its durable position, read from the graph once
+    /// the writes ended, never from a log opened before: an import or a
+    /// replace among those writes installs another log.
+    Log(knotrel_runtime::GraphHandle<crate::service::GraphState>),
     /// A `source_managed` graph: P is the identifier of a snapshot taken
     /// then, which carries its generation, state version, source position
     /// and delivery state.
@@ -507,10 +509,16 @@ impl Cutover {
     }
 
     /// P, once every admitted write ended ([`Final`]); `None` after a
-    /// restart, or if the snapshot cannot be taken.
+    /// restart, or if the graph cannot be read or its snapshot taken.
     async fn position(&self) -> Option<CutoverPosition> {
         match self.last.as_ref()? {
-            Final::Log(log) => Some(CutoverPosition(log.durable_position().get())),
+            // A graph that cannot be read records no P: the move aborts
+            // once the bound passes.
+            Final::Log(handle) => handle
+                .read_now(crate::service::GraphState::durable_position)
+                .ok()
+                .flatten()
+                .map(CutoverPosition),
             Final::Snapshot(snapshotter) => snapshotter.take().await,
         }
     }

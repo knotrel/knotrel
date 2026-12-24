@@ -1718,7 +1718,7 @@ capacity always refer to the same lane.
 | `busy` | `shared` | both |
 | `busy` | `feeder_data` | source-managed |
 | `busy` | `feeder_control` | source-managed |
-| `import_capacity` | `import` | both (always 0 in standalone mode, kept from v0.4.0) |
+| `import_capacity` | `import` | both (in standalone mode always 0 until 1.8, whose [bulk import](http-api.md#bulk-import-experimental-new-in-18) takes the same permit) |
 | `shutting_down` | `none` | both |
 | `unavailable` | `none` | both |
 

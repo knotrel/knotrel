@@ -120,6 +120,7 @@ mod abuse;
 mod api;
 pub mod auth;
 mod backup;
+mod bulk;
 mod cluster;
 mod configuration;
 mod durable;
@@ -392,6 +393,10 @@ fn build_router_from_service(
             post(api::batch).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
         .route(
+            api::Route::Import.as_str(),
+            post(bulk::import).layer(DefaultBodyLimit::disable()),
+        )
+        .route(
             api::Route::FeederSession.as_str(),
             post(api::feeder_session).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
@@ -476,6 +481,10 @@ fn build_router_from_service(
         .route(
             api::GraphRoute::Replace.as_str(),
             post(backup::replace).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::Import.as_str(),
+            post(graph_data::import).layer(DefaultBodyLimit::disable()),
         )
         .route(api::Route::Backups.as_str(), get(backup::list))
         .route(api::Route::Backup.as_str(), get(backup::get))

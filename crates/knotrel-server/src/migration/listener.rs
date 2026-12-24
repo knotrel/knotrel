@@ -553,7 +553,7 @@ async fn cutover(
                 snapshots(&internal, &handle),
             ))
         }
-        Some(Kind::Log) => Final::Log(served(&internal, cluster, &request).await?.1.0),
+        Some(Kind::Log) => Final::Log(served(&internal, cluster, &request).await?.0),
         None => {
             return Err(not_movable(
                 "only durable and external/snapshot graphs move",
