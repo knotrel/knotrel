@@ -125,3 +125,27 @@ groups:
         annotations:
           summary: "A control-plane transition got no answer and may or may not have been applied"
           runbook: "docs/alerting.md#knotrelclustertransitionoutcomeunknown"
+
+      - alert: KnotrelClusterNodeExcluded
+        expr: knotrel_cluster_excluded == 1
+        labels:
+          severity: warning
+        annotations:
+          summary: "The operator excluded this node from the cluster: it serves and writes nothing"
+          runbook: "docs/alerting.md#knotrelclusternodeexcluded"
+
+      - alert: KnotrelClusterInternalTlsRefusals
+        expr: sum without (side) (increase(knotrel_cluster_internal_tls_refusals_total[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "This node refused another node or client on the internal network ({{ $labels.reason }})"
+          runbook: "docs/alerting.md#knotrelclusterinternaltlsrefusals"
+
+      - alert: KnotrelClusterInternalTlsReloadFailed
+        expr: increase(knotrel_cluster_internal_tls_reloads_total{result="failure"}[1h]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "New internal TLS files do not load: the node keeps its previous certificate, which will expire"
+          runbook: "docs/alerting.md#knotrelclusterinternaltlsreloadfailed"
