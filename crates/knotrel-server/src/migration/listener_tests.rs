@@ -487,3 +487,60 @@ async fn an_export_closes_once_its_move_ends() {
     assert!(matches!(peer.checkpoint().await, Err(PeerError::Refused)));
     n0.exports.close(&request.graph);
 }
+
+#[tokio::test]
+async fn on_layout_1_the_source_writes_no_step_for_its_destination() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let n1 = node(&plane, "n1").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let (_mv, request) = begin(&n1, &id).await;
+    let mut headers = presented_headers(&request).to_vec();
+    headers.push((REVISION_HEADER, "1".to_owned()));
+    let before = n1.client.migration(request.graph.clone()).await.unwrap();
+    for step in ["begin", "commit", "abort", "clear"] {
+        let path = format!("/internal/v1/transfers/{id}/{step}");
+        let (status, body) = internal(&n0.internal, "POST", &path, &headers).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{step}: {body}");
+        assert_eq!(body["error"]["code"], "transfer_refused", "{step}: {body}");
+    }
+    let after = n1.client.migration(request.graph.clone()).await.unwrap();
+    assert_eq!(after, before);
+}
+
+#[tokio::test]
+async fn the_refusals_of_a_step_decode_as_the_destination_reads_them() {
+    use axum::body::to_bytes;
+    use knotrel_cluster::Conflict;
+
+    let refusals = [
+        (
+            Refusal::conflict(&Conflict::MigrationCommitted),
+            Err(ControlPlaneError::Conflict(Conflict::MigrationCommitted)),
+        ),
+        (
+            step_error(ControlPlaneError::OutcomeUnknown("lost".to_owned())),
+            Err(ControlPlaneError::OutcomeUnknown(
+                "the outcome of the step is unknown: lost".to_owned(),
+            )),
+        ),
+        (
+            ExportError::Refused.into(),
+            Err(ControlPlaneError::Conflict(Conflict::TransferRefused)),
+        ),
+    ];
+    for (refusal, expected) in refusals {
+        let response = refusal.into_response();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(super::super::via_source::answer(status, &body), expected);
+    }
+    assert_eq!(
+        super::super::via_source::CONFLICT_CODE,
+        "migration_conflict"
+    );
+    assert_eq!(
+        super::super::via_source::UNKNOWN_CODE,
+        "migration_outcome_unknown"
+    );
+}

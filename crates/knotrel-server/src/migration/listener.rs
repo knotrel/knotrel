@@ -59,8 +59,9 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use knotrel_cluster::{
-    ClusterNodeId, ControlPlane, ControlPlaneError, Epoch, GraphId, MigrationRecord,
-    MigrationState, SourceStatus, TransferRequest, Versioned,
+    ClusterNodeId, Conflict, ControlPlane, ControlPlaneError, Epoch, GraphId, MigrationRecord,
+    MigrationState, MoveRequestState, NewMigration, Revision, SourceStatus, TransferRequest,
+    TransferToken, Versioned,
 };
 use knotrel_runtime::GraphHandle;
 use knotrel_storage::wal::CommitPosition;
@@ -86,6 +87,9 @@ pub(crate) const EPOCH_HEADER: &str = "x-knotrel-transfer-epoch";
 pub(crate) const DESTINATION_HEADER: &str = "x-knotrel-transfer-destination";
 /// The header with the migration's transfer token (hexadecimal).
 pub(crate) const TOKEN_HEADER: &str = "x-knotrel-transfer-token";
+/// The header with the migration record's revision a step expects, a
+/// decimal integer (layout 2's source-written steps).
+pub(crate) const REVISION_HEADER: &str = "x-knotrel-migration-revision";
 
 /// The route that opens a transfer.
 pub(crate) const OPEN_ROUTE: &str = "/internal/v1/transfers/{graph_id}";
@@ -98,6 +102,16 @@ pub(crate) const CUTOVER_ROUTE: &str = "/internal/v1/transfers/{graph_id}/cutove
 
 /// The route of a `source_managed` graph's image.
 pub(crate) const IMAGE_ROUTE: &str = "/internal/v1/transfers/{graph_id}/image";
+
+/// The route where, on layout 2, the source opens a migration record for
+/// its destination ([`super::via_source`]).
+pub(crate) const BEGIN_ROUTE: &str = "/internal/v1/transfers/{graph_id}/begin";
+/// The route where, on layout 2, the source commits a migration.
+pub(crate) const COMMIT_ROUTE: &str = "/internal/v1/transfers/{graph_id}/commit";
+/// The route where, on layout 2, the source aborts a migration.
+pub(crate) const ABORT_ROUTE: &str = "/internal/v1/transfers/{graph_id}/abort";
+/// The route where, on layout 2, the source clears an ended migration.
+pub(crate) const CLEAR_ROUTE: &str = "/internal/v1/transfers/{graph_id}/clear";
 
 /// How long the listener waits before binding again after a failure.
 const BIND_RETRY: Duration = Duration::from_secs(5);
@@ -141,6 +155,10 @@ pub(crate) fn router(
         .route(RECORDS_ROUTE, get(records))
         .route(CUTOVER_ROUTE, post(cutover))
         .route(IMAGE_ROUTE, get(image))
+        .route(BEGIN_ROUTE, post(begin_step))
+        .route(COMMIT_ROUTE, post(commit_step))
+        .route(ABORT_ROUTE, post(abort_step))
+        .route(CLEAR_ROUTE, post(clear_step))
         .with_state(Internal {
             service,
             exports,
@@ -203,6 +221,9 @@ struct Refusal {
     status: StatusCode,
     code: &'static str,
     message: String,
+    /// The conflict's name and detail, for 409 `migration_conflict`
+    /// ([`super::via_source::conflict_name`]).
+    conflict: Option<(&'static str, Option<String>)>,
 }
 
 impl Refusal {
@@ -211,14 +232,33 @@ impl Refusal {
             status,
             code,
             message: message.into(),
+            conflict: None,
+        }
+    }
+
+    /// 409 `migration_conflict` for `conflict`, which changed nothing.
+    fn conflict(conflict: &Conflict) -> Self {
+        Self {
+            conflict: Some(super::via_source::conflict_name(conflict)),
+            ..Self::new(
+                StatusCode::CONFLICT,
+                "migration_conflict",
+                conflict.to_string(),
+            )
         }
     }
 }
 
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
-        let body = serde_json::json!({"error": {"code": self.code, "message": self.message}});
-        (self.status, axum::Json(body)).into_response()
+        let mut error = serde_json::json!({"code": self.code, "message": self.message});
+        if let Some((name, detail)) = self.conflict {
+            error["conflict"] = name.into();
+            if let Some(detail) = detail {
+                error["detail"] = detail.into();
+            }
+        }
+        (self.status, axum::Json(serde_json::json!({"error": error}))).into_response()
     }
 }
 
@@ -582,6 +622,230 @@ async fn cutover(
             "the move was aborted or committed, or this node no longer owns the graph",
         )),
     }
+}
+
+// ----- Layout 2: the steps the source writes for its destination ---------
+
+/// The cluster node, if it runs control-plane layout 2, where a migration
+/// record is written by its source; on layout 1 the destination writes it,
+/// and the steps are refused with 403 `transfer_refused`.
+fn coordinating(internal: &Internal) -> Result<&crate::cluster::ClusterNode, Refusal> {
+    let cluster = cluster_of(internal)?;
+    if !cluster.layout2() {
+        return Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "transfer_refused",
+            "on control-plane layout 1 the destination writes the migration record",
+        ));
+    }
+    Ok(cluster)
+}
+
+/// The request of a step: the presented transfer request, once the client
+/// certificate identifies its destination, on a layout-2 node.
+async fn step_request<'a>(
+    internal: &'a Internal,
+    peer: Option<&PeerChain>,
+    graph_id: &str,
+    headers: &HeaderMap,
+) -> Result<(&'a crate::cluster::ClusterNode, TransferRequest), Refusal> {
+    let request = presented(graph_id, headers)?;
+    let cluster = coordinating(internal)?;
+    identified(
+        internal,
+        cluster,
+        peer,
+        &request.destination,
+        &request.graph,
+    )
+    .await?;
+    Ok((cluster, request))
+}
+
+/// The record revision a step expects ([`REVISION_HEADER`]).
+fn expected_revision(headers: &HeaderMap) -> Result<Revision, Refusal> {
+    headers
+        .get(REVISION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Revision::new)
+        .ok_or_else(|| invalid(&format!("missing or invalid {REVISION_HEADER}")))
+}
+
+/// The refusal of a step the control plane refused.
+fn step_error(error: ControlPlaneError) -> Refusal {
+    match error {
+        ControlPlaneError::Conflict(conflict) => Refusal::conflict(&conflict),
+        ControlPlaneError::OutcomeUnknown(detail) => Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "migration_outcome_unknown",
+            format!("the outcome of the step is unknown: {detail}"),
+        ),
+        other => other.into(),
+    }
+}
+
+/// The answer of a step that wrote `record`: its revision.
+fn written(record: &Versioned<MigrationRecord>) -> Response {
+    let body = serde_json::json!({"revision": record.revision.get().to_string()});
+    axum::Json(body).into_response()
+}
+
+/// The refusal of a commit or an abort whose request does not match an
+/// open migration: the move's outcome if its record ended (a step repeated
+/// after a lost answer), 409 `migration_not_found` if no record of this
+/// move remains, and 403 `transfer_refused` for a wrong token.
+async fn not_open(cluster: &crate::cluster::ClusterNode, request: &TransferRequest) -> Refusal {
+    let record = match cluster.plane().migration(request.graph.clone()).await {
+        Ok(record) => record,
+        Err(error) => return error.into(),
+    };
+    let Some(record) = record.filter(|record| {
+        record.value.source == *cluster.node_id()
+            && record.value.destination == request.destination
+            && record.value.epoch == request.epoch
+    }) else {
+        return Refusal::conflict(&Conflict::MigrationNotFound);
+    };
+    match record.value.state {
+        MigrationState::Committed { .. } => Refusal::conflict(&Conflict::MigrationCommitted),
+        MigrationState::Aborted => Refusal::conflict(&Conflict::MigrationAborted),
+        MigrationState::Copying | MigrationState::Cutover { .. } => ExportError::Refused.into(),
+    }
+}
+
+/// Checks a commit's or an abort's request against the open migration.
+async fn open_step(
+    cluster: &crate::cluster::ClusterNode,
+    request: &TransferRequest,
+) -> Result<(), Refusal> {
+    match cluster.plane().verify_transfer(request.clone()).await {
+        Ok(_) => Ok(()),
+        Err(ControlPlaneError::Conflict(_)) => Err(not_open(cluster, request).await),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `POST /internal/v1/transfers/{graph_id}/begin`, on layout 2: the source
+/// opens the migration record of the graph to the presented destination,
+/// with the presented token, at the presented epoch. Only for a pending
+/// move request this node recorded, as the graph's owner, that names this
+/// destination: a node cannot make itself a move's destination. Answers
+/// the record's revision.
+async fn begin_step(
+    State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
+    Path(graph_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let me = cluster.node_id();
+    let token = TransferToken::from_hex(&request.token)
+        .map_err(|_| invalid(&format!("missing or invalid {TOKEN_HEADER}")))?;
+    let plane = cluster.plane();
+    let requested = plane.move_request(request.graph.clone()).await?;
+    let requested = requested.is_some_and(|requested| {
+        requested.value.state == MoveRequestState::Pending
+            && requested.value.source == *me
+            && requested.value.destination == request.destination
+    });
+    if !requested || request.destination == *me {
+        return Err(Refusal::conflict(&Conflict::MoveRequestNotFound));
+    }
+    let entry = plane
+        .graph(request.graph.clone())
+        .await?
+        .ok_or_else(|| Refusal::conflict(&Conflict::GraphNotFound))?
+        .value;
+    if entry.owner != *me {
+        return Err(Refusal::conflict(&Conflict::NotOwner {
+            owner: entry.owner,
+        }));
+    }
+    if entry.epoch != request.epoch {
+        return Err(Refusal::conflict(&Conflict::EpochMismatch {
+            current: entry.epoch,
+        }));
+    }
+    let new = NewMigration {
+        graph: request.graph.clone(),
+        source: me.clone(),
+        destination: request.destination.clone(),
+        token,
+    };
+    let record = plane.begin_migration(new).await.map_err(step_error)?;
+    tracing::info!(graph = %request.graph, destination = %request.destination, epoch = request.epoch.get(), "migration record opened for the destination");
+    Ok(written(&record))
+}
+
+/// `POST /internal/v1/transfers/{graph_id}/commit`, on layout 2: the source
+/// commits the verified move, its record in cutover at the revision of
+/// [`REVISION_HEADER`], once the destination published its copy at P.
+/// Answers the record's revision.
+async fn commit_step(
+    State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
+    Path(graph_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let expected = expected_revision(&headers)?;
+    open_step(cluster, &request).await?;
+    let record = cluster
+        .plane()
+        .commit_migration(request.graph.clone(), expected)
+        .await
+        .map_err(step_error)?;
+    Ok(written(&record))
+}
+
+/// `POST /internal/v1/transfers/{graph_id}/abort`, on layout 2: the source
+/// aborts the verified move, its record at the revision of
+/// [`REVISION_HEADER`], then clears the record. Answers the aborted
+/// record's revision.
+async fn abort_step(
+    State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
+    Path(graph_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let expected = expected_revision(&headers)?;
+    open_step(cluster, &request).await?;
+    let record = cluster
+        .plane()
+        .abort_migration(request.graph.clone(), expected)
+        .await
+        .map_err(step_error)?;
+    let cleared = super::source::clear_ended(cluster, &request.graph).await;
+    super::source::warn_failed(
+        request.graph.as_str(),
+        "clearing the aborted migration record",
+        cleared,
+    );
+    Ok(written(&record))
+}
+
+/// `POST /internal/v1/transfers/{graph_id}/clear`, on layout 2: the source
+/// clears the record of the presented move once it ended
+/// ([`super::source::clear_ended`]); a record still open or another
+/// move's is left alone. Answers nothing to read.
+async fn clear_step(
+    State(internal): State<Internal>,
+    peer: Option<Extension<PeerChain>>,
+    Path(graph_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, Refusal> {
+    let (cluster, request) = step_request(&internal, peer.as_deref(), &graph_id, &headers).await?;
+    let record = cluster.plane().migration(request.graph.clone()).await?;
+    let ours = record.is_some_and(|record| {
+        record.value.destination == request.destination && record.value.epoch == request.epoch
+    });
+    if !ours {
+        return Err(Refusal::conflict(&Conflict::MigrationNotFound));
+    }
+    super::source::clear_ended(cluster, &request.graph).await?;
+    Ok(axum::Json(serde_json::json!({})).into_response())
 }
 
 /// 409 `graph_not_movable`, for `reason`.
