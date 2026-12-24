@@ -3486,9 +3486,12 @@ stable       knotrel_server::Phase::Draining
 stable       knotrel_server::Phase::Ready
 stable       knotrel_server::Phase::Starting
 stable       knotrel_server::ServerConfig
+experimental knotrel_server::ServerConfig::DEFAULT_IMPORT_STALL_TIMEOUT
+experimental knotrel_server::ServerConfig::import_stall_timeout
 experimental knotrel_server::ServerConfig::tenant_max_executing_jobs
 experimental knotrel_server::ServerConfig::tenant_max_graphs
 experimental knotrel_server::ServerConfig::tenant_max_pending_jobs
+experimental knotrel_server::ServerConfig::with_import_stall_timeout
 experimental knotrel_server::ServerConfig::with_tenant_quotas
 stable       impl core::clone::Clone for knotrel_server::ServerConfig
 stable       impl core::default::Default for knotrel_server::ServerConfig

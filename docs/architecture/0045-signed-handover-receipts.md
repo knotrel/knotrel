@@ -14,7 +14,7 @@ W1 must also:
 - record the P2 limitation (decision 8) and the trust assumptions;
 - track the decision that automatic failover needs before #412.
 
-Nothing is implemented.
+Implemented for 1.8.0 with [ADR 0037](0037-per-node-write-isolation.md).
 
 Decision 2.3 (operator records), and the rotation and revocation points of
 decision 3 with its statement of when revocation is needed, are superseded

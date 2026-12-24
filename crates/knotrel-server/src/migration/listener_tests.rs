@@ -487,3 +487,126 @@ async fn an_export_closes_once_its_move_ends() {
     assert!(matches!(peer.checkpoint().await, Err(PeerError::Refused)));
     n0.exports.close(&request.graph);
 }
+
+/// A source node n0 with a durable `bounded` graph at position 3 that does
+/// not fit under its high watermark next to the node's other graphs: an
+/// eviction unloads it whenever nothing pins it.
+async fn crowded(plane: &MemoryControlPlane) -> (Node, String) {
+    const BUDGET: u64 = 4 << 20;
+    let build = Build {
+        server: Some(Box::new(|config: ServerConfig| {
+            config
+                .with_memory_budget(BUDGET)
+                .and_then(|config| config.with_tenant_memory_budget(16 * BUDGET))
+                .and_then(|config| config.with_tenant_quotas(256, 64, 4))
+                .and_then(|config| config.with_residency_cooldown(Duration::ZERO))
+                .unwrap()
+        })),
+        ..Build::default()
+    };
+    let n0 = node_built(plane, "n0", build).await;
+    let id = create(&n0, json!({"mode": "durable", "residency": "bounded"})).await;
+    for source in 0..3 {
+        link(&n0, &id, source * 10).await;
+    }
+    let mut others = 0;
+    while !n0.service.runtime().eviction_needed() && resident(&n0, &id) {
+        create(&n0, json!({})).await;
+        others += 1;
+        assert!(others < 200, "the high watermark was never crossed");
+    }
+    (n0, id)
+}
+
+/// Whether the state of graph `id` is in memory on `node`.
+fn resident(node: &Node, id: &str) -> bool {
+    let tenant = knotrel_runtime::TenantId::local_default();
+    let id = crate::graphs::graph_id(id).unwrap();
+    let handle = node.service.runtime().get(&tenant, &id).unwrap();
+    handle.residency_state() == knotrel_runtime::ResidencyState::Resident
+}
+
+/// Evicts on `node` what can be evicted; whether graph `id` stayed in
+/// memory although the budget asks for its eviction.
+async fn survives_eviction(node: &Node, id: &str) -> bool {
+    let runtime = node.service.runtime().clone();
+    tokio::task::spawn_blocking(move || runtime.evict_to_low_watermark())
+        .await
+        .unwrap();
+    let survived = resident(node, id);
+    assert!(!survived || node.service.runtime().eviction_needed());
+    survived
+}
+
+#[tokio::test]
+async fn a_bounded_graph_stays_resident_while_it_is_copied_and_cut_over() {
+    let plane = MemoryControlPlane::new();
+    let (n0, id) = crowded(&plane).await;
+    let n1 = node(&plane, "n1").await;
+    // Without a move the graph is evicted.
+    eventually(async || !survives_eviction(&n0, &id).await).await;
+
+    // Opening the copy loads it, and the open copy keeps it: its log stays
+    // open, so an evicted graph could not be loaded again meanwhile.
+    let request = migration(&n1, &id).await;
+    let origin = serve_locally(n0.internal.clone()).await;
+    let peer = Arc::new(HttpPeer::plain_for_test(&origin, request.clone()).unwrap());
+    assert_eq!(peer.open().await.unwrap(), CommitPosition::new(3));
+    assert!(survives_eviction(&n0, &id).await);
+    link(&n0, &id, 100).await;
+
+    // The cutover waits for an admitted write.
+    let gates = n0.cluster().gates();
+    let ticket = gates.admit(&id, n0.cluster().now()).unwrap();
+    let cutover = {
+        let peer = Arc::clone(&peer);
+        tokio::spawn(async move { peer.cutover().await })
+    };
+    while gates.admit(&id, n0.cluster().now()).is_ok() {
+        tokio::task::yield_now().await;
+    }
+    assert!(survives_eviction(&n0, &id).await);
+    drop(ticket);
+    assert_eq!(cutover.await.unwrap().unwrap(), CommitPosition::new(4));
+}
+
+#[tokio::test]
+async fn a_cutover_loads_an_evicted_graph() {
+    let plane = MemoryControlPlane::new();
+    let (n0, id) = crowded(&plane).await;
+    let n1 = node(&plane, "n1").await;
+    let request = migration(&n1, &id).await;
+    let origin = serve_locally(n0.internal.clone()).await;
+    let peer = HttpPeer::plain_for_test(&origin, request.clone()).unwrap();
+    peer.open().await.unwrap();
+    // The copy no longer keeps the graph, so it is evicted.
+    n0.exports.close(&request.graph);
+    eventually(async || !survives_eviction(&n0, &id).await).await;
+    assert_eq!(peer.cutover().await.unwrap(), CommitPosition::new(3));
+    // Until the move ends, its cutover keeps the graph.
+    assert!(survives_eviction(&n0, &id).await);
+}
+
+#[tokio::test]
+async fn an_evicted_graph_that_cannot_be_loaded_is_retried() {
+    let plane = MemoryControlPlane::new();
+    let (n0, id) = crowded(&plane).await;
+    let n1 = node(&plane, "n1").await;
+    eventually(async || !survives_eviction(&n0, &id).await).await;
+    let graphs = crate::graphs::Graphs::new(&n0.config);
+    let layout = graphs.data_dir.unwrap().catalog().layout().clone();
+    let log = layout.graph(&crate::graphs::graph_id(&id).unwrap()).wal;
+    let aside = log.with_extension("aside");
+    std::fs::rename(&log, &aside).unwrap();
+
+    let headers = presented_headers(&migration(&n1, &id).await);
+    let path = format!("/internal/v1/transfers/{id}");
+    let (status, body) = internal(&n0.internal, "POST", &path, &headers).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "transfer_unavailable");
+
+    let _ = std::fs::remove_dir_all(&log);
+    std::fs::rename(&aside, &log).unwrap();
+    let (status, body) = internal(&n0.internal, "POST", &path, &headers).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
