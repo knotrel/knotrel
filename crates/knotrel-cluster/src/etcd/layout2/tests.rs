@@ -234,6 +234,15 @@ async fn join(env: &Env, operator: &Operator, name: &str) -> Node {
         .provision(&x, &password, Some(&signer.public_key().expect("ed25519")))
         .await
         .expect("provisions");
+    connect(env, operator, name, pkcs8).await
+}
+
+/// Connects provisioned node `name` with a new client and registers it
+/// under a new lease, as a restarted server does.
+async fn connect(env: &Env, operator: &Operator, name: &str, pkcs8: Vec<u8>) -> Node {
+    let x = id(name);
+    let signer = Signer::ed25519_from_pkcs8(&x, &pkcs8).expect("parses");
+    let password = format!("{name}-password");
     let cp = Arc::new(EtcdLayout2::new(
         Store {
             etcd: env.client(name, &password),
@@ -550,6 +559,194 @@ async fn exclusion_then_adoption() {
     operator.cleanup(&g, e).await.ok();
     // Readmission grants the role again; a fresh client of a writes.
     operator.readmit(&a.id).await.expect("readmits");
+}
+
+/// ADR 0051 on etcd: a holder excluded during its cutover. Its commit,
+/// built before the exclusion and delivered after, is refused for lack of
+/// permission; once the exclusion is complete the graph is adopted over the
+/// open cutover, and readers no longer show the abandoned move.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_holder_excluded_in_its_cutover_cannot_commit_and_is_adopted() {
+    use super::TestFault::HoldRequest;
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let record =
+        a.cp.begin_migration(NewMigration {
+            graph: g.clone(),
+            source: a.id.clone(),
+            destination: b.id.clone(),
+            token: TransferToken::generate().expect("token"),
+        })
+        .await
+        .expect("begins");
+    let record =
+        a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+            .await
+            .expect("cuts over");
+    // Held: a's commit, built and authorized before the exclusion.
+    a.cp.faults.arm(HoldRequest);
+    unknown(a.cp.commit_migration(g.clone(), record.revision).await);
+    let ttl = Duration::from_secs(TTL_SECS);
+    let exclusion = operator.exclude(&a.id, ttl, 0.01).await.expect("excludes");
+    let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+    assert!(
+        matches!(&late[0], Err(failure) if super::is_permission_denied(failure)),
+        "{late:?}"
+    );
+    let open =
+        c.cp.migration(g.clone())
+            .await
+            .unwrap()
+            .expect("still open");
+    assert!(
+        matches!(open.value.state, crate::MigrationState::Cutover { .. }),
+        "{open:?}"
+    );
+    // Once the exclusion is complete, the adoption ignores the cutover.
+    tokio::time::sleep_until(exclusion.complete_at.into()).await;
+    operator.assign_adoption(&g, &c.id).await.expect("assigns");
+    let entry = c.cp.graph(g.clone()).await.unwrap().expect("entry");
+    let claim =
+        c.cp.adopt(
+            ClaimRequest {
+                graph: g.clone(),
+                node: c.id.clone(),
+                lease: c.lease,
+                expected_epoch: entry.value.epoch,
+            },
+            a.id.clone(),
+        )
+        .await
+        .expect("c adopts over the abandoned cutover");
+    assert_eq!(claim.value.owner, c.id);
+    assert_eq!(owner(&b, &g).await, Some(c.id.clone()));
+    assert_eq!(b.cp.migration(g.clone()).await.unwrap(), None);
+    operator.readmit(&a.id).await.expect("readmits");
+}
+
+/// ADR 0051 on etcd: the adoption record outlives the exclusion. a is
+/// excluded in its cutover with a commit held since the cutover; the
+/// operator's record names c; c does not adopt; a is readmitted and
+/// restarts. Then, in turn: c adopts first; a aborts and claims g again
+/// before c tries; a commits before c tries. a's held commit, delivered
+/// last, never applies: it compares a's claim, which the lease revoke
+/// deleted, even though a's write role is back.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn an_adoption_record_that_outlives_the_exclusion_stays_safe() {
+    use super::TestFault::HoldRequest;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Order {
+        AdoptFirst,
+        AbortThenClaim,
+        CommitFirst,
+    }
+    for order in [Order::AdoptFirst, Order::AbortThenClaim, Order::CommitFirst] {
+        let env = env();
+        let operator = reset(&env).await;
+        let a = join(&env, &operator, "a").await;
+        let b = join(&env, &operator, "b").await;
+        let c = join(&env, &operator, "c").await;
+        let g = gid("g");
+        create_active(&a, &g).await;
+        let record =
+            a.cp.begin_migration(NewMigration {
+                graph: g.clone(),
+                source: a.id.clone(),
+                destination: b.id.clone(),
+                token: TransferToken::generate().expect("token"),
+            })
+            .await
+            .expect("begins");
+        let record =
+            a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+                .await
+                .expect("cuts over");
+        a.cp.faults.arm(HoldRequest);
+        unknown(a.cp.commit_migration(g.clone(), record.revision).await);
+        let ttl = Duration::from_secs(TTL_SECS);
+        let exclusion = operator.exclude(&a.id, ttl, 0.01).await.expect("excludes");
+        tokio::time::sleep_until(exclusion.complete_at.into()).await;
+        operator.assign_adoption(&g, &c.id).await.expect("assigns");
+        let entry = c.cp.graph(g.clone()).await.unwrap().expect("entry");
+        let request = ClaimRequest {
+            graph: g.clone(),
+            node: c.id.clone(),
+            lease: c.lease,
+            expected_epoch: entry.value.epoch,
+        };
+        operator.readmit(&a.id).await.expect("readmits");
+        // a restarts: a new client, a new lease, a new registration.
+        let a2 = connect(&env, &operator, "a", a.pkcs8.clone()).await;
+        let adoption = match order {
+            Order::AdoptFirst => c.cp.adopt(request, a.id.clone()).await,
+            Order::AbortThenClaim => {
+                a2.cp
+                    .abort_migration(g.clone(), record.revision)
+                    .await
+                    .expect("a aborts its own move");
+                let entry = a2.cp.graph(g.clone()).await.unwrap().expect("entry");
+                a2.cp
+                    .claim(ClaimRequest {
+                        graph: g.clone(),
+                        node: a2.id.clone(),
+                        lease: a2.lease,
+                        expected_epoch: entry.value.epoch,
+                    })
+                    .await
+                    .expect("a claims g again");
+                c.cp.adopt(request, a.id.clone()).await
+            }
+            Order::CommitFirst => {
+                a2.cp
+                    .commit_migration(g.clone(), record.revision)
+                    .await
+                    .expect("a commits its own move");
+                c.cp.adopt(request, a.id.clone()).await
+            }
+        };
+        let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+        assert!(!succeeded(&late[0]), "{order:?}: {late:?}");
+        let holder =
+            b.cp.claim_of(g.clone())
+                .await
+                .unwrap()
+                .map(|claim| claim.value.owner);
+        match order {
+            Order::AdoptFirst => {
+                assert!(adoption.is_ok(), "{adoption:?}");
+                assert_eq!(holder, Some(c.id.clone()));
+                assert_eq!(b.cp.migration(g.clone()).await.unwrap(), None);
+            }
+            Order::AbortThenClaim => {
+                // a's claim moved the epoch past the record's.
+                assert!(
+                    matches!(
+                        adoption,
+                        Err(ControlPlaneError::Conflict(Conflict::EpochMismatch { .. }))
+                    ),
+                    "{adoption:?}"
+                );
+                assert_eq!(holder, Some(a.id.clone()));
+            }
+            Order::CommitFirst => {
+                assert!(
+                    matches!(
+                        adoption,
+                        Err(ControlPlaneError::Conflict(Conflict::NotOwner { .. }))
+                    ),
+                    "{adoption:?}"
+                );
+                assert_eq!(owner(&b, &g).await, Some(b.id.clone()));
+            }
+        }
+    }
 }
 
 /// Two operator tools assign the same graph to different nodes at once
@@ -1157,6 +1354,30 @@ async fn an_operator_record_between_read_and_take_over_refuses_it() {
 
 #[path = "replay.rs"]
 mod replay;
+
+/// The ADR 0051 scripted runs (a holder lost during its cutover: excluded,
+/// committed first, partitioned, down) replayed against etcd: the same
+/// outcomes and the same final store.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn cutover_adoption_traces_replay_identically() {
+    let env = env();
+    let mut failures = Vec::new();
+    for seed in 0..3 {
+        for (case, violation, events) in crate::layout2::sim::cutover_runs_recorded(seed) {
+            assert_eq!(violation, None, "{case} seed {seed}");
+            let report = replay::replay_events(&env, events).await;
+            if !report.mismatches.is_empty() || !report.state.is_empty() {
+                failures.push(format!(
+                    "{case} seed {seed}: {:?} {:?}",
+                    &report.mismatches[..report.mismatches.len().min(5)],
+                    &report.state[..report.state.len().min(5)]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
 
 /// Model runs replayed against etcd, each event as its principal: the same
 /// outcomes and the same final store (see `replay.rs`).

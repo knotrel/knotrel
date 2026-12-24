@@ -381,6 +381,11 @@ pub(super) async fn replay(env: &Env, class: Class, seed: u64) -> Report {
         "{class:?} seed {seed}: {:?}",
         outcome.violation
     );
+    replay_events(env, events).await
+}
+
+/// Replays recorded model events against etcd.
+pub(super) async fn replay_events(env: &Env, events: Vec<Event>) -> Report {
     let operator = reset(env).await;
     let mut replayer = Replayer {
         env,

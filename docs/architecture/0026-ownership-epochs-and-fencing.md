@@ -10,6 +10,8 @@ Decision 2 amended again on 2026-12-24 by
 [ADR 0035](0035-per-node-etcd-authentication.md); a further amendment is
 proposed in [ADR 0034](0034-internal-listener-mutual-tls.md)
 ([amendments](#amendments-from-adr-0034-adr-0035-and-adr-0037)).
+Decision 3 amended on 2026-12-24 for adoptions on control-plane layout 2 by
+[ADR 0051](0051-adoption-over-an-excluded-holders-cutover.md).
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0025](0025-etcd-control-plane.md) (control plane),
