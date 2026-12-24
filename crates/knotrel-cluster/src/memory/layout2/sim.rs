@@ -650,7 +650,52 @@ pub(crate) struct Outcome {
     pub(crate) p1c_served_after: Vec<u64>,
     /// Promotions refused because the leader's exclusion was not complete.
     pub(crate) promotions_refused_by_exclusion: u64,
+    /// Adoptions the rule refused, and those among them refused because
+    /// the previous holder's cutover was open (ADR 0051: only while its
+    /// exclusion is not complete).
+    pub(crate) adoptions_refused: u64,
+    pub(crate) adoptions_refused_in_cutover: u64,
+    /// Adoptions applied over the previous holder's open cutover.
+    pub(crate) adoptions_over_cutover: u64,
     pub(crate) coverage: Coverage,
+}
+
+/// A view that withholds the proof of the previous holder's exclusion
+/// from the adoption rule (ADR 0051): the model's adoption of a holder that
+/// is merely down. Everything else is the wrapped view's.
+struct Unproven<'v, V>(&'v V);
+
+impl<V: rules::View> rules::View for Unproven<'_, V> {
+    fn entry(&self, graph: &GraphId) -> Option<&crate::Versioned<crate::model::CatalogEntry>> {
+        self.0.entry(graph)
+    }
+    fn claim(&self, graph: &GraphId) -> Option<&crate::Versioned<crate::model::Claim>> {
+        self.0.claim(graph)
+    }
+    fn migration(&self, graph: &GraphId) -> Option<&crate::Versioned<MigrationRecord>> {
+        self.0.migration(graph)
+    }
+    fn token(&self, graph: &GraphId) -> Option<&TransferToken> {
+        self.0.token(graph)
+    }
+    fn node(&self, node: &ClusterNodeId) -> Option<&crate::Versioned<NodeRegistration>> {
+        self.0.node(node)
+    }
+    fn tenant(&self, tenant: &TenantId) -> Option<&rules::TenantState> {
+        self.0.tenant(tenant)
+    }
+    fn reservations(&self, node: &ClusterNodeId) -> &[crate::model::Reservation] {
+        self.0.reservations(node)
+    }
+    fn move_request(&self, graph: &GraphId) -> Option<&crate::Versioned<MoveRequest>> {
+        self.0.move_request(graph)
+    }
+    fn drain(&self, node: &ClusterNodeId) -> Option<&crate::Versioned<crate::model::Drain>> {
+        self.0.drain(node)
+    }
+    fn lease_alive(&self, lease: LeaseId) -> bool {
+        self.0.lease_alive(lease)
+    }
 }
 
 // ----- The world ---------------------------------------------------------------------
@@ -2378,10 +2423,20 @@ impl World {
                 continue;
             }
             let lost = entry.value.owner.clone();
+            let in_cutover = reader.migration(&g).is_some_and(|shown| {
+                shown.source == lost
+                    && matches!(shown.record.value.state, MigrationState::Cutover { .. })
+            });
             // A node whose exclusion is complete counts as lost: a holder
             // the operator stopped (ADR 0047 decision 6), or excluded
             // (section 9.1).
-            if self.node(&lost).up && !self.exclusion_complete(&lost) {
+            let excluded = self.exclusion_complete(&lost);
+            // ADR 0051 without its condition: the operator also adopts a
+            // graph whose holder it merely cannot reach, mid-cutover.
+            let unreachable = self.defect == Some(Defect::Plane(Mutation::CutoverWithoutExclusion))
+                && in_cutover
+                && !self.node(&lost).reachable(self.now);
+            if self.node(&lost).up && !excluded && !unreachable {
                 continue;
             }
             let Current::Holder { node: h, .. } = current else {
@@ -2415,10 +2470,19 @@ impl World {
             };
             let scope = self.scope(Some(&g));
             let previous = lost.clone();
-            let Ok(prepared) = ops::prepare(&self.plane, &x, true, &scope, |view| {
+            let prepared = match ops::prepare_adoption(&self.plane, &x, excluded, &scope, |view| {
                 rules::claim(view, request, Some(&previous))
-            }) else {
-                continue;
+            }) {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    self.outcome.adoptions_refused += 1;
+                    if error
+                        == crate::ControlPlaneError::Conflict(crate::Conflict::MigrationInCutover)
+                    {
+                        self.outcome.adoptions_refused_in_cutover += 1;
+                    }
+                    continue;
+                }
             };
             // The candidate may stop after the operator's record: a queued
             // interruption, or a crash (ADR 0047 decision 2's case).
@@ -2441,7 +2505,7 @@ impl World {
                         expected_epoch: entry.value.epoch,
                     };
                     let previous = lost.clone();
-                    ops::prepare(&self.plane, &y, true, &scope, |view| {
+                    ops::prepare_adoption(&self.plane, &y, excluded, &scope, |view| {
                         rules::claim(view, request, Some(&previous))
                     })
                     .ok()
@@ -2526,12 +2590,21 @@ impl World {
                     };
                     let scope = self.scope(Some(&g));
                     let previous = lost.clone();
+                    // On etcd the tool writes an adoption record only after
+                    // the exclusion; the model also adopts a holder that is
+                    // merely down, whose record proves nothing.
                     match ops::prepare_with(
                         &self.plane,
                         &x,
                         ops::Adoption::CandidateOnly,
                         &scope,
-                        |view| rules::claim(view, request, Some(&previous)),
+                        |view| {
+                            if excluded {
+                                rules::claim(view, request, Some(&previous))
+                            } else {
+                                rules::claim(&Unproven(view), request, Some(&previous))
+                            }
+                        },
                     )
                     .0
                     {
@@ -2555,6 +2628,9 @@ impl World {
                 }
             }
             self.outcome.coverage.record(Transition::Adopt, &tags, ok);
+            if ok && in_cutover {
+                self.outcome.adoptions_over_cutover += 1;
+            }
             if !ok {
                 self.check_event(Some((Transition::Adopt, &x)));
                 continue;
@@ -4412,6 +4488,9 @@ pub(crate) struct Sweep {
     pub(crate) p1c_by_deadline: u64,
     pub(crate) p1c_served_after: Vec<u64>,
     pub(crate) promotions_refused_by_exclusion: u64,
+    pub(crate) adoptions_refused: u64,
+    pub(crate) adoptions_refused_in_cutover: u64,
+    pub(crate) adoptions_over_cutover: u64,
 }
 
 pub(crate) fn sweep(
@@ -4451,6 +4530,9 @@ pub(crate) fn sweep(
         out.p1c_served_after
             .extend_from_slice(&outcome.p1c_served_after);
         out.promotions_refused_by_exclusion += outcome.promotions_refused_by_exclusion;
+        out.adoptions_refused += outcome.adoptions_refused;
+        out.adoptions_refused_in_cutover += outcome.adoptions_refused_in_cutover;
+        out.adoptions_over_cutover += outcome.adoptions_over_cutover;
         out.coverage.merge(&outcome.coverage);
         if let Some(violation) = outcome.violation {
             out.violations.push((seed, violation));
@@ -4525,6 +4607,15 @@ fn report(label: &str, sweep: &Sweep, start: u64) {
             sweep.unconfirmed_stopped,
             sweep.unheld_adopted,
             sweep.unheld_moved_on
+        );
+    }
+    if sweep.adoptions_refused + sweep.adoptions_over_cutover > 0 {
+        let _ = write!(
+            line,
+            "\tadoptions-refused {} in-cutover {}\tadoptions-over-cutover {}",
+            sweep.adoptions_refused,
+            sweep.adoptions_refused_in_cutover,
+            sweep.adoptions_over_cutover
         );
     }
     if sweep.split_adoptions_prepared > 0 {
@@ -6070,5 +6161,227 @@ mod exclusion {
         let no_detection = excluded_holder(Some(Defect::ExclusionWithoutDetection), false);
         assert_eq!(no_detection.violation, None);
         assert!(no_detection.served_after.is_some_and(|ms| ms > 500));
+    }
+
+    // ----- ADR 0051: a holder excluded during its cutover --------------------
+
+    /// What happens to g1 after its holder a entered the cutover of a move
+    /// to b.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum AfterCutover {
+        /// The operator excludes a, partitioned from etcd or not.
+        Excluded { partitioned: bool },
+        /// a commits, then the operator excludes it.
+        CommitFirst,
+        /// a is partitioned and never excluded.
+        Partitioned,
+        /// a is down and never excluded.
+        Down,
+    }
+
+    struct CutoverRun {
+        violation: Option<String>,
+        /// The holder of g1 at the end.
+        holder: Option<ClusterNodeId>,
+        /// When another node first held g1, and when a's exclusion was
+        /// complete (model ms).
+        reassigned_at: Option<u64>,
+        complete_at: Option<u64>,
+        refused_in_cutover: u64,
+        over_cutover: u64,
+        /// Whether a's commit, tried after the adoption, applied.
+        late_commit_applied: bool,
+    }
+
+    /// a serves g1 and moves it to b until the cutover; then `after`, with
+    /// every honest node stepping and the adoption tried at every step for
+    /// three TTLs.
+    fn after_cutover(defect: Option<Defect>, after: AfterCutover, seed: u64) -> CutoverRun {
+        let mut w = World::new(Class::Adoption, seed, defect, LeakResponse::None);
+        w.operator_faults = false;
+        w.setup();
+        w.trace = std::env::var("KNOTREL_TRACE_CUTOVER").is_ok();
+        let (a, b, g) = (id("a"), id("b"), gid("g1"));
+        for _ in 0..20 {
+            if w.serving(&a, &g).is_some() {
+                break;
+            }
+            w.advance(200);
+            w.healing = true;
+            w.honest_step(&a);
+            w.healing = false;
+        }
+        assert!(w.serving(&a, &g).is_some(), "a serves g1");
+        let lease = |w: &World, x: &ClusterNodeId| w.node(x).lease.expect("a lease");
+        w.healing = true;
+        let la = lease(&w, &a);
+        w.act(&a, &g, Action::Begin(b.clone()), la);
+        w.check_event(Some((Transition::Begin, &a)));
+        let lb = lease(&w, &b);
+        w.act(&b, &g, Action::Copy, lb);
+        w.act(&a, &g, Action::Cutover, la);
+        w.check_event(Some((Transition::Cutover, &a)));
+        w.healing = false;
+        let state = |w: &World| {
+            w.reader()
+                .migration(&g)
+                .map(|shown| shown.record.value.state)
+        };
+        assert!(
+            matches!(state(&w), Some(MigrationState::Cutover { .. })),
+            "a's move is in cutover: {:?}",
+            state(&w)
+        );
+        match after {
+            AfterCutover::Excluded { partitioned } => {
+                if partitioned {
+                    w.node_mut(&a).partitioned_until = w.now + 3 * TTL_MS;
+                }
+                w.exclude(&a);
+            }
+            AfterCutover::CommitFirst => {
+                w.healing = true;
+                w.act(&a, &g, Action::Commit, la);
+                w.check_event(Some((Transition::Commit, &a)));
+                w.healing = false;
+                assert!(matches!(state(&w), Some(MigrationState::Committed { .. })));
+                w.exclude(&a);
+            }
+            AfterCutover::Partitioned => w.node_mut(&a).partitioned_until = w.now + 3 * TTL_MS,
+            AfterCutover::Down => {
+                let node = w.node_mut(&a);
+                node.up = false;
+                node.beliefs.clear();
+                node.lease = None;
+                node.deadline = 0;
+            }
+        }
+        let holder = |w: &World| match w.reader().current(&g) {
+            Current::Holder { node, .. } => Some(node),
+            _ => None,
+        };
+        let mut reassigned_at = None;
+        // Requests are delivered at once (no delays), as in the healing phase.
+        w.healing = true;
+        for _ in 0..(3 * TTL_MS / 500) {
+            w.advance(500);
+            w.check_event(None);
+            for x in w.honest.clone() {
+                if after == AfterCutover::Down && x == a {
+                    continue;
+                }
+                w.honest_step(&x);
+                w.check_event(Some((Transition::Claim, &x)));
+            }
+            w.adopt_lost();
+            if reassigned_at.is_none() && holder(&w).is_some_and(|h| h != a) {
+                reassigned_at = Some(w.now);
+            }
+            if w.outcome.violation.is_some() {
+                break;
+            }
+        }
+        // a tries its commit once more, as if a request sent before its
+        // exclusion arrived now.
+        if std::env::var("KNOTREL_TRACE_CUTOVER").is_ok() {
+            eprintln!(
+                "end: {:?} migration {:?} b {:?}",
+                w.reader().current(&g),
+                state(&w),
+                w.node(&b).beliefs.get(&g)
+            );
+        }
+        let mut late_commit_applied = false;
+        if matches!(after, AfterCutover::Excluded { .. }) && w.outcome.violation.is_none() {
+            let before = w.plane.kv.revision();
+            w.act(&a, &g, Action::Commit, la);
+            late_commit_applied = w.plane.kv.revision() != before;
+            w.check_event(Some((Transition::Commit, &a)));
+        }
+        w.healing = false;
+        CutoverRun {
+            violation: w.outcome.violation.clone(),
+            holder: holder(&w),
+            reassigned_at,
+            complete_at: w.exclusions.get(&a).and_then(|e| e.complete_at),
+            refused_in_cutover: w.outcome.adoptions_refused_in_cutover,
+            over_cutover: w.outcome.adoptions_over_cutover,
+            late_commit_applied,
+        }
+    }
+
+    #[test]
+    fn a_holder_excluded_during_its_cutover_is_adopted_after_the_exclusion_only() {
+        for partitioned in [false, true] {
+            let run = after_cutover(None, AfterCutover::Excluded { partitioned }, 11);
+            assert_eq!(run.violation, None, "partitioned: {partitioned}");
+            let (at, complete) = (
+                run.reassigned_at.expect("adopted"),
+                run.complete_at.unwrap(),
+            );
+            assert!(
+                at >= complete,
+                "adopted at {at}, before the exclusion completed at {complete}"
+            );
+            assert_ne!(run.holder, Some(id("a")));
+            assert_eq!(run.over_cutover, 1, "partitioned: {partitioned}");
+            assert!(!run.late_commit_applied, "a committed after the adoption");
+        }
+    }
+
+    #[test]
+    fn a_commit_before_the_exclusion_keeps_the_destination_s_take_over() {
+        let run = after_cutover(None, AfterCutover::CommitFirst, 11);
+        assert_eq!(run.violation, None);
+        assert_eq!(run.holder, Some(id("b")));
+        assert_eq!(run.over_cutover, 0);
+    }
+
+    #[test]
+    fn a_holder_merely_partitioned_or_down_still_blocks_the_adoption() {
+        let partitioned = after_cutover(None, AfterCutover::Partitioned, 11);
+        assert_eq!(partitioned.violation, None);
+        assert_eq!(partitioned.over_cutover, 0);
+        let down = after_cutover(None, AfterCutover::Down, 11);
+        assert_eq!(down.violation, None);
+        assert_eq!(
+            down.holder,
+            Some(id("a")),
+            "nobody adopts g1 from a down holder"
+        );
+        assert!(down.refused_in_cutover > 0, "the refusals are counted");
+        assert_eq!(down.over_cutover, 0);
+    }
+
+    #[test]
+    #[ignore = "exploration"]
+    fn explore_cutover_mutants() {
+        for defect in [
+            Defect::Plane(Mutation::CutoverWithoutExclusion),
+            Defect::Plane(Mutation::AdoptionWithoutCompares),
+        ] {
+            for after in [
+                AfterCutover::Excluded { partitioned: false },
+                AfterCutover::Excluded { partitioned: true },
+                AfterCutover::CommitFirst,
+                AfterCutover::Partitioned,
+                AfterCutover::Down,
+            ] {
+                let mut caught = Vec::new();
+                let mut over = 0;
+                for seed in 0..40 {
+                    let run = after_cutover(Some(defect), after, seed);
+                    over += run.over_cutover;
+                    if let Some(v) = run.violation {
+                        caught.push((seed, v.chars().take(160).collect::<String>()));
+                    }
+                }
+                eprintln!(
+                    "EXPLORE {defect:?} {after:?}: over-cutover {over} caught {} first {:?}",
+                    caught.len(),
+                    caught.first()
+                );
+            }
+        }
     }
 }

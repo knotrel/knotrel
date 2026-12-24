@@ -713,6 +713,8 @@ pub(crate) struct LogicalView<'r, 'a> {
     reservations: BTreeMap<ClusterNodeId, OnceCell<Vec<Reservation>>>,
     tenants: BTreeMap<TenantId, OnceCell<Option<TenantState>>>,
     out_of_scope: RefCell<OutOfScope>,
+    /// What [`View::holder_excluded`] answers ([`Self::excluding`]).
+    holder_excluded: bool,
 }
 
 impl<'r, 'a> LogicalView<'r, 'a> {
@@ -750,7 +752,15 @@ impl<'r, 'a> LogicalView<'r, 'a> {
                 .map(|t| (t.clone(), OnceCell::new()))
                 .collect(),
             out_of_scope: RefCell::new(OutOfScope::default()),
+            holder_excluded: false,
         }
+    }
+
+    /// This view, telling the adoption rule that its operator record
+    /// proves the previous holder's complete exclusion (ADR 0051).
+    pub(crate) fn excluding(mut self, holder_excluded: bool) -> Self {
+        self.holder_excluded = holder_excluded;
+        self
     }
 
     /// What the rule asked about outside the view's scope.
@@ -848,5 +858,9 @@ impl View for LogicalView<'_, '_> {
 
     fn lease_alive(&self, lease: LeaseId) -> bool {
         self.reader.kv.lease_alive(lease)
+    }
+
+    fn holder_excluded(&self) -> bool {
+        self.holder_excluded
     }
 }
