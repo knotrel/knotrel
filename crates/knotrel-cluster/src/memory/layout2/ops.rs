@@ -82,6 +82,9 @@ pub(crate) enum Mutation {
     /// only the adopter's own keys, not the previous holder's records or
     /// the operator record.
     AdoptionWithoutCompares,
+    /// Both of the above at once: an adoption over any open cutover, with
+    /// transactions that compare only the adopter's own keys.
+    CutoverWithoutExclusionOrCompares,
 }
 
 /// The layout-2 store with its signing keys.
@@ -404,7 +407,11 @@ pub(crate) fn prepare_with<T: Send + 'static>(
     #[cfg(test)]
     let excluded = excluded
         || adoption == Adoption::CombinedAfterExclusion
-        || (adoption != Adoption::No && plane.mutation == Some(Mutation::CutoverWithoutExclusion));
+        || (adoption != Adoption::No
+            && matches!(
+                plane.mutation,
+                Some(Mutation::CutoverWithoutExclusion | Mutation::CutoverWithoutExclusionOrCompares)
+            ));
     let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes).excluding(excluded);
     let result = rule(&view);
     let out_of_scope = view.out_of_scope();
@@ -1160,7 +1167,9 @@ fn mutated(
             let prefix = format!("n/{writer}/");
             cmps.retain(|cmp| cmp.key.starts_with(&prefix));
         }
-        Some(Mutation::AdoptionWithoutCompares) if adopt => {
+        Some(
+            Mutation::AdoptionWithoutCompares | Mutation::CutoverWithoutExclusionOrCompares,
+        ) if adopt => {
             let prefix = format!("n/{writer}/");
             cmps.retain(|cmp| cmp.key.starts_with(&prefix));
         }

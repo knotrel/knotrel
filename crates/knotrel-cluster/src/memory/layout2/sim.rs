@@ -638,6 +638,9 @@ pub(crate) struct Outcome {
     /// checked against every other node's service.
     pub(crate) p1a_checks: u64,
     pub(crate) p1a_acks: u64,
+    /// P1a: checks that found a source serving reads only, frozen in a
+    /// cutover.
+    pub(crate) p1a_frozen_reads: u64,
     /// P1b: checks inside a revocation interval (a server without its
     /// claim), and checks of a victim of a leaked key before revocation.
     pub(crate) p1b_leak_residual: u64,
@@ -922,12 +925,20 @@ impl World {
     }
 
     fn serving(&self, x: &ClusterNodeId, g: &GraphId) -> Option<Epoch> {
+        let belief = self.node(x).beliefs.get(g)?;
+        self.serving_reads(x, g).filter(|_| !belief.frozen)
+    }
+
+    /// The epoch at which `x` serves reads of `g`: as [`Self::serving`],
+    /// and also while its writes are frozen in a cutover. The server keeps
+    /// serving reads until it learns the move's outcome or its local
+    /// deadline passes (ADR 0028 decision 5; `ClusterNode::serves`).
+    fn serving_reads(&self, x: &ClusterNodeId, g: &GraphId) -> Option<Epoch> {
         let node = self.node(x);
         let belief = node.beliefs.get(g)?;
         let local = node.local(self.now);
         let alive_ok = self.class != Class::LivenessPromotion || local < node.alive_deadline;
-        (node.up && belief.claimed && !belief.frozen && local < node.deadline && alive_ok)
-            .then_some(belief.epoch)
+        (node.up && belief.claimed && local < node.deadline && alive_ok).then_some(belief.epoch)
     }
 
     fn busy(&self, x: &ClusterNodeId, g: &GraphId) -> bool {
@@ -2433,8 +2444,12 @@ impl World {
             let excluded = self.exclusion_complete(&lost);
             // ADR 0051 without its condition: the operator also adopts a
             // graph whose holder it merely cannot reach, mid-cutover.
-            let unreachable = self.defect == Some(Defect::Plane(Mutation::CutoverWithoutExclusion))
-                && in_cutover
+            let unreachable = matches!(
+                self.defect,
+                Some(Defect::Plane(
+                    Mutation::CutoverWithoutExclusion | Mutation::CutoverWithoutExclusionOrCompares
+                ))
+            ) && in_cutover
                 && !self.node(&lost).reachable(self.now);
             if self.node(&lost).up && !excluded && !unreachable {
                 continue;
@@ -3800,10 +3815,11 @@ impl World {
             // A graph created again starts a new history.
             self.served_max.remove(g);
         }
+        // Reads count: a source frozen in a cutover still serves them.
         let serving: Vec<(ClusterNodeId, Epoch)> = self
             .honest
             .iter()
-            .filter_map(|x| self.serving(x, g).map(|e| (x.clone(), e)))
+            .filter_map(|x| self.serving_reads(x, g).map(|e| (x.clone(), e)))
             .collect();
         if serving.is_empty() {
             return None;
@@ -3814,6 +3830,21 @@ impl World {
             return None;
         }
         let (x, epoch) = serving.first().cloned()?;
+        let reads_only = self.serving(&x, g).is_none();
+        if reads_only {
+            self.outcome.p1a_frozen_reads += 1;
+            // No read of an older epoch once another node served a later one.
+            if self.honest_custody(g)
+                && let Some((later, y)) = self.served_max.get(g).cloned()
+                && y != x
+                && later >= epoch
+            {
+                self.fail(format!(
+                    "P1a: {x} serves reads of {g} at {epoch} after {y} served it at {later}"
+                ));
+                return None;
+            }
+        }
         if self.honest_custody(g) {
             let higher = self
                 .served_max
@@ -3866,6 +3897,11 @@ impl World {
         if current_ok && !claim_ok && in_interval && no_claim {
             self.outcome.claim_gap_after_operator_lease_revoke += 1;
             return Some(x);
+        }
+        // A frozen source may have committed without learning it: its
+        // record is handed, but no other node served since (checked above).
+        if reads_only && claim_ok {
+            return None;
         }
         if !(current_ok && claim_ok) {
             if self.class == Class::KeyCompromise && self.leaked.is_some() {
@@ -4511,6 +4547,7 @@ pub(crate) struct Sweep {
     pub(crate) unheld_moved_on: u64,
     pub(crate) p1a_checks: u64,
     pub(crate) p1a_acks: u64,
+    pub(crate) p1a_frozen_reads: u64,
     pub(crate) p1b_leak_residual: u64,
     pub(crate) p1c_intervals: u64,
     pub(crate) p1c_detected: u64,
@@ -4552,6 +4589,7 @@ pub(crate) fn sweep(
         out.unheld_moved_on += outcome.unheld_moved_on;
         out.p1a_checks += outcome.p1a_checks;
         out.p1a_acks += outcome.p1a_acks;
+        out.p1a_frozen_reads += outcome.p1a_frozen_reads;
         out.p1b_leak_residual += outcome.p1b_leak_residual;
         out.p1c_intervals += outcome.p1c_intervals;
         out.p1c_detected += outcome.p1c_detected;
@@ -4602,9 +4640,10 @@ fn report(label: &str, sweep: &Sweep, start: u64) {
     );
     let _ = write!(
         line,
-        "\tP1a checks {} acks {}\tP1b interval {} leak-residual {}",
+        "\tP1a checks {} acks {} frozen-reads {}\tP1b interval {} leak-residual {}",
         sweep.p1a_checks,
         sweep.p1a_acks,
+        sweep.p1a_frozen_reads,
         sweep.claim_gap_after_operator_lease_revoke,
         sweep.p1b_leak_residual
     );
@@ -4815,6 +4854,15 @@ mod tests {
             Ok("exclusion-no-wait") => Some(Defect::ExclusionWithoutWait),
             Ok("cleanup-unconditional") => Some(Defect::CleanupWithoutCondition),
             Ok("alive-resume-without-read") => Some(Defect::AliveResumeWithoutRead),
+            Ok("cutover-without-exclusion") => {
+                Some(Defect::Plane(Mutation::CutoverWithoutExclusion))
+            }
+            Ok("adoption-without-compares") => {
+                Some(Defect::Plane(Mutation::AdoptionWithoutCompares))
+            }
+            Ok("cutover-without-exclusion-or-compares") => {
+                Some(Defect::Plane(Mutation::CutoverWithoutExclusionOrCompares))
+            }
             _ => None,
         }
     }
@@ -6392,6 +6440,7 @@ mod exclusion {
         for defect in [
             Defect::Plane(Mutation::CutoverWithoutExclusion),
             Defect::Plane(Mutation::AdoptionWithoutCompares),
+            Defect::Plane(Mutation::CutoverWithoutExclusionOrCompares),
         ] {
             for after in [
                 AfterCutover::Excluded { partitioned: false },
