@@ -1909,7 +1909,9 @@ impl World {
                     x,
                     Some(g),
                     Transition::Commit,
-                    Effect::None,
+                    // A source that learns its commit stops serving the
+                    // graph, reads included (`migration::source`).
+                    Effect::Released { graph: g.clone() },
                     false,
                     |view| rules::commit_migration(view, &graph, expected),
                 );
@@ -2430,7 +2432,13 @@ impl World {
             let Some(entry) = reader.entry(&g) else {
                 continue;
             };
-            if reader.claim(&g).is_some() || entry.value.state == GraphState::Deleting {
+            let claim_ignored = matches!(
+                self.defect,
+                Some(Defect::Plane(mutation)) if mutation.ignores_claim()
+            );
+            if (reader.claim(&g).is_some() && !claim_ignored)
+                || entry.value.state == GraphState::Deleting
+            {
                 continue;
             }
             let lost = entry.value.owner.clone();
@@ -2444,12 +2452,12 @@ impl World {
             let excluded = self.exclusion_complete(&lost);
             // ADR 0051 without its condition: the operator also adopts a
             // graph whose holder it merely cannot reach, mid-cutover.
-            let unreachable = matches!(
-                self.defect,
-                Some(Defect::Plane(
-                    Mutation::CutoverWithoutExclusion | Mutation::CutoverWithoutExclusionOrCompares
-                ))
-            ) && in_cutover
+            let mutation = match self.defect {
+                Some(Defect::Plane(mutation)) => Some(mutation),
+                _ => None,
+            };
+            let unreachable = mutation.is_some_and(Mutation::ignores_exclusion)
+                && in_cutover
                 && !self.node(&lost).reachable(self.now);
             if self.node(&lost).up && !excluded && !unreachable {
                 continue;
@@ -4863,6 +4871,13 @@ mod tests {
             Ok("cutover-without-exclusion-or-compares") => {
                 Some(Defect::Plane(Mutation::CutoverWithoutExclusionOrCompares))
             }
+            Ok("adoption-without-claim") => Some(Defect::Plane(Mutation::AdoptionWithoutClaim)),
+            Ok("adoption-without-claim-with-exclusion") => {
+                Some(Defect::Plane(Mutation::AdoptionWithoutClaimWithExclusion))
+            }
+            Ok("adoption-without-claim-with-compares") => {
+                Some(Defect::Plane(Mutation::AdoptionWithoutClaimWithCompares))
+            }
             _ => None,
         }
     }
@@ -6278,8 +6293,22 @@ mod exclusion {
         after: AfterCutover,
         seed: u64,
     ) -> CutoverRun {
+        after_cutover_with(defect, after, seed, false)
+    }
+
+    /// [`after_cutover`]; with `slow`, a's clock runs three times slower
+    /// than the bound ρ allows (outside the gate's assumption).
+    fn after_cutover_with(
+        defect: Option<Defect>,
+        after: AfterCutover,
+        seed: u64,
+        slow: bool,
+    ) -> CutoverRun {
         let mut w = World::new(Class::Adoption, seed, defect, LeakResponse::None);
         w.operator_faults = false;
+        if slow {
+            w.node_mut(&id("a")).drift_ppm = -3 * RHO_PPM as i64;
+        }
         w.setup();
         w.trace = std::env::var("KNOTREL_TRACE_CUTOVER").is_ok();
         let (a, b, g) = (id("a"), id("b"), gid("g1"));
@@ -6434,36 +6463,85 @@ mod exclusion {
         assert_eq!(down.over_cutover, 0);
     }
 
+    /// Whether `defect` breaks a run of each case, over 40 seeds: the
+    /// cases where a violation appears.
+    fn caught(defect: Defect, slow: bool) -> Vec<AfterCutover> {
+        [
+            AfterCutover::Excluded { partitioned: false },
+            AfterCutover::Excluded { partitioned: true },
+            AfterCutover::CommitFirst,
+            AfterCutover::Partitioned,
+            AfterCutover::Down,
+        ]
+        .into_iter()
+        .filter(|after| {
+            (0..40).any(|seed| {
+                after_cutover_with(Some(defect), *after, seed, slow)
+                    .violation
+                    .is_some()
+            })
+        })
+        .collect()
+    }
+
+    /// The ADR 0051 mutants. Without the exclusion's wait, the adopter
+    /// serves while the excluded source, partitioned, still serves reads
+    /// under its local deadline (P1a). Without the compares alone nothing
+    /// breaks: the excluded holder can no longer write. Without the claim
+    /// condition too, the exclusion still prevents the violation; the
+    /// compares do not.
     #[test]
-    #[ignore = "exploration"]
-    fn explore_cutover_mutants() {
-        for defect in [
-            Defect::Plane(Mutation::CutoverWithoutExclusion),
-            Defect::Plane(Mutation::AdoptionWithoutCompares),
-            Defect::Plane(Mutation::CutoverWithoutExclusionOrCompares),
+    fn the_adr_0051_mutants() {
+        use Mutation::*;
+        let partitioned = AfterCutover::Excluded { partitioned: true };
+        for mutation in [CutoverWithoutExclusion, CutoverWithoutExclusionOrCompares] {
+            assert_eq!(
+                caught(Defect::Plane(mutation), false),
+                [partitioned],
+                "{mutation:?}"
+            );
+        }
+        assert_eq!(caught(Defect::Plane(AdoptionWithoutCompares), false), []);
+        for mutation in [AdoptionWithoutClaim, AdoptionWithoutClaimWithCompares] {
+            assert_eq!(
+                caught(Defect::Plane(mutation), false),
+                [partitioned, AfterCutover::Partitioned],
+                "{mutation:?}"
+            );
+        }
+        assert_eq!(
+            caught(Defect::Plane(AdoptionWithoutClaimWithExclusion), false),
+            []
+        );
+    }
+
+    #[test]
+    #[ignore = "exploration: a clock outside the bound"]
+    fn explore_a_slow_clock() {
+        for after in [
+            AfterCutover::Excluded { partitioned: false },
+            AfterCutover::Excluded { partitioned: true },
         ] {
-            for after in [
-                AfterCutover::Excluded { partitioned: false },
-                AfterCutover::Excluded { partitioned: true },
-                AfterCutover::CommitFirst,
-                AfterCutover::Partitioned,
-                AfterCutover::Down,
-            ] {
-                let mut caught = Vec::new();
-                let mut over = 0;
-                for seed in 0..40 {
-                    let run = after_cutover(Some(defect), after, seed);
-                    over += run.over_cutover;
-                    if let Some(v) = run.violation {
-                        caught.push((seed, v.chars().take(160).collect::<String>()));
-                    }
-                }
-                eprintln!(
-                    "EXPLORE {defect:?} {after:?}: over-cutover {over} caught {} first {:?}",
-                    caught.len(),
-                    caught.first()
-                );
-            }
+            let plain = (0..40)
+                .filter(|seed| {
+                    after_cutover_with(None, after, *seed, true)
+                        .violation
+                        .is_some()
+                })
+                .count();
+            let m2 = (0..40)
+                .filter(|seed| {
+                    after_cutover_with(
+                        Some(Defect::Plane(Mutation::AdoptionWithoutCompares)),
+                        after,
+                        *seed,
+                        true,
+                    )
+                    .violation
+                    .is_some()
+                })
+                .count();
+            eprintln!("SLOW {after:?}: no mutant {plain}/40, without compares {m2}/40");
         }
     }
 }

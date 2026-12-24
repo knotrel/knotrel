@@ -715,6 +715,9 @@ pub(crate) struct LogicalView<'r, 'a> {
     out_of_scope: RefCell<OutOfScope>,
     /// What [`View::holder_excluded`] answers ([`Self::excluding`]).
     holder_excluded: bool,
+    /// What `View::claim_ignored` answers (a gate mutant).
+    #[cfg(test)]
+    pub(crate) claim_ignored: bool,
 }
 
 impl<'r, 'a> LogicalView<'r, 'a> {
@@ -753,6 +756,8 @@ impl<'r, 'a> LogicalView<'r, 'a> {
                 .collect(),
             out_of_scope: RefCell::new(OutOfScope::default()),
             holder_excluded: false,
+            #[cfg(test)]
+            claim_ignored: false,
         }
     }
 
@@ -862,5 +867,10 @@ impl View for LogicalView<'_, '_> {
 
     fn holder_excluded(&self) -> bool {
         self.holder_excluded
+    }
+
+    #[cfg(test)]
+    fn claim_ignored(&self) -> bool {
+        self.claim_ignored
     }
 }

@@ -85,6 +85,49 @@ pub(crate) enum Mutation {
     /// Both of the above at once: an adoption over any open cutover, with
     /// transactions that compare only the adopter's own keys.
     CutoverWithoutExclusionOrCompares,
+    /// The claim condition broken too: an adoption also ignores the
+    /// previous holder's remaining claim, with no exclusion and no compares.
+    AdoptionWithoutClaim,
+    /// [`Self::AdoptionWithoutClaim`] with the exclusion put back.
+    AdoptionWithoutClaimWithExclusion,
+    /// [`Self::AdoptionWithoutClaim`] with the compares put back.
+    AdoptionWithoutClaimWithCompares,
+}
+
+#[cfg(test)]
+impl Mutation {
+    /// Whether an adoption may ignore the open cutover of a holder whose
+    /// exclusion is not complete.
+    pub(crate) fn ignores_exclusion(self) -> bool {
+        matches!(
+            self,
+            Self::CutoverWithoutExclusion
+                | Self::CutoverWithoutExclusionOrCompares
+                | Self::AdoptionWithoutClaim
+                | Self::AdoptionWithoutClaimWithCompares
+        )
+    }
+
+    /// Whether an adoption's transactions compare only the adopter's keys.
+    fn drops_adoption_compares(self) -> bool {
+        matches!(
+            self,
+            Self::AdoptionWithoutCompares
+                | Self::CutoverWithoutExclusionOrCompares
+                | Self::AdoptionWithoutClaim
+                | Self::AdoptionWithoutClaimWithExclusion
+        )
+    }
+
+    /// Whether an adoption ignores the previous holder's claim.
+    pub(crate) fn ignores_claim(self) -> bool {
+        matches!(
+            self,
+            Self::AdoptionWithoutClaim
+                | Self::AdoptionWithoutClaimWithExclusion
+                | Self::AdoptionWithoutClaimWithCompares
+        )
+    }
 }
 
 /// The layout-2 store with its signing keys.
@@ -407,12 +450,15 @@ pub(crate) fn prepare_with<T: Send + 'static>(
     #[cfg(test)]
     let excluded = excluded
         || adoption == Adoption::CombinedAfterExclusion
-        || (adoption != Adoption::No
-            && matches!(
-                plane.mutation,
-                Some(Mutation::CutoverWithoutExclusion | Mutation::CutoverWithoutExclusionOrCompares)
-            ));
+        || (adoption != Adoption::No && plane.mutation.is_some_and(Mutation::ignores_exclusion));
     let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &nodes).excluding(excluded);
+    #[cfg(test)]
+    let view = {
+        let mut view = view;
+        view.claim_ignored =
+            adoption != Adoption::No && plane.mutation.is_some_and(Mutation::ignores_claim);
+        view
+    };
     let result = rule(&view);
     let out_of_scope = view.out_of_scope();
     drop(view);
@@ -1167,9 +1213,7 @@ fn mutated(
             let prefix = format!("n/{writer}/");
             cmps.retain(|cmp| cmp.key.starts_with(&prefix));
         }
-        Some(
-            Mutation::AdoptionWithoutCompares | Mutation::CutoverWithoutExclusionOrCompares,
-        ) if adopt => {
+        Some(mutation) if adopt && mutation.drops_adoption_compares() => {
             let prefix = format!("n/{writer}/");
             cmps.retain(|cmp| cmp.key.starts_with(&prefix));
         }
