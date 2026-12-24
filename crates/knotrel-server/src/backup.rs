@@ -187,7 +187,7 @@ impl BackupMetrics {
 pub(crate) struct Backups {
     /// `KNOTREL_BACKUP_DIR`, resolved; `None` disables the routes.
     dir: Option<PathBuf>,
-    /// Graphs with a backup or replace running.
+    /// Graphs with a backup, replace or import running.
     jobs: Mutex<HashSet<GraphId>>,
     /// Whether cluster-scope discovery is enabled ([`discovery`]): only
     /// with internal mutual TLS (ADR 0046).
@@ -287,7 +287,7 @@ impl Backups {
         })
     }
 
-    /// Marks a backup or replace of `id` as running, or answers 409
+    /// Marks a backup, replace or import of `id` as running, or answers 409
     /// `backup_in_progress`. The mark is cleared when the guard drops.
     pub(crate) fn begin(self: &Arc<Self>, id: &GraphId) -> Result<JobMark, Response> {
         if self.jobs.lock().insert(id.clone()) {
@@ -299,13 +299,13 @@ impl Backups {
             Err(error_response(
                 StatusCode::CONFLICT,
                 ErrorCode::BackupInProgress,
-                "a backup or replace of this graph is already running".into(),
+                "a backup, replace or import of this graph is already running".into(),
             ))
         }
     }
 }
 
-/// The running mark of one backup or replace; dropping it clears the mark,
+/// The running mark of one backup, replace or import; dropping it clears it,
 /// however the job ends.
 #[derive(Debug)]
 pub(crate) struct JobMark {

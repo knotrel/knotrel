@@ -23,6 +23,7 @@ pub(crate) enum Route {
     Stats,
     Operations,
     Batch,
+    Import,
     FeederSession,
     FeederHeartbeat,
     FeederImport,
@@ -50,7 +51,7 @@ pub(crate) enum Route {
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 32] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::Health,
         Self::Ready,
         Self::ClusterReady,
@@ -59,6 +60,7 @@ impl Route {
         Self::Stats,
         Self::Operations,
         Self::Batch,
+        Self::Import,
         Self::FeederSession,
         Self::FeederHeartbeat,
         Self::FeederImport,
@@ -95,6 +97,7 @@ impl Route {
             Self::Stats => "/v1/stats",
             Self::Operations => "/v1/operations",
             Self::Batch => "/v1/batch",
+            Self::Import => "/v1/import",
             Self::FeederSession => "/v1/feeder/session",
             Self::FeederHeartbeat => "/v1/feeder/heartbeat",
             Self::FeederImport => "/v1/feeder/import",
@@ -146,10 +149,11 @@ pub(crate) enum GraphRoute {
     Snapshots,
     Backups,
     Replace,
+    Import,
 }
 
 impl GraphRoute {
-    pub(crate) const ALL: [Self; 16] = [
+    pub(crate) const ALL: [Self; 17] = [
         Self::Operations,
         Self::Batch,
         Self::Stats,
@@ -166,6 +170,7 @@ impl GraphRoute {
         Self::Snapshots,
         Self::Backups,
         Self::Replace,
+        Self::Import,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -186,6 +191,7 @@ impl GraphRoute {
             Self::Snapshots => "/v1/graphs/{graph_id}/snapshots",
             Self::Backups => "/v1/graphs/{graph_id}/backups",
             Self::Replace => "/v1/graphs/{graph_id}/replace",
+            Self::Import => "/v1/graphs/{graph_id}/import",
         }
     }
 }
@@ -274,6 +280,7 @@ pub(crate) enum ErrorCode {
     IdempotencyKeyReused,
     IdempotencyWindowFull,
     ImportInProgress,
+    ImportStalled,
     InspectionDisabled,
     InspectionUnsupported,
     InvalidBatchSize,
@@ -329,7 +336,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 88] = [
+    pub(crate) const ALL: [Self; 89] = [
         Self::AdoptionNotAssigned,
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
@@ -372,6 +379,7 @@ impl ErrorCode {
         Self::IdempotencyKeyReused,
         Self::IdempotencyWindowFull,
         Self::ImportInProgress,
+        Self::ImportStalled,
         Self::InspectionDisabled,
         Self::InspectionUnsupported,
         Self::InvalidBatchSize,
@@ -464,6 +472,7 @@ impl ErrorCode {
             Self::IdempotencyKeyReused => "idempotency_key_reused",
             Self::IdempotencyWindowFull => "idempotency_window_full",
             Self::ImportInProgress => "import_in_progress",
+            Self::ImportStalled => "import_stalled",
             Self::InspectionDisabled => "inspection_disabled",
             Self::InspectionUnsupported => "inspection_unsupported",
             Self::InvalidBatchSize => "invalid_batch_size",
@@ -3335,6 +3344,7 @@ mod tests {
                 "/v1/stats",
                 "/v1/operations",
                 "/v1/batch",
+                "/v1/import",
                 "/v1/feeder/session",
                 "/v1/feeder/heartbeat",
                 "/v1/feeder/import",
@@ -3457,6 +3467,7 @@ mod tests {
                 "idempotency_key_reused",
                 "idempotency_window_full",
                 "import_in_progress",
+                "import_stalled",
                 "inspection_disabled",
                 "inspection_unsupported",
                 "invalid_batch_size",
