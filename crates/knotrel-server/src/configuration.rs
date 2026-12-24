@@ -2645,7 +2645,7 @@ impl ClusterSettings {
     /// Runs the node on etcd without background tasks: no task joins the
     /// cluster, renews the lease, recovers or carries out move requests;
     /// the test drives them (test instrumentation).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn without_background_for_test(mut self) -> Self {
         self.idle = true;
         self
