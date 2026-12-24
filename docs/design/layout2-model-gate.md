@@ -989,6 +989,28 @@ adoption tried at every step for three TTLs.
 | a partitioned, not excluded | `a_holder_merely_partitioned_or_down_still_blocks_the_adoption` | no adoption |
 | a down, not excluded | same | refused in the cutover, counted; no adoption |
 
+**A record that outlives the exclusion.**
+`exclusion::an_adoption_record_that_outlives_the_exclusion_stays_safe`
+(seeds 0 to 19 per order). a is excluded in its cutover with a commit held
+since the cutover. The operator's record names c, c does not adopt, and the
+operator readmits a. Then each order below. a's held commit, delivered
+last, never applies in any order: it fails its compares, because it read
+a's claim, which the lease revoke deleted. No property fails.
+
+| Order | Result |
+| --- | --- |
+| c adopts, then a rejoins | c holds g1 |
+| a rejoins, then c adopts | c holds g1 |
+| a rejoins and aborts, then c adopts | c holds g1 (nobody held it) |
+| a rejoins and commits, then c tries | refused, `NotOwner`; b takes over |
+| a rejoins and tries to claim, then c adopts | a's claim refused, `MigrationInCutover`; c holds g1 |
+| a rejoins, aborts and claims, then c tries | refused, `EpochMismatch`: a's claim moved the epoch past the record's, which can never be used again; a holds g1 |
+| c adopts, then a rejoins and commits, aborts or claims | a sees no open move (readers show c's records) and sends no commit or abort; its claim is refused, `NotOwner`; c holds g1 |
+
+`etcd::layout2::tests::an_adoption_record_that_outlives_the_exclusion_stays_safe`
+runs the first, fourth and sixth orders on a real etcd (3.5.21 and 3.6.5),
+with a restarted on a new client after its readmission.
+
 The same runs, recorded, replay identically on a real three-member etcd
 (`etcd::layout2::tests::cutover_adoption_traces_replay_identically`, seeds
 0 to 2, etcd 3.6.5). On etcd, a commit built before the exclusion and
@@ -1022,12 +1044,17 @@ read"), a different guard; the mutants now leave that transaction alone.
 **What gives safety, then.** The claim and lease rule, with the exclusion's
 wait: an adoption needs the previous holder's claim gone, a node serves
 only before its local deadline, and the wait outlasts that deadline. The
-compares are a further guard. They cover assumptions the model does not
-represent, and remain untested here:
-- an operator who writes an adoption record without completing the
-  exclusion;
-- a role revoke that did not take effect (the real-etcd test above shows
-  that it does).
+exclusion's lease revoke removes the claim before that deadline, so the
+wait is what makes the adoption safe.
+- **Nothing in the protocol protects against a skipped or shortened
+  exclusion.** `CutoverWithoutExclusion` keeps the compares and is caught:
+  two nodes serve. Only the operator tool protects against it, by writing
+  the adoption record only after the wait.
+- **The compares** only keep the old holder's commit and the adoption from
+  both applying. That matters only if the old holder could still write
+  after its exclusion, for example a role revoke that did not apply; the
+  model does not represent that, and it remains untested here. The
+  real-etcd test of 12.3 shows the revoke taking effect.
 
 A clock three times slower than ρ allows (the model sets it per node,
 `exclusion::explore_a_slow_clock`, ignored) produced no violation in 80
@@ -1078,11 +1105,16 @@ Every class ran 10,000 seeds, in batches of 2,000; each interleaved run
 | `rules.rs` | `003b2ead8e84c3a994f3cc1e284afd34033234272970433d403c5c7725ed009b` |
 
 After the run, only test code changed: the compare mutants (`ops.rs`, under
-`#[cfg(test)]`), the lost-answer case and its test (`sim.rs`, the
-`exclusion` test module), and the real-etcd test. No path the sweeps run
+`#[cfg(test)]`), the lost-answer case, the record that outlives the
+exclusion and their tests (`sim.rs`, the `exclusion` test module), and the
+real-etcd tests. No path the sweeps run
 without a mutant changed.
 
 **Raw evidence:** the reports and logs of every run above and of the
 mutant sweeps, the sweep script and the aggregation, with a `SHA256SUMS`
 file (138 files) whose SHA-256 is
-`2f6078a29ca6f92166ad340c7f65acc2fa875047279f13cb3795a427bada370d`.
+`2f6078a29ca6f92166ad340c7f65acc2fa875047279f13cb3795a427bada370d`. They
+are kept on the maintainer's development host, in
+`evidence/409-adr-0051-gate-2026-12-24/` in the directory that holds the
+knotrel checkout, alongside the other #409 development evidence. They are
+not published: this is a development check, not qualification evidence.

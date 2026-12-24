@@ -1,14 +1,13 @@
 # ADR 0051: adoption over an excluded holder's cutover
 
-Status: Approved by the maintainer on 2026-12-24 for
+Status: Proposed, direction approved on 2026-12-24, for
 [#409](https://github.com/knotrel/knotrel/issues/409) (1.8.0), through the
 release coordinator. The coordinator described the change as: the operator
 may assign the graph to another node only after **excluding the lost node
 completely**; a node that is only unreachable still blocks it. The
 maintainer's answer, verbatim: "Approvo, correggi la regola con la nuova
-ADR" ("I approve; fix the rule with the new ADR"). The #409 model gate is to
-be run again; its result is recorded in the
-[gate document](../design/layout2-model-gate.md).
+ADR" ("I approve; fix the rule with the new ADR"). The final text awaits the
+maintainer's acceptance.
 
 It amends, on control-plane layout 2 only:
 - [ADR 0026](0026-ownership-epochs-and-fencing.md) decision 3, the claim
@@ -57,9 +56,13 @@ No key, value or format is added.
 **What gives safety.** The claim and lease rule: an adoption, like every
 claim, requires the previous holder's claim to be gone, and a node serves,
 reads included, only while it holds its claim and its local lease deadline
-has not passed (`ClusterNode::serves`). The exclusion's wait outlasts that
-deadline. The condition on the exclusion and the compares are guards on top
-of it.
+has not passed (`ClusterNode::serves`). The exclusion's lease revoke removes
+the claim at once, before that deadline; the exclusion's wait outlasts it.
+So the wait is what makes the adoption safe, and nothing in the protocol
+protects against a skipped or shortened exclusion: only the operator tool
+does, by writing the adoption record only after the wait. The compares are a
+further guard of a narrower kind: they keep the old holder's commit and the
+adoption from both applying, nothing more.
 
 **Why a commit by the old holder and the adoption can never both
 succeed.**
@@ -70,24 +73,26 @@ succeed.**
   when the commit applied, so the adoption writes nothing. The destination
   then takes the graph over as usual.
 - If the adoption applied first, the old holder can no longer write. A
-  commit would also apply against a record that is no longer current: the
-  reader ranks records by their received epoch, and the adopter's is above
-  the old holder's.
+  commit it built before the exclusion compares its own claim, which the
+  lease revoke deleted, so it fails even if the holder's role is restored
+  later. A holder that restarts no longer sees its move: readers show the
+  current holder's records, and the adopter's epoch is above its own.
 
 **What each guard is worth** (the #409 model gate, which models the reads a
-source serves during a cutover; details and counts in section 5 of the
+source serves during a cutover; details and counts in section 12.4 of the
 [gate document](../design/layout2-model-gate.md)):
 - **Without the exclusion condition** (an adoption as soon as the holder is
   unreachable): caught (P1a). The operator's lease revoke removes the claim
   at once, but a partitioned source still serves reads until its local
   deadline. Adopting before the exclusion's wait makes two nodes serve.
 - **Without the compares alone:** not caught. The excluded holder has no
-  write role, so nothing it sends applies; the compares are redundant given
-  the exclusion and the claim and lease rule. They cover assumptions the
-  model does not represent: an operator who writes an adoption record
-  without completing the exclusion, or a role revoke that did not apply.
-  A clock three times outside the bound ρ produced no violation either,
-  with or without them.
+  write role, so nothing it sends applies; given the exclusion, the compares
+  are redundant. They matter only if the old holder could still write after
+  the exclusion, for example a role revoke that did not apply, which the
+  model does not represent: then they keep its commit and the adoption from
+  both applying. They do not make a skipped exclusion safe: the mutant
+  without the exclusion keeps the compares and is caught. A clock three
+  times outside the bound ρ produced no violation, with or without them.
 - **Without the exclusion condition and the compares:** caught (P1a), as
   without the exclusion.
 - **Without the claim condition, the exclusion and the compares:** caught
@@ -96,6 +101,27 @@ source serves during a cutover; details and counts in section 5 of the
   not.
 
 The approved rule keeps both guards.
+
+**A record that outlives the exclusion.** The adoption record stays until
+the adopter uses it or the operator cleans it up, also if the operator
+readmits the old holder first. That is safe, because the record can be used
+only while the old holder holds no claim, and never once it has claimed
+again:
+- while its own cutover is open, the old holder cannot claim the graph
+  (the cutover refusal applies to it, as it is not adopting);
+- if it aborts its move and claims again, its claim moves the graph's epoch
+  past the record's, so the adoption fails (`EpochMismatch`) and the record
+  can never be used again;
+- if it commits its move first, the graph is the destination's and the
+  adoption fails (`NotOwner`); the destination takes it over as usual;
+- if the adoption applies first, the restarted holder no longer sees its
+  move, and a commit it built before the exclusion fails its compares
+  (above);
+- an adoption after the old holder rejoined or aborted, without claiming,
+  is an adoption of a graph nobody holds, as before this decision.
+
+Section 12.3 of the gate document lists the scripted cases; a real-etcd
+test covers the first three orders.
 
 **The abandoned move.** After the adoption, readers no longer show the old
 holder's migration (ADR 0037: only the current holder's record, or the
@@ -115,7 +141,8 @@ token and its reserved place, as it does after any adoption.
 ## Consequences
 
 - Safety rests on the exclusion's wait: it must not be shortened or
-  skipped. The operator tool enforces it: `assign-adoption` excludes the
+  skipped, and nothing in the protocol detects that it was. The operator
+  tool enforces it: `assign-adoption` excludes the
   node and waits `EXCLUSION_WAIT` (TTL × (1 + ρ) = 10,100 ms) after both
   revocations applied before it writes the adoption record
   (`knotrel-cluster`, `etcd/layout2/cli.rs`, `excluded`).
@@ -128,6 +155,6 @@ token and its reserved place, as it does after any adoption.
   the mutants above, and a new run at its documented bounds with no
   violation (section 12 of the gate document).
 - Real-etcd tests cover a holder whose commit is refused after its
-  exclusion and whose graph is then adopted over the cutover, the replay
-  of the scripted runs, and a server whose source is lost during the
-  cutover.
+  exclusion and whose graph is then adopted over the cutover, an adoption
+  record that outlives the exclusion, the replay of the scripted runs, and
+  a server whose source is lost during the cutover.
