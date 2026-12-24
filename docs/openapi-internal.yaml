@@ -248,9 +248,9 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           description: |
-            `transfer_unavailable`: the cluster catalog cannot be read, or P is not recorded
-            yet (the source records it again, for example once a snapshot in progress ends, or
-            settles the move); retry.
+            `transfer_unavailable`: the cluster catalog cannot be read, the graph was evicted
+            from memory and cannot be loaded now, or P is not recorded yet (the source records
+            it again, for example once a snapshot in progress ends, or settles the move); retry.
           content:
             application/json:
               schema:
@@ -453,8 +453,8 @@ components:
             $ref: '#/components/schemas/Error'
     TransferUnavailable:
       description: |
-        The cluster catalog cannot check the request, or the source's storage failed
-        (`transfer_unavailable`); retry.
+        The cluster catalog cannot check the request, the source's storage failed, or the
+        graph was evicted from memory and cannot be loaded now (`transfer_unavailable`); retry.
       content:
         application/json:
           schema:

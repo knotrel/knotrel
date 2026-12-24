@@ -304,7 +304,8 @@ struct Cutover {
 pub(crate) enum Final {
     /// A durable graph: P is its durable position, read from the graph once
     /// the writes ended, never from a log opened before: an import or a
-    /// replace among those writes installs another log.
+    /// replace among those writes installs another log. The handle keeps the
+    /// graph, resident when the cutover starts, in memory until it ends.
     Log(knotrel_runtime::GraphHandle<crate::service::GraphState>),
     /// A `source_managed` graph: P is the identifier of a snapshot taken
     /// then, which carries its generation, state version, source position

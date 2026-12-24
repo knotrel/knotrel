@@ -62,7 +62,7 @@ use knotrel_cluster::{
     ClusterNodeId, ControlPlane, ControlPlaneError, Epoch, GraphId, MigrationRecord,
     MigrationState, SourceStatus, TransferRequest, Versioned,
 };
-use knotrel_runtime::GraphHandle;
+use knotrel_runtime::{GraphHandle, Lane, ResidencyState};
 use knotrel_storage::wal::CommitPosition;
 use serde::Deserialize;
 
@@ -360,14 +360,42 @@ async fn owned(
     Ok((handle, kind))
 }
 
+/// Loads the graph of `handle` if it was evicted. It then stays in memory
+/// for as long as `handle` lives: an eviction never unloads a graph that has
+/// a handle. The handle alone is not enough for a graph that was unloaded,
+/// or was being unloaded, when it was taken.
+async fn loaded(service: &Service, handle: &GraphHandle<GraphState>) -> Result<(), Refusal> {
+    if handle.residency_state() == ResidencyState::Resident {
+        return Ok(());
+    }
+    let refused = |reason: String| {
+        Refusal::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "transfer_unavailable",
+            format!("the graph cannot be loaded now: {reason}; retry"),
+        )
+    };
+    let admitted = handle.admit(Lane::Shared);
+    let job = admitted.map_err(|error| refused(error.to_string()))?;
+    let job = job.start().await;
+    let service = service.clone();
+    tokio::task::spawn_blocking(move || service.make_resident(&job))
+        .await
+        .map_err(|error| refused(error.to_string()))?
+        // The service or its loader logged the cause.
+        .map_err(|_| refused("no memory for it, or its files cannot be read".into()))
+}
+
 /// The durable graph of a verified `request` that this node serves, with
-/// its log and checkpoint stores.
+/// its log and checkpoint stores. It stays in memory while the returned
+/// handle lives ([`loaded`]).
 async fn served(
     internal: &Internal,
     cluster: &crate::cluster::ClusterNode,
     request: &TransferRequest,
 ) -> Result<(GraphHandle<GraphState>, DurableStores), Refusal> {
     let (handle, _) = owned(internal, cluster, request).await?;
+    loaded(&internal.service, &handle).await?;
     // A graph that cannot be read (it failed or is being removed) is not
     // served either.
     let stores = handle
@@ -433,6 +461,7 @@ async fn open(
         Arc::clone(&internal.exports),
         export,
         request,
+        handle,
     ));
     let body = serde_json::json!({"checkpoint_position": position.get().to_string()});
     Ok(axum::Json(body).into_response())
@@ -442,6 +471,10 @@ async fn open(
 /// a move aborted while copying (by the destination, by the source, after a
 /// restart of either, or because the destination left the cluster) does
 /// not keep holding the log. Ends once the export is closed or replaced.
+///
+/// Until then the task holds the graph's handle, so the graph is not
+/// evicted: the export keeps the log open, and an evicted graph could not
+/// open it to load again.
 ///
 /// The task watches the migration records in the control plane and checks
 /// the request again ([`ControlPlane::verify_transfer`]) on every change to
@@ -462,6 +495,7 @@ async fn expire(
     exports: Arc<Exports>,
     export: ExportHandle,
     request: TransferRequest,
+    _resident: GraphHandle<GraphState>,
 ) {
     let mut changes = None;
     let mut rewatch = true;
