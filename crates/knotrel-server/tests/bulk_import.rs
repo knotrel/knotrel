@@ -358,6 +358,35 @@ async fn an_import_over_a_memory_budget_changes_nothing() {
     assert_imported(&app, &graph).await;
 }
 
+/// Whatever the step at which the budget runs out (the lists, their sorted
+/// copy or the finished graph), nothing changed.
+#[tokio::test]
+async fn memory_can_run_out_at_every_step_without_a_trace() {
+    let body: String = (0..2_000).map(|n| format!("[\"{n}\"]\n")).collect();
+    let (mut refused, mut imported) = (0, 0);
+    for budget in (150_000..=600_000).step_by(15_000) {
+        let dir = TempDir::new("memory-steps");
+        let app = router_with_config(dir.config().with_memory_budget(budget).unwrap());
+        let id = create(&app, json!({"mode": "durable", "residency": "bounded"})).await;
+        let graph = format!("/v1/graphs/{id}");
+        let reply = import(&app, &format!("{graph}/import"), &body).await;
+        assert!(!dir.graphs(&format!("{id}.replace")).exists());
+        if reply.status == StatusCode::CREATED {
+            imported += 1;
+            assert_eq!(size(&app, &graph).await, (2_000, 0, "2000".into()));
+            continue;
+        }
+        refused += 1;
+        let code = reply.body["code"].as_str().unwrap();
+        assert!(
+            ["memory_busy", "memory_budget_exceeded", "graph_too_large"].contains(&code),
+            "{code}"
+        );
+        assert_eq!(size(&app, &graph).await, (0, 0, "0".into()));
+    }
+    assert!(refused > 0 && imported > 0, "{refused} {imported}");
+}
+
 #[tokio::test]
 async fn an_import_needs_the_mutate_role_in_the_graphs_tenant() {
     let dir = TempDir::new("auth");

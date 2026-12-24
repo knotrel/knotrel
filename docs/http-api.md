@@ -1688,7 +1688,9 @@ curl -X POST -H 'Content-Type: application/x-ndjson' -T graph.ndjson \
   the answer is 408 `import_stalled` and nothing changed. A gateway in front of
   the server may have limits of its own.
 - **Memory.** Until it is published, the import is held in memory beside the
-  graph being built: expect a peak of about twice the graph's size. With
+  graph being built, so the peak is well above the size of the finished graph:
+  plan for more than three times with `compact-bfs`, whose graphs are the
+  smallest, and up to twice with the other engines. With
   `KNOTREL_MEMORY_BUDGET` this is reserved in the budgets as the body arrives,
   and an import that does not fit is refused. Without a budget nothing bounds it
   but the graph limits.

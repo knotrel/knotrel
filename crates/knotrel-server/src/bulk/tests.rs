@@ -408,3 +408,99 @@ fn checkpoint_files(node: &Node, id: &str) -> Vec<std::ffi::OsString> {
     names.sort();
     names
 }
+
+/// One piece of a body: data, trailers or a broken connection.
+enum Piece {
+    Data(&'static str),
+    Trailers,
+    Broken,
+}
+
+/// A body of `pieces`, which then ends, or stalls if `ends` is false.
+struct Pieces {
+    pieces: std::collections::VecDeque<Piece>,
+    ends: bool,
+}
+
+impl HttpBody for Pieces {
+    type Data = axum::body::Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+        match self.pieces.pop_front() {
+            Some(Piece::Data(text)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(
+                axum::body::Bytes::from_static(text.as_bytes()),
+            )))),
+            Some(Piece::Trailers) => {
+                Poll::Ready(Some(Ok(hyper::body::Frame::trailers(HeaderMap::new()))))
+            }
+            Some(Piece::Broken) => Poll::Ready(Some(Err(std::io::Error::other("reset")))),
+            None if self.ends => Poll::Ready(None),
+            None => Poll::Pending,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_body_is_read_piece_by_piece_until_it_ends_breaks_or_stalls() {
+    use Piece::{Broken, Data, Trailers};
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let backups = Arc::new(Backups::new(&n0.config));
+    let mut import = accept(&n0, &backups, &id).await.unwrap();
+    let mut receive = async |pieces: Vec<Piece>, ends, limit| {
+        let pieces = pieces.into();
+        import
+            .receive(Body::new(Pieces { pieces, ends }), limit)
+            .await
+    };
+    let long = Duration::from_secs(60);
+
+    // Lines cut anywhere, and trailers after the last one.
+    let pieces = vec![
+        Data("[\"1"),
+        Data("\"]\n[\"2\"]\n["),
+        Data("\"1\",\"2\"]"),
+        Trailers,
+    ];
+    let lists = receive(pieces, true, long).await.unwrap();
+    assert_eq!((lists.nodes.len(), lists.edges.len()), (2, 1));
+
+    let broken = receive(vec![Data("[\"1\"]\n"), Broken], true, long).await;
+    let (status, body) = answer(broken.err().unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "invalid_request");
+
+    let stalled = receive(vec![Data("[\"1\"]\n")], false, Duration::from_millis(20)).await;
+    let stalled = stalled.err().unwrap();
+    assert_eq!(stalled.headers()["connection"], "close");
+    let (status, body) = answer(stalled).await;
+    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(body["code"], "import_stalled");
+}
+
+#[tokio::test]
+async fn a_graph_that_fails_during_the_upload_takes_no_import() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node(&plane, "n0").await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let backups = Arc::new(Backups::new(&n0.config));
+    let mut import = accept(&n0, &backups, &id).await.unwrap();
+    let lists = received(&mut import).await;
+    let before = checkpoint_files(&n0, &id);
+    target(&n0, &id).handle(&n0.service).fail();
+    let refused = tokio::task::spawn_blocking(move || import.publish(lists))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(answer(refused).await.1["code"], "graph_unavailable");
+    assert_eq!(checkpoint_files(&n0, &id), before);
+    // And none is accepted afterwards.
+    let refused = accept(&n0, &backups, &id).await.err().unwrap();
+    assert_eq!(answer(refused).await.1["code"], "graph_unavailable");
+}
