@@ -178,12 +178,17 @@ impl Env {
             // Moves copy over the internal listener.
             listening: true,
             server: Some(Box::new(|config| config.with_metrics_enabled(true))),
-            settings: Some(Box::new(self.settings(
-                EtcdAuthMode::Password,
-                password,
-                Some(key),
-                128,
-            ))),
+            settings: Some({
+                let configure = self.settings(EtcdAuthMode::Password, password, Some(key), 128);
+                Box::new(move |settings| {
+                    let settings = configure(settings);
+                    if role.idle {
+                        settings.without_background_for_test()
+                    } else {
+                        settings
+                    }
+                })
+            }),
             ..Build::default()
         };
         node_built(&MemoryControlPlane::new(), name, build).await
@@ -893,6 +898,24 @@ async fn crash(node: Node, runtime: tokio::runtime::Runtime, watcher: &Node) {
     }
 }
 
+/// Requests the move of `move_path` to n2 on its owner `n1` again, unless
+/// a request is still pending.
+async fn request_again(n1: &Node, move_path: &str) {
+    let requested = send(
+        n1,
+        "POST",
+        move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert!(
+        requested.status == StatusCode::ACCEPTED || requested.code() == "move_refused",
+        "{:?}",
+        requested.body
+    );
+}
+
 /// A conflict's name in the source's refusal.
 fn conflict(body: &serde_json::Value) -> &str {
     body["error"]["conflict"].as_str().unwrap_or_default()
@@ -1004,7 +1027,18 @@ async fn layout2_the_source_writes_each_step_for_its_requested_destination_only(
     assert_eq!(opened.value.source.as_str(), "n1");
     assert_eq!(opened.value.destination.as_str(), "n2");
     assert_eq!(opened.value.state, MigrationState::Copying);
+    // Repeated after a lost answer, the same begin answers the open
+    // record; another token never replaces it.
     let (status, body) = step(&n1, "begin", &request(1, &token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], opened.revision.get().to_string());
+    let (status, body) = step(
+        &n1,
+        "begin",
+        &request(1, &TransferToken::generate().unwrap()),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(migration(&n1, &id).await, Some(opened.clone()));
 
@@ -1045,8 +1079,43 @@ async fn layout2_the_source_writes_each_step_for_its_requested_destination_only(
     assert_eq!(conflict(&body), "migration_not_found", "{status} {body}");
     link(&n1, &id, 6).await;
 
+    // The destination is lost after the cutover: the source aborts as
+    // itself once its bound passes, clears the record and resumes writes.
+    // A late commit of that move is refused, and so is one presented
+    // against a newer move between the same nodes at the same epoch: the
+    // steps are bound to the token.
+    let lost = TransferToken::generate().unwrap();
+    let (status, body) = step(&n1, "begin", &request(1, &lost), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = step(&n1, "cutover", &request(1, &lost), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let late = migration(&n1, &id).await.unwrap();
+    assert!(
+        matches!(late.value.state, MigrationState::Cutover { .. }),
+        "{late:?}"
+    );
+    cleared(&n1, &id, Duration::from_secs(30)).await;
+    assert_eq!(owner(&n1, &id).await, ("n1".to_owned(), 1));
+    link(&n1, &id, 7).await;
+    let (status, body) = step(&n1, "commit", &request(1, &lost), Some(late.revision)).await;
+    assert_eq!(conflict(&body), "migration_not_found", "{status} {body}");
+    let newer = TransferToken::generate().unwrap();
+    let (status, body) = step(&n1, "begin", &request(1, &newer), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let open = migration(&n1, &id).await.unwrap();
+    for name in ["commit", "abort"] {
+        let (status, body) = step(&n1, name, &request(1, &lost), Some(open.revision)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+    }
+    assert_eq!(migration(&n1, &id).await, Some(open.clone()));
+    let (status, body) = step(&n1, "abort", &request(1, &newer), Some(open.revision)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cleared(&n1, &id, Duration::from_secs(5)).await;
+
     // The source restarts before the commit: it aborts and clears the
-    // record, and serves the graph again, claimed at a new epoch.
+    // record, and serves the graph again, claimed at a new epoch. The move
+    // is requested again unless its request is still pending.
+    request_again(&n1, &move_path).await;
     let token = TransferToken::generate().unwrap();
     let (status, body) = step(&n1, "begin", &request(1, &token), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1067,12 +1136,13 @@ async fn layout2_the_source_writes_each_step_for_its_requested_destination_only(
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    serves_with(&n1, &id, &[0, 2, 4, 6], 8).await;
+    serves_with(&n1, &id, &[0, 2, 4, 6, 7], 9).await;
     assert_eq!(owner(&n1, &id).await, ("n1".to_owned(), 2));
     let e = 2;
 
     // Cut over and committed by the source; the steps repeated after lost
     // answers answer the commit.
+    request_again(&n1, &move_path).await;
     let token = TransferToken::generate().unwrap();
     let (status, body) = step(&n1, "begin", &request(e, &token), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -1180,4 +1250,100 @@ async fn layout2_moves_with_mutual_tls_complete_and_mixed_ones_are_refused() {
     assert!(reason.contains("TLS"), "{reason}");
     assert_eq!(migration(&n3, &id).await, None);
     assert_eq!(owner(&n3, &id).await, ("n2".to_owned(), 2));
+}
+
+/// The source of a move is lost for good before the cutover: its record
+/// stays open under its prefix, and the destination cannot have it aborted.
+/// The operator's adoption of the graph still succeeds, and the
+/// destination then drops its move (intent, copy and reserved place)
+/// instead of waiting for ever.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_source_lost_before_the_cutover_leaves_the_graph_adoptable() {
+    use knotrel_cluster::{Epoch, MigrationState, TransferRequest, TransferToken};
+
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-lost-n1"));
+    let n2_dir = Arc::new(TempDir::new("l2-lost-n2"));
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
+    let idle = Role {
+        idle: true,
+        ..Role::default()
+    };
+    let n2 = env
+        .node_with("n2", p2, k2, Some(Arc::clone(&n2_dir)), idle)
+        .await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    link(&n1, &id, 0).await;
+    let graph = GraphId::new(id.clone()).unwrap();
+    let moved = send(
+        &n1,
+        "POST",
+        &format!("/v1/cluster/graphs/{id}/move"),
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::ACCEPTED, "{:?}", moved.body);
+    // n2 opened the move through n1 and recorded its token, then n1 is lost.
+    let token = TransferToken::generate().unwrap();
+    let request = TransferRequest {
+        graph: graph.clone(),
+        epoch: Epoch::new(1),
+        destination: ClusterNodeId::new("n2").unwrap(),
+        token: token.expose_hex(),
+    };
+    let (status, body) = step(&n1, "begin", &request, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let intent = crate::migration::transfer::intent_file(&n2_dir.0, &id);
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    std::fs::write(&intent, token.expose_hex()).unwrap();
+    crash(n1, n1_runtime, &n2).await;
+    let open = migration(&n2, &id).await.expect("the record stays open");
+    assert_eq!(open.value.state, MigrationState::Copying);
+
+    // Meanwhile the destination cannot settle the move, and keeps it.
+    let graphs = crate::graphs::Graphs::new(&n2.config);
+    let local = crate::graphs::graph_id(&id).unwrap();
+    let done = crate::migration::destination::recover(&n2.service, &graphs, local.clone()).await;
+    assert!(!done, "settled without the source");
+    assert!(intent.exists());
+
+    // The operator assigns the adoption to a node started on n1's data.
+    let (p3, k3) = provision_with_commands(&env, "n3").await;
+    let n3 = env.node_on("n3", p3, k3, Some(n1_dir)).await;
+    cluster_command(&env, &["assign-adoption", &id, "n3", "--yes"])
+        .await
+        .expect("assigns the adoption");
+    let path = format!("/v1/cluster/graphs/{id}/adopt");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let adopted = send(&n3, "POST", &path, None, None).await;
+        if adopted.status == StatusCode::OK {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the adoption is refused: {:?}",
+            adopted.body
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(owner(&n3, &id).await.0, "n3");
+    assert_eq!(
+        migration(&n3, &id).await,
+        None,
+        "the lost move is not shown"
+    );
+
+    // The destination's next round drops its move.
+    let done = crate::migration::destination::recover(&n2.service, &graphs, local).await;
+    assert!(done, "the destination keeps a move whose graph was adopted");
+    assert!(!intent.exists());
+    assert!(!crate::migration::transfer::copy_dir(&n2_dir.0, &id).exists());
 }

@@ -327,6 +327,10 @@ paths:
         later requests present. Only for a pending move request the source recorded, as the
         graph's owner, that names this destination: a node cannot make itself a move's
         destination. The source must own the graph at that epoch. The token is never logged.
+        Repeated with the same token after a lost answer, it answers the record that token
+        opened; another token never replaces an open record. With
+        `KNOTREL_CLUSTER_INTERNAL_TLS=off` the caller's identity is only claimed: see the
+        threat model (T8.22).
       parameters:
         - $ref: '#/components/parameters/GraphId'
         - $ref: '#/components/parameters/Epoch'

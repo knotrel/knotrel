@@ -731,7 +731,8 @@ async fn open_step(
 /// with the presented token, at the presented epoch. Only for a pending
 /// move request this node recorded, as the graph's owner, that names this
 /// destination: a node cannot make itself a move's destination. Answers
-/// the record's revision.
+/// the record's revision; repeated with the same token after a lost
+/// answer, it answers the open record that token opened.
 async fn begin_step(
     State(internal): State<Internal>,
     peer: Option<Extension<PeerChain>>,
@@ -743,6 +744,13 @@ async fn begin_step(
     let token = TransferToken::from_hex(&request.token)
         .map_err(|_| invalid(&format!("missing or invalid {TOKEN_HEADER}")))?;
     let plane = cluster.plane();
+    // A begin repeated after a lost answer: the record this token opened.
+    // Another token never matches an open record, which stays.
+    if let Ok(record) = plane.verify_transfer(request.clone()).await
+        && record.value.source == *me
+    {
+        return Ok(written(&record));
+    }
     let requested = plane.move_request(request.graph.clone()).await?;
     let requested = requested.is_some_and(|requested| {
         requested.value.state == MoveRequestState::Pending
