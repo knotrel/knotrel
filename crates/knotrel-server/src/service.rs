@@ -700,7 +700,7 @@ pub(crate) enum ClusterRefusal {
 }
 
 /// The cluster answer of a fencing refusal: nothing ran.
-fn fenced_refusal(_refusal: knotrel_runtime::Refusal) -> ClusterRefusal {
+pub(crate) fn fenced_refusal(_refusal: knotrel_runtime::Refusal) -> ClusterRefusal {
     // `NotOwned` cannot be told apart from the other refusals without the
     // catalog; the next request is routed from it (421 or 503).
     ClusterRefusal::OwnerUnavailable
@@ -1110,6 +1110,13 @@ impl GraphState {
         idle
     }
 
+    /// Begins a checkpoint of a durable graph, in progress until the ticket
+    /// drops.
+    #[cfg(test)]
+    pub(crate) fn begin_checkpoint_for_test(&self) -> Option<knotrel_runtime::CheckpointTicket> {
+        self.durable.as_ref()?.begin_checkpoint()
+    }
+
     /// The log and checkpoint stores of a durable graph, for a backup taken
     /// off-lock (ADR 0021): the backup reads them without the graph lock.
     /// `None` for any other graph.
@@ -1137,11 +1144,17 @@ impl GraphState {
     /// changed the graph its record, carrying the stamp, is staged. A batch
     /// that changes nothing writes no record and stores no key. A staging
     /// error fails the log, so the group's commit fails too.
+    ///
+    /// `outcomes` is an empty buffer for the answer, allocated by the
+    /// request's own thread: one writer runs the batches of a whole group,
+    /// and the allocator keeps the free pages of the largest group each
+    /// thread ran.
     fn apply_durable(
         &mut self,
         operations: Vec<Operation>,
         encoded: Vec<u8>,
         stamp: Option<knotrel_storage::wal::IdempotencyStamp>,
+        mut outcomes: Vec<Outcome>,
         telemetry: Option<&ServiceTelemetry>,
         instance_id: &str,
     ) -> DurableAnswer {
@@ -1169,18 +1182,15 @@ impl GraphState {
             }
         }
         let before = log.position();
-        let outcomes: Vec<Outcome> = operations
-            .into_iter()
-            .map(|operation| match telemetry {
-                None => self.apply(operation),
-                Some(telemetry) => {
-                    let op = GraphOp::of(&operation);
-                    let outcome = self.apply(operation);
-                    telemetry.count_operation(op, &outcome);
-                    outcome
-                }
-            })
-            .collect();
+        outcomes.extend(operations.into_iter().map(|operation| match telemetry {
+            None => self.apply(operation),
+            Some(telemetry) => {
+                let op = GraphOp::of(&operation);
+                let outcome = self.apply(operation);
+                telemetry.count_operation(op, &outcome);
+                outcome
+            }
+        }));
         let changes = crate::durable::changes(&outcomes);
         let log = self.durable.as_mut().expect("a durable graph has a log");
         if changes > 0 {
@@ -1506,7 +1516,11 @@ impl GraphState {
         }
     }
 
-    fn response_metadata(&self, mode: ServerMode, instance_id: &str) -> ResponseMetadata {
+    pub(crate) fn response_metadata(
+        &self,
+        mode: ServerMode,
+        instance_id: &str,
+    ) -> ResponseMetadata {
         let state_version = self.version_string();
         let (generation, source_position, sync_status) = match mode {
             ServerMode::Standalone => (0, None, None),
@@ -2401,7 +2415,7 @@ impl ScopedGraph {
 
 impl Target {
     /// The handle of the targeted graph.
-    fn handle<'a>(&'a self, service: &'a ServiceInner) -> &'a GraphHandle<GraphState> {
+    pub(crate) fn handle<'a>(&'a self, service: &'a ServiceInner) -> &'a GraphHandle<GraphState> {
         match self {
             Self::Default => &service.graph,
             Self::Graph(scoped) => &scoped.handle,
@@ -2483,7 +2497,15 @@ impl ImportPermit {
         }
     }
 
-    fn observe(&mut self, step: fn(&mut ImportObservation)) {
+    /// Admits a job of `handle`'s graph on this permit, instead of a lane.
+    pub(crate) fn admit(
+        &self,
+        handle: &GraphHandle<GraphState>,
+    ) -> Result<Admitted<GraphState>, AdmitError> {
+        handle.admit_import(&self.permit)
+    }
+
+    pub(crate) fn observe(&mut self, step: fn(&mut ImportObservation)) {
         if let Some(observation) = &mut self.observation {
             step(observation);
         }
@@ -3030,6 +3052,30 @@ impl Service {
         })
     }
 
+    /// Counts a job outside the service's job paths until the guard drops:
+    /// a graceful shutdown waits for it.
+    pub(crate) fn track_job(&self) -> crate::lifecycle::JobGuard {
+        self.lifecycle.track_job()
+    }
+
+    /// Publishes the size of the default graph while the caller holds its
+    /// lock; nothing for a created graph.
+    pub(crate) fn publish_size(&self, target: &Target, state: &GraphState) {
+        publish_graph_counts(
+            self.telemetry.as_deref().filter(|_| target.is_default()),
+            state,
+        );
+    }
+
+    /// Wakes the background eviction if the budgets call for it.
+    pub(crate) fn wake_evictor(&self) {
+        if let Some(evictor) = self.evictor.get()
+            && self.runtime.eviction_needed()
+        {
+            evictor.wake();
+        }
+    }
+
     /// Returns the maximum allowed size in bytes for a graph import payload.
     pub(crate) fn max_import_body_bytes(&self) -> usize {
         self.max_import_body_bytes
@@ -3538,11 +3584,7 @@ impl Service {
         let pending = PendingOutcome::arm(self.telemetry_for(JobEffect::MayChangeState));
         let joined = handle.await;
         pending.disarm();
-        if let Some(evictor) = self.evictor.get()
-            && self.runtime.eviction_needed()
-        {
-            evictor.wake();
-        }
+        self.wake_evictor();
         joined.map_err(|error| {
             tracing::error!(panicked = error.is_panic(), "import worker thread failed");
             target.handle(self).fail();
@@ -3778,13 +3820,21 @@ impl Service {
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let worker = service.clone();
             let gauges = worker_target.is_default();
+            // Allocated here, not by the writer that runs the group.
+            let outcomes = Vec::with_capacity(operation_count);
             let answer = job.write_group_fenced(
                 &timer,
                 move |state| state.durable_growth(&ops, stamp_bytes, operation_count),
                 move |state| {
                     let telemetry = worker.telemetry.as_deref().filter(|_| gauges);
-                    let answer =
-                        state.apply_durable(operations, encoded, stamp, telemetry, &instance_id);
+                    let answer = state.apply_durable(
+                        operations,
+                        encoded,
+                        stamp,
+                        outcomes,
+                        telemetry,
+                        &instance_id,
+                    );
                     publish_graph_counts(telemetry, state);
                     answer
                 },

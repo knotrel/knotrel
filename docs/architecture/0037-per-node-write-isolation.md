@@ -1,16 +1,22 @@
 # ADR 0037: per-node write isolation in the control plane
 
-Status: Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414),
+Status: Accepted on 2026-12-24. Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414),
 as the protocol direction for [#409](https://github.com/knotrel/knotrel/issues/409)
 (also [#402](https://github.com/knotrel/knotrel/issues/402) and
 [#333](https://github.com/knotrel/knotrel/issues/333) part 2). On 2026-12-17
 the maintainer approved the direction and made #409 a priority for 1.8.0. The
 maintainer chose option A for Q10 (an offline data upgrade) and Q11 (an
 operator record for adoption and manual promotion), and set the requirements
-of decision 9 for the upgrade. The impact on 1.8.0 is analyzed on #414. The
-final decision comes with #409, after the protocol is checked on the
-deterministic in-memory control plane and before any etcd change. Nothing is
-implemented.
+of decision 9 for the upgrade. The impact on 1.8.0 is analyzed on #414.
+
+The protocol was checked on the deterministic in-memory control plane
+([#436](https://github.com/knotrel/knotrel/pull/436)), then implemented for 1.8.0 as
+control-plane layout 2: the etcd backend
+([#440](https://github.com/knotrel/knotrel/pull/440)), the server
+([#442](https://github.com/knotrel/knotrel/pull/442)) and the upgrade tool with the
+operator commands ([#441](https://github.com/knotrel/knotrel/pull/441)). The maintainer
+gave final approval on 2026-12-24. The qualification on a real etcd is still
+required before the release (#409).
 
 Decision 4 (who readers believe) is superseded by
 [ADR 0045](0045-signed-handover-receipts.md) (signed handover receipts),

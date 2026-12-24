@@ -394,7 +394,8 @@ impl LogicalImage {
         if nodes.windows(2).any(|pair| pair[0].id == pair[1].id) {
             return Err(StoreError::InvalidImage("duplicate node ID".into()));
         }
-        let mut canonical = Vec::new();
+        let edges = edges.into_iter();
+        let mut canonical = Vec::with_capacity(edges.size_hint().0);
         for edge in edges {
             let Some(edge) = EdgeRecord::new(edge.low, edge.high, edge.enabled) else {
                 return Err(StoreError::InvalidImage("self-loop edge".into()));
