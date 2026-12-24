@@ -1260,6 +1260,22 @@ async fn layout2_moves_with_mutual_tls_complete_and_mixed_ones_are_refused() {
 #[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn layout2_a_source_lost_before_the_cutover_leaves_the_graph_adoptable() {
+    source_lost(false).await;
+}
+
+/// A source lost for good during the cutover: once the operator's
+/// exclusion of it is complete, the adoption ignores its open cutover
+/// (ADR 0051), and the destination drops its move.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_source_lost_during_the_cutover_leaves_the_graph_adoptable() {
+    source_lost(true).await;
+}
+
+/// n2 opens a move of n1's graph through n1 (and its cutover when
+/// `in_cutover`), then n1 is lost for good; n3, started on n1's data,
+/// adopts the graph.
+async fn source_lost(in_cutover: bool) {
     use knotrel_cluster::{Epoch, MigrationState, TransferRequest, TransferToken};
 
     let Some(env) = Env::read() else {
@@ -1300,12 +1316,27 @@ async fn layout2_a_source_lost_before_the_cutover_leaves_the_graph_adoptable() {
     };
     let (status, body) = step(&n1, "begin", &request, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    if in_cutover {
+        // On n1's runtime, so the cutover's task ends with n1.
+        let (router, headers) = (n1.internal.clone(), presented_headers(&request).to_vec());
+        let path = format!("/internal/v1/transfers/{id}/cutover");
+        let (status, body) = n1_runtime
+            .spawn(async move { internal(&router, "POST", &path, &headers).await })
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
     let intent = crate::migration::transfer::intent_file(&n2_dir.0, &id);
     std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
     std::fs::write(&intent, token.expose_hex()).unwrap();
     crash(n1, n1_runtime, &n2).await;
     let open = migration(&n2, &id).await.expect("the record stays open");
-    assert_eq!(open.value.state, MigrationState::Copying);
+    assert_eq!(
+        matches!(open.value.state, MigrationState::Cutover { .. }),
+        in_cutover,
+        "{:?}",
+        open.value.state
+    );
 
     // Meanwhile the destination cannot settle the move, and keeps it.
     let graphs = crate::graphs::Graphs::new(&n2.config);
