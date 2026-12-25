@@ -657,3 +657,60 @@ fn cluster_forest_serves_with_lifecycle() {
     assert_eq!(status, 200);
     assert!(response.contains(r#""connected":false"#), "{response}");
 }
+
+/// A keyed batch of three links from `from` on the durable default graph:
+/// the status, `X-Knotrel-State-Version` and `ETag` of the answer.
+fn keyed_batch(server: &Server, key: &str, from: u64) -> (u16, String, String) {
+    let operations: Vec<String> = (from..from + 3)
+        .map(|n| format!(r#"{{"op":"link","source":"{n}","target":"{}"}}"#, n + 1))
+        .collect();
+    let body = format!(r#"{{"operations":[{}]}}"#, operations.join(","));
+    let mut stream = TcpStream::connect(server.address).unwrap();
+    write!(
+        stream,
+        "POST /v1/batch HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Idempotency-Key: {key}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    stream.set_read_timeout(Some(STEP)).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let status = answer.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let header = |name: &str| {
+        answer
+            .lines()
+            .find_map(|line| {
+                let (field, value) = line.split_once(':')?;
+                field
+                    .eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_owned())
+            })
+            .unwrap_or_default()
+    };
+    (status, header("x-knotrel-state-version"), header("etag"))
+}
+
+#[test]
+fn a_replay_after_sigkill_answers_the_version_its_batch_committed_at() {
+    let data = std::env::temp_dir().join(format!("knotrel-process-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let env = [
+        ("KNOTREL_MODE", "durable"),
+        ("KNOTREL_DATA_DIR", data.to_str().unwrap()),
+    ];
+    let server = Server::start(&env);
+    let original = keyed_batch(&server, "lost", 1);
+    assert_eq!((original.0, original.1.as_str()), (200, "3"));
+    assert_eq!(keyed_batch(&server, "next", 10).1, "6");
+    server.signal("KILL");
+    drop(server);
+    let server = Server::start(&env);
+    assert_eq!(keyed_batch(&server, "after", 20).1, "9");
+    // The same answer as the first time, not the graph's version now (9).
+    for _ in 0..2 {
+        assert_eq!(keyed_batch(&server, "lost", 1), original);
+    }
+    drop(server);
+    let _ = std::fs::remove_dir_all(&data);
+}
