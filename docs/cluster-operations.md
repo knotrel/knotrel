@@ -7,8 +7,9 @@ may change in a later release.
 etcd cluster that holds the
 [control plane](cluster-deployment.md#control-plane-layout-2), then exits.
 These commands set up a new cluster on control-plane layout 2, upgrade an
-existing cluster from layout 1, provision and exclude nodes, generate
-signing keys, and assign the adoption of a lost node's graphs. Server nodes
+existing cluster from layout 1, provision and exclude nodes, generate,
+list, retire and revoke signing keys, and assign the adoption of a lost
+node's graphs. Server nodes
 never run these commands.
 
 Running `knotrel-server` without `cluster` starts the server, as before.
@@ -18,7 +19,9 @@ setting, binds no port, starts no background task and writes no log.
 - [Before you start](#before-you-start)
 - [How every command behaves](#how-every-command-behaves)
 - [Commands](#commands)
-- [Procedures](#procedures)
+- [Procedures](#procedures), including
+  [key rotation](#rotating-a-nodes-signing-key) and
+  [an exposed key](#when-a-signing-key-is-exposed)
 - [Recovery](#recovery)
 - [Reference](#reference)
 
@@ -76,8 +79,8 @@ nothing else. `next:` says what to do next. Errors go to standard error as
 `knotrel-server cluster: <reason>`.
 
 **Changes need `--yes`.** A command that revokes access, or rewrites or
-deletes keys, runs only with `--yes`: `exclude`, `assign-adoption` and every
-`upgrade-layout` step except `status`. Without `--yes` it does nothing and
+deletes keys, runs only with `--yes`: `exclude`, `assign-adoption`,
+`retire-key`, `revoke-key` and every `upgrade-layout` step except `status`. Without `--yes` it does nothing and
 exits with status 2.
 
 **Dry runs.** These commands, `init` and `provision` accept `--dry-run`
@@ -177,7 +180,10 @@ it ([node limit](cluster-deployment.md#node-limit)).
 A node provisioned without `--public-key` cannot start on layout 2: it
 refuses to start and names the key id the operator has to register. Running
 `provision` again for a provisioned node gives it its write role
-back and registers a `--public-key` it does not have yet. It never changes
+back and registers a `--public-key` it does not have yet: this is how a
+node gets a second key when you [rotate its key](#rotating-a-nodes-signing-key).
+It refuses a `--public-key` registered before as retired or revoked: a key
+never becomes active again, so generate a new one. It never changes
 an existing etcd user's password: change that with `etcdctl user passwd`.
 
 ### `exclude <node> (--yes | --dry-run)`
@@ -245,6 +251,195 @@ next: node n3 adopts the graph (POST /v1/cluster/graphs/g_85699ce2-4026-48e4-9f7
 
 It refuses when `<node>` already owns the graph, when either node is not
 provisioned, and when the graph has no single current record.
+
+### `list-keys <node>`
+
+Lists the signing keys registered for a node, by state. It writes nothing.
+Use it to find a key id for `retire-key` or `revoke-key`.
+
+```bash
+knotrel-server cluster list-keys n1
+```
+
+```text
+node: n1
+provisioned: true
+active: 13c7606e04999202d47e0378379f79d9
+retired: 0802425bd6f43a5e0b6d8ef9ff63f1e1
+revoked: none
+```
+
+- **active**: the node signs its handovers with it, and receipts signed with
+  it verify.
+- **retired**: receipts it signed still verify, but a destination refuses
+  any new handover signed with it.
+- **revoked**: receipts it signed no longer verify.
+
+It refuses a node that is not provisioned and has no key.
+
+### `retire-key <node> <kid> (--yes | --dry-run)`
+
+The last step of a [key rotation](#rotating-a-nodes-signing-key): marks a
+key retired once the node runs on its new key.
+
+```bash
+knotrel-server cluster retire-key n1 0802425bd6f43a5e0b6d8ef9ff63f1e1 --dry-run
+```
+
+```text
+dry_run: true
+node: n1
+kid: 0802425bd6f43a5e0b6d8ef9ff63f1e1
+state: active
+other_active_keys: 13c7606e04999202d47e0378379f79d9
+untaken_handovers: none
+would: mark key 0802425bd6f43a5e0b6d8ef9ff63f1e1 retired: it keeps verifying the handovers it signed and signs no new one
+next: nothing was written; run the same command with --yes instead of --dry-run to apply it
+```
+
+```bash
+knotrel-server cluster retire-key n1 0802425bd6f43a5e0b6d8ef9ff63f1e1 --yes
+```
+
+```text
+node: n1
+kid: 0802425bd6f43a5e0b6d8ef9ff63f1e1
+state: active
+other_active_keys: 13c7606e04999202d47e0378379f79d9
+untaken_handovers: none
+retired: true
+attempts: 1
+next: node n1 signs with its other active key; keep the retired key's file until you no longer need to restart n1 on it, then delete it
+```
+
+Run again, it prints `already_retired: true` and changes nothing. It
+refuses:
+
+- an unknown node or key id;
+- a revoked key;
+- the only active key of a running node: register and start a new key
+  first. The last key of an excluded node, or of a node no longer
+  provisioned, can be retired, since that node can never start on a new
+  key;
+- a key that signed a handover its destination has not taken yet. The
+  destination could never take it from a retired key, and in 1.8.0 no node
+  signs such a handover again with its new key. Wait until the
+  destination takes the graph, then run the command again. If the
+  destination is lost, move the graph as for
+  [a lost node](#a-lost-node-exclusion-then-adoption) with
+  `assign-adoption`; once the graph has a new holder, the retirement goes
+  through. The check and the write happen in one etcd transaction: a
+  handover signed with the key between them makes the command check
+  again.
+
+### `revoke-key <node> <kid> [--confirm <graph>=<holder>]... (--yes | --dry-run)`
+
+For a key that may be exposed: after it, nothing signed with the key
+verifies. Follow the [exposed key](#when-a-signing-key-is-exposed)
+procedure.
+
+A graph handed over by the node is held by its new owner on the strength of
+a receipt the node signed. Revoking the key would leave that owner without
+proof, so for each such graph the command needs you to choose:
+
+- **Confirm the holder** with `--confirm <graph>=<holder>` once you have
+  checked that this node really holds the graph (see the procedure). The
+  command writes an anchor first, a record only the operator can write, and
+  the holder keeps the graph.
+- **Stop the holder** with `cluster exclude <holder>` if you cannot vouch
+  for it. After the revocation its graph has no owner until you move it
+  with `assign-adoption`. A holder counts as stopped once its write role
+  and leases are gone; `revoke-key --yes` then waits 10.1 seconds
+  (`wait_ms`), the longest a stopped node can still believe it holds a
+  graph, and checks again that it is still stopped before it writes.
+
+The dry run lists every graph to decide:
+
+```bash
+knotrel-server cluster revoke-key n1 0802425bd6f43a5e0b6d8ef9ff63f1e1 --dry-run
+```
+
+```text
+dry_run: true
+node: n1
+kid: 0802425bd6f43a5e0b6d8ef9ff63f1e1
+state: retired
+other_active_keys: 13c7606e04999202d47e0378379f79d9
+held_under_key: g_985481bf-e02b-4be1-9d6b-59d0382f74d6=n3,g_e4fc17fb-0afd-400c-a19e-fcc4c098e701=n2
+confirmed: none
+stopped: none
+unconfirmed: g_985481bf-e02b-4be1-9d6b-59d0382f74d6=n3,g_e4fc17fb-0afd-400c-a19e-fcc4c098e701=n2
+contested: none
+to_anchor: none
+would: refuse: every unconfirmed holder must be confirmed or stopped first
+next: nothing was written; for each unconfirmed graph, check its holder yourself and add --confirm <graph>=<holder>, or stop the holder with `cluster exclude <holder>`; then run this command again
+```
+
+| Line | Meaning |
+| --- | --- |
+| `held_under_key` | every graph whose owner holds it under a receipt signed with the key, as `<graph>=<holder>` |
+| `confirmed` | the holders you confirmed with `--confirm` |
+| `stopped` | the holders excluded (their write role and leases revoked) |
+| `unconfirmed` | the holders neither confirmed nor excluded: `--yes` refuses while any remain |
+| `contested` | graphs with two claimed owners where one claim uses the key (someone used the exposed key to sign a handover to itself); `contested_action` says what to do |
+| `wait_ms` | present when a holder is stopped: how long `--yes` waits before writing |
+| `to_anchor` | the anchors the command will write |
+
+Here n2 was confirmed and n3 excluded:
+
+```bash
+knotrel-server cluster revoke-key n1 0802425bd6f43a5e0b6d8ef9ff63f1e1 \
+  --confirm g_e4fc17fb-0afd-400c-a19e-fcc4c098e701=n2 --yes
+```
+
+```text
+node: n1
+kid: 0802425bd6f43a5e0b6d8ef9ff63f1e1
+state: retired
+other_active_keys: 13c7606e04999202d47e0378379f79d9
+held_under_key: g_985481bf-e02b-4be1-9d6b-59d0382f74d6=n3,g_e4fc17fb-0afd-400c-a19e-fcc4c098e701=n2
+confirmed: g_e4fc17fb-0afd-400c-a19e-fcc4c098e701=n2
+stopped: g_985481bf-e02b-4be1-9d6b-59d0382f74d6=n3
+unconfirmed: none
+contested: none
+to_anchor: g_e4fc17fb-0afd-400c-a19e-fcc4c098e701=n2
+wait_ms: 10100
+anchored: g_e4fc17fb-0afd-400c-a19e-fcc4c098e701
+revoked: true
+attempts: 1
+next: receipts signed with key 0802425bd6f43a5e0b6d8ef9ff63f1e1 no longer verify; the confirmed holders keep their graphs. Move each stopped graph with `cluster assign-adoption <graph> <node>` (g_985481bf-e02b-4be1-9d6b-59d0382f74d6=n3). Delete the key's file wherever a copy exists
+```
+
+**Contested graphs.** A contested graph has no owner and nobody serves
+it. Confirm its genuine holder with `--confirm <graph>=<holder>`, and
+exclude the node whose record you do not recognize: it used the exposed
+key. The command judges every graph as it will stand once the key is
+revoked, so a forged record, which nobody confirms, no longer counts and
+the confirmed holder gets its anchor. `--yes` proceeds with contested
+graphs; one left unconfirmed shows its earlier record after the
+revocation and needs `assign-adoption`. The same holds when the forged
+record beats the genuine one: the forger is then listed as an unconfirmed
+holder; exclude it and confirm the genuine holder.
+
+Run again, it prints `already_revoked: true` and changes nothing. It
+refuses:
+
+- an unknown node or key id;
+- the only active key of a running node: register and start a new key
+  first. The last key of an excluded or unprovisioned node can be revoked.
+  To stop a node altogether, `exclude` it, which needs no revocation;
+- a `--confirm` naming a node that would not be the graph's holder under
+  the key once it is revoked: the graph changed since your check, so run
+  the dry run again;
+- any unconfirmed holder, and a stopped holder whose write role or lease
+  came back during the wait.
+
+The command checks the confirmations again on every read, and each anchor
+is written in a transaction that compares the graph's records it read, so
+a holder that changes between your check and the write refuses rather
+than being anchored. The revoked state is written only if no node's graph
+records changed since the command's last check, so a handover taken
+meanwhile is checked again.
 
 ### `upgrade-layout status`
 
@@ -386,6 +581,87 @@ on, then upgrades its layout.
 
    Run again, for example after a lost answer, it prints
    `already_finalized: true` and changes nothing.
+
+### Rotating a node's signing key
+
+A node's signing key does not expire. Rotate it on a schedule you choose,
+or when a key file may have been copied (then also follow
+[when a signing key is exposed](#when-a-signing-key-is-exposed)).
+
+1. Generate a new key on a new path, and register it for the node. The
+   node's etcd user and password do not change:
+
+   ```bash
+   knotrel-server cluster generate-key /secure/n1-signing-2.pk8
+   knotrel-server cluster provision n1 --password-file /secure/n1-etcd-password \
+     --public-key <public_key printed above>
+   knotrel-server cluster list-keys n1
+   ```
+
+   `list-keys` now shows both keys as active.
+2. Restart the node with `KNOTREL_CLUSTER_SIGNING_KEY_FILE` naming the new
+   file. A node reads its key file only at startup; until it restarts it
+   signs with the old key.
+3. Retire the old key:
+
+   ```bash
+   knotrel-server cluster retire-key n1 <old kid> --dry-run
+   knotrel-server cluster retire-key n1 <old kid> --yes
+   ```
+
+   If it refuses because of untaken handovers, wait until those moves
+   complete and run it again.
+
+Retire the old key only after step 2. The tool cannot tell which key a
+running node uses: a node still running on a retired key signs handovers
+that no destination accepts, and in 1.8.0 nothing signs them again, so
+those moves cannot complete. Restart the node on its new key; each such
+graph then needs `assign-adoption` as for a lost node.
+
+Graphs handed over under the old key stay with their owners: a retired key
+still verifies what it signed. Keep the old file until you are sure you
+will not start the node on it again, then delete it.
+
+### When a signing key is exposed
+
+If the node itself may be compromised, [exclude it](#a-lost-node-exclusion-then-adoption)
+instead: excluding a node needs no revocation of its key.
+
+If only the key file was exposed (a copy left on a backup, a leaked
+volume) and the node is sound:
+
+1. Give the node a new key and restart it, as in steps 1 and 2 of
+   [rotating a node's signing key](#rotating-a-nodes-signing-key). The old
+   key need not be retired first.
+2. List what depends on the old key:
+
+   ```bash
+   knotrel-server cluster revoke-key n1 <old kid> --dry-run
+   ```
+
+3. For each graph under `unconfirmed`, check its holder. Someone holding
+   the key can sign a handover the node never made, so confirm a holder
+   only when you know the graph moved to it: the move was one you or your
+   automation started, and `GET /v1/graphs/{graph_id}/stats` on that node
+   answers 200. Confirm it with `--confirm <graph>=<holder>`. If you cannot
+   vouch for a holder, run `cluster exclude <holder> --yes`. For each graph
+   under `contested`, confirm the genuine holder and exclude the other
+   node.
+4. Revoke, with every confirmation:
+
+   ```bash
+   knotrel-server cluster revoke-key n1 <old kid> --confirm <graph>=<holder> ... --dry-run
+   knotrel-server cluster revoke-key n1 <old kid> --confirm <graph>=<holder> ... --yes
+   ```
+
+5. For each graph under `stopped`, start a node on the excluded holder's
+   data and run `assign-adoption` as for
+   [a lost node](#a-lost-node-exclusion-then-adoption).
+6. Delete every copy of the old key file.
+
+No node keeps a log of the receipts it signed, so the tool cannot tell a
+genuine handover from one forged with the key: that is why each holder
+needs your confirmation.
 
 ## Recovery
 

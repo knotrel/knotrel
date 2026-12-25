@@ -274,16 +274,32 @@ impl LayoutPlane {
             )));
         }
         if admission.key != Some(SigningKeyState::Active) {
-            let state = match admission.key {
-                None => "not registered",
-                Some(SigningKeyState::Retired) => "retired",
-                Some(SigningKeyState::Revoked) => "revoked",
+            let node = &self.node;
+            let (state, fix) = match admission.key {
+                None => (
+                    "not registered",
+                    format!(
+                        "the operator registers its public key with `knotrel-server cluster \
+                         provision {node} --password-file <file> --public-key <hex>`"
+                    ),
+                ),
+                Some(SigningKeyState::Retired | SigningKeyState::Revoked) => (
+                    if admission.key == Some(SigningKeyState::Retired) {
+                        "retired"
+                    } else {
+                        "revoked"
+                    },
+                    format!(
+                        "a key never becomes active again: generate a new key (`knotrel-server \
+                         cluster generate-key <path>`), register it (`knotrel-server cluster \
+                         provision {node} --password-file <file> --public-key <hex>`) and start \
+                         the node with KNOTREL_CLUSTER_SIGNING_KEY_FILE naming the new file"
+                    ),
+                ),
                 Some(SigningKeyState::Active) => unreachable!("checked above"),
             };
             return Err(ControlPlaneError::Invalid(format!(
-                "this node's signing key {kid} (KNOTREL_CLUSTER_SIGNING_KEY_FILE) is {state}: \
-                 the operator registers it as active at admin/keys/{}/{kid}",
-                self.node
+                "this node's signing key {kid} (KNOTREL_CLUSTER_SIGNING_KEY_FILE) is {state}: {fix}"
             )));
         }
         self.state.limit.store(admission.limit, Ordering::Release);

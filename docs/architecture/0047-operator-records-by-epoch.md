@@ -17,7 +17,25 @@ decisions 2 and 6: the operator confirms or stops each holder before
 revoking, and every operator assignment takes an epoch above every stored
 record of the graph.
 
-Implemented for 1.8.0 with [ADR 0037](0037-per-node-write-isolation.md).
+Implemented for 1.8.0 with [ADR 0037](0037-per-node-write-isolation.md),
+except the signed log of decision 6 and the re-signing of decision 8 (see
+the note of 2026-12-25).
+
+Note of 2026-12-25 ([#409](https://github.com/knotrel/knotrel/issues/409)):
+in 1.8.0 no node keeps the signed log, and no node re-signs a handing
+record. Instead:
+- **Revocation** always takes decision 6's branch for receipts the key's
+  owner cannot confirm: `knotrel-server cluster revoke-key` lists every
+  graph a receipt under the key justifies, and refuses until the operator
+  confirms each holder (an anchor keeps it) or stops it by an exclusion
+  whose wait has passed (the graph then needs an adoption).
+- **Retirement** (decision 8) is refused while a handover signed with the
+  key is untaken, in one transaction with that check. Since nothing can
+  re-sign it, the operator waits until the destination takes the graph,
+  or moves the graph by an adoption if the destination is lost.
+
+See [cluster operations](../cluster-operations.md#rotating-a-nodes-signing-key).
+The decision text below is unchanged.
 
 It supersedes:
 - [ADR 0045](0045-signed-handover-receipts.md) decision 2.3 (operator

@@ -14,7 +14,17 @@ W1 must also:
 - record the P2 limitation (decision 8) and the trust assumptions;
 - track the decision that automatic failover needs before #412.
 
-Implemented for 1.8.0 with [ADR 0037](0037-per-node-write-isolation.md).
+Implemented for 1.8.0 with [ADR 0037](0037-per-node-write-isolation.md),
+except step 2 of the rotation in decision 3 (see the note of 2026-12-25).
+
+Note of 2026-12-25 ([#409](https://github.com/knotrel/knotrel/issues/409)):
+1.8.0 does not reload the signing key file. A node reads
+`KNOTREL_CLUSTER_SIGNING_KEY_FILE` only at startup, so rotation step 2 is a
+restart of the node on its new key file, after the operator registered the
+new key and before retiring the old one
+([rotating a node's signing key](../cluster-operations.md#rotating-a-nodes-signing-key)).
+Rotation step 3 and revocation follow ADR 0047. The decision text below is
+unchanged.
 
 Decision 2.3 (operator records), and the rotation and revocation points of
 decision 3 with its statement of when revocation is needed, are superseded
