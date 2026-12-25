@@ -91,10 +91,10 @@ pub(crate) const TOKEN_HEADER: &str = "x-knotrel-transfer-token";
 /// decimal integer (layout 2's source-written steps).
 pub(crate) const REVISION_HEADER: &str = "x-knotrel-migration-revision";
 /// The header with the identifier of the key that signed a layout-2 step
-/// (ADR 0052, proposed).
+/// (ADR 0052).
 pub(crate) const STEP_KID_HEADER: &str = "x-knotrel-transfer-step-kid";
 /// The header with the destination's signature of a layout-2 step, 128
-/// hexadecimal characters (ADR 0052, proposed).
+/// hexadecimal characters (ADR 0052).
 pub(crate) const STEP_SIGNATURE_HEADER: &str = "x-knotrel-transfer-step-signature";
 
 /// The route that opens a transfer.
@@ -916,8 +916,8 @@ async fn pending_request(
 }
 
 /// Checks the destination's signature of step `step` of `request`
-/// ([ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md),
-/// proposed) and returns the statement it signs: this node builds it
+/// ([ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md))
+/// and returns the statement it signs: this node builds it
 /// itself, from the request, its own identifier as the source and the
 /// revision the step names (for `begin`, that of the pending move request
 /// it reads, [`pending_request`]; otherwise the revision the step

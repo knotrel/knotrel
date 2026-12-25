@@ -623,7 +623,7 @@ components:
       required: true
       description: |
         The identifier of the destination's signing key that signed the step (layout 2,
-        ADR 0052, proposed): the key registered at `admin/keys/<destination>/<kid>`, 32
+        ADR 0052): the key registered at `admin/keys/<destination>/<kid>`, 32
         lowercase hexadecimal characters for a node's Ed25519 key.
       schema:
         type: string
@@ -634,7 +634,7 @@ components:
       required: true
       description: |
         The destination's Ed25519 signature of the step, 128 lowercase hexadecimal characters
-        (layout 2, ADR 0052, proposed). It signs, under the domain `knotrel/v1/transfer-step`,
+        (layout 2, ADR 0052). It signs, under the domain `knotrel/v1/transfer-step`,
         the step, the cluster's layout identifier, the graph, the epoch, the source, the
         destination, the SHA-256 of the transfer token, a revision and the key identifier. The
         revision is, for `begin`, that of the pending move request the step answers (not sent:
@@ -698,7 +698,7 @@ components:
         `transfer_refused`, nothing written: the node runs control-plane layout 1, where the
         destination writes the record; or the step's signature is missing, malformed, made
         with a key that is not an active key of the destination the request names, or made
-        for another step, move, epoch, token or revision (ADR 0052, proposed); or, for
+        for another step, move, epoch, token or revision (ADR 0052); or, for
         `commit` and `abort`, the token does not match the open migration; or, with internal
         mutual TLS, the client certificate does not identify the destination the request
         names.

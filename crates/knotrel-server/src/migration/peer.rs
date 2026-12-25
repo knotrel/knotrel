@@ -181,8 +181,8 @@ impl HttpPeer {
     /// `clear`) of this migration on control-plane layout 2, where only the
     /// source writes its migration record ([`super::via_source`]); a
     /// `revision` is the record's revision the step expects, and
-    /// `signature` the destination's signature of the step (ADR 0052,
-    /// proposed). Returns the answer's status and body, whatever the
+    /// `signature` the destination's signature of the step (ADR 0052).
+    /// Returns the answer's status and body, whatever the
     /// status.
     ///
     /// # Errors

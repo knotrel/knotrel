@@ -113,8 +113,8 @@ impl ViaSource {
     /// the record at `revision`, and returns the revision the source
     /// answered (`None` for an answer without one).
     ///
-    /// The request carries this node's signature of the step (ADR 0052,
-    /// proposed), made by the node's plane with its signing key; a step
+    /// The request carries this node's signature of the step (ADR 0052),
+    /// made by the node's plane with its signing key; a step
     /// that cannot be signed is not sent.
     /// For `begin`, `revision` is the revision of the pending move request
     /// it answers: it is signed, not sent, and the source signs the request

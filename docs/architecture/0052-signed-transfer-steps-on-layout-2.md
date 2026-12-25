@@ -1,14 +1,24 @@
 # ADR 0052: signed transfer steps on layout 2
 
-Status: Proposed on 2026-12-24 for
-[#409](https://github.com/knotrel/knotrel/issues/409) (1.8.0). The
+Status: Accepted on 2026-12-25 for
+[#409](https://github.com/knotrel/knotrel/issues/409) (1.8.0),
+[#472](https://github.com/knotrel/knotrel/pull/472). Proposed on 2026-12-24. The
 maintainer approved the direction the same day, through the release
 coordinator. The question was "Approvi il testo della ADR 0051, la firma
 del nodo per gli spostamenti e l'aggiunta della nuova prova con le 8
 finestre al piano della 1.8.0?" ("Do you approve the text of ADR 0051, the
 node signature for moves and the addition of the new test with the 8
 windows to the 1.8.0 plan?"), and the answer, verbatim, was "approvo" ("I
-approve"). The final text awaits the maintainer's acceptance.
+approve"). The maintainer accepted the final text on 2026-12-25, through the
+release coordinator. The question was "Approvi il testo della ADR 0052 sulla
+firma del nodo, compresi i due limiti descritti, e l'unione della PR 472
+quando i controlli sono verdi?" ("Do you approve the text of ADR 0052 on the
+node signature, including the two limits described, and the merge of PR 472
+when the checks are green?"), and the answer, verbatim, was "confermo,
+procedi" ("I confirm, go ahead"). The two limits are those the decision
+states under Replays and What remains: with `off`, a node with stolen credentials can still read a moving graph and
+suspend its writes for a bounded time; and a source restarted between an abort
+whose outcome the destination did not learn and the failure of the request.
 
 It changes how [ADR 0033](0033-node-identity-and-certificate-binding.md)
 decision 7 describes the transfer token on layout 2; ADR 0033's text is

@@ -1,6 +1,5 @@
 //! Signed transfer steps on control-plane layout 2
-//! ([ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md),
-//! proposed).
+//! ([ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md)).
 //!
 //! On layout 2 a move's source writes its migration record, and the
 //! destination asks it to write each step over the source's internal

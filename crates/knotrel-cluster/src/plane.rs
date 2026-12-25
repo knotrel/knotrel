@@ -602,8 +602,8 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
 
     /// Signs `statement` with this node's signing key, for the source to
     /// write the step (control-plane layout 2,
-    /// [ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md),
-    /// proposed). The statement's destination must be this node; the plane
+    /// [ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md)).
+    /// The statement's destination must be this node; the plane
     /// adds the layout identifier it reads from the store.
     ///
     /// # Errors

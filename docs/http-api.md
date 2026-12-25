@@ -2716,8 +2716,8 @@ Each of the four steps also carries the destination's signature of that
 step, made with its node signing key (`KNOTREL_CLUSTER_SIGNING_KEY_FILE`), in
 `X-Knotrel-Transfer-Step-Kid` (the key identifier) and
 `X-Knotrel-Transfer-Step-Signature` (128 hexadecimal characters;
-[ADR 0052](architecture/0052-signed-transfer-steps-on-layout-2.md),
-proposed). The signature covers the step, the cluster's layout identifier,
+[ADR 0052](architecture/0052-signed-transfer-steps-on-layout-2.md)).
+The signature covers the step, the cluster's layout identifier,
 the graph, the epoch, the source, the destination, a digest of the token and
 a revision: for `begin`, that of the pending move request it answers, so a
 captured `begin` never answers a later request of the same move; otherwise
