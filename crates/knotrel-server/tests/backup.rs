@@ -55,6 +55,9 @@ struct Reply {
     status: StatusCode,
     body: Value,
     location: Option<String>,
+    /// `X-Knotrel-State-Version` and `ETag`.
+    version: Option<String>,
+    etag: Option<String>,
 }
 
 impl Reply {
@@ -86,15 +89,16 @@ async fn send(
     .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     let status = response.status();
-    let location = response
-        .headers()
-        .get("location")
-        .map(|value| value.to_str().unwrap().to_owned());
-    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let (parts, body) = response.into_parts();
+    let [location, version, etag] = ["location", "x-knotrel-state-version", "etag"]
+        .map(|name| Some(parts.headers.get(name)?.to_str().unwrap().to_owned()));
+    let bytes = to_bytes(body, 1 << 20).await.unwrap();
     Reply {
         status,
         body: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
         location,
+        version,
+        etag,
     }
 }
 
@@ -1537,5 +1541,95 @@ async fn a_replace_over_the_memory_budget_leaves_the_graph_unchanged() {
             .join("graphs")
             .join(format!("{id}.replace"))
             .exists()
+    );
+}
+
+/// A keyed batch of three links from `from`, on graph `id`.
+async fn keyed_batch(app: &Router, id: &str, key: &str, from: u64) -> Reply {
+    let operations: Vec<Value> = (from..from + 3)
+        .map(|n| json!({"op": "link", "source": n.to_string(), "target": (n + 1).to_string()}))
+        .collect();
+    let reply = send(
+        app,
+        "POST",
+        &format!("/v1/graphs/{id}/batch"),
+        &[("idempotency-key", key)],
+        Some(json!({ "operations": operations })),
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    reply
+}
+
+fn version_of(reply: &Reply) -> u64 {
+    reply.version.as_deref().unwrap().parse().unwrap()
+}
+
+/// A durable graph whose keyed batch `k` (positions 0 to 3) is in the
+/// backup `backup_id`; one more batch follows the backup (position 6).
+async fn keyed_backup(app: &Router, backup_id: &str) -> (String, Reply) {
+    let id = durable_graph(app).await;
+    let keyed = keyed_batch(app, &id, "k", 1).await;
+    assert_eq!(keyed.version.as_deref(), Some("3"));
+    let backup = post(
+        app,
+        &format!("/v1/graphs/{id}/backups"),
+        Some(json!({"backup_id": backup_id})),
+    )
+    .await;
+    assert_eq!(backup.status, StatusCode::CREATED, "{:?}", backup.body);
+    keyed_batch(app, &id, "after-backup", 20).await;
+    (id, keyed)
+}
+
+#[tokio::test]
+async fn a_restored_graph_replays_a_key_at_the_version_its_batch_committed_at() {
+    let dir = TempDir::new("restore-replay");
+    let app = server(&dir);
+    let (_, keyed) = keyed_backup(&app, "keyed-1").await;
+    let restored = post(&app, "/v1/backups/keyed-1/restore", None).await;
+    assert_eq!(restored.status, StatusCode::CREATED, "{:?}", restored.body);
+    let copy = restored.id();
+    keyed_batch(&app, &copy, "new", 40).await;
+    assert_eq!(state_version(&stats(&app, &copy).await), 6);
+    // The window recorded at E, at the positions of the backup.
+    let replayed = keyed_batch(&app, &copy, "k", 1).await;
+    assert_eq!(replayed.version, keyed.version);
+    assert_eq!(replayed.body, keyed.body);
+    assert_eq!(
+        state_version(&stats(&app, &copy).await),
+        6,
+        "applied nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_graph_replays_a_key_at_its_shifted_position() {
+    let dir = TempDir::new("replace-replay");
+    let app = server(&dir);
+    let (id, keyed) = keyed_backup(&app, "keyed-2").await;
+    let path = format!("/v1/graphs/{id}/replace");
+    let replaced = post(&app, &path, Some(json!({"backup_id": "keyed-2"}))).await;
+    assert_eq!(replaced.status, StatusCode::OK, "{:?}", replaced.body);
+    // E (3) shifted past the replaced graph's position (6): 10.
+    assert_eq!(replaced.body["restore"]["end_position"], "10");
+    keyed_batch(&app, &id, "new", 40).await;
+    assert_eq!(state_version(&stats(&app, &id).await), 13);
+    // The batch's record and its window entry are shifted alike: its
+    // position in the graph's log is now 3 + 7, a version no other content
+    // ever had, and the documented arithmetic gives the shifted start.
+    let replayed = keyed_batch(&app, &id, "k", 1).await;
+    assert_eq!(version_of(&replayed), version_of(&keyed) + 7);
+    assert_eq!(version_of(&replayed) - 3, 7, "start = version - changes");
+    assert!(
+        replayed.etag.as_deref().unwrap().contains(".10."),
+        "{:?}",
+        replayed.etag
+    );
+    assert_eq!(replayed.body, keyed.body);
+    assert_eq!(
+        state_version(&stats(&app, &id).await),
+        13,
+        "applied nothing"
     );
 }

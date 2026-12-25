@@ -42,6 +42,25 @@ pub(super) async fn keyed_link(
     )
 }
 
+/// The `X-Knotrel-State-Version` of a keyed link operation's answer.
+async fn keyed_link_version(node: &Node, id: &str, key: &str, source: u64) -> String {
+    let body =
+        json!({"op": "link", "source": source.to_string(), "target": (source + 1).to_string()});
+    let request = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/graphs/{id}/operations"))
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.headers()["x-knotrel-state-version"]
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
 pub(super) fn graphs(node: &Node) -> Graphs {
     Graphs::new(&node.config)
 }
@@ -162,6 +181,23 @@ async fn a_durable_move_keeps_ids_cursors_and_the_idempotency_window() {
     let (status, body) = keyed_link(&n1, &id, "k1", 99).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
     assert_eq!(body["code"], "idempotency_key_reused");
+}
+
+#[tokio::test]
+async fn a_moved_graph_replays_a_key_at_the_version_its_batch_committed_at() {
+    let plane = MemoryControlPlane::new();
+    let n0 = node_built(&plane, "n0", inspecting(true)).await;
+    let n1 = node_built(&plane, "n1", inspecting(false)).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    link(&n0, &id, 0).await;
+    let original = keyed_link_version(&n0, &id, "k1", 10).await;
+    assert_eq!(original, "2");
+    link(&n0, &id, 20).await;
+    migrate(&n1.service, &graphs(&n1), &id).await.unwrap();
+    link(&n1, &id, 30).await;
+    // The new owner answers the position the batch committed at on the
+    // source, not its current version (4).
+    assert_eq!(keyed_link_version(&n1, &id, "k1", 10).await, original);
 }
 
 #[tokio::test]

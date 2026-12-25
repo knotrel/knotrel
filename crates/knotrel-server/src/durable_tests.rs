@@ -1268,3 +1268,175 @@ fn recovery_reclamation_is_bounded_and_keeps_segments_on_errors() {
     assert_eq!(reclaim_after_recovery(&log, Ok(Some(p(3))), Some(p(3))), 0);
     assert_eq!(log.first_position(), p(1));
 }
+
+// --- The version a replayed request answers ------------------------------------
+
+/// The effective changes in `outcomes`: how far the batch moved the state
+/// version.
+fn changes(outcomes: &[Outcome]) -> u64 {
+    outcomes
+        .iter()
+        .filter(|outcome| matches!(outcome, Outcome::Changed { changed: true }))
+        .count() as u64
+}
+
+/// The answer's state version as a number.
+fn answered(result: &ExecutionResult) -> u64 {
+    result.metadata.state_version.parse().unwrap()
+}
+
+/// A replayed answer equals the original one: the same outcomes, the
+/// same state version and ETag, so the same start (version minus changes).
+fn assert_replays(replayed: &ExecutionResult, original: &ExecutionResult, what: &str) {
+    assert_eq!(json(&replayed.outcomes), json(&original.outcomes), "{what}");
+    assert_eq!(
+        replayed.metadata.state_version, original.metadata.state_version,
+        "{what}: the version the batch committed at"
+    );
+    assert_eq!(replayed.metadata.etag(), original.metadata.etag(), "{what}");
+    assert_eq!(
+        answered(replayed) - changes(&replayed.outcomes),
+        answered(original) - changes(&original.outcomes),
+        "{what}: start = version - changes"
+    );
+}
+
+fn three_links(from: u64) -> Vec<Operation> {
+    vec![
+        link(from, from + 1),
+        link(from + 1, from + 2),
+        link(from + 2, from + 3),
+    ]
+}
+
+#[tokio::test]
+async fn a_replay_answers_the_version_its_batch_committed_at() {
+    let dir = GraphDir::new("replay-version");
+    let service = open(&dir, EngineConfig::CompactBfs, 0);
+    let first = service
+        .execute_keyed(&Target::Default, three_links(1), Some("k1".into()))
+        .await
+        .unwrap();
+    assert_eq!(answered(&first), 3);
+    service
+        .execute_keyed(&Target::Default, three_links(10), Some("k2".into()))
+        .await
+        .unwrap();
+    assert_eq!(version(&service).await, "6");
+    // After another batch, and a second time: the original answer.
+    for attempt in ["first resend", "second resend"] {
+        let replayed = service
+            .execute_keyed(&Target::Default, three_links(1), Some("k1".into()))
+            .await
+            .unwrap();
+        assert_replays(&replayed, &first, attempt);
+    }
+    // The same through the single-operation route.
+    let single = service
+        .execute_operation_keyed(&Target::Default, link(30, 31), Some("k3".into()))
+        .await
+        .unwrap();
+    service
+        .execute_operation(&Target::Default, link(40, 41))
+        .await
+        .unwrap();
+    let replayed = service
+        .execute_operation_keyed(&Target::Default, link(30, 31), Some("k3".into()))
+        .await
+        .unwrap();
+    assert_replays(&replayed, &single, "single operation");
+    assert_eq!(version(&service).await, "8", "a replay applies nothing");
+    close(service).await;
+}
+
+#[tokio::test]
+async fn a_replay_after_a_restart_answers_the_version_its_batch_committed_at() {
+    for engine in ENGINES {
+        let dir = GraphDir::new("replay-restart");
+        let service = open(&dir, engine, 0);
+        // The answer is lost with the process; the batch is synced.
+        let original = service
+            .execute_keyed(&Target::Default, three_links(1), Some("lost".into()))
+            .await
+            .unwrap();
+        close(service).await;
+        let service = open(&dir, engine, 0);
+        service
+            .execute_keyed(&Target::Default, three_links(10), None)
+            .await
+            .unwrap();
+        let replayed = service
+            .execute_keyed(&Target::Default, three_links(1), Some("lost".into()))
+            .await
+            .unwrap();
+        assert_replays(&replayed, &original, &format!("{engine:?}"));
+        close(service).await;
+    }
+}
+
+#[tokio::test]
+async fn a_replay_from_a_checkpoints_window_answers_the_version_its_batch_committed_at() {
+    let dir = GraphDir::new("replay-checkpoint");
+    let service = open(&dir, EngineConfig::CompactBfs, 0);
+    service
+        .execute_keyed(&Target::Default, three_links(100), None)
+        .await
+        .unwrap();
+    let original = service
+        .execute_keyed(&Target::Default, three_links(1), Some("kept".into()))
+        .await
+        .unwrap();
+    service.checkpoint(&Target::Default).await.unwrap().unwrap();
+    service
+        .execute_keyed(&Target::Default, three_links(10), None)
+        .await
+        .unwrap();
+    close(service).await;
+    // Recovery starts from the checkpoint: the key comes from its window.
+    let service = open(&dir, EngineConfig::CompactBfs, 0);
+    let replayed = service
+        .execute_keyed(&Target::Default, three_links(1), Some("kept".into()))
+        .await
+        .unwrap();
+    assert_replays(&replayed, &original, "window read from a checkpoint");
+    assert_eq!(version(&service).await, "9");
+    close(service).await;
+}
+
+#[tokio::test]
+async fn a_replay_racing_other_batches_answers_the_version_its_batch_committed_at() {
+    let dir = GraphDir::new("replay-race");
+    let service = open(&dir, EngineConfig::CompactBfs, 0);
+    let original = service
+        .execute_keyed(&Target::Default, three_links(1), Some("raced".into()))
+        .await
+        .unwrap();
+    // Resends and new batches in one burst, so that they share commit
+    // groups in any order.
+    let mut tasks = Vec::new();
+    for i in 0..16u64 {
+        let service = service.clone();
+        tasks.push(tokio::spawn(async move {
+            if i % 2 == 0 {
+                let replayed = service
+                    .execute_keyed(&Target::Default, three_links(1), Some("raced".into()))
+                    .await
+                    .unwrap();
+                Some(replayed)
+            } else {
+                service
+                    .execute_keyed(&Target::Default, three_links(1000 + 10 * i), None)
+                    .await
+                    .unwrap();
+                None
+            }
+        }));
+    }
+    for task in tasks {
+        if let Some(replayed) = task.await.unwrap() {
+            assert_replays(&replayed, &original, "a resend racing new batches");
+        }
+    }
+    assert_eq!(version(&service).await, "27", "8 new batches of 3 changes");
+    close(service).await;
+}
