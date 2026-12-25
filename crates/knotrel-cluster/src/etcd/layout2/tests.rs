@@ -1534,6 +1534,81 @@ async fn a_retirement_never_strands_a_handover_committed_during_its_check() {
     assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
 }
 
+/// Two operators who retire or revoke a running node's last two active
+/// keys at once cannot both succeed: each write compares every key record
+/// of the node, so the one that read before the other's write fails its
+/// compare, reads again and refuses the node's only active key.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn two_operators_never_leave_a_running_node_without_an_active_key() {
+    use crate::layout2::values::{KeyState, Kid};
+
+    let env = env();
+    let first = Arc::new(reset(&env).await);
+    let second = env.operator(128);
+    let a = join(&env, &first, "a").await;
+    for revoke in [false, true] {
+        // a has two active keys: its own, then one more.
+        let (pkcs8, _, _) = new_key();
+        let other = Signer::ed25519_from_pkcs8(&a.id, &pkcs8).unwrap();
+        first
+            .add_key(&a.id, &other.public_key().unwrap())
+            .await
+            .expect("adds");
+        let keys = first.keys_of(&a.id).await.unwrap().keys;
+        let active: Vec<Kid> = keys
+            .iter()
+            .filter(|(_, state)| *state == KeyState::Active)
+            .map(|(kid, _)| kid.clone())
+            .collect();
+        assert_eq!(active.len(), 2, "{keys:?}");
+        // The first operator reads, then stops before its write.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let go = Arc::new(tokio::sync::Notify::new());
+        first
+            .faults
+            .pause_next(Arc::clone(&reached), Arc::clone(&go));
+        let racing = {
+            let operator = Arc::clone(&first);
+            let (x, kid) = (a.id.clone(), active[0].clone());
+            tokio::spawn(async move {
+                if revoke {
+                    operator
+                        .revoke_key(&x, &kid, &[], &std::collections::BTreeSet::new())
+                        .await
+                        .map(drop)
+                } else {
+                    operator.retire_key(&x, &kid).await.map(drop)
+                }
+            })
+        };
+        reached.notified().await;
+        // The second operator takes the other key meanwhile.
+        if revoke {
+            second
+                .revoke_key(&a.id, &active[1], &[], &std::collections::BTreeSet::new())
+                .await
+                .expect("revokes");
+        } else {
+            second.retire_key(&a.id, &active[1]).await.expect("retires");
+        }
+        go.notify_one();
+        let result = racing.await.unwrap();
+        assert!(
+            matches!(&result, Err(ControlPlaneError::Invalid(why)) if why.contains("only active key")),
+            "revoke {revoke}: {result:?}"
+        );
+        let keys = first.keys_of(&a.id).await.unwrap().keys;
+        assert_eq!(
+            keys.iter()
+                .filter(|(_, state)| *state == KeyState::Active)
+                .count(),
+            1,
+            "{keys:?}"
+        );
+    }
+}
+
 /// ADR 0047 decision 6 with a leaked key: c, holding a's key, writes a
 /// record of g that ties with b's (g contested) and one of h that beats
 /// b's. The revocation judges anchors in the view after it: with b
