@@ -1508,7 +1508,7 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
         let backup = backup.clone();
         let env = &env;
         async move {
-            let text = cli(
+            cli(
                 env,
                 &[
                     "upgrade-layout",
@@ -1519,9 +1519,7 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
                 ],
             )
             .await
-            .unwrap();
-
-            text
+            .unwrap()
         }
     };
     let plan = finalize("--dry-run").await;
