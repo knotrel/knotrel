@@ -75,11 +75,20 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// The default implementation answers [`AuthProbe::NotUsed`]: a control
     /// plane without authentication has nothing to probe.
     ///
+    /// For a node in [`EtcdAuthMode::None`](crate::EtcdAuthMode::None) the
+    /// probe sends one request without credentials: it answers
+    /// [`AuthProbe::NotUsed`] when etcd accepts it.
+    ///
     /// # Errors
     ///
     /// [`ControlPlaneError::Unavailable`] when the probe got no answer or an
     /// unexpected one: it proves nothing either way, and the node probes
     /// again at the next interval.
+    ///
+    /// [`ControlPlaneError::Invalid`] for a node in
+    /// [`EtcdAuthMode::None`](crate::EtcdAuthMode::None) when etcd has
+    /// authentication on: etcd answers a request without credentials with
+    /// "user name is empty", so the node can read and write nothing.
     fn probe_auth(&self) -> BoxFuture<'_, ControlPlaneResult<AuthProbe>> {
         Box::pin(std::future::ready(Ok(AuthProbe::NotUsed)))
     }

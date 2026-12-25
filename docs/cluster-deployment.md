@@ -450,7 +450,7 @@ The node's etcd user name is its `KNOTREL_CLUSTER_NODE_ID`.
 
 | Mode | When to use it | What the node does |
 | --- | --- | --- |
-| `none` (default) | Authentication off, as before 1.8 | Sends no credentials |
+| `none` (default) | Authentication off, as before 1.8 | Sends no credentials. Refuses to start while etcd has authentication on, on either layout: etcd answers it "user name is empty", so it could read nothing. If etcd was unreachable at startup and has authentication on once it answers, the node keeps running without joining and logs why once a minute |
 | `transition` | While turning authentication on | Works without credentials while etcd has authentication off, and logs a warning every 5 seconds. Once it has signed in, it records this in its data directory and behaves as `password` from then on, also after a restart. `none` deletes the record |
 | `password` | Normal operation with authentication on | Signs in with its password and sends its token with every request. Refuses to start while etcd has authentication off |
 
@@ -743,6 +743,7 @@ Each refusal names what to fix:
 | Refused because | The message names |
 | --- | --- |
 | `KNOTREL_CLUSTER_ETCD_AUTH` is not `password` | `KNOTREL_CLUSTER_ETCD_AUTH=password` and the node's current mode |
+| Mode `none` while etcd has authentication on (on layout 1 as well) | etcd's answer "user name is empty", `KNOTREL_CLUSTER_ETCD_AUTH=none`, and `KNOTREL_CLUSTER_ETCD_AUTH=password` with `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`, or `transition` on layout 1 while authentication is being turned on |
 | No signing key | `KNOTREL_CLUSTER_SIGNING_KEY_FILE` |
 | The key is not registered | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the state `not registered`, and `cluster provision <node> --public-key` to register it |
 | The key is `retired` or `revoked` | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the state, and what to do: a key never becomes active again, so generate a new key (`cluster generate-key`), register it (`cluster provision <node> --public-key`) and start the node on the new file |

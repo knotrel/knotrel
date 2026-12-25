@@ -312,10 +312,28 @@ fn forget_auth_seen(data_dir: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
+/// What a node in mode `none` says when etcd has authentication on: the
+/// mode it runs, and the modes that sign in. `reason` is etcd's answer.
+fn auth_required(reason: &str) -> String {
+    format!(
+        "{reason}, and this node runs with KNOTREL_CLUSTER_ETCD_AUTH=none, which sends no \
+         credentials: it can read neither the control-plane layout nor its keys. Set \
+         KNOTREL_CLUSTER_ETCD_AUTH=password with KNOTREL_CLUSTER_ETCD_PASSWORD_FILE, or \
+         transition while the cluster is still on layout 1 and authentication is being turned \
+         on (see turning authentication on in the deployment guide)"
+    )
+}
+
+/// How often a running node in mode `none` repeats why it cannot join
+/// while etcd has authentication on.
+const AUTH_REQUIRED_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The startup check of etcd authentication ([ADR 0035] decision 1), for
 /// the node whose data directory is `data_dir`:
 ///
-/// - `none` deletes the record that a `transition` node saw
+/// - `none` refuses to start while etcd has authentication on (etcd
+///   answers its requests without credentials with "user name is empty"),
+///   and otherwise deletes the record that a `transition` node saw
 ///   authentication on;
 /// - `password`, or a `transition` node that saw authentication on,
 ///   refuses to start while etcd has authentication off;
@@ -334,6 +352,13 @@ pub(crate) async fn verify_etcd_auth(
     data_dir: &std::path::Path,
 ) -> Result<(), String> {
     if link.etcd_auth == crate::EtcdAuthMode::None {
+        // etcd with authentication on refuses every request of a node
+        // without credentials: the layout cannot even be read. An etcd
+        // that does not answer proves nothing, and the node starts.
+        let probe = tokio::time::timeout(AUTH_PROBE_TIMEOUT, link.plane.probe_auth()).await;
+        if let Ok(Err(ControlPlaneError::Invalid(reason))) = probe {
+            return Err(auth_required(&reason));
+        }
         return match forget_auth_seen(data_dir) {
             Ok(true) => {
                 tracing::info!(
@@ -411,6 +436,9 @@ struct AuthState {
     rolled_back: bool,
     /// etcd refuses this node's user name and password.
     refused: bool,
+    /// When this node, in mode `none`, last logged that etcd has
+    /// authentication on ([`AUTH_REQUIRED_LOG_INTERVAL`]).
+    required_logged: Option<Instant>,
     /// The operator excluded this node from control-plane layout 2 (its
     /// write role was revoked): it stopped serving and writing for good,
     /// and reports not ready ([`ClusterNode::exclude`]).
@@ -805,6 +833,27 @@ impl ClusterNode {
             tokio::time::timeout(AUTH_PROBE_TIMEOUT, self.inner.link.plane.probe_auth()).await;
         let outcome = match probe {
             Ok(Ok(outcome)) => Some(outcome),
+            Ok(Err(ControlPlaneError::Invalid(reason)))
+                if self.inner.link.etcd_auth == crate::EtcdAuthMode::None =>
+            {
+                // etcd was unreachable at the start and now has
+                // authentication on: say why the node does not join, at a
+                // bounded rate. It keeps running and probing.
+                let due = {
+                    let mut auth = self.inner.auth.lock();
+                    let due = auth
+                        .required_logged
+                        .is_none_or(|at| at.elapsed() >= AUTH_REQUIRED_LOG_INTERVAL);
+                    if due {
+                        auth.required_logged = Some(Instant::now());
+                    }
+                    due
+                };
+                if due {
+                    tracing::error!(node = %self.inner.node, "not joining the cluster: {}", auth_required(&reason));
+                }
+                None
+            }
             Ok(Err(error)) => {
                 tracing::debug!(node = %self.inner.node, %error, "the etcd authentication probe got no answer");
                 None
