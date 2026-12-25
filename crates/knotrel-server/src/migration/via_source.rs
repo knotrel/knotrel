@@ -35,8 +35,8 @@ use knotrel_cluster::{
     ControlPlaneError, ControlPlaneResult, CreateOutcome, CreatedRegistration, CutoverPosition,
     Drain, Epoch, EtcdClusterId, GraphId, GraphPage, LeaseGrant, LeaseId, LeaseTtl,
     MigrationRecord, MigrationState, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
-    NodeRegistration, Reservation, Revision, TenantId, TransferRequest, Versioned, WatchScope,
-    Watcher,
+    NodeRegistration, Reservation, Revision, TenantId, TransferRequest, TransferStep,
+    TransferStepStatement, TransferToken, Versioned, WatchScope, Watcher,
 };
 use parking_lot::Mutex;
 
@@ -112,10 +112,17 @@ impl ViaSource {
     /// Sends step `step` of the move of `graph` to the source, expecting
     /// the record at `revision`, and returns the revision the source
     /// answered (`None` for an answer without one).
+    ///
+    /// The request carries this node's signature of the step (ADR 0052),
+    /// made by the node's plane with its signing key; a step
+    /// that cannot be signed is not sent.
+    /// For `begin`, `revision` is the revision of the pending move request
+    /// it answers: it is signed, not sent, and the source signs the request
+    /// it reads.
     async fn send(
         &self,
         graph: &GraphId,
-        step: &str,
+        step: TransferStep,
         revision: Option<Revision>,
     ) -> ControlPlaneResult<Option<Revision>> {
         let Some((source, url)) = &self.source else {
@@ -128,6 +135,17 @@ impl ViaSource {
                 "the move's transfer token is not known here".to_owned(),
             ));
         };
+        let statement = TransferStepStatement::new(
+            step,
+            graph.clone(),
+            self.epoch,
+            source.clone(),
+            self.destination.clone(),
+            &TransferToken::from_hex(&token)?,
+            revision,
+        );
+        let signature = self.plane.sign_transfer_step(statement).await?;
+        let sent = revision.filter(|_| step != TransferStep::Begin);
         let request = TransferRequest {
             graph: graph.clone(),
             epoch: self.epoch,
@@ -139,10 +157,31 @@ impl ViaSource {
         // The request may have been delivered: the caller settles the
         // outcome by reading the record.
         let (status, body) = peer
-            .coordinate(step, revision)
+            .coordinate(step, sent, &signature)
             .await
             .map_err(ControlPlaneError::OutcomeUnknown)?;
         answer(status, &body)
+    }
+
+    /// The revision of the pending move request of `graph` from the source
+    /// to this node, which a `begin` answers and signs (ADR 0052), read from
+    /// the node's plane.
+    ///
+    /// # Errors
+    ///
+    /// [`Conflict::MoveRequestNotFound`] without one; the plane's error.
+    async fn requested(&self, graph: &GraphId) -> ControlPlaneResult<Revision> {
+        let source = self.source.as_ref().map(|(source, _)| source);
+        match self.plane.move_request(graph.clone()).await? {
+            Some(requested)
+                if requested.value.state == knotrel_cluster::MoveRequestState::Pending
+                    && Some(&requested.value.source) == source
+                    && requested.value.destination == self.destination =>
+            {
+                Ok(requested.revision)
+            }
+            _ => Err(ControlPlaneError::Conflict(Conflict::MoveRequestNotFound)),
+        }
     }
 
     /// The record after a step the source answered at `revision`, read from
@@ -322,6 +361,8 @@ impl ControlPlane for ViaSource {
         fn enter_cutover(&self, graph: GraphId, expected: Revision, position: CutoverPosition) -> Versioned<MigrationRecord>;
         fn migration(&self, graph: GraphId) -> Option<Versioned<MigrationRecord>>;
         fn verify_transfer(&self, request: TransferRequest) -> Versioned<MigrationRecord>;
+        fn sign_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement) -> knotrel_cluster::TransferStepSignature;
+        fn verify_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement, signature: knotrel_cluster::TransferStepSignature) -> ();
         fn watch(&self, scope: WatchScope, after: Revision) -> Box<dyn Watcher>;
     }
 
@@ -342,7 +383,10 @@ impl ControlPlane for ViaSource {
                 ControlPlaneError::Unavailable(format!("the move cannot be recorded here: {error}"))
             })?;
             *self.token.lock() = Some(token);
-            let revision = self.send(&request.graph, "begin", None).await?;
+            let requested = self.requested(&request.graph).await?;
+            let revision = self
+                .send(&request.graph, TransferStep::Begin, Some(requested))
+                .await?;
             self.record_at(request.graph, revision).await
         })
     }
@@ -353,7 +397,9 @@ impl ControlPlane for ViaSource {
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>> {
         Box::pin(async move {
-            let revision = self.send(&graph, "commit", Some(expected)).await?;
+            let revision = self
+                .send(&graph, TransferStep::Commit, Some(expected))
+                .await?;
             self.record_at(graph, revision).await
         })
     }
@@ -366,7 +412,9 @@ impl ControlPlane for ViaSource {
         Box::pin(async move {
             // The source clears the aborted record at once, so the record
             // read afterwards may be gone: the answer is the abort.
-            let revision = self.send(&graph, "abort", Some(expected)).await?;
+            let revision = self
+                .send(&graph, TransferStep::Abort, Some(expected))
+                .await?;
             Ok(self.aborted(graph, revision.unwrap_or(expected)))
         })
     }
@@ -377,7 +425,8 @@ impl ControlPlane for ViaSource {
         expected: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<()>> {
         Box::pin(async move {
-            self.send(&graph, "clear", Some(expected)).await?;
+            self.send(&graph, TransferStep::Clear, Some(expected))
+                .await?;
             Ok(())
         })
     }

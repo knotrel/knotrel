@@ -754,6 +754,8 @@ experimental knotrel_cluster::ControlPlane::request_move
 experimental knotrel_cluster::ControlPlane::revoke_lease
 experimental knotrel_cluster::ControlPlane::update_record
 experimental knotrel_cluster::ControlPlane::verify_transfer
+experimental knotrel_cluster::ControlPlane::sign_transfer_step
+experimental knotrel_cluster::ControlPlane::verify_transfer_step
 experimental knotrel_cluster::ControlPlane::watch
 experimental knotrel_cluster::ControlPlaneError
 experimental knotrel_cluster::ControlPlaneError::Compacted
@@ -1854,6 +1856,67 @@ experimental impl core::marker::Unpin for knotrel_cluster::TransferToken
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::TransferToken
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TransferToken
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TransferToken
+experimental knotrel_cluster::TransferStep
+experimental knotrel_cluster::TransferStep::Abort
+experimental knotrel_cluster::TransferStep::Begin
+experimental knotrel_cluster::TransferStep::Clear
+experimental knotrel_cluster::TransferStep::Commit
+experimental knotrel_cluster::TransferStep::as_str
+experimental impl core::clone::Clone for knotrel_cluster::TransferStep
+internal     impl core::clone::TrivialClone for knotrel_cluster::TransferStep
+experimental impl core::cmp::Eq for knotrel_cluster::TransferStep
+experimental impl core::cmp::PartialEq for knotrel_cluster::TransferStep
+experimental impl core::fmt::Debug for knotrel_cluster::TransferStep
+experimental impl core::fmt::Display for knotrel_cluster::TransferStep
+experimental impl core::hash::Hash for knotrel_cluster::TransferStep
+experimental impl core::marker::Copy for knotrel_cluster::TransferStep
+internal     impl core::marker::Freeze for knotrel_cluster::TransferStep
+experimental impl core::marker::Send for knotrel_cluster::TransferStep
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::TransferStep
+experimental impl core::marker::Sync for knotrel_cluster::TransferStep
+experimental impl core::marker::Unpin for knotrel_cluster::TransferStep
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::TransferStep
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TransferStep
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TransferStep
+experimental impl core::str::traits::FromStr for knotrel_cluster::TransferStep
+experimental knotrel_cluster::TransferStepSignature
+experimental knotrel_cluster::TransferStepSignature::from_hex
+experimental knotrel_cluster::TransferStepSignature::kid
+experimental knotrel_cluster::TransferStepSignature::signature
+experimental knotrel_cluster::TransferStepSignature::signature_hex
+experimental impl core::clone::Clone for knotrel_cluster::TransferStepSignature
+experimental impl core::cmp::Eq for knotrel_cluster::TransferStepSignature
+experimental impl core::cmp::PartialEq for knotrel_cluster::TransferStepSignature
+experimental impl core::fmt::Debug for knotrel_cluster::TransferStepSignature
+internal     impl core::marker::Freeze for knotrel_cluster::TransferStepSignature
+experimental impl core::marker::Send for knotrel_cluster::TransferStepSignature
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::TransferStepSignature
+experimental impl core::marker::Sync for knotrel_cluster::TransferStepSignature
+experimental impl core::marker::Unpin for knotrel_cluster::TransferStepSignature
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::TransferStepSignature
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TransferStepSignature
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TransferStepSignature
+experimental knotrel_cluster::TransferStepStatement
+experimental knotrel_cluster::TransferStepStatement::destination
+experimental knotrel_cluster::TransferStepStatement::epoch
+experimental knotrel_cluster::TransferStepStatement::expected_revision
+experimental knotrel_cluster::TransferStepStatement::graph
+experimental knotrel_cluster::TransferStepStatement::new
+experimental knotrel_cluster::TransferStepStatement::source
+experimental knotrel_cluster::TransferStepStatement::step
+experimental knotrel_cluster::TransferStepStatement::token_digest
+experimental impl core::clone::Clone for knotrel_cluster::TransferStepStatement
+experimental impl core::cmp::Eq for knotrel_cluster::TransferStepStatement
+experimental impl core::cmp::PartialEq for knotrel_cluster::TransferStepStatement
+experimental impl core::fmt::Debug for knotrel_cluster::TransferStepStatement
+internal     impl core::marker::Freeze for knotrel_cluster::TransferStepStatement
+experimental impl core::marker::Send for knotrel_cluster::TransferStepStatement
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::TransferStepStatement
+experimental impl core::marker::Sync for knotrel_cluster::TransferStepStatement
+experimental impl core::marker::Unpin for knotrel_cluster::TransferStepStatement
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::TransferStepStatement
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::TransferStepStatement
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::TransferStepStatement
 experimental knotrel_cluster::Versioned
 experimental knotrel_cluster::Versioned::revision
 experimental knotrel_cluster::Versioned::value

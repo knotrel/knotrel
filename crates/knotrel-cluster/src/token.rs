@@ -87,6 +87,15 @@ impl TransferToken {
         text
     }
 
+    /// The SHA-256 of the token's 32 bytes, as a signed transfer step names
+    /// it (ADR 0052).
+    pub(crate) fn digest(&self) -> [u8; 32] {
+        let digest = ring::digest::digest(&ring::digest::SHA256, &self.0);
+        let mut out = [0; 32];
+        out.copy_from_slice(digest.as_ref());
+        out
+    }
+
     /// Whether `presented` is this token's text.
     ///
     /// For inputs of the expected length, the time taken does not depend on

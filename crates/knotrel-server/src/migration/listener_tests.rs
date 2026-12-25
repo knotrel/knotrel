@@ -667,3 +667,87 @@ async fn an_evicted_graph_that_cannot_be_loaded_is_retried() {
     let (status, body) = internal(&n0.internal, "POST", &path, &headers).await;
     assert_eq!(status, StatusCode::OK, "{body}");
 }
+
+/// The status and code of `refusal`, as answered.
+fn answered(refusal: Refusal) -> (StatusCode, &'static str, Option<&'static str>) {
+    (
+        refusal.status,
+        refusal.code,
+        refusal.conflict.as_ref().map(|(name, _)| *name),
+    )
+}
+
+/// A `begin` is recorded before its write, with the check under one lock
+/// (ADR 0052): a concurrent repeat while the write is in flight answers an
+/// unknown outcome; a write that returned, failed with an unknown outcome
+/// or was dropped with its handler refuses a repeat with
+/// `migration_aborted`; a write that definitely wrote nothing, or a handler
+/// dropped before the write, lets the same begin try again.
+#[test]
+fn a_begin_is_recorded_before_its_write_and_a_dropped_one_counts_as_written() {
+    let begun = Arc::new(parking_lot::Mutex::new(Begun::default()));
+    let graph = GraphId::new("g").unwrap();
+    let at = Revision::new(7);
+    let token = [1; 32];
+    let in_flight = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "migration_outcome_unknown",
+        None,
+    );
+    let ended = (
+        StatusCode::CONFLICT,
+        "migration_conflict",
+        Some("migration_aborted"),
+    );
+
+    // A concurrent repeat while the first is in flight.
+    let mut first = BeginClaim::take(&begun, &graph, at, token).unwrap();
+    first.writing();
+    let repeat = BeginClaim::take(&begun, &graph, at, token).map(|_| ());
+    assert_eq!(repeat.map_err(answered), Err(in_flight));
+
+    // Dropped during the write (the connection closed): counts as written.
+    drop(first);
+    let replay = BeginClaim::take(&begun, &graph, at, token).map(|_| ());
+    assert_eq!(replay.map_err(answered), Err(ended));
+
+    // Another token of the same request, then of a later request.
+    let other = BeginClaim::take(&begun, &graph, at, [2; 32]).unwrap();
+    other.done();
+    let replay = BeginClaim::take(&begun, &graph, at, [2; 32]).map(|_| ());
+    assert_eq!(replay.map_err(answered), Err(ended));
+    let later = BeginClaim::take(&begun, &graph, Revision::new(9), token).unwrap();
+
+    // Nothing written, or dropped before the write: tried again.
+    later.nothing_written();
+    let again = BeginClaim::take(&begun, &graph, Revision::new(9), token).unwrap();
+    drop(again);
+    let again = BeginClaim::take(&begun, &graph, Revision::new(9), token).unwrap();
+    again.done();
+    let replay = BeginClaim::take(&begun, &graph, Revision::new(9), token).map(|_| ());
+    assert_eq!(replay.map_err(answered), Err(ended));
+}
+
+/// Claims of an older request that settle, or are dropped, after a newer
+/// request's begin was recorded leave the newer entry in place: request
+/// revisions only grow.
+#[test]
+fn a_late_claim_of_an_older_request_keeps_the_newer_entry() {
+    let begun = Arc::new(parking_lot::Mutex::new(Begun::default()));
+    let graph = GraphId::new("g").unwrap();
+    let (old, new) = (Revision::new(7), Revision::new(9));
+    let ended = (
+        StatusCode::CONFLICT,
+        "migration_conflict",
+        Some("migration_aborted"),
+    );
+    let settled = BeginClaim::take(&begun, &graph, old, [1; 32]).unwrap();
+    let mut dropped = BeginClaim::take(&begun, &graph, old, [2; 32]).unwrap();
+    dropped.writing();
+    let newer = BeginClaim::take(&begun, &graph, new, [3; 32]).unwrap();
+    newer.done();
+    settled.done();
+    drop(dropped);
+    let replay = BeginClaim::take(&begun, &graph, new, [3; 32]).map(|_| ());
+    assert_eq!(replay.map_err(answered), Err(ended));
+}

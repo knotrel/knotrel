@@ -329,13 +329,16 @@ paths:
         destination. The source must own the graph at that epoch. The token is never logged.
         Repeated with the same token after a lost answer, it answers the record that token
         opened; another token never replaces an open record. With
-        `KNOTREL_CLUSTER_INTERNAL_TLS=off` the caller's identity is only claimed: see the
-        threat model (T8.22).
+        `KNOTREL_CLUSTER_INTERNAL_TLS=off` the caller's identity is only claimed: the step
+        must carry the destination's signature (`X-Knotrel-Transfer-Step-Signature`, ADR 0052,
+        proposed); see the threat model (T8.22).
       parameters:
         - $ref: '#/components/parameters/GraphId'
         - $ref: '#/components/parameters/Epoch'
         - $ref: '#/components/parameters/Destination'
         - $ref: '#/components/parameters/Token'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
       responses:
         '200':
           $ref: '#/components/responses/StepWritten'
@@ -353,7 +356,8 @@ paths:
           description: |
             `migration_conflict`, nothing written: `move_request_not_found` (no pending move
             request of this source names this destination, for example once withdrawn),
-            `not_owner`, `epoch_mismatch`, `graph_not_found`, `migration_open` or another
+            `migration_aborted` (this request was begun with this token before, and that move
+            ended), `not_owner`, `epoch_mismatch`, `graph_not_found`, `migration_open` or another
             conflict of the source's control plane.
           content:
             application/json:
@@ -377,6 +381,8 @@ paths:
         - $ref: '#/components/parameters/Destination'
         - $ref: '#/components/parameters/Token'
         - $ref: '#/components/parameters/Revision'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
       responses:
         '200':
           $ref: '#/components/responses/StepWritten'
@@ -418,6 +424,8 @@ paths:
         - $ref: '#/components/parameters/Destination'
         - $ref: '#/components/parameters/Token'
         - $ref: '#/components/parameters/Revision'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
       responses:
         '200':
           $ref: '#/components/responses/StepWritten'
@@ -457,6 +465,8 @@ paths:
         - $ref: '#/components/parameters/Destination'
         - $ref: '#/components/parameters/Token'
         - $ref: '#/components/parameters/Revision'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
       responses:
         '200':
           description: The record is cleared if the move ended.
@@ -607,6 +617,34 @@ components:
       schema:
         type: string
         pattern: '^[0-9]+$'
+    StepKid:
+      name: X-Knotrel-Transfer-Step-Kid
+      in: header
+      required: true
+      description: |
+        The identifier of the destination's signing key that signed the step (layout 2,
+        ADR 0052): the key registered at `admin/keys/<destination>/<kid>`, 32
+        lowercase hexadecimal characters for a node's Ed25519 key.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{1,64}$'
+    StepSignature:
+      name: X-Knotrel-Transfer-Step-Signature
+      in: header
+      required: true
+      description: |
+        The destination's Ed25519 signature of the step, 128 lowercase hexadecimal characters
+        (layout 2, ADR 0052). It signs, under the domain `knotrel/v1/transfer-step`,
+        the step, the cluster's layout identifier, the graph, the epoch, the source, the
+        destination, the SHA-256 of the transfer token, a revision and the key identifier. The
+        revision is, for `begin`, that of the pending move request the step answers (not sent:
+        the source reads the request), and otherwise that of
+        `X-Knotrel-Migration-Revision` (0 without one). The source checks it, before it reads
+        the graph or writes anything for the step, against the destination's key record read
+        at etcd's current revision, which must be active; in both internal TLS modes.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{128}$'
     Destination:
       name: X-Knotrel-Transfer-Destination
       in: header
@@ -658,17 +696,20 @@ components:
     StepRefused:
       description: |
         `transfer_refused`, nothing written: the node runs control-plane layout 1, where the
-        destination writes the record; or, for `commit` and `abort`, the token does not match
-        the open migration; or, with internal mutual TLS, the client certificate does not
-        identify the destination the request names.
+        destination writes the record; or the step's signature is missing, malformed, made
+        with a key that is not an active key of the destination the request names, or made
+        for another step, move, epoch, token or revision (ADR 0052); or, for
+        `commit` and `abort`, the token does not match the open migration; or, with internal
+        mutual TLS, the client certificate does not identify the destination the request
+        names.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
     StepUnavailable:
       description: |
-        `transfer_unavailable`: the source's control plane cannot be reached, and nothing was
-        written; retry. `migration_outcome_unknown`: the step may or may not have been written;
+        `transfer_unavailable`: the source's control plane cannot be reached, so neither the
+        destination's key nor anything else could be read, and nothing was written; retry. `migration_outcome_unknown`: the step may or may not have been written;
         read the record.
       content:
         application/json:
