@@ -312,23 +312,6 @@ fn forget_auth_seen(data_dir: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
-/// The startup check of etcd authentication ([ADR 0035] decision 1), for
-/// the node whose data directory is `data_dir`:
-///
-/// - `none` deletes the record that a `transition` node saw
-///   authentication on;
-/// - `password`, or a `transition` node that saw authentication on,
-///   refuses to start while etcd has authentication off;
-/// - a `transition` node that finds authentication on records it.
-///
-/// An etcd that cannot be reached proves nothing: the node's probe checks
-/// again every [`AUTH_PROBE_INTERVAL`].
-///
-/// # Errors
-///
-/// The reason the node must not start.
-///
-/// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
 /// What a node in mode `none` says when etcd has authentication on: the
 /// mode it runs, and the modes that sign in. `reason` is etcd's answer.
 fn auth_required(reason: &str) -> String {
@@ -345,6 +328,25 @@ fn auth_required(reason: &str) -> String {
 /// while etcd has authentication on.
 const AUTH_REQUIRED_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
+/// The startup check of etcd authentication ([ADR 0035] decision 1), for
+/// the node whose data directory is `data_dir`:
+///
+/// - `none` refuses to start while etcd has authentication on (etcd
+///   answers its requests without credentials with "user name is empty"),
+///   and otherwise deletes the record that a `transition` node saw
+///   authentication on;
+/// - `password`, or a `transition` node that saw authentication on,
+///   refuses to start while etcd has authentication off;
+/// - a `transition` node that finds authentication on records it.
+///
+/// An etcd that cannot be reached proves nothing: the node's probe checks
+/// again every [`AUTH_PROBE_INTERVAL`].
+///
+/// # Errors
+///
+/// The reason the node must not start.
+///
+/// [ADR 0035]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0035-per-node-etcd-authentication.md
 pub(crate) async fn verify_etcd_auth(
     link: &ControlPlaneLink,
     data_dir: &std::path::Path,
