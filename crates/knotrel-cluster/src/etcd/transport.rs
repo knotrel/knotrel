@@ -2,7 +2,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -179,8 +179,15 @@ fn tls_config(
         .map_err(|error| invalid("key file", key_file, error.to_string()))
 }
 
-/// An open connection and the host it was opened to.
-type Connection = (SendRequest<Full<Bytes>>, String);
+/// An open connection and the index of the endpoint it was opened to.
+type Connection = (SendRequest<Full<Bytes>>, usize);
+
+/// No endpoint chosen yet, in the cell a request records its endpoint in.
+const NONE: usize = usize::MAX;
+
+/// The gateway path of a lease keep-alive, which has a shorter time limit
+/// ([`Transport::limit`]).
+pub(crate) const KEEP_ALIVE: &str = "/v3/lease/keepalive";
 
 /// The connections of one [`Lane`]: at most `permits` in use at once, each
 /// given back to `idle` after a complete answer. A call holds a permit
@@ -204,16 +211,44 @@ impl Pool {
 }
 
 /// Connection pools over the configured endpoints, one per [`Lane`].
+///
+/// # A member that stops answering
+///
+/// A member can accept connections and then never answer: behind a
+/// network partition that drops packets, a TCP connection attempt waits
+/// for the kernel's own limit (75 s or more), and a proxy in front of a
+/// cut-off member accepts and then hangs. Three rules keep such a member
+/// from holding up the node while other members answer:
+///
+/// - Connecting to one endpoint is limited to the call's time limit
+///   divided by the number of endpoints, so a call tries every endpoint
+///   before its time runs out instead of waiting on the first.
+/// - An endpoint that fails to connect, or does not connect in time, or
+///   on whose connection a request gets no answer in time, is *avoided*:
+///   if it was the preferred endpoint, the next one becomes preferred, and
+///   every idle connection to it, in both lanes, is closed. Nothing else
+///   remembers it: the next successful connection sets the preferred
+///   endpoint again, so a member that answered slowly once is used again
+///   as soon as it is the first to accept a connection.
+/// - A keep-alive has a third of the request timeout
+///   ([`Transport::limit`]), so a keep-alive lost on a silent member leaves
+///   time to renew through another member before the lease deadline.
+///
+/// Whether a request may have been delivered is unchanged: a request that
+/// timed out on an open connection is [`Failure::Sent`], and the transport
+/// never sends it again; only a call that sent nothing moves on to another
+/// endpoint.
 pub(crate) struct Transport {
     endpoints: Vec<Endpoint>,
     connector: TlsConnector,
     timeout: Duration,
-    /// Index of the endpoint to try first: the last one that answered.
+    /// Index of the endpoint to try first: the last one that accepted a
+    /// connection, or the one after an endpoint that was avoided.
     preferred: AtomicUsize,
     catalog: Pool,
     lease: Pool,
     /// Told of every request's outcome and duration, for metrics.
-    observer: Option<Arc<dyn EtcdObserver>>,
+    observer: RwLock<Option<Arc<dyn EtcdObserver>>>,
 }
 
 impl std::fmt::Debug for Transport {
@@ -248,23 +283,81 @@ impl Transport {
             preferred: AtomicUsize::new(0),
             catalog: Pool::new(CATALOG_CONNECTIONS),
             lease: Pool::new(LEASE_CONNECTIONS),
-            observer: None,
+            observer: RwLock::new(None),
         })
     }
 
     /// Tells `observer` of every request from now on.
-    pub(crate) fn set_observer(&mut self, observer: Arc<dyn EtcdObserver>) {
-        self.observer = Some(observer);
+    pub(crate) fn set_observer(&self, observer: Arc<dyn EtcdObserver>) {
+        *self
+            .observer
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(observer);
     }
 
     /// The observer told of every request, if any.
-    pub(crate) fn observer(&self) -> Option<&Arc<dyn EtcdObserver>> {
-        self.observer.as_ref()
+    pub(crate) fn observer(&self) -> Option<Arc<dyn EtcdObserver>> {
+        self.observer
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The request timeout.
+    pub(crate) fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// How many endpoints are configured.
+    pub(crate) fn endpoint_count(&self) -> usize {
+        self.endpoints.len()
+    }
+
+    /// The time limit of a call to `path`: a third of the request timeout
+    /// for a keep-alive, the whole timeout for any other call.
+    ///
+    /// A server renews its lease every 3 s, tries again 1 s after a failed
+    /// renewal, and stops serving 9 s after sending the last renewal that
+    /// succeeded (10 s lease, 1 s drift margin). With the default 5 s
+    /// timeout a keep-alive lasts at most 5/3 s. Say the member goes silent
+    /// right after a renewal sent at 0 s that took the whole 5/3 s: the
+    /// next renewal starts at 4.67 s and fails at 6.33 s, and the one after
+    /// it goes to another member at 7.33 s, 1.67 s before the deadline.
+    /// With the whole timeout, the failed renewal would end at 8 s and the
+    /// next one would start after the deadline. A server always uses the
+    /// default timeout.
+    ///
+    /// Authentication keeps the whole timeout although it uses the lease
+    /// lane: etcd checks the password with bcrypt, which a loaded member
+    /// can take seconds over, and a node authenticates again only after a
+    /// member answered that its token expired.
+    fn limit(&self, path: &str) -> Duration {
+        if path == KEEP_ALIVE {
+            self.timeout / 3
+        } else {
+            self.timeout
+        }
+    }
+
+    /// Avoids endpoint `index`, which failed to connect or left a request
+    /// unanswered: if it is the preferred endpoint, the next one becomes
+    /// preferred, and its idle connections in both lanes are closed.
+    fn avoid(&self, index: usize) {
+        let next = (index + 1) % self.endpoints.len();
+        let _ = self
+            .preferred
+            .compare_exchange(index, next, Ordering::Relaxed, Ordering::Relaxed);
+        for pool in [&self.catalog, &self.lease] {
+            pool.idle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .retain(|(_, endpoint)| *endpoint != index);
+        }
     }
 
     /// Reports a request to `path`, started at `started`, to the observer.
     fn observe<T>(&self, path: &str, started: tokio::time::Instant, result: &Result<T, Failure>) {
-        if let Some(observer) = &self.observer {
+        if let Some(observer) = self.observer() {
             let outcome = match result {
                 Ok(_) => EtcdOutcome::Success,
                 Err(Failure::Status { .. }) => EtcdOutcome::Error,
@@ -289,20 +382,30 @@ impl Transport {
     }
 
     /// Opens a connection to the first endpoint that accepts one, starting
-    /// with the preferred endpoint.
-    async fn connect(&self) -> Result<(SendRequest<Full<Bytes>>, String), Failure> {
+    /// with the preferred endpoint, within `limit` in all: each endpoint
+    /// has `limit` divided by the number of endpoints, so every endpoint
+    /// is tried in time even if each one hangs. An endpoint that fails or
+    /// runs out of time is avoided ([`Self::avoid`]). `trying` holds the
+    /// index of the endpoint being tried, for a caller that runs out of
+    /// time first.
+    async fn connect(&self, limit: Duration, trying: &AtomicUsize) -> Result<Connection, Failure> {
         let first = self.preferred.load(Ordering::Relaxed);
+        let each = limit / u32::try_from(self.endpoints.len()).unwrap_or(u32::MAX);
         let mut errors = Vec::new();
         for offset in 0..self.endpoints.len() {
             let index = (first + offset) % self.endpoints.len();
             let endpoint = &self.endpoints[index];
-            match self.connect_to(endpoint).await {
-                Ok(sender) => {
+            trying.store(index, Ordering::Relaxed);
+            let error = match tokio::time::timeout(each, self.connect_to(endpoint)).await {
+                Ok(Ok(sender)) => {
                     self.preferred.store(index, Ordering::Relaxed);
-                    return Ok((sender, endpoint.host.clone()));
+                    return Ok((sender, index));
                 }
-                Err(error) => errors.push(format!("{}:{}: {error}", endpoint.host, endpoint.port)),
-            }
+                Ok(Err(error)) => error,
+                Err(_) => format!("no connection within {} ms", each.as_millis()),
+            };
+            self.avoid(index);
+            errors.push(format!("{}:{}: {error}", endpoint.host, endpoint.port));
         }
         Err(Failure::NotSent(format!(
             "cannot connect to etcd: {}",
@@ -331,24 +434,31 @@ impl Transport {
         Ok(sender)
     }
 
-    /// An idle connection of `pool` that is still open, or a new one.
-    /// The caller holds one of the pool's permits.
-    async fn sender(&self, pool: &Pool) -> Result<Connection, Failure> {
+    /// An idle connection of `pool` that is still open, or a new one
+    /// opened within `limit`. The caller holds one of the pool's permits;
+    /// `trying` receives the index of the connection's endpoint.
+    async fn sender(
+        &self,
+        pool: &Pool,
+        limit: Duration,
+        trying: &AtomicUsize,
+    ) -> Result<Connection, Failure> {
         loop {
             let idle = pool
                 .idle
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .pop();
-            let Some((mut sender, host)) = idle else {
+            let Some((mut sender, index)) = idle else {
                 break;
             };
             if sender.ready().await.is_ok() {
-                return Ok((sender, host));
+                trying.store(index, Ordering::Relaxed);
+                return Ok((sender, index));
             }
         }
         pool.opened.fetch_add(1, Ordering::Relaxed);
-        self.connect().await
+        self.connect(limit, trying).await
     }
 
     /// Keeps a connection that answered completely for the next call. The
@@ -390,9 +500,10 @@ impl Transport {
 
     /// Posts a JSON body to `path` on a connection of `lane`, with the
     /// authentication `token` if any, and returns the JSON answer. Waits for
-    /// a free connection at most the request timeout, and nothing is sent
-    /// if none frees up; the request itself then has the request timeout
-    /// too.
+    /// a free connection at most the call's time limit ([`Self::limit`]),
+    /// and nothing is sent if none frees up; the request itself, connecting
+    /// included, then has that limit too. An endpoint whose connection
+    /// leaves the request unanswered in time is avoided.
     pub(crate) async fn post(
         &self,
         lane: Lane,
@@ -414,31 +525,47 @@ impl Transport {
         token: Option<&str>,
     ) -> Result<serde_json::Value, Failure> {
         let pool = self.pool(lane);
-        let Ok(Ok(_permit)) = tokio::time::timeout(self.timeout, pool.permits.acquire()).await
-        else {
+        let limit = self.limit(path);
+        let Ok(Ok(_permit)) = tokio::time::timeout(limit, pool.permits.acquire()).await else {
             return Err(Failure::NotSent(format!(
                 "every etcd connection stayed busy for {} ms",
-                self.timeout.as_millis()
+                limit.as_millis()
             )));
         };
-        match tokio::time::timeout(self.timeout, self.post_inner(pool, path, body, token)).await {
+        let trying = AtomicUsize::new(NONE);
+        let call = self.post_inner(pool, limit, &trying, path, body, token);
+        match tokio::time::timeout(limit, call).await {
             Ok(result) => result,
-            Err(_) => Err(Failure::Sent(format!(
-                "no answer from etcd within {} ms",
-                self.timeout.as_millis()
-            ))),
+            Err(_) => {
+                self.avoid_tried(&trying);
+                Err(Failure::Sent(format!(
+                    "no answer from etcd within {} ms",
+                    limit.as_millis()
+                )))
+            }
+        }
+    }
+
+    /// Avoids the endpoint `trying` names, if any: a call ran out of time
+    /// on it.
+    fn avoid_tried(&self, trying: &AtomicUsize) {
+        let index = trying.load(Ordering::Relaxed);
+        if index != NONE {
+            self.avoid(index);
         }
     }
 
     async fn post_inner(
         &self,
         pool: &Pool,
+        limit: Duration,
+        trying: &AtomicUsize,
         path: &str,
         body: Vec<u8>,
         token: Option<&str>,
     ) -> Result<serde_json::Value, Failure> {
-        let (mut sender, host) = self.sender(pool).await?;
-        let request = Self::request(path, &host, body, token)?;
+        let (mut sender, index) = self.sender(pool, limit, trying).await?;
+        let request = Self::request(path, &self.endpoints[index].host, body, token)?;
         let response = sender
             .send_request(request)
             .await
@@ -450,7 +577,7 @@ impl Transport {
             .await
             .map_err(|error| Failure::Sent(error.to_string()))?
             .to_bytes();
-        Self::give_back(pool, (sender, host));
+        Self::give_back(pool, (sender, index));
         let value: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|error| Failure::Sent(format!("invalid answer from etcd: {error}")))?;
         if status.is_success() && value.get("error").is_none() {
@@ -463,16 +590,17 @@ impl Transport {
     /// Posts a JSON body to `path` on a connection of its own, with the
     /// authentication `token` if any, and returns the streamed answer, for
     /// watches. Only connecting and the response head are bounded by the
-    /// timeout.
+    /// timeout; an endpoint that leaves the head unanswered is avoided.
     pub(crate) async fn stream(
         &self,
         path: &str,
         body: Vec<u8>,
         token: Option<&str>,
     ) -> Result<Incoming, Failure> {
+        let trying = AtomicUsize::new(NONE);
         let open = async {
-            let (mut sender, host) = self.connect().await?;
-            let request = Self::request(path, &host, body, token)?;
+            let (mut sender, index) = self.connect(self.timeout, &trying).await?;
+            let request = Self::request(path, &self.endpoints[index].host, body, token)?;
             let response = sender
                 .send_request(request)
                 .await
@@ -491,9 +619,13 @@ impl Transport {
             Ok(response.into_body())
         };
         let started = tokio::time::Instant::now();
-        let result = tokio::time::timeout(self.timeout, open)
-            .await
-            .unwrap_or_else(|_| Err(Failure::Sent("no answer from etcd".to_owned())));
+        let result = match tokio::time::timeout(self.timeout, open).await {
+            Ok(result) => result,
+            Err(_) => {
+                self.avoid_tried(&trying);
+                Err(Failure::Sent("no answer from etcd".to_owned()))
+            }
+        };
         self.observe(path, started, &result);
         result
     }
@@ -763,7 +895,7 @@ mod tests {
         })
         .await;
         let recorder = Arc::new(Recorder::default());
-        let mut client = transport(vec![endpoint], Duration::from_millis(300));
+        let client = transport(vec![endpoint], Duration::from_millis(300));
         client.set_observer(Arc::clone(&recorder) as Arc<dyn EtcdObserver>);
         client
             .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
@@ -779,7 +911,7 @@ mod tests {
             .post(Lane::Lease, "/v3/auth/authenticate", b"{}".to_vec(), None)
             .await;
         let _ = client.stream("/v3/watch", b"{}".to_vec(), None).await;
-        let mut unreachable = transport(
+        let unreachable = transport(
             vec!["https://127.0.0.1:1".to_owned()],
             // Long enough for a refused connection on every platform:
             // Windows retries a refused connection for about 2 seconds.
@@ -996,5 +1128,150 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(hung, Failure::Sent(_)), "{hung:?}");
+    }
+
+    // ----- A member that stops answering ----------------------------------
+    //
+    // A cut-off member can accept connections and never answer. The first
+    // three tests fail on the transport of knotrel 1.5.0 to 1.7.0, which
+    // waited on such a member for the whole request timeout and tried it
+    // first again on the next call.
+
+    use super::super::fake::serve_silent;
+    use std::sync::atomic::AtomicBool;
+
+    const KEEP_ALIVE_PATH: &str = "/v3/lease/keepalive";
+
+    /// A server that answers `{}` until `silent` is set, then never again,
+    /// on new connections as on pooled ones; `seen` counts its requests.
+    async fn falls_silent(silent: Arc<AtomicBool>, seen: Arc<AtomicUsize>) -> String {
+        serve(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            if silent.load(Ordering::SeqCst) {
+                Reply::Hang
+            } else {
+                Reply::Json(200, "{}".into())
+            }
+        })
+        .await
+    }
+
+    async fn healthy() -> String {
+        serve(|_, _| Reply::Json(200, "{}".into())).await
+    }
+
+    #[tokio::test]
+    async fn a_member_that_never_finishes_tls_does_not_hold_up_a_call() {
+        let timeout = Duration::from_secs(2);
+        let client = transport(vec![serve_silent().await, healthy().await], timeout);
+        let started = tokio::time::Instant::now();
+        client
+            .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+            .await
+            .unwrap();
+        // Connecting to the silent member had half the timeout.
+        assert!(started.elapsed() < timeout, "{:?}", started.elapsed());
+        // The next call starts on the member that answered.
+        let started = tokio::time::Instant::now();
+        client
+            .post(Lane::Lease, KEEP_ALIVE_PATH, b"{}".to_vec(), None)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < timeout / 4, "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_request_unanswered_after_tls_sends_the_next_call_elsewhere() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&seen);
+        let hanging = serve(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Reply::Hang
+        })
+        .await;
+        let client = transport(vec![hanging, healthy().await], Duration::from_millis(600));
+        // A write that got no answer may have applied: it is reported so,
+        // and the transport does not send it again.
+        let failure = client
+            .post(Lane::Catalog, "/v3/kv/txn", b"{}".to_vec(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(&failure, Failure::Sent(_)), "{failure:?}");
+        assert!(failure.for_write().may_have_applied());
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+        // The next calls go to the other member.
+        for _ in 0..3 {
+            client
+                .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn pooled_connections_to_a_member_that_falls_silent_are_closed_in_both_lanes() {
+        let silent = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let first = falls_silent(Arc::clone(&silent), Arc::clone(&seen)).await;
+        let timeout = Duration::from_millis(900);
+        let client = transport(vec![first, healthy().await], timeout);
+        // Both lanes keep an idle connection to the first member.
+        client
+            .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+            .await
+            .unwrap();
+        client
+            .post(Lane::Lease, KEEP_ALIVE_PATH, b"{}".to_vec(), None)
+            .await
+            .unwrap();
+        silent.store(true, Ordering::SeqCst);
+        // The keep-alive on the pooled connection gets no answer and gives
+        // up within a third of the timeout.
+        let started = tokio::time::Instant::now();
+        let failure = client
+            .post(Lane::Lease, KEEP_ALIVE_PATH, b"{}".to_vec(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(failure, Failure::Sent(_)), "{failure:?}");
+        assert!(started.elapsed() < timeout / 2, "{:?}", started.elapsed());
+        // The next keep-alive and catalog call both go to the other member:
+        // the idle catalog connection to the silent one was closed too.
+        let started = tokio::time::Instant::now();
+        client
+            .post(Lane::Lease, KEEP_ALIVE_PATH, b"{}".to_vec(), None)
+            .await
+            .unwrap();
+        client
+            .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+            .await
+            .unwrap();
+        assert!(started.elapsed() < timeout / 2, "{:?}", started.elapsed());
+        assert_eq!(seen.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_member_avoided_after_one_slow_answer_is_used_again() {
+        let answers = AtomicUsize::new(0);
+        // The first answer of the first member comes too late.
+        let slow_once = serve(move |_, _| {
+            if answers.fetch_add(1, Ordering::SeqCst) == 0 {
+                Reply::After(Duration::from_millis(600), "{}".into())
+            } else {
+                Reply::Json(200, "{}".into())
+            }
+        })
+        .await;
+        let silent = Arc::new(AtomicBool::new(false));
+        let second = falls_silent(Arc::clone(&silent), Arc::new(AtomicUsize::new(0))).await;
+        let client = transport(vec![slow_once, second], Duration::from_millis(300));
+        let range = || client.post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None);
+        assert!(range().await.is_err());
+        // The second member answers instead, until it falls silent.
+        range().await.unwrap();
+        silent.store(true, Ordering::SeqCst);
+        assert!(range().await.is_err());
+        // The first member is preferred again, and answers.
+        range().await.unwrap();
     }
 }

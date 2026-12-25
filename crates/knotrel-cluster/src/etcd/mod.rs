@@ -140,7 +140,9 @@ impl EtcdConfig {
 /// other failure is [`ControlPlaneError::Unavailable`].
 #[derive(Debug)]
 pub struct EtcdControlPlane {
-    transport: Transport,
+    /// Shared with the watches, which open their stream again on their
+    /// own ([`watch::EtcdWatcher`]).
+    transport: Arc<Transport>,
     layout: Layout,
     auth: Arc<auth::Authenticator>,
 }
@@ -220,7 +222,7 @@ impl EtcdControlPlane {
         )?;
         let auth = Arc::new(auth::Authenticator::new(auth, &config.prefix)?);
         Ok(Self {
-            transport,
+            transport: Arc::new(transport),
             layout: Layout::new(&config.prefix),
             auth,
         })
@@ -230,7 +232,7 @@ impl EtcdControlPlane {
     /// gateway call, how it ended and how long it took. A server uses it for
     /// its etcd metrics.
     #[must_use]
-    pub fn with_observer(mut self, observer: std::sync::Arc<dyn EtcdObserver>) -> Self {
+    pub fn with_observer(self, observer: std::sync::Arc<dyn EtcdObserver>) -> Self {
         self.transport.set_observer(observer);
         self
     }
@@ -829,7 +831,7 @@ impl ControlPlane for EtcdControlPlane {
         Box::pin(async move {
             let request = json!({"ID": lease.get().to_string()});
             let answer = self
-                .lease_call("/v3/lease/keepalive", &request)
+                .lease_call(transport::KEEP_ALIVE, &request)
                 .await
                 .map_err(Failure::for_read)?;
             kept_alive(&answer, lease)
@@ -1393,16 +1395,11 @@ impl ControlPlane for EtcdControlPlane {
         after: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Box<dyn Watcher>>> {
         Box::pin(async move {
-            let prefix = watch::prefix(&self.layout, &scope);
-            let request = json!({"create_request": {
-                "key": base64_encode(prefix.as_bytes()),
-                "range_end": base64_encode(&prefix_end(&prefix)),
-                "start_revision": (after.get() + 1).to_string(),
-            }});
-            let body = serde_json::to_vec(&request).expect("a JSON value always encodes");
-            let stream = self
-                .auth
-                .stream(&self.transport, "/v3/watch", body)
+            let range = watch::WatchRange {
+                prefix: watch::prefix(&self.layout, &scope),
+                start: after.get() + 1,
+            };
+            let stream = watch::open(&self.transport, &self.auth, &range, range.start)
                 .await
                 .map_err(Failure::for_read)?;
             let watcher: Box<dyn Watcher> = Box::new(watch::EtcdWatcher::new(
@@ -1410,6 +1407,8 @@ impl ControlPlane for EtcdControlPlane {
                 self.layout.clone(),
                 scope,
                 Arc::clone(&self.auth),
+                Arc::clone(&self.transport),
+                range,
             ));
             Ok(watcher)
         })

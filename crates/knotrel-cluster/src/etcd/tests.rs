@@ -744,3 +744,60 @@ async fn lease_calls_use_their_own_connections() {
     assert_eq!(cp.transport.opened(Lane::Lease), 1);
     assert_eq!(cp.transport.opened(Lane::Catalog), 0);
 }
+
+/// A watch on a member that falls silent is opened again on another
+/// member, from the revision after the last event (#409). On knotrel 1.5.0
+/// to 1.7.0 the watch waited for the silent member forever.
+#[tokio::test]
+async fn a_watch_on_a_member_that_falls_silent_moves_to_another() {
+    use super::fake::{Reply, fixture, serve};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let created = r#"{"result":{"created":true}}"#.to_owned();
+    // The first member answers the first watch, then falls silent.
+    let watches = AtomicUsize::new(0);
+    let first_created = created.clone();
+    let first = serve(move |_, _| {
+        if watches.fetch_add(1, Ordering::SeqCst) == 0 {
+            Reply::ChunksThenHang(vec![first_created.clone()])
+        } else {
+            Reply::Hang
+        }
+    })
+    .await;
+    let message = json!({"result": {
+        "header": {"revision": "9"},
+        "events": [event(&Key::Entry(graph("g")), &codec::encode_entry(&entry("g")), 9, None)],
+    }})
+    .to_string();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&starts);
+    let second = serve(move |_, body| {
+        let request: Json = serde_json::from_str(body).unwrap();
+        let start = request["create_request"]["start_revision"].clone();
+        recorded.lock().unwrap().push(start);
+        Reply::ChunksThenHang(vec![created.clone(), message.clone()])
+    })
+    .await;
+    let mut config = EtcdConfig::new(
+        vec![first, second],
+        fixture("ca.pem"),
+        fixture("client.pem"),
+        fixture("client-key.pem"),
+    );
+    config.prefix = "/k/".into();
+    config.request_timeout = Duration::from_millis(200);
+    let cp = EtcdControlPlane::connect(config).unwrap();
+    let mut watcher = cp
+        .watch(WatchScope::Catalog, Revision::new(8))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), watcher.next())
+        .await
+        .expect("the watch left the silent member")
+        .unwrap();
+    assert_eq!(event.revision, Revision::new(9));
+    assert!(matches!(event.change, Change::Graph(_)), "{event:?}");
+    // It resumed where it stood: from revision 9, the one after 8.
+    assert_eq!(*starts.lock().unwrap(), [json!("9")]);
+}

@@ -1015,6 +1015,141 @@ async fn writes_survive_leader_changes_and_partitions() {
     assert!(page.entries.iter().all(|entry| entry.value.owner == a.id));
 }
 
+/// Reconnects member e`<i>` when dropped, so a failed test leaves no
+/// member cut off for the next one.
+struct Reconnect<'a>(&'a Env, &'static str);
+
+impl Drop for Reconnect<'_> {
+    fn drop(&mut self) {
+        self.0.hook("partition.sh", &[self.1, "off"]);
+    }
+}
+
+/// A node whose etcd member falls silent keeps its lease, goes on writing
+/// and keeps its watch, through the other two members (#409).
+///
+/// Deterministic: every member answers at first, so the node's catalog and
+/// lease connections and its watch all go to e1, the first endpoint; e1 is
+/// cut off right after a renewal. The lease has the server's timing
+/// (10 s, renewed every 3 s and 1 s after a failure, local deadline 9 s
+/// after sending the renewal), with the default 5 s request timeout. Before
+/// the fix the renewals stayed on e1 until the deadline passed.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
+    use crate::model::{Change, WatchScope};
+
+    const RENEW_EVERY: Duration = Duration::from_secs(3);
+    const RETRY: Duration = Duration::from_secs(1);
+    const LOCAL: Duration = Duration::from_secs(9);
+    let env = env();
+    assert_eq!(
+        env.config().request_timeout,
+        EtcdConfig::DEFAULT_REQUEST_TIMEOUT
+    );
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    // The server-paced lease has a client of its own, as node a, whose
+    // only traffic is its renewals: its pooled lease connection to e1 is
+    // the one that falls silent, with no other call to notice it first.
+    let renewer = env.client("a", "a-password");
+    let lease = renewer
+        .grant_lease(LeaseTtl::from_secs(10).unwrap())
+        .await
+        .expect("grants")
+        .lease;
+    create(&a, &gid("before")).await.expect("creates");
+    let start = a.cp.current_revision().await.expect("reads");
+    let mut watcher =
+        a.cp.watch(WatchScope::Catalog, start)
+            .await
+            .expect("watches");
+    let sent = Instant::now();
+    renewer.keep_alive(lease).await.expect("renews");
+    let mut deadline = sent + LOCAL;
+    env.hook("partition.sh", &["1", "on"]);
+    let _reconnect = Reconnect(&env, "1");
+    let cut = Instant::now();
+
+    // The server's renewal loop, for 25 s.
+    let renewing = async {
+        let mut pause = RENEW_EVERY;
+        let mut failures = 0;
+        while cut.elapsed() < Duration::from_secs(25) {
+            tokio::time::sleep(pause).await;
+            let sent = Instant::now();
+            let renewed = renewer.keep_alive(lease).await;
+            assert!(
+                Instant::now() < deadline,
+                "the lease deadline passed {:?} after e1 was cut off",
+                cut.elapsed()
+            );
+            eprintln!(
+                "renewal at {:.2} s after the cut: {} in {} ms",
+                (sent - cut).as_secs_f64(),
+                if renewed.is_ok() { "renewed" } else { "failed" },
+                sent.elapsed().as_millis()
+            );
+            if renewed.is_ok() {
+                deadline = sent + LOCAL;
+                pause = RENEW_EVERY;
+            } else {
+                failures += 1;
+                pause = RETRY;
+            }
+        }
+        failures
+    };
+    // Creations while e1 is cut off: a pooled connection to e1 costs one
+    // request timeout, then another member answers.
+    let writing = async {
+        let mut slowest = Duration::ZERO;
+        for i in 0..4 {
+            let g = gid(&format!("during-{i}"));
+            let began = Instant::now();
+            loop {
+                assert!(
+                    began.elapsed() < Duration::from_secs(12),
+                    "{g} not created in 12 s"
+                );
+                match create(&a, &g).await {
+                    Ok(_) | Err(ControlPlaneError::Conflict(Conflict::GraphExists)) => break,
+                    Err(
+                        ControlPlaneError::OutcomeUnknown(_) | ControlPlaneError::Unavailable(_),
+                    ) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(other) => panic!("{g}: {other:?}"),
+                }
+            }
+            slowest = slowest.max(began.elapsed());
+        }
+        eprintln!(
+            "slowest creation while e1 was cut off: {} ms",
+            slowest.as_millis()
+        );
+        // The watch delivers the first of them: it left e1 by itself.
+        let watched = gid("during-0");
+        let began = Instant::now();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(30), watcher.next())
+                .await
+                .expect("the watch left the silent member within 30 s")
+                .expect("the watch goes on");
+            if matches!(&event.change, Change::Graph(entry) if entry.value.graph == watched) {
+                break;
+            }
+        }
+        eprintln!(
+            "watch event for {watched} {} ms after it was looked for, {:.1} s after the cut",
+            began.elapsed().as_millis(),
+            cut.elapsed().as_secs_f64()
+        );
+    };
+    let (failures, ()) = tokio::join!(renewing, writing);
+    eprintln!("renewals that failed while e1 was cut off: {failures}");
+}
+
 /// Key rotation and revocation (ADR 0045 decision 3, ADR 0047 decisions 6
 /// and 8): an old key is retired only once its handovers are taken, in one
 /// transaction with that check, and a revocation anchors the records whose

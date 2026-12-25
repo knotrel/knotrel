@@ -189,6 +189,18 @@ treat it as critical state.
 - **Run a dedicated etcd cluster** of three or five members, on separate
   machines or failure domains, with its data on low-latency disks. Do not
   share it with Kubernetes or another application.
+- **List every member** in `KNOTREL_CLUSTER_ETCD_ENDPOINTS`. A node talks to
+  one member at a time, the first one at startup, and moves to the next when
+  a member does not answer: one that is down, cut off by the network, or
+  that accepts connections and never answers (behind a proxy, for example).
+  Opening a connection to one member takes at most the 5 second request
+  timeout divided by the number of endpoints, a lease renewal at most a third
+  of it, and a watch that stays silent for 15 seconds is opened again on
+  another member. So while the other members answer, a node keeps its lease
+  and goes on serving. A request already sent to the silent member ends like
+  a timeout: for a write the outcome is unknown, and the node does not send
+  it again. Before 1.8.0 (unreleased), a node could stay on a member that
+  accepts connections without answering until its lease ran out.
 - **TLS with client certificates.** Start every member with
   `--client-cert-auth` and `--trusted-ca-file`, and with HTTPS client URLs
   only. Give each Knotrel node its own client certificate (extended key usage

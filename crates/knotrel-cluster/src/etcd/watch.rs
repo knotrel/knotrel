@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -13,9 +14,10 @@ use crate::model::{Change, Versioned, WatchEvent, WatchScope};
 use crate::plane::{BoxFuture, ControlPlaneResult, Watcher};
 
 use super::auth::{Authenticator, FENCED};
+use super::codec::prefix_end;
 use super::codec::{self, Key, Layout};
-use super::transport::{Failure, status_failure};
-use super::{Kv, gateway_error, int, kv, uint};
+use super::transport::{Failure, Transport, status_failure};
+use super::{Kv, base64_encode, gateway_error, int, kv, uint};
 
 /// The key prefix a scope watches. A graph's scope watches everything and
 /// filters, since its keys sit under several prefixes.
@@ -29,8 +31,58 @@ pub(super) fn prefix(layout: &Layout, scope: &WatchScope) -> String {
     }
 }
 
+/// The keys a watch covers and the revision it starts at.
+#[derive(Clone, Debug)]
+pub(super) struct WatchRange {
+    /// The watched prefix.
+    pub(super) prefix: String,
+    /// The first revision to deliver.
+    pub(super) start: u64,
+}
+
+impl WatchRange {
+    /// The gateway's `create_request` for this range from `start`.
+    fn request(&self, start: u64) -> Vec<u8> {
+        let request = serde_json::json!({"create_request": {
+            "key": base64_encode(self.prefix.as_bytes()),
+            "range_end": base64_encode(&prefix_end(&self.prefix)),
+            "start_revision": start.to_string(),
+        }});
+        serde_json::to_vec(&request).expect("a JSON value always encodes")
+    }
+}
+
+/// Opens a watch stream of `range` from revision `start`. A stream that
+/// was sent but not answered in time is opened again, once per endpoint:
+/// the transport avoids the endpoint that left it unanswered, so the next
+/// try goes to another member, and opening a watch changes nothing.
+pub(super) async fn open(
+    transport: &Transport,
+    auth: &Authenticator,
+    range: &WatchRange,
+    start: u64,
+) -> Result<Incoming, Failure> {
+    let body = range.request(start);
+    let mut tries = transport.endpoint_count();
+    loop {
+        tries -= 1;
+        match auth.stream(transport, "/v3/watch", body.clone()).await {
+            Err(Failure::Sent(_)) if tries > 0 => {}
+            other => return other,
+        }
+    }
+}
+
 /// A watch stream: etcd sends one JSON message per batch of events,
 /// `{"result": {"events": [..], ..}}`, one after another in the body.
+///
+/// A stream on a member that stops answering would wait forever: etcd
+/// sends nothing on a watch while no watched key changes, so silence alone
+/// cannot tell a quiet store from a silent member. When nothing arrives
+/// for three request timeouts ([`EtcdWatcher::idle`]), the watcher opens
+/// the stream again from the revision after the last event it decoded;
+/// the transport then connects to a member that answers. A quiet store
+/// costs one new stream per watch every 15 s with the default timeout.
 #[derive(Debug)]
 pub(super) struct EtcdWatcher {
     body: Incoming,
@@ -39,6 +91,11 @@ pub(super) struct EtcdWatcher {
     /// the node is fenced, since anyone may write to an etcd whose
     /// authentication was turned off.
     auth: Arc<Authenticator>,
+    /// The transport the stream is opened again on.
+    transport: Arc<Transport>,
+    range: WatchRange,
+    /// How long the stream may stay silent before it is opened again.
+    idle: Duration,
 }
 
 impl EtcdWatcher {
@@ -47,12 +104,38 @@ impl EtcdWatcher {
         layout: Layout,
         scope: WatchScope,
         auth: Arc<Authenticator>,
+        transport: Arc<Transport>,
+        range: WatchRange,
     ) -> Self {
+        let idle = Self::idle(transport.timeout());
         Self {
             body,
             decoder: Decoder::new(layout, scope),
             auth,
+            transport,
+            range,
+            idle,
         }
+    }
+
+    /// How long a stream may stay silent before it is opened again: three
+    /// request timeouts. Opening a stream takes at most one timeout per
+    /// endpoint, so a silent member is left within a few timeouts.
+    pub(super) fn idle(timeout: Duration) -> Duration {
+        timeout * 3
+    }
+
+    /// Opens the stream again after the last event decoded. Bytes of an
+    /// incomplete message are dropped: its events come again on the new
+    /// stream, since a revision's events arrive in one message.
+    async fn reopen(&mut self) -> ControlPlaneResult<()> {
+        let start = self.decoder.resume(self.range.start);
+        let body = open(&self.transport, &self.auth, &self.range, start)
+            .await
+            .map_err(Failure::for_read)?;
+        self.body = body;
+        self.decoder.drop_partial();
+        Ok(())
     }
 
     async fn next_event(&mut self) -> ControlPlaneResult<WatchEvent> {
@@ -63,7 +146,11 @@ impl EtcdWatcher {
             if let Some(event) = self.decoder.next()? {
                 return Ok(event);
             }
-            match self.body.frame().await {
+            let Ok(frame) = tokio::time::timeout(self.idle, self.body.frame()).await else {
+                self.reopen().await?;
+                continue;
+            };
+            match frame {
                 None => {
                     return Err(ControlPlaneError::Unavailable(
                         "etcd closed the watch".to_owned(),
@@ -92,6 +179,9 @@ pub(super) struct Decoder {
     buffer: Vec<u8>,
     /// Decoded events not yet returned.
     pending: VecDeque<WatchEvent>,
+    /// The highest revision of an event decoded, watched or not (0 for
+    /// none).
+    newest: u64,
     layout: Layout,
     scope: WatchScope,
 }
@@ -101,9 +191,21 @@ impl Decoder {
         Self {
             buffer: Vec::new(),
             pending: VecDeque::new(),
+            newest: 0,
             layout,
             scope,
         }
+    }
+
+    /// The revision to watch from again: the one after the newest event
+    /// decoded, or `start` if none was.
+    pub(super) fn resume(&self, start: u64) -> u64 {
+        start.max(self.newest + 1)
+    }
+
+    /// Drops the bytes of an incomplete message.
+    pub(super) fn drop_partial(&mut self) {
+        self.buffer.clear();
     }
 
     /// Appends received bytes.
@@ -165,6 +267,7 @@ impl Decoder {
             let kind = event.get("type");
             let deleted = kind.and_then(Json::as_str) == Some("DELETE") || int(kind) == Some(1);
             let pair = kv(event.get("kv").unwrap_or(&Json::Null))?;
+            self.newest = self.newest.max(pair.mod_revision);
             if let Some(change) = self.change(&pair, deleted)?
                 && self.scope.matches(&change)
             {
