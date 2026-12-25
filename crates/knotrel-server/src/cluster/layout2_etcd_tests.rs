@@ -1527,6 +1527,80 @@ async fn layout2_a_step_without_the_destinations_signature_writes_nothing() {
     crash(n1, n1_runtime, &n2).await;
 }
 
+/// A begin whose connection closes during the source's control-plane
+/// write, after etcd applied it, still counts as begun (ADR 0052): the
+/// destination aborts the move, the request stays pending (as when the
+/// destination does not learn the abort's outcome), and the captured begin
+/// replayed then opens nothing (409 `migration_aborted`, no record).
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_begin_dropped_during_its_write_is_not_replayed() {
+    use crate::migration::listener::PAUSE_AFTER_BEGIN;
+    use knotrel_cluster::{Epoch, MoveRequestState, TransferRequest, TransferToken};
+
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-dropped-n1"));
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
+    let idle = Role {
+        idle: true,
+        ..Role::default()
+    };
+    let n2 = env.node_with("n2", p2, k2, None, idle).await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let graph = GraphId::new(id.clone()).unwrap();
+    let token = TransferToken::generate().unwrap();
+    let to_n2 = TransferRequest {
+        graph: graph.clone(),
+        epoch: Epoch::new(1),
+        destination: ClusterNodeId::new("n2").unwrap(),
+        token: token.expose_hex(),
+    };
+    let requested = send(
+        &n1,
+        "POST",
+        &format!("/v1/cluster/graphs/{id}/move"),
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(
+        requested.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        requested.body
+    );
+
+    // The begin's handler is dropped once its write returned.
+    PAUSE_AFTER_BEGIN.lock().push(id.clone());
+    let dropped = tokio::time::timeout(
+        Duration::from_secs(5),
+        step(&n1, &n2, "begin", &to_n2, None),
+    )
+    .await;
+    PAUSE_AFTER_BEGIN.lock().retain(|g| *g != id);
+    assert!(dropped.is_err(), "the begin was answered: {dropped:?}");
+    let opened = migration(&n1, &id).await.expect("etcd applied the begin");
+
+    // The destination aborts; the request stays pending.
+    let (status, body) = step(&n1, &n2, "abort", &to_n2, Some(opened.revision)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cleared(&n1, &id, Duration::from_secs(30)).await;
+    let pending = n2.cluster().plane().move_request(graph.clone()).await;
+    let pending = pending.unwrap().expect("still requested");
+    assert_eq!(pending.value.state, MoveRequestState::Pending);
+
+    // The captured begin opens nothing.
+    let (status, body) = step(&n1, &n2, "begin", &to_n2, None).await;
+    assert_eq!(conflict(&body), "migration_aborted", "{status} {body}");
+    assert_eq!(migration(&n1, &id).await, None);
+    crash(n1, n1_runtime, &n2).await;
+}
+
 /// Internal mutual TLS on layout 2: a requested move between two nodes
 /// with mutual TLS completes, the source's steps identifying the
 /// destination by its certificate; a move request between a node with

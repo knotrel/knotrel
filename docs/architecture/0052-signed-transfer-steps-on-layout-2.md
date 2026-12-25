@@ -107,12 +107,16 @@ ownership". On layout 2 with `off` neither holds.
 - `begin` for a later request of the same move (an abort keeps the epoch,
   and the operator may request the same move again): refused, because
   the signature names the earlier request.
-- `begin` after its move ended, for the same request: the source keeps,
-  in memory, the request revision and token digest of each `begin` it
-  accepted, and refuses a repeat whose move is no longer open (409
-  `migration_aborted`), even while the request is still pending because
-  the destination did not learn the abort's outcome. Once the destination
-  failed or removed the request, it is refused anyway.
+- `begin` after its move ended, for the same request: the source records,
+  in memory, the request revision and token digest of each `begin` before
+  its write, under the same lock as the check, and refuses a repeat whose
+  move is no longer open (409 `migration_aborted`), even while the request
+  is still pending because the destination did not learn the abort's
+  outcome. A `begin` whose connection closed during the write counts as
+  written; only a write that definitely wrote nothing is forgotten. A
+  repeat while the first write is in flight answers an unknown outcome.
+  Once the destination failed or removed the request, a repeat is refused
+  anyway.
 - The one gap: a source restarted between that abort and the
   destination's failure of the request has forgotten the `begin`, and a
   replay then reopens the move with the old token. The destination's own
