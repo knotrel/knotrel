@@ -194,9 +194,15 @@ impl Begun {
     }
 
     /// Records the `begin` of `token` for the request at `request` of
-    /// `graph` as `write`.
+    /// `graph` as `write`. A later request replaces the graph's entry; an
+    /// earlier one (a `begin` of an older request settled or dropped late)
+    /// is ignored, since request revisions only grow and the later entry
+    /// must stay.
     fn set(&mut self, graph: &GraphId, request: Revision, token: [u8; 32], write: Write) {
         let entry = self.0.entry(graph.clone()).or_insert((request, Vec::new()));
+        if request < entry.0 {
+            return;
+        }
         if entry.0 != request {
             *entry = (request, Vec::new());
         }
