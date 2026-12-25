@@ -197,23 +197,29 @@ impl Authenticator {
 
     /// Opens a watch stream with the current token, re-authenticating and
     /// retrying once on a stale token. Refused at once while fenced.
+    /// Returns the stream and its endpoint; `after` is passed on to
+    /// [`Transport::stream`].
     pub(super) async fn stream(
         &self,
         transport: &Transport,
         path: &str,
         body: Vec<u8>,
-    ) -> Result<Incoming, Failure> {
+        after: Option<usize>,
+    ) -> Result<(Incoming, usize), Failure> {
         let token = self
             .token(transport, false, EtcdAuthReason::Initial)
             .await?;
-        match transport.stream(path, body.clone(), token.as_deref()).await {
+        match transport
+            .stream(path, body.clone(), token.as_deref(), after)
+            .await
+        {
             Err(failure) if self.retries(&failure, token.as_deref()) => {
                 self.invalidate(token.as_deref()).await;
                 let token = self
                     .token(transport, false, EtcdAuthReason::StaleToken)
                     .await?;
                 transport
-                    .stream(path, body, token.as_deref())
+                    .stream(path, body, token.as_deref(), after)
                     .await
                     .map_err(explain)
             }

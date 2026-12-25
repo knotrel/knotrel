@@ -105,6 +105,20 @@ impl Env {
         eprint!("{}", String::from_utf8_lossy(&output.stdout));
         assert!(output.status.success(), "hook {name} failed: {output:?}");
     }
+
+    /// Runs a fault hook while the test is already failing: reports a
+    /// failure instead of panicking again, which would abort the run.
+    fn hook_while_failing(&self, name: &str, args: &[&str]) {
+        match std::process::Command::new(self.hooks.join(name))
+            .args(args)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                eprint!("{}", String::from_utf8_lossy(&output.stdout));
+            }
+            other => eprintln!("hook {name} failed after the test failed: {other:?}"),
+        }
+    }
 }
 
 /// Resets etcd: authentication off, no user or role but root, no lease, no
@@ -962,6 +976,7 @@ async fn writes_survive_leader_changes_and_partitions() {
     let operator = reset(&env).await;
     let a = join(&env, &operator, "a").await;
     let b = join(&env, &operator, "b").await;
+    let _reconnect = Reconnect(&env, "1");
     let faults: [(&str, &[&str]); 5] = [
         ("leader-move.sh", &[]),
         ("leader-kill.sh", &[]),
@@ -1013,6 +1028,254 @@ async fn writes_survive_leader_changes_and_partitions() {
     let page = b.cp.all_graphs(None, 1000).await.expect("lists");
     assert_eq!(page.entries.len(), 20);
     assert!(page.entries.iter().all(|entry| entry.value.owner == a.id));
+}
+
+/// Reconnects member e`<i>` when dropped, then waits until each member can
+/// lead and is heard by the other two (`settle.sh`), so the next test
+/// starts from a whole cluster, also when this one failed. A reconnected
+/// member can keep stale connections to its peers for up to about 25 s, and
+/// a leader moved to it meanwhile is not heard.
+struct Reconnect<'a>(&'a Env, &'static str);
+
+impl Drop for Reconnect<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.hook_while_failing("partition.sh", &[self.1, "off"]);
+            self.0.hook_while_failing("settle.sh", &[]);
+        } else {
+            self.0.hook("partition.sh", &[self.1, "off"]);
+            self.0.hook("settle.sh", &[]);
+        }
+    }
+}
+
+/// A node whose etcd member falls silent keeps its lease, goes on writing
+/// and keeps its watch, through the other two members (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
+    member_stops_serving(Cut::Whole).await;
+}
+
+/// A node whose etcd member leads and loses its peers, while the node still
+/// reaches it, keeps its lease, goes on writing and keeps its watch (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_leading_member_loses_its_peers() {
+    member_stops_serving(Cut::PeersOfTheLeader).await;
+}
+
+/// A node whose etcd member follows and loses its peers, while the node
+/// still reaches it, keeps its lease, goes on writing and keeps its watch
+/// (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_following_member_loses_its_peers() {
+    member_stops_serving(Cut::PeersOfAFollower).await;
+}
+
+/// How member e1 stops serving in [`member_stops_serving`].
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// e1 loses its network. With Docker Desktop, connections to it are
+    /// accepted by the port forwarding and never answered; with Docker on
+    /// Linux, its port proxy breaks open connections and refuses new ones.
+    Whole,
+    /// e1 leads, then loses its peers; the node still reaches it.
+    PeersOfTheLeader,
+    /// e1 follows, then loses its peers; the node still reaches it.
+    PeersOfAFollower,
+}
+
+/// Member e1 stops serving as `cut` says; the node keeps its lease, goes on
+/// writing and keeps its watch, through the other two members.
+///
+/// Deterministic: every member answers at first, so the node's catalog and
+/// lease connections and its watch all go to e1, the first endpoint; e1 is
+/// cut off right after a renewal. The lease has the server's timing
+/// (10 s, renewed every 3 s and 1 s after a failure, local deadline 9 s
+/// after sending the renewal), with the default 5 s request timeout. Before
+/// the fix the renewals stayed on e1 until the deadline passed.
+async fn member_stops_serving(cut_how: Cut) {
+    use crate::model::{Change, WatchScope};
+
+    const RENEW_EVERY: Duration = Duration::from_secs(3);
+    const RETRY: Duration = Duration::from_secs(1);
+    const LOCAL: Duration = Duration::from_secs(9);
+    let env = env();
+    assert_eq!(
+        env.config().request_timeout,
+        EtcdConfig::DEFAULT_REQUEST_TIMEOUT
+    );
+    let operator = reset(&env).await;
+    match cut_how {
+        Cut::Whole => {}
+        Cut::PeersOfTheLeader => env.hook("leader-move.sh", &["1"]),
+        Cut::PeersOfAFollower => env.hook("leader-move.sh", &["2"]),
+    }
+    let a = join(&env, &operator, "a").await;
+    // The server-paced lease has a client of its own, as node a, whose
+    // only traffic is its renewals: its pooled lease connection to e1 is
+    // the one that falls silent, with no other call to notice it first.
+    let renewer = env.client("a", "a-password");
+    let lease = renewer
+        .grant_lease(LeaseTtl::from_secs(10).unwrap())
+        .await
+        .expect("grants")
+        .lease;
+    create(&a, &gid("before")).await.expect("creates");
+    let start = a.cp.current_revision().await.expect("reads");
+    let mut watcher =
+        a.cp.watch(WatchScope::Catalog, start)
+            .await
+            .expect("watches");
+    let sent = Instant::now();
+    renewer.keep_alive(lease).await.expect("renews");
+    let mut deadline = sent + LOCAL;
+    let how = match cut_how {
+        Cut::Whole => "on",
+        Cut::PeersOfTheLeader | Cut::PeersOfAFollower => "peers",
+    };
+    env.hook("partition.sh", &["1", how]);
+    let _reconnect = Reconnect(&env, "1");
+    let cut = Instant::now();
+    eprintln!("{cut_how:?}");
+
+    // The server's renewal loop, for 25 s.
+    let renewing = async {
+        let mut pause = RENEW_EVERY;
+        let mut failures = 0;
+        while cut.elapsed() < Duration::from_secs(25) {
+            tokio::time::sleep(pause).await;
+            let sent = Instant::now();
+            let renewed = renewer.keep_alive(lease).await;
+            assert!(
+                Instant::now() < deadline,
+                "the lease deadline passed {:?} after e1 was cut off",
+                cut.elapsed()
+            );
+            eprintln!(
+                "renewal at {:.2} s after the cut: {} in {} ms",
+                (sent - cut).as_secs_f64(),
+                if renewed.is_ok() { "renewed" } else { "failed" },
+                sent.elapsed().as_millis()
+            );
+            if renewed.is_ok() {
+                deadline = sent + LOCAL;
+                pause = RENEW_EVERY;
+            } else {
+                failures += 1;
+                pause = RETRY;
+            }
+        }
+        failures
+    };
+    // Creations while e1 is cut off: a pooled connection to e1 costs one
+    // request timeout, then another member answers.
+    let writing = async {
+        let mut slowest = Duration::ZERO;
+        for i in 0..4 {
+            let g = gid(&format!("during-{i}"));
+            let began = Instant::now();
+            loop {
+                assert!(
+                    began.elapsed() < Duration::from_secs(12),
+                    "{g} not created in 12 s"
+                );
+                match create(&a, &g).await {
+                    Ok(_) | Err(ControlPlaneError::Conflict(Conflict::GraphExists)) => break,
+                    Err(
+                        ControlPlaneError::OutcomeUnknown(_) | ControlPlaneError::Unavailable(_),
+                    ) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(other) => panic!("{g}: {other:?}"),
+                }
+            }
+            slowest = slowest.max(began.elapsed());
+        }
+        eprintln!(
+            "slowest creation while e1 was cut off: {} ms",
+            slowest.as_millis()
+        );
+        // The watch delivers the first of them. Where the cut leaves e1's
+        // connections open and silent (Docker Desktop's port forwarding),
+        // the watch leaves e1 by itself. Where it breaks them (Docker's
+        // port proxy on Linux), the watch reports Unavailable, and the node
+        // watches again from `start`, as the server's watch consumers do:
+        // no event after `start` is missed. Any other error fails.
+        let watched = gid("during-0");
+        let began = Instant::now();
+        let limit = began + Duration::from_secs(30);
+        let mut path = "silent";
+        loop {
+            let next = tokio::time::timeout_at(limit.into(), watcher.next())
+                .await
+                .expect("the watch delivered the event within 30 s");
+            let event = match next {
+                Ok(event) => event,
+                Err(ControlPlaneError::Unavailable(why)) => {
+                    eprintln!(
+                        "the watch broke {:.1} s after the cut ({why}); watching again",
+                        cut.elapsed().as_secs_f64()
+                    );
+                    path = "broken";
+                    watcher = loop {
+                        let opened = tokio::time::timeout_at(
+                            limit.into(),
+                            a.cp.watch(WatchScope::Catalog, start),
+                        )
+                        .await
+                        .expect("the watch reopened within 30 s");
+                        match opened {
+                            Ok(watcher) => break watcher,
+                            Err(ControlPlaneError::Unavailable(why)) => {
+                                eprintln!("reopening the watch: {why}");
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                            Err(other) => panic!("reopening the watch: {other:?}"),
+                        }
+                    };
+                    continue;
+                }
+                Err(other) => panic!("the watch goes on: {other:?}"),
+            };
+            if matches!(&event.change, Change::Graph(entry) if entry.value.graph == watched) {
+                break;
+            }
+        }
+        eprintln!(
+            "watch event for {watched} ({path} path) {} ms after it was looked for, {:.1} s after the cut",
+            began.elapsed().as_millis(),
+            cut.elapsed().as_secs_f64()
+        );
+    };
+    let (failures, ()) = tokio::join!(renewing, writing);
+    eprintln!("renewals that failed while e1 was cut off: {failures}");
+    // Leave the cluster settled for the next test: e1 back, and caught up
+    // with the others (a linearizable read on it alone answers at the
+    // current revision).
+    drop(_reconnect);
+    let target = renewer.current_revision().await.expect("reads");
+    let mut config = env.config();
+    config.endpoints = vec![env.endpoints[0].clone()];
+    let e1 = EtcdControlPlane::connect_with_auth(
+        config,
+        EtcdAuth::password("root", env.password_file("root", ROOT_PASSWORD)),
+    )
+    .expect("connects");
+    let settle = Instant::now();
+    while !matches!(e1.current_revision().await, Ok(revision) if revision >= target) {
+        assert!(
+            settle.elapsed() < Duration::from_secs(60),
+            "e1 did not catch up in 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "e1 caught up {} ms after it was reconnected",
+        settle.elapsed().as_millis()
+    );
 }
 
 /// Key rotation and revocation (ADR 0045 decision 3, ADR 0047 decisions 6
@@ -2168,6 +2431,7 @@ async fn the_watch_follows_the_catalog_through_faults() {
         }
         (catalog, breaks)
     });
+    let _reconnect = Reconnect(&env, "2");
     let faults: [(&str, &[&str]); 4] = [
         ("leader-move.sh", &[]),
         ("leader-kill.sh", &[]),

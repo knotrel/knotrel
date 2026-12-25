@@ -11,10 +11,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
 
 use crate::auth::AuthProbe;
 use crate::error::{Conflict, ControlPlaneError};
@@ -35,10 +36,11 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistrat
 use crate::rules;
 
 use super::super::transport::{Failure, status_failure};
-use super::super::{base64_encode, gateway_error, int, kv, prefix_end, uint};
+use super::super::watch::{self, EtcdWatcher, WatchRange};
+use super::super::{gateway_error, int, kv, uint};
 use super::codec;
 use super::mirror::{KeyChange, Mirror, Stored, invalid_event};
-use super::{EtcdLayout2, Who};
+use super::{EtcdLayout2, Store, Who};
 
 impl EtcdLayout2 {
     /// A point read of the logical state: `look` gets the logical view of
@@ -673,26 +675,31 @@ impl ControlPlane for EtcdLayout2 {
             let (snap, ()) = store.whole_at(after.get(), |_| ()).await?;
             let prefix = store.prefix().to_owned();
             let mirror = Mirror::new(&snap, &prefix, store.max_txn_ops);
-            let request = json!({"create_request": {
-                "key": base64_encode(prefix.as_bytes()),
-                "range_end": base64_encode(&prefix_end(&prefix)),
-                "start_revision": (snap.revision + 1).to_string(),
-            }});
-            let body = serde_json::to_vec(&request).expect("a JSON value always encodes");
-            let stream = store
-                .etcd
-                .auth
-                .stream(&store.etcd.transport, "/v3/watch", body)
-                .await
-                .map_err(Failure::for_read)?;
+            let range = WatchRange {
+                prefix: prefix.clone(),
+                start: snap.revision + 1,
+            };
+            let (stream, endpoint) = watch::open(
+                &store.etcd.transport,
+                &store.etcd.auth,
+                &range,
+                range.start,
+                None,
+            )
+            .await
+            .map_err(Failure::for_read)?;
             let watcher: Box<dyn Watcher> = Box::new(LogicalWatcher {
                 prefix,
                 scope,
                 body: stream,
+                endpoint,
                 buffer: Vec::new(),
                 revisions: VecDeque::new(),
                 pending: VecDeque::new(),
                 mirror,
+                idle: EtcdWatcher::idle(store.etcd.transport.timeout()),
+                store,
+                range,
             });
             Ok(watcher)
         })
@@ -702,6 +709,13 @@ impl ControlPlane for EtcdLayout2 {
 /// A watch of the logical changes of layout 2: one etcd watch on the
 /// prefix feeds a [`Mirror`], which derives the logical changes of each
 /// revision incrementally (see [`super::mirror`]).
+///
+/// Like [`EtcdWatcher`], it opens the etcd watch again, after the last
+/// revision received, when nothing arrives for three request timeouts:
+/// the member it was on may have stopped answering. As there, the reopened
+/// watch can end in [`ControlPlaneError::Compacted`] if that revision was
+/// compacted meanwhile, and each member that lost its peers and accepts
+/// the watch silently costs another three request timeouts.
 struct LogicalWatcher {
     prefix: String,
     scope: WatchScope,
@@ -712,6 +726,13 @@ struct LogicalWatcher {
     revisions: VecDeque<(u64, Vec<KeyChange>)>,
     pending: VecDeque<WatchEvent>,
     mirror: Mirror,
+    /// The index of the stream's endpoint.
+    endpoint: usize,
+    /// The store the watch is opened again on.
+    store: Arc<Store>,
+    range: WatchRange,
+    /// How long the stream may stay silent before it is opened again.
+    idle: Duration,
 }
 
 impl std::fmt::Debug for LogicalWatcher {
@@ -829,6 +850,28 @@ impl LogicalWatcher {
         }
     }
 
+    /// Opens the etcd watch again after the newest revision received,
+    /// applied or queued. Bytes of an incomplete message are dropped: a
+    /// revision's events arrive in one message, so they come again.
+    async fn reopen(&mut self) -> ControlPlaneResult<()> {
+        let newest = self
+            .revisions
+            .back()
+            .map_or(self.mirror.revision(), |(revision, _)| *revision);
+        let etcd = &self.store.etcd;
+        (self.body, self.endpoint) = watch::open(
+            &etcd.transport,
+            &etcd.auth,
+            &self.range,
+            newest + 1,
+            Some(self.endpoint),
+        )
+        .await
+        .map_err(Failure::for_read)?;
+        self.buffer.clear();
+        Ok(())
+    }
+
     async fn next_event(&mut self) -> ControlPlaneResult<WatchEvent> {
         loop {
             if let Some(event) = self.pending.pop_front() {
@@ -845,7 +888,11 @@ impl LogicalWatcher {
                 }
                 continue;
             }
-            match self.body.frame().await {
+            let Ok(frame) = tokio::time::timeout(self.idle, self.body.frame()).await else {
+                self.reopen().await?;
+                continue;
+            };
+            match frame {
                 None => {
                     return Err(ControlPlaneError::Unavailable(
                         "etcd closed the watch".to_owned(),
