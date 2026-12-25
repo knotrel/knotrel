@@ -271,7 +271,12 @@ impl Operator {
                 }
                 let mut ops = Vec::new();
                 if let Some(public_key) = public_key {
-                    let key = signing_key_key(x, &kid_of(public_key));
+                    let kid = kid_of(public_key);
+                    let key = signing_key_key(x, &kid);
+                    match key_state(&snap, &key) {
+                        None | Some(KeyState::Active) => {}
+                        Some(state) => return Err(no_comeback(x, &kid, state)),
+                    }
                     if !snap.entries.contains_key(&key) {
                         ops.push(Op::Put {
                             key,
@@ -422,6 +427,7 @@ impl Operator {
     pub(crate) async fn provision_plan(
         &self,
         x: &ClusterNodeId,
+        public_key: Option<&[u8]>,
     ) -> ControlPlaneResult<(bool, Provisioned)> {
         let limit = ops::max_nodes_on_etcd(self.store.max_txn_ops);
         let snap = self.store.base().await?;
@@ -429,6 +435,13 @@ impl Operator {
             return Err(ControlPlaneError::Invalid(
                 "layout 2 is not set up (no admin/members)".to_owned(),
             ));
+        }
+        if let Some(public_key) = public_key {
+            let kid = kid_of(public_key);
+            match key_state(&snap, &signing_key_key(x, &kid)) {
+                None | Some(KeyState::Active) => {}
+                Some(state) => return Err(no_comeback(x, &kid, state)),
+            }
         }
         let listed = snap.members.contains(x);
         let members = snap.members.len() + usize::from(!listed);
@@ -592,116 +605,638 @@ impl Operator {
 
     // ----- Signing keys (ADR 0045 decision 3, ADR 0047 decisions 6 and 8) -----
 
-    /// Registers a new active key of `x` (rotation, steps 1 and 2).
+    /// Registers a new active key of `x` (rotation, step 1). Registering
+    /// an active key again changes nothing; a key registered as retired or
+    /// revoked is refused, so a revoked key never verifies again.
     pub(crate) async fn add_key(
         &self,
         x: &ClusterNodeId,
         public_key: &[u8],
     ) -> ControlPlaneResult<Kid> {
         let kid = kid_of(public_key);
-        self.set_key_state(x, &kid, KeyState::Active, Some(public_key))
-            .await?;
-        Ok(kid)
-    }
-
-    async fn set_key_state(
-        &self,
-        x: &ClusterNodeId,
-        kid: &Kid,
-        state: KeyState,
-        public_key: Option<&[u8]>,
-    ) -> ControlPlaneResult<()> {
         self.decide(|| async {
             let snap = self.store.base().await?;
-            let key = signing_key_key(x, kid);
-            // A state change keeps the registered public key.
-            let stored = snap.public_key(&key);
-            let public_key = public_key.map(<[u8]>::to_vec).or(stored);
+            let key = signing_key_key(x, &kid);
+            if let Some(state) = key_state(&snap, &key) {
+                return match state {
+                    KeyState::Active => Ok(Some(())),
+                    other => Err(no_comeback(x, &kid, other)),
+                };
+            }
             let txn = Txn {
                 actor: Principal::Operator,
-                cmps: Vec::new(),
+                cmps: vec![crate::layout2::kv::Cmp {
+                    key: key.clone(),
+                    mod_rev: 0,
+                }],
                 ops: vec![Op::Put {
                     key,
-                    value: Value::Key(state),
+                    value: Value::Key(KeyState::Active),
                     lease: None,
                 }],
             };
             Ok(self
-                .send(&snap, &txn, public_key.as_deref())
+                .send(&snap, &txn, Some(public_key))
                 .await?
                 .then_some(()))
         })
-        .await
+        .await?;
+        Ok(kid)
+    }
+
+    /// The signing keys registered for `x` and whether `x` is provisioned.
+    /// Writes nothing.
+    pub(crate) async fn keys_of(&self, x: &ClusterNodeId) -> ControlPlaneResult<NodeKeys> {
+        let snap = self.store.base().await?;
+        if snap.members_rev == 0 {
+            return Err(not_set_up());
+        }
+        Ok(NodeKeys {
+            provisioned: snap.members.contains(x),
+            keys: keys_in(&snap, x),
+        })
+    }
+
+    /// Sends `txn` with every key of each prefix of `unchanged` compared
+    /// unchanged since `snap` was read (modification revision at most
+    /// `snap.revision`): one compare per prefix, however many keys it
+    /// holds. `Ok(false)` when a compare failed.
+    async fn send_unchanged(
+        &self,
+        snap: &Snap,
+        txn: &Txn,
+        public_key: Option<&[u8]>,
+        unchanged: &[String],
+    ) -> ControlPlaneResult<bool> {
+        let mut request = self.store.etcd_txn(txn, snap.members_rev, public_key);
+        let compare = request["compare"].as_array_mut().expect("an array");
+        for prefix in unchanged {
+            let start = self.store.etcd_key(prefix);
+            compare.push(json!({
+                "key": base64_encode(start.as_bytes()),
+                "range_end": base64_encode(&prefix_end(&start)),
+                "target": "MOD",
+                "result": "LESS",
+                "mod_revision": (snap.revision + 1).to_string(),
+            }));
+        }
+        let answer = self
+            .call("/v3/kv/txn", &request)
+            .await
+            .map_err(Failure::for_write)?;
+        Ok(committed(&answer)?.is_some())
     }
 
     /// The graphs whose current record hands the graph over under a
     /// receipt signed with `kid`, not yet taken (ADR 0047 decision 8).
     pub(crate) async fn untaken_under(&self, kid: &Kid) -> ControlPlaneResult<Vec<GraphId>> {
-        let (_, untaken) = self
-            .store
-            .whole(|plane| {
-                let reader = Reader::untracked(&plane.kv, &plane.ring);
-                reader
-                    .all_graphs()
-                    .into_iter()
-                    .filter(|g| {
-                        matches!(reader.current(g), Current::Holder { record, .. }
-                            if matches!(&record.phase, Phase::Handed { receipt, .. }
-                                if receipt.payload.kid == *kid))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await?;
+        let (_, untaken) = self.store.whole(|plane| untaken(plane, kid)).await?;
         Ok(untaken)
     }
 
-    /// Retires `x`'s key `kid` (rotation, step 3), only when no handover
-    /// it signed is untaken (ADR 0047 decision 8).
-    pub(crate) async fn retire_key(&self, x: &ClusterNodeId, kid: &Kid) -> ControlPlaneResult<()> {
-        let untaken = self.untaken_under(kid).await?;
-        if !untaken.is_empty() {
-            return Err(ControlPlaneError::Invalid(format!(
-                "key {} signs untaken handovers of {untaken:?}: retire it once they are taken",
-                kid.0
-            )));
-        }
-        self.set_key_state(x, kid, KeyState::Retired, None).await
+    /// What retiring `x`'s key `kid` finds, refused as the retirement would
+    /// be ([`Self::retire_key`]). Writes nothing.
+    pub(crate) async fn retire_plan(
+        &self,
+        x: &ClusterNodeId,
+        kid: &Kid,
+    ) -> ControlPlaneResult<RetirePlan> {
+        let (snap, untaken) = self.store.whole(|plane| untaken(plane, kid)).await?;
+        let keeps = self.keeps_a_key(&snap, x).await?;
+        retire_check(&snap, x, kid, untaken, keeps)
     }
 
-    /// Revokes `x`'s key `kid` (ADR 0045 decision 3 with ADR 0047 decision
-    /// 6): first an anchor for every graph whose current record, once the
-    /// key is revoked, a receipt under `kid` justifies (counting only
-    /// `confirmed` receipts when given: the ones the key's owner confirms),
-    /// then the revoked state. Graphs whose holder cannot be confirmed are
-    /// the caller's to resolve first (confirm, or stop the holder with
-    /// [`Self::exclude`] and wait for the exclusion to complete).
+    /// Retires `x`'s key `kid` (rotation, step 3): it keeps verifying the
+    /// receipts it signed and signs no new handover. Refused for an unknown
+    /// node or key, a revoked key, the only active key of a provisioned
+    /// node, or while a handover the key signed is untaken. The check and
+    /// the write are one transaction (ADR 0047 decision 8): it compares the
+    /// key record and every record of `x` (the only records that can carry
+    /// a receipt under `kid`, which only `x` signs) unchanged since the
+    /// read, so a handover committed meanwhile makes it read and decide
+    /// again. Returns `true` when the key was retired already.
+    pub(crate) async fn retire_key(
+        &self,
+        x: &ClusterNodeId,
+        kid: &Kid,
+    ) -> ControlPlaneResult<bool> {
+        self.decide(|| async {
+            let (snap, untaken) = self.store.whole(|plane| untaken(plane, kid)).await?;
+            let keeps = self.keeps_a_key(&snap, x).await?;
+            let plan = retire_check(&snap, x, kid, untaken, keeps)?;
+            if plan.state == KeyState::Retired {
+                return Ok(Some(true));
+            }
+            Ok(self
+                .key_write(&snap, x, kid, KeyState::Retired)
+                .await?
+                .then_some(false))
+        })
+        .await
+    }
+
+    /// Writes `state` for `x`'s key `kid` in one transaction that compares
+    /// the key record as `snap` read it and the records of the nodes whose
+    /// receipts the check judged unchanged since `snap`: those of `x` for a
+    /// retirement (only `x` signs under `kid`, and a handing record carries
+    /// its source's receipt), those of every node for a revocation (a
+    /// receipt is stored by its holder). `Ok(false)` when a compare failed:
+    /// read and decide again.
+    pub(crate) async fn key_write(
+        &self,
+        snap: &Snap,
+        x: &ClusterNodeId,
+        kid: &Kid,
+        state: KeyState,
+    ) -> ControlPlaneResult<bool> {
+        let key = signing_key_key(x, kid);
+        let txn = Txn {
+            actor: Principal::Operator,
+            cmps: vec![crate::layout2::kv::Cmp {
+                key: key.clone(),
+                mod_rev: snap.entries.get(&key).map_or(0, |entry| entry.mod_rev),
+            }],
+            ops: vec![Op::Put {
+                key: key.clone(),
+                value: Value::Key(state),
+                lease: None,
+            }],
+        };
+        let unchanged: Vec<String> = if state == KeyState::Retired {
+            vec![format!("n/{x}/graphs/")]
+        } else {
+            snap.members
+                .iter()
+                .map(|y| format!("n/{y}/graphs/"))
+                .collect()
+        };
+        let public = snap.public_key(&key);
+        self.send_unchanged(snap, &txn, public.as_deref(), &unchanged)
+            .await
+    }
+
+    /// What revoking `x`'s key `kid` finds (ADR 0045 decision 3 with ADR
+    /// 0047 decision 6), with the holders `confirms` names confirmed by the
+    /// operator, refused as [`Self::revoke_key`] would refuse it except for
+    /// unconfirmed holders, which it lists. Writes nothing.
+    pub(crate) async fn revoke_plan(
+        &self,
+        x: &ClusterNodeId,
+        kid: &Kid,
+        confirms: &[(GraphId, ClusterNodeId)],
+    ) -> ControlPlaneResult<RevokePlan> {
+        let (snap, plan) = self
+            .store
+            .whole(|plane| revoke_view(plane, kid, x, confirms))
+            .await?;
+        let (state, others_active) = key_check(&snap, x, kid)?;
+        if state == KeyState::Revoked {
+            return Ok(RevokePlan {
+                state,
+                others_active,
+                held: Vec::new(),
+                confirmed: Vec::new(),
+                unconfirmed: Vec::new(),
+                contested: Vec::new(),
+                anchors: Vec::new(),
+                to_anchor: Vec::new(),
+            });
+        }
+        if others_active.is_empty() && self.keeps_a_key(&snap, x).await? {
+            return Err(only_active(x, kid, "revoke"));
+        }
+        let mut plan = plan?;
+        plan.state = state;
+        plan.others_active = others_active;
+        Ok(plan)
+    }
+
+    /// Whether node `y` is stopped: its write role revoked and no lease
+    /// left on its keys, as an exclusion leaves it ([`Self::exclude`]).
+    /// Writes nothing.
+    pub(crate) async fn is_stopped(&self, y: &ClusterNodeId) -> ControlPlaneResult<bool> {
+        Ok(!self.role_granted(y).await? && self.leases_of(y).await?.is_empty())
+    }
+
+    /// Whether etcd grants node `y` its write role (`false` for a user that
+    /// does not exist). Writes nothing.
+    pub(crate) async fn role_granted(&self, y: &ClusterNodeId) -> ControlPlaneResult<bool> {
+        let answer = match self
+            .call("/v3/auth/user/get", &json!({"name": y.as_str()}))
+            .await
+        {
+            Ok(answer) => answer,
+            Err(Failure::Status { message, .. }) if message.contains("not found") => {
+                return Ok(false);
+            }
+            Err(failure) => return Err(failure.for_write()),
+        };
+        let role = node_role(y);
+        Ok(answer["roles"]
+            .as_array()
+            .is_some_and(|roles| roles.iter().any(|r| r.as_str() == Some(role.as_str()))))
+    }
+
+    /// Whether `x` must keep an active key: it is provisioned and etcd
+    /// still grants its write role. An excluded or unprovisioned node can
+    /// never register a new key and restart, so its last key may still be
+    /// retired or revoked.
+    async fn keeps_a_key(&self, snap: &Snap, x: &ClusterNodeId) -> ControlPlaneResult<bool> {
+        Ok(snap.members.contains(x) && self.role_granted(x).await?)
+    }
+
+    /// Revokes `x`'s key `kid` (ADR 0045 decision 3 with ADR 0047 decisions
+    /// 6): first an anchor for every graph whose record, in the view where
+    /// only the receipts of the holders `confirms` names count, a receipt
+    /// under `kid` justifies, then the revoked state. Refused for an
+    /// unknown node or key, the only active key of a provisioned node, or
+    /// while a holder whose record a receipt under `kid` justifies is
+    /// neither confirmed nor in `stopped` (excluded, see [`Self::is_stopped`]).
+    /// The revoked state is written only in a transaction that compares the
+    /// key record and every node's records unchanged since a read that
+    /// needed no new anchor, so a handover taken meanwhile under `kid` is
+    /// judged again. Returns the graphs anchored and whether the key was
+    /// revoked already.
     pub(crate) async fn revoke_key(
         &self,
         x: &ClusterNodeId,
         kid: &Kid,
-        confirmed: Option<&[Receipt]>,
-    ) -> ControlPlaneResult<Vec<GraphId>> {
-        let anchored = self
+        confirms: &[(GraphId, ClusterNodeId)],
+        stopped: &BTreeSet<ClusterNodeId>,
+    ) -> ControlPlaneResult<Revoked> {
+        let anchored = std::sync::Mutex::new(Vec::new());
+        let already = self
             .decide(|| async {
-                let (snap, txns) = self
+                let (snap, plan) = self
                     .store
-                    .whole(|plane| {
-                        let graphs = Reader::untracked(&plane.kv, &plane.ring).all_graphs();
-                        ops::anchor_writes(plane, &graphs, kid, confirmed)
-                    })
+                    .whole(|plane| revoke_view(plane, kid, x, confirms))
                     .await?;
-                let mut anchored = Vec::new();
-                for (g, txn) in txns {
-                    if !self.send(&snap, &txn, None).await? {
-                        // Something changed: decide every anchor again.
-                        return Ok(None);
-                    }
-                    anchored.push(g);
+                let (state, others_active) = key_check(&snap, x, kid)?;
+                if state == KeyState::Revoked {
+                    return Ok(Some(true));
                 }
-                Ok(Some(anchored))
+                if others_active.is_empty() && self.keeps_a_key(&snap, x).await? {
+                    return Err(only_active(x, kid, "revoke"));
+                }
+                let plan = plan?;
+                let open: Vec<&(GraphId, ClusterNodeId)> = plan
+                    .unconfirmed
+                    .iter()
+                    .filter(|(_, holder)| !stopped.contains(holder))
+                    .collect();
+                if !open.is_empty() {
+                    return Err(ControlPlaneError::Invalid(format!(
+                        "key {} of node {x} justifies graphs whose holder nobody confirmed: {}. \
+                         For each, check that holder yourself and pass --confirm \
+                         <graph>=<holder>, or stop it with `cluster exclude <holder>` and run \
+                         this command again (its graph then needs `cluster assign-adoption`)",
+                        kid.0,
+                        pairs(open.into_iter().cloned())
+                    )));
+                }
+                if !plan.anchors.is_empty() {
+                    for (g, txn) in &plan.anchors {
+                        if !self.send(&snap, txn, None).await? {
+                            return Ok(None);
+                        }
+                        anchored.lock().expect("not poisoned").push(g.clone());
+                    }
+                    // Read again: the revoked state needs a read that
+                    // needs no new anchor.
+                    return Ok(None);
+                }
+                Ok(self
+                    .key_write(&snap, x, kid, KeyState::Revoked)
+                    .await?
+                    .then_some(false))
             })
             .await?;
-        self.set_key_state(x, kid, KeyState::Revoked, None).await?;
-        Ok(anchored)
+        Ok(Revoked {
+            already,
+            anchored: anchored.into_inner().expect("not poisoned"),
+        })
     }
+}
+
+/// The signing keys of one node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NodeKeys {
+    /// Whether `admin/members` lists the node.
+    pub(crate) provisioned: bool,
+    /// Its registered keys and their states, by key id.
+    pub(crate) keys: Vec<(Kid, KeyState)>,
+}
+
+/// What a retirement finds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RetirePlan {
+    /// The key's state before.
+    pub(crate) state: KeyState,
+    /// The node's other active keys.
+    pub(crate) others_active: Vec<Kid>,
+}
+
+/// What a revocation finds.
+#[derive(Clone, Debug)]
+pub(crate) struct RevokePlan {
+    /// The key's state before.
+    pub(crate) state: KeyState,
+    /// The node's other active keys.
+    pub(crate) others_active: Vec<Kid>,
+    /// The graphs whose current record a receipt under the key justifies,
+    /// with their holders.
+    pub(crate) held: Vec<(GraphId, ClusterNodeId)>,
+    /// Those whose holder the operator confirmed.
+    pub(crate) confirmed: Vec<(GraphId, ClusterNodeId)>,
+    /// Those whose holder nobody confirmed.
+    pub(crate) unconfirmed: Vec<(GraphId, ClusterNodeId)>,
+    /// The contested graphs in which a record holds a receipt under the key.
+    pub(crate) contested: Vec<GraphId>,
+    /// The anchors still to write, with the holder each names.
+    pub(crate) anchors: Vec<(GraphId, Txn)>,
+    /// The holders [`Self::anchors`] name, by graph.
+    pub(crate) to_anchor: Vec<(GraphId, ClusterNodeId)>,
+}
+
+/// The outcome of a revocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Revoked {
+    /// Whether the key was revoked already.
+    pub(crate) already: bool,
+    /// The graphs anchored by this run.
+    pub(crate) anchored: Vec<GraphId>,
+}
+
+/// `<graph>=<node>` pairs, comma-separated, or `none`.
+pub(crate) fn pairs(items: impl IntoIterator<Item = (GraphId, ClusterNodeId)>) -> String {
+    let text: Vec<String> = items.into_iter().map(|(g, y)| format!("{g}={y}")).collect();
+    if text.is_empty() {
+        "none".to_owned()
+    } else {
+        text.join(",")
+    }
+}
+
+fn not_set_up() -> ControlPlaneError {
+    ControlPlaneError::Invalid(
+        "layout 2 is not set up (no admin/members): signing keys are a layout-2 matter".to_owned(),
+    )
+}
+
+/// The state of the key record `key`, if registered.
+fn key_state(snap: &Snap, key: &str) -> Option<KeyState> {
+    match snap.entries.get(key).map(|entry| &entry.value) {
+        Some(Value::Key(state)) => Some(*state),
+        _ => None,
+    }
+}
+
+/// The keys registered for `x`, by key id.
+fn keys_in(snap: &Snap, x: &ClusterNodeId) -> Vec<(Kid, KeyState)> {
+    let prefix = format!("admin/keys/{x}/");
+    snap.entries
+        .iter()
+        .filter_map(|(name, entry)| {
+            let kid = name.strip_prefix(&prefix)?;
+            match entry.value {
+                Value::Key(state) => Some((Kid(kid.to_owned()), state)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// The state of `x`'s key `kid` and `x`'s other active keys; refused for
+/// an unknown node or key.
+fn key_check(
+    snap: &Snap,
+    x: &ClusterNodeId,
+    kid: &Kid,
+) -> ControlPlaneResult<(KeyState, Vec<Kid>)> {
+    if snap.members_rev == 0 {
+        return Err(not_set_up());
+    }
+    let keys = keys_in(snap, x);
+    if keys.is_empty() && !snap.members.contains(x) {
+        return Err(ControlPlaneError::Invalid(format!(
+            "node {x} is not provisioned and has no registered key: check the node name \
+             (`cluster list-keys <node>`)"
+        )));
+    }
+    let Some(state) = keys.iter().find(|(k, _)| k == kid).map(|(_, state)| *state) else {
+        return Err(ControlPlaneError::Invalid(format!(
+            "node {x} has no registered key {}: `cluster list-keys {x}` shows its keys",
+            kid.0
+        )));
+    };
+    let others = keys
+        .into_iter()
+        .filter(|(k, state)| k != kid && *state == KeyState::Active)
+        .map(|(k, _)| k)
+        .collect();
+    Ok((state, others))
+}
+
+/// The refusal of a retirement or revocation that would leave a
+/// provisioned node without an active key.
+fn only_active(x: &ClusterNodeId, kid: &Kid, what: &str) -> ControlPlaneError {
+    ControlPlaneError::Invalid(format!(
+        "key {} is node {x}'s only active key: register a new key first (`cluster generate-key`, \
+         then `cluster provision {x} --public-key`), restart {x} with the new key file, then \
+         {what} this one. To stop a node altogether, exclude it (`cluster exclude {x}`): that \
+         needs no revocation",
+        kid.0
+    ))
+}
+
+/// The refusal of registering again a key that is retired or revoked.
+fn no_comeback(x: &ClusterNodeId, kid: &Kid, state: KeyState) -> ControlPlaneError {
+    let state = match state {
+        KeyState::Retired => "retired",
+        _ => "revoked",
+    };
+    ControlPlaneError::Invalid(format!(
+        "key {} of node {x} is {state}, and a key never becomes active again: generate a new \
+         key (`cluster generate-key`) and register that one",
+        kid.0
+    ))
+}
+
+/// [`Operator::retire_key`]'s checks on one read.
+fn retire_check(
+    snap: &Snap,
+    x: &ClusterNodeId,
+    kid: &Kid,
+    untaken: Vec<GraphId>,
+    keeps_a_key: bool,
+) -> ControlPlaneResult<RetirePlan> {
+    let (state, others_active) = key_check(snap, x, kid)?;
+    match state {
+        KeyState::Revoked => Err(ControlPlaneError::Invalid(format!(
+            "key {} of node {x} is revoked already: nothing to retire",
+            kid.0
+        ))),
+        KeyState::Retired => Ok(RetirePlan {
+            state,
+            others_active,
+        }),
+        KeyState::Active => {
+            if others_active.is_empty() && keeps_a_key {
+                return Err(only_active(x, kid, "retire"));
+            }
+            if !untaken.is_empty() {
+                let graphs: Vec<&str> = untaken.iter().map(GraphId::as_str).collect();
+                return Err(ControlPlaneError::Invalid(format!(
+                    "key {} signs handovers not yet taken, of graphs {}: a retired key signs \
+                     nothing new and its destination could never take them. Wait until each \
+                     destination takes its graph (or the operator adopts it elsewhere), then \
+                     run this command again",
+                    kid.0,
+                    graphs.join(",")
+                )));
+            }
+            Ok(RetirePlan {
+                state,
+                others_active,
+            })
+        }
+    }
+}
+
+/// The graphs whose current record hands the graph over under a receipt
+/// signed with `kid` (ADR 0047 decision 8). O(graphs × nodes).
+fn untaken(plane: &crate::layout2::ops::Plane, kid: &Kid) -> Vec<GraphId> {
+    let reader = Reader::untracked(&plane.kv, &plane.ring);
+    reader
+        .all_graphs()
+        .into_iter()
+        .filter(|g| {
+            matches!(reader.current(g), Current::Holder { record, .. }
+                if matches!(&record.phase, Phase::Handed { receipt, .. }
+                    if receipt.payload.kid == *kid))
+        })
+        .collect()
+}
+
+/// The revocation of `x`'s key `kid` on one read (ADR 0047 decision 6):
+/// the graphs whose current record a receipt under `kid` justifies, which
+/// holders `confirms` confirms, and the anchors still to write in the view
+/// where only the confirmed receipts under `kid` count. An anchor already
+/// written (same record at the same key) is not written again. O(graphs ×
+/// nodes). The key's state is filled in by the caller.
+fn revoke_view(
+    plane: &crate::layout2::ops::Plane,
+    kid: &Kid,
+    x: &ClusterNodeId,
+    confirms: &[(GraphId, ClusterNodeId)],
+) -> ControlPlaneResult<RevokePlan> {
+    let reader = Reader::untracked(&plane.kv, &plane.ring);
+    let mut receipts = Vec::new();
+    for (g, holder) in confirms {
+        match reader
+            .record(holder, g)
+            .and_then(|(record, _)| record.receipt.clone())
+        {
+            Some(receipt) if receipt.payload.kid == *kid && receipt.payload.source == *x => {
+                receipts.push(receipt);
+            }
+            _ => {
+                return Err(ControlPlaneError::Invalid(format!(
+                    "--confirm {g}={holder}: node {holder} holds no record of graph {g} under a \
+                     receipt of key {} (the dry run lists the holders to confirm)",
+                    kid.0
+                )));
+            }
+        }
+    }
+    // A confirmation names the holder the operator checked: judged again
+    // on every read, in the view after the revocation, so a graph that
+    // changed holder since the operator's check refuses instead of
+    // anchoring someone else.
+    let after = Reader::new(&plane.kv, &plane.ring).revoking(kid.clone(), Some(receipts.clone()));
+    for (g, holder) in confirms {
+        let still = matches!(after.current(g), Current::Holder {
+                node,
+                justification: crate::layout2::reader::Justification::Receipt(receipt),
+                ..
+            } if node == *holder && receipt.payload.kid == *kid);
+        if !still {
+            return Err(ControlPlaneError::Invalid(format!(
+                "--confirm {g}={holder}: once key {} is revoked, node {holder} would not be the \
+                 holder of graph {g} under it (the graph changed since your check, or another \
+                 confirmation competes with it); run the dry run again and check the holder it \
+                 lists",
+                kid.0
+            )));
+        }
+    }
+    let graphs = reader.all_graphs();
+    let mut held = Vec::new();
+    let mut contested = Vec::new();
+    for g in &graphs {
+        match reader.current(g) {
+            Current::Holder {
+                node,
+                justification: crate::layout2::reader::Justification::Receipt(receipt),
+                ..
+            } if receipt.payload.kid == *kid => held.push((g.clone(), node, receipt)),
+            Current::Contested => {
+                let under = reader.justified(g).iter().any(|(y, _)| {
+                    reader
+                        .record(y, g)
+                        .and_then(|(record, _)| record.receipt.as_ref())
+                        .is_some_and(|receipt| receipt.payload.kid == *kid)
+                });
+                if under {
+                    contested.push(g.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let (confirmed, unconfirmed): (Vec<_>, Vec<_>) = held
+        .iter()
+        .partition(|(_, _, receipt)| receipts.contains(receipt));
+    let anchors: Vec<(GraphId, Txn)> = ops::anchor_writes(plane, &graphs, kid, Some(&receipts))
+        .into_iter()
+        .filter(|(_, txn)| {
+            txn.ops.iter().any(|op| match op {
+                Op::Put { key, value, .. } => {
+                    plane.kv.get(key).map(|entry| &entry.value) != Some(value)
+                }
+                Op::Delete { .. } => true,
+            })
+        })
+        .collect();
+    let to_anchor = anchors
+        .iter()
+        .filter_map(|(g, txn)| {
+            txn.ops.iter().find_map(|op| match op {
+                Op::Put {
+                    value: Value::Operator(record),
+                    ..
+                } => Some((g.clone(), record.node.clone())),
+                _ => None,
+            })
+        })
+        .collect();
+    let strip = |items: Vec<&(GraphId, ClusterNodeId, Receipt)>| {
+        items
+            .into_iter()
+            .map(|(g, y, _)| (g.clone(), y.clone()))
+            .collect()
+    };
+    Ok(RevokePlan {
+        state: KeyState::Active,
+        others_active: Vec::new(),
+        held: held
+            .iter()
+            .map(|(g, y, _)| (g.clone(), y.clone()))
+            .collect(),
+        confirmed: strip(confirmed),
+        unconfirmed: strip(unconfirmed),
+        contested,
+        anchors,
+        to_anchor,
+    })
 }

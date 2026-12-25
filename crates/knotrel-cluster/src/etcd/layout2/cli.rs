@@ -17,11 +17,12 @@
 //!   Passwords and keys come from files; messages name a file, never its
 //!   content, and repeat no free-form argument. No log is written.
 //! - **Explicit changes.** A command that revokes access, rewrites or
-//!   deletes keys (`exclude`, `assign-adoption`, every `upgrade-layout`
-//!   step but `status`) needs `--yes`; `--dry-run` instead makes every
-//!   check the command makes, prints what it would do and writes nothing.
-//!   `init` and `provision` only add and accept `--dry-run`; `generate-key`
-//!   never replaces a file.
+//!   deletes keys (`exclude`, `assign-adoption`, `retire-key`,
+//!   `revoke-key`, every `upgrade-layout` step but `status`) needs
+//!   `--yes`; `--dry-run` instead makes every check the command makes,
+//!   prints what it would do and writes nothing. `init` and `provision`
+//!   only add and accept `--dry-run`; `generate-key` never replaces a
+//!   file; `list-keys` and `upgrade-layout status` only read.
 //! - **One output shape.** `name: value` lines on standard output; a dry
 //!   run starts with `dry_run: true`; `next:` says what to do next.
 //! - **Exit statuses** ([`OperatorErrorKind`]): 0 done, 1 refused, 2 wrong
@@ -37,12 +38,12 @@ use crate::auth::EtcdAuth;
 use crate::error::ControlPlaneError;
 use crate::etcd::{EtcdConfig, EtcdControlPlane};
 use crate::ids::{ClusterNodeId, GraphId};
-use crate::layout2::values::kid_of;
+use crate::layout2::values::{KeyState, Kid, kid_of};
 use crate::plane::ControlPlaneResult;
 
 use super::Store;
 use super::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
-use super::operator::{Operator, node_role};
+use super::operator::{Operator, node_role, pairs};
 use super::probe;
 use super::upgrade::{Fresh, NodeKey, PlanStep, Upgrade};
 
@@ -75,6 +76,16 @@ commands:
   assign-adoption <graph> <node> (--yes | --dry-run)
       lets <node>, started on the lost owner's data, adopt <graph>: excludes
       the owner, waits, then writes the adoption record naming <node>
+  list-keys <node>
+      the node's registered signing keys by state; writes nothing
+  retire-key <node> <kid> (--yes | --dry-run)
+      retires a signing key after rotation: it keeps verifying what it
+      signed and signs nothing new; refused while a handover it signed is
+      not yet taken, or for the node's only active key
+  revoke-key <node> <kid> [--confirm <graph>=<holder>]... (--yes | --dry-run)
+      revokes an exposed signing key: anchors each graph whose holder you
+      confirmed, then marks the key revoked; refused while a holder that
+      depends on the key is neither confirmed nor excluded
   upgrade-layout status
       where the cluster stands; writes nothing
   upgrade-layout prepare --node <id>=<public key hex> ... (--yes | --dry-run)
@@ -333,6 +344,9 @@ async fn dispatch(args: &[String], env: Env<'_>) -> Done {
         }
         "exclude" => exclude(env, &Parsed::new(rest, 1, &[], CHANGE)?).await,
         "assign-adoption" => assign_adoption(env, &Parsed::new(rest, 2, &[], CHANGE)?).await,
+        "list-keys" => list_keys(env, &Parsed::new(rest, 1, &[], &[])?).await,
+        "retire-key" => retire_key(env, &Parsed::new(rest, 2, &[], CHANGE)?).await,
+        "revoke-key" => revoke_key(env, &Parsed::new(rest, 2, &["--confirm"], CHANGE)?).await,
         "upgrade-layout" => {
             let Some((step, rest)) = rest.split_first() else {
                 return Err(usage("upgrade-layout needs a step"));
@@ -905,7 +919,7 @@ async fn provision(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
     let mut lines = Lines::starting(mode);
     lines.put("node", &node);
     let provisioned = if mode == Mode::DryRun {
-        let (listed, plan) = operator.provision_plan(&node).await?;
+        let (listed, plan) = operator.provision_plan(&node, key.as_deref()).await?;
         lines.put("already_provisioned", listed);
         plan
     } else {
@@ -1131,6 +1145,279 @@ async fn assign_adoption(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
     Ok(lines.0)
 }
 
+/// A key id as the tool prints it: 32 lowercase hexadecimal digits (the
+/// first 16 bytes of the SHA-256 of the public key).
+fn kid(text: &str) -> Result<Kid, Fail> {
+    if text.len() == 32
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        Ok(Kid(text.to_owned()))
+    } else {
+        Err(usage(
+            "a key id is 32 lowercase hexadecimal digits, as `cluster list-keys` prints it",
+        ))
+    }
+}
+
+/// Key ids, comma-separated, or `none`.
+fn kids<'a>(items: impl IntoIterator<Item = &'a Kid>) -> String {
+    let text: Vec<&str> = items.into_iter().map(|kid| kid.0.as_str()).collect();
+    if text.is_empty() {
+        "none".to_owned()
+    } else {
+        text.join(",")
+    }
+}
+
+/// A key state as the tool prints it.
+fn state_name(state: KeyState) -> &'static str {
+    match state {
+        KeyState::Active => "active",
+        KeyState::Retired => "retired",
+        KeyState::Revoked => "revoked",
+    }
+}
+
+/// `list-keys <node>`: the node's registered signing keys by state.
+async fn list_keys(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let node = node_id(parsed.positional[0])?;
+    let connection = Connection::from_env(env).await?;
+    let operator = connection.operator()?;
+    connection.members(&operator).await?;
+    let keys = operator.keys_of(&node).await?;
+    if keys.keys.is_empty() && !keys.provisioned {
+        return Err(refused(format!(
+            "node {node} is not provisioned and has no registered key"
+        )));
+    }
+    let mut lines = Lines::default();
+    lines.put("node", &node);
+    lines.put("provisioned", keys.provisioned);
+    for state in [KeyState::Active, KeyState::Retired, KeyState::Revoked] {
+        let of: Vec<&Kid> = keys
+            .keys
+            .iter()
+            .filter(|(_, s)| *s == state)
+            .map(|(kid, _)| kid)
+            .collect();
+        lines.put(state_name(state), kids(of));
+    }
+    Ok(lines.0)
+}
+
+/// `retire-key <node> <kid>`: rotation step 3 (ADR 0047 decision 8).
+async fn retire_key(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let node = node_id(parsed.positional[0])?;
+    let kid = kid(parsed.positional[1])?;
+    let mode = parsed.confirmed("retire-key")?;
+    let connection = Connection::from_env(env).await?;
+    let operator = Operator::new(connection.probed().await?.store()?);
+    connection.members(&operator).await?;
+    let plan = operator.retire_plan(&node, &kid).await?;
+    let mut lines = Lines::starting(mode);
+    lines.put("node", &node);
+    lines.put("kid", &kid.0);
+    lines.put("state", state_name(plan.state));
+    lines.put("other_active_keys", kids(&plan.others_active));
+    lines.put("untaken_handovers", "none");
+    if mode == Mode::DryRun {
+        lines.put(
+            "would",
+            if plan.state == KeyState::Retired {
+                "change nothing: the key is retired already".to_owned()
+            } else {
+                format!(
+                    "mark key {} retired: it keeps verifying the handovers it signed and signs \
+                    no new one",
+                    kid.0
+                )
+            },
+        );
+        return Ok(lines.rerun_with_yes());
+    }
+    let (already, attempts) = rerun("retire-key", || operator.retire_key(&node, &kid)).await?;
+    lines.put(
+        if already {
+            "already_retired"
+        } else {
+            "retired"
+        },
+        true,
+    );
+    lines.put("attempts", attempts);
+    lines.put(
+        "next",
+        format!(
+            "node {node} signs with its other active key; keep the retired key's file until \
+            you no longer need to restart {node} on it, then delete it"
+        ),
+    );
+    Ok(lines.0)
+}
+
+/// `--confirm <graph>=<holder>`, every one.
+fn confirms(parsed: &Parsed<'_>) -> Result<Vec<(GraphId, ClusterNodeId)>, Fail> {
+    let mut confirms = Vec::new();
+    for value in parsed.values.get("--confirm").into_iter().flatten() {
+        let (graph, holder) = value
+            .split_once('=')
+            .ok_or_else(|| usage("--confirm takes <graph>=<holder>"))?;
+        confirms.push((argument(GraphId::new(graph))?, node_id(holder)?));
+    }
+    Ok(confirms)
+}
+
+/// `revoke-key <node> <kid> [--confirm <graph>=<holder>]...`: ADR 0045
+/// decision 3 with ADR 0047 decision 6. Every graph whose current record a
+/// receipt under the key justifies needs its holder confirmed by the
+/// operator (an anchor keeps it) or stopped (`cluster exclude`; the graph
+/// then needs `cluster assign-adoption`): no node keeps the log of the
+/// receipts it signed, so the key's owner confirms none. The dry run shows
+/// every such holder.
+async fn revoke_key(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let node = node_id(parsed.positional[0])?;
+    let kid = kid(parsed.positional[1])?;
+    let confirms = confirms(parsed)?;
+    let mode = parsed.confirmed("revoke-key")?;
+    let connection = Connection::from_env(env).await?;
+    let operator = Operator::new(connection.probed().await?.store()?);
+    connection.members(&operator).await?;
+    let plan = operator.revoke_plan(&node, &kid, &confirms).await?;
+    let mut stopped = BTreeSet::new();
+    for (_, holder) in &plan.unconfirmed {
+        if !stopped.contains(holder) && operator.is_stopped(holder).await? {
+            stopped.insert(holder.clone());
+        }
+    }
+    let (gone, open): (Vec<_>, Vec<_>) = plan
+        .unconfirmed
+        .iter()
+        .cloned()
+        .partition(|(_, holder)| stopped.contains(holder));
+    let mut lines = Lines::starting(mode);
+    lines.put("node", &node);
+    lines.put("kid", &kid.0);
+    lines.put("state", state_name(plan.state));
+    lines.put("other_active_keys", kids(&plan.others_active));
+    lines.put("held_under_key", pairs(plan.held.clone()));
+    lines.put("confirmed", pairs(plan.confirmed.clone()));
+    lines.put("stopped", pairs(gone.clone()));
+    lines.put("unconfirmed", pairs(open.clone()));
+    let contested: Vec<&str> = plan.contested.iter().map(GraphId::as_str).collect();
+    lines.put(
+        "contested",
+        if contested.is_empty() {
+            "none".to_owned()
+        } else {
+            contested.join(",")
+        },
+    );
+    lines.put("to_anchor", pairs(plan.to_anchor.clone()));
+    if !contested.is_empty() {
+        lines.put(
+            "contested_action",
+            "confirm the genuine holder of each contested graph so an anchor keeps it, and \
+             exclude the node whose record you do not recognize (it used the exposed key); a \
+             contested graph left unconfirmed shows its earlier record after the revocation \
+             and needs `cluster assign-adoption`",
+        );
+    }
+    if !gone.is_empty() {
+        lines.put("wait_ms", EXCLUSION_WAIT.as_millis());
+    }
+    if mode == Mode::DryRun {
+        if plan.state == KeyState::Revoked {
+            lines.put("would", "change nothing: the key is revoked already");
+            return Ok(lines.rerun_with_yes());
+        }
+        if !open.is_empty() {
+            lines.put(
+                "would",
+                "refuse: every unconfirmed holder must be confirmed or stopped first",
+            );
+            lines.put(
+                "next",
+                "nothing was written; for each unconfirmed graph, check its holder yourself and \
+                add --confirm <graph>=<holder>, or stop the holder with `cluster exclude \
+                <holder>`; then run this command again",
+            );
+            return Ok(lines.0);
+        }
+        lines.put(
+            "would",
+            format!(
+                "{}write {} anchor(s), then mark key {} revoked",
+                if gone.is_empty() {
+                    ""
+                } else {
+                    "wait until the stopped holders' deadlines have passed, then "
+                },
+                plan.to_anchor.len(),
+                kid.0
+            ),
+        );
+        return Ok(lines.rerun_with_yes());
+    }
+    // ADR 0047 decision 6: a stopped holder's deadline must have passed.
+    // Its write role and leases were revoked before this command saw them
+    // gone, so EXCLUSION_WAIT from now is past its deadline whatever its
+    // clock did; then check that it is still stopped.
+    if !gone.is_empty() {
+        tokio::time::sleep(EXCLUSION_WAIT).await;
+        for (_, holder) in &gone {
+            if !operator.is_stopped(holder).await? {
+                return Err(refused(format!(
+                    "node {holder} is no longer stopped (its write role or a lease is back): \
+                     confirm it with --confirm or exclude it again, then run this command again"
+                )));
+            }
+        }
+    }
+    let (revoked, attempts) = rerun("revoke-key", || {
+        operator.revoke_key(&node, &kid, &confirms, &stopped)
+    })
+    .await?;
+    let anchored: Vec<&str> = revoked.anchored.iter().map(GraphId::as_str).collect();
+    lines.put(
+        "anchored",
+        if anchored.is_empty() {
+            "none".to_owned()
+        } else {
+            anchored.join(",")
+        },
+    );
+    lines.put(
+        if revoked.already {
+            "already_revoked"
+        } else {
+            "revoked"
+        },
+        true,
+    );
+    lines.put("attempts", attempts);
+    lines.put(
+        "next",
+        if gone.is_empty() {
+            format!(
+                "receipts signed with key {} no longer verify; the confirmed holders keep their \
+                graphs. Delete the key's file wherever a copy exists",
+                kid.0
+            )
+        } else {
+            format!(
+                "receipts signed with key {} no longer verify; the confirmed holders keep their \
+                graphs. Move each stopped graph with `cluster assign-adoption <graph> <node>` \
+                ({}). Delete the key's file wherever a copy exists",
+                kid.0,
+                pairs(gone)
+            )
+        },
+    );
+    Ok(lines.0)
+}
+
 /// How many times an idempotent command step is run before its
 /// undecided outcome is reported.
 const RERUNS: usize = 5;
@@ -1269,6 +1556,7 @@ mod tests {
         let none = |_: &str| None;
         let help = run(&["help"], &none).unwrap();
         assert!(help.contains("upgrade-layout run"));
+        assert!(help.contains("revoke-key <node> <kid> [--confirm <graph>=<holder>]"));
         assert!(help.contains("Experimental in 1.8.0"));
         assert!(help.contains("exit status: 0 done, 1 refused, 2 wrong command line"));
         assert_eq!(run(&[], &none).unwrap(), help);
@@ -1320,6 +1608,32 @@ mod tests {
             (&["assign-adoption", "g"], "expected 2 argument(s)"),
             (&["exclude", "n1", "n2", "--yes"], "expected 1 argument(s)"),
             (&["generate-key"], "expected 1 argument(s)"),
+            (&["list-keys"], "expected 1 argument(s)"),
+            (&["list-keys", "n1", "--yes"], "unknown option"),
+            (&["retire-key", "n1"], "expected 2 argument(s)"),
+            (
+                &["retire-key", "n1", "XYZ", "--yes"],
+                "a key id is 32 lowercase hexadecimal",
+            ),
+            (
+                &["retire-key", "n1", "0123456789abcdef0123456789abcdef"],
+                "retire-key changes the cluster: pass --yes",
+            ),
+            (
+                &[
+                    "revoke-key",
+                    "n1",
+                    "0123456789abcdef0123456789abcdef",
+                    "--confirm",
+                    "g",
+                    "--yes",
+                ],
+                "--confirm takes <graph>=<holder>",
+            ),
+            (
+                &["revoke-key", "n1", "0123456789abcdef0123456789abcdef"],
+                "revoke-key changes the cluster: pass --yes",
+            ),
             (&["help", "me"], "expected 0 argument(s)"),
         ] {
             let text = failure(run(args, &none), OperatorErrorKind::Usage);
