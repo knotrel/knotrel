@@ -103,7 +103,7 @@ echo "hook: move leader \$lead -> \$other"
 moved=\$(docker exec "$id-\$lead" etcdctl --endpoints="https://\$lead:2379" --cacert /tls/ca.pem \\
   --cert /tls/client.pem --key /tls/client-key.pem move-leader "\$other" 2>&1) \\
   || { echo "\$moved" >&2; echo "hook: leader not moved" >&2; exit 1; }
-echo "\$moved" | grep -v level
+grep -v level <<< "\$moved" || true
 HOOK
 cat > kill.sh <<HOOK
 #!/usr/bin/env bash

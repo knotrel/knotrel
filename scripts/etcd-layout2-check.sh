@@ -156,7 +156,7 @@ if [[ \$# -gt 0 && "\$lead" == "e\$1" ]]; then echo "hook: e\$1 leads already"; 
 echo "hook: move leader \$lead -> \$other"
 moved=\$(docker exec "$id-\$lead" etcdctl --endpoints="https://\$lead:2379" $etcdctl_flags \\
   move-leader "\$other" 2>&1) || { echo "\$moved" >&2; echo "hook: leader not moved" >&2; exit 1; }
-echo "\$moved" | grep -v level
+grep -v level <<< "\$moved" || true
 HOOK
 cat > leader-kill.sh <<HOOK
 #!/usr/bin/env bash
@@ -258,8 +258,8 @@ restored=\$(docker run --rm -v "$dir:/tls:ro" -v "$id-restore:/var/lib/etcd" \
   --initial-advertise-peer-urls http://localhost:2380 2>&1) || {
   echo "\$restored" >&2
   echo "hook: etcdutl snapshot restore failed; the snapshot here and in e1:" >&2
-  shasum -a 256 "$dir/backup.db" >&2
-  docker cp "$id-e1:/var/lib/etcd/backup.db" - | tar -xO | shasum -a 256 >&2
+  shasum -a 256 "$dir/backup.db" >&2 || true
+  { docker cp "$id-e1:/var/lib/etcd/backup.db" - | tar -xO | shasum -a 256; } >&2 || true
   exit 1
 }
 docker run -d --name "$id-restore" -p "127.0.0.1:$((base + 9)):2379" \
