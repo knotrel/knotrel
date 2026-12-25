@@ -16,7 +16,7 @@ use crate::plane::{BoxFuture, ControlPlaneResult, Watcher};
 use super::auth::{Authenticator, FENCED};
 use super::codec::prefix_end;
 use super::codec::{self, Key, Layout};
-use super::transport::{Failure, Transport, status_failure};
+use super::transport::{Failure, Transport, status_failure, unavailable};
 use super::{Kv, base64_encode, gateway_error, int, kv, uint};
 
 /// The key prefix a scope watches. A graph's scope watches everything and
@@ -52,22 +52,30 @@ impl WatchRange {
     }
 }
 
-/// Opens a watch stream of `range` from revision `start`. A stream that
-/// was sent but not answered in time is opened again, once per endpoint:
-/// the transport avoids the endpoint that left it unanswered, so the next
-/// try goes to another member, and opening a watch changes nothing.
+/// Opens a watch stream of `range` from revision `start`, and returns it
+/// with the index of its endpoint. `after` names the endpoint of a stream
+/// that went silent, so the new one starts elsewhere
+/// ([`Transport::stream`]). A stream that was sent but not answered in
+/// time, or that a member answered it cannot serve, is opened again, once
+/// per endpoint: the transport avoids that endpoint, so the next try goes
+/// to another member, and opening a watch changes nothing.
 pub(super) async fn open(
     transport: &Transport,
     auth: &Authenticator,
     range: &WatchRange,
     start: u64,
-) -> Result<Incoming, Failure> {
+    after: Option<usize>,
+) -> Result<(Incoming, usize), Failure> {
     let body = range.request(start);
     let mut tries = transport.endpoint_count();
     loop {
         tries -= 1;
-        match auth.stream(transport, "/v3/watch", body.clone()).await {
-            Err(Failure::Sent(_)) if tries > 0 => {}
+        match auth
+            .stream(transport, "/v3/watch", body.clone(), after)
+            .await
+        {
+            Err(failure)
+                if tries > 0 && (matches!(failure, Failure::Sent(_)) || unavailable(&failure)) => {}
             other => return other,
         }
     }
@@ -80,12 +88,15 @@ pub(super) async fn open(
 /// sends nothing on a watch while no watched key changes, so silence alone
 /// cannot tell a quiet store from a silent member. When nothing arrives
 /// for three request timeouts ([`EtcdWatcher::idle`]), the watcher opens
-/// the stream again from the revision after the last event it decoded;
-/// the transport then connects to a member that answers. A quiet store
-/// costs one new stream per watch every 15 s with the default timeout.
+/// the stream again from the revision after the last event it decoded,
+/// starting with another member than the silent stream's. A quiet store
+/// costs one new stream per watch every 15 s with the default timeout,
+/// moving round the members; pooled connections are left as they are.
 #[derive(Debug)]
 pub(super) struct EtcdWatcher {
     body: Incoming,
+    /// The index of the stream's endpoint.
+    endpoint: usize,
     decoder: Decoder,
     /// The connection's authentication: a watch delivers nothing while
     /// the node is fenced, since anyone may write to an etcd whose
@@ -100,7 +111,7 @@ pub(super) struct EtcdWatcher {
 
 impl EtcdWatcher {
     pub(super) fn new(
-        body: Incoming,
+        (body, endpoint): (Incoming, usize),
         layout: Layout,
         scope: WatchScope,
         auth: Arc<Authenticator>,
@@ -110,6 +121,7 @@ impl EtcdWatcher {
         let idle = Self::idle(transport.timeout());
         Self {
             body,
+            endpoint,
             decoder: Decoder::new(layout, scope),
             auth,
             transport,
@@ -130,10 +142,17 @@ impl EtcdWatcher {
     /// stream, since a revision's events arrive in one message.
     async fn reopen(&mut self) -> ControlPlaneResult<()> {
         let start = self.decoder.resume(self.range.start);
-        let body = open(&self.transport, &self.auth, &self.range, start)
-            .await
-            .map_err(Failure::for_read)?;
+        let (body, endpoint) = open(
+            &self.transport,
+            &self.auth,
+            &self.range,
+            start,
+            Some(self.endpoint),
+        )
+        .await
+        .map_err(Failure::for_read)?;
         self.body = body;
+        self.endpoint = endpoint;
         self.decoder.drop_partial();
         Ok(())
     }

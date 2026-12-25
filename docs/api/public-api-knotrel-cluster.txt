@@ -604,7 +604,7 @@ pub knotrel_cluster::EtcdConfig::prefix: alloc::string::String
 pub knotrel_cluster::EtcdConfig::request_timeout: core::time::Duration
 pub struct knotrel_cluster::EtcdControlPlane { /* private fields */ }
 impl core::fmt::Debug for knotrel_cluster::EtcdControlPlane
-impl !core::marker::Freeze for knotrel_cluster::EtcdControlPlane
+impl core::marker::Freeze for knotrel_cluster::EtcdControlPlane
 impl core::marker::Send for knotrel_cluster::EtcdControlPlane
 impl core::marker::Sync for knotrel_cluster::EtcdControlPlane
 impl core::marker::Unpin for knotrel_cluster::EtcdControlPlane

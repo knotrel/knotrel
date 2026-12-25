@@ -1027,6 +1027,43 @@ impl Drop for Reconnect<'_> {
 
 /// A node whose etcd member falls silent keeps its lease, goes on writing
 /// and keeps its watch, through the other two members (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
+    member_stops_serving(Cut::Whole).await;
+}
+
+/// A node whose etcd member leads and loses its peers, while the node still
+/// reaches it, keeps its lease, goes on writing and keeps its watch (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_leading_member_loses_its_peers() {
+    member_stops_serving(Cut::PeersOfTheLeader).await;
+}
+
+/// A node whose etcd member follows and loses its peers, while the node
+/// still reaches it, keeps its lease, goes on writing and keeps its watch
+/// (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_following_member_loses_its_peers() {
+    member_stops_serving(Cut::PeersOfAFollower).await;
+}
+
+/// How member e1 stops serving in [`member_stops_serving`].
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// e1 loses its network: connections to it are accepted by Docker's
+    /// port proxy and never answered.
+    Whole,
+    /// e1 leads, then loses its peers; the node still reaches it.
+    PeersOfTheLeader,
+    /// e1 follows, then loses its peers; the node still reaches it.
+    PeersOfAFollower,
+}
+
+/// Member e1 stops serving as `cut` says; the node keeps its lease, goes on
+/// writing and keeps its watch, through the other two members.
 ///
 /// Deterministic: every member answers at first, so the node's catalog and
 /// lease connections and its watch all go to e1, the first endpoint; e1 is
@@ -1034,9 +1071,7 @@ impl Drop for Reconnect<'_> {
 /// (10 s, renewed every 3 s and 1 s after a failure, local deadline 9 s
 /// after sending the renewal), with the default 5 s request timeout. Before
 /// the fix the renewals stayed on e1 until the deadline passed.
-#[tokio::test]
-#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
-async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
+async fn member_stops_serving(cut_how: Cut) {
     use crate::model::{Change, WatchScope};
 
     const RENEW_EVERY: Duration = Duration::from_secs(3);
@@ -1048,6 +1083,11 @@ async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
         EtcdConfig::DEFAULT_REQUEST_TIMEOUT
     );
     let operator = reset(&env).await;
+    match cut_how {
+        Cut::Whole => {}
+        Cut::PeersOfTheLeader => env.hook("leader-move.sh", &["1"]),
+        Cut::PeersOfAFollower => env.hook("leader-move.sh", &["2"]),
+    }
     let a = join(&env, &operator, "a").await;
     // The server-paced lease has a client of its own, as node a, whose
     // only traffic is its renewals: its pooled lease connection to e1 is
@@ -1067,9 +1107,14 @@ async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
     let sent = Instant::now();
     renewer.keep_alive(lease).await.expect("renews");
     let mut deadline = sent + LOCAL;
-    env.hook("partition.sh", &["1", "on"]);
+    let how = match cut_how {
+        Cut::Whole => "on",
+        Cut::PeersOfTheLeader | Cut::PeersOfAFollower => "peers",
+    };
+    env.hook("partition.sh", &["1", how]);
     let _reconnect = Reconnect(&env, "1");
     let cut = Instant::now();
+    eprintln!("{cut_how:?}");
 
     // The server's renewal loop, for 25 s.
     let renewing = async {
@@ -1148,6 +1193,30 @@ async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
     };
     let (failures, ()) = tokio::join!(renewing, writing);
     eprintln!("renewals that failed while e1 was cut off: {failures}");
+    // Leave the cluster settled for the next test: e1 back, and caught up
+    // with the others (a linearizable read on it alone answers at the
+    // current revision).
+    drop(_reconnect);
+    let target = renewer.current_revision().await.expect("reads");
+    let mut config = env.config();
+    config.endpoints = vec![env.endpoints[0].clone()];
+    let e1 = EtcdControlPlane::connect_with_auth(
+        config,
+        EtcdAuth::password("root", env.password_file("root", ROOT_PASSWORD)),
+    )
+    .expect("connects");
+    let settle = Instant::now();
+    while !matches!(e1.current_revision().await, Ok(revision) if revision >= target) {
+        assert!(
+            settle.elapsed() < Duration::from_secs(60),
+            "e1 did not catch up in 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "e1 caught up {} ms after it was reconnected",
+        settle.elapsed().as_millis()
+    );
 }
 
 /// Key rotation and revocation (ADR 0045 decision 3, ADR 0047 decisions 6

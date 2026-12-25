@@ -679,13 +679,20 @@ impl ControlPlane for EtcdLayout2 {
                 prefix: prefix.clone(),
                 start: snap.revision + 1,
             };
-            let stream = watch::open(&store.etcd.transport, &store.etcd.auth, &range, range.start)
-                .await
-                .map_err(Failure::for_read)?;
+            let (stream, endpoint) = watch::open(
+                &store.etcd.transport,
+                &store.etcd.auth,
+                &range,
+                range.start,
+                None,
+            )
+            .await
+            .map_err(Failure::for_read)?;
             let watcher: Box<dyn Watcher> = Box::new(LogicalWatcher {
                 prefix,
                 scope,
                 body: stream,
+                endpoint,
                 buffer: Vec::new(),
                 revisions: VecDeque::new(),
                 pending: VecDeque::new(),
@@ -716,6 +723,8 @@ struct LogicalWatcher {
     revisions: VecDeque<(u64, Vec<KeyChange>)>,
     pending: VecDeque<WatchEvent>,
     mirror: Mirror,
+    /// The index of the stream's endpoint.
+    endpoint: usize,
     /// The store the watch is opened again on.
     store: Arc<Store>,
     range: WatchRange,
@@ -847,9 +856,15 @@ impl LogicalWatcher {
             .back()
             .map_or(self.mirror.revision(), |(revision, _)| *revision);
         let etcd = &self.store.etcd;
-        self.body = watch::open(&etcd.transport, &etcd.auth, &self.range, newest + 1)
-            .await
-            .map_err(Failure::for_read)?;
+        (self.body, self.endpoint) = watch::open(
+            &etcd.transport,
+            &etcd.auth,
+            &self.range,
+            newest + 1,
+            Some(self.endpoint),
+        )
+        .await
+        .map_err(Failure::for_read)?;
         self.buffer.clear();
         Ok(())
     }

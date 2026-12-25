@@ -1399,7 +1399,7 @@ impl ControlPlane for EtcdControlPlane {
                 prefix: watch::prefix(&self.layout, &scope),
                 start: after.get() + 1,
             };
-            let stream = watch::open(&self.transport, &self.auth, &range, range.start)
+            let stream = watch::open(&self.transport, &self.auth, &range, range.start, None)
                 .await
                 .map_err(Failure::for_read)?;
             let watcher: Box<dyn Watcher> = Box::new(watch::EtcdWatcher::new(

@@ -217,14 +217,18 @@ impl Pool {
 /// A member can accept connections and then never answer: behind a
 /// network partition that drops packets, a TCP connection attempt waits
 /// for the kernel's own limit (75 s or more), and a proxy in front of a
-/// cut-off member accepts and then hangs. Three rules keep such a member
-/// from holding up the node while other members answer:
+/// cut-off member accepts and then hangs. A member that the node still
+/// reaches but that lost its peers answers late, or at once that it cannot
+/// serve. Three rules keep such a member from holding up the node while
+/// other members answer:
 ///
 /// - Connecting to one endpoint is limited to the call's time limit
-///   divided by the number of endpoints, so a call tries every endpoint
-///   before its time runs out instead of waiting on the first.
-/// - An endpoint that fails to connect, or does not connect in time, or
-///   on whose connection a request gets no answer in time, is *avoided*:
+///   divided by the number of endpoints, but at least [`CONNECT_FLOOR`],
+///   so a call does not spend its time on the first endpoint alone.
+/// - An endpoint that fails to connect, or does not connect in time, on
+///   whose connection a request gets no answer in time or breaks after it
+///   was sent, or that answers it cannot serve ([`unavailable`]), is
+///   *avoided*:
 ///   if it was the preferred endpoint, the next one becomes preferred, and
 ///   every idle connection to it, in both lanes, is closed. Nothing else
 ///   remembers it: the next successful connection sets the preferred
@@ -235,9 +239,11 @@ impl Pool {
 ///   time to renew through another member before the lease deadline.
 ///
 /// Whether a request may have been delivered is unchanged: a request that
-/// timed out on an open connection is [`Failure::Sent`], and the transport
-/// never sends it again; only a call that sent nothing moves on to another
-/// endpoint.
+/// timed out or broke on an open connection is [`Failure::Sent`], an
+/// answer is returned as it came, and the transport never sends a request
+/// again; only a call that sent nothing moves on to another endpoint.
+/// Watch streams that stay silent are opened again elsewhere by the
+/// watchers ([`Transport::stream`]).
 pub(crate) struct Transport {
     endpoints: Vec<Endpoint>,
     connector: TlsConnector,
@@ -339,9 +345,19 @@ impl Transport {
         }
     }
 
-    /// Avoids endpoint `index`, which failed to connect or left a request
-    /// unanswered: if it is the preferred endpoint, the next one becomes
-    /// preferred, and its idle connections in both lanes are closed.
+    /// Avoids endpoint `index`, which failed to connect, left a request
+    /// unanswered, broke a connection after a request was sent, or answered
+    /// that it cannot serve ([`unavailable`]): if it is the preferred
+    /// endpoint, the next one becomes preferred, and its idle connections
+    /// in both lanes are closed. The next connection that opens sets the
+    /// preferred endpoint again, so a member that answered slowly once is
+    /// used again as soon as it is the first to connect.
+    ///
+    /// Each call closes only idle connections, and each failed request
+    /// causes at most one call, so connections are opened again at most
+    /// once per failed request: when no member can serve (a cluster without
+    /// a leader), requests move round the members, with no more new
+    /// connections than requests.
     fn avoid(&self, index: usize) {
         let next = (index + 1) % self.endpoints.len();
         let _ = self
@@ -383,20 +399,46 @@ impl Transport {
 
     /// Opens a connection to the first endpoint that accepts one, starting
     /// with the preferred endpoint, within `limit` in all: each endpoint
-    /// has `limit` divided by the number of endpoints, so every endpoint
-    /// is tried in time even if each one hangs. An endpoint that fails or
-    /// runs out of time is avoided ([`Self::avoid`]). `trying` holds the
-    /// index of the endpoint being tried, for a caller that runs out of
-    /// time first.
+    /// but the last one tried has `limit` divided by the number of
+    /// endpoints, but at least [`CONNECT_FLOOR`] (or `limit` if shorter),
+    /// so that a member that hangs does not hold up the others. An endpoint
+    /// that fails or runs out of time is avoided ([`Self::avoid`]), so the
+    /// next call starts after it, with the endpoints this one had no time
+    /// for. The last one has no limit of its own: the caller's `limit` ends
+    /// it, and `trying` holds the index of the endpoint being tried for
+    /// that caller. With a single endpoint a call therefore behaves as
+    /// before the per-endpoint limit: running out of time while connecting
+    /// is reported as [`Failure::Sent`], the cautious reading.
+    ///
+    /// With the default 5 s timeout, a keep-alive (5/3 s) gives each
+    /// endpoint 833 ms with 2 endpoints, 556 ms with 3, and 500 ms from 4
+    /// to 16; any other call gives 2.5 s, 1.67 s, then 500 ms from 10.
     async fn connect(&self, limit: Duration, trying: &AtomicUsize) -> Result<Connection, Failure> {
-        let first = self.preferred.load(Ordering::Relaxed);
-        let each = limit / u32::try_from(self.endpoints.len()).unwrap_or(u32::MAX);
+        self.connect_from(self.preferred.load(Ordering::Relaxed), limit, trying)
+            .await
+    }
+
+    /// [`Self::connect`], starting with endpoint `first`.
+    async fn connect_from(
+        &self,
+        first: usize,
+        limit: Duration,
+        trying: &AtomicUsize,
+    ) -> Result<Connection, Failure> {
+        let each = (limit / u32::try_from(self.endpoints.len()).unwrap_or(u32::MAX))
+            .max(CONNECT_FLOOR.min(limit));
         let mut errors = Vec::new();
         for offset in 0..self.endpoints.len() {
             let index = (first + offset) % self.endpoints.len();
             let endpoint = &self.endpoints[index];
             trying.store(index, Ordering::Relaxed);
-            let error = match tokio::time::timeout(each, self.connect_to(endpoint)).await {
+            let attempt = self.connect_to(endpoint);
+            let connected = if offset + 1 < self.endpoints.len() {
+                tokio::time::timeout(each, attempt).await
+            } else {
+                Ok(attempt.await)
+            };
+            let error = match connected {
                 Ok(Ok(sender)) => {
                     self.preferred.store(index, Ordering::Relaxed);
                     return Ok((sender, index));
@@ -502,8 +544,11 @@ impl Transport {
     /// authentication `token` if any, and returns the JSON answer. Waits for
     /// a free connection at most the call's time limit ([`Self::limit`]),
     /// and nothing is sent if none frees up; the request itself, connecting
-    /// included, then has that limit too. An endpoint whose connection
-    /// leaves the request unanswered in time is avoided.
+    /// included, then has that limit too. An endpoint is avoided
+    /// ([`Self::avoid`]) when its connection leaves the request unanswered
+    /// in time or breaks after the request was sent, or when it answers
+    /// that it cannot serve ([`unavailable`]). The failure is returned as
+    /// it is in every case: avoiding a member never resends a request.
     pub(crate) async fn post(
         &self,
         lane: Lane,
@@ -566,16 +611,19 @@ impl Transport {
     ) -> Result<serde_json::Value, Failure> {
         let (mut sender, index) = self.sender(pool, limit, trying).await?;
         let request = Self::request(path, &self.endpoints[index].host, body, token)?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|error| Failure::Sent(error.to_string()))?;
+        // A connection that breaks once the request was sent is dropped,
+        // and its member avoided.
+        let broken = |error: hyper::Error| {
+            self.avoid(index);
+            Failure::Sent(error.to_string())
+        };
+        let response = sender.send_request(request).await.map_err(broken)?;
         let status = response.status();
         let bytes = response
             .into_body()
             .collect()
             .await
-            .map_err(|error| Failure::Sent(error.to_string()))?
+            .map_err(broken)?
             .to_bytes();
         Self::give_back(pool, (sender, index));
         let value: serde_json::Value = serde_json::from_slice(&bytes)
@@ -583,23 +631,41 @@ impl Transport {
         if status.is_success() && value.get("error").is_none() {
             Ok(value)
         } else {
-            Err(status_failure(&value, status.as_u16()))
+            let failure = status_failure(&value, status.as_u16());
+            if unavailable(&failure) {
+                // Closes the connection just given back too.
+                self.avoid(index);
+            }
+            Err(failure)
         }
     }
 
     /// Posts a JSON body to `path` on a connection of its own, with the
-    /// authentication `token` if any, and returns the streamed answer, for
-    /// watches. Only connecting and the response head are bounded by the
-    /// timeout; an endpoint that leaves the head unanswered is avoided.
+    /// authentication `token` if any, and returns the streamed answer and
+    /// the index of the endpoint it comes from, for watches. Only
+    /// connecting and the response head are bounded by the timeout; an
+    /// endpoint that leaves the head unanswered, or answers that it cannot
+    /// serve, is avoided.
+    ///
+    /// `after` names the endpoint of a stream that went silent: the new
+    /// stream then starts with the endpoint after it, if it is still the
+    /// preferred one, so that it lands elsewhere without closing any pooled
+    /// connection (a quiet store also leaves a stream silent).
     pub(crate) async fn stream(
         &self,
         path: &str,
         body: Vec<u8>,
         token: Option<&str>,
-    ) -> Result<Incoming, Failure> {
+        after: Option<usize>,
+    ) -> Result<(Incoming, usize), Failure> {
         let trying = AtomicUsize::new(NONE);
         let open = async {
-            let (mut sender, index) = self.connect(self.timeout, &trying).await?;
+            let preferred = self.preferred.load(Ordering::Relaxed);
+            let first = match after {
+                Some(silent) if silent == preferred => (silent + 1) % self.endpoints.len(),
+                _ => preferred,
+            };
+            let (mut sender, index) = self.connect_from(first, self.timeout, &trying).await?;
             let request = Self::request(path, &self.endpoints[index].host, body, token)?;
             let response = sender
                 .send_request(request)
@@ -614,9 +680,13 @@ impl Transport {
                     .map(http_body_util::Collected::to_bytes)
                     .unwrap_or_default();
                 let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-                return Err(status_failure(&value, status.as_u16()));
+                let failure = status_failure(&value, status.as_u16());
+                if unavailable(&failure) {
+                    self.avoid(index);
+                }
+                return Err(failure);
             }
-            Ok(response.into_body())
+            Ok((response.into_body(), index))
         };
         let started = tokio::time::Instant::now();
         let result = match tokio::time::timeout(self.timeout, open).await {
@@ -629,6 +699,22 @@ impl Transport {
         self.observe(path, started, &result);
         result
     }
+}
+
+/// The least time an endpoint has to connect when a call tries several
+/// ([`Transport::connect`]). Connecting takes a TCP handshake, a TLS 1.3
+/// handshake with a client certificate and no HTTP/1.1 handshake: two
+/// round trips and a few milliseconds of signing and checking. 500 ms
+/// leaves room for round trips of 200 ms, more than etcd's own tuning
+/// guidance assumes between a client and its members in one region.
+const CONNECT_FLOOR: Duration = Duration::from_millis(500);
+
+/// Whether an error answer says that the member cannot serve now, rather
+/// than refusing the request: gRPC `UNAVAILABLE` (14), which etcd answers
+/// with "no leader", "request timed out" or "leader changed", and
+/// `DEADLINE_EXCEEDED` (4). Another member may serve the next request.
+pub(crate) fn unavailable(failure: &Failure) -> bool {
+    matches!(failure, Failure::Status { code: 4 | 14, .. })
 }
 
 /// The failure an error answer describes. The gateway writes either
@@ -910,7 +996,7 @@ mod tests {
         let _ = client
             .post(Lane::Lease, "/v3/auth/authenticate", b"{}".to_vec(), None)
             .await;
-        let _ = client.stream("/v3/watch", b"{}".to_vec(), None).await;
+        let _ = client.stream("/v3/watch", b"{}".to_vec(), None, None).await;
         let unreachable = transport(
             vec!["https://127.0.0.1:1".to_owned()],
             // Long enough for a refused connection on every platform:
@@ -1111,7 +1197,7 @@ mod tests {
         .await;
         let client = transport(vec![endpoint], Duration::from_millis(300));
         let refused = client
-            .stream("/refused", b"{}".to_vec(), None)
+            .stream("/refused", b"{}".to_vec(), None, None)
             .await
             .unwrap_err();
         assert!(
@@ -1119,12 +1205,12 @@ mod tests {
             "{refused:?}"
         );
         let closed = client
-            .stream("/closed", b"{}".to_vec(), None)
+            .stream("/closed", b"{}".to_vec(), None, None)
             .await
             .unwrap_err();
         assert!(matches!(closed, Failure::Sent(_)), "{closed:?}");
         let hung = client
-            .stream("/hang", b"{}".to_vec(), None)
+            .stream("/hang", b"{}".to_vec(), None, None)
             .await
             .unwrap_err();
         assert!(matches!(hung, Failure::Sent(_)), "{hung:?}");
@@ -1273,5 +1359,154 @@ mod tests {
         assert!(range().await.is_err());
         // The first member is preferred again, and answers.
         range().await.unwrap();
+    }
+
+    // A member cut off from its peers while its clients still reach it
+    // answers at once that it cannot serve, or breaks a connection. The
+    // next two tests fail on the first version of this fix, which avoided
+    // only members that did not connect or answer in time.
+
+    /// A server that answers `{}` until `failing` is set, then answers with
+    /// `failure`; `seen` counts its requests.
+    async fn starts_failing(
+        failing: Arc<AtomicBool>,
+        seen: Arc<AtomicUsize>,
+        failure: Reply,
+    ) -> String {
+        serve(move |_, _| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            if failing.load(Ordering::SeqCst) {
+                failure.clone()
+            } else {
+                Reply::Json(200, "{}".into())
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_member_that_cannot_serve_sends_the_next_calls_elsewhere_in_both_lanes() {
+        for (code, message) in [
+            (14, "etcdserver: no leader"),
+            (4, "context deadline exceeded"),
+        ] {
+            let failing = Arc::new(AtomicBool::new(false));
+            let seen = Arc::new(AtomicUsize::new(0));
+            let answer = Reply::Json(503, format!(r#"{{"code":{code},"message":"{message}"}}"#));
+            let first = starts_failing(Arc::clone(&failing), Arc::clone(&seen), answer).await;
+            let client = transport(vec![first, healthy().await], Duration::from_secs(2));
+            // Both lanes keep an idle connection to the first member.
+            client
+                .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+                .await
+                .unwrap();
+            client
+                .post(Lane::Lease, KEEP_ALIVE_PATH, b"{}".to_vec(), None)
+                .await
+                .unwrap();
+            failing.store(true, Ordering::SeqCst);
+            // The answer is returned as it is: a write the member refused
+            // is not sent again, and nothing is retried.
+            let failure = client
+                .post(Lane::Lease, KEEP_ALIVE_PATH, b"{}".to_vec(), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(&failure, Failure::Status { code: c, .. } if *c == code),
+                "{failure:?}"
+            );
+            assert_eq!(seen.load(Ordering::SeqCst), 3);
+            // The next calls of both lanes go to the other member.
+            for _ in 0..3 {
+                client
+                    .post(Lane::Lease, KEEP_ALIVE_PATH, b"{}".to_vec(), None)
+                    .await
+                    .unwrap();
+                client
+                    .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(seen.load(Ordering::SeqCst), 3, "code {code}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_breaks_after_the_request_sends_the_next_call_elsewhere() {
+        let failing = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let first = starts_failing(Arc::clone(&failing), Arc::clone(&seen), Reply::Close).await;
+        let client = transport(vec![first, healthy().await], Duration::from_secs(2));
+        client
+            .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+            .await
+            .unwrap();
+        failing.store(true, Ordering::SeqCst);
+        // A write whose connection broke after it was sent may have
+        // applied: it is reported so, and not sent again.
+        let failure = client
+            .post(Lane::Catalog, "/v3/kv/txn", b"{}".to_vec(), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(&failure, Failure::Sent(_)), "{failure:?}");
+        assert!(failure.for_write().may_have_applied());
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        for _ in 0..3 {
+            client
+                .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+    }
+
+    /// When no member can serve (a cluster without a leader), requests move
+    /// round the members and open at most one connection per failed
+    /// request: avoiding closes idle connections only, never more.
+    #[tokio::test]
+    async fn no_member_serving_opens_no_more_connections_than_requests() {
+        let seen: Vec<_> = (0..3).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let mut endpoints = Vec::new();
+        for counter in &seen {
+            let counter = Arc::clone(counter);
+            endpoints.push(
+                serve(move |_, _| {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Reply::Json(
+                        503,
+                        r#"{"code":14,"message":"etcdserver: no leader"}"#.into(),
+                    )
+                })
+                .await,
+            );
+        }
+        let client = Arc::new(transport(endpoints, Duration::from_secs(2)));
+        // 4 rounds of 32 concurrent catalog calls, every pooled connection
+        // busy at once.
+        let mut calls = 0;
+        for _ in 0..4 {
+            let mut tasks = Vec::new();
+            for _ in 0..32 {
+                let client = Arc::clone(&client);
+                tasks.push(tokio::spawn(async move {
+                    client
+                        .post(Lane::Catalog, "/v3/kv/range", b"{}".to_vec(), None)
+                        .await
+                }));
+            }
+            for task in tasks {
+                let failure = task.await.unwrap().unwrap_err();
+                assert!(unavailable(&failure), "{failure:?}");
+                calls += 1;
+            }
+        }
+        let opened = client.opened(Lane::Catalog);
+        assert!(opened <= calls, "{opened} connections for {calls} calls");
+        // Every member was asked: the calls moved round them.
+        assert!(
+            seen.iter()
+                .all(|counter| counter.load(Ordering::SeqCst) > 0)
+        );
+        eprintln!("{opened} connections opened for {calls} failed calls");
     }
 }

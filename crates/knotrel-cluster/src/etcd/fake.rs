@@ -14,6 +14,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 /// How the server answers one request.
+#[derive(Clone)]
 pub(super) enum Reply {
     /// A complete answer with this status and body.
     Json(u16, String),

@@ -801,3 +801,51 @@ async fn a_watch_on_a_member_that_falls_silent_moves_to_another() {
     // It resumed where it stood: from revision 9, the one after 8.
     assert_eq!(*starts.lock().unwrap(), [json!("9")]);
 }
+
+/// A watch on a member that accepts every watch and then sends nothing, as
+/// a member cut off from its peers does, is opened again on another member
+/// although no other call moved the transport away from it (#409). The
+/// first version of this fix opened it again on the same member.
+#[tokio::test]
+async fn a_watch_on_a_member_that_accepts_watches_and_stays_silent_moves_to_another() {
+    use super::fake::{Reply, fixture, serve};
+    use std::sync::{Arc, Mutex};
+    let created = r#"{"result":{"created":true}}"#.to_owned();
+    let first_created = created.clone();
+    let first = serve(move |_, _| Reply::ChunksThenHang(vec![first_created.clone()])).await;
+    let message = json!({"result": {
+        "header": {"revision": "9"},
+        "events": [event(&Key::Entry(graph("g")), &codec::encode_entry(&entry("g")), 9, None)],
+    }})
+    .to_string();
+    let starts = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&starts);
+    let second = serve(move |_, body| {
+        let request: Json = serde_json::from_str(body).unwrap();
+        recorded
+            .lock()
+            .unwrap()
+            .push(request["create_request"]["start_revision"].clone());
+        Reply::ChunksThenHang(vec![created.clone(), message.clone()])
+    })
+    .await;
+    let mut config = EtcdConfig::new(
+        vec![first, second],
+        fixture("ca.pem"),
+        fixture("client.pem"),
+        fixture("client-key.pem"),
+    );
+    config.prefix = "/k/".into();
+    config.request_timeout = Duration::from_millis(200);
+    let cp = EtcdControlPlane::connect(config).unwrap();
+    let mut watcher = cp
+        .watch(WatchScope::Catalog, Revision::new(8))
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+        .await
+        .expect("the watch left the silent member")
+        .unwrap();
+    assert_eq!(event.revision, Revision::new(9));
+    assert_eq!(*starts.lock().unwrap(), [json!("9")]);
+}

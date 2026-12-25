@@ -1064,7 +1064,7 @@ experimental knotrel_cluster::EtcdControlPlane::connect_with_auth
 experimental knotrel_cluster::EtcdControlPlane::with_observer
 experimental knotrel_cluster::EtcdControlPlane::layout_version
 experimental impl core::fmt::Debug for knotrel_cluster::EtcdControlPlane
-internal     impl !core::marker::Freeze for knotrel_cluster::EtcdControlPlane
+internal     impl core::marker::Freeze for knotrel_cluster::EtcdControlPlane
 experimental impl core::marker::Send for knotrel_cluster::EtcdControlPlane
 experimental impl core::marker::Sync for knotrel_cluster::EtcdControlPlane
 experimental impl core::marker::Unpin for knotrel_cluster::EtcdControlPlane
