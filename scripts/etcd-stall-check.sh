@@ -73,33 +73,46 @@ done
 # another member.
 cat > leader.sh <<HOOK
 #!/usr/bin/env bash
+# Fails, with etcdctl's error, when no member reports a leader that answered.
 for i in 1 2 3; do
   out=\$(docker exec "$id-e\$i" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \
     --cacert /tls/ca.pem --cert /tls/client.pem --key /tls/client-key.pem \
-    endpoint status -w json 2>/dev/null) && break
+    endpoint status -w json 2>"$dir/leader-sh.err") && break
 done
 python3 -c '
 import json, sys
-d = json.loads(sys.argv[1]); leader = d[0]["Status"]["leader"]
-lead = next(e["Endpoint"] for e in d if e["Status"]["header"]["member_id"] == leader)
+try:
+    d = json.loads(sys.argv[1])
+except ValueError:
+    d = []
+leader = d[0]["Status"]["leader"] if d else 0
+lead = next((e["Endpoint"] for e in d if e["Status"]["header"]["member_id"] == leader), None)
+if lead is None:
+    sys.stderr.write("no leader found\\n" + open("$dir/leader-sh.err").read())
+    sys.exit(1)
 other = next(e["Status"]["header"]["member_id"] for e in d if e["Status"]["header"]["member_id"] != leader)
 print(lead.split("//")[1].split(":")[0], format(other, "x"))' "\$out"
 HOOK
 chmod +x leader.sh
 cat > move.sh <<HOOK
 #!/usr/bin/env bash
-read -r lead other < <("$dir/leader.sh")
+# A fault that was not injected must not pass as tested: each failure fails.
+found=\$("$dir/leader.sh") || { echo "hook: no leader to move" >&2; exit 1; }
+read -r lead other <<< "\$found"
 echo "hook: move leader \$lead -> \$other"
-docker exec "$id-\$lead" etcdctl --endpoints="https://\$lead:2379" --cacert /tls/ca.pem \\
-  --cert /tls/client.pem --key /tls/client-key.pem move-leader "\$other" 2>&1 | grep -v level
+moved=\$(docker exec "$id-\$lead" etcdctl --endpoints="https://\$lead:2379" --cacert /tls/ca.pem \\
+  --cert /tls/client.pem --key /tls/client-key.pem move-leader "\$other" 2>&1) \\
+  || { echo "\$moved" >&2; echo "hook: leader not moved" >&2; exit 1; }
+echo "\$moved" | grep -v level
 HOOK
 cat > kill.sh <<HOOK
 #!/usr/bin/env bash
-read -r lead other < <("$dir/leader.sh")
+found=\$("$dir/leader.sh") || { echo "hook: no leader to kill" >&2; exit 1; }
+read -r lead other <<< "\$found"
 echo "hook: kill leader \$lead"
-docker kill "$id-\$lead" >/dev/null
+docker kill "$id-\$lead" >/dev/null || exit 1
 sleep 3
-docker start "$id-\$lead" >/dev/null
+docker start "$id-\$lead" >/dev/null || { echo "hook: \$lead did not start again" >&2; exit 1; }
 echo "hook: restarted \$lead"
 HOOK
 chmod +x move.sh kill.sh

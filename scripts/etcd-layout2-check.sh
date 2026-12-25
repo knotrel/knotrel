@@ -166,7 +166,7 @@ read -r lead other <<< "\$found"
 echo "hook: kill leader \$lead"
 docker kill "$id-\$lead" >/dev/null || exit 1
 sleep 3
-docker start "$id-\$lead" >/dev/null
+docker start "$id-\$lead" >/dev/null || { echo "hook: \$lead did not start again" >&2; exit 1; }
 echo "hook: restarted \$lead"
 HOOK
 cat > settle.sh <<HOOK
@@ -179,31 +179,41 @@ cat > settle.sh <<HOOK
 # then a leader on that member is not heard. For each member in turn, this
 # moves the leadership to it and requires, for 3 s, that every member names
 # it as leader and that a linearizable read through every member succeeds.
-# Fails after 120 s, printing each member's status.
+# Fails after 120 s, printing each member's status and the last check that
+# failed, with its error.
 start=\$(date +%s)
+last="$dir/settle-last.err"
 heard() {
   for j in 1 2 3; do
     docker exec "$id-e\$j" etcdctl --endpoints="https://e\$j:2379" $etcdctl_flags \\
-      --command-timeout=2s endpoint health >/dev/null 2>&1 || return 1
+      --command-timeout=2s endpoint health >/dev/null 2>"\$last" \\
+      || { echo "endpoint health through e\$j failed" >>"\$last"; return 1; }
   done
   out=\$(docker exec "$id-e1" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \\
-    $etcdctl_flags --command-timeout=2s endpoint status -w json 2>/dev/null) || return 1
+    $etcdctl_flags --command-timeout=2s endpoint status -w json 2>"\$last") \\
+    || { echo "endpoint status failed" >>"\$last"; return 1; }
   python3 -c '
 import json, sys
 d = json.loads(sys.argv[1]); want = "https://e" + sys.argv[2] + ":2379"
 lead = [e["Status"]["header"]["member_id"] for e in d if e["Endpoint"] == want]
-sys.exit(0 if len(d) == 3 and lead and all(e["Status"]["leader"] == lead[0] for e in d) else 1)' "\$out" "\$1"
+ok = len(d) == 3 and lead and all(e["Status"]["leader"] == lead[0] for e in d)
+if not ok:
+    sys.stderr.write("not every member names e%s as leader: %s\\n" % (sys.argv[2],
+        ", ".join("%s leader %x" % (e["Endpoint"], e["Status"]["leader"]) for e in d)))
+sys.exit(0 if ok else 1)' "\$out" "\$1" 2>"\$last"
 }
 for i in 1 2 3; do
   stable=0
   while (( stable < 3 )); do
     if (( \$(date +%s) - start > 120 )); then
       echo "hook: the cluster did not settle in 120 s (waiting for e\$i to lead and be heard)" >&2
+      echo "hook: last failed check:" >&2
+      cat "\$last" >&2
       docker exec "$id-e1" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \\
         $etcdctl_flags --command-timeout=2s endpoint status -w table >&2
       exit 1
     fi
-    if "$dir/leader-move.sh" "\$i" >/dev/null 2>&1 && heard "\$i"; then
+    if "$dir/leader-move.sh" "\$i" >/dev/null 2>"\$last" && heard "\$i"; then
       stable=\$((stable + 1))
     else
       stable=0
@@ -235,16 +245,23 @@ cat > restore.sh <<HOOK
 set -euo pipefail
 docker rm -f -v "$id-restore" >/dev/null 2>&1 || true
 docker volume rm "$id-restore" >/dev/null 2>&1 || true
-docker exec "$id-e1" etcdctl --endpoints=https://e1:2379 $etcdctl_flags \
-  snapshot save /var/lib/etcd/backup.db >/dev/null 2>&1
+saved=\$(docker exec "$id-e1" etcdctl --endpoints=https://e1:2379 $etcdctl_flags \
+  snapshot save /var/lib/etcd/backup.db 2>&1) \
+  || { echo "\$saved" >&2; echo "hook: snapshot save on e1 failed" >&2; exit 1; }
 docker cp "$id-e1:/var/lib/etcd/backup.db" "$dir/backup.db" >/dev/null
 chmod 644 "$dir/backup.db"
 docker exec "$id-e1" etcdutl snapshot status /var/lib/etcd/backup.db -w simple
 docker volume create "$id-restore" >/dev/null
-docker run --rm -v "$dir:/tls:ro" -v "$id-restore:/var/lib/etcd" \
+restored=\$(docker run --rm -v "$dir:/tls:ro" -v "$id-restore:/var/lib/etcd" \
   "gcr.io/etcd-development/etcd:$tag" /usr/local/bin/etcdutl snapshot restore /tls/backup.db \
   --data-dir /var/lib/etcd/restored --name r --initial-cluster r=http://localhost:2380 \
-  --initial-advertise-peer-urls http://localhost:2380 >/dev/null 2>&1
+  --initial-advertise-peer-urls http://localhost:2380 2>&1) || {
+  echo "\$restored" >&2
+  echo "hook: etcdutl snapshot restore failed; the snapshot here and in e1:" >&2
+  shasum -a 256 "$dir/backup.db" >&2
+  docker cp "$id-e1:/var/lib/etcd/backup.db" - | tar -xO | shasum -a 256 >&2
+  exit 1
+}
 docker run -d --name "$id-restore" -p "127.0.0.1:$((base + 9)):2379" \
   -v "$dir:/tls:ro" -v "$id-restore:/var/lib/etcd" \
   "gcr.io/etcd-development/etcd:$tag" /usr/local/bin/etcd \
