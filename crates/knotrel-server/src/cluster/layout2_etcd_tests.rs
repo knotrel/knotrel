@@ -674,6 +674,246 @@ async fn operator_commands_set_up_provision_and_assign_an_adoption() {
     assert_eq!(entry.value.owner.as_str(), "n3");
 }
 
+/// Requests a move of graph `id` from `from` to `to` and waits until `to`
+/// owns it at `epoch`.
+async fn move_to(from: &Node, id: &str, to: &str, epoch: u64) {
+    let moved = send(
+        from,
+        "POST",
+        &format!("/v1/cluster/graphs/{id}/move"),
+        None,
+        Some(json!({"destination": to})),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::ACCEPTED, "{:?}", moved.body);
+    owned_by(from, id, to, epoch, Duration::from_secs(60)).await;
+}
+
+/// Waits until `node` serves graph `id` and accepts a write.
+async fn serving(node: &Node, id: &str, extra: u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(node, "GET", &format!("/v1/graphs/{id}/stats"), None, None)
+        .await
+        .status
+        != StatusCode::OK
+    {
+        assert!(Instant::now() < deadline, "{id} is not served");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    link(node, id, extra).await;
+}
+
+/// Key rotation, retirement and revocation with the operator commands
+/// (ADR 0045 decision 3, ADR 0047 decisions 6 and 8): a node restarted on
+/// a new key keeps moving graphs once the old key is retired, and the
+/// graphs a receipt under the old key justifies stay with their holders,
+/// readable and writable, after its revocation: the confirmed holder by an
+/// anchor, while a stopped (excluded) holder's graph waits for an
+/// adoption. Each refusal: unknown node or key, the only active key, an
+/// unconfirmed holder, and a retired or revoked key registered again.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn operator_commands_rotate_retire_and_revoke_a_signing_key() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    env.reset().await;
+    let (p1, k1) = provision_with_commands(&env, "n1").await;
+    let (p2, k2) = provision_with_commands(&env, "n2").await;
+    let (p3, k3) = provision_with_commands(&env, "n3").await;
+    let old = field(
+        &cluster_command(&env, &["list-keys", "n1"]).await.unwrap(),
+        "active",
+    )
+    .to_owned();
+    let n1_dir = Arc::new(TempDir::new("l2-keys-n1"));
+    let old_file = k1.clone();
+    let (n1, n1_runtime) = env.process("n1", p1.clone(), k1, Arc::clone(&n1_dir)).await;
+    let n2 = env.node("n2", p2, k2).await;
+    let n3 = env.node("n3", p3, k3).await;
+    // Two graphs handed over under the old key: g to n2, h to n3.
+    let g = create(&n1, json!({"mode": "durable"})).await;
+    let h = create(&n1, json!({"mode": "durable"})).await;
+    link(&n1, &g, 0).await;
+    move_to(&n1, &g, "n2", 2).await;
+    move_to(&n1, &h, "n3", 2).await;
+
+    // Refusals before any rotation.
+    let unknown = cluster_command(&env, &["list-keys", "zz"])
+        .await
+        .unwrap_err();
+    assert!(unknown.contains("node zz is not provisioned"), "{unknown}");
+    let unknown = cluster_command(&env, &["retire-key", "zz", &old, "--yes"])
+        .await
+        .unwrap_err();
+    assert!(unknown.contains("node zz is not provisioned"), "{unknown}");
+    let unknown = cluster_command(&env, &["retire-key", "n1", &"0".repeat(32), "--dry-run"])
+        .await
+        .unwrap_err();
+    assert!(unknown.contains("has no registered key"), "{unknown}");
+    for command in ["retire-key", "revoke-key"] {
+        let only = cluster_command(&env, &[command, "n1", &old, "--yes"])
+            .await
+            .unwrap_err();
+        assert!(only.contains("only active key"), "{only}");
+    }
+
+    // Rotation step 1: a new key, registered with `provision`.
+    let new_file = env.secrets.join("cli-n1-new.key");
+    let stale = new_file.clone();
+    tokio::task::spawn_blocking(move || std::fs::remove_file(stale))
+        .await
+        .unwrap()
+        .ok();
+    let generated = cluster_command(&env, &["generate-key", new_file.to_str().unwrap()])
+        .await
+        .unwrap();
+    let new = field(&generated, "kid").to_owned();
+    let public = field(&generated, "public_key").to_owned();
+    let pass = p1.to_str().unwrap().to_owned();
+    cluster_command(
+        &env,
+        &[
+            "provision",
+            "n1",
+            "--password-file",
+            &pass,
+            "--public-key",
+            &public,
+        ],
+    )
+    .await
+    .unwrap();
+    let keys = cluster_command(&env, &["list-keys", "n1"]).await.unwrap();
+    let mut active: Vec<&str> = field(&keys, "active").split(',').collect();
+    active.sort_unstable();
+    let mut expected = vec![old.as_str(), new.as_str()];
+    expected.sort_unstable();
+    assert_eq!(active, expected);
+    // Step 2: n1 restarts on the new key file (no reload); here its
+    // process ends and its registration lapses first.
+    crash(n1, n1_runtime, &n2).await;
+    let (n1, n1_runtime) = env
+        .process("n1", p1.clone(), new_file, Arc::clone(&n1_dir))
+        .await;
+    // Step 3: the old key retires, once.
+    let plan = cluster_command(&env, &["retire-key", "n1", &old, "--dry-run"])
+        .await
+        .unwrap();
+    assert_eq!(field(&plan, "state"), "active");
+    assert_eq!(field(&plan, "other_active_keys"), new);
+    assert_eq!(field(&plan, "untaken_handovers"), "none");
+    let retired = cluster_command(&env, &["retire-key", "n1", &old, "--yes"])
+        .await
+        .unwrap();
+    assert_eq!(field(&retired, "retired"), "true");
+    let again = cluster_command(&env, &["retire-key", "n1", &old, "--yes"])
+        .await
+        .unwrap();
+    assert_eq!(field(&again, "already_retired"), "true");
+    let keys = cluster_command(&env, &["list-keys", "n1"]).await.unwrap();
+    assert_eq!(field(&keys, "active"), new);
+    assert_eq!(field(&keys, "retired"), old);
+    // n1 on its new key hands a graph over; the old receipts still verify.
+    let k = create(&n1, json!({"mode": "durable"})).await;
+    move_to(&n1, &k, "n2", 2).await;
+    serving(&n2, &k, 10).await;
+    assert_eq!(owner(&n1, &g).await, ("n2".to_owned(), 2));
+    assert_eq!(owner(&n1, &h).await, ("n3".to_owned(), 2));
+
+    // Revocation: n2 and n3 hold graphs under the old key; nobody
+    // confirmed them, so the change refuses and writes nothing.
+    let plan = cluster_command(&env, &["revoke-key", "n1", &old, "--dry-run"])
+        .await
+        .unwrap();
+    assert_eq!(field(&plan, "state"), "retired");
+    let mut unconfirmed: Vec<&str> = field(&plan, "unconfirmed").split(',').collect();
+    unconfirmed.sort_unstable();
+    let mut expected = vec![format!("{g}=n2"), format!("{h}=n3")];
+    expected.sort_unstable();
+    assert_eq!(unconfirmed, expected);
+    assert_eq!(field(&plan, "to_anchor"), "none");
+    let open = cluster_command(&env, &["revoke-key", "n1", &old, "--yes"])
+        .await
+        .unwrap_err();
+    assert!(open.contains("nobody confirmed"), "{open}");
+    assert!(open.contains(&format!("{g}=n2")), "{open}");
+    // n2 is confirmed; n3 is stopped.
+    let confirm = format!("{g}=n2");
+    let stopped = cluster_command(&env, &["exclude", "n3", "--yes"])
+        .await
+        .unwrap();
+    assert_eq!(field(&stopped, "excluded"), "complete");
+    let plan = cluster_command(
+        &env,
+        &["revoke-key", "n1", &old, "--confirm", &confirm, "--dry-run"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(field(&plan, "confirmed"), confirm);
+    assert_eq!(field(&plan, "stopped"), format!("{h}=n3"));
+    assert_eq!(field(&plan, "unconfirmed"), "none");
+    assert_eq!(field(&plan, "to_anchor"), confirm);
+    let revoked = cluster_command(
+        &env,
+        &["revoke-key", "n1", &old, "--confirm", &confirm, "--yes"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(field(&revoked, "anchored"), g);
+    assert_eq!(field(&revoked, "revoked"), "true");
+    assert!(field(&revoked, "next").contains("assign-adoption"));
+    // n2 keeps g, readable and writable; every reader agrees.
+    assert_eq!(owner(&n1, &g).await, ("n2".to_owned(), 2));
+    assert_eq!(owner(&n2, &g).await, ("n2".to_owned(), 2));
+    serves_with(&n2, &g, &[0], 20).await;
+    serving(&n2, &k, 30).await;
+    // h's record at n3 lost its justification: readers show the earlier
+    // record, at a lower epoch, until an adoption (ADR 0047 decision 3).
+    let shown = owner(&n1, &h).await;
+    assert!(shown.1 < 2, "{shown:?}");
+    drop(n3);
+    let again = cluster_command(
+        &env,
+        &["revoke-key", "n1", &old, "--confirm", &confirm, "--yes"],
+    )
+    .await
+    .unwrap();
+    assert_eq!(field(&again, "already_revoked"), "true");
+    // A revoked key never comes back.
+    let pkcs8 = tokio::task::spawn_blocking(move || std::fs::read(old_file))
+        .await
+        .unwrap()
+        .unwrap();
+    let old_key = NodeSigningKey::from_pkcs8(ClusterNodeId::new("n1").unwrap(), &pkcs8).unwrap();
+    let old_public: String = old_key
+        .public_key()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let back = cluster_command(
+        &env,
+        &[
+            "provision",
+            "n1",
+            "--password-file",
+            &pass,
+            "--public-key",
+            &old_public,
+        ],
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        back.contains("is revoked, and a key never becomes active again"),
+        "{back}"
+    );
+    tokio::task::spawn_blocking(move || n1_runtime.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(n1);
+}
+
 /// The owner and epoch of graph `id` in the catalog, as `node` reads it.
 async fn owner(node: &Node, id: &str) -> (String, u64) {
     let graph = GraphId::new(id).unwrap();

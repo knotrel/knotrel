@@ -1016,11 +1016,21 @@ async fn writes_survive_leader_changes_and_partitions() {
 }
 
 /// Key rotation and revocation (ADR 0045 decision 3, ADR 0047 decisions 6
-/// and 8): an old key is retired only once its handovers are taken, and a
-/// revocation anchors the records its receipts justify.
+/// and 8): an old key is retired only once its handovers are taken, in one
+/// transaction with that check, and a revocation anchors the records whose
+/// receipts the operator confirms, refusing while a holder is neither
+/// confirmed nor stopped. Unknown nodes and keys, a node's only active key
+/// and a key that was retired or revoked coming back are refused.
 #[tokio::test]
 #[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
 async fn key_rotation_retirement_and_revocation() {
+    use crate::layout2::values::{KeyState, Kid};
+    use std::collections::BTreeSet;
+
+    let invalid = |result: ControlPlaneResult<()>, text: &str| match result {
+        Err(ControlPlaneError::Invalid(why)) => assert!(why.contains(text), "{why}"),
+        other => panic!("expected a refusal with {text:?}, got {other:?}"),
+    };
     let env = env();
     let operator = reset(&env).await;
     let a = join(&env, &operator, "a").await;
@@ -1028,6 +1038,33 @@ async fn key_rotation_retirement_and_revocation() {
     let g = gid("g");
     create_active(&a, &g).await;
     let old = a.signer();
+    let nobody = BTreeSet::new();
+
+    // Unknown node, unknown key, the only active key.
+    let stranger = ClusterNodeId::new("z").unwrap();
+    invalid(
+        operator.retire_key(&stranger, &old.kid).await.map(drop),
+        "node z is not provisioned",
+    );
+    invalid(
+        operator
+            .retire_key(&a.id, &Kid("00".repeat(16)))
+            .await
+            .map(drop),
+        "has no registered key",
+    );
+    invalid(
+        operator.retire_key(&a.id, &old.kid).await.map(drop),
+        "only active key",
+    );
+    invalid(
+        operator
+            .revoke_key(&a.id, &old.kid, &[], &nobody)
+            .await
+            .map(drop),
+        "only active key",
+    );
+
     // a commits a handover to b, not yet taken.
     let record =
         a.cp.begin_migration(NewMigration {
@@ -1042,6 +1079,9 @@ async fn key_rotation_retirement_and_revocation() {
         a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
             .await
             .unwrap();
+    // The retirement's check reads before the commit (a node still running
+    // its old key), so its write must fail its compare.
+    let stale = operator.store.whole(|_| ()).await.unwrap().0;
     a.cp.commit_migration(g.clone(), record.revision)
         .await
         .unwrap();
@@ -1049,25 +1089,46 @@ async fn key_rotation_retirement_and_revocation() {
         .await
         .expect("releases");
     // Rotation: a new key, then the old one may not retire yet.
-    let (_, fresh, _) = new_key();
-    let fresh = Signer::ed25519_from_pkcs8(&a.id, &{
-        let _ = fresh;
+    let fresh = Signer::ed25519_from_pkcs8(
+        &a.id,
         Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .unwrap()
-            .as_ref()
-            .to_vec()
-    })
+            .as_ref(),
+    )
     .unwrap();
+    let fresh_public = fresh.public_key().unwrap();
+    operator.add_key(&a.id, &fresh_public).await.expect("adds");
     operator
-        .add_key(&a.id, &fresh.public_key().unwrap())
+        .add_key(&a.id, &fresh_public)
         .await
-        .expect("adds");
+        .expect("again: no change");
+    let stale = {
+        // The same read, with the new key in it: only the handover differs.
+        let mut stale = stale;
+        let now = operator.store.base().await.unwrap();
+        stale.members_rev = now.members_rev;
+        stale
+    };
+    assert!(
+        !operator
+            .key_write(&stale, &a.id, &old.kid, KeyState::Retired)
+            .await
+            .unwrap(),
+        "a retirement checked before the handover was committed must not apply"
+    );
     assert_eq!(
         operator.untaken_under(&old.kid).await.unwrap(),
         vec![g.clone()]
     );
-    assert!(operator.retire_key(&a.id, &old.kid).await.is_err());
-    // b takes over; the old key retires.
+    invalid(
+        operator.retire_key(&a.id, &old.kid).await.map(drop),
+        "signs handovers not yet taken, of graphs g",
+    );
+    let keys = operator.keys_of(&a.id).await.unwrap();
+    assert!(keys.provisioned);
+    assert!(keys.keys.contains(&(old.kid.clone(), KeyState::Active)));
+
+    // b takes over; the old key retires, once.
     let epoch = b.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
     b.cp.claim(ClaimRequest {
         graph: g.clone(),
@@ -1077,15 +1138,67 @@ async fn key_rotation_retirement_and_revocation() {
     })
     .await
     .expect("takes over");
-    operator.retire_key(&a.id, &old.kid).await.expect("retires");
-    // Revocation: b's record, justified by a receipt under the old key, is
-    // anchored first and stays current.
-    let anchored = operator
-        .revoke_key(&a.id, &old.kid, None)
+    assert!(!operator.retire_key(&a.id, &old.kid).await.expect("retires"));
+    assert!(operator.retire_key(&a.id, &old.kid).await.expect("again"));
+    invalid(
+        operator
+            .add_key(&a.id, &old.public_key().unwrap())
+            .await
+            .map(drop),
+        "is retired, and a key never becomes active again",
+    );
+
+    // Revocation: b's record is justified by a receipt under the old key.
+    // Nobody confirmed b: refused, nothing written.
+    let plan = operator.revoke_plan(&a.id, &old.kid, &[]).await.unwrap();
+    assert_eq!(plan.held, vec![(g.clone(), b.id.clone())]);
+    assert_eq!(plan.unconfirmed, vec![(g.clone(), b.id.clone())]);
+    assert!(plan.to_anchor.is_empty());
+    invalid(
+        operator
+            .revoke_key(&a.id, &old.kid, &[], &nobody)
+            .await
+            .map(drop),
+        "nobody confirmed: g=b",
+    );
+    invalid(
+        operator
+            .revoke_plan(&a.id, &old.kid, &[(g.clone(), a.id.clone())])
+            .await
+            .map(drop),
+        "--confirm g=a",
+    );
+    // b confirmed: anchored first, and b stays the owner.
+    let confirms = [(g.clone(), b.id.clone())];
+    let plan = operator
+        .revoke_plan(&a.id, &old.kid, &confirms)
+        .await
+        .unwrap();
+    assert_eq!(plan.to_anchor, vec![(g.clone(), b.id.clone())]);
+    assert!(plan.unconfirmed.is_empty());
+    let revoked = operator
+        .revoke_key(&a.id, &old.kid, &confirms, &nobody)
         .await
         .expect("revokes");
-    assert_eq!(anchored, vec![g.clone()]);
+    assert_eq!(revoked.anchored, vec![g.clone()]);
+    assert!(!revoked.already);
     assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+    let again = operator
+        .revoke_key(&a.id, &old.kid, &confirms, &nobody)
+        .await
+        .expect("again");
+    assert!(again.already && again.anchored.is_empty());
+    invalid(
+        operator
+            .add_key(&a.id, &old.public_key().unwrap())
+            .await
+            .map(drop),
+        "is revoked",
+    );
+    invalid(
+        operator.retire_key(&a.id, &old.kid).await.map(drop),
+        "revoked already",
+    );
 }
 
 /// Signed transfer steps (ADR 0052): the source accepts a step only with
@@ -1230,9 +1343,21 @@ async fn signed_transfer_steps_need_the_destinations_active_key() {
         .await
         .expect("the new key verifies");
 
-    // Revocation: refused at once.
+    // Revocation: refused at once (b gets a third key first: its only
+    // active key is never revoked).
+    let third = Signer::ed25519_from_pkcs8(
+        &b.id,
+        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .unwrap()
+            .as_ref(),
+    )
+    .unwrap();
     operator
-        .revoke_key(&b.id, &rotated.kid, None)
+        .add_key(&b.id, &third.public_key().unwrap())
+        .await
+        .expect("adds");
+    operator
+        .revoke_key(&b.id, &rotated.kid, &[], &std::collections::BTreeSet::new())
         .await
         .expect("revokes");
     refused(a.cp.verify_transfer_step(begin, renewed).await);

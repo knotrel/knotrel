@@ -742,6 +742,12 @@ Each message names the setting or the operator step to fix. When etcd
 cannot be reached at startup, the node runs these checks before it first
 joins instead.
 
+A node reads its signing key only at startup. To change it, register the
+new key, restart the node on it, then retire the old one
+([rotating a node's signing key](cluster-operations.md#rotating-a-nodes-signing-key));
+for a key that may be exposed, see
+[when a signing key is exposed](cluster-operations.md#when-a-signing-key-is-exposed).
+
 ### Node limit
 
 A layout-2 transaction grows with the number of nodes (the largest has
