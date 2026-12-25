@@ -2421,6 +2421,14 @@ withdraws it. A pending request is withdrawn the same way until the
 destination begins the move; after that, the move ends on its own, moved or
 not.
 
+If the destination stops before the move commits, the graph stays with its
+owner; if its writes were paused, the owner serves them again once the cutover
+bound has passed. The request stays `pending` and keeps its reserved room, and
+the destination starts the move again from the beginning when it is back. If
+`move` is `null`, you can withdraw the request to prevent that; on
+[control-plane layout 2](cluster-deployment.md#control-plane-layout-2) only the
+destination accepts the withdrawal, so not while it is stopped.
+
 A move is refused with 409 `move_refused`, and the message says why, when
 the graph is not `active`, cannot move (`movable` is `false`), is on the
 destination already, or has a move under way or requested; or when the
