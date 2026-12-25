@@ -1077,8 +1077,9 @@ async fn a_node_keeps_its_lease_and_watch_when_its_following_member_loses_its_pe
 /// How member e1 stops serving in [`member_stops_serving`].
 #[derive(Clone, Copy, Debug)]
 enum Cut {
-    /// e1 loses its network: connections to it are accepted by Docker's
-    /// port proxy and never answered.
+    /// e1 loses its network. With Docker Desktop, connections to it are
+    /// accepted by the port forwarding and never answered; with Docker on
+    /// Linux, its port proxy breaks open connections and refuses new ones.
     Whole,
     /// e1 leads, then loses its peers; the node still reaches it.
     PeersOfTheLeader,
@@ -1197,20 +1198,54 @@ async fn member_stops_serving(cut_how: Cut) {
             "slowest creation while e1 was cut off: {} ms",
             slowest.as_millis()
         );
-        // The watch delivers the first of them: it left e1 by itself.
+        // The watch delivers the first of them. Where the cut leaves e1's
+        // connections open and silent (Docker Desktop's port forwarding),
+        // the watch leaves e1 by itself. Where it breaks them (Docker's
+        // port proxy on Linux), the watch reports Unavailable, and the node
+        // watches again from `start`, as the server's watch consumers do:
+        // no event after `start` is missed. Any other error fails.
         let watched = gid("during-0");
         let began = Instant::now();
+        let limit = began + Duration::from_secs(30);
+        let mut path = "silent";
         loop {
-            let event = tokio::time::timeout(Duration::from_secs(30), watcher.next())
+            let next = tokio::time::timeout_at(limit.into(), watcher.next())
                 .await
-                .expect("the watch left the silent member within 30 s")
-                .expect("the watch goes on");
+                .expect("the watch delivered the event within 30 s");
+            let event = match next {
+                Ok(event) => event,
+                Err(ControlPlaneError::Unavailable(why)) => {
+                    eprintln!(
+                        "the watch broke {:.1} s after the cut ({why}); watching again",
+                        cut.elapsed().as_secs_f64()
+                    );
+                    path = "broken";
+                    watcher = loop {
+                        let opened = tokio::time::timeout_at(
+                            limit.into(),
+                            a.cp.watch(WatchScope::Catalog, start),
+                        )
+                        .await
+                        .expect("the watch reopened within 30 s");
+                        match opened {
+                            Ok(watcher) => break watcher,
+                            Err(ControlPlaneError::Unavailable(why)) => {
+                                eprintln!("reopening the watch: {why}");
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                            Err(other) => panic!("reopening the watch: {other:?}"),
+                        }
+                    };
+                    continue;
+                }
+                Err(other) => panic!("the watch goes on: {other:?}"),
+            };
             if matches!(&event.change, Change::Graph(entry) if entry.value.graph == watched) {
                 break;
             }
         }
         eprintln!(
-            "watch event for {watched} {} ms after it was looked for, {:.1} s after the cut",
+            "watch event for {watched} ({path} path) {} ms after it was looked for, {:.1} s after the cut",
             began.elapsed().as_millis(),
             cut.elapsed().as_secs_f64()
         );
