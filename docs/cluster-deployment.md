@@ -753,7 +753,10 @@ A node refuses to start on layout 2 unless:
   in the node list), and the node list has no more nodes than that limit
   allows.
 
-Each refusal names what to fix:
+Each refusal names what to fix. When one setting of the node is the cause,
+the message starts with that setting's name, such as
+`KNOTREL_CLUSTER_SIGNING_KEY_FILE: ...`. Otherwise it starts with no
+setting name: the fix is an operator step or a change in etcd.
 
 | Refused because | The message names |
 | --- | --- |

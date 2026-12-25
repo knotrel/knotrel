@@ -1439,10 +1439,10 @@ impl ServerConfig {
         };
         match layout.select().await {
             Ok(_) => Ok(()),
-            Err(knotrel_cluster::ControlPlaneError::Invalid(reason)) => Err(ConfigError(format!(
-                "{}: {reason}",
-                Setting::ClusterEtcdEndpoints
-            ))),
+            // The reason names the setting at fault, if one is (the
+            // layout's refusals, `cluster::layout`), or none: the cause is
+            // not always the endpoints.
+            Err(knotrel_cluster::ControlPlaneError::Invalid(reason)) => Err(ConfigError(reason)),
             Err(error) => {
                 tracing::warn!(%error, "the control-plane layout cannot be read yet; it is selected before joining");
                 Ok(())
