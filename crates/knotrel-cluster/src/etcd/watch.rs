@@ -92,6 +92,21 @@ pub(super) async fn open(
 /// starting with another member than the silent stream's. A quiet store
 /// costs one new stream per watch every 15 s with the default timeout,
 /// moving round the members; pooled connections are left as they are.
+///
+/// Two consequences for a caller of [`Watcher::next`]:
+///
+/// - **Compaction.** The new stream starts at the revision after the last
+///   event delivered. On a quiet scope of a store where other keys change,
+///   that revision may have been compacted in the meantime (etcd's
+///   automatic compaction, for example), and `next` then returns
+///   [`ControlPlaneError::Compacted`], as for a watch opened at that
+///   revision; the caller watches again from a current revision.
+/// - **A member that lost its peers** may accept the watch and stay silent
+///   (the watch asks for no leader, so etcd does not refuse it). Each such
+///   member costs another three request timeouts before an event arrives:
+///   with the default timeout, 15 s per member, so 15 s with three members
+///   of which one is cut off, at most 30 s with five members of which two
+///   are.
 #[derive(Debug)]
 pub(super) struct EtcdWatcher {
     body: Incoming,

@@ -849,3 +849,41 @@ async fn a_watch_on_a_member_that_accepts_watches_and_stays_silent_moves_to_anot
     assert_eq!(event.revision, Revision::new(9));
     assert_eq!(*starts.lock().unwrap(), [json!("9")]);
 }
+
+/// A watch opened again after a silent stream starts after the last event
+/// delivered; if that revision was compacted meanwhile, the watcher returns
+/// `Compacted`, as for a watch opened at it (#409).
+#[tokio::test]
+async fn a_watch_reopened_below_the_compaction_returns_compacted() {
+    use super::fake::{Reply, fixture, serve};
+    let created = r#"{"result":{"created":true}}"#.to_owned();
+    let first_created = created.clone();
+    let first = serve(move |_, _| Reply::ChunksThenHang(vec![first_created.clone()])).await;
+    let canceled = json!({"result": {"canceled": true, "compact_revision": "12"}}).to_string();
+    let second =
+        serve(move |_, _| Reply::ChunksThenHang(vec![created.clone(), canceled.clone()])).await;
+    let mut config = EtcdConfig::new(
+        vec![first, second],
+        fixture("ca.pem"),
+        fixture("client.pem"),
+        fixture("client-key.pem"),
+    );
+    config.prefix = "/k/".into();
+    config.request_timeout = Duration::from_millis(200);
+    let cp = EtcdControlPlane::connect(config).unwrap();
+    let mut watcher = cp
+        .watch(WatchScope::Catalog, Revision::new(8))
+        .await
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+        .await
+        .expect("the watch left the silent member")
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ControlPlaneError::Compacted { compact_revision } if compact_revision == Revision::new(12)
+        ),
+        "{error:?}"
+    );
+}

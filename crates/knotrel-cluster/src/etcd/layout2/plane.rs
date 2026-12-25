@@ -712,7 +712,10 @@ impl ControlPlane for EtcdLayout2 {
 ///
 /// Like [`EtcdWatcher`], it opens the etcd watch again, after the last
 /// revision received, when nothing arrives for three request timeouts:
-/// the member it was on may have stopped answering.
+/// the member it was on may have stopped answering. As there, the reopened
+/// watch can end in [`ControlPlaneError::Compacted`] if that revision was
+/// compacted meanwhile, and each member that lost its peers and accepts
+/// the watch silently costs another three request timeouts.
 struct LogicalWatcher {
     prefix: String,
     scope: WatchScope,

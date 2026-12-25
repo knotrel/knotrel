@@ -198,7 +198,8 @@ treat it as critical state.
   one member takes at most the 5 second request timeout divided by the
   number of endpoints, but at least half a second; a lease renewal takes at
   most a third of the timeout; and a watch that stays silent for 15 seconds
-  is opened again on another member. So while the other members answer, a
+  is opened again on another member (15 more seconds for each member that
+  lost its peers and accepts the watch without sending anything). So while the other members answer, a
   node keeps its lease and goes on serving. A request already sent to that
   member ends like a timeout: for a write the outcome is unknown, and the
   node does not send it again. Before 1.8.0, a node could stay on such a
