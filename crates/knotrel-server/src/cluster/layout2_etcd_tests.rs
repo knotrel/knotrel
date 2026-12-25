@@ -1,7 +1,8 @@
 //! Server nodes on control-plane layout 2 against a real three-member etcd
 //! with authentication on (#409 W3): the startup checks of a layout-2
 //! node, the routes that only a designated node may serve, and the
-//! exclusion, which must stop the node before the operator's wait ends.
+//! exclusion, which must stop the node before the operator's wait ends,
+//! and planned moves and drains carried out end to end.
 //!
 //! Run by `scripts/etcd-layout2-check.sh`, which starts the members and
 //! sets the `KNOTREL_TEST_L2_*` variables; ignored otherwise, and without
@@ -18,11 +19,24 @@ use knotrel_cluster::{
 };
 use serde_json::json;
 
-use crate::migration::test_support::{Build, Node, TempDir, config_with, create, node_built, send};
+use crate::migration::test_support::{
+    Build, Mutual, Node, TempDir, config_with, create, internal, link, node_built, post_json,
+    presented_headers, send,
+};
 use crate::{ClusterSettings, EtcdAuthMode};
 
 const ROOT_PASSWORD: &str = "root-test-password";
 const LAYOUT_ID: u64 = 9;
+
+/// How a test node runs.
+#[derive(Clone, Copy, Debug, Default)]
+struct Role {
+    /// Runs no background task (no move requests, drains or recovery),
+    /// only its lease renewal: a destination whose steps the test sends.
+    idle: bool,
+    /// Internal mutual TLS with this node's fixture certificate.
+    mutual: Option<&'static str>,
+}
 
 /// The test settings the script exports.
 #[derive(Clone, Debug)]
@@ -142,16 +156,39 @@ impl Env {
         key: PathBuf,
         dir: Option<Arc<TempDir>>,
     ) -> Node {
+        self.node_with(name, password, key, dir, Role::default())
+            .await
+    }
+
+    /// A node `name` on layout 2 in role `role`, on the data directory
+    /// `dir` (a new one if `None`).
+    async fn node_with(
+        &self,
+        name: &str,
+        password: PathBuf,
+        key: PathBuf,
+        dir: Option<Arc<TempDir>>,
+        role: Role,
+    ) -> Node {
         let build = Build {
             dir,
-            background: true,
+            background: !role.idle,
+            keep_lease: role.idle,
+            mutual: role.mutual.map(Mutual::node),
+            // Moves copy over the internal listener.
+            listening: true,
             server: Some(Box::new(|config| config.with_metrics_enabled(true))),
-            settings: Some(Box::new(self.settings(
-                EtcdAuthMode::Password,
-                password,
-                Some(key),
-                128,
-            ))),
+            settings: Some({
+                let configure = self.settings(EtcdAuthMode::Password, password, Some(key), 128);
+                Box::new(move |settings| {
+                    let settings = configure(settings);
+                    if role.idle {
+                        settings.without_background_for_test()
+                    } else {
+                        settings
+                    }
+                })
+            }),
             ..Build::default()
         };
         node_built(&MemoryControlPlane::new(), name, build).await
@@ -167,6 +204,19 @@ impl Env {
         key: PathBuf,
         dir: Arc<TempDir>,
     ) -> (Node, tokio::runtime::Runtime) {
+        self.process_with(name, password, key, dir, Role::default())
+            .await
+    }
+
+    /// [`Self::process`] in role `role`.
+    async fn process_with(
+        &self,
+        name: &'static str,
+        password: PathBuf,
+        key: PathBuf,
+        dir: Arc<TempDir>,
+        role: Role,
+    ) -> (Node, tokio::runtime::Runtime) {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -174,7 +224,7 @@ impl Env {
             .unwrap();
         let env = self.clone();
         let node = runtime
-            .spawn(async move { env.node_on(name, password, key, Some(dir)).await })
+            .spawn(async move { env.node_with(name, password, key, Some(dir), role).await })
             .await
             .unwrap();
         (node, runtime)
@@ -622,4 +672,899 @@ async fn operator_commands_set_up_provision_and_assign_an_adoption() {
     assert_eq!(adopted.body["owner"], "n3");
     let entry = n3.cluster().plane().graph(graph).await.unwrap().unwrap();
     assert_eq!(entry.value.owner.as_str(), "n3");
+}
+
+/// The owner and epoch of graph `id` in the catalog, as `node` reads it.
+async fn owner(node: &Node, id: &str) -> (String, u64) {
+    let graph = GraphId::new(id).unwrap();
+    let entry = node.cluster().plane().graph(graph).await.unwrap().unwrap();
+    (
+        entry.value.owner.as_str().to_owned(),
+        entry.value.epoch.get(),
+    )
+}
+
+/// Waits up to `limit` for graph `id` to be owned by `name` at `epoch`.
+async fn owned_by(node: &Node, id: &str, name: &str, epoch: u64, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    loop {
+        let now = owner(node, id).await;
+        if now == (name.to_owned(), epoch) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let graph = GraphId::new(id).unwrap();
+            let plane = node.cluster().plane();
+            let request = plane.move_request(graph.clone()).await;
+            let migration = plane.migration(graph).await;
+            panic!(
+                "{id} still at {now:?}, not ({name}, {epoch}), after {limit:?}; \
+                 move request {request:?}; migration {migration:?}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Checks that `node` serves graph `id` with the edges `sources` (each
+/// `source -> source + 1`), and accepts a new write `extra -> extra + 1`.
+async fn serves_with(node: &Node, id: &str, sources: &[u64], extra: u64) {
+    let path = format!("/v1/graphs/{id}/operations");
+    for &source in sources {
+        let query = json!({
+            "op": "connected",
+            "source": source.to_string(),
+            "target": (source + 1).to_string(),
+        });
+        let (status, body) = post_json(&node.app, &path, query).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["connected"], true,
+            "edge {source} after the move: {body}"
+        );
+    }
+    link(node, id, extra).await;
+}
+
+/// The state version (a durable graph's log position) and edge count of
+/// graph `id` on its owner `node`.
+async fn position(node: &Node, id: &str) -> (u64, u64) {
+    let reply = send(node, "GET", &format!("/v1/graphs/{id}/stats"), None, None).await;
+    assert_eq!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let version = reply.body["state_version"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    (version, reply.body["edge_count"].as_u64().unwrap())
+}
+
+// Ignored by default: it needs the three-member etcd of
+// scripts/etcd-layout2-check.sh, which runs it with --ignored.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_requested_move_and_a_drain_complete() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1 = env.node("n1", p1, k1).await;
+    let n2 = env.node("n2", p2, k2).await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let mut sources: Vec<u64> = (0..5).map(|i| i * 2).collect();
+    for &source in &sources {
+        link(&n1, &id, source).await;
+    }
+    assert_eq!(owner(&n1, &id).await, ("n1".to_owned(), 1));
+    let before = position(&n1, &id).await;
+
+    // A move requested on the owner, carried out by the destination.
+    let moved = send(
+        &n1,
+        "POST",
+        &format!("/v1/cluster/graphs/{id}/move"),
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::ACCEPTED, "{:?}", moved.body);
+    owned_by(&n1, &id, "n2", 2, Duration::from_secs(60)).await;
+    // The new owner continues from P: the same position and content.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(&n2, "GET", &format!("/v1/graphs/{id}/stats"), None, None)
+        .await
+        .status
+        != StatusCode::OK
+    {
+        assert!(
+            Instant::now() < deadline,
+            "n2 does not serve the moved graph"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(position(&n2, &id).await, before);
+    serves_with(&n2, &id, &sources, 100).await;
+    sources.push(100);
+    assert_eq!(position(&n2, &id).await, (before.0 + 1, before.1 + 1));
+    let graph = GraphId::new(id.clone()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while n2
+        .cluster()
+        .plane()
+        .move_request(graph.clone())
+        .await
+        .unwrap()
+        .is_some()
+        || n2
+            .cluster()
+            .plane()
+            .migration(graph.clone())
+            .await
+            .unwrap()
+            .is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the move's records are not cleared"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // A drain of n2, recorded and ended by n2 itself: its graph moves back.
+    let drained = send(&n2, "POST", "/v1/cluster/nodes/n2/drain", None, None).await;
+    assert_eq!(drained.status, StatusCode::ACCEPTED, "{:?}", drained.body);
+    owned_by(&n2, &id, "n1", 3, Duration::from_secs(90)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(&n1, "GET", &format!("/v1/graphs/{id}/stats"), None, None)
+        .await
+        .status
+        != StatusCode::OK
+    {
+        assert!(
+            Instant::now() < deadline,
+            "n1 does not serve the graph again"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(position(&n1, &id).await, (before.0 + 1, before.1 + 1));
+    serves_with(&n1, &id, &sources, 200).await;
+    let ended = send(&n2, "DELETE", "/v1/cluster/nodes/n2/drain", None, None).await;
+    assert!(ended.status.is_success(), "{:?}", ended.body);
+}
+
+/// Sends step `step` (`begin`, `cutover`, `commit`, `abort` or `clear`) of
+/// the move `request` names to the internal routes of its source `source`,
+/// as its destination would, expecting the record at `revision`.
+async fn step(
+    source: &Node,
+    step: &str,
+    request: &knotrel_cluster::TransferRequest,
+    revision: Option<knotrel_cluster::Revision>,
+) -> (StatusCode, serde_json::Value) {
+    let mut headers = presented_headers(request).to_vec();
+    if let Some(revision) = revision {
+        headers.push((
+            crate::migration::listener::REVISION_HEADER,
+            revision.get().to_string(),
+        ));
+    }
+    let path = format!("/internal/v1/transfers/{}/{step}", request.graph);
+    internal(&source.internal, "POST", &path, &headers).await
+}
+
+/// The migration record of graph `id`, as `node` reads it.
+async fn migration(
+    node: &Node,
+    id: &str,
+) -> Option<knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>> {
+    let graph = GraphId::new(id).unwrap();
+    node.cluster().plane().migration(graph).await.unwrap()
+}
+
+/// Waits up to `limit` for graph `id` to have no migration record.
+async fn cleared(node: &Node, id: &str, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while let Some(record) = migration(node, id).await {
+        assert!(
+            Instant::now() < deadline,
+            "{id} keeps its migration record {record:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Ends the process `runtime` of node `node` and waits until its
+/// registration lapsed, as `watcher` reads it, so a node of the same name
+/// can join again.
+async fn crash(node: Node, runtime: tokio::runtime::Runtime, watcher: &Node) {
+    let name = node.cluster().node_id().clone();
+    tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(node);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while watcher
+        .cluster()
+        .plane()
+        .node(name.clone())
+        .await
+        .unwrap()
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "{name}'s lease never lapsed");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+/// Requests the move of `move_path` to n2 on its owner `n1` again, unless
+/// a request is still pending.
+async fn request_again(n1: &Node, move_path: &str) {
+    let requested = send(
+        n1,
+        "POST",
+        move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert!(
+        requested.status == StatusCode::ACCEPTED || requested.code() == "move_refused",
+        "{:?}",
+        requested.body
+    );
+}
+
+/// A conflict's name in the source's refusal.
+fn conflict(body: &serde_json::Value) -> &str {
+    body["error"]["conflict"].as_str().unwrap_or_default()
+}
+
+/// A move from n1 to n2 whose steps the test sends to n1, as n2: the source
+/// opens a record only for a pending request it recorded naming the
+/// caller, answers a step repeated after a lost answer with the move's
+/// outcome, and refuses a wrong token; a restarted destination has the
+/// source abort with the token of its intent file; a source restarted
+/// before the commit aborts and clears, and one restarted after it never
+/// serves the graph again and keeps the committed record until the new
+/// owner claims.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_the_source_writes_each_step_for_its_requested_destination_only() {
+    use knotrel_cluster::{Epoch, MigrationState, TransferRequest, TransferToken};
+
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-steps-n1"));
+    let n2_dir = Arc::new(TempDir::new("l2-steps-n2"));
+    let (n1, n1_runtime) = env
+        .process("n1", p1.clone(), k1.clone(), Arc::clone(&n1_dir))
+        .await;
+    let idle = Role {
+        idle: true,
+        ..Role::default()
+    };
+    let n2 = env
+        .node_with("n2", p2, k2, Some(Arc::clone(&n2_dir)), idle)
+        .await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    for source in [0, 2, 4] {
+        link(&n1, &id, source).await;
+    }
+    let graph = GraphId::new(id.clone()).unwrap();
+    let request = |epoch: u64, token: &TransferToken| TransferRequest {
+        graph: graph.clone(),
+        epoch: Epoch::new(epoch),
+        destination: ClusterNodeId::new("n2").unwrap(),
+        token: token.expose_hex(),
+    };
+    let move_path = format!("/v1/cluster/graphs/{id}/move");
+    let token = TransferToken::generate().unwrap();
+
+    // No request, then one withdrawn by its destination: no record.
+    let (status, body) = step(&n1, "begin", &request(1, &token), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(conflict(&body), "move_request_not_found", "{body}");
+    let requested = send(
+        &n1,
+        "POST",
+        &move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(
+        requested.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        requested.body
+    );
+    let withdrawn = send(&n2, "DELETE", &move_path, None, None).await;
+    assert_eq!(
+        withdrawn.status,
+        StatusCode::NO_CONTENT,
+        "{:?}",
+        withdrawn.body
+    );
+    let (status, body) = step(&n1, "begin", &request(1, &token), None).await;
+    assert_eq!(conflict(&body), "move_request_not_found", "{status} {body}");
+    assert_eq!(migration(&n1, &id).await, None);
+
+    // Requested again: a wrong epoch or token is refused, then the source
+    // opens the record for n2; a begin repeated after a lost answer
+    // changes nothing.
+    let requested = send(
+        &n1,
+        "POST",
+        &move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(
+        requested.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        requested.body
+    );
+    let (status, body) = step(&n1, "begin", &request(2, &token), None).await;
+    assert_eq!(conflict(&body), "epoch_mismatch", "{status} {body}");
+    let mut malformed = request(1, &token);
+    malformed.token = "not hex".to_owned();
+    let (status, body) = step(&n1, "begin", &malformed, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = step(&n1, "begin", &request(1, &token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let opened = migration(&n1, &id)
+        .await
+        .expect("the source opened the record");
+    assert_eq!(body["revision"], opened.revision.get().to_string());
+    assert_eq!(opened.value.source.as_str(), "n1");
+    assert_eq!(opened.value.destination.as_str(), "n2");
+    assert_eq!(opened.value.state, MigrationState::Copying);
+    // Repeated after a lost answer, the same begin answers the open
+    // record; another token never replaces it.
+    let (status, body) = step(&n1, "begin", &request(1, &token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["revision"], opened.revision.get().to_string());
+    let (status, body) = step(
+        &n1,
+        "begin",
+        &request(1, &TransferToken::generate().unwrap()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(migration(&n1, &id).await, Some(opened.clone()));
+
+    // A wrong token, a commit before the cutover and a stale revision
+    // change nothing.
+    let other = TransferToken::generate().unwrap();
+    let at = Some(opened.revision);
+    let (status, body) = step(&n1, "commit", &request(1, &other), at).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = step(&n1, "abort", &request(1, &other), at).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    let (status, body) = step(&n1, "commit", &request(1, &token), at).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let stale = Some(knotrel_cluster::Revision::new(opened.revision.get() - 1));
+    let (status, body) = step(&n1, "abort", &request(1, &token), stale).await;
+    assert_eq!(conflict(&body), "revision_mismatch", "{status} {body}");
+    assert_eq!(migration(&n1, &id).await, Some(opened.clone()));
+
+    // A restarted destination without the token cannot have the move
+    // aborted, and retries; with the token of its intent file, the source
+    // aborts and clears, and the intent goes.
+    let graphs = crate::graphs::Graphs::new(&n2.config);
+    let local = crate::graphs::graph_id(&id).unwrap();
+    let intent = crate::migration::transfer::intent_file(&n2_dir.0, &id);
+    std::fs::create_dir_all(intent.parent().unwrap()).unwrap();
+    std::fs::write(&intent, b"").unwrap();
+    let done = crate::migration::destination::recover(&n2.service, &graphs, local.clone()).await;
+    assert!(!done, "aborted without the token");
+    assert_eq!(migration(&n1, &id).await, Some(opened.clone()));
+    std::fs::write(&intent, token.expose_hex()).unwrap();
+    let done = crate::migration::destination::recover(&n2.service, &graphs, local.clone()).await;
+    assert!(done, "the restarted destination's move is not resolved");
+    assert_eq!(migration(&n1, &id).await, None);
+    assert!(!intent.exists());
+    assert_eq!(owner(&n1, &id).await, ("n1".to_owned(), 1));
+    // The abort repeated after a lost answer finds no record of the move.
+    let (status, body) = step(&n1, "abort", &request(1, &token), at).await;
+    assert_eq!(conflict(&body), "migration_not_found", "{status} {body}");
+    link(&n1, &id, 6).await;
+
+    // The destination is lost after the cutover: the source aborts as
+    // itself once its bound passes, clears the record and resumes writes.
+    // A late commit of that move is refused, and so is one presented
+    // against a newer move between the same nodes at the same epoch: the
+    // steps are bound to the token.
+    let lost = TransferToken::generate().unwrap();
+    let (status, body) = step(&n1, "begin", &request(1, &lost), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = step(&n1, "cutover", &request(1, &lost), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let late = migration(&n1, &id).await.unwrap();
+    assert!(
+        matches!(late.value.state, MigrationState::Cutover { .. }),
+        "{late:?}"
+    );
+    cleared(&n1, &id, Duration::from_secs(30)).await;
+    assert_eq!(owner(&n1, &id).await, ("n1".to_owned(), 1));
+    link(&n1, &id, 7).await;
+    let (status, body) = step(&n1, "commit", &request(1, &lost), Some(late.revision)).await;
+    assert_eq!(conflict(&body), "migration_not_found", "{status} {body}");
+    let newer = TransferToken::generate().unwrap();
+    let (status, body) = step(&n1, "begin", &request(1, &newer), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let open = migration(&n1, &id).await.unwrap();
+    for name in ["commit", "abort"] {
+        let (status, body) = step(&n1, name, &request(1, &lost), Some(open.revision)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{name}: {body}");
+    }
+    assert_eq!(migration(&n1, &id).await, Some(open.clone()));
+    let (status, body) = step(&n1, "abort", &request(1, &newer), Some(open.revision)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cleared(&n1, &id, Duration::from_secs(5)).await;
+
+    // The source restarts before the commit: it aborts and clears the
+    // record, and serves the graph again, claimed at a new epoch. The move
+    // is requested again unless its request is still pending.
+    request_again(&n1, &move_path).await;
+    let token = TransferToken::generate().unwrap();
+    let (status, body) = step(&n1, "begin", &request(1, &token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    crash(n1, n1_runtime, &n2).await;
+    let (n1, n1_runtime) = env
+        .process("n1", p1.clone(), k1.clone(), Arc::clone(&n1_dir))
+        .await;
+    cleared(&n1, &id, Duration::from_secs(30)).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while send(&n1, "GET", &format!("/v1/graphs/{id}/stats"), None, None)
+        .await
+        .status
+        != StatusCode::OK
+    {
+        assert!(
+            Instant::now() < deadline,
+            "n1 does not serve the graph again"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    serves_with(&n1, &id, &[0, 2, 4, 6, 7], 9).await;
+    assert_eq!(owner(&n1, &id).await, ("n1".to_owned(), 2));
+    let e = 2;
+
+    // Cut over and committed by the source; the steps repeated after lost
+    // answers answer the commit.
+    request_again(&n1, &move_path).await;
+    let token = TransferToken::generate().unwrap();
+    let (status, body) = step(&n1, "begin", &request(e, &token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = step(&n1, "cutover", &request(e, &token), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let cut = migration(&n1, &id).await.unwrap();
+    assert!(
+        matches!(cut.value.state, MigrationState::Cutover { .. }),
+        "{cut:?}"
+    );
+    let (status, body) = step(&n1, "commit", &request(e, &token), Some(cut.revision)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let committed = migration(&n1, &id).await.unwrap();
+    assert!(matches!(
+        committed.value.state,
+        MigrationState::Committed { .. }
+    ));
+    for name in ["commit", "abort"] {
+        let (status, body) = step(&n1, name, &request(e, &token), Some(cut.revision)).await;
+        assert_eq!(
+            conflict(&body),
+            "migration_committed",
+            "{name}: {status} {body}"
+        );
+    }
+    // A clear before the new owner's claim leaves the record.
+    let (status, body) = step(&n1, "clear", &request(e, &token), Some(committed.revision)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(migration(&n1, &id).await.is_some());
+
+    // The source restarts after the commit: it never serves the graph
+    // again, and keeps the committed record while the new owner has not
+    // claimed it, so a restarted destination still finds its move.
+    crash(n1, n1_runtime, &n2).await;
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let reply = send(&n1, "GET", &format!("/v1/graphs/{id}/stats"), None, None).await;
+    assert_ne!(reply.status, StatusCode::OK, "{:?}", reply.body);
+    let kept = migration(&n1, &id)
+        .await
+        .expect("the committed record stays");
+    assert!(matches!(kept.value.state, MigrationState::Committed { .. }));
+    assert_eq!(owner(&n1, &id).await.0, "n2");
+    crash(n1, n1_runtime, &n2).await;
+}
+
+/// `POST /v1/graphs/{id}/import` on `node` with an NDJSON body.
+async fn import(node: &Node, id: &str, body: &str) -> (StatusCode, serde_json::Value) {
+    use tower::ServiceExt as _;
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("/v1/graphs/{id}/import"))
+        .header("content-type", "application/x-ndjson")
+        .body(axum::body::Body::from(body.to_owned()))
+        .unwrap();
+    let response = node.app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// The bulk import (#464) and the source's migration steps agree on layout
+/// 2: a move that the source opened for its destination, through the begin
+/// step, refuses an import of the graph (503 `graph_moving`) and changes
+/// nothing; once the move is aborted and cleared, the import goes ahead.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_an_import_waits_for_a_move_the_source_opened() {
+    use knotrel_cluster::{Epoch, TransferRequest, TransferToken};
+
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-import-n1"));
+    let n2_dir = Arc::new(TempDir::new("l2-import-n2"));
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
+    let idle = Role {
+        idle: true,
+        ..Role::default()
+    };
+    let n2 = env
+        .node_with("n2", p2, k2, Some(Arc::clone(&n2_dir)), idle)
+        .await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let token = TransferToken::generate().unwrap();
+    let request = TransferRequest {
+        graph: GraphId::new(id.clone()).unwrap(),
+        epoch: Epoch::new(1),
+        destination: ClusterNodeId::new("n2").unwrap(),
+        token: token.expose_hex(),
+    };
+    let move_path = format!("/v1/cluster/graphs/{id}/move");
+    let requested = send(
+        &n1,
+        "POST",
+        &move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(
+        requested.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        requested.body
+    );
+    let (status, body) = step(&n1, "begin", &request, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let opened = migration(&n1, &id).await.expect("open");
+
+    let ndjson = "[\"1\"]\n[\"2\"]\n[\"1\",\"2\"]\n";
+    let (status, refused) = import(&n1, &id, ndjson).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert_eq!(refused["code"], "graph_moving", "{refused}");
+    assert_eq!(position(&n1, &id).await, (0, 0));
+    assert_eq!(migration(&n1, &id).await, Some(opened.clone()));
+
+    let (status, body) = step(&n1, "abort", &request, Some(opened.revision)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    cleared(&n1, &id, Duration::from_secs(30)).await;
+    let (status, body) = import(&n1, &id, ndjson).await;
+    assert!(status.is_success(), "{status} {body}");
+    assert_eq!(position(&n1, &id).await.1, 1, "the imported edge");
+    crash(n1, n1_runtime, &n2).await;
+}
+
+/// Internal mutual TLS on layout 2: a requested move between two nodes
+/// with mutual TLS completes, the source's steps identifying the
+/// destination by its certificate; a move request between a node with
+/// mutual TLS and one with `off` is refused before any record is written.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_moves_with_mutual_tls_complete_and_mixed_ones_are_refused() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let (p3, k3) = env.provision(&operator, "n3", false).await;
+    let mutual = |name| Role {
+        mutual: Some(name),
+        ..Role::default()
+    };
+    let n1 = env.node_with("n1", p1, k1, None, mutual("n1")).await;
+    let n2 = env.node_with("n2", p2, k2, None, mutual("n2")).await;
+    let n3 = env.node("n3", p3, k3).await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    link(&n1, &id, 0).await;
+    let move_path = format!("/v1/cluster/graphs/{id}/move");
+    let moved = send(
+        &n1,
+        "POST",
+        &move_path,
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::ACCEPTED, "{:?}", moved.body);
+    owned_by(&n1, &id, "n2", 2, Duration::from_secs(60)).await;
+    cleared(&n2, &id, Duration::from_secs(30)).await;
+
+    // n2 (mutual) to n3 (off): refused when requested, before any record.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let refused = loop {
+        let refused = send(
+            &n2,
+            "POST",
+            &move_path,
+            None,
+            Some(json!({"destination": "n3"})),
+        )
+        .await;
+        // n2 may not serve the graph yet.
+        if refused.status == StatusCode::CONFLICT || Instant::now() >= deadline {
+            break refused;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(refused.code(), "move_refused", "{:?}", refused.body);
+    let reason = refused.body["message"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(reason.contains("TLS"), "{reason}");
+    assert_eq!(migration(&n3, &id).await, None);
+    assert_eq!(owner(&n3, &id).await, ("n2".to_owned(), 2));
+}
+
+/// The source of a move is lost for good before the cutover: its record
+/// stays open under its prefix, and the destination cannot have it aborted.
+/// The operator's adoption of the graph still succeeds, and the
+/// destination then drops its move (intent, copy and reserved place)
+/// instead of waiting for ever.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_source_lost_before_the_cutover_leaves_the_graph_adoptable() {
+    source_lost(false).await;
+}
+
+/// A source lost for good during the cutover: once the operator's
+/// exclusion of it is complete, the adoption ignores its open cutover
+/// (ADR 0051), and the destination drops its move.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_source_lost_during_the_cutover_leaves_the_graph_adoptable() {
+    source_lost(true).await;
+}
+
+/// n2 opens a move of n1's graph through n1 (and its cutover when
+/// `in_cutover`), then n1 is lost for good; n3, started on n1's data,
+/// adopts the graph.
+async fn source_lost(in_cutover: bool) {
+    use knotrel_cluster::{Epoch, MigrationState, TransferRequest, TransferToken};
+
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-lost-n1"));
+    let n2_dir = Arc::new(TempDir::new("l2-lost-n2"));
+    let (n1, n1_runtime) = env.process("n1", p1, k1, Arc::clone(&n1_dir)).await;
+    let idle = Role {
+        idle: true,
+        ..Role::default()
+    };
+    let n2 = env
+        .node_with("n2", p2, k2, Some(Arc::clone(&n2_dir)), idle)
+        .await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    link(&n1, &id, 0).await;
+    let graph = GraphId::new(id.clone()).unwrap();
+    let moved = send(
+        &n1,
+        "POST",
+        &format!("/v1/cluster/graphs/{id}/move"),
+        None,
+        Some(json!({"destination": "n2"})),
+    )
+    .await;
+    assert_eq!(moved.status, StatusCode::ACCEPTED, "{:?}", moved.body);
+    // n2 opened the move through n1 and recorded its token, then n1 is lost.
+    let token = TransferToken::generate().unwrap();
+    let request = TransferRequest {
+        graph: graph.clone(),
+        epoch: Epoch::new(1),
+        destination: ClusterNodeId::new("n2").unwrap(),
+        token: token.expose_hex(),
+    };
+    let (status, body) = step(&n1, "begin", &request, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    if in_cutover {
+        // On n1's runtime, so the cutover's task ends with n1.
+        let (router, headers) = (n1.internal.clone(), presented_headers(&request).to_vec());
+        let path = format!("/internal/v1/transfers/{id}/cutover");
+        let (status, body) = n1_runtime
+            .spawn(async move { internal(&router, "POST", &path, &headers).await })
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let intent = crate::migration::transfer::intent_file(&n2_dir.0, &id);
+    let (hex, file) = (token.expose_hex(), intent.clone());
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        std::fs::write(&file, hex)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    crash(n1, n1_runtime, &n2).await;
+    let open = migration(&n2, &id).await.expect("the record stays open");
+    assert_eq!(
+        matches!(open.value.state, MigrationState::Cutover { .. }),
+        in_cutover,
+        "{:?}",
+        open.value.state
+    );
+
+    // Meanwhile the destination cannot settle the move, and keeps it.
+    let graphs = crate::graphs::Graphs::new(&n2.config);
+    let local = crate::graphs::graph_id(&id).unwrap();
+    let done = crate::migration::destination::recover(&n2.service, &graphs, local.clone()).await;
+    assert!(!done, "settled without the source");
+    assert!(intent.exists());
+
+    // The operator assigns the adoption to a node started on n1's data.
+    let (p3, k3) = provision_with_commands(&env, "n3").await;
+    let n3 = env.node_on("n3", p3, k3, Some(n1_dir)).await;
+    cluster_command(&env, &["assign-adoption", &id, "n3", "--yes"])
+        .await
+        .expect("assigns the adoption");
+    let path = format!("/v1/cluster/graphs/{id}/adopt");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let adopted = send(&n3, "POST", &path, None, None).await;
+        if adopted.status == StatusCode::OK {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the adoption is refused: {:?}",
+            adopted.body
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(owner(&n3, &id).await.0, "n3");
+    assert_eq!(
+        migration(&n3, &id).await,
+        None,
+        "the lost move is not shown"
+    );
+
+    // The destination's next round drops its move.
+    let done = crate::migration::destination::recover(&n2.service, &graphs, local).await;
+    assert!(done, "the destination keeps a move whose graph was adopted");
+    assert!(!intent.exists());
+    assert!(!crate::migration::transfer::copy_dir(&n2_dir.0, &id).exists());
+}
+
+/// A restarted owner removes its lost `standalone` graphs on layout 2 (ADR
+/// 0031 decision 5): it writes only its own keys, as its etcd role allows,
+/// and leaves the tombstone that keeps the identifier from being used
+/// again (ADR 0045 decision 6).
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restarted_owner_removes_its_standalone_graphs() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let n1_dir = Arc::new(TempDir::new("l2-leftovers-n1"));
+    let (n1, runtime) = env
+        .process("n1", p1.clone(), k1.clone(), Arc::clone(&n1_dir))
+        .await;
+    let n2 = env.node("n2", p2, k2).await;
+    let unpersisted = json!({"mode": "source_managed", "persistence": "none"});
+    let mut lost = Vec::new();
+    for _ in 0..2 {
+        lost.push(create(&n1, json!({"mode": "standalone"})).await);
+    }
+    let durable = create(&n1, json!({"mode": "durable"})).await;
+    let managed = create(&n1, unpersisted).await;
+    let other = create(&n2, json!({"mode": "standalone"})).await;
+    let plane = Arc::clone(n2.cluster().plane());
+    let read = async |id: &str| plane.graph(GraphId::new(id).unwrap()).await.unwrap();
+    let others = read(&other).await;
+
+    // A graceful stop revokes the lease, so the restart need not wait for
+    // its expiry.
+    n1.cluster().leave().await;
+    tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(n1);
+    for id in &lost {
+        assert!(read(id).await.is_some(), "the entry outlives the process");
+    }
+    let (n1, runtime) = env.process("n1", p1, k1, n1_dir).await;
+    let gone_by = Instant::now() + Duration::from_secs(30);
+    for id in &lost {
+        while read(id).await.is_some() {
+            assert!(Instant::now() < gone_by, "{id} is still catalogued");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        for node in [&n1, &n2] {
+            let reply = send(node, "GET", &format!("/v1/graphs/{id}"), None, None).await;
+            assert_eq!(reply.status, StatusCode::NOT_FOUND, "{:?}", reply.body);
+        }
+        // The tombstone refuses a creation under the same identifier, as a
+        // deleted graph; an identifier never used would be created.
+        let n1_id = ClusterNodeId::new("n1").unwrap();
+        let registration = plane.node(n1_id.clone()).await.unwrap().unwrap();
+        let record = read(&durable).await.unwrap().value.record;
+        let again = n1
+            .cluster()
+            .plane()
+            .create_graph(knotrel_cluster::NewGraph {
+                graph: GraphId::new(id.as_str()).unwrap(),
+                tenant: knotrel_cluster::TenantId::local_default(),
+                record,
+                owner: n1_id,
+                creation: None,
+                tenant_max_graphs: None,
+                reservation: knotrel_cluster::ReservationRequest {
+                    bytes: 0,
+                    registration: registration.revision,
+                    room: knotrel_cluster::Room::UNBOUNDED,
+                },
+                now_ms: 0,
+            });
+        let refused = again.await.unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                knotrel_cluster::ControlPlaneError::Conflict(
+                    knotrel_cluster::Conflict::GraphNotFound
+                )
+            ),
+            "{refused:?}"
+        );
+    }
+    // The other graphs of n1 come back, and n2's is untouched.
+    for id in [&durable, &managed] {
+        while read(id).await.unwrap().value.epoch.get() < 2 {
+            assert!(Instant::now() < gone_by, "{id} is not claimed again");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    assert_eq!(read(&other).await, others);
+    drop(n1);
+    runtime.shutdown_background();
 }

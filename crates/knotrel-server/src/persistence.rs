@@ -90,7 +90,15 @@ pub(crate) fn settings(
     config: &ServerConfig,
     graph: &CataloguedGraph,
 ) -> Result<GraphSettings, String> {
-    let token = graph.record.engine().unwrap_or("");
+    settings_of(config, graph.record.engine())
+}
+
+/// The settings under `config` of a graph recorded with engine `token`.
+pub(crate) fn settings_of(
+    config: &ServerConfig,
+    token: Option<&str>,
+) -> Result<GraphSettings, String> {
+    let token = token.unwrap_or("");
     let engine = engine_from_token(token).ok_or_else(|| format!("unknown engine {token:?}"))?;
     if config.topology_lifecycle() && !knotrel_core::LifecycleGraph::supports_engine(engine) {
         return Err(format!(

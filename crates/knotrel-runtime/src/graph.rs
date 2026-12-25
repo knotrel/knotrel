@@ -286,9 +286,10 @@ pub(crate) struct GraphCell<S> {
     pub(crate) record: parking_lot::Mutex<GraphRecord>,
     /// Fixed at creation.
     pub(crate) residency: Residency,
-    /// `residency::{RESIDENT, UNLOADING, UNLOADED, LOADING}`; see the unload
-    /// protocol in `residency.rs`. Always `RESIDENT` for a `Resident` graph.
-    pub(crate) residency_state: AtomicU8,
+    /// `residency::{RESIDENT, UNLOADED, LOADING}` or the marker of the
+    /// eviction unloading the graph; see the unload protocol in
+    /// `residency.rs`. Always `RESIDENT` for a `Resident` graph.
+    pub(crate) residency_state: AtomicU64,
     /// Milliseconds since the runtime started, at the last job that made
     /// the graph resident (least recently used order).
     pub(crate) last_used: AtomicU64,
@@ -301,8 +302,8 @@ pub(crate) struct GraphCell<S> {
     /// `None` when the runtime has no residency.
     pub(crate) residency_core: Option<Arc<ResidencyCore<S>>>,
     /// Writes waiting for a group commit ([`Job::write_group`]), in
-    /// admission order; drained by whichever of them takes the lock first.
-    pub(crate) group: parking_lot::Mutex<std::collections::VecDeque<crate::commit::Queued<S>>>,
+    /// admission order, and the turn to run them.
+    pub(crate) group: crate::commit::Group<S>,
     /// Ownership fencing (`fence.rs`); `None` for the default graph and in
     /// a runtime without fencing.
     fencing: Option<Fencing>,
@@ -376,7 +377,7 @@ impl<S> GraphCell<S> {
             account,
             record: parking_lot::Mutex::new(record),
             residency,
-            residency_state: AtomicU8::new(if unloaded {
+            residency_state: AtomicU64::new(if unloaded {
                 residency::UNLOADED
             } else {
                 residency::RESIDENT
@@ -386,7 +387,7 @@ impl<S> GraphCell<S> {
             flight: parking_lot::Mutex::new(None),
             load_failure: parking_lot::Mutex::new(None),
             residency_core,
-            group: parking_lot::Mutex::new(std::collections::VecDeque::new()),
+            group: crate::commit::Group::default(),
             fencing,
             quarantined: AtomicBool::new(false),
         }

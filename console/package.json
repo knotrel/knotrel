@@ -31,17 +31,17 @@
   },
   "knotrel": {
     "supportedServer": ">=1.6.0 <1.8.0",
-    "openapiSha256": "07975d73ead65c827435fb3df6962c15da61d03898651da0a39cb11505a6e415"
+    "openapiSha256": "cbfb290f1f60c4999d513b747ffbecde7f8c0e03be6fc818034b22312e9241d5"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",
     "@eslint/js": "10.0.1",
-    "@playwright/test": "1.66.0",
+    "@playwright/test": "1.66.1",
     "@testing-library/jest-dom": "8.0.0",
     "@testing-library/react": "16.3.3",
     "@testing-library/user-event": "14.6.15",
     "@types/node": "26.6.12",
-    "@types/react": "19.3.3",
+    "@types/react": "19.3.4",
     "@types/react-dom": "19.3.0",
     "@vitejs/plugin-react": "6.3.1",
     "@vitest/coverage-v8": "5.1.2",
@@ -54,8 +54,8 @@
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "typescript": "6.0.3",
-    "typescript-eslint": "8.75.0",
-    "vite": "8.4.2",
+    "typescript-eslint": "8.77.0",
+    "vite": "8.4.5",
     "vitest": "5.1.2"
   },
   "overrides": {
