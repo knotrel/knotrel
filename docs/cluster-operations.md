@@ -562,7 +562,6 @@ on, then upgrades its layout.
 
    ```bash
    knotrel-server cluster upgrade-layout finalize --backup-digest <digest> --dry-run
-   knotrel-server cluster upgrade-layout finalize --backup-digest <digest> --yes
    ```
 
    ```text
@@ -572,7 +571,13 @@ on, then upgrades its layout.
    layout1_keys_to_delete: 13
    would: delete the layout-1 keys and the knotrel-write role, then the upgrade record
    next: nothing was written; run the same command with --yes instead of --dry-run to apply it
+   ```
 
+   ```bash
+   knotrel-server cluster upgrade-layout finalize --backup-digest <digest> --yes
+   ```
+
+   ```text
    layout: 2
    operation: none
    already_finalized: false
@@ -647,11 +652,12 @@ volume) and the node is sound:
    vouch for a holder, run `cluster exclude <holder> --yes`. For each graph
    under `contested`, confirm the genuine holder and exclude the other
    node.
-4. Revoke, with every confirmation:
+4. Revoke, with every confirmation. The example confirms one graph;
+   repeat `--confirm <graph>=<holder>` once for each graph you confirmed:
 
    ```bash
-   knotrel-server cluster revoke-key n1 <old kid> --confirm <graph>=<holder> ... --dry-run
-   knotrel-server cluster revoke-key n1 <old kid> --confirm <graph>=<holder> ... --yes
+   knotrel-server cluster revoke-key n1 <old kid> --confirm <graph>=<holder> --dry-run
+   knotrel-server cluster revoke-key n1 <old kid> --confirm <graph>=<holder> --yes
    ```
 
 5. For each graph under `stopped`, start a node on the excluded holder's

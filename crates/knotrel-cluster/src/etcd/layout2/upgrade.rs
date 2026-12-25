@@ -470,7 +470,6 @@ fn sorted(mut list: Vec<Reservation>) -> Vec<Reservation> {
     list
 }
 
-/// A refusal that lists `problems`, the first [`SHOWN`] of them.
 /// A step that ends with no upgrade recorded, on the layout it leaves in
 /// force, found with no upgrade recorded: the step is done, or was never
 /// needed, and the two look the same. `Ok` when nothing contradicts that
@@ -500,6 +499,7 @@ fn nothing_in_progress(read: &Read, version: u64) -> ControlPlaneResult<()> {
     }
 }
 
+/// A refusal that lists `problems`, the first [`SHOWN`] of them.
 fn refusal(what: &str, problems: &[String]) -> ControlPlaneError {
     let mut text = format!("{what}: ");
     text.push_str(
