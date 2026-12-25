@@ -744,7 +744,8 @@ Each refusal names what to fix:
 | --- | --- |
 | `KNOTREL_CLUSTER_ETCD_AUTH` is not `password` | `KNOTREL_CLUSTER_ETCD_AUTH=password` and the node's current mode |
 | No signing key | `KNOTREL_CLUSTER_SIGNING_KEY_FILE` |
-| The key is not registered, `retired` or `revoked` | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the key's state and the record the operator writes, `admin/keys/<node>/<key id>` |
+| The key is not registered | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the state `not registered`, and `cluster provision <node> --public-key` to register it |
+| The key is `retired` or `revoked` | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the state, and what to do: a key never becomes active again, so generate a new key (`cluster generate-key`), register it (`cluster provision <node> --public-key`) and start the node on the new file |
 | A member's `--max-txn-ops` is too low | the member's endpoint and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` |
 | The node is not provisioned | the node and `admin/members`, with the operator step (`provision`) |
 | More nodes than the limit | the node count, the limit and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` |

@@ -317,12 +317,20 @@ refuses:
 
 - an unknown node or key id;
 - a revoked key;
-- the node's only active key: register and start a new key first;
+- the only active key of a running node: register and start a new key
+  first. The last key of an excluded node, or of a node no longer
+  provisioned, can be retired, since that node can never start on a new
+  key;
 - a key that signed a handover its destination has not taken yet. The
-  destination could never take it from a retired key. Wait until the move
-  completes, then run the command again. The check and the write happen
-  together: a handover signed with the key between them makes the command
-  check again.
+  destination could never take it from a retired key, and in 1.8.0 no node
+  signs such a handover again with its new key. Wait until the
+  destination takes the graph, then run the command again. If the
+  destination is lost, move the graph as for
+  [a lost node](#a-lost-node-exclusion-then-adoption) with
+  `assign-adoption`; once the graph has a new holder, the retirement goes
+  through. The check and the write happen in one etcd transaction: a
+  handover signed with the key between them makes the command check
+  again.
 
 ### `revoke-key <node> <kid> [--confirm <graph>=<holder>]... (--yes | --dry-run)`
 
@@ -340,7 +348,10 @@ proof, so for each such graph the command needs you to choose:
   the holder keeps the graph.
 - **Stop the holder** with `cluster exclude <holder>` if you cannot vouch
   for it. After the revocation its graph has no owner until you move it
-  with `assign-adoption`.
+  with `assign-adoption`. A holder counts as stopped once its write role
+  and leases are gone; `revoke-key --yes` then waits 10.1 seconds
+  (`wait_ms`), the longest a stopped node can still believe it holds a
+  graph, and checks again that it is still stopped before it writes.
 
 The dry run lists every graph to decide:
 
@@ -370,7 +381,8 @@ next: nothing was written; for each unconfirmed graph, check its holder yourself
 | `confirmed` | the holders you confirmed with `--confirm` |
 | `stopped` | the holders excluded (their write role and leases revoked) |
 | `unconfirmed` | the holders neither confirmed nor excluded: `--yes` refuses while any remain |
-| `contested` | graphs with two claimed owners where one claim uses the key; revoking the key ends that claim |
+| `contested` | graphs with two claimed owners where one claim uses the key (someone used the exposed key to sign a handover to itself); `contested_action` says what to do |
+| `wait_ms` | present when a holder is stopped: how long `--yes` waits before writing |
 | `to_anchor` | the anchors the command will write |
 
 Here n2 was confirmed and n3 excluded:
@@ -391,19 +403,43 @@ stopped: g_985481bf-e02b-4be1-9d6b-59d0382f74d6=n3
 unconfirmed: none
 contested: none
 to_anchor: g_e4fc17fb-0afd-400c-a19e-fcc4c098e701=n2
+wait_ms: 10100
 anchored: g_e4fc17fb-0afd-400c-a19e-fcc4c098e701
 revoked: true
 attempts: 1
 next: receipts signed with key 0802425bd6f43a5e0b6d8ef9ff63f1e1 no longer verify; the confirmed holders keep their graphs. Move each stopped graph with `cluster assign-adoption <graph> <node>` (g_985481bf-e02b-4be1-9d6b-59d0382f74d6=n3). Delete the key's file wherever a copy exists
 ```
 
+**Contested graphs.** A contested graph has no owner and nobody serves
+it. Confirm its genuine holder with `--confirm <graph>=<holder>`, and
+exclude the node whose record you do not recognize: it used the exposed
+key. The command judges every graph as it will stand once the key is
+revoked, so a forged record, which nobody confirms, no longer counts and
+the confirmed holder gets its anchor. `--yes` proceeds with contested
+graphs; one left unconfirmed shows its earlier record after the
+revocation and needs `assign-adoption`. The same holds when the forged
+record beats the genuine one: the forger is then listed as an unconfirmed
+holder; exclude it and confirm the genuine holder.
+
 Run again, it prints `already_revoked: true` and changes nothing. It
-refuses an unknown node or key id, the node's only active key (register
-and start a new key first; to stop a node altogether, `exclude` it, which
-needs no revocation), a `--confirm` naming a node that holds no such graph
-under the key, and any unconfirmed holder. The revoked state is written
-only if no node's graph records changed since the command's last check, so
-a handover taken meanwhile is checked again.
+refuses:
+
+- an unknown node or key id;
+- the only active key of a running node: register and start a new key
+  first. The last key of an excluded or unprovisioned node can be revoked.
+  To stop a node altogether, `exclude` it, which needs no revocation;
+- a `--confirm` naming a node that would not be the graph's holder under
+  the key once it is revoked: the graph changed since your check, so run
+  the dry run again;
+- any unconfirmed holder, and a stopped holder whose write role or lease
+  came back during the wait.
+
+The command checks the confirmations again on every read, and each anchor
+is written in a transaction that compares the graph's records it read, so
+a holder that changes between your check and the write refuses rather
+than being anchored. The revoked state is written only if no node's graph
+records changed since the command's last check, so a handover taken
+meanwhile is checked again.
 
 ### `upgrade-layout status`
 
@@ -546,7 +582,9 @@ or when a key file may have been copied (then also follow
 
 Retire the old key only after step 2. The tool cannot tell which key a
 running node uses: a node still running on a retired key signs handovers
-that no destination accepts, so those moves cannot complete.
+that no destination accepts, and in 1.8.0 nothing signs them again, so
+those moves cannot complete. Restart the node on its new key; each such
+graph then needs `assign-adoption` as for a lost node.
 
 Graphs handed over under the old key stay with their owners: a retired key
 still verifies what it signed. Keep the old file until you are sure you
@@ -574,8 +612,9 @@ volume) and the node is sound:
    only when you know the graph moved to it: the move was one you or your
    automation started, and `GET /v1/graphs/{graph_id}/stats` on that node
    answers 200. Confirm it with `--confirm <graph>=<holder>`. If you cannot
-   vouch for a holder, run `cluster exclude <holder> --yes` and wait for it
-   to print `excluded: complete`.
+   vouch for a holder, run `cluster exclude <holder> --yes`. For each graph
+   under `contested`, confirm the genuine holder and exclude the other
+   node.
 4. Revoke, with every confirmation:
 
    ```bash
