@@ -740,8 +740,11 @@ impl Operator {
     /// receipts the check judged unchanged since `snap`: those of `x` for a
     /// retirement (only `x` signs under `kid`, and a handing record carries
     /// its source's receipt), those of every node for a revocation (a
-    /// receipt is stored by its holder). `Ok(false)` when a compare failed:
-    /// read and decide again.
+    /// receipt is stored by its holder). Every key record of `x` is
+    /// compared too, since the check that a running node keeps an active key
+    /// read them. Each prefix is one range compare, whatever the number of
+    /// keys or graphs under it. `Ok(false)` when a compare failed: read and
+    /// decide again.
     pub(crate) async fn key_write(
         &self,
         snap: &Snap,
@@ -762,14 +765,15 @@ impl Operator {
                 lease: None,
             }],
         };
-        let unchanged: Vec<String> = if state == KeyState::Retired {
-            vec![format!("n/{x}/graphs/")]
+        // x's other keys unchanged too: "a running node keeps an active
+        // key" was judged on them, so two operators retiring or revoking
+        // its last two active keys at once cannot both succeed.
+        let mut unchanged: Vec<String> = vec![format!("admin/keys/{x}/")];
+        if state == KeyState::Retired {
+            unchanged.push(format!("n/{x}/graphs/"));
         } else {
-            snap.members
-                .iter()
-                .map(|y| format!("n/{y}/graphs/"))
-                .collect()
-        };
+            unchanged.extend(snap.members.iter().map(|y| format!("n/{y}/graphs/")));
+        }
         let public = snap.public_key(&key);
         self.send_unchanged(snap, &txn, public.as_deref(), &unchanged)
             .await

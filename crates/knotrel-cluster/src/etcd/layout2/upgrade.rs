@@ -232,7 +232,7 @@ pub(crate) struct Upgraded {
 }
 
 /// What [`Upgrade::rollback`] did.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RolledBack {
     /// The SHA-256 of the manifest of layout 2, which layout 1 now equals.
     pub(crate) manifest_digest: String,
@@ -241,6 +241,9 @@ pub(crate) struct RolledBack {
     /// Graphs with layout-2 keys but no justified record, which layout 1
     /// does not keep.
     pub(crate) dropped: Vec<GraphId>,
+    /// Layout 1 was in force with no upgrade recorded: nothing was done,
+    /// and the other fields are empty.
+    pub(crate) already: bool,
 }
 
 /// What [`Upgrade::check_fresh`] found: where `cluster init` may set up
@@ -465,6 +468,35 @@ impl Manifest {
 fn sorted(mut list: Vec<Reservation>) -> Vec<Reservation> {
     list.sort_by(|a, b| a.graph.cmp(&b.graph));
     list
+}
+
+/// A step that ends with no upgrade recorded, on the layout it leaves in
+/// force, found with no upgrade recorded: the step is done, or was never
+/// needed, and the two look the same. `Ok` when nothing contradicts that
+/// (no key of the other layout left), so a rerun after a lost answer
+/// finishes with status 0. Refused when keys of the other layout remain
+/// without a record, which no completed step leaves. Cost: O(1).
+fn nothing_in_progress(read: &Read, version: u64) -> ControlPlaneResult<()> {
+    let leftover: Vec<String> = if version == 1 {
+        read.l2.keys().cloned().collect()
+    } else {
+        read.l1_data
+            .keys()
+            .chain(read.in_flight.iter())
+            .cloned()
+            .collect()
+    };
+    if leftover.is_empty() {
+        Ok(())
+    } else {
+        Err(refusal(
+            &format!(
+                "mixed layout: layout {version} is in force with no upgrade in progress, but keys \
+                 of the other layout remain"
+            ),
+            &leftover,
+        ))
+    }
 }
 
 /// A refusal that lists `problems`, the first [`SHOWN`] of them.
@@ -1667,9 +1699,14 @@ impl Upgrade {
                 }
                 match stage {
                     None => {
-                        return Err(ControlPlaneError::Invalid(
-                            "no upgrade is in progress".to_owned(),
+                        nothing_in_progress(&read, 1)?;
+                        lines.push(("operation", "none".to_owned()));
+                        lines.push((
+                            "would",
+                            "nothing: no upgrade is in progress and layout 1 is in force"
+                                .to_owned(),
                         ));
+                        return Ok(lines);
                     }
                     Some(Stage::Frozen | Stage::Aborting) => {}
                     Some(stage) => return Err(in_progress(stage)),
@@ -1690,9 +1727,15 @@ impl Upgrade {
                 }
                 match stage {
                     None => {
-                        return Err(ControlPlaneError::Invalid(
-                            "no upgrade to finalize".to_owned(),
+                        nothing_in_progress(&read, 2)?;
+                        lines.push(("operation", "none".to_owned()));
+                        lines.push((
+                            "would",
+                            "nothing: no upgrade is in progress and layout 2 is in force (the \
+                             backup digest is not checked: there is no layout 1 to compare it with)"
+                                .to_owned(),
                         ));
+                        return Ok(lines);
                     }
                     Some(Stage::Live) => digest_matches(backup)?,
                     Some(Stage::Finalizing) => {}
@@ -1709,9 +1752,21 @@ impl Upgrade {
             }
             PlanStep::Rollback => {
                 match (version, stage) {
+                    (1, None) => {
+                        nothing_in_progress(&read, 1)?;
+                        lines.push(("operation", "none".to_owned()));
+                        lines.push((
+                            "would",
+                            "nothing: no upgrade is in progress and layout 1 is in force"
+                                .to_owned(),
+                        ));
+                        return Ok(lines);
+                    }
                     (_, None) => {
                         return Err(ControlPlaneError::Invalid(
-                            "no upgrade to roll back (never upgraded, or finalized)".to_owned(),
+                            "no upgrade to roll back: layout 2 is in force with no upgrade \
+                             recorded (finalized, or set up on layout 2)"
+                                .to_owned(),
                         ));
                     }
                     (_, Some(Stage::RollingBack)) | (2, Some(Stage::Live | Stage::Switched)) => {}
@@ -2187,9 +2242,11 @@ impl Upgrade {
 
     /// Undoes an upgrade before its switch: deletes the layout-2 keys and
     /// gives the layout-1 roles back. Refused once `admin/layout` exists
-    /// (use [`Self::rollback`]).
-    pub(crate) async fn abort(&self) -> ControlPlaneResult<()> {
-        let nodes = self
+    /// (use [`Self::rollback`]). Returns `true`, changing nothing, when
+    /// layout 1 is in force with no upgrade recorded: an abort already
+    /// finished, or none was needed.
+    pub(crate) async fn abort(&self) -> ControlPlaneResult<bool> {
+        let Some(nodes) = self
             .retrying(|| async {
                 let read = self.read().await?;
                 if read.version()? != 1 {
@@ -2198,12 +2255,11 @@ impl Upgrade {
                     ));
                 }
                 let Some((state, rev)) = &read.state else {
-                    return Err(ControlPlaneError::Invalid(
-                        "no upgrade is in progress".to_owned(),
-                    ));
+                    nothing_in_progress(&read, 1)?;
+                    return Ok(Some(None));
                 };
                 match state.stage {
-                    Stage::Aborting => return Ok(Some(state.nodes.clone())),
+                    Stage::Aborting => return Ok(Some(Some(state.nodes.clone()))),
                     Stage::Frozen => {}
                     stage => {
                         return Err(ControlPlaneError::Invalid(format!(
@@ -2219,9 +2275,12 @@ impl Upgrade {
                 Ok(self
                     .put_state(&aborting, *rev, 0)
                     .await?
-                    .then_some(state.nodes.clone()))
+                    .then_some(Some(state.nodes.clone())))
             })
-            .await?;
+            .await?
+        else {
+            return Ok(true);
+        };
         self.delete_layout2(0).await?;
         self.unfreeze_layout1(&nodes).await?;
         self.retrying(|| async {
@@ -2236,7 +2295,8 @@ impl Upgrade {
                 )),
             }
         })
-        .await
+        .await?;
+        Ok(false)
     }
 
     /// Deletes every layout-2 key while `admin/layout` has revision
@@ -2266,9 +2326,12 @@ impl Upgrade {
 
     /// Step 9: after the observation period, deletes the layout-1 keys and
     /// the role `knotrel-write`. `backup_digest` is [`layout1_digest`] of
-    /// the second verified backup; it must equal the live one.
-    pub(crate) async fn finalize(&self, backup_digest: &str) -> ControlPlaneResult<()> {
-        let layout_rev = self
+    /// the second verified backup; it must equal the live one. Returns
+    /// `true`, changing nothing and checking no digest, when layout 2 is in
+    /// force with no upgrade recorded: a finalization already finished
+    /// (or the cluster was set up on layout 2).
+    pub(crate) async fn finalize(&self, backup_digest: &str) -> ControlPlaneResult<bool> {
+        let Some(layout_rev) = self
             .retrying(|| async {
                 let read = self.read().await?;
                 if read.version()? != 2 {
@@ -2277,12 +2340,11 @@ impl Upgrade {
                     ));
                 }
                 let Some((state, rev)) = &read.state else {
-                    return Err(ControlPlaneError::Invalid(
-                        "no upgrade to finalize".to_owned(),
-                    ));
+                    nothing_in_progress(&read, 2)?;
+                    return Ok(Some(None));
                 };
                 match state.stage {
-                    Stage::Finalizing => return Ok(Some(read.layout_rev())),
+                    Stage::Finalizing => return Ok(Some(Some(read.layout_rev()))),
                     Stage::Live => {}
                     stage => {
                         return Err(ControlPlaneError::Invalid(format!(
@@ -2305,9 +2367,12 @@ impl Upgrade {
                 Ok(self
                     .put_state(&finalizing, *rev, read.layout_rev())
                     .await?
-                    .then_some(read.layout_rev()))
+                    .then_some(Some(read.layout_rev())))
             })
-            .await?;
+            .await?
+        else {
+            return Ok(true);
+        };
         let batch = self.store.max_txn_ops.saturating_sub(2).max(1);
         for families in LAYOUT1_FAMILIES.chunks(batch) {
             self.retrying(|| async {
@@ -2341,28 +2406,37 @@ impl Upgrade {
                 )),
             }
         })
-        .await
+        .await?;
+        Ok(false)
     }
 
     // ----- Rollback -------------------------------------------------------------
 
     /// Rolls layout 2 back to layout 1 before finalization: see the module
     /// documentation. Every node must be stopped. Run it again after any
-    /// interruption.
+    /// interruption. On layout 1 with no upgrade recorded it changes
+    /// nothing and returns [`RolledBack::already`] `true`: a rollback
+    /// already finished, or none was needed.
     pub(crate) async fn rollback(&self) -> ControlPlaneResult<RolledBack> {
         // Enter the stage, recording the provisioned nodes.
-        let (nodes, switched) = self
+        let Some((nodes, switched)) = self
             .retrying(|| async {
                 let read = self.read().await?;
                 let version = read.version()?;
                 let Some((state, rev)) = &read.state else {
+                    if version == 1 {
+                        nothing_in_progress(&read, 1)?;
+                        return Ok(Some(None));
+                    }
                     return Err(ControlPlaneError::Invalid(
-                        "no upgrade to roll back (never upgraded, or finalized)".to_owned(),
+                        "no upgrade to roll back: layout 2 is in force with no upgrade recorded \
+                         (finalized, or set up on layout 2)"
+                            .to_owned(),
                     ));
                 };
                 match (version, state.stage) {
                     (_, Stage::RollingBack) => {
-                        return Ok(Some((state.nodes.clone(), version == 1)));
+                        return Ok(Some(Some((state.nodes.clone(), version == 1))));
                     }
                     (2, Stage::Live | Stage::Switched) => {}
                     (_, stage) => {
@@ -2392,15 +2466,17 @@ impl Upgrade {
                 Ok(self
                     .put_state(&rolling, *rev, read.layout_rev())
                     .await?
-                    .then_some((members, false)))
+                    .then_some(Some((members, false))))
             })
-            .await?;
-        let set: BTreeSet<ClusterNodeId> = nodes.iter().cloned().collect();
-        let mut result = RolledBack {
-            manifest_digest: String::new(),
-            graphs: 0,
-            dropped: Vec::new(),
+            .await?
+        else {
+            return Ok(RolledBack {
+                already: true,
+                ..RolledBack::default()
+            });
         };
+        let set: BTreeSet<ClusterNodeId> = nodes.iter().cloned().collect();
+        let mut result = RolledBack::default();
         if !switched {
             self.freeze_layout2(&nodes).await?;
         }
@@ -2574,6 +2650,7 @@ impl Upgrade {
             manifest_digest: manifest.digest(),
             graphs: manifest.graphs.len(),
             dropped,
+            already: false,
         })
     }
 }
