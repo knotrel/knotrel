@@ -702,8 +702,8 @@ impl Operator {
         kid: &Kid,
     ) -> ControlPlaneResult<RetirePlan> {
         let (snap, untaken) = self.store.whole(|plane| untaken(plane, kid)).await?;
-        let plan = retire_check(&snap, x, kid, untaken)?;
-        Ok(plan)
+        let keeps = self.keeps_a_key(&snap, x).await?;
+        retire_check(&snap, x, kid, untaken, keeps)
     }
 
     /// Retires `x`'s key `kid` (rotation, step 3): it keeps verifying the
@@ -722,7 +722,8 @@ impl Operator {
     ) -> ControlPlaneResult<bool> {
         self.decide(|| async {
             let (snap, untaken) = self.store.whole(|plane| untaken(plane, kid)).await?;
-            let plan = retire_check(&snap, x, kid, untaken)?;
+            let keeps = self.keeps_a_key(&snap, x).await?;
+            let plan = retire_check(&snap, x, kid, untaken, keeps)?;
             if plan.state == KeyState::Retired {
                 return Ok(Some(true));
             }
@@ -801,12 +802,12 @@ impl Operator {
                 to_anchor: Vec::new(),
             });
         }
+        if others_active.is_empty() && self.keeps_a_key(&snap, x).await? {
+            return Err(only_active(x, kid, "revoke"));
+        }
         let mut plan = plan?;
         plan.state = state;
         plan.others_active = others_active;
-        if state != KeyState::Revoked && plan.others_active.is_empty() && snap.members.contains(x) {
-            return Err(only_active(x, kid, "revoke"));
-        }
         Ok(plan)
     }
 
@@ -814,15 +815,34 @@ impl Operator {
     /// left on its keys, as an exclusion leaves it ([`Self::exclude`]).
     /// Writes nothing.
     pub(crate) async fn is_stopped(&self, y: &ClusterNodeId) -> ControlPlaneResult<bool> {
-        let answer = self
+        Ok(!self.role_granted(y).await? && self.leases_of(y).await?.is_empty())
+    }
+
+    /// Whether etcd grants node `y` its write role (`false` for a user that
+    /// does not exist). Writes nothing.
+    pub(crate) async fn role_granted(&self, y: &ClusterNodeId) -> ControlPlaneResult<bool> {
+        let answer = match self
             .call("/v3/auth/user/get", &json!({"name": y.as_str()}))
             .await
-            .map_err(|failure| failure.for_write())?;
+        {
+            Ok(answer) => answer,
+            Err(Failure::Status { message, .. }) if message.contains("not found") => {
+                return Ok(false);
+            }
+            Err(failure) => return Err(failure.for_write()),
+        };
         let role = node_role(y);
-        let granted = answer["roles"]
+        Ok(answer["roles"]
             .as_array()
-            .is_some_and(|roles| roles.iter().any(|r| r.as_str() == Some(role.as_str())));
-        Ok(!granted && self.leases_of(y).await?.is_empty())
+            .is_some_and(|roles| roles.iter().any(|r| r.as_str() == Some(role.as_str()))))
+    }
+
+    /// Whether `x` must keep an active key: it is provisioned and etcd
+    /// still grants its write role. An excluded or unprovisioned node can
+    /// never register a new key and restart, so its last key may still be
+    /// retired or revoked.
+    async fn keeps_a_key(&self, snap: &Snap, x: &ClusterNodeId) -> ControlPlaneResult<bool> {
+        Ok(snap.members.contains(x) && self.role_granted(x).await?)
     }
 
     /// Revokes `x`'s key `kid` (ADR 0045 decision 3 with ADR 0047 decisions
@@ -855,7 +875,7 @@ impl Operator {
                 if state == KeyState::Revoked {
                     return Ok(Some(true));
                 }
-                if others_active.is_empty() && snap.members.contains(x) {
+                if others_active.is_empty() && self.keeps_a_key(&snap, x).await? {
                     return Err(only_active(x, kid, "revoke"));
                 }
                 let plan = plan?;
@@ -1048,6 +1068,7 @@ fn retire_check(
     x: &ClusterNodeId,
     kid: &Kid,
     untaken: Vec<GraphId>,
+    keeps_a_key: bool,
 ) -> ControlPlaneResult<RetirePlan> {
     let (state, others_active) = key_check(snap, x, kid)?;
     match state {
@@ -1060,7 +1081,7 @@ fn retire_check(
             others_active,
         }),
         KeyState::Active => {
-            if others_active.is_empty() && snap.members.contains(x) {
+            if others_active.is_empty() && keeps_a_key {
                 return Err(only_active(x, kid, "retire"));
             }
             if !untaken.is_empty() {
@@ -1126,6 +1147,27 @@ fn revoke_view(
                     kid.0
                 )));
             }
+        }
+    }
+    // A confirmation names the holder the operator checked: judged again
+    // on every read, in the view after the revocation, so a graph that
+    // changed holder since the operator's check refuses instead of
+    // anchoring someone else.
+    let after = Reader::new(&plane.kv, &plane.ring).revoking(kid.clone(), Some(receipts.clone()));
+    for (g, holder) in confirms {
+        let still = matches!(after.current(g), Current::Holder {
+                node,
+                justification: crate::layout2::reader::Justification::Receipt(receipt),
+                ..
+            } if node == *holder && receipt.payload.kid == *kid);
+        if !still {
+            return Err(ControlPlaneError::Invalid(format!(
+                "--confirm {g}={holder}: once key {} is revoked, node {holder} would not be the \
+                 holder of graph {g} under it (the graph changed since your check, or another \
+                 confirmation competes with it); run the dry run again and check the holder it \
+                 lists",
+                kid.0
+            )));
         }
     }
     let graphs = reader.all_graphs();

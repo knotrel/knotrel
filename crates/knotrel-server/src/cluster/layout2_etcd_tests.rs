@@ -322,7 +322,12 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
             env.settings(EtcdAuthMode::Password, p1.clone(), Some(k2.clone()), 128),
         )
         .await;
-    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        refused.as_ref().is_err_and(|e| e
+            .contains("KNOTREL_CLUSTER_SIGNING_KEY_FILE) is not registered")
+            && e.contains("cluster provision n1")),
+        "{refused:?}"
+    );
     let (p4, k4) = env.provision(&operator, "n4", true).await;
     let refused = env
         .verify(
@@ -814,6 +819,29 @@ async fn operator_commands_rotate_retire_and_revoke_a_signing_key() {
     let keys = cluster_command(&env, &["list-keys", "n1"]).await.unwrap();
     assert_eq!(field(&keys, "active"), new);
     assert_eq!(field(&keys, "retired"), old);
+    // A node started on the retired key refuses, naming the key, the
+    // setting, the state and what to do.
+    let on_old = |state: &'static str| {
+        let (env, p1, old_file, old) = (env.clone(), p1.clone(), old_file.clone(), old.clone());
+        async move {
+            let refused = env
+                .verify(
+                    "n1",
+                    env.settings(EtcdAuthMode::Password, p1, Some(old_file), 128),
+                )
+                .await
+                .unwrap_err();
+            for part in [
+                old.as_str(),
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+                state,
+                "generate a new key",
+            ] {
+                assert!(refused.contains(part), "{part}: {refused}");
+            }
+        }
+    };
+    on_old("is retired").await;
     // n1 on its new key hands a graph over; the old receipts still verify.
     let k = create(&n1, json!({"mode": "durable"})).await;
     move_to(&n1, &k, "n2", 2).await;
@@ -854,13 +882,18 @@ async fn operator_commands_rotate_retire_and_revoke_a_signing_key() {
     assert_eq!(field(&plan, "stopped"), format!("{h}=n3"));
     assert_eq!(field(&plan, "unconfirmed"), "none");
     assert_eq!(field(&plan, "to_anchor"), confirm);
+    // The stopped holder's deadline is waited out before the revocation.
+    let started = Instant::now();
     let revoked = cluster_command(
         &env,
         &["revoke-key", "n1", &old, "--confirm", &confirm, "--yes"],
     )
     .await
     .unwrap();
+    assert!(started.elapsed() >= knotrel_cluster::EXCLUSION_WAIT);
+    assert_eq!(field(&revoked, "wait_ms"), "10100");
     assert_eq!(field(&revoked, "anchored"), g);
+    on_old("is revoked").await;
     assert_eq!(field(&revoked, "revoked"), "true");
     assert!(field(&revoked, "next").contains("assign-adoption"));
     // n2 keeps g, readable and writable; every reader agrees.

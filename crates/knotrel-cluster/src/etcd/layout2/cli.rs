@@ -1315,6 +1315,18 @@ async fn revoke_key(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
         },
     );
     lines.put("to_anchor", pairs(plan.to_anchor.clone()));
+    if !contested.is_empty() {
+        lines.put(
+            "contested_action",
+            "confirm the genuine holder of each contested graph so an anchor keeps it, and \
+             exclude the node whose record you do not recognize (it used the exposed key); a \
+             contested graph left unconfirmed shows its earlier record after the revocation \
+             and needs `cluster assign-adoption`",
+        );
+    }
+    if !gone.is_empty() {
+        lines.put("wait_ms", EXCLUSION_WAIT.as_millis());
+    }
     if mode == Mode::DryRun {
         if plan.state == KeyState::Revoked {
             lines.put("would", "change nothing: the key is revoked already");
@@ -1336,12 +1348,32 @@ async fn revoke_key(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
         lines.put(
             "would",
             format!(
-                "write {} anchor(s), then mark key {} revoked",
+                "{}write {} anchor(s), then mark key {} revoked",
+                if gone.is_empty() {
+                    ""
+                } else {
+                    "wait until the stopped holders' deadlines have passed, then "
+                },
                 plan.to_anchor.len(),
                 kid.0
             ),
         );
         return Ok(lines.rerun_with_yes());
+    }
+    // ADR 0047 decision 6: a stopped holder's deadline must have passed.
+    // Its write role and leases were revoked before this command saw them
+    // gone, so EXCLUSION_WAIT from now is past its deadline whatever its
+    // clock did; then check that it is still stopped.
+    if !gone.is_empty() {
+        tokio::time::sleep(EXCLUSION_WAIT).await;
+        for (_, holder) in &gone {
+            if !operator.is_stopped(holder).await? {
+                return Err(refused(format!(
+                    "node {holder} is no longer stopped (its write role or a lease is back): \
+                     confirm it with --confirm or exclude it again, then run this command again"
+                )));
+            }
+        }
     }
     let (revoked, attempts) = rerun("revoke-key", || {
         operator.revoke_key(&node, &kid, &confirms, &stopped)

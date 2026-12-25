@@ -1201,6 +1201,243 @@ async fn key_rotation_retirement_and_revocation() {
     );
 }
 
+/// `from` commits a handover of `g` to `to` and releases it, untaken.
+async fn commit_handover(from: &Node, to: &Node, g: &GraphId) {
+    let epoch = from.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
+    let record = from
+        .cp
+        .begin_migration(NewMigration {
+            graph: g.clone(),
+            source: from.id.clone(),
+            destination: to.id.clone(),
+            token: TransferToken::generate().unwrap(),
+        })
+        .await
+        .unwrap();
+    let record = from
+        .cp
+        .enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+        .await
+        .unwrap();
+    from.cp
+        .commit_migration(g.clone(), record.revision)
+        .await
+        .unwrap();
+    from.cp
+        .release(g.clone(), from.id.clone(), epoch)
+        .await
+        .expect("releases");
+}
+
+/// `to` takes the handover of `g` committed to it.
+async fn take(to: &Node, g: &GraphId) {
+    let epoch = to.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
+    to.cp
+        .claim(ClaimRequest {
+            graph: g.clone(),
+            node: to.id.clone(),
+            lease: to.lease,
+            expected_epoch: epoch,
+        })
+        .await
+        .expect("takes over");
+}
+
+/// Writes, with `thief`'s own etcd user, a record of `g` copied from
+/// `holder`'s with a receipt to `thief` signed by `stolen` (a leaked
+/// key), handed `bump` epochs later than `holder`'s: 0 ties with it, more
+/// beats it.
+async fn forge(
+    env: &Env,
+    operator: &Operator,
+    thief: &Node,
+    holder: &Node,
+    stolen: &Signer,
+    g: &GraphId,
+    bump: u64,
+) {
+    use crate::layout2::reader::Reader;
+    use crate::layout2::values::{Value, graph_key};
+    let (_, record) = operator
+        .store
+        .whole(|plane| {
+            Reader::untracked(&plane.kv, &plane.ring)
+                .record(&holder.id, g)
+                .map(|(record, _)| record.clone())
+        })
+        .await
+        .unwrap();
+    let mut record = record.expect("the holder's record");
+    let mut payload = record.receipt.as_ref().expect("a receipt").payload.clone();
+    payload.destination = thief.id.clone();
+    payload.handed_epoch = Epoch::new(payload.handed_epoch.get() + bump);
+    record.received = payload.handed_epoch.next().unwrap();
+    record.epoch = record.received;
+    record.receipt = Some(stolen.sign(payload));
+    let key = operator.store.etcd_key(&graph_key(&thief.id, g));
+    let value = super::codec::encode(&Value::Record(Box::new(record)), None);
+    env.client(thief.id.as_str(), &format!("{}-password", thief.id))
+        .call(
+            "/v3/kv/put",
+            &json!({"key": base64_encode(key.as_bytes()), "value": base64_encode(&value)}),
+        )
+        .await
+        .expect("the thief writes in its own namespace");
+}
+
+/// ADR 0047 decision 8: the retirement's check and its write are one
+/// transaction. A handover committed under the key between the check and
+/// the write makes the write fail its compare, read again and refuse; the
+/// destination can still take the graph. (Before this check was atomic,
+/// the key was retired and the handover could never be taken.)
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_retirement_never_strands_a_handover_committed_during_its_check() {
+    let env = env();
+    let operator = Arc::new(reset(&env).await);
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let old = a.signer();
+    let (fresh, _, _) = new_key();
+    let fresh = Signer::ed25519_from_pkcs8(&a.id, &fresh).unwrap();
+    operator
+        .add_key(&a.id, &fresh.public_key().unwrap())
+        .await
+        .expect("adds");
+    // The retirement reads (nothing untaken), then stops before its write.
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    operator
+        .faults
+        .pause_next(Arc::clone(&reached), Arc::clone(&go));
+    let retiring = {
+        let operator = Arc::clone(&operator);
+        let (x, kid) = (a.id.clone(), old.kid.clone());
+        tokio::spawn(async move { operator.retire_key(&x, &kid).await.map(drop) })
+    };
+    reached.notified().await;
+    // a, still running on its old key, hands g over meanwhile.
+    commit_handover(&a, &b, &g).await;
+    go.notify_one();
+    let retired = retiring.await.unwrap();
+    assert!(
+        matches!(&retired, Err(ControlPlaneError::Invalid(why)) if why.contains("not yet taken")),
+        "{retired:?}"
+    );
+    take(&b, &g).await;
+    assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+}
+
+/// ADR 0047 decision 6 with a leaked key: c, holding a's key, writes a
+/// record of g that ties with b's (g contested) and one of h that beats
+/// b's. The revocation judges anchors in the view after it: with b
+/// confirmed and the thief stopped, both graphs return to b, anchored. A
+/// confirmation of a holder that is no longer the holder (k moved on to
+/// d) refuses rather than anchoring the new one. An excluded node's only
+/// active key may be retired or revoked; a running member's may not.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_revocation_judges_holders_in_the_view_after_it() {
+    use std::collections::BTreeSet;
+
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let d = join(&env, &operator, "d").await;
+    let (g, h, k) = (gid("g"), gid("h"), gid("k"));
+    for graph in [&g, &h, &k] {
+        create_active(&a, graph).await;
+        commit_handover(&a, &b, graph).await;
+        take(&b, graph).await;
+    }
+    let old = a.signer();
+    let (fresh, _, _) = new_key();
+    let fresh = Signer::ed25519_from_pkcs8(&a.id, &fresh).unwrap();
+    operator
+        .add_key(&a.id, &fresh.public_key().unwrap())
+        .await
+        .expect("adds");
+
+    // The theft: a tie on g, a win on h.
+    forge(&env, &operator, &c, &b, &old, &g, 0).await;
+    forge(&env, &operator, &c, &b, &old, &h, 3).await;
+    assert_eq!(owner(&a, &g).await, None, "contested");
+    assert_eq!(owner(&a, &h).await, Some(c.id.clone()), "taken");
+    let plan = operator.revoke_plan(&a.id, &old.kid, &[]).await.unwrap();
+    assert_eq!(plan.contested, vec![g.clone()]);
+    assert!(plan.held.contains(&(h.clone(), c.id.clone())));
+    assert!(plan.held.contains(&(k.clone(), b.id.clone())));
+
+    // k moves on to d, under b's key: a confirmation of b for k refuses.
+    let confirms = [
+        (g.clone(), b.id.clone()),
+        (h.clone(), b.id.clone()),
+        (k.clone(), b.id.clone()),
+    ];
+    commit_handover(&b, &d, &k).await;
+    take(&d, &k).await;
+    let moved = operator
+        .revoke_key(&a.id, &old.kid, &confirms, &BTreeSet::new())
+        .await;
+    assert!(
+        matches!(&moved, Err(ControlPlaneError::Invalid(why)) if why.contains("--confirm k=b")),
+        "{moved:?}"
+    );
+    let confirms = &confirms[..2];
+    // The thief unconfirmed and not stopped: refused, nothing written.
+    let open = operator
+        .revoke_key(&a.id, &old.kid, confirms, &BTreeSet::new())
+        .await;
+    assert!(
+        matches!(&open, Err(ControlPlaneError::Invalid(why)) if why.contains("h=c")),
+        "{open:?}"
+    );
+    assert_eq!(owner(&a, &h).await, Some(c.id.clone()));
+    // b confirmed, c stopped: both graphs are anchored for b.
+    let plan = operator
+        .revoke_plan(&a.id, &old.kid, confirms)
+        .await
+        .unwrap();
+    let mut to_anchor = plan.to_anchor.clone();
+    to_anchor.sort();
+    assert_eq!(
+        to_anchor,
+        vec![(g.clone(), b.id.clone()), (h.clone(), b.id.clone())]
+    );
+    let revoked = operator
+        .revoke_key(&a.id, &old.kid, confirms, &[c.id.clone()].into())
+        .await
+        .expect("revokes");
+    let mut anchored = revoked.anchored.clone();
+    anchored.sort();
+    assert_eq!(anchored, vec![g.clone(), h.clone()]);
+    assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+    assert_eq!(owner(&a, &h).await, Some(b.id.clone()));
+    assert_eq!(owner(&a, &k).await, Some(d.id.clone()));
+
+    // d's only active key: refused while d runs, allowed once excluded.
+    let only = d.signer().kid;
+    let running = operator.retire_key(&d.id, &only).await;
+    assert!(
+        matches!(&running, Err(ControlPlaneError::Invalid(why)) if why.contains("only active key")),
+        "{running:?}"
+    );
+    operator
+        .exclude(&d.id, Duration::from_secs(TTL_SECS), 0.01)
+        .await
+        .expect("excludes");
+    assert!(operator.is_stopped(&d.id).await.unwrap());
+    let revoked = operator
+        .revoke_key(&d.id, &only, &[], &BTreeSet::new())
+        .await;
+    // d holds k under b's key, not its own: nothing to anchor.
+    assert!(revoked.expect("revokes").anchored.is_empty());
+}
+
 /// Signed transfer steps (ADR 0052): the source accepts a step only with
 /// the named destination's signature of that very step, under an active
 /// key it reads from etcd; a retired or revoked key, another node's key,
