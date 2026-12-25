@@ -501,3 +501,45 @@ async fn a_crash_at_any_step_leaves_the_graph_empty_or_complete() {
         drop(app);
     }
 }
+
+#[tokio::test]
+async fn an_imported_graph_replays_a_key_at_the_version_its_batch_committed_at() {
+    let dir = TempDir::new("import-replay");
+    let app = router_with_config(dir.config());
+    let id = create(&app, json!({"mode": "durable"})).await;
+    let graph = format!("/v1/graphs/{id}");
+    let imported = import(&app, &format!("{graph}/import"), BODY).await;
+    assert_eq!(imported.status, StatusCode::CREATED, "{:?}", imported.body);
+    let keyed = |app: Router| {
+        let path = format!("{graph}/batch");
+        async move {
+            let body = json!({"operations": [
+                {"op": "link", "source": "3", "target": "4"},
+                {"op": "link", "source": "5", "target": "6"}]});
+            let headers = [
+                ("content-type", "application/json"),
+                ("idempotency-key", "k"),
+            ];
+            send(&app, "POST", &path, &headers, Body::from(body.to_string())).await
+        }
+    };
+    // The import leaves an empty window; the log goes on from position 9.
+    let original = keyed(app.clone()).await;
+    assert_eq!(original.status, StatusCode::OK, "{:?}", original.body);
+    assert_eq!(original.headers["x-knotrel-state-version"], "11");
+    drop(app);
+    let app = router_with_config(dir.config());
+    let other = json!({"op": "link", "source": "1", "target": "6"});
+    let linked = post(&app, &format!("{graph}/operations"), other).await;
+    assert_eq!(linked.status, StatusCode::OK, "{:?}", linked.body);
+    let replayed = keyed(app.clone()).await;
+    assert_eq!(replayed.status, StatusCode::OK, "{:?}", replayed.body);
+    assert_eq!(replayed.body, original.body);
+    for header in ["x-knotrel-state-version", "etag"] {
+        assert_eq!(
+            replayed.headers[header], original.headers[header],
+            "{header}"
+        );
+    }
+    assert_eq!(size(&app, &graph).await.2, "12", "applied nothing");
+}

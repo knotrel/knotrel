@@ -1570,7 +1570,12 @@ and `POST /v1/batch` on a durable default graph) accept an optional
 422 `invalid_request`) on a request containing a mutation. The last 10 000
 distinct keys of each graph are kept, ordered by commit, with no time limit,
 across restarts and checkpoints. Same key and same request: the original
-outcome, nothing applied. Same key, different request: 422
+outcome, nothing applied. The repeated request answers the state version
+(`X-Knotrel-State-Version` and the `ETag`) its batch committed at, not the
+graph's current version, so the revision arithmetic of a batch holds for it;
+after a replace, that version is shifted like the rest of the graph's log.
+(From 1.4.0 to 1.7.0, it answered the graph's current version.) Same key,
+different request: 422
 `idempotency_key_reused`. A key evicted from the window is no longer
 deduplicated. A query-only request ignores the key.
 
