@@ -123,9 +123,11 @@ cat > leader.sh <<HOOK
 # Prints the current leader's container suffix and another member's ID, or
 # with an argument <i> the ID of member e<i>. Fails, printing what each
 # member reported, when no member reports a leader that answered.
+: > "$dir/leader-sh.err"
 for i in 1 2 3; do
+  echo "through e\$i:" >> "$dir/leader-sh.err"
   out=\$(docker exec "$id-e\$i" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \
-    $etcdctl_flags endpoint status -w json 2>"$dir/leader-sh.err") && break
+    $etcdctl_flags endpoint status -w json 2>>"$dir/leader-sh.err") && break
 done
 python3 -c '
 import json, sys

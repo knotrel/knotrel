@@ -74,10 +74,12 @@ done
 cat > leader.sh <<HOOK
 #!/usr/bin/env bash
 # Fails, with etcdctl's error, when no member reports a leader that answered.
+: > "$dir/leader-sh.err"
 for i in 1 2 3; do
+  echo "through e\$i:" >> "$dir/leader-sh.err"
   out=\$(docker exec "$id-e\$i" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \
     --cacert /tls/ca.pem --cert /tls/client.pem --key /tls/client-key.pem \
-    endpoint status -w json 2>"$dir/leader-sh.err") && break
+    endpoint status -w json 2>>"$dir/leader-sh.err") && break
 done
 python3 -c '
 import json, sys
