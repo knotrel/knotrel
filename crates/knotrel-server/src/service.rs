@@ -1166,14 +1166,21 @@ impl GraphState {
                     // The record's outcomes were checked when it was read
                     // or encoded by this build; an undecodable one is a
                     // conflict rather than a fabricated answer.
+                    //
+                    // The answer is the original one: the state version
+                    // (and so the ETag) is the position the batch committed
+                    // at, as its record and the window hold it, not the
+                    // graph's current version, so that the documented
+                    // arithmetic (start = version - changes) holds. The
+                    // window's positions follow the log's: a replace
+                    // shifts both, a restore or a move keeps both.
                     return crate::durable::decode_outcomes(&entry.outcomes).map_or(
                         DurableAnswer::KeyReused,
                         |outcomes| {
-                            DurableAnswer::Replayed(ExecutionResult {
-                                outcomes,
-                                metadata: self
-                                    .response_metadata(ServerMode::Standalone, instance_id),
-                            })
+                            let mut metadata =
+                                self.response_metadata(ServerMode::Standalone, instance_id);
+                            metadata.state_version = entry.position.get().to_string();
+                            DurableAnswer::Replayed(ExecutionResult { outcomes, metadata })
                         },
                     );
                 }
