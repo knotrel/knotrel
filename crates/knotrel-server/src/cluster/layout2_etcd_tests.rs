@@ -290,6 +290,22 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     let (p1, k1) = env.provision(&operator, "n1", false).await;
     let (p2, k2) = env.provision(&operator, "n2", false).await;
 
+    // A node in mode `none`: etcd answers "user name is empty", so it
+    // refuses to start rather than run without ever joining.
+    let refused = env
+        .verify(
+            "n1",
+            env.settings(EtcdAuthMode::None, p1.clone(), Some(k1.clone()), 128),
+        )
+        .await;
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("KNOTREL_CLUSTER_ETCD_AUTH=none")
+                && e.contains("user name is empty")
+                && e.contains("KNOTREL_CLUSTER_ETCD_AUTH=password")),
+        "{refused:?}"
+    );
     // Startup refusals, each naming what to fix. (A node with no etcd user
     // cannot even sign in, so it never reads the layout: the existing
     // authentication path logs etcd's refusal and the node never joins.)

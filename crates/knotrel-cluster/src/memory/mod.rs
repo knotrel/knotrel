@@ -1078,8 +1078,24 @@ impl ControlPlane for MemoryClient {
     /// [`Fault::Unavailable`] apply to it like to any operation.
     fn probe_auth(&self) -> BoxFuture<'_, ControlPlaneResult<AuthProbe>> {
         let result = (|| {
-            if lock(&self.link.auth).mode() == EtcdAuthMode::None {
-                return Ok(AuthProbe::NotUsed);
+            let none = lock(&self.link.auth).mode() == EtcdAuthMode::None;
+            if none && !self.link.reachable.load(Ordering::SeqCst) {
+                // As the real client: a node without authentication probes
+                // with one request, which gets no answer.
+                return Err(ControlPlaneError::Unavailable(
+                    "connection cut off".to_owned(),
+                ));
+            }
+            if none {
+                return if lock(&self.shared.state).auth_enabled {
+                    Err(ControlPlaneError::Invalid(
+                        "etcd has authentication on and answers a request without credentials \
+                         with \"user name is empty\""
+                            .to_owned(),
+                    ))
+                } else {
+                    Ok(AuthProbe::NotUsed)
+                };
             }
             if !self.link.reachable.load(Ordering::SeqCst) {
                 return Err(ControlPlaneError::Unavailable(

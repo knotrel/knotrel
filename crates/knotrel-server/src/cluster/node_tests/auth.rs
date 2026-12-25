@@ -294,6 +294,57 @@ async fn a_node_without_authentication_probes_nothing() {
     assert!(!password.cluster().auth_fenced());
 }
 
+/// A node in mode `none` against an etcd with authentication on gets a
+/// definite answer ("user name is empty"): it refuses to start, naming
+/// the setting, its mode and the modes that sign in. An etcd that does not
+/// answer still lets it start. A running node that meets it later keeps
+/// running and says why it does not join, at a bounded rate.
+#[tokio::test]
+async fn a_none_node_refuses_to_start_while_etcd_has_authentication_on() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    plane.set_auth_enabled(true);
+    let script = Arc::new(ScriptedPlane::new(plane.connect()));
+    let link = link_to(Arc::clone(&script), EtcdAuthMode::None);
+    let dir = unique_dir("auth-none-on");
+    std::fs::create_dir_all(&dir).unwrap();
+    let error = verify_etcd_auth(&link, &dir).await.unwrap_err();
+    for part in [
+        "user name is empty",
+        "KNOTREL_CLUSTER_ETCD_AUTH=none",
+        "KNOTREL_CLUSTER_ETCD_AUTH=password",
+        "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE",
+        "transition",
+        "layout 1",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    // No answer proves nothing: the node starts, as today.
+    script.fail(
+        "probe_auth",
+        ControlPlaneError::Unavailable("no leader".into()),
+        1,
+    );
+    verify_etcd_auth(&link, &dir).await.unwrap();
+    // Authentication off: nothing to refuse.
+    plane.set_auth_enabled(false);
+    verify_etcd_auth(&link, &dir).await.unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A running `none` node that finds authentication on later.
+    let plane = MemoryControlPlane::new();
+    let node = node(&plane, "n1", "auth-none-later").await;
+    plane.set_auth_enabled(true);
+    let cluster = node.cluster();
+    assert_eq!(cluster.probe_auth().await, None);
+    let logged = cluster.inner.auth.lock().required_logged;
+    assert!(logged.is_some());
+    // Within the interval it is not logged again.
+    assert_eq!(cluster.probe_auth().await, None);
+    assert_eq!(cluster.inner.auth.lock().required_logged, logged);
+    assert!(!cluster.auth_fenced());
+}
+
 /// A link to `plane` for the startup check, as a node in mode `mode`.
 fn link_to(plane: Arc<ScriptedPlane>, mode: EtcdAuthMode) -> ControlPlaneLink {
     ControlPlaneLink {

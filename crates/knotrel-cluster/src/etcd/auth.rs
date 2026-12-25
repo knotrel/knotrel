@@ -91,6 +91,11 @@ fn stale_token(failure: &Failure) -> bool {
     }
 }
 
+/// Why a node without credentials can do nothing: etcd has
+/// authentication on.
+pub(crate) const AUTH_REQUIRED: &str = "etcd has authentication on and answers a request without \
+     credentials with \"user name is empty\"";
+
 /// etcd's answer to a request without a token while authentication is on.
 fn empty_user(message: &str) -> bool {
     message.contains("user name is empty")
@@ -418,10 +423,22 @@ impl Authenticator {
     /// [`ControlPlaneError::Unavailable`] when a read got no answer or
     /// another refusal: the probe proves nothing either way.
     pub(super) async fn probe(&self, transport: &Transport) -> ControlPlaneResult<AuthProbe> {
-        if self.auth.mode() == EtcdAuthMode::None {
-            return Ok(AuthProbe::NotUsed);
-        }
         let tokenless = json!({"key": self.record_key, "count_only": true});
+        if self.auth.mode() == EtcdAuthMode::None {
+            // A node without credentials: one request tells whether etcd
+            // accepts it at all.
+            let tokenless = serde_json::to_vec(&tokenless).expect("a JSON value always encodes");
+            return match transport
+                .post(Lane::Lease, "/v3/kv/range", tokenless, None)
+                .await
+            {
+                Ok(_) => Ok(AuthProbe::NotUsed),
+                Err(Failure::Status { code: 3, message }) if empty_user(&message) => {
+                    Err(ControlPlaneError::Invalid(AUTH_REQUIRED.to_owned()))
+                }
+                Err(failure) => Err(explain(failure).for_read()),
+            };
+        }
         let tokenless = serde_json::to_vec(&tokenless).expect("a JSON value always encodes");
         match transport
             .post(Lane::Lease, "/v3/kv/range", tokenless, None)
@@ -907,9 +924,19 @@ mod tests {
         let cp = client(&endpoint, EtcdAuth::password("n1", &file));
         assert!(cp.probe_auth().await.is_err());
         assert!(!cp.auth.fenced());
-        // Without authentication there is nothing to probe.
+        // Without authentication, no answer proves nothing either.
         let none = client(&endpoint, EtcdAuth::none());
-        assert_eq!(none.probe_auth().await.unwrap(), AuthProbe::NotUsed);
+        assert!(matches!(
+            none.probe_auth().await,
+            Err(ControlPlaneError::Unavailable(_))
+        ));
+        // etcd with authentication on refuses a node without credentials.
+        let on = serve_with_token(|_, _, _| refusal(3, "etcdserver: user name is empty")).await;
+        let none = client(&on, EtcdAuth::none());
+        assert!(matches!(
+            none.probe_auth().await,
+            Err(ControlPlaneError::Invalid(message)) if message == AUTH_REQUIRED
+        ));
         let _ = std::fs::remove_file(file);
     }
 
