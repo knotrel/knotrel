@@ -818,21 +818,34 @@ async fn upgrade_layout(env: Env<'_>, step: &str, rest: &[&str]) -> Done {
             );
         }
         "abort" => {
-            tool.abort().await?;
+            let already = tool.abort().await?;
             lines.put("layout", 1);
             lines.put("operation", "none");
+            lines.put("already_aborted", already);
             lines.put(
                 "next",
-                "layout 1 is in force and writable again: start the nodes",
+                if already {
+                    "nothing to do: no upgrade is in progress and layout 1 is in force (an \
+                     earlier abort finished, or no upgrade was started); start the nodes"
+                } else {
+                    "layout 1 is in force and writable again: start the nodes"
+                },
             );
         }
         "finalize" => {
-            tool.finalize(backup).await?;
+            let already = tool.finalize(backup).await?;
             lines.put("layout", 2);
             lines.put("operation", "none");
+            lines.put("already_finalized", already);
             lines.put(
                 "next",
-                "the layout-1 keys and role are deleted; no rollback remains",
+                if already {
+                    "nothing to do: no upgrade is in progress and layout 2 is in force (an \
+                     earlier finalize finished); the backup digest was not checked, since no \
+                     layout 1 remains to compare it with"
+                } else {
+                    "the layout-1 keys and role are deleted; no rollback remains"
+                },
             );
         }
         _ => {
@@ -840,6 +853,16 @@ async fn upgrade_layout(env: Env<'_>, step: &str, rest: &[&str]) -> Done {
             let dropped: Vec<&str> = rolled.dropped.iter().map(GraphId::as_str).collect();
             lines.put("layout", 1);
             lines.put("operation", "none");
+            lines.put("already_rolled_back", rolled.already);
+            if rolled.already {
+                lines.put(
+                    "next",
+                    "nothing to do: no upgrade is in progress and layout 1 is in force (an \
+                     earlier rollback finished, or no upgrade was started); start the nodes with \
+                     their layout-1 settings",
+                );
+                return Ok(lines.0);
+            }
             lines.put("graphs", rolled.graphs);
             lines.put("manifest_digest", rolled.manifest_digest);
             lines.put("dropped", dropped.join(","));

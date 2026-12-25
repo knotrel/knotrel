@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use super::*;
 use crate::etcd::layout2::upgrade::{
-    self, CRASHED, NodeKey, Prepared, UPGRADE_NAME, Upgrade, WRITE_ROLE,
+    self, CRASHED, NodeKey, PlanStep, Prepared, UPGRADE_NAME, Upgrade, WRITE_ROLE,
 };
 use crate::ids::{CreationKey, RequestDigest};
 use crate::model::{CatalogEntry, CreationRequest, Drain};
@@ -632,10 +632,7 @@ async fn finalize_deletes_layout1_after_a_verified_backup() {
         "backup digest",
     );
     let digest = upgrade::layout1_digest(&tool.store).await.expect("digest");
-    tool.finalize(&digest).await.expect("finalizes");
-    tool.finalize(&digest)
-        .await
-        .expect_err("nothing left to finalize");
+    assert!(!tool.finalize(&digest).await.expect("finalizes"));
     // No layout-1 key and no layout-1 write role remain.
     let (_, left) = root(&env)
         .range(json!({
@@ -839,8 +836,10 @@ async fn refusals_before_anything_is_written() {
     );
     call(&root, "/v3/auth/user/delete", json!({"name": "intruder"})).await;
 
-    // Rollback and finalize with no upgrade.
-    invalid(fresh().rollback().await, "no upgrade to roll back");
+    // Rollback and abort with no upgrade on layout 1 find nothing to do;
+    // finalize is wrong use there.
+    assert!(fresh().rollback().await.expect("nothing to do").already);
+    assert!(fresh().abort().await.expect("nothing to do"));
     invalid(fresh().finalize("0").await, "not on layout 2");
     // A wrong backup digest (the upgrade froze layout 1 before checking).
     invalid(fresh().upgrade(&nodes, "0").await, "backup digest");
@@ -945,6 +944,105 @@ async fn an_upgrade_stopped_before_any_write_completes_when_run_again() {
         );
         n1.stop().await;
         back_to_layout1(&env).await;
+    }
+}
+
+/// The `(name, value)` lines of a dry run, as a map.
+async fn plan_of(tool: &Upgrade, step: PlanStep<'_>) -> BTreeMap<&'static str, String> {
+    tool.plan(step).await.expect("plans").into_iter().collect()
+}
+
+/// Abort, rollback and finalize run again after their last write, and
+/// after a lost answer to it, find the step done: no change, status 0
+/// (`already`), and dry runs that say so. Wrong use stays refused:
+/// finalize on layout 1, abort or rollback after finalize, and any step
+/// while another is in progress. For each step, a first run counts its
+/// writes; a second, from the same start, loses the answer to its last
+/// write; the third is the rerun.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn each_finished_step_finds_itself_done_when_run_again() {
+    let env = env();
+    let keys = layout1(&env, &NAMES).await;
+    history(&env).await;
+    let nodes = node_keys(&keys);
+    let nothing_l1 = "nothing: no upgrade is in progress and layout 1 is in force";
+
+    // Abort.
+    let mut total = 0;
+    for lose_last in [false, true] {
+        let tool = tool(&env, Duration::ZERO);
+        tool.prepare(&nodes).await.expect("prepares");
+        // Another step while the upgrade is frozen is refused.
+        invalid(tool.finalize("0").await, "not on layout 2");
+        invalid(tool.rollback().await, "cannot roll back in stage frozen");
+        let before = tool.faults.writes.load(SeqCst);
+        if lose_last {
+            tool.faults.lose_at.store(before + total - 1, SeqCst);
+        }
+        assert!(!tool.abort().await.expect("aborts"), "lose {lose_last}");
+        total = tool.faults.writes.load(SeqCst) - before;
+        let again = self::tool(&env, Duration::ZERO);
+        assert_eq!(plan_of(&again, PlanStep::Abort).await["would"], nothing_l1);
+        assert!(again.abort().await.expect("finds it done"));
+        assert_eq!(again.faults.writes.load(SeqCst), 0, "writes nothing");
+        assert!(get_raw(&env, UPGRADE_NAME).await.is_none());
+    }
+
+    // Rollback, which also leaves layout 1 with no upgrade recorded.
+    let mut total = 0;
+    for lose_last in [false, true] {
+        upgrade_now(&env, &keys, Duration::from_millis(200)).await;
+        let tool = tool(&env, Duration::from_millis(200));
+        invalid(tool.abort().await, "roll it back instead");
+        if lose_last {
+            tool.faults.lose_at.store(total - 1, SeqCst);
+        }
+        let rolled = tool.rollback().await.expect("rolls back");
+        assert!(!rolled.already, "lose {lose_last}");
+        total = tool.faults.writes.load(SeqCst);
+        let again = self::tool(&env, Duration::ZERO);
+        assert_eq!(
+            plan_of(&again, PlanStep::Rollback).await["would"],
+            nothing_l1
+        );
+        let rerun = again.rollback().await.expect("finds it done");
+        assert!(rerun.already && rerun.graphs == 0 && rerun.dropped.is_empty());
+        assert!(again.abort().await.expect("nothing in progress"));
+        invalid(again.finalize("0").await, "not on layout 2");
+        assert_eq!(again.faults.writes.load(SeqCst), 0, "writes nothing");
+    }
+
+    // Finalize. Each round starts from layout 1 again.
+    let mut total = 0;
+    for lose_last in [false, true] {
+        let keys = layout1(&env, &NAMES).await;
+        history(&env).await;
+        upgrade_now(&env, &keys, Duration::from_millis(200)).await;
+        let tool = tool(&env, Duration::ZERO);
+        let digest = upgrade::layout1_digest(&tool.store).await.expect("digest");
+        if lose_last {
+            tool.faults.lose_at.store(total - 1, SeqCst);
+        }
+        assert!(
+            !tool.finalize(&digest).await.expect("finalizes"),
+            "lose {lose_last}"
+        );
+        total = tool.faults.writes.load(SeqCst);
+        let again = self::tool(&env, Duration::ZERO);
+        let plan = plan_of(&again, PlanStep::Finalize(&digest)).await;
+        assert_eq!(plan["operation"], "none");
+        assert!(plan["would"].contains("layout 2 is in force"), "{plan:?}");
+        // Any digest: none can be checked once layout 1 is gone.
+        assert!(
+            again
+                .finalize(&"0".repeat(64))
+                .await
+                .expect("finds it done")
+        );
+        invalid(again.rollback().await, "no upgrade to roll back");
+        invalid(again.abort().await, "roll it back instead");
+        assert_eq!(again.faults.writes.load(SeqCst), 0, "writes nothing");
     }
 }
 
@@ -1406,22 +1504,48 @@ async fn the_operator_commands_upgrade_provision_exclude_and_finalize() {
         .await,
         "backup digest",
     );
-    cli(
-        &env,
-        &[
-            "upgrade-layout",
-            "finalize",
-            "--backup-digest",
-            &backup,
-            "--yes",
-        ],
-    )
-    .await
-    .unwrap();
+    let finalize = |mode: &'static str| {
+        let backup = backup.clone();
+        let env = &env;
+        async move {
+            let text = cli(
+                env,
+                &[
+                    "upgrade-layout",
+                    "finalize",
+                    "--backup-digest",
+                    &backup,
+                    mode,
+                ],
+            )
+            .await
+            .unwrap();
+
+            text
+        }
+    };
+    let plan = finalize("--dry-run").await;
+    assert_eq!(field(&plan, "operation"), "live");
+    let finalized = finalize("--yes").await;
+    assert_eq!(field(&finalized, "already_finalized"), "false");
     let status = cli(&env, &["upgrade-layout", "status"]).await.unwrap();
     assert_eq!(field(&status, "layout"), "2");
     assert_eq!(field(&status, "operation"), "none");
     assert_eq!(field(&status, "layout1_graphs"), "0");
+    // Run again (an operator who lost the answer): done, status 0.
+    let plan = finalize("--dry-run").await;
+    assert_eq!(field(&plan, "operation"), "none");
+    let again = finalize("--yes").await;
+    assert_eq!(field(&again, "already_finalized"), "true");
+    assert_eq!(field(&again, "operation"), "none");
+    refused(
+        cli(&env, &["upgrade-layout", "rollback", "--yes"]).await,
+        "no upgrade to roll back",
+    );
+    refused(
+        cli(&env, &["upgrade-layout", "abort", "--yes"]).await,
+        "roll it back instead",
+    );
 }
 
 /// `cluster init` on a new cluster: layout 2 set up once, a node

@@ -286,6 +286,17 @@ A dry run of `prepare` or `run` prints the graph count, the manifest digest,
 the backup digest and how many layout-2 keys `run` would write. A dry run of
 `rollback` lists the graphs the rollback would drop (`would_drop`).
 
+Run again after it finished, a step finds itself done and exits with status
+0, changing nothing: `run` prints `already_upgraded: true`, `abort`
+`already_aborted: true`, `rollback` `already_rolled_back: true` and
+`finalize` `already_finalized: true`. With no upgrade recorded the tool
+cannot tell a finished step from one never needed: `abort` and `rollback`
+on layout 1, and `finalize` on layout 2, say only that nothing is in
+progress and which layout is in force. A rerun of `finalize` does not check
+the backup digest, since no layout 1 remains to compare it with. Wrong use
+is still refused: `finalize` on layout 1, `abort` or `rollback` after
+`finalize`, and any step while another one is in progress.
+
 ## Procedures
 
 ### A new cluster on layout 2
@@ -352,8 +363,29 @@ on, then upgrades its layout.
    `KNOTREL_CLUSTER_ETCD_AUTH=password` and its password file), and start
    them. Check that they serve.
 7. When you no longer want to roll back: take and verify a new backup as in
-   step 4, then
-   `knotrel-server cluster upgrade-layout finalize --backup-digest <digest> --yes`.
+   step 4, then finalize with its digest:
+
+   ```bash
+   knotrel-server cluster upgrade-layout finalize --backup-digest <digest> --dry-run
+   knotrel-server cluster upgrade-layout finalize --backup-digest <digest> --yes
+   ```
+
+   ```text
+   dry_run: true
+   layout: 2
+   operation: live
+   layout1_keys_to_delete: 13
+   would: delete the layout-1 keys and the knotrel-write role, then the upgrade record
+   next: nothing was written; run the same command with --yes instead of --dry-run to apply it
+
+   layout: 2
+   operation: none
+   already_finalized: false
+   next: the layout-1 keys and role are deleted; no rollback remains
+   ```
+
+   Run again, for example after a lost answer, it prints
+   `already_finalized: true` and changes nothing.
 
 ## Recovery
 
@@ -375,6 +407,13 @@ Run `upgrade-layout status`:
 - `operation: aborting`, `rolling_back` or `finalizing`: run the same step
   again (`abort`, `rollback` or `finalize`) until `operation: none`.
 - `operation: live` and `layout: 2`: the upgrade is done. Start the nodes.
+- `operation: none` and `layout: 2`: no step is under way. The upgrade was
+  finalized (or the cluster was set up on layout 2). Running `finalize`
+  again prints `already_finalized: true`.
+- `operation: none` and `layout: 1`: no step is under way. Either no
+  upgrade started, or an `abort` or `rollback` finished. Running either
+  again prints `already_aborted: true` or `already_rolled_back: true`.
+  Start the nodes with their layout-1 settings.
 
 ### Aborting an upgrade
 
