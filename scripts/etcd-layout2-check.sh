@@ -121,15 +121,28 @@ etcdctl_flags="--cacert /tls/ca.pem --cert /tls/client.pem --key /tls/client-key
 cat > leader.sh <<HOOK
 #!/usr/bin/env bash
 # Prints the current leader's container suffix and another member's ID, or
-# with an argument <i> the ID of member e<i>.
+# with an argument <i> the ID of member e<i>. Fails, printing what each
+# member reported, when no member reports a leader that answered.
 for i in 1 2 3; do
   out=\$(docker exec "$id-e\$i" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \
-    $etcdctl_flags endpoint status -w json 2>/dev/null) && break
+    $etcdctl_flags endpoint status -w json 2>"$dir/leader-sh.err") && break
 done
 python3 -c '
 import json, sys
-d = json.loads(sys.argv[1]); leader = d[0]["Status"]["leader"]
-lead = next(e["Endpoint"] for e in d if e["Status"]["header"]["member_id"] == leader)
+try:
+    d = json.loads(sys.argv[1])
+except ValueError:
+    d = []
+leader = d[0]["Status"]["leader"] if d else 0
+lead = next((e["Endpoint"] for e in d if e["Status"]["header"]["member_id"] == leader), None)
+if lead is None:
+    sys.stderr.write("no leader found; endpoint status:\\n")
+    for e in d:
+        st = e["Status"]
+        sys.stderr.write("  %s member %x leader %x term %s index %s applied %s\\n" % (e["Endpoint"],
+            st["header"]["member_id"], st["leader"], st["raftTerm"], st["raftIndex"], st.get("raftAppliedIndex")))
+    sys.stderr.write(open("$dir/leader-sh.err").read())
+    sys.exit(1)
 other = next(e["Status"]["header"]["member_id"] for e in d if e["Status"]["header"]["member_id"] != leader)
 if len(sys.argv) > 2:
     other = next(e["Status"]["header"]["member_id"] for e in d if e["Endpoint"] == "https://e" + sys.argv[2] + ":2379")
@@ -137,20 +150,68 @@ print(lead.split("//")[1].split(":")[0], format(other, "x"))' "\$out" "\$@"
 HOOK
 cat > leader-move.sh <<HOOK
 #!/usr/bin/env bash
-read -r lead other < <("$dir/leader.sh" "\$@")
+found=\$("$dir/leader.sh" "\$@") || { echo "hook: no leader to move" >&2; exit 1; }
+read -r lead other <<< "\$found"
 if [[ \$# -gt 0 && "\$lead" == "e\$1" ]]; then echo "hook: e\$1 leads already"; exit 0; fi
 echo "hook: move leader \$lead -> \$other"
-docker exec "$id-\$lead" etcdctl --endpoints="https://\$lead:2379" $etcdctl_flags \\
-  move-leader "\$other" 2>&1 | grep -v level
+moved=\$(docker exec "$id-\$lead" etcdctl --endpoints="https://\$lead:2379" $etcdctl_flags \\
+  move-leader "\$other" 2>&1) || { echo "\$moved" >&2; echo "hook: leader not moved" >&2; exit 1; }
+echo "\$moved" | grep -v level
 HOOK
 cat > leader-kill.sh <<HOOK
 #!/usr/bin/env bash
-read -r lead other < <("$dir/leader.sh")
+# A fault that was not injected must not pass as tested: no leader fails.
+found=\$("$dir/leader.sh") || { echo "hook: no leader to kill" >&2; exit 1; }
+read -r lead other <<< "\$found"
 echo "hook: kill leader \$lead"
-docker kill "$id-\$lead" >/dev/null
+docker kill "$id-\$lead" >/dev/null || exit 1
 sleep 3
 docker start "$id-\$lead" >/dev/null
 echo "hook: restarted \$lead"
+HOOK
+cat > settle.sh <<HOOK
+#!/usr/bin/env bash
+# settle.sh: waits until each member can lead and is heard by the other two,
+# so the next fault starts from a whole cluster. A member cut off and then
+# reconnected may keep stale connections to its peers: Docker drops their
+# packets during the cut instead of closing them, and TCP retries them only
+# after its retransmission backoff, up to about 25 s after a 27 s cut. Until
+# then a leader on that member is not heard. For each member in turn, this
+# moves the leadership to it and requires, for 3 s, that every member names
+# it as leader and that a linearizable read through every member succeeds.
+# Fails after 120 s, printing each member's status.
+start=\$(date +%s)
+heard() {
+  for j in 1 2 3; do
+    docker exec "$id-e\$j" etcdctl --endpoints="https://e\$j:2379" $etcdctl_flags \\
+      --command-timeout=2s endpoint health >/dev/null 2>&1 || return 1
+  done
+  out=\$(docker exec "$id-e1" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \\
+    $etcdctl_flags --command-timeout=2s endpoint status -w json 2>/dev/null) || return 1
+  python3 -c '
+import json, sys
+d = json.loads(sys.argv[1]); want = "https://e" + sys.argv[2] + ":2379"
+lead = [e["Status"]["header"]["member_id"] for e in d if e["Endpoint"] == want]
+sys.exit(0 if len(d) == 3 and lead and all(e["Status"]["leader"] == lead[0] for e in d) else 1)' "\$out" "\$1"
+}
+for i in 1 2 3; do
+  stable=0
+  while (( stable < 3 )); do
+    if (( \$(date +%s) - start > 120 )); then
+      echo "hook: the cluster did not settle in 120 s (waiting for e\$i to lead and be heard)" >&2
+      docker exec "$id-e1" etcdctl --endpoints=https://e1:2379,https://e2:2379,https://e3:2379 \\
+        $etcdctl_flags --command-timeout=2s endpoint status -w table >&2
+      exit 1
+    fi
+    if "$dir/leader-move.sh" "\$i" >/dev/null 2>&1 && heard "\$i"; then
+      stable=\$((stable + 1))
+    else
+      stable=0
+    fi
+    sleep 1
+  done
+done
+echo "hook: settled in \$((\$(date +%s) - start)) s"
 HOOK
 cat > partition.sh <<HOOK
 #!/usr/bin/env bash
@@ -201,7 +262,7 @@ done
 docker logs "$id-restore" >&2
 exit 1
 HOOK
-chmod +x leader.sh leader-move.sh leader-kill.sh partition.sh restore.sh
+chmod +x leader.sh leader-move.sh leader-kill.sh partition.sh restore.sh settle.sh
 
 export KNOTREL_TEST_L2_ENDPOINTS="https://127.0.0.1:$((base + 1)),https://127.0.0.1:$((base + 2)),https://127.0.0.1:$((base + 3))"
 export KNOTREL_TEST_L2_CA="$dir/ca.pem" KNOTREL_TEST_L2_CERT="$dir/client.pem" \

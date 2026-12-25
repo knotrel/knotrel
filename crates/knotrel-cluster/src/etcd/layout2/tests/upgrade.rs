@@ -1172,6 +1172,7 @@ async fn the_upgrade_rides_out_leader_changes_and_a_partition() {
     }
     n1.stop().await;
     let nodes = node_keys(&keys);
+    let _reconnect = Reconnect(&env, "2");
     for hook in [
         vec!["leader-kill.sh"],
         vec!["leader-move.sh"],

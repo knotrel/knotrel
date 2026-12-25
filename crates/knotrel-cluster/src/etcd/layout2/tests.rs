@@ -105,6 +105,20 @@ impl Env {
         eprint!("{}", String::from_utf8_lossy(&output.stdout));
         assert!(output.status.success(), "hook {name} failed: {output:?}");
     }
+
+    /// Runs a fault hook while the test is already failing: reports a
+    /// failure instead of panicking again, which would abort the run.
+    fn hook_while_failing(&self, name: &str, args: &[&str]) {
+        match std::process::Command::new(self.hooks.join(name))
+            .args(args)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                eprint!("{}", String::from_utf8_lossy(&output.stdout));
+            }
+            other => eprintln!("hook {name} failed after the test failed: {other:?}"),
+        }
+    }
 }
 
 /// Resets etcd: authentication off, no user or role but root, no lease, no
@@ -962,6 +976,7 @@ async fn writes_survive_leader_changes_and_partitions() {
     let operator = reset(&env).await;
     let a = join(&env, &operator, "a").await;
     let b = join(&env, &operator, "b").await;
+    let _reconnect = Reconnect(&env, "1");
     let faults: [(&str, &[&str]); 5] = [
         ("leader-move.sh", &[]),
         ("leader-kill.sh", &[]),
@@ -1015,13 +1030,22 @@ async fn writes_survive_leader_changes_and_partitions() {
     assert!(page.entries.iter().all(|entry| entry.value.owner == a.id));
 }
 
-/// Reconnects member e`<i>` when dropped, so a failed test leaves no
-/// member cut off for the next one.
+/// Reconnects member e`<i>` when dropped, then waits until each member can
+/// lead and is heard by the other two (`settle.sh`), so the next test
+/// starts from a whole cluster, also when this one failed. A reconnected
+/// member can keep stale connections to its peers for up to about 25 s, and
+/// a leader moved to it meanwhile is not heard.
 struct Reconnect<'a>(&'a Env, &'static str);
 
 impl Drop for Reconnect<'_> {
     fn drop(&mut self) {
-        self.0.hook("partition.sh", &[self.1, "off"]);
+        if std::thread::panicking() {
+            self.0.hook_while_failing("partition.sh", &[self.1, "off"]);
+            self.0.hook_while_failing("settle.sh", &[]);
+        } else {
+            self.0.hook("partition.sh", &[self.1, "off"]);
+            self.0.hook("settle.sh", &[]);
+        }
     }
 }
 
@@ -2372,6 +2396,7 @@ async fn the_watch_follows_the_catalog_through_faults() {
         }
         (catalog, breaks)
     });
+    let _reconnect = Reconnect(&env, "2");
     let faults: [(&str, &[&str]); 4] = [
         ("leader-move.sh", &[]),
         ("leader-kill.sh", &[]),
