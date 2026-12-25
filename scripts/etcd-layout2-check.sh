@@ -31,6 +31,20 @@ dir="$(cd "$dir" && pwd)"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 # KNOTREL_L2_ID names the network and containers instead (parallel runs).
 id="${KNOTREL_L2_ID:-knotrel-l2-${tag//./-}}"
+# KNOTREL_L2_MAX_TXN_OPS sets the members' --max-txn-ops (default 128, etcd's
+# default), the restored member's included: a member restored from a backup
+# accepts what the cluster it came from accepts. KNOTREL_L2_MAX_TXN_OPS_E<i>
+# sets it for member e<i> alone, to start one member below the others (the
+# start of a node is then refused with that member named). Test
+# infrastructure only: CI sets neither.
+txn_ops() {
+    local name="KNOTREL_L2_MAX_TXN_OPS${1:+_E$1}" value
+    value="${!name:-${KNOTREL_L2_MAX_TXN_OPS:-128}}"
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || { echo "$name must be a positive integer, not '$value'" >&2; exit 2; }
+    echo "$value"
+}
+txn_ops >/dev/null
+for i in 1 2 3; do txn_ops "$i" >/dev/null; done
 cd "$dir"
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=knotrel-l2-ca" \
@@ -78,7 +92,7 @@ for i in 1 2 3; do
         --listen-peer-urls http://0.0.0.0:2380 --initial-advertise-peer-urls "http://e$i:2380" \
         --initial-cluster "e1=http://e1:2380,e2=http://e2:2380,e3=http://e3:2380" \
         --initial-cluster-state new --initial-cluster-token "$id" \
-        --max-txn-ops 128 \
+        --max-txn-ops "$(txn_ops "$i")" \
         --cert-file /tls/server.pem --key-file /tls/server-key.pem \
         --client-cert-auth --trusted-ca-file /tls/ca.pem >/dev/null
 done
@@ -156,7 +170,7 @@ docker run -d --name "$id-restore" -p "127.0.0.1:$((base + 9)):2379" \
   --name r --data-dir /var/lib/etcd/restored \
   --listen-client-urls https://0.0.0.0:2379 --advertise-client-urls https://localhost:2379 \
   --listen-peer-urls http://localhost:2380 --initial-advertise-peer-urls http://localhost:2380 \
-  --initial-cluster r=http://localhost:2380 --max-txn-ops 128 \
+  --initial-cluster r=http://localhost:2380 --max-txn-ops $(txn_ops) \
   --cert-file /tls/server.pem --key-file /tls/server-key.pem \
   --client-cert-auth --trusted-ca-file /tls/ca.pem >/dev/null
 for _ in \$(seq 1 60); do

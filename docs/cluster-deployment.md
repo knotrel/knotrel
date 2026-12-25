@@ -738,9 +738,19 @@ A node refuses to start on layout 2 unless:
   in the node list), and the node list has no more nodes than that limit
   allows.
 
-Each message names the setting or the operator step to fix. When etcd
-cannot be reached at startup, the node runs these checks before it first
-joins instead.
+Each refusal names what to fix:
+
+| Refused because | The message names |
+| --- | --- |
+| `KNOTREL_CLUSTER_ETCD_AUTH` is not `password` | `KNOTREL_CLUSTER_ETCD_AUTH=password` and the node's current mode |
+| No signing key | `KNOTREL_CLUSTER_SIGNING_KEY_FILE` |
+| The key is not registered, `retired` or `revoked` | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the key's state and the record the operator writes, `admin/keys/<node>/<key id>` |
+| A member's `--max-txn-ops` is too low | the member's endpoint and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` |
+| The node is not provisioned | the node and `admin/members`, with the operator step (`provision`) |
+| More nodes than the limit | the node count, the limit and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` |
+
+When etcd cannot be reached at startup, the node runs these checks before it
+first joins instead.
 
 ### Node limit
 
