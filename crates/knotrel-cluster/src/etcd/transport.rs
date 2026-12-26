@@ -1245,7 +1245,10 @@ mod tests {
             _ => Reply::Json(200, "{}".into()),
         })
         .await;
-        let client = Arc::new(transport(vec![endpoint], Duration::from_millis(500)));
+        // A keep-alive has a third of the timeout: 3 s leaves it 1 s, a wide
+        // margin on a slow runner (500 ms left it 166 ms, which a run under
+        // coverage instrumentation missed).
+        let client = Arc::new(transport(vec![endpoint], Duration::from_secs(3)));
         // Every catalog connection waits for an answer, and more calls
         // wait for a connection.
         let busy: Vec<_> = (0..CATALOG_CONNECTIONS + 8)
