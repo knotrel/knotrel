@@ -24,7 +24,7 @@ The browser console is distributed separately from the server. Follow the [conso
 
 ## Next steps
 
-- Try more [examples](https://github.com/knotrel/knotrel/tree/main/examples): [road closures](https://github.com/knotrel/knotrel/tree/main/examples/road-closures) during a flood, a [durable graph](https://github.com/knotrel/knotrel/tree/main/examples/durable-restart) that survives a crash, a [cluster](https://github.com/knotrel/knotrel/tree/main/examples/cluster) of three nodes, and the [power-grid tutorial](tutorials/power-grid.md).
+- Try more [examples](examples.md): road closures during a flood, a durable graph that survives a crash, a cluster of three nodes, and a power grid.
 - Read the [architecture](architecture-site.md) and [HTTP API](http-api.md).
 - For an external source, read the [integration contract](integration-contract.md).
 - Before deploying, follow the [deployment guide](deployment.md) and place Knotrel behind an appropriate trusted boundary.
