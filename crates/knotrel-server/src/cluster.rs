@@ -759,6 +759,7 @@ impl ClusterNode {
         };
         self.watch_owners(&handle);
         self.probe_auth_every(&handle);
+        self.check_write_role_every(&handle);
         if let Some(tls) = self.internal_tls() {
             crate::internal::InternalTls::reload_every(tls, &handle);
         }
@@ -819,6 +820,63 @@ impl ClusterNode {
                 }
             }
         });
+    }
+
+    /// Starts the write-role check of layout 2 on `handle`: every
+    /// [`LeaseTiming::renew_every`], at a fixed rate, one check at a time, on
+    /// its own task, apart from the lease renewals. A check that a member
+    /// holds for the whole request timeout (5 s) then delays only the next
+    /// check, never a renewal: the renewals keep the cadence of layout 1,
+    /// which leaves room for a renewal lost on a silent member before the
+    /// lease deadline. The task ends with the node, once it left or was
+    /// excluded, or at once on layout 1.
+    ///
+    /// The bound on an exclusion does not depend on this check (gate section
+    /// 9.1, step c): it is the operator's wait after the lease revocation,
+    /// which no renewal outlasts. The check is how a node that is not
+    /// writing notices the revocation of its role sooner, within about one
+    /// interval while etcd answers (step b).
+    fn check_write_role_every(&self, handle: &tokio::runtime::Handle) {
+        if self.inner.link.layout.is_none() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let every = self.inner.link.timing.renew_every;
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(every);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(inner) = weak.upgrade() else { return };
+                let node = ClusterNode { inner };
+                if node.has_left() || node.excluded() || node.layout_version() == 1 {
+                    return;
+                }
+                node.check_write_role().await;
+            }
+        });
+    }
+
+    /// One write-role check on layout 2, while this node holds a lease: it
+    /// asks etcd whether the node still has its write role, without writing
+    /// ([`knotrel_cluster::EtcdLayout2::check_write_role`]). A refusal calls
+    /// [`Self::exclude`] from inside the check, which is safe against a
+    /// renewal or a join in flight: a renewal moves the deadline only of the
+    /// lease still held, and a join installs its lease only if the node was
+    /// not excluded meanwhile, both under the lease lock [`Self::exclude`]
+    /// takes. Does nothing on layout 1, before the selection, without a
+    /// lease, or once the node left or was excluded.
+    pub(crate) async fn check_write_role(&self) {
+        let Some(layout) = &self.inner.link.layout else {
+            return;
+        };
+        if self.has_left() || self.excluded() {
+            return;
+        }
+        if !matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. }) {
+            return;
+        }
+        let _ = layout.check().await;
     }
 
     /// Runs one authentication probe and acts on its outcome ([ADR 0035]
@@ -1001,7 +1059,7 @@ impl ClusterNode {
 
     /// The operator excluded this node from control-plane layout 2
     /// ([`layout`], gate document section 9.1): etcd refused a write for
-    /// its role, or the write-role check of the maintenance step found it
+    /// its role, or the write-role check ([`Self::check_write_role`]) found it
     /// revoked. The node stops serving every graph at once, without waiting
     /// for its lease deadline: it forgets its lease and claims, as when
     /// authentication goes off ([`Self::fence`]), and it never joins again
@@ -1066,21 +1124,10 @@ impl ClusterNode {
         &self.inner.owners
     }
 
-    /// One maintenance step: join when there is no lease, else renew, and
-    /// on layout 2 then check the write role.
-    ///
-    /// The renewal comes first, as on layout 1: the write-role probe is a
-    /// request of its own, which a member that stopped answering holds for
-    /// the whole request timeout (5 s), and a renewal sent after it would
-    /// leave the lease deadline (9 s after the last renewal sent) too
-    /// little room. The order does not weaken the exclusion of gate
-    /// section 9.1: its bound is the operator's wait after the lease
-    /// revocation (step c), which no renewal can outlast, since a renewal
-    /// sent after the revocation fails with "lease not found" and one sent
-    /// before it sets a deadline within the wait. Detection (step b) still
-    /// happens in the same step: the probe runs whenever the step began
-    /// with a lease, whether the renewal succeeded, failed, or found the
-    /// lease gone.
+    /// One maintenance step: join when there is no lease, else renew. The
+    /// same on both layouts: the write-role check of layout 2 runs on its
+    /// own task ([`Self::check_write_role`]), so a check that a member holds
+    /// never delays a renewal.
     pub(crate) async fn maintain(&self) -> Result<(), ControlPlaneError> {
         if self.has_left() {
             return Ok(());
@@ -1096,15 +1143,7 @@ impl ClusterNode {
         }
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
         let outcome = if held {
-            let renewed = self.renew().await;
-            if let Some(layout) = &self.inner.link.layout {
-                // Layout 2: is the write role still granted? An exclusion
-                // calls [`Self::exclude`] from inside the check.
-                if layout.check().await.is_some_and(|check| check.excluded) {
-                    return Ok(());
-                }
-            }
-            match renewed {
+            match self.renew().await {
                 Ok(()) => self.advertise().await,
                 Err(error) => Err(error),
             }
