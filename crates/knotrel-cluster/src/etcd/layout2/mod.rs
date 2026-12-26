@@ -502,7 +502,7 @@ impl Store {
             }
             let answer = self
                 .etcd
-                .call("/v3/kv/txn", &json!({ "success": success }))
+                .read_call("/v3/kv/txn", &json!({ "success": success }))
                 .await
                 .map_err(Failure::for_read)?;
             if snap.revision == 0 {
@@ -577,7 +577,12 @@ impl Store {
         }
     }
 
-    /// A lease's remaining time to live, `None` when it does not exist.
+    /// A lease's remaining time to live, `None` when it does not exist. It
+    /// goes into the snapshot's live leases, which the layout-2 rules read
+    /// only to check the lease of a write this node is about to send (etcd
+    /// checks it again and refuses the write if the lease is gone). Sent
+    /// once, never tried again on another member: see
+    /// [`super::EtcdControlPlane::lease_alive`].
     async fn lease_ttl_ms(&self, lease: LeaseId) -> ControlPlaneResult<Option<u64>> {
         let answer = self
             .etcd

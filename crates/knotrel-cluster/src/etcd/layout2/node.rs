@@ -254,7 +254,7 @@ impl EtcdControlPlane {
         Box::pin(async move {
             let key = codec::etcd_key(self.layout.prefix(), LAYOUT_KEY);
             let answer = self
-                .call(
+                .read_call(
                     "/v3/kv/range",
                     &json!({"key": base64_encode(key.as_bytes())}),
                 )

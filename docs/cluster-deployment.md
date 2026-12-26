@@ -200,10 +200,14 @@ treat it as critical state.
   most a third of the timeout; and a watch that stays silent for 15 seconds
   is opened again on another member (15 more seconds for each member that
   lost its peers and accepts the watch without sending anything). So while the other members answer, a
-  node keeps its lease and goes on serving. A request already sent to that
-  member ends like a timeout: for a write the outcome is unknown, and the
-  node does not send it again. Before 1.8.0, a node could stay on such a
-  member until its lease ran out.
+  node keeps its lease and goes on serving. A read already sent to that
+  member (a node reads the catalog to answer graph requests) is sent again
+  to another member after a third of the timeout, or at once when the
+  member answers that it has no leader or that its leader changed, at most
+  three times and within the 5 second timeout in all. A write already sent
+  to it ends like a timeout: the outcome is unknown, and the node does not
+  send it again. Before 1.8.0, a node could stay on such a member until its
+  lease ran out, and a read waited for the whole timeout on it.
 - **TLS with client certificates.** Start every member with
   `--client-cert-auth` and `--trusted-ca-file`, and with HTTPS client URLs
   only. Give each Knotrel node its own client certificate (extended key usage

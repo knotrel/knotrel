@@ -240,10 +240,14 @@ before a missed renewal does.
 
 ### KnotrelClusterEtcdErrors
 
-More than 5% of the node's requests to etcd fail. Break
-`knotrel_cluster_etcd_requests_total` down by `rpc` and `outcome`:
+More than 5% of the node's requests to etcd fail. Each attempt counts: a
+read that one member could not serve and another answered leaves one
+failed attempt, so this alert also fires while one member is down, cut off
+or without a leader and the node's reads move to the others, although they
+succeed. Break `knotrel_cluster_etcd_requests_total` down by `rpc` and `outcome`:
 `not_sent` points to connectivity or to every connection staying busy
-(a very slow etcd), `no_answer` to timeouts, `error` to refusals that etcd
+(a very slow etcd), `no_answer` to timeouts (on `range` and `txn` reads,
+often one member that stopped answering), `error` to refusals that etcd
 explains in the node's logs, such as "permission denied" (check the node's
 certificate and etcd's access rules) or "request timed out" (an overloaded
 etcd). A burst of `error` on `lease_keepalive` right after a loss is
@@ -256,7 +260,9 @@ as long as it lasts. Break `knotrel_cluster_etcd_request_duration_seconds`
 down by `rpc`: slow `txn` requests point to etcd's disk or to contention on
 the catalog, slow `lease_keepalive` requests to etcd's leader or to the
 network. Creations, moves and claims slow down with them, and a request
-that reaches the 5 second timeout fails.
+that reaches the 5 second timeout fails. A read attempt that gets no answer
+from one member ends after a third of the timeout and is counted with that
+time before the read moves to another member.
 
 ### KnotrelClusterClaimErrors
 

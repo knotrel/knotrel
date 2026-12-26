@@ -163,7 +163,21 @@ impl Authenticator {
         path: &str,
         body: Vec<u8>,
     ) -> Result<Json, Failure> {
-        self.send(transport, lane, path, body, false).await
+        self.send(transport, lane, path, body, Route::Once).await
+    }
+
+    /// [`Self::post`] for a read, which the transport may send again on
+    /// another member ([`Transport::post_read`]). The caller decides that
+    /// `body` changes nothing in etcd. A stale token still causes at most
+    /// one new authentication and one more read.
+    pub(super) async fn post_read(
+        &self,
+        transport: &Transport,
+        lane: Lane,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<Json, Failure> {
+        self.send(transport, lane, path, body, Route::Read).await
     }
 
     async fn send(
@@ -172,24 +186,28 @@ impl Authenticator {
         lane: Lane,
         path: &str,
         body: Vec<u8>,
-        probe: bool,
+        how: Route,
     ) -> Result<Json, Failure> {
+        let probe = how == Route::Probe;
+        let post = |body: Vec<u8>, token: Option<Arc<str>>| async move {
+            if how == Route::Read {
+                transport
+                    .post_read(lane, path, body, token.as_deref())
+                    .await
+            } else {
+                transport.post(lane, path, body, token.as_deref()).await
+            }
+        };
         let token = self
             .token(transport, probe, EtcdAuthReason::Initial)
             .await?;
-        match transport
-            .post(lane, path, body.clone(), token.as_deref())
-            .await
-        {
+        match post(body.clone(), token.clone()).await {
             Err(failure) if self.retries(&failure, token.as_deref()) => {
                 self.invalidate(token.as_deref()).await;
                 let token = self
                     .token(transport, probe, EtcdAuthReason::StaleToken)
                     .await?;
-                transport
-                    .post(lane, path, body, token.as_deref())
-                    .await
-                    .map_err(explain)
+                post(body, token).await.map_err(explain)
             }
             other => other.map_err(explain),
         }
@@ -455,7 +473,7 @@ impl Authenticator {
         // An authentication etcd refuses, for the first token or after the
         // current one was refused, reports the refusal.
         let answer = match self
-            .send(transport, Lane::Lease, "/v3/kv/range", read, true)
+            .send(transport, Lane::Lease, "/v3/kv/range", read, Route::Probe)
             .await
         {
             Err(failure) if bad_password(&failure) => return Ok(AuthProbe::Refused),
@@ -466,6 +484,18 @@ impl Authenticator {
         self.refresh_if_due(transport).await;
         Ok(outcome)
     }
+}
+
+/// How [`Authenticator::send`] sends a request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Once, as [`Transport::post`] does: writes and every other request.
+    Once,
+    /// As a read the transport may send again ([`Transport::post_read`]).
+    Read,
+    /// Once, as a probe of the authentication state, which works without a
+    /// token while authentication is off.
+    Probe,
 }
 
 /// The password in the password file, without a trailing line break.
