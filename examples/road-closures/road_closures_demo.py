@@ -11,9 +11,9 @@ import argparse
 from pathlib import Path
 import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quickstart"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from network_demo import temporary_server  # noqa: E402
+from demo_server import CHANGED, temporary_server  # noqa: E402
 
 PLACES = {
     "1": "Hospital", "2": "West Junction", "3": "East Junction",
@@ -70,7 +70,7 @@ def run(binary):
 
         def change(operations):
             results = batch(operations)
-            if any(result != {"result": "changed", "changed": True} for result in results):
+            if any(result != CHANGED for result in results):
                 raise RuntimeError(f"Unexpected results: {results}")
 
         def routes(pairs):
