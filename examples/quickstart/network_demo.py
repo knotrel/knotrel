@@ -6,6 +6,7 @@ Only the child server is modified; no existing server or graph is contacted.
 """
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,13 @@ import time
 import urllib.request
 
 
-def run(binary):
-    """Start an isolated server, verify each operation, and always stop it."""
+@contextmanager
+def temporary_server(binary):
+    """Start an isolated standalone server, yield a POST function, always stop it.
+
+    The yielded ``post(path, payload)`` returns the decoded 200 answer.
+    ``examples/road-closures`` uses it too.
+    """
     env = {k: v for k, v in os.environ.items() if not k.startswith("KNOTREL_")}
     env.update(KNOTREL_ADDR="127.0.0.1:0", KNOTREL_MODE="standalone",
                KNOTREL_ENGINE="compact-bfs", KNOTREL_TOPOLOGY_LIFECYCLE="true",
@@ -47,34 +53,17 @@ def run(binary):
                 raise RuntimeError("Server did not announce its address within 15 seconds")
             client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-            def operation(payload, expected):
+            def post(path, payload):
                 request = urllib.request.Request(
-                    f"http://{address}/v1/operations",
+                    f"http://{address}{path}",
                     data=json.dumps(payload).encode(),
                     headers={"Content-Type": "application/json"})
                 with client.open(request, timeout=5) as response:
-                    actual = json.load(response)
-                    if response.status != 200 or actual != expected:
-                        raise RuntimeError(f"Unexpected response for {payload}: {actual}")
+                    if response.status != 200:
+                        raise RuntimeError(f"Unexpected status {response.status} for {payload}")
+                    return json.load(response)
 
-            changed = {"result": "changed", "changed": True}
-            for source, target in [(1, 2), (2, 4), (1, 3), (3, 4)]:
-                operation({"op": "link", "source": str(source), "target": str(target)}, changed)
-
-            def check(label, expected):
-                operation({"op": "connected", "source": "1", "target": "4"},
-                          {"result": "connected", "connected": expected})
-                print(f"{label}: connected={str(expected).lower()}")
-
-            check("Two available paths", True)
-            for node, active, label, connected in [
-                ("2", False, "A offline; B still available", True),
-                ("3", False, "A and B offline", False),
-                ("2", True, "A restored", True),
-            ]:
-                operation({"op": "set_node_active", "node": node, "active": active}, changed)
-                check(label, connected)
-            print("PASS: all expected responses verified; temporary server will stop.")
+            yield post
         except BaseException:
             print((Path(directory) / "server.log").read_text(
                 encoding="utf-8", errors="replace"))
@@ -87,6 +76,34 @@ def run(binary):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def run(binary):
+    """Run the scenario on a temporary server and verify each operation."""
+    with temporary_server(binary) as post:
+        def operation(payload, expected):
+            actual = post("/v1/operations", payload)
+            if actual != expected:
+                raise RuntimeError(f"Unexpected response for {payload}: {actual}")
+
+        changed = {"result": "changed", "changed": True}
+        for source, target in [(1, 2), (2, 4), (1, 3), (3, 4)]:
+            operation({"op": "link", "source": str(source), "target": str(target)}, changed)
+
+        def check(label, expected):
+            operation({"op": "connected", "source": "1", "target": "4"},
+                      {"result": "connected", "connected": expected})
+            print(f"{label}: connected={str(expected).lower()}")
+
+        check("Two available paths", True)
+        for node, active, label, connected in [
+            ("2", False, "A offline; B still available", True),
+            ("3", False, "A and B offline", False),
+            ("2", True, "A restored", True),
+        ]:
+            operation({"op": "set_node_active", "node": node, "active": active}, changed)
+            check(label, connected)
+        print("PASS: all expected responses verified; temporary server will stop.")
 
 
 if __name__ == "__main__":

@@ -97,6 +97,8 @@ CI runs this exact script against the built server.
 This demonstrates **topological connectivity**, not electrical power flow,
 voltage, protection behavior or whether a customer actually has power. The
 [power-grid tutorial](docs/tutorials/power-grid.md) provides a larger example.
+In [road closures](examples/road-closures/README.md), a flood closes roads and
+the script finds which villages can no longer reach the hospital.
 
 ## When Knotrel helps
 
@@ -499,6 +501,7 @@ metrics. See [the console documentation](docs/console.md).
 - [HTTP API](docs/http-api.md) and [OpenAPI specification](docs/openapi.yaml): operations, batch semantics, limits and errors.
 - [Using Knotrel from Rust](docs/rust-client.md) (`knotrel-client`, experimental, new in 1.5): the Rust client, its configuration, retries and errors, and when to use `knotrel-core` instead.
 - [Power-grid tutorial](docs/tutorials/power-grid.md): runnable topology demonstration of connectivity loss and restoration over the HTTP API.
+- [Road closures example](examples/road-closures/README.md): which villages can still reach the hospital while roads close and reopen; one command, with its own temporary server.
 - [Node and edge lifecycle contract](docs/topology-lifecycle.md): opt-in activation, enabling and removal semantics, costs and limits.
 - [Integration contract](docs/integration-contract.md): source-managed mode, feeder sessions, imports, events and readiness.
 - [Deployment runbook](docs/deployment.md): example container, reference feeder, restart and rebuild.
