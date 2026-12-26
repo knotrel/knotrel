@@ -343,8 +343,10 @@ impl EtcdLayout2 {
     ///
     /// A refusal marks the client excluded ([`Self::is_excluded`]), as a
     /// refused write does. This is how a node that is not writing learns of
-    /// its exclusion at its next maintenance step, as the model's node does
-    /// at its next step (gate section 9.1, step b).
+    /// its exclusion at its next check, as the model's node does at its
+    /// next step (gate section 9.1, step b). The server runs the check on a
+    /// task of its own, apart from the lease renewals, so a check that a
+    /// member holds never delays a renewal.
     ///
     /// # Errors
     ///

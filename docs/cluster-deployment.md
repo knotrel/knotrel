@@ -810,8 +810,9 @@ To exclude a node whose credentials may be compromised, run
 revokes the node's etcd write role, then its lease, then waits 10.1 seconds (the
 lease TTL of 10 seconds plus 1 % for clock drift) before reassigning its
 graphs. The node stops serving every graph as soon as it notices: a write
-refused for its role, its write-role check at each lease renewal (every few
-seconds), or its lease gone. It then reports `excluded` on
+refused for its role, its write-role check (every few seconds, apart from
+the lease renewals, so a check that etcd holds never delays a renewal), or
+its lease gone. It then reports `excluded` on
 `GET /ready/cluster`, answers 503 on `/ready`, sets `knotrel_cluster_excluded`
 to 1, writes the audit event `excluded`, and never joins again until it is
 restarted after being admitted again. A node cut off from etcd that never

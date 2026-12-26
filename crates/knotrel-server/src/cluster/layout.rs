@@ -239,6 +239,50 @@ pub(crate) struct LayoutPlane {
     selected: tokio::sync::OnceCell<Selected>,
     state: Arc<LayoutState>,
     on_exclusion: Mutex<Option<ExclusionHandler>>,
+    /// Faults the tests inject into the write-role checks and renewals.
+    #[cfg(test)]
+    pub(crate) faults: TestFaults,
+}
+
+/// Faults the tests inject into a [`LayoutPlane`], on top of a real etcd:
+/// write-role checks that a member holds, and renewals that get no answer.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestFaults {
+    /// While set, every write-role check waits this long and then proves
+    /// nothing, as one a member holds for the whole request timeout.
+    pub(crate) probe_hangs: Mutex<Option<std::time::Duration>>,
+    /// How many write-role checks started on layout 2.
+    pub(crate) probes: AtomicUsize,
+    /// The next this many renewals send nothing and fail after the
+    /// keep-alive limit (a third of the request timeout), as one a silent
+    /// member leaves unanswered.
+    pub(crate) unanswered_renewals: AtomicUsize,
+    /// When each renewal started, the unanswered ones included.
+    pub(crate) renewals: Mutex<Vec<std::time::Instant>>,
+}
+
+#[cfg(test)]
+impl TestFaults {
+    /// Records a renewal; the failure it gets instead of being sent, if
+    /// one is armed, after `limit`.
+    async fn renewal(&self, limit: std::time::Duration) -> Option<ControlPlaneError> {
+        self.renewals.lock().push(std::time::Instant::now());
+        let armed = self
+            .unanswered_renewals
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if !armed {
+            return None;
+        }
+        tokio::time::sleep(limit).await;
+        Some(ControlPlaneError::Unavailable(format!(
+            "no answer from etcd within {} ms (injected)",
+            limit.as_millis()
+        )))
+    }
 }
 
 impl std::fmt::Debug for LayoutPlane {
@@ -284,6 +328,8 @@ impl LayoutPlane {
             selected: tokio::sync::OnceCell::new(),
             state: Arc::default(),
             on_exclusion: Mutex::new(None),
+            #[cfg(test)]
+            faults: TestFaults::default(),
         })
     }
 
@@ -380,13 +426,23 @@ impl LayoutPlane {
         Ok(plane)
     }
 
-    /// The maintenance step's check on layout 2: whether etcd still grants
-    /// this node its write role, and the node count. `None` on layout 1,
-    /// before the selection, or when etcd did not answer.
+    /// The write-role check on layout 2 ([`super::ClusterNode::check_write_role`]):
+    /// whether etcd still grants this node its write role, and the node
+    /// count. `None` on layout 1, before the selection, or when etcd did not
+    /// answer.
     pub(crate) async fn check(&self) -> Option<knotrel_cluster::WriteRoleCheck> {
         let Some(Selected::Two(plane)) = self.selected.get() else {
             return None;
         };
+        #[cfg(test)]
+        {
+            self.faults.probes.fetch_add(1, Ordering::AcqRel);
+            let hang = *self.faults.probe_hangs.lock();
+            if let Some(hang) = hang {
+                tokio::time::sleep(hang).await;
+                return None;
+            }
+        }
         let check = plane.check_write_role().await.ok()?;
         if let Some(members) = check.members {
             self.state.members_read(&self.node, members);
@@ -441,9 +497,25 @@ impl ControlPlane for LayoutPlane {
         self.layout1.probe_auth()
     }
 
+    fn keep_alive(&self, lease: LeaseId) -> BoxFuture<'_, ControlPlaneResult<LeaseTtl>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Some(lost) = self.faults.renewal(self.config.request_timeout / 3).await {
+                return Err(lost);
+            }
+            match self.selected().await? {
+                Selected::One => self.layout1.keep_alive(lease).await,
+                Selected::Two(plane) => {
+                    let result = plane.keep_alive(lease).await;
+                    self.observe(plane);
+                    result
+                }
+            }
+        })
+    }
+
     delegate! {
         fn grant_lease(&self, ttl: LeaseTtl) -> LeaseGrant;
-        fn keep_alive(&self, lease: LeaseId) -> LeaseTtl;
         fn revoke_lease(&self, lease: LeaseId) -> ();
         fn register_node(&self, registration: NodeRegistration) -> Versioned<NodeRegistration>;
         fn node(&self, node: ClusterNodeId) -> Option<Versioned<NodeRegistration>>;
