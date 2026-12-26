@@ -249,11 +249,12 @@ impl EtcdControlPlane {
     /// A read, on the catalog connections, which the transport tries again
     /// on another member when one cannot serve it
     /// ([`Transport::post_read`]). The caller says that the request is a
-    /// read; it is never guessed from the path. As a guard, only a range,
-    /// a lease's time to live and a transaction made only of ranges (no
-    /// comparison, no `failure` branch) are accepted: anything else is
-    /// refused without being sent, so a write cannot be sent twice by
-    /// mistake.
+    /// read; it is never guessed from the path. As a guard, only a range
+    /// and a transaction made only of ranges (no comparison, no `failure`
+    /// branch) are accepted: anything else is refused without being sent,
+    /// so a write cannot be sent twice by mistake. A lease's time to live
+    /// changes nothing either, but is not a linearizable read and does not
+    /// take this route ([`Self::lease_alive`]).
     async fn read_call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
         if !is_read(path, body) {
             return Err(Failure::NotSent(format!(
@@ -300,9 +301,23 @@ impl EtcdControlPlane {
         Snapshot::from_answer(&self.layout, keys, &answer, alive.clone())
     }
 
+    /// Whether `lease` exists, for the rules that check this node's own
+    /// lease before it registers or claims a graph
+    /// ([`crate::rules::View::lease_alive`]): "not alive" refuses the registration or
+    /// claim with [`Conflict::LeaseNotFound`]; "alive" lets the write go,
+    /// and etcd refuses it if the lease is gone after all.
+    ///
+    /// Sent once ([`Self::call`]), never tried again on another member:
+    /// etcd answers a lease's time to live from the lease table of the
+    /// member that believes it leads, not through a linearizable read. A
+    /// leader cut off from its peers keeps believing so until it steps
+    /// down (about one election timeout), and in that time it answers "not
+    /// found" for a lease granted through the new leader. A read that moved
+    /// there after another member failed could then refuse a registration
+    /// that would only have failed.
     async fn lease_alive(&self, lease: LeaseId) -> ControlPlaneResult<bool> {
         let answer = self
-            .read_call(
+            .call(
                 "/v3/lease/timetolive",
                 &json!({"ID": lease.get().to_string()}),
             )
@@ -522,13 +537,13 @@ fn uint(value: Option<&Json>) -> ControlPlaneResult<u64> {
     })
 }
 
-/// Whether a request to `path` with `body` changes nothing in etcd: a range,
-/// a lease's time to live, or a transaction with no comparison, no
-/// `failure` branch and only ranges in its `success` branch. The guard of
-/// [`EtcdControlPlane::read_call`].
+/// Whether a request to `path` with `body` is a linearizable read, which
+/// changes nothing in etcd and answers the same on every member: a range, or
+/// a transaction with no comparison, no `failure` branch and only ranges in
+/// its `success` branch. The guard of [`EtcdControlPlane::read_call`].
 fn is_read(path: &str, body: &Json) -> bool {
     match path {
-        "/v3/kv/range" | "/v3/lease/timetolive" => true,
+        "/v3/kv/range" => true,
         "/v3/kv/txn" => {
             let empty = |field: &str| {
                 body.get(field)

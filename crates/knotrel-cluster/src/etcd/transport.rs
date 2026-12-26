@@ -614,10 +614,12 @@ impl Transport {
     /// Posts a read to `path` on a connection of `lane`, like [`Self::post`],
     /// but tries it again on another member when an attempt cannot be
     /// served there. Only the caller knows that a request is a read: it
-    /// must change nothing in etcd, so that sending it again is harmless
-    /// (a range, a transaction made only of ranges, a lease's time to
-    /// live). Writes, lease grants, keep-alives and authentication never
-    /// take this route.
+    /// must change nothing in etcd, so that sending it again is harmless,
+    /// and be linearizable, so that any member answers it the same (a
+    /// range, a transaction made only of ranges). Writes, lease calls (a
+    /// lease's time to live included: the member that believes it leads
+    /// answers it from its own lease table), keep-alives and
+    /// authentication never take this route.
     ///
     /// # Attempts
     ///
@@ -656,10 +658,10 @@ impl Transport {
     ///
     /// # Consistency
     ///
-    /// Every read is linearizable (etcd's default; the client never asks
-    /// for a serializable read): whichever member answers, it answers only
-    /// once it has applied every write committed before the read reached
-    /// it. A read at a fixed revision that moves to another member is
+    /// Every read on this route is a key read, linearizable (etcd's
+    /// default; the client never asks for a serializable read): whichever
+    /// member answers, it answers only once it has confirmed with a quorum
+    /// what is committed and has applied it (etcd's ReadIndex). A read at a fixed revision that moves to another member is
     /// therefore answered from that same revision, or refused as compacted,
     /// as it would be on the first member; a read at the current revision
     /// never sees less than an earlier read of the same node saw.
@@ -695,7 +697,13 @@ impl Transport {
             } else {
                 (self.timeout / 3).min(left)
             };
-            let begun = tokio::time::Instant::now();
+            // The first attempt is timed from the call, the wait for a
+            // connection permit included, as [`Self::post`] is.
+            let begun = if attempt == 1 {
+                started
+            } else {
+                tokio::time::Instant::now()
+            };
             let trying = AtomicUsize::new(NONE);
             let call = self.post_inner(pool, limit, &trying, &tried, path, body.clone(), token);
             let result = match tokio::time::timeout(limit, call).await {

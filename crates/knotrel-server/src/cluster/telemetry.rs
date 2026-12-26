@@ -276,12 +276,12 @@ impl ClusterTelemetry {
     pub(crate) fn register(&self, registry: &mut Registry, node: WeakClusterNode) {
         registry.register(
             "knotrel_cluster_etcd_requests",
-            "Requests this node sent to etcd's gateway, by call (rpc) and outcome: success (etcd answered), error (etcd answered with an error), not_sent (no connection), no_answer (no complete answer within the request timeout)",
+            "Requests this node sent to etcd's gateway, by call (rpc) and outcome: success (etcd answered), error (etcd answered with an error), not_sent (no connection), no_answer (no complete answer in time); each attempt of a read sent again to another member counts",
             self.etcd_requests.clone(),
         );
         registry.register(
             "knotrel_cluster_etcd_request_duration_seconds",
-            "Time from sending a request to etcd (waiting for a connection included) to its complete answer or failure, by call (rpc); for watch, to the answer's head",
+            "Time from sending a request to etcd (waiting for a connection included) to its complete answer or failure, by call (rpc), for each attempt of a read sent again; for watch, to the answer's head",
             self.etcd_durations.clone(),
         );
         registry.register(

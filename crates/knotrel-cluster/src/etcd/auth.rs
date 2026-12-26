@@ -486,7 +486,6 @@ impl Authenticator {
     }
 }
 
-/// The password in the password file, without a trailing line break.
 /// How [`Authenticator::send`] sends a request.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Route {
@@ -499,6 +498,7 @@ enum Route {
     Probe,
 }
 
+/// The password in the password file, without a trailing line break.
 fn read_password(auth: &EtcdAuth) -> Result<String, ControlPlaneError> {
     let Some(path) = auth.password_file() else {
         return Err(ControlPlaneError::Invalid(

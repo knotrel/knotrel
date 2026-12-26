@@ -1191,7 +1191,6 @@ mod reads_move_to_another_member {
         let range = json!({"request_range": {"key": "a"}});
         let put = json!({"request_put": {"key": "a", "value": "b"}});
         assert!(is_read("/v3/kv/range", &json!({"key": "a"})));
-        assert!(is_read("/v3/lease/timetolive", &json!({"ID": "1"})));
         assert!(is_read(
             "/v3/kv/txn",
             &json!({"success": [range.clone(), range.clone()]})
@@ -1215,7 +1214,10 @@ mod reads_move_to_another_member {
             &json!({"success": [range.clone()], "failure": [put]})
         ));
         assert!(!is_read("/v3/kv/txn", &json!({"success": "x"})));
+        // A lease's time to live is answered from the lease table of the
+        // member that believes it leads: not a linearizable read.
         for path in [
+            "/v3/lease/timetolive",
             "/v3/kv/put",
             "/v3/kv/deleterange",
             "/v3/lease/grant",
@@ -1223,6 +1225,18 @@ mod reads_move_to_another_member {
             "/v3/auth/authenticate",
         ] {
             assert!(!is_read(path, &json!({})), "{path}");
+        }
+    }
+
+    /// A lease's time to live is not a linearizable read: it is sent once,
+    /// and a member that cannot answer it fails it, as before.
+    #[tokio::test]
+    async fn a_lease_time_to_live_is_sent_once() {
+        for bad in [Bad::Silent, Bad::NoLeader, Bad::LeaderChanged] {
+            let (cp, seen) = cluster(bad).await;
+            assert!(cp.lease_alive(LeaseId::new(7)).await.is_err());
+            assert_eq!(count(&seen, 0, false), 1);
+            assert_eq!(count(&seen, 1, false) + count(&seen, 2, false), 0);
         }
     }
 
