@@ -1066,7 +1066,21 @@ impl ClusterNode {
         &self.inner.owners
     }
 
-    /// One maintenance step: join when there is no lease, else renew.
+    /// One maintenance step: join when there is no lease, else renew, and
+    /// on layout 2 then check the write role.
+    ///
+    /// The renewal comes first, as on layout 1: the write-role probe is a
+    /// request of its own, which a member that stopped answering holds for
+    /// the whole request timeout (5 s), and a renewal sent after it would
+    /// leave the lease deadline (9 s after the last renewal sent) too
+    /// little room. The order does not weaken the exclusion of gate
+    /// section 9.1: its bound is the operator's wait after the lease
+    /// revocation (step c), which no renewal can outlast, since a renewal
+    /// sent after the revocation fails with "lease not found" and one sent
+    /// before it sets a deadline within the wait. Detection (step b) still
+    /// happens in the same step: the probe runs whenever the step began
+    /// with a lease, whether the renewal succeeded, failed, or found the
+    /// lease gone.
     pub(crate) async fn maintain(&self) -> Result<(), ControlPlaneError> {
         if self.has_left() {
             return Ok(());
@@ -1081,15 +1095,16 @@ impl ClusterNode {
             ));
         }
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
-        if held && let Some(layout) = &self.inner.link.layout {
-            // Layout 2: is the write role still granted? An exclusion
-            // calls [`Self::exclude`] from inside the check.
-            if layout.check().await.is_some_and(|check| check.excluded) {
-                return Ok(());
-            }
-        }
         let outcome = if held {
-            match self.renew().await {
+            let renewed = self.renew().await;
+            if let Some(layout) = &self.inner.link.layout {
+                // Layout 2: is the write role still granted? An exclusion
+                // calls [`Self::exclude`] from inside the check.
+                if layout.check().await.is_some_and(|check| check.excluded) {
+                    return Ok(());
+                }
+            }
+            match renewed {
                 Ok(()) => self.advertise().await,
                 Err(error) => Err(error),
             }

@@ -11,7 +11,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use axum::http::StatusCode;
 use knotrel_cluster::{
@@ -188,6 +191,24 @@ impl Env {
                         settings
                     }
                 })
+            }),
+            ..Build::default()
+        };
+        node_built(&MemoryControlPlane::new(), name, build).await
+    }
+
+    /// A node `name` on layout 2 with no background task and no lease
+    /// renewal: it joined once, and the test runs its maintenance steps
+    /// ([`crate::cluster::ClusterNode::maintain`]) itself.
+    async fn manual_node(&self, name: &str, password: PathBuf, key: PathBuf) -> Node {
+        let build = Build {
+            background: false,
+            keep_lease: false,
+            listening: true,
+            server: Some(Box::new(|config| config.with_metrics_enabled(true))),
+            settings: Some({
+                let configure = self.settings(EtcdAuthMode::Password, password, Some(key), 128);
+                Box::new(move |settings| configure(settings).without_background_for_test())
             }),
             ..Build::default()
         };
@@ -2185,4 +2206,167 @@ async fn a_restarted_owner_removes_its_standalone_graphs() {
     assert_eq!(read(&other).await, others);
     drop(n1);
     runtime.shutdown_background();
+}
+
+// ----- A member that stops answering, and the lease renewal ---------------------
+
+/// A TCP proxy in front of one etcd member that can fall silent: from then on
+/// it forwards nothing in either direction, on the connections already open as
+/// on new ones, which it still accepts. A member cut off behind a proxy, or one
+/// that lost its peers and holds every request, looks like this to a node.
+struct SilentProxy {
+    url: String,
+    silent: Arc<AtomicBool>,
+}
+
+impl SilentProxy {
+    /// Starts a proxy to the member at `target` (`https://host:port`).
+    async fn start(target: &str) -> Self {
+        let address = target
+            .strip_prefix("https://")
+            .expect("an https endpoint")
+            .trim_end_matches('/')
+            .to_owned();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&silent);
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let Ok(member) = tokio::net::TcpStream::connect(&address).await else {
+                    continue;
+                };
+                let (from_client, to_client) = client.into_split();
+                let (from_member, to_member) = member.into_split();
+                tokio::spawn(forward(from_client, to_member, Arc::clone(&flag)));
+                tokio::spawn(forward(from_member, to_client, Arc::clone(&flag)));
+            }
+        });
+        Self {
+            url: format!("https://127.0.0.1:{port}"),
+            silent,
+        }
+    }
+
+    /// From now on, forwards nothing.
+    fn fall_silent(&self) {
+        self.silent.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Copies `from` to `to`, dropping what arrives while `silent` is set.
+async fn forward(
+    mut from: tokio::net::tcp::OwnedReadHalf,
+    mut to: tokio::net::tcp::OwnedWriteHalf,
+    silent: Arc<AtomicBool>,
+) {
+    let mut buffer = vec![0; 16 * 1024];
+    loop {
+        match from.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => {
+                if !silent.load(Ordering::SeqCst) && to.write_all(&buffer[..read]).await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A member that stops answering does not hold the lease renewal up behind
+/// the write-role probe (#409). The node's first endpoint is a proxy to e1,
+/// which falls silent once both of the node's connection pools hold a
+/// connection through it. On knotrel 1.8.0 before the fix, the maintenance
+/// step sent the probe first, which waited the whole 5 s request timeout on
+/// the silent member, and only then the renewal: the first renewal that
+/// succeeded came about 5 s after the member fell silent, 8 s after the last
+/// one in a step every 3 s, against a lease deadline 9 s after it. Renewing
+/// first, as layout 1 does, the renewal fails after a third of the timeout,
+/// and the next step, a second later as in the maintenance loop, renews
+/// through another member.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_silent_member_does_not_hold_up_the_lease_renewal() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (password, key) = env.provision(&operator, "n1", false).await;
+    let proxy = SilentProxy::start(&env.endpoints[0]).await;
+    let mut through = env.clone();
+    through.endpoints[0] = proxy.url.clone();
+    let n1 = through.manual_node("n1", password, key).await;
+    let cluster = n1.cluster();
+    // A step with every member answering: the renewal and the probe each
+    // leave a pooled connection through the proxy, the preferred endpoint.
+    cluster
+        .maintain()
+        .await
+        .expect("a step with every member answering");
+    assert!(cluster.has_valid_lease());
+
+    proxy.fall_silent();
+    let fell_silent = Instant::now();
+    let mut steps = 0;
+    loop {
+        steps += 1;
+        let step = cluster.maintain().await;
+        if step.is_ok() {
+            break;
+        }
+        assert!(
+            fell_silent.elapsed() < Duration::from_secs(8),
+            "no renewal succeeded in {:?}: {step:?}",
+            fell_silent.elapsed()
+        );
+        // The maintenance loop tries again a second after a failed step.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let renewed = fell_silent.elapsed();
+    eprintln!("renewed {renewed:?} after the member fell silent, in step {steps}");
+    assert!(
+        renewed < Duration::from_secs(4),
+        "the first renewal that succeeded came {renewed:?} after the member fell silent"
+    );
+    assert!(cluster.has_valid_lease());
+    assert!(!cluster.excluded());
+}
+
+/// An exclusion is still noticed at the node's next maintenance step, now
+/// that the step renews before it probes the write role (gate section 9.1,
+/// step b, and the deployment guide: "its write-role check at each lease
+/// renewal"). The renewal finds the lease revoked; the probe, which runs
+/// whenever the step began with a lease, is refused for the revoked role.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_an_exclusion_is_noticed_at_the_next_maintenance_step() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (password, key) = env.provision(&operator, "n1", false).await;
+    let n1 = env.manual_node("n1", password, key).await;
+    let cluster = n1.cluster();
+    cluster
+        .maintain()
+        .await
+        .expect("a step before the exclusion");
+    assert!(cluster.has_valid_lease());
+    assert!(!cluster.excluded());
+
+    let complete_at = operator
+        .exclude(&ClusterNodeId::new("n1").unwrap())
+        .await
+        .expect("excludes");
+    let _ = cluster.maintain().await;
+    assert!(
+        cluster.excluded(),
+        "the exclusion was not noticed in one step"
+    );
+    assert!(!cluster.has_valid_lease());
+    assert!(
+        Instant::now() < complete_at,
+        "noticed after the operator's wait ended"
+    );
+    assert!(reasons(&n1).await.contains(&"excluded".to_owned()));
 }
