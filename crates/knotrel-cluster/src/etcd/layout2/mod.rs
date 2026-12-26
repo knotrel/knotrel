@@ -502,7 +502,7 @@ impl Store {
             }
             let answer = self
                 .etcd
-                .call("/v3/kv/txn", &json!({ "success": success }))
+                .read_call("/v3/kv/txn", &json!({ "success": success }))
                 .await
                 .map_err(Failure::for_read)?;
             if snap.revision == 0 {
@@ -581,7 +581,7 @@ impl Store {
     async fn lease_ttl_ms(&self, lease: LeaseId) -> ControlPlaneResult<Option<u64>> {
         let answer = self
             .etcd
-            .call(
+            .read_call(
                 "/v3/lease/timetolive",
                 &json!({"ID": lease.get().to_string()}),
             )

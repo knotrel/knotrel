@@ -246,6 +246,26 @@ impl EtcdControlPlane {
             .await
     }
 
+    /// A read, on the catalog connections, which the transport tries again
+    /// on another member when one cannot serve it
+    /// ([`Transport::post_read`]). The caller says that the request is a
+    /// read; it is never guessed from the path. As a guard, only a range,
+    /// a lease's time to live and a transaction made only of ranges (no
+    /// comparison, no `failure` branch) are accepted: anything else is
+    /// refused without being sent, so a write cannot be sent twice by
+    /// mistake.
+    async fn read_call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
+        if !is_read(path, body) {
+            return Err(Failure::NotSent(format!(
+                "a request to {path} that may write was offered as a read"
+            )));
+        }
+        let body = serde_json::to_vec(body).expect("a JSON value always encodes");
+        self.auth
+            .post_read(&self.transport, Lane::Catalog, path, body)
+            .await
+    }
+
     /// A lease call, on the connections reserved for them
     /// ([`Lane::Lease`]): catalog traffic cannot hold up a keep-alive.
     async fn lease_call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
@@ -257,7 +277,7 @@ impl EtcdControlPlane {
 
     async fn range(&self, body: Json) -> ControlPlaneResult<(u64, Vec<Kv>)> {
         let answer = self
-            .call("/v3/kv/range", &body)
+            .read_call("/v3/kv/range", &body)
             .await
             .map_err(Failure::for_read)?;
         Ok((header_revision(&answer)?, kvs(&answer)?))
@@ -274,7 +294,7 @@ impl EtcdControlPlane {
             .map(|key| json!({"request_range": {"key": b64_key(&self.layout, key)}}))
             .collect();
         let answer = self
-            .call("/v3/kv/txn", &json!({ "success": success }))
+            .read_call("/v3/kv/txn", &json!({ "success": success }))
             .await
             .map_err(Failure::for_read)?;
         Snapshot::from_answer(&self.layout, keys, &answer, alive.clone())
@@ -282,7 +302,7 @@ impl EtcdControlPlane {
 
     async fn lease_alive(&self, lease: LeaseId) -> ControlPlaneResult<bool> {
         let answer = self
-            .call(
+            .read_call(
                 "/v3/lease/timetolive",
                 &json!({"ID": lease.get().to_string()}),
             )
@@ -500,6 +520,32 @@ fn uint(value: Option<&Json>) -> ControlPlaneResult<u64> {
             .and_then(|value| u64::try_from(value).ok())
             .ok_or_else(|| gateway_error("invalid integer"))
     })
+}
+
+/// Whether a request to `path` with `body` changes nothing in etcd: a range,
+/// a lease's time to live, or a transaction with no comparison, no
+/// `failure` branch and only ranges in its `success` branch. The guard of
+/// [`EtcdControlPlane::read_call`].
+fn is_read(path: &str, body: &Json) -> bool {
+    match path {
+        "/v3/kv/range" | "/v3/lease/timetolive" => true,
+        "/v3/kv/txn" => {
+            let empty = |field: &str| {
+                body.get(field)
+                    .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+            };
+            let ranges_only = body.get("success").is_none_or(|success| {
+                success.as_array().is_some_and(|ops| {
+                    ops.iter().all(|op| {
+                        op.as_object()
+                            .is_some_and(|op| op.len() == 1 && op.contains_key("request_range"))
+                    })
+                })
+            });
+            empty("compare") && empty("failure") && ranges_only
+        }
+        _ => false,
+    }
 }
 
 fn header_revision(answer: &Json) -> ControlPlaneResult<u64> {
@@ -809,7 +855,7 @@ impl ControlPlane for EtcdControlPlane {
             let key = base64_encode(self.layout.prefix().as_bytes());
             let request = json!({"key": key, "limit": "1", "keys_only": true});
             let answer = self
-                .call("/v3/kv/range", &request)
+                .read_call("/v3/kv/range", &request)
                 .await
                 .map_err(Failure::for_read)?;
             header_cluster_id(&answer)

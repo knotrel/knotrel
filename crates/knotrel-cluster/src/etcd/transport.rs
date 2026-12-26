@@ -413,27 +413,43 @@ impl Transport {
     /// With the default 5 s timeout, a keep-alive (5/3 s) gives each
     /// endpoint 833 ms with 2 endpoints, 556 ms with 3, and 500 ms from 4
     /// to 16; any other call gives 2.5 s, 1.67 s, then 500 ms from 10.
-    async fn connect(&self, limit: Duration, trying: &AtomicUsize) -> Result<Connection, Failure> {
-        self.connect_from(self.preferred.load(Ordering::Relaxed), limit, trying)
+    async fn connect(
+        &self,
+        limit: Duration,
+        trying: &AtomicUsize,
+        skip: &[usize],
+    ) -> Result<Connection, Failure> {
+        self.connect_from(self.preferred.load(Ordering::Relaxed), limit, trying, skip)
             .await
     }
 
-    /// [`Self::connect`], starting with endpoint `first`.
+    /// [`Self::connect`], starting with endpoint `first`. The endpoints in
+    /// `skip` (those a read already tried, [`Self::post_read`]) are left
+    /// out, unless that leaves none.
     async fn connect_from(
         &self,
         first: usize,
         limit: Duration,
         trying: &AtomicUsize,
+        skip: &[usize],
     ) -> Result<Connection, Failure> {
-        let each = (limit / u32::try_from(self.endpoints.len()).unwrap_or(u32::MAX))
-            .max(CONNECT_FLOOR.min(limit));
+        let mut order: Vec<usize> = (0..self.endpoints.len())
+            .map(|offset| (first + offset) % self.endpoints.len())
+            .filter(|index| !skip.contains(index))
+            .collect();
+        if order.is_empty() {
+            order = (0..self.endpoints.len())
+                .map(|offset| (first + offset) % self.endpoints.len())
+                .collect();
+        }
+        let each =
+            (limit / u32::try_from(order.len()).unwrap_or(u32::MAX)).max(CONNECT_FLOOR.min(limit));
         let mut errors = Vec::new();
-        for offset in 0..self.endpoints.len() {
-            let index = (first + offset) % self.endpoints.len();
+        for (position, &index) in order.iter().enumerate() {
             let endpoint = &self.endpoints[index];
             trying.store(index, Ordering::Relaxed);
             let attempt = self.connect_to(endpoint);
-            let connected = if offset + 1 < self.endpoints.len() {
+            let connected = if position + 1 < order.len() {
                 tokio::time::timeout(each, attempt).await
             } else {
                 Ok(attempt.await)
@@ -478,19 +494,23 @@ impl Transport {
 
     /// An idle connection of `pool` that is still open, or a new one
     /// opened within `limit`. The caller holds one of the pool's permits;
-    /// `trying` receives the index of the connection's endpoint.
+    /// `trying` receives the index of the connection's endpoint. Idle
+    /// connections to the endpoints in `skip` are left in the pool, and a
+    /// new connection avoids them ([`Self::connect_from`]).
     async fn sender(
         &self,
         pool: &Pool,
         limit: Duration,
         trying: &AtomicUsize,
+        skip: &[usize],
     ) -> Result<Connection, Failure> {
         loop {
-            let idle = pool
-                .idle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop();
+            let idle = {
+                let mut idle = pool.idle.lock().unwrap_or_else(PoisonError::into_inner);
+                idle.iter()
+                    .rposition(|(_, index)| !skip.contains(index))
+                    .map(|position| idle.remove(position))
+            };
             let Some((mut sender, index)) = idle else {
                 break;
             };
@@ -500,7 +520,7 @@ impl Transport {
             }
         }
         pool.opened.fetch_add(1, Ordering::Relaxed);
-        self.connect(limit, trying).await
+        self.connect(limit, trying, skip).await
     }
 
     /// Keeps a connection that answered completely for the next call. The
@@ -578,7 +598,7 @@ impl Transport {
             )));
         };
         let trying = AtomicUsize::new(NONE);
-        let call = self.post_inner(pool, limit, &trying, path, body, token);
+        let call = self.post_inner(pool, limit, &trying, &[], path, body, token);
         match tokio::time::timeout(limit, call).await {
             Ok(result) => result,
             Err(_) => {
@@ -587,6 +607,120 @@ impl Transport {
                     "no answer from etcd within {} ms",
                     limit.as_millis()
                 )))
+            }
+        }
+    }
+
+    /// Posts a read to `path` on a connection of `lane`, like [`Self::post`],
+    /// but tries it again on another member when an attempt cannot be
+    /// served there. Only the caller knows that a request is a read: it
+    /// must change nothing in etcd, so that sending it again is harmless
+    /// (a range, a transaction made only of ranges, a lease's time to
+    /// live). Writes, lease grants, keep-alives and authentication never
+    /// take this route.
+    ///
+    /// # Attempts
+    ///
+    /// The whole read, waiting for a connection included, ends within the
+    /// request timeout `T`, as a [`Self::post`] does. It makes at most
+    /// [`READ_ATTEMPTS`] attempts, and no more than there are endpoints,
+    /// each on an endpoint this read has not tried yet while one is left.
+    /// An attempt is tried again after it:
+    ///
+    /// - got no answer within its time (a silent member, or one that lost
+    ///   its leader and holds the read);
+    /// - lost its connection, or could not connect anywhere;
+    /// - was answered that the member cannot serve now ([`unavailable`]:
+    ///   "no leader", "leader changed", "request timed out").
+    ///
+    /// Any other answer, a refusal included, is returned at once. An
+    /// attempt has `T / 3`, except the last one, which has whatever is left
+    /// of `T`; and once an attempt ran out of time, the next one is the
+    /// last. The read holds one connection permit throughout, so it never
+    /// has two requests in flight.
+    ///
+    /// # Bounds
+    ///
+    /// With the default `T` = 5 s:
+    ///
+    /// - a read that meets one silent or leaderless member answers within
+    ///   5/3 s plus the time another member takes;
+    /// - a read every member holds (a cluster without quorum) fails at
+    ///   `T`, as before; one every member refuses at once fails after at
+    ///   most three refusals, at once too;
+    /// - a healthy read that takes `d`: at most `T / 3`, sent once, as
+    ///   before; up to `2T / 3`, sent twice and answered by `T`; longer
+    ///   (a member that takes more than 3.3 s to answer a read), sent twice
+    ///   and failed at `T`, where it was answered before. [`READ_ATTEMPTS`]
+    ///   says why Knotrel's reads stay far below `T / 3`.
+    ///
+    /// # Consistency
+    ///
+    /// Every read is linearizable (etcd's default; the client never asks
+    /// for a serializable read): whichever member answers, it answers only
+    /// once it has applied every write committed before the read reached
+    /// it. A read at a fixed revision that moves to another member is
+    /// therefore answered from that same revision, or refused as compacted,
+    /// as it would be on the first member; a read at the current revision
+    /// never sees less than an earlier read of the same node saw.
+    pub(crate) async fn post_read(
+        &self,
+        lane: Lane,
+        path: &str,
+        body: Vec<u8>,
+        token: Option<&str>,
+    ) -> Result<serde_json::Value, Failure> {
+        let started = tokio::time::Instant::now();
+        let deadline = started + self.timeout;
+        let pool = self.pool(lane);
+        let Ok(Ok(_permit)) = tokio::time::timeout(self.timeout, pool.permits.acquire()).await
+        else {
+            let result = Err(Failure::NotSent(format!(
+                "every etcd connection stayed busy for {} ms",
+                self.timeout.as_millis()
+            )));
+            self.observe(path, started, &result);
+            return result;
+        };
+        let attempts = READ_ATTEMPTS.min(self.endpoints.len()).max(1);
+        let mut tried = Vec::with_capacity(attempts);
+        let mut timed_out = false;
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let last = attempt == attempts || timed_out;
+            let limit = if last {
+                left
+            } else {
+                (self.timeout / 3).min(left)
+            };
+            let begun = tokio::time::Instant::now();
+            let trying = AtomicUsize::new(NONE);
+            let call = self.post_inner(pool, limit, &trying, &tried, path, body.clone(), token);
+            let result = match tokio::time::timeout(limit, call).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.avoid_tried(&trying);
+                    timed_out = true;
+                    Err(Failure::Sent(format!(
+                        "no answer from etcd within {} ms",
+                        limit.as_millis()
+                    )))
+                }
+            };
+            self.observe(path, begun, &result);
+            match result {
+                Err(failure) if !last && read_again(&failure) => {
+                    let index = trying.load(Ordering::Relaxed);
+                    if index != NONE && !tried.contains(&index) {
+                        tried.push(index);
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(failure);
+                    }
+                }
+                other => return other,
             }
         }
     }
@@ -600,16 +734,18 @@ impl Transport {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "one request's parts")]
     async fn post_inner(
         &self,
         pool: &Pool,
         limit: Duration,
         trying: &AtomicUsize,
+        skip: &[usize],
         path: &str,
         body: Vec<u8>,
         token: Option<&str>,
     ) -> Result<serde_json::Value, Failure> {
-        let (mut sender, index) = self.sender(pool, limit, trying).await?;
+        let (mut sender, index) = self.sender(pool, limit, trying, skip).await?;
         let request = Self::request(path, &self.endpoints[index].host, body, token)?;
         // A connection that breaks once the request was sent is dropped,
         // and its member avoided.
@@ -665,7 +801,7 @@ impl Transport {
                 Some(silent) if silent == preferred => (silent + 1) % self.endpoints.len(),
                 _ => preferred,
             };
-            let (mut sender, index) = self.connect_from(first, self.timeout, &trying).await?;
+            let (mut sender, index) = self.connect_from(first, self.timeout, &trying, &[]).await?;
             let request = Self::request(path, &self.endpoints[index].host, body, token)?;
             let response = sender
                 .send_request(request)
@@ -708,6 +844,34 @@ impl Transport {
 /// leaves room for round trips of 200 ms, more than etcd's own tuning
 /// guidance assumes between a client and its members in one region.
 const CONNECT_FLOOR: Duration = Duration::from_millis(500);
+
+/// The most attempts of one read ([`Transport::post_read`]), and no more
+/// than there are endpoints.
+///
+/// Three attempts reach a member that can serve past one bad member in a
+/// three-member cluster, and past two in a five-member one, when each goes
+/// to a different member. Every attempt but the last has a third of the
+/// request timeout (5/3 s by default), like a keep-alive, and an attempt
+/// that runs out of time is followed by one last attempt with the rest
+/// (at least 10/3 s). Knotrel's largest reads (a page of 1,000 keys, a
+/// transaction of `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` ranges) take
+/// milliseconds on a member that has a leader, so a healthy cluster is far
+/// from either limit. A read is sent again only after an attempt failed,
+/// so a cluster that answers in time gets no more requests than before:
+/// a read is sent at most twice when attempts run out of time, and three
+/// times only when members answer at once that they cannot serve.
+pub(crate) const READ_ATTEMPTS: usize = 3;
+
+/// Whether a read that failed this way is tried again on another member
+/// ([`Transport::post_read`]): it got no answer or lost its connection
+/// (a read changes nothing, so sending it again is harmless), could not
+/// connect, or was answered that the member cannot serve now.
+fn read_again(failure: &Failure) -> bool {
+    match failure {
+        Failure::NotSent(_) | Failure::Sent(_) => true,
+        Failure::Status { .. } => unavailable(failure),
+    }
+}
 
 /// Whether an error answer says that the member cannot serve now, rather
 /// than refusing the request: gRPC `UNAVAILABLE` (14), which etcd answers

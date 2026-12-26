@@ -887,3 +887,368 @@ async fn a_watch_reopened_below_the_compaction_returns_compacted() {
         "{error:?}"
     );
 }
+
+// ----- Reads that meet a member that cannot serve them ----------------------
+//
+// A read sent to a member that is silent, has no leader or is changing its
+// leader is tried again on another member within the request timeout
+// (#409). On knotrel 1.5.0 to 1.7.0 and on 1.8.0 before this change, the
+// first three tests fail: the read waited for the whole timeout, or
+// returned the member's refusal, and was never sent elsewhere. A write in
+// the same cases is still sent once.
+
+mod reads_move_to_another_member {
+    use super::*;
+    use crate::etcd::fake::{Reply, fixture, serve};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const TIMEOUT: Duration = Duration::from_millis(1200);
+    const CLUSTER: &str = r#"{"header":{"cluster_id":"14841639068965178418","revision":"3"}}"#;
+
+    /// How the first member treats a request.
+    #[derive(Clone, Copy)]
+    enum Bad {
+        /// Never answers.
+        Silent,
+        /// Answers that it has no leader (gRPC `UNAVAILABLE`).
+        NoLeader,
+        /// Answers that the leader changed while it served the request.
+        LeaderChanged,
+    }
+
+    fn answer(bad: Bad) -> Reply {
+        match bad {
+            Bad::Silent => Reply::Hang,
+            Bad::NoLeader => Reply::Json(
+                503,
+                r#"{"code":14,"message":"etcdserver: no leader"}"#.into(),
+            ),
+            Bad::LeaderChanged => Reply::Json(
+                503,
+                r#"{"code":14,"message":"etcdserver: leader changed"}"#.into(),
+            ),
+        }
+    }
+
+    /// Answers a read: the cluster header, and one empty range for each
+    /// range of a transaction.
+    fn read_answer(body: &str) -> Reply {
+        let request: Json = serde_json::from_str(body).unwrap_or(Json::Null);
+        let reads = request["success"].as_array().map_or(0, Vec::len);
+        let responses = vec![json!({"response_range": {}}); reads];
+        Reply::Json(
+            200,
+            json!({
+                "header": {"cluster_id": "14841639068965178418", "revision": "3"},
+                "responses": responses,
+            })
+            .to_string(),
+        )
+    }
+
+    fn is_write(body: &str) -> bool {
+        body.contains("\"compare\"")
+    }
+
+    /// Three members: the first treats every request as `bad` says, the
+    /// two others answer reads, and refuse writes as a conflict. Returns
+    /// the plane and the count of requests each member received, reads and
+    /// writes apart.
+    async fn cluster(bad: Bad) -> (EtcdControlPlane, Arc<[AtomicUsize; 6]>) {
+        let seen: Arc<[AtomicUsize; 6]> = Arc::new(Default::default());
+        let mut endpoints = Vec::new();
+        for member in 0..3 {
+            let seen = Arc::clone(&seen);
+            endpoints.push(
+                serve(move |_, body| {
+                    let slot = member * 2 + usize::from(is_write(body));
+                    seen[slot].fetch_add(1, Ordering::SeqCst);
+                    if member == 0 {
+                        answer(bad)
+                    } else if is_write(body) {
+                        Reply::Json(
+                            200,
+                            r#"{"header":{"revision":"4"},"succeeded":true}"#.into(),
+                        )
+                    } else {
+                        read_answer(body)
+                    }
+                })
+                .await,
+            );
+        }
+        let mut config = EtcdConfig::new(
+            endpoints,
+            fixture("ca.pem"),
+            fixture("client.pem"),
+            fixture("client-key.pem"),
+        );
+        config.request_timeout = TIMEOUT;
+        (EtcdControlPlane::connect(config).unwrap(), seen)
+    }
+
+    fn count(seen: &[AtomicUsize; 6], member: usize, write: bool) -> usize {
+        seen[member * 2 + usize::from(write)].load(Ordering::SeqCst)
+    }
+
+    async fn a_read_is_answered_by_another_member(bad: Bad) {
+        let (cp, seen) = cluster(bad).await;
+        let started = tokio::time::Instant::now();
+        let id = cp.cluster_id().await.unwrap();
+        assert_eq!(id.to_string(), "cdf818194e3a8c32");
+        assert!(started.elapsed() < TIMEOUT, "{:?}", started.elapsed());
+        assert_eq!(count(&seen, 0, false), 1);
+        assert_eq!(count(&seen, 1, false) + count(&seen, 2, false), 1);
+    }
+
+    #[tokio::test]
+    async fn a_read_on_a_silent_member_is_answered_by_another() {
+        a_read_is_answered_by_another_member(Bad::Silent).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_on_a_reachable_member_without_a_leader_is_answered_by_another() {
+        a_read_is_answered_by_another_member(Bad::NoLeader).await;
+    }
+
+    #[tokio::test]
+    async fn a_read_during_a_leader_change_is_answered_by_another_member() {
+        a_read_is_answered_by_another_member(Bad::LeaderChanged).await;
+    }
+
+    /// A snapshot (a transaction made only of ranges) moves too: the read
+    /// before a write. The write itself is sent once, to the member that
+    /// then answers, and only there.
+    #[tokio::test]
+    async fn the_read_before_a_write_moves_and_the_write_is_sent_once() {
+        for bad in [Bad::Silent, Bad::NoLeader, Bad::LeaderChanged] {
+            let (cp, seen) = cluster(bad).await;
+            cp.register_node(registration("n1")).await.unwrap();
+            assert_eq!(count(&seen, 0, true), 0);
+            assert_eq!(count(&seen, 1, true) + count(&seen, 2, true), 1);
+        }
+    }
+
+    /// A write that meets the bad member is sent once, and reported as it
+    /// was before: with an unknown outcome, since after no answer or a
+    /// gRPC `UNAVAILABLE` answer etcd may have applied it.
+    #[tokio::test]
+    async fn a_write_that_meets_a_member_that_cannot_serve_is_sent_once() {
+        for bad in [Bad::Silent, Bad::NoLeader, Bad::LeaderChanged] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&seen);
+            let first = serve(move |_, body| {
+                if is_write(body) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    answer(bad)
+                } else {
+                    read_answer(body)
+                }
+            })
+            .await;
+            let others = Arc::new(AtomicUsize::new(0));
+            let mut endpoints = vec![first];
+            for _ in 0..2 {
+                let others = Arc::clone(&others);
+                endpoints.push(
+                    serve(move |_, body| {
+                        if is_write(body) {
+                            others.fetch_add(1, Ordering::SeqCst);
+                        }
+                        read_answer(body)
+                    })
+                    .await,
+                );
+            }
+            let mut config = EtcdConfig::new(
+                endpoints,
+                fixture("ca.pem"),
+                fixture("client.pem"),
+                fixture("client-key.pem"),
+            );
+            config.request_timeout = TIMEOUT;
+            let cp = EtcdControlPlane::connect(config).unwrap();
+            let error = cp.register_node(registration("n1")).await.unwrap_err();
+            assert!(error.may_have_applied(), "{error}");
+            assert_eq!(seen.load(Ordering::SeqCst), 1);
+            assert_eq!(others.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// A cluster without quorum, whose members all hold reads, fails a read
+    /// at the request timeout, as before; members that all refuse at once
+    /// fail it at once, after one attempt on each.
+    #[tokio::test]
+    async fn a_cluster_without_quorum_fails_a_read_when_it_did_before() {
+        for bad in [Bad::Silent, Bad::NoLeader] {
+            let seen = Arc::new(AtomicUsize::new(0));
+            let mut endpoints = Vec::new();
+            for _ in 0..3 {
+                let seen = Arc::clone(&seen);
+                endpoints.push(
+                    serve(move |_, _| {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        answer(bad)
+                    })
+                    .await,
+                );
+            }
+            let mut config = EtcdConfig::new(
+                endpoints,
+                fixture("ca.pem"),
+                fixture("client.pem"),
+                fixture("client-key.pem"),
+            );
+            config.request_timeout = TIMEOUT;
+            let cp = EtcdControlPlane::connect(config).unwrap();
+            let started = tokio::time::Instant::now();
+            let error = cp.cluster_id().await.unwrap_err();
+            let elapsed = started.elapsed();
+            assert!(
+                matches!(error, ControlPlaneError::Unavailable(_)),
+                "{error}"
+            );
+            match bad {
+                // One attempt ran out of time, then the last one did.
+                Bad::Silent => {
+                    assert!(
+                        elapsed >= TIMEOUT - Duration::from_millis(50),
+                        "{elapsed:?}"
+                    );
+                    assert!(
+                        elapsed < TIMEOUT + Duration::from_millis(400),
+                        "{elapsed:?}"
+                    );
+                    assert_eq!(seen.load(Ordering::SeqCst), 2);
+                }
+                _ => {
+                    assert!(elapsed < TIMEOUT / 2, "{elapsed:?}");
+                    assert_eq!(seen.load(Ordering::SeqCst), 3);
+                }
+            }
+        }
+    }
+
+    /// A healthy member slower than a third of the timeout still answers a
+    /// read; a large answer is read once.
+    #[tokio::test]
+    async fn slow_and_large_reads_on_a_healthy_cluster_still_pass() {
+        let seen = Arc::new(AtomicUsize::new(0));
+        let mut endpoints = Vec::new();
+        for _ in 0..3 {
+            let seen = Arc::clone(&seen);
+            endpoints.push(
+                serve(move |_, _| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Reply::After(TIMEOUT / 2, CLUSTER.into())
+                })
+                .await,
+            );
+        }
+        let mut config = EtcdConfig::new(
+            endpoints,
+            fixture("ca.pem"),
+            fixture("client.pem"),
+            fixture("client-key.pem"),
+        );
+        config.request_timeout = TIMEOUT;
+        let cp = EtcdControlPlane::connect(config).unwrap();
+        cp.cluster_id().await.unwrap();
+        // Sent again once, after the first attempt ran out of time.
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+
+        // 1,001 keys of 1 KiB (a page of the layout-2 reader and one
+        // more), answered at once: one attempt.
+        let value = base64_encode(&[b'x'; 1024]);
+        let kvs: Vec<Json> = (0..1001)
+            .map(|i| json!({"key": b64(&format!("/k/n/{i}")), "value": value, "mod_revision": "3"}))
+            .collect();
+        let big =
+            json!({"header": {"cluster_id": "14841639068965178418", "revision": "3"}, "kvs": kvs})
+                .to_string();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
+        let endpoint = serve(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Reply::Json(200, big.clone())
+        })
+        .await;
+        let mut config = EtcdConfig::new(
+            vec![endpoint.clone(), endpoint],
+            fixture("ca.pem"),
+            fixture("client.pem"),
+            fixture("client-key.pem"),
+        );
+        config.request_timeout = TIMEOUT;
+        let cp = EtcdControlPlane::connect(config).unwrap();
+        cp.cluster_id().await.unwrap();
+        assert_eq!(sent.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn only_requests_that_change_nothing_are_reads() {
+        let range = json!({"request_range": {"key": "a"}});
+        let put = json!({"request_put": {"key": "a", "value": "b"}});
+        assert!(is_read("/v3/kv/range", &json!({"key": "a"})));
+        assert!(is_read("/v3/lease/timetolive", &json!({"ID": "1"})));
+        assert!(is_read(
+            "/v3/kv/txn",
+            &json!({"success": [range.clone(), range.clone()]})
+        ));
+        assert!(is_read(
+            "/v3/kv/txn",
+            &json!({"compare": [], "success": [range.clone()]})
+        ));
+        let compare =
+            json!([{"key": "a", "target": "MOD", "result": "EQUAL", "mod_revision": "0"}]);
+        assert!(!is_read(
+            "/v3/kv/txn",
+            &json!({"compare": compare, "success": [range.clone()]})
+        ));
+        assert!(!is_read(
+            "/v3/kv/txn",
+            &json!({"success": [range.clone(), put.clone()]})
+        ));
+        assert!(!is_read(
+            "/v3/kv/txn",
+            &json!({"success": [range.clone()], "failure": [put]})
+        ));
+        assert!(!is_read("/v3/kv/txn", &json!({"success": "x"})));
+        for path in [
+            "/v3/kv/put",
+            "/v3/kv/deleterange",
+            "/v3/lease/grant",
+            "/v3/lease/keepalive",
+            "/v3/auth/authenticate",
+        ] {
+            assert!(!is_read(path, &json!({})), "{path}");
+        }
+    }
+
+    /// A write offered as a read is refused before anything is sent.
+    #[tokio::test]
+    async fn a_write_offered_as_a_read_is_not_sent() {
+        let sent = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&sent);
+        let endpoint = serve(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Reply::Json(200, "{}".into())
+        })
+        .await;
+        let cp = EtcdControlPlane::connect(EtcdConfig::new(
+            vec![endpoint],
+            fixture("ca.pem"),
+            fixture("client.pem"),
+            fixture("client-key.pem"),
+        ))
+        .unwrap();
+        let put = json!({"success": [{"request_put": {"key": "a", "value": "b"}}]});
+        let failure = cp.read_call("/v3/kv/txn", &put).await.unwrap_err();
+        assert!(
+            matches!(failure, super::super::transport::Failure::NotSent(_)),
+            "{failure:?}"
+        );
+        assert_eq!(sent.load(Ordering::SeqCst), 0);
+    }
+}
