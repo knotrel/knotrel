@@ -81,6 +81,16 @@ jobs:
       - name: Run road closures example (windows)
         if: runner.os == 'Windows'
         run: python examples/road-closures/road_closures_demo.py target/release/knotrel-server.exe
+      - name: Run durable graph example (unix)
+        if: runner.os != 'Windows'
+        run: python3 examples/durable-restart/durable_restart_demo.py target/release/knotrel-server
+      - name: Run durable graph example (windows)
+        if: runner.os == 'Windows'
+        run: python examples/durable-restart/durable_restart_demo.py target/release/knotrel-server.exe
+      # Needs Docker, for etcd.
+      - name: Run cluster example (linux)
+        if: runner.os == 'Linux'
+        run: python3 examples/cluster/cluster_demo.py target/release/knotrel-server
       - name: Run release binary smoke test (unix)
         if: runner.os != 'Windows'
         run: ./scripts/smoke-test-release-binary.sh target/release/knotrel-server
