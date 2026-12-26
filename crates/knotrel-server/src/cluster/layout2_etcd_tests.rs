@@ -11,6 +11,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -188,6 +189,24 @@ impl Env {
                         settings
                     }
                 })
+            }),
+            ..Build::default()
+        };
+        node_built(&MemoryControlPlane::new(), name, build).await
+    }
+
+    /// A node `name` on layout 2 with no background task and no lease
+    /// renewal: it joined once, and the test runs its maintenance steps
+    /// ([`crate::cluster::ClusterNode::maintain`]) itself.
+    async fn manual_node(&self, name: &str, password: PathBuf, key: PathBuf) -> Node {
+        let build = Build {
+            background: false,
+            keep_lease: false,
+            listening: true,
+            server: Some(Box::new(|config| config.with_metrics_enabled(true))),
+            settings: Some({
+                let configure = self.settings(EtcdAuthMode::Password, password, Some(key), 128);
+                Box::new(move |settings| configure(settings).without_background_for_test())
             }),
             ..Build::default()
         };
@@ -2185,4 +2204,193 @@ async fn a_restarted_owner_removes_its_standalone_graphs() {
     assert_eq!(read(&other).await, others);
     drop(n1);
     runtime.shutdown_background();
+}
+
+// ----- The write-role check and the lease renewal ------------------------------
+
+/// The node's layout plane, for its test faults.
+fn layout(node: &Node) -> &crate::cluster::layout::LayoutPlane {
+    node.cluster().layout_plane().expect("a layout-2 node")
+}
+
+/// Waits until `node` holds a lease and has renewed it at least once.
+async fn renewing(node: &Node) {
+    let by = Instant::now() + Duration::from_secs(30);
+    while !(node.cluster().has_valid_lease() && !layout(node).faults.renewals.lock().is_empty()) {
+        assert!(Instant::now() < by, "the node never renewed its lease");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The longest time between two successive renewals since `from`.
+fn longest_gap(node: &Node, from: Instant) -> (Duration, usize) {
+    let renewals = layout(node).faults.renewals.lock().clone();
+    let since: Vec<Instant> = renewals.into_iter().filter(|at| *at >= from).collect();
+    let longest = since
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .max()
+        .unwrap_or_default();
+    (longest, since.len())
+}
+
+/// How long a held write-role check waits: the request timeout of the
+/// node's etcd client, as a member that never answers would hold it.
+const HELD_PROBE: Duration = Duration::from_secs(5);
+
+/// A write-role check that a member holds does not delay the lease renewals
+/// (#409). Every check hangs for the whole request timeout while the
+/// renewals reach etcd. The node's own background loop must still renew at
+/// the cadence of layout 1, every 3 s. In 1.8.0 before the fix, the check
+/// ran inside the maintenance step, so each renewal came 8 s after the
+/// previous one (3 s pause plus 5 s check), whichever came first within the
+/// step, against a lease deadline 9 s after the last renewal.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_held_write_role_check_keeps_the_renewal_cadence() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (password, key) = env.provision(&operator, "n1", false).await;
+    let n1 = env.node("n1", password, key).await;
+    renewing(&n1).await;
+
+    *layout(&n1).faults.probe_hangs.lock() = Some(HELD_PROBE);
+    let from = Instant::now();
+    let probes = layout(&n1).faults.probes.load(Ordering::Acquire);
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let (longest, renewals) = longest_gap(&n1, from);
+    let held = layout(&n1).faults.probes.load(Ordering::Acquire) - probes;
+    eprintln!("{renewals} renewals in 20 s, {held} held checks; longest gap {longest:?}");
+    assert!(held >= 2, "the write-role check ran {held} times in 20 s");
+    assert!(
+        longest <= Duration::from_millis(3_500),
+        "{longest:?} between two renewals while the write-role check was held"
+    );
+    assert!(renewals >= 6, "{renewals} renewals in 20 s");
+    assert!(n1.cluster().has_valid_lease());
+}
+
+/// The harder case: every write-role check is held, and one renewal gets no
+/// answer. The lease must stay valid. The failed renewal ends after the
+/// keep-alive limit (a third of the request timeout); the loop retries a
+/// second later, well before the deadline. In 1.8.0 before the fix, the
+/// failed renewal was sent 8 s after the last good one and failed at about
+/// 9.67 s, after the 9 s deadline.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_held_write_role_check_and_a_lost_renewal_keep_the_lease() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (password, key) = env.provision(&operator, "n1", false).await;
+    let n1 = env.node("n1", password, key).await;
+    renewing(&n1).await;
+
+    *layout(&n1).faults.probe_hangs.lock() = Some(HELD_PROBE);
+    // Arm the lost renewal right after a renewal, so the next one is lost.
+    let seen = layout(&n1).faults.renewals.lock().len();
+    let by = Instant::now() + Duration::from_secs(15);
+    while layout(&n1).faults.renewals.lock().len() == seen {
+        assert!(Instant::now() < by, "no renewal");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    layout(&n1)
+        .faults
+        .unanswered_renewals
+        .store(1, Ordering::Release);
+    let from = Instant::now();
+    while from.elapsed() < Duration::from_secs(20) {
+        assert!(
+            n1.cluster().has_valid_lease(),
+            "the lease lapsed {:?} after the renewal before the lost one",
+            from.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        layout(&n1)
+            .faults
+            .unanswered_renewals
+            .load(Ordering::Acquire),
+        0,
+        "the lost renewal never happened"
+    );
+    let (longest, renewals) = longest_gap(&n1, from);
+    eprintln!("{renewals} renewals in 20 s; longest gap {longest:?}");
+}
+
+/// An exclusion is still noticed by the write-role check now that it runs
+/// on its own task (gate section 9.1, step b; the deployment guide: "its
+/// write-role check"). Every renewal gets no answer, so neither a renewal
+/// nor a join can notice the revocation: only the check can. It must do so
+/// within one interval plus one request, and before the operator's wait
+/// ends.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_the_write_role_check_notices_an_exclusion_on_its_own() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (password, key) = env.provision(&operator, "n1", false).await;
+    let n1 = env.node("n1", password, key).await;
+    renewing(&n1).await;
+    layout(&n1)
+        .faults
+        .unanswered_renewals
+        .store(usize::MAX, Ordering::Release);
+
+    let started = Instant::now();
+    let complete_at = operator
+        .exclude(&ClusterNodeId::new("n1").unwrap())
+        .await
+        .expect("excludes");
+    let revoked = started.elapsed();
+    while !n1.cluster().excluded() {
+        assert!(
+            Instant::now() < complete_at,
+            "n1 did not notice its exclusion before the operator's wait ended"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let detected = started.elapsed();
+    eprintln!("revocations applied after {revoked:?}; exclusion noticed after {detected:?}");
+    // One interval (3 s) plus one check (well under its 5 s timeout here).
+    assert!(
+        detected <= revoked + Duration::from_secs(8),
+        "noticed {detected:?} after the exclusion started"
+    );
+    assert!(!n1.cluster().has_valid_lease());
+    assert!(reasons(&n1).await.contains(&"excluded".to_owned()));
+}
+
+/// One write-role check notices an exclusion while the node still holds its
+/// lease locally, with no renewal or join in between: the check alone does
+/// it ([`crate::cluster::ClusterNode::check_write_role`]).
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_one_write_role_check_notices_an_exclusion() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (password, key) = env.provision(&operator, "n1", false).await;
+    let n1 = env.manual_node("n1", password, key).await;
+    let cluster = n1.cluster();
+    cluster.check_write_role().await;
+    assert!(!cluster.excluded());
+    assert!(cluster.has_valid_lease());
+
+    operator
+        .exclude(&ClusterNodeId::new("n1").unwrap())
+        .await
+        .expect("excludes");
+    assert!(cluster.has_valid_lease(), "nothing noticed yet");
+    cluster.check_write_role().await;
+    assert!(cluster.excluded());
+    assert!(!cluster.has_valid_lease());
+    assert!(reasons(&n1).await.contains(&"excluded".to_owned()));
 }

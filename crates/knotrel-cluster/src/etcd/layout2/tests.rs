@@ -2297,7 +2297,7 @@ async fn model_traces_replay_identically() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The write-role check of a node's maintenance step (#409 W3): it reads
+/// The write-role check a node runs every few seconds (#409 W3): it reads
 /// the node count and writes nothing while the role is granted, and finds
 /// the revocation of step (a) before the lease is revoked.
 #[tokio::test]
