@@ -4,7 +4,7 @@ title: Getting started
 ---
 # Getting started
 
-Knotrel answers connectivity queries on a changing undirected graph. The server keeps its graph in memory; it does not persist data or provide authentication.
+Knotrel answers connectivity queries on a changing undirected graph. By default the server keeps its graph in memory only, so a restart empties it, and it provides no authentication.
 
 ## Try a graph locally
 
