@@ -724,8 +724,15 @@ registration is still recorded, or while a graph has two current owners:
 let the nodes finish their moves and drains first, stop them, and run it
 again. Graphs listed in `would_drop` (and then `dropped`) have no catalog
 entry that layout 1 can hold, for example a creation that never completed.
-Start the nodes with their layout-1 settings afterwards. After `finalize`
-no rollback remains; restore the backup taken before `prepare` instead.
+Start the nodes with their layout-1 settings afterwards.
+
+After `finalize` no rollback remains. The backup from step 4 of the upgrade
+still holds layout 1, as `prepare` left it: frozen, so `upgrade-layout abort`
+must follow the restore. Restoring it is disaster recovery, not a rollback. It
+takes the catalog and the ownership of every graph back to that moment, so the
+nodes quarantine the copies of graphs created or moved since. Read
+[what restoring etcd does](cluster-deployment.md#etcd) first. Finalize only
+when you are sure you will stay on layout 2.
 
 ### A failed provision
 
