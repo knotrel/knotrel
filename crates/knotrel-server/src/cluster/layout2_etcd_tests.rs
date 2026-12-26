@@ -318,7 +318,7 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     assert!(
         refused
             .as_ref()
-            .is_err_and(|e| e.contains("KNOTREL_CLUSTER_SIGNING_KEY_FILE")),
+            .is_err_and(|e| e.starts_with("KNOTREL_CLUSTER_SIGNING_KEY_FILE: ")),
         "{refused:?}"
     );
     let refused = env
@@ -328,7 +328,10 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
         )
         .await;
     assert!(
-        refused.as_ref().is_err_and(|e| e.contains("below")),
+        // Two settings, etcd's --max-txn-ops and this node's: none is named first.
+        refused
+            .as_ref()
+            .is_err_and(|e| e.contains("below") && e.starts_with("etcd member ")),
         "{refused:?}"
     );
     // n1 with n2's key: a key that is not registered for it.
@@ -341,6 +344,7 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     assert!(
         refused.as_ref().is_err_and(|e| e
             .contains("KNOTREL_CLUSTER_SIGNING_KEY_FILE) is not registered")
+            && e.starts_with("KNOTREL_CLUSTER_SIGNING_KEY_FILE: ")
             && e.contains("cluster provision n1")),
         "{refused:?}"
     );
@@ -354,7 +358,8 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     assert!(
         refused
             .as_ref()
-            .is_err_and(|e| e.contains("not registered")),
+            .is_err_and(|e| e.contains("not registered")
+                && e.starts_with("KNOTREL_CLUSTER_SIGNING_KEY_FILE: ")),
         "{refused:?}"
     );
     // Five provisioned nodes (n1, n2, n4 and two more) past a setting of 16,
@@ -371,7 +376,7 @@ async fn layout2_nodes_start_route_and_stop_when_excluded() {
     assert!(
         refused
             .as_ref()
-            .is_err_and(|e| e.contains("more than the 4")),
+            .is_err_and(|e| e.contains("more than the 4") && e.starts_with("control-plane ")),
         "{refused:?}"
     );
     let accepted = env
