@@ -841,11 +841,34 @@ async fn concurrent_admissions_stop_at_the_limit() {
             .map(|(tool, x)| tool.provision(x, "password", None)),
     )
     .await;
+    let raced = results.iter().filter(|result| result.is_ok()).count();
+    eprintln!("admitted {raced} of 8 in the race: {results:?}");
+    assert!(raced <= limit, "{results:?}");
+    // A tool that is not answered (etcd refused a user or role change made
+    // while the others changed the auth store, "revision of auth store is
+    // old", twice; or its list write lost too many compares) tries again,
+    // as an operator would and as the CLI does; provisioning is idempotent.
+    // It ends admitted or refused for the limit.
+    let mut results = results;
+    for (at, result) in results.iter_mut().enumerate() {
+        let mut tries = 0;
+        while matches!(
+            result,
+            Err(ControlPlaneError::Unavailable(_) | ControlPlaneError::OutcomeUnknown(_))
+        ) {
+            tries += 1;
+            assert!(tries <= 10, "{}: {result:?}", nodes[at]);
+            *result = tools[at].provision(&nodes[at], "password", None).await;
+        }
+    }
     let admitted = results.iter().filter(|result| result.is_ok()).count();
-    eprintln!("admitted {admitted} of 8: {results:?}");
-    assert_eq!(admitted, limit);
+    eprintln!("admitted {admitted} of 8 after the undecided tools retried");
+    assert_eq!(admitted, limit, "{results:?}");
     for refused in results.iter().filter_map(|result| result.as_ref().err()) {
-        assert!(matches!(refused, ControlPlaneError::Invalid(m) if m.contains("at most 5 nodes")));
+        assert!(
+            matches!(refused, ControlPlaneError::Invalid(m) if m.contains("at most 5 nodes")),
+            "{refused:?}"
+        );
     }
     let snap = tools[0].store.base().await.expect("reads");
     assert_eq!(snap.members.len(), limit);
