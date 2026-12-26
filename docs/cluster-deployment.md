@@ -884,15 +884,11 @@ keep growing is a reason to exclude it.
   its record (name, description, metadata): the default 2 GiB etcd quota
   holds about 30,000 graphs whose records are at that maximum, far more with
   small records, plus the older revisions that compaction removes.
-- **Node count under the per-node key layout (planned, not available).**
-  The key layout that isolates each node's writes (ADR 0037, still being
-  verified) makes some etcd transactions grow with the number of nodes:
-  creating a graph compares about three keys per node. etcd refuses a
-  transaction larger than its `--max-txn-ops` setting (default 128), so at
-  the default that layout supports at most 41 nodes. Raising
-  `--max-txn-ops` on every etcd member raises the limit, at a cost not yet
-  measured. The planned release will refuse to add a node beyond the
-  limit instead of failing later. Today's layout has no such limit.
+- **Node count on layout 2.** On [layout 2](#control-plane-layout-2) some
+  etcd transactions grow with the number of nodes, so etcd's `--max-txn-ops`
+  limits the cluster: 41 nodes at the default of 128. Raising it on every etcd
+  member raises the limit, at a cost not yet measured
+  ([node limit](#node-limit)). Layout 1 has no such limit.
 - **Cutover bound.** During a move, writes to the graph get 503
   `graph_moving` for at most `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` (default
   5 s) while the source finishes the writes it already admitted. Keep it
