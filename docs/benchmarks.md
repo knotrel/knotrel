@@ -22,6 +22,18 @@ The previous qualified release is **v1.6.0 versus v1.5.0**, complete with one co
 
 v1.1.0 adds the experimental `cluster-forest` engine; `compact-bfs` stays the default. Its CF5 qualification compared it with `compact-bfs`, ETT and HDT on one build (`02cba68`), not one release with another. Start from [Choosing an engine](choosing-an-engine.md); the results by workload family, with their limitations, are on the [engine comparison page](https://knotrel.github.io/knotrel-benchmarks/engines/cluster-forest-cf5-02cba68.html).
 
+## Compared with PostgreSQL and Neo4j
+
+Knotrel 1.7.0 was compared with PostgreSQL 18 and Neo4j Community 2026.11 on the same generated graphs and operations, under a protocol fixed in advance. The result depends on the workload, and no summary statement prefers a system:
+
+- **Read-only queries:** Knotrel was usually faster. On graphs with small components PostgreSQL can be faster.
+- **Many durable writes together with queries:** Neo4j kept up better.
+- **Loading a graph:** PostgreSQL was faster.
+
+Everything ran on one laptop with macOS; nothing was measured on Linux or over a network. Knotrel ran with the experimental `cluster-forest` engine, not its default. The comparison was made by Knotrel's author.
+
+Read the [results](https://knotrel.github.io/knotrel-benchmarks/external/ext-connectivity-v1.7.0.html) and the [paper with its highlights](https://knotrel.github.io/knotrel-benchmarks/external/ext-connectivity-v1.7.0-paper.html), or get the [data](https://doi.org/10.5281/zenodo.25598809) to check the numbers yourself.
+
 ## Explore the evidence
 
 - [Performance site](https://knotrel.github.io/knotrel-benchmarks/): release-to-release reports from 1.0.0 against v0.9.0 to 1.7.0 against v1.6.0, and engine comparisons.
