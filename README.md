@@ -373,6 +373,13 @@ throughput and p99 are within 1 % of v1.6.0
 ([release notes](docs/releases/v1.7.0-release-notes.md#performance-qualification),
 [report](https://github.com/knotrel/knotrel-benchmarks/blob/086745cef56702ab87b3f994c148e3398f379941/results/v1.7.0-qualification/REPORT.md)).
 
+Knotrel 1.7.0 was also compared with PostgreSQL and Neo4j on the same graphs,
+on one Mac. Which one is faster depends on the workload: Knotrel usually on
+read-only queries, Neo4j under many durable writes with queries, PostgreSQL at
+loading a graph
+([results and limits](https://knotrel.github.io/knotrel-benchmarks/external/ext-connectivity-v1.7.0-paper.html),
+[data](https://doi.org/10.5281/zenodo.25598809)).
+
 ## Installing a release
 
 **Versions.** `knotrel-core`, `knotrel-server` and the
