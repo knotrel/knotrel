@@ -75,6 +75,12 @@ jobs:
       - name: Run README network quickstart (windows)
         if: runner.os == 'Windows'
         run: python examples/quickstart/network_demo.py target/release/knotrel-server.exe
+      - name: Run road closures example (unix)
+        if: runner.os != 'Windows'
+        run: python3 examples/road-closures/road_closures_demo.py target/release/knotrel-server
+      - name: Run road closures example (windows)
+        if: runner.os == 'Windows'
+        run: python examples/road-closures/road_closures_demo.py target/release/knotrel-server.exe
       - name: Run release binary smoke test (unix)
         if: runner.os != 'Windows'
         run: ./scripts/smoke-test-release-binary.sh target/release/knotrel-server
