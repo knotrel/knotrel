@@ -847,6 +847,12 @@ keep growing is a reason to exclude it.
   move that has not committed stays open until the source is back: the
   source aborts it when it restarts, or, during the cutover, once its
   cutover bound passes.
+  The destination then starts the move again. If the source had stopped
+  during the cutover, this second attempt can fail with `the migration copy's
+  directory already exists`
+  ([#489](https://github.com/knotrel/knotrel/issues/489)): the move request
+  becomes `failed`, and the graph stays on its owner, which keeps serving it.
+  Request the same move again.
 - Adopting a lost owner's graph needs the operator's assignment first
   ([ADR 0047](architecture/0047-operator-records-by-epoch.md)). Assign it
   to the node started on the lost owner's data with
