@@ -20,7 +20,10 @@
 //!
 //! A move that is under way (an open migration record, after a restart
 //! too) is left to finish: its own recovery settles it, and the next round
-//! finds the graph here or the record closed. A request whose graph is
+//! finds the graph here or the record closed. An earlier move of the graph
+//! that ended (its source aborted it after a restart, for example) may have
+//! left its copy here: it is settled first, and never while the new move
+//! runs ([`ClusterNode::hold_move`]). A request whose graph is
 //! already here (the move committed, then the node stopped before removing
 //! it) is removed. A request naming a graph identifier that is not a
 //! local one is failed, with a warning, and the other requests go on.
@@ -32,7 +35,7 @@ use knotrel_cluster::{
     ControlPlaneError, MAX_MOVE_REASON_BYTES, MoveRequest, MoveRequestState, Versioned,
 };
 
-use super::destination::{MoveError, migrate};
+use super::destination::{MoveError, migrate, recover_held, unfinished};
 use crate::cluster::ClusterNode;
 use crate::graphs::Graphs;
 use crate::service::Service;
@@ -112,7 +115,17 @@ async fn carry_out(
     if migration.is_some_and(|record| !record.value.state.is_terminal()) {
         return;
     }
-    let Err(error) = migrate(service, graphs, id.as_str()).await else {
+    let moved = {
+        // Another task is settling an earlier move of the graph.
+        let Some(_held) = cluster.hold_move(&id) else {
+            return;
+        };
+        if unfinished(graphs, &id) && !recover_held(service, graphs, cluster, id.clone()).await {
+            return;
+        }
+        migrate(service, graphs, id.as_str()).await
+    };
+    let Err(error) = moved else {
         return finish(cluster, &request).await;
     };
     failed(service, graphs, &request, error).await;

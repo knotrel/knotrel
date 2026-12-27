@@ -318,8 +318,11 @@ pub(crate) async fn migrate(
 /// move whose outcome cannot be read, or whose copy cannot be installed or
 /// claimed yet, is left for a later round. Also takes over, in the same
 /// way, a committed move of this process that is not taken over yet
-/// ([`take_over_committed`]).
+/// ([`take_over_committed`]). While another task carries out or settles a
+/// move of the graph ([`ClusterNode::hold_move`]), nothing is done, and it is
+/// left for a later round.
 ///
+/// [`ClusterNode::hold_move`]: crate::cluster::ClusterNode::hold_move
 /// [`ClusterNode::reserve_move`]: crate::cluster::ClusterNode::reserve_move
 pub(crate) async fn recover(
     service: &Service,
@@ -327,6 +330,29 @@ pub(crate) async fn recover(
     id: knotrel_runtime::GraphId,
 ) -> bool {
     let cluster = service.cluster().expect("recovery runs in cluster mode");
+    let Some(_held) = cluster.hold_move(&id) else {
+        return false;
+    };
+    recover_held(service, graphs, cluster, id).await
+}
+
+/// Whether an earlier move of graph `id` to this node left its copy or its
+/// intent file, so it is still to be settled ([`recover_held`]).
+pub(super) fn unfinished(graphs: &Graphs, id: &knotrel_runtime::GraphId) -> bool {
+    graphs.data_dir.as_ref().is_some_and(|data_dir| {
+        let root = data_dir.catalog().layout().root();
+        copy_dir(root, id.as_str()).exists() || intent_file(root, id.as_str()).exists()
+    })
+}
+
+/// [`recover`] for a caller that holds the graph's move
+/// ([`crate::cluster::ClusterNode::hold_move`]).
+pub(super) async fn recover_held(
+    service: &Service,
+    graphs: &Graphs,
+    cluster: &crate::cluster::ClusterNode,
+    id: knotrel_runtime::GraphId,
+) -> bool {
     let root = graphs
         .data_dir
         .as_ref()

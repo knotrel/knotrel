@@ -253,10 +253,79 @@ async fn a_move_whose_outcome_is_unknown_is_settled_in_the_background_not_failed
     assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
     eventually(async || n0.client.migration(graph(&id)).await.unwrap().is_none()).await;
     assert_eq!(owner(&n0, &id).await, "n0");
-    // The next round carries the request out.
+    // A next round carries the request out: the first one, unless the task
+    // is still deleting what the ended move left.
+    eventually(async || {
+        round(&n1.service, &graphs(&n1)).await;
+        owner(&n0, &id).await == "n1"
+    })
+    .await;
+    link(&n1, &id, 10).await;
+}
+
+/// What an earlier move of `id` to `node` that ended without the commit
+/// leaves until it is settled: its intent file and its copy.
+fn leave_a_copy(node: &Node, id: &str) -> [std::path::PathBuf; 2] {
+    let copy = crate::migration::transfer::copy_dir(&root(node), id);
+    let intent = crate::migration::transfer::intent_file(&root(node), id);
+    std::fs::create_dir_all(&copy).unwrap();
+    std::fs::write(&intent, b"").unwrap();
+    [copy, intent]
+}
+
+#[tokio::test]
+async fn a_copy_left_by_an_ended_move_does_not_fail_the_next_one() {
+    // The source of an earlier move restarted in the cutover, aborted the
+    // move and cleared its record; n1 has not settled the move yet (#489).
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    let left = leave_a_copy(&n1, &id);
+    request(&n0, &id, "n1").await;
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(state(&n0, &id).await, None);
+    assert_eq!(owner(&n0, &id).await, "n1");
+    assert!(left.iter().all(|path| !path.exists()));
+    link(&n1, &id, 10).await;
+}
+
+#[tokio::test]
+async fn a_move_is_never_settled_while_another_task_holds_the_graph() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    let left = leave_a_copy(&n1, &id);
+    request(&n0, &id, "n1").await;
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    let held = n1.cluster().hold_move(&parsed).unwrap();
+    assert!(n1.cluster().hold_move(&parsed).is_none());
+    // Neither the requests' round nor the settling of the earlier move
+    // touches the graph, and the request stays pending.
+    round(&n1.service, &graphs(&n1)).await;
+    assert!(!super::super::destination::recover(&n1.service, &graphs(&n1), parsed).await);
+    assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
+    assert_eq!(owner(&n0, &id).await, "n0");
+    assert!(left.iter().all(|path| path.exists()));
+    // Once the graph is free, the next round carries the request out.
+    drop(held);
     round(&n1.service, &graphs(&n1)).await;
     assert_eq!(owner(&n0, &id).await, "n1");
     link(&n1, &id, 10).await;
+}
+
+#[tokio::test]
+async fn an_earlier_move_that_cannot_be_settled_leaves_the_request_pending() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    // What was left is not marked as a migration's copy: it is not deleted.
+    let [copy, _intent] = leave_a_copy(&n1, &id);
+    let unknown = copy.join("unknown");
+    std::fs::write(&unknown, b"not a copy's file").unwrap();
+    request(&n0, &id, "n1").await;
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
+    assert!(unknown.exists());
+    std::fs::remove_file(&unknown).unwrap();
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(owner(&n0, &id).await, "n1");
 }
 
 #[tokio::test]
