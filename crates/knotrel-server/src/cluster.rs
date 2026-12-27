@@ -526,6 +526,29 @@ impl WeakClusterNode {
     }
 }
 
+/// The right to carry out or settle the move of one graph to this node
+/// ([`ClusterNode::hold_move`]), given back when dropped.
+#[derive(Debug)]
+pub(crate) struct MoveHold<'a> {
+    held: &'a Mutex<HashMap<knotrel_runtime::GraphId, bool>>,
+    id: knotrel_runtime::GraphId,
+}
+
+impl MoveHold<'_> {
+    /// Records that nothing of an earlier move is left: what the graph has
+    /// here from now on is the holder's new move
+    /// ([`ClusterNode::earlier_move_settled`]).
+    pub(crate) fn settled(&self) {
+        self.held.lock().insert(self.id.clone(), true);
+    }
+}
+
+impl Drop for MoveHold<'_> {
+    fn drop(&mut self) {
+        self.held.lock().remove(&self.id);
+    }
+}
+
 struct Inner {
     node: ClusterNodeId,
     client_url: String,
@@ -555,6 +578,10 @@ struct Inner {
     /// The registry places reserved for graphs moving to this node, until
     /// each is installed or its move ends without it ([`ClusterNode::reserve_move`]).
     move_slots: Mutex<HashMap<knotrel_runtime::GraphId, knotrel_runtime::LoadingGraph<GraphState>>>,
+    /// The graphs whose move to this node is being carried out or settled,
+    /// one task at a time for each ([`ClusterNode::hold_move`]), and whether
+    /// nothing of an earlier move is left ([`MoveHold::settled`]).
+    held_moves: Mutex<HashMap<knotrel_runtime::GraphId, bool>>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
     /// The data directory, whose catalog records the epochs and the
@@ -728,6 +755,7 @@ impl ClusterNode {
                 registration: Mutex::new((knotrel_cluster::Revision::ZERO, String::new())),
                 creating: Mutex::default(),
                 move_slots: Mutex::default(),
+                held_moves: Mutex::default(),
                 gates: Arc::default(),
                 persistence,
                 owners: Arc::default(),
@@ -1181,6 +1209,29 @@ impl ClusterNode {
     /// This node's data directory: a node in cluster mode always has one.
     pub(crate) fn data_dir(&self) -> &Arc<crate::persistence::Persistence> {
         &self.inner.persistence
+    }
+
+    /// Takes the right to carry out, or to settle, the move of graph `id` to
+    /// this node; `None` while another task has it. Both work on the same
+    /// copy, intent file, reserved place and migration record, so an earlier
+    /// move settled during a new one could delete the new one's copy.
+    pub(crate) fn hold_move(&self, id: &knotrel_runtime::GraphId) -> Option<MoveHold<'_>> {
+        let held = &self.inner.held_moves;
+        let mut moves = held.lock();
+        if moves.contains_key(id) {
+            return None;
+        }
+        moves.insert(id.clone(), false);
+        Some(MoveHold {
+            held,
+            id: id.clone(),
+        })
+    }
+
+    /// Whether the task that holds the move of graph `id` has settled every
+    /// earlier one and carries out a new move ([`MoveHold::settled`]).
+    pub(crate) fn earlier_move_settled(&self, id: &knotrel_runtime::GraphId) -> bool {
+        self.inner.held_moves.lock().get(id) == Some(&true)
     }
 
     /// Reserves `graph`'s place in this node's registry for its move here,

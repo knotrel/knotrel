@@ -318,8 +318,12 @@ pub(crate) async fn migrate(
 /// move whose outcome cannot be read, or whose copy cannot be installed or
 /// claimed yet, is left for a later round. Also takes over, in the same
 /// way, a committed move of this process that is not taken over yet
-/// ([`take_over_committed`]).
+/// ([`take_over_committed`]). While another task settles the graph's move
+/// ([`ClusterNode::hold_move`]), nothing is done, and it is left for a later
+/// round; once that task carries out a new move, nothing of the earlier one
+/// is left, and the new one is that task's to settle.
 ///
+/// [`ClusterNode::hold_move`]: crate::cluster::ClusterNode::hold_move
 /// [`ClusterNode::reserve_move`]: crate::cluster::ClusterNode::reserve_move
 pub(crate) async fn recover(
     service: &Service,
@@ -327,6 +331,46 @@ pub(crate) async fn recover(
     id: knotrel_runtime::GraphId,
 ) -> bool {
     let cluster = service.cluster().expect("recovery runs in cluster mode");
+    let Some(_held) = cluster.hold_move(&id) else {
+        return cluster.earlier_move_settled(&id);
+    };
+    recover_held(service, graphs, cluster, id).await == Settled::Done
+}
+
+/// What settling a move left ([`recover_held`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Settled {
+    /// Nothing is left to do.
+    Done,
+    /// The move cannot be settled yet.
+    Later,
+    /// The move ended, but its copy or intent file cannot be deleted.
+    Kept,
+}
+
+impl Settled {
+    fn discarded(done: bool) -> Self {
+        if done { Self::Done } else { Self::Kept }
+    }
+}
+
+/// Whether an earlier move of graph `id` to this node left its copy or its
+/// intent file, so it is still to be settled ([`recover_held`]).
+pub(super) fn unfinished(graphs: &Graphs, id: &knotrel_runtime::GraphId) -> bool {
+    graphs.data_dir.as_ref().is_some_and(|data_dir| {
+        let root = data_dir.catalog().layout().root();
+        copy_dir(root, id.as_str()).exists() || intent_file(root, id.as_str()).exists()
+    })
+}
+
+/// [`recover`] for a caller that holds the graph's move
+/// ([`crate::cluster::ClusterNode::hold_move`]).
+pub(super) async fn recover_held(
+    service: &Service,
+    graphs: &Graphs,
+    cluster: &crate::cluster::ClusterNode,
+    id: knotrel_runtime::GraphId,
+) -> Settled {
     let root = graphs
         .data_dir
         .as_ref()
@@ -341,12 +385,12 @@ pub(crate) async fn recover(
     let entry = cluster.entry(graph).await;
     let (Ok(recovered), Ok(entry)) = (recovered, entry) else {
         tracing::warn!(graph = %id.as_str(), "the move's record or catalog entry cannot be read; retrying");
-        return false;
+        return Settled::Later;
     };
     // No move to this node is recorded: it ended.
     let Some(mut mv) = recovered else {
         cluster.release_move_slot(&id);
-        return discard(root, id.as_str()).await;
+        return Settled::discarded(discard(root, id.as_str()).await);
     };
     let this = entry
         .and_then(|entry| Move::of(service, graphs, cluster, id.clone(), &entry.value))
@@ -357,10 +401,10 @@ pub(crate) async fn recover(
     match (mv.status(), this) {
         // The installation reserves the graph's place first.
         (DestinationStatus::Committed, Some(this)) => match this.take_over(&mut mv).await {
-            Ok(_) | Err(MoveError::Ended) => true,
+            Ok(_) | Err(MoveError::Ended) => Settled::Done,
             Err(error) => {
                 tracing::warn!(graph = %id.as_str(), %error, "the committed move is not taken over yet; retrying");
-                false
+                Settled::Later
             }
         },
         // Aborted, lost (the record is another move's: clearing it is
@@ -372,7 +416,7 @@ pub(crate) async fn recover(
             cluster.release_move_slot(&id);
             let cleared = mv.clear(plane.as_ref()).await;
             warn_failed(id.as_str(), "clearing the migration record", cleared);
-            discard(root, id.as_str()).await
+            Settled::discarded(discard(root, id.as_str()).await)
         }
         // The abort's outcome is unknown ([`DestinationMove::recover`]
         // answers no other status).
@@ -382,7 +426,7 @@ pub(crate) async fn recover(
             | DestinationStatus::Cutover { .. }
             | DestinationStatus::Owner { .. },
             _,
-        ) => false,
+        ) => Settled::Later,
     }
 }
 
