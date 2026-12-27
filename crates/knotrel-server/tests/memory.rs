@@ -724,11 +724,22 @@ async fn a_full_deduplication_window_is_accounted() {
     let (status, body) = feeder.progress(100).await;
     assert_eq!(status, StatusCode::OK, "{body:?}");
     let full = graph_accounted(&app, &feeder.id).await;
-    // The first evictions leave deleted map slots, and the map grows its
-    // table once to make room; from then on the window stays the same size.
-    let (status, body) = feeder.progress(100).await;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    let full = graph_accounted(&app, &feeder.id).await.max(full);
+    // The evictions leave deleted map slots, and the map grows its table
+    // once to make room; from then on the window stays the same size. When it
+    // grows depends on the map's random hashes: nearly always within the next
+    // 100 events, about twice in a thousand runs later where the map probes
+    // 16 slots at a time (x86-64).
+    let mut grown = full;
+    for _ in 0..50 {
+        let (status, body) = feeder.progress(100).await;
+        assert_eq!(status, StatusCode::OK, "{body:?}");
+        grown = graph_accounted(&app, &feeder.id).await;
+        if grown > full {
+            break;
+        }
+    }
+    assert!(grown > full, "the map never grew its table: {full}");
+    let full = grown;
     // 100 entries of 64 + 64 + 200 string bytes, and 100 ring slots.
     assert!(
         full - empty >= 100 * (328 + 88),
