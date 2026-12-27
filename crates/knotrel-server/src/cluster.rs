@@ -530,8 +530,17 @@ impl WeakClusterNode {
 /// ([`ClusterNode::hold_move`]), given back when dropped.
 #[derive(Debug)]
 pub(crate) struct MoveHold<'a> {
-    held: &'a Mutex<std::collections::HashSet<knotrel_runtime::GraphId>>,
+    held: &'a Mutex<HashMap<knotrel_runtime::GraphId, bool>>,
     id: knotrel_runtime::GraphId,
+}
+
+impl MoveHold<'_> {
+    /// Records that nothing of an earlier move is left: what the graph has
+    /// here from now on is the holder's new move
+    /// ([`ClusterNode::earlier_move_settled`]).
+    pub(crate) fn settled(&self) {
+        self.held.lock().insert(self.id.clone(), true);
+    }
 }
 
 impl Drop for MoveHold<'_> {
@@ -570,8 +579,9 @@ struct Inner {
     /// each is installed or its move ends without it ([`ClusterNode::reserve_move`]).
     move_slots: Mutex<HashMap<knotrel_runtime::GraphId, knotrel_runtime::LoadingGraph<GraphState>>>,
     /// The graphs whose move to this node is being carried out or settled,
-    /// one task at a time for each ([`ClusterNode::hold_move`]).
-    held_moves: Mutex<std::collections::HashSet<knotrel_runtime::GraphId>>,
+    /// one task at a time for each ([`ClusterNode::hold_move`]), and whether
+    /// nothing of an earlier move is left ([`MoveHold::settled`]).
+    held_moves: Mutex<HashMap<knotrel_runtime::GraphId, bool>>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
     /// The data directory, whose catalog records the epochs and the
@@ -1207,10 +1217,21 @@ impl ClusterNode {
     /// move settled during a new one could delete the new one's copy.
     pub(crate) fn hold_move(&self, id: &knotrel_runtime::GraphId) -> Option<MoveHold<'_>> {
         let held = &self.inner.held_moves;
-        held.lock().insert(id.clone()).then(|| MoveHold {
+        let mut moves = held.lock();
+        if moves.contains_key(id) {
+            return None;
+        }
+        moves.insert(id.clone(), false);
+        Some(MoveHold {
             held,
             id: id.clone(),
         })
+    }
+
+    /// Whether the task that holds the move of graph `id` has settled every
+    /// earlier one and carries out a new move ([`MoveHold::settled`]).
+    pub(crate) fn earlier_move_settled(&self, id: &knotrel_runtime::GraphId) -> bool {
+        self.inner.held_moves.lock().get(id) == Some(&true)
     }
 
     /// Reserves `graph`'s place in this node's registry for its move here,

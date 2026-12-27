@@ -312,7 +312,7 @@ async fn a_move_is_never_settled_while_another_task_holds_the_graph() {
 }
 
 #[tokio::test]
-async fn an_earlier_move_that_cannot_be_settled_leaves_the_request_pending() {
+async fn an_earlier_copy_that_cannot_be_deleted_fails_the_request_with_the_reason() {
     let plane = MemoryControlPlane::new();
     let (n0, n1, id) = pair(&plane).await;
     // What was left is not marked as a migration's copy: it is not deleted.
@@ -321,11 +321,35 @@ async fn an_earlier_move_that_cannot_be_settled_leaves_the_request_pending() {
     std::fs::write(&unknown, b"not a copy's file").unwrap();
     request(&n0, &id, "n1").await;
     round(&n1.service, &graphs(&n1)).await;
-    assert_eq!(state(&n0, &id).await, Some(MoveRequestState::Pending));
+    let Some(MoveRequestState::Failed { reason }) = state(&n0, &id).await else {
+        panic!("the request did not fail");
+    };
+    assert!(reason.contains("cannot be deleted"), "{reason}");
     assert!(unknown.exists());
-    std::fs::remove_file(&unknown).unwrap();
-    round(&n1.service, &graphs(&n1)).await;
-    assert_eq!(owner(&n0, &id).await, "n1");
+    assert_eq!(owner(&n0, &id).await, "n0");
+}
+
+#[tokio::test]
+async fn recovery_does_not_wait_for_a_new_move_once_the_earlier_one_is_settled() {
+    let plane = MemoryControlPlane::new();
+    let (_n0, n1, id) = pair(&plane).await;
+    let left = leave_a_copy(&n1, &id);
+    let parsed = crate::graphs::graph_id(&id).unwrap();
+    let recover = async || {
+        super::super::destination::recover(&n1.service, &graphs(&n1), parsed.clone()).await
+    };
+    let held = n1.cluster().hold_move(&parsed).unwrap();
+    // The earlier move may still be there: a restarted node is not ready.
+    assert!(!recover().await);
+    // Its holder settled it and carries out a new move, whose copy and
+    // intent file are not touched: the node's recovery is done with it.
+    held.settled();
+    assert!(recover().await);
+    assert!(left.iter().all(|path| path.exists()));
+    // The next holder starts from an unsettled move again.
+    drop(held);
+    let _held = n1.cluster().hold_move(&parsed).unwrap();
+    assert!(!recover().await);
 }
 
 #[tokio::test]
