@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::error::{ImageError, StoreError};
+use crate::id_set::IdSet;
 
 /// Maximum length in bytes of every free text field (tenant ID, graph ID,
 /// metadata value, revision, source ID, source epoch, source position) and of
@@ -394,14 +395,11 @@ impl LogicalImage {
         if nodes.windows(2).any(|pair| pair[0].id == pair[1].id) {
             return Err(StoreError::InvalidImage("duplicate node ID".into()));
         }
-        let edges = edges.into_iter();
-        let mut canonical = Vec::with_capacity(edges.size_hint().0);
-        for edge in edges {
-            let Some(edge) = EdgeRecord::new(edge.low, edge.high, edge.enabled) else {
-                return Err(StoreError::InvalidImage("self-loop edge".into()));
-            };
-            canonical.push(edge);
-        }
+        let mut canonical = edges
+            .into_iter()
+            .map(|edge| EdgeRecord::new(edge.low, edge.high, edge.enabled))
+            .collect::<Option<Vec<EdgeRecord>>>()
+            .ok_or_else(|| StoreError::InvalidImage("self-loop edge".into()))?;
         canonical.sort_unstable();
         if canonical
             .windows(2)
@@ -409,10 +407,10 @@ impl LogicalImage {
         {
             return Err(StoreError::InvalidImage("duplicate edge".into()));
         }
-        let known = |id: u64| nodes.binary_search_by_key(&id, |node| node.id).is_ok();
+        let known = IdSet::new(nodes.iter().map(|node| node.id).collect());
         if canonical
             .iter()
-            .any(|edge| !known(edge.low) || !known(edge.high))
+            .any(|edge| !known.contains(edge.low) || !known.contains(edge.high))
         {
             return Err(StoreError::InvalidImage(
                 "edge endpoint is not a node".into(),

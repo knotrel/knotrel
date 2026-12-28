@@ -2,10 +2,12 @@
 //!
 //! Reflected polynomial `0x82F63B78`, initial value and final XOR `0xFFFF_FFFF`,
 //! as specified for iSCSI in RFC 3720, section 12.1 and appendix B.4. The
-//! implementation is the classic byte-at-a-time table method (Sarwate, "Computation
-//! of cyclic redundancy checks via table look-up", CACM 31(8), 1988): one table
-//! lookup, shift and XOR per byte, so `O(n)` time for `n` bytes in the worst
-//! case and a constant 1 KiB table built at compile time.
+//! implementation is table-driven (Sarwate, "Computation of cyclic redundancy
+//! checks via table look-up", CACM 31(8), 1988), 16 bytes at a time with one
+//! table per byte of the block ("slicing": Kounavis and Berry, "A Systematic
+//! Approach to Building High Performance Software-Based CRC Generators", ISCC
+//! 2005), and byte by byte for the rest: `O(n)` time for `n` bytes and a
+//! constant 16 KiB of tables built at compile time.
 //!
 //! The checksum detects accidental corruption: every error burst of at most 32
 //! bits, and any other error pattern with probability `1 - 2^-32`. It is not a
@@ -14,11 +16,15 @@
 /// Reflected CRC-32C polynomial.
 const POLYNOMIAL: u32 = 0x82F6_3B78;
 
-/// Lookup table: `TABLE[b]` is the CRC register update for byte value `b`.
-const TABLE: [u32; 256] = build_table();
+/// Bytes processed per step.
+const BLOCK: usize = 16;
 
-const fn build_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+/// Lookup tables: `TABLES[0][b]` is the CRC register update for byte value
+/// `b`, and `TABLES[k][b]` the same followed by `k` zero bytes.
+static TABLES: [[u32; 256]; BLOCK] = build_tables();
+
+const fn build_tables() -> [[u32; 256]; BLOCK] {
+    let mut tables = [[0u32; 256]; BLOCK];
     let mut byte = 0;
     while byte < 256 {
         let mut crc = byte as u32;
@@ -31,10 +37,20 @@ const fn build_table() -> [u32; 256] {
             };
             bit += 1;
         }
-        table[byte] = crc;
+        tables[0][byte] = crc;
         byte += 1;
     }
-    table
+    let mut zeros = 1;
+    while zeros < BLOCK {
+        let mut byte = 0;
+        while byte < 256 {
+            let crc = tables[zeros - 1][byte];
+            tables[zeros][byte] = (crc >> 8) ^ tables[0][(crc & 0xFF) as usize];
+            byte += 1;
+        }
+        zeros += 1;
+    }
+    tables
 }
 
 /// Incremental CRC-32C state.
@@ -57,8 +73,20 @@ impl Crc32c {
     /// Adds `bytes` to the checksum. `O(bytes.len())`.
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         let mut crc = self.register;
-        for &byte in bytes {
-            crc = (crc >> 8) ^ TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
+        let (blocks, rest) = bytes.as_chunks::<BLOCK>();
+        for block in blocks {
+            // The register only reaches the first four bytes of the block.
+            let mut mixed = *block;
+            for (byte, add) in mixed.iter_mut().zip(crc.to_le_bytes()) {
+                *byte ^= add;
+            }
+            crc = 0;
+            for (table, &byte) in TABLES.iter().rev().zip(&mixed) {
+                crc ^= table[usize::from(byte)];
+            }
+        }
+        for &byte in rest {
+            crc = (crc >> 8) ^ TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize];
         }
         self.register = crc;
     }
@@ -93,11 +121,38 @@ mod tests {
         assert_eq!(crc32c(&[]), 0);
     }
 
-    /// The table evaluated at run time equals the compile-time one.
+    /// The tables evaluated at run time equal the compile-time ones.
     #[test]
-    fn table_matches_its_builder() {
-        assert_eq!(build_table(), TABLE);
-        assert_eq!(TABLE[128], POLYNOMIAL);
+    fn tables_match_their_builder() {
+        assert_eq!(build_tables(), TABLES);
+        assert_eq!(TABLES[0][128], POLYNOMIAL);
+    }
+
+    /// The definition, one bit at a time.
+    fn bitwise(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(u32::MAX, |crc, &byte| {
+            (0..8).fold(crc ^ u32::from(byte), |crc, _| {
+                (crc >> 1) ^ (POLYNOMIAL * (crc & 1))
+            })
+        })
+    }
+
+    #[test]
+    fn blocks_and_rests_match_the_definition() {
+        let mut state = 1u64;
+        let data: Vec<u8> = (0..200)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                (state >> 56) as u8
+            })
+            .collect();
+        for start in 0..BLOCK {
+            for end in start..data.len() {
+                assert_eq!(crc32c(&data[start..end]), bitwise(&data[start..end]));
+            }
+        }
     }
 
     #[test]

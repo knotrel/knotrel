@@ -144,6 +144,7 @@ mod error;
 mod format;
 pub mod formats;
 mod fsio;
+mod id_set;
 mod image;
 mod local;
 mod store;
