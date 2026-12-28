@@ -6393,6 +6393,7 @@ experimental impl core::marker::Unpin for knotrel_runtime::RecoveryReport
 internal     impl core::marker::UnsafeUnpin for knotrel_runtime::RecoveryReport
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::RecoveryReport
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::RecoveryReport
+experimental knotrel_runtime::open_checkpointed
 experimental knotrel_runtime::recover
 experimental knotrel_runtime::AdmitError::Fenced
 experimental knotrel_runtime::AdmitError::Fenced::0

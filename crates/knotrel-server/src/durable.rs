@@ -717,7 +717,7 @@ pub(crate) fn stage_import(
 
 /// Opens the files of [`stage_import`] in `dirs` and pairs them with
 /// `graph`, the engine built from the same image, instead of building it
-/// again. The checkpoint is read back and verified. Blocking.
+/// again. The checkpoint is read back once and verified. Blocking.
 ///
 /// # Errors
 ///
@@ -731,34 +731,19 @@ pub(crate) fn open_imported(
     let options = options(config);
     let (log, _) = LocalLogStore::open(&dirs.wal, id, log_options(options))
         .map_err(|error| format!("cannot open the log of graph {id}: {error}"))?;
-    let mut graph = Some(graph);
-    let recovered = knotrel_runtime::recover(
+    let (log, report) = knotrel_runtime::open_checkpointed(
         DurableStores {
             graph_id: id.to_owned(),
             log: Arc::new(log),
             checkpoints: Arc::new(checkpoint_store(&dirs.snapshots)?),
             options,
         },
-        |image, position| {
-            let counts = |graph: &ServiceGraph| (graph.node_count(), graph.edge_count());
-            let graph = graph
-                .take_if(|graph| {
-                    image.is_some_and(|image| {
-                        (image.nodes().len(), image.edges().len()) == counts(graph)
-                    })
-                })
-                .ok_or("the checkpoint does not hold the imported graph")?;
-            let mut sync = GraphSync::new(config.dedup_window_size());
-            sync.restore_version(StateVersion::from(position.get()));
-            Ok((graph, sync))
-        },
-        |_, _| Err("the log of an imported graph is not empty".into()),
+        graph.node_count() as u64,
+        graph.edge_count() as u64,
     )
     .map_err(|error| format!("cannot open imported graph {id}: {error}"))?;
-    let Recovered {
-        state, log, report, ..
-    } = recovered;
-    let (graph, sync) = state;
+    let mut sync = GraphSync::new(config.dedup_window_size());
+    sync.restore_version(StateVersion::from(report.position.get()));
     Ok(OpenedGraph {
         graph,
         sync,
