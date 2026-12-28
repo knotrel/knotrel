@@ -545,7 +545,12 @@ range. Console 1.7.0 was verified on 2026-12-15 against the server built from
 the release branch (version 1.7.0, `d725a1e`) and against server 1.6.0 built
 from tag `v1.6.0` (`33ee0d6`): browser tests, Chromium and Firefox, 38 of 38
 against each server. Server 1.5 was not tested again with console 1.7, so it
-is outside the 1.7 range; console 1.6 keeps its range.
+is outside the 1.7 range; console 1.6 keeps its range. Console 1.8.0 was
+verified on 2026-12-28 against the server built from the release branch
+(version 1.8.0, `1620ca1`) and against server 1.7.0 built from tag `v1.7.0`
+(`cc2883c`): browser tests on Linux, Chromium and Firefox, 38 of 38 against
+each server. Server 1.6 was not tested again with console 1.8, so it is
+outside the 1.8 range; console 1.7 keeps its range.
 
 Within a supported server version, the server flags decide what is available;
 see [Server flags, in short](#server-flags-in-short).
