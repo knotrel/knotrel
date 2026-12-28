@@ -44,8 +44,9 @@
 //! growth is amortized `O(1)` and can cause latency spikes. Space is
 //! `O(V + E)` words.
 
-use crate::{GraphError, NodeId, memory};
+use crate::{GraphError, GraphLimits, NodeId, memory};
 use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 
 /// Absent handle.
 const NONE: u32 = u32::MAX;
@@ -268,6 +269,154 @@ impl ClusterForestGraph {
     /// Creates an empty graph in O(1).
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Builds the graph of `nodes` and `edges` at once: the structure that
+    /// registering every vertex and then linking every edge gives. All
+    /// vertices are then registered before the first link, so every edge gets
+    /// level `L_max` (ADR 0014, 5.3) and each component with an edge is one
+    /// level-`L_max` cluster whose children are its vertices.
+    ///
+    /// Absent endpoints are registered and repeated nodes or edges ignored.
+    /// Returns `None` if a self-loop or a limit (`limits` or
+    /// [`max_elements`]) would make an insertion fail; inserting one by one
+    /// then gives the exact first error.
+    ///
+    /// Expected `O(V + E log V)`, the logarithm from union-find with path
+    /// halving but no ranks; `O(V + E)` space.
+    pub(crate) fn from_edges(
+        limits: GraphLimits,
+        nodes: &[NodeId],
+        edges: &[(NodeId, NodeId)],
+    ) -> Option<Self> {
+        let bound = |limit: Option<usize>| limit.unwrap_or(usize::MAX).min(max_elements());
+        let (max_nodes, max_edges) = (bound(limits.max_nodes), bound(limits.max_edges));
+        let mut graph = Self::new();
+        graph.ids.reserve(nodes.len().min(max_nodes));
+        graph.vertex_lists.reserve(nodes.len().min(max_nodes));
+        // A component of n vertices adds at most n local-tree and cluster nodes.
+        graph.nodes.reserve(2 * nodes.len().min(max_nodes));
+        for &node in nodes {
+            graph.register_within(node, max_nodes)?;
+        }
+
+        // No cluster exists yet, so handles are the indices of the vertices.
+        graph.edges.reserve(edges.len().min(max_edges));
+        graph.edge_index.reserve(edges.len().min(max_edges));
+        for &(source, target) in edges {
+            if source == target {
+                return None;
+            }
+            let a = graph.register_within(source, max_nodes)?;
+            let b = graph.register_within(target, max_nodes)?;
+            let Entry::Vacant(slot) = graph.edge_index.entry(Self::key(a, b)) else {
+                continue;
+            };
+            if graph.edges.len() >= max_edges {
+                return None;
+            }
+            slot.insert(graph.edges.len() as u32);
+            graph.edges.push(EdgeRecord {
+                ends: [a, b],
+                level: 0,
+                position: [0, 0],
+            });
+        }
+        graph.fill_top_level();
+        graph.build_components();
+        Some(graph)
+    }
+
+    /// The handle of `node`, registered if absent; `None` beyond `limit`.
+    fn register_within(&mut self, node: NodeId, limit: usize) -> Option<u32> {
+        match self.ids.get(&node) {
+            Some(&vertex) => Some(vertex),
+            None if self.ids.len() >= limit => None,
+            None => Some(self.register(node)),
+        }
+    }
+
+    /// Bulk construction: puts every edge at `L_max`, in level lists of the
+    /// exact size.
+    fn fill_top_level(&mut self) {
+        let level = self.max_level;
+        let mut degrees = vec![0u32; self.nodes.len()];
+        for edge in &self.edges {
+            for end in edge.ends {
+                degrees[end as usize] += 1;
+            }
+        }
+        for (vertex, &degree) in degrees.iter().enumerate().filter(|&(_, &d)| d > 0) {
+            self.nodes[vertex].bitmap = level_bit(level);
+            let edges = Vec::with_capacity(degree as usize);
+            self.list_bytes += memory::vec_bytes(&edges);
+            let lists = vec![LevelList { level, edges }];
+            self.list_bytes += memory::vec_bytes(&lists);
+            self.vertex_lists[vertex] = lists;
+        }
+        for (index, edge) in self.edges.iter_mut().enumerate() {
+            edge.level = level;
+            for end in 0..2 {
+                let list = &mut self.vertex_lists[edge.ends[end] as usize][0].edges;
+                edge.position[end] = list.len() as u32;
+                list.push(index as u32);
+            }
+        }
+    }
+
+    /// Bulk construction: stores each component with an edge as one
+    /// level-`L_max` cluster over its vertices, in handle order.
+    fn build_components(&mut self) {
+        /// The root of `x`, with path halving.
+        fn find(parent: &mut [u32], mut x: u32) -> u32 {
+            while parent[x as usize] != x {
+                parent[x as usize] = parent[parent[x as usize] as usize];
+                x = parent[x as usize];
+            }
+            x
+        }
+        let vertices = self.nodes.len() as u32;
+        let mut parent: Vec<u32> = (0..vertices).collect();
+        for edge in &self.edges {
+            let a = find(&mut parent, edge.ends[0]);
+            let b = find(&mut parent, edge.ends[1]);
+            parent[a.max(b) as usize] = a.min(b);
+        }
+        // Counting sort of the vertices by component: `next[root]` is where
+        // the component's next vertex goes.
+        let mut sizes = vec![0u32; vertices as usize];
+        for vertex in 0..vertices {
+            let root = find(&mut parent, vertex);
+            parent[vertex as usize] = root;
+            sizes[root as usize] += 1;
+        }
+        let mut next = Vec::with_capacity(vertices as usize);
+        let mut start = 0;
+        for &size in &sizes {
+            next.push(start);
+            start += size;
+        }
+        let mut members = vec![0u32; vertices as usize];
+        for vertex in 0..vertices {
+            let at = &mut next[parent[vertex as usize] as usize];
+            members[*at as usize] = vertex;
+            *at += 1;
+        }
+        drop((parent, next));
+        let mut start = 0;
+        for &size in &sizes {
+            let component = &members[start..start + size as usize];
+            start += size as usize;
+            if component.len() < 2 {
+                continue;
+            }
+            let cluster = self.new_cluster(self.max_level);
+            let mut slots = [NONE; RANK_SLOTS];
+            for &vertex in component {
+                self.slot_insert(&mut slots, vertex);
+            }
+            self.hang_rank_trees(cluster, &slots);
+        }
     }
 
     /// Whether `node` is registered; expected O(1).

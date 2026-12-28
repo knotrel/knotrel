@@ -196,6 +196,8 @@ impl ConnectivityGraph {
 
     /// Builds an owned graph by registering `nodes`, then inserting `edges`,
     /// in the supplied order using [`Self::add_node`] and [`Self::link`].
+    /// [`EngineConfig::ClusterForest`] builds the same graph in one pass,
+    /// which is several times faster, with the same errors.
     ///
     /// Duplicate nodes and duplicate/reversed edges are no-ops, including at
     /// capacity. Edges create missing endpoints; `nodes` is not a closed universe.
@@ -243,6 +245,14 @@ impl ConnectivityGraph {
         nodes: &[NodeId],
         edges: &[(NodeId, NodeId)],
     ) -> Result<Self, GraphError> {
+        if engine == EngineConfig::ClusterForest
+            && let Some(graph) = ClusterForestGraph::from_edges(limits, nodes, edges)
+        {
+            return Ok(Self {
+                limits,
+                backend: Backend::ClusterForest(Box::new(graph)),
+            });
+        }
         let mut graph = Self::with_limits(engine, limits);
         for &node in nodes {
             graph.add_node(node)?;
