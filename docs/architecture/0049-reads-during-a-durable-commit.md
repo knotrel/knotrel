@@ -322,8 +322,22 @@ One of the three rounds with the wait alone left 2.8 % of the requests unsent.
   answer, and a graph reuses one set of tables), 10 rounds against main gave a
   mean of -3.9 % and -8.9 % for B, and -2.0 % and -11.7 % for both switches, on
   `cluster-forest` and `compact-bfs`. The upper ends of the 95 % intervals were
-  below zero, so the memory check would now be a go. The load time was not
-  measured again.
+  below zero, so the memory check would now be a go.
+- **The load measured again with that fix, on 2026-12-29.** Research branch at
+  `28a16e6`, 1M nodes and 4M edges, seed 455, 16 connections, 6 rounds with
+  the order of the variants rotated, 1-minute load average 2.1 to 3.6. Median
+  load time, and change from both switches off:
+
+  | Engine | Off | B | Both |
+  | --- | ---: | ---: | ---: |
+  | `cluster-forest` | 7.38 s | 7.79 s, +5.5 % | 7.79 s, +5.5 % |
+  | `compact-bfs` | 3.75 s | 4.01 s, +7.0 % | 3.94 s, +5.2 % |
+
+  Both engines are now a go. An earlier single round, run right after a build
+  at a load average of 3.8 to 6.1, is left out because its order was not
+  balanced; with it B is at +5.5 % and +6.9 %. Single rounds of B on
+  `compact-bfs` ranged from +3.8 % to +10.3 %. The peak memory in these loads
+  was 4.4 % and 0.3 % below off.
 - **The wait and the update ceiling.** Four writers sending as fast as they
   can went from about 690 to 1,090 updates/s with a Rust client, and from about
   660 to 770 with a Python one, probably because its writers often return
@@ -338,12 +352,14 @@ One of the three rounds with the wait alone left 2.8 % of the requests unsent.
 
 ## Recommendation
 
-**Keep B as the direction, but do not adopt it yet.** The prototype removes
-the wait of the queries and passed every correctness check. It first failed the
-memory threshold on both engines; after a small fix it is below main. The load
-on `compact-bfs` was between the two columns and has to be measured again with
-that fix. F would avoid the
-planner, but it leaves queries waiting for about half a sync.
+**Adopt B, for 1.9.0.** The prototype removes the wait of the queries and
+passed every correctness check. It first failed the memory threshold on both
+engines and was between the two columns for the load on `compact-bfs`; after a
+small fix both checks are a go. The other checks were not repeated after the
+fix. The product version must pass all of them again, on a base that includes
+the short wait of ADR 0050 and the lifecycle, cluster and metrics paths that
+the prototype leaves out. F would avoid the planner, but it leaves queries
+waiting for about half a sync.
 
 **Consider the wait for a fuller group on its own, first.** It is a much
 smaller change that leaves the order of apply, sync and visibility as it is,
@@ -384,7 +400,7 @@ better target, before the replication work builds on the current lock.
 
 ## Decision requested
 
-1. Whether to repeat the load check of B with the memory fix, before any
-   decision on the product.
+1. Whether to accept decisions 1 to 5 and build the product version for
+   1.9.0, with the new failure described in Consequences.
 2. The wait for a fuller group is decided in
    [#459](https://github.com/knotrel/knotrel/pull/459), not here.
