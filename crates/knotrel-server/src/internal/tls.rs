@@ -50,7 +50,7 @@ use crate::cluster::telemetry::ClusterTelemetry;
 pub(crate) const RELOAD_EVERY: Duration = Duration::from_secs(30);
 
 /// The ALPN protocol both ends offer.
-const ALPN: &[u8] = b"http/1.1";
+pub(crate) const ALPN: &[u8] = b"http/1.1";
 
 /// The paths of the material (`KNOTREL_CLUSTER_INTERNAL_CA_FILE`,
 /// `_CERT_FILE`, `_KEY_FILE`), all PEM.
@@ -86,13 +86,14 @@ impl std::fmt::Debug for Material {
 /// needs CMake and a C toolchain in every build. `ring` has no
 /// post-quantum key exchange, which is why rustls marks it deprecated;
 /// ADR 0034 decision 5 says so.
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     #[expect(deprecated, reason = "ring keeps the build free of CMake; see above")]
     let provider = rustls::crypto::ring::default_provider();
     Arc::new(provider)
 }
 
-fn read(what: &str, path: &Path) -> Result<Vec<u8>, String> {
+/// The contents of the `what` at `path`.
+pub(crate) fn read(what: &str, path: &Path) -> Result<Vec<u8>, String> {
     std::fs::read(path)
         .map_err(|error| format!("cannot read the {what} {}: {error}", path.display()))
 }
@@ -121,6 +122,48 @@ pub(crate) fn server_name(host: &str) -> Option<ServerName<'static>> {
     ServerName::try_from(host.to_owned()).ok()
 }
 
+/// The refusal of the `what` at `path`.
+fn invalid(what: &str, path: &Path, detail: &dyn std::fmt::Display) -> String {
+    format!("invalid {what} {}: {detail}", path.display())
+}
+
+/// The certificate chain and key of a listener from the PEM contents of
+/// their files; `kind` names the files in errors.
+///
+/// # Errors
+///
+/// A file without a usable certificate or key, or a key that does not match
+/// the certificate.
+pub(crate) fn own_certificate(
+    kind: &str,
+    (cert, chain_pem): (&Path, &[u8]),
+    (key, key_pem): (&Path, &[u8]),
+) -> Result<(Vec<CertificateDer<'static>>, CertifiedKey), String> {
+    let cert_file = format!("{kind} certificate file");
+    let key_file = format!("{kind} key file");
+    let chain = CertificateDer::pem_slice_iter(chain_pem)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| invalid(&cert_file, cert, &error))?;
+    if chain.is_empty() {
+        return Err(invalid(&cert_file, cert, &"no certificate"));
+    }
+    let private =
+        PrivateKeyDer::from_pem_slice(key_pem).map_err(|error| invalid(&key_file, key, &error))?;
+    // `from_der` also refuses a key that does not match the certificate.
+    let certified =
+        CertifiedKey::from_der(chain.clone(), private, &provider()).map_err(|error| {
+            invalid(
+                &key_file,
+                key,
+                &format!(
+                    "{error} (keys are ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 \
+                     bits, and must match the certificate)"
+                ),
+            )
+        })?;
+    Ok((chain, certified))
+}
+
 /// The PEM files' contents, compared between reloads.
 type Contents = [Vec<u8>; 3];
 
@@ -137,9 +180,6 @@ fn contents(files: &TlsFiles) -> Result<Contents, String> {
 /// advertise URL has host `own_host`.
 fn build(files: &TlsFiles, contents: &Contents, own_host: &str) -> Result<Material, String> {
     let [ca, chain_pem, key_pem] = contents;
-    let invalid = |what: &str, path: &Path, detail: &dyn std::fmt::Display| {
-        format!("invalid {what} {}: {detail}", path.display())
-    };
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(ca) {
         let cert = cert.map_err(|error| invalid("internal CA file", &files.ca, &error))?;
@@ -150,30 +190,9 @@ fn build(files: &TlsFiles, contents: &Contents, own_host: &str) -> Result<Materi
     if roots.is_empty() {
         return Err(invalid("internal CA file", &files.ca, &"no certificate"));
     }
-    let chain = CertificateDer::pem_slice_iter(chain_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| invalid("internal certificate file", &files.cert, &error))?;
-    let Some((end_entity, intermediates)) = chain.split_first() else {
-        return Err(invalid(
-            "internal certificate file",
-            &files.cert,
-            &"no certificate",
-        ));
-    };
-    let key = PrivateKeyDer::from_pem_slice(key_pem)
-        .map_err(|error| invalid("internal key file", &files.key, &error))?;
+    let (chain, certified) =
+        own_certificate("internal", (&files.cert, chain_pem), (&files.key, key_pem))?;
     let provider = provider();
-    // `from_der` also refuses a key that does not match the certificate.
-    let certified = CertifiedKey::from_der(chain.clone(), key, &provider).map_err(|error| {
-        invalid(
-            "internal key file",
-            &files.key,
-            &format!(
-                "{error} (keys are ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 \
-                     bits, and must match the certificate)"
-            ),
-        )
-    })?;
     let roots = Arc::new(roots);
     // Building a verifier fails only without roots, refused above.
     let client_verifier =
@@ -185,8 +204,8 @@ fn build(files: &TlsFiles, contents: &Contents, own_host: &str) -> Result<Materi
             .build()
             .expect("the internal CA file has a certificate");
     check_own(
-        end_entity,
-        intermediates,
+        &chain[0],
+        &chain[1..],
         own_host,
         server_verifier.as_ref(),
         client_verifier.as_ref(),

@@ -1,6 +1,7 @@
 //! Startup-only configuration loading and validation.
 
 use crate::auth::{AuditLevel, Authentication, GatewayIdentity, PeerRange, RateLimit};
+use crate::listener_tls::ListenerTls;
 use knotrel_cluster::{ClusterNodeId, MAX_URL_BYTES};
 use knotrel_core::{EngineConfig, GraphLimits};
 use knotrel_runtime::TenantQuotas;
@@ -96,10 +97,13 @@ enum Setting {
     ClusterInternalCaFile,
     ClusterInternalCertFile,
     ClusterInternalKeyFile,
+    Tls,
+    TlsCertFile,
+    TlsKeyFile,
 }
 
 impl Setting {
-    const ALL: [Self; 61] = [
+    const ALL: [Self; 64] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -161,6 +165,9 @@ impl Setting {
         Self::ClusterInternalCaFile,
         Self::ClusterInternalCertFile,
         Self::ClusterInternalKeyFile,
+        Self::Tls,
+        Self::TlsCertFile,
+        Self::TlsKeyFile,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -226,6 +233,9 @@ impl Setting {
             Self::ClusterInternalCaFile => "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
             Self::ClusterInternalCertFile => "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
             Self::ClusterInternalKeyFile => "KNOTREL_CLUSTER_INTERNAL_KEY_FILE",
+            Self::Tls => "KNOTREL_TLS",
+            Self::TlsCertFile => "KNOTREL_TLS_CERT_FILE",
+            Self::TlsKeyFile => "KNOTREL_TLS_KEY_FILE",
         }
     }
 
@@ -277,6 +287,7 @@ pub struct ServerConfig {
     backup_dir: Option<std::path::PathBuf>,
     storage_format_upgrade: bool,
     cluster: Option<ClusterSettings>,
+    listener_tls: Option<std::sync::Arc<ListenerTls>>,
 }
 
 /// The memory budgets and residency settings (experimental, new in 1.4,
@@ -355,6 +366,7 @@ impl Default for ServerConfig {
             backup_dir: None,
             storage_format_upgrade: false,
             cluster: None,
+            listener_tls: None,
         }
     }
 }
@@ -536,6 +548,7 @@ impl ServerConfig {
             backup_dir: None,
             storage_format_upgrade: false,
             cluster: None,
+            listener_tls: None,
         })
     }
 
@@ -737,6 +750,60 @@ impl ServerConfig {
     pub fn with_authentication(mut self, authentication: Authentication) -> Self {
         self.authentication = authentication;
         self
+    }
+
+    /// Serves the client listener over TLS only (`KNOTREL_TLS=server`,
+    /// experimental, new in 1.9, [ADR 0036]), with the PEM certificate chain
+    /// in `cert_file`, the server's certificate first, and its PEM key in
+    /// `key_file`.
+    ///
+    /// [`crate::serve()`] then accepts TLS 1.2 and 1.3 and nothing else on its
+    /// listener, probes and metrics included, and reads the two files again
+    /// every 30 seconds: files that changed and load apply to new
+    /// connections, files that do not load keep the previous ones. A client
+    /// must complete the handshake within [`Self::header_read_timeout`]. A
+    /// connection beyond [`Self::max_connections`] is closed without an
+    /// answer.
+    ///
+    /// TLS encrypts the traffic and identifies the server. It does not
+    /// identify clients, so gateway identity headers are never trusted on
+    /// this listener.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_TLS` if a file cannot be read or
+    /// parsed, if the key does not match the certificate, or if this
+    /// configuration uses [`Authentication::gateway_identity`]. Selecting it
+    /// afterwards makes the routers panic.
+    ///
+    /// [ADR 0036]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0036-client-listener-tls.md
+    pub fn with_tls(
+        mut self,
+        cert_file: impl Into<std::path::PathBuf>,
+        key_file: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        if self.authentication.gateway().is_some() {
+            return Err(ConfigError(format!(
+                "{}=server cannot be used with {}=gateway-identity: a TLS listener accepts any \
+                 client, so the identity headers cannot be trusted",
+                Setting::Tls,
+                Setting::Auth
+            )));
+        }
+        let tls = ListenerTls::load(cert_file.into(), key_file.into())
+            .map_err(|error| ConfigError(format!("{}=server: {error}", Setting::Tls)))?;
+        self.listener_tls = Some(std::sync::Arc::new(tls));
+        Ok(self)
+    }
+
+    /// Reports whether the client listener serves TLS ([`Self::with_tls`]).
+    pub fn tls(&self) -> bool {
+        self.listener_tls.is_some()
+    }
+
+    /// The client listener's TLS material, if it serves TLS.
+    pub(crate) fn listener_tls(&self) -> Option<&std::sync::Arc<ListenerTls>> {
+        self.listener_tls.as_ref()
     }
 
     /// Returns the selected authentication extension.
@@ -1633,6 +1700,10 @@ impl ServerConfig {
     /// ([`ClusterSettings::with_cutover_timeout`]). Every `KNOTREL_CLUSTER_*`
     /// variable is refused unless `KNOTREL_CLUSTER=true`.
     ///
+    /// `KNOTREL_TLS` (experimental, new in 1.9) is `off` (default) or
+    /// `server`, which needs `KNOTREL_TLS_CERT_FILE` and
+    /// `KNOTREL_TLS_KEY_FILE` ([`Self::with_tls`]).
+    ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
     /// Unrelated environment variables are ignored, and so are the variables
@@ -1953,6 +2024,7 @@ impl ServerConfig {
         } else {
             config
         };
+        let config = with_tls_settings(config, &settings)?;
         // Validated before any directory is opened, attached after.
         let cluster = cluster_settings(&settings, config.address)?;
         // Last: opening a directory has effects (creation, lock), so it
@@ -1974,6 +2046,36 @@ impl ServerConfig {
             Some(cluster) => config.with_cluster(cluster),
             None => Ok(config),
         }
+    }
+}
+
+/// Applies `KNOTREL_TLS` and its files to `config`: the files are required
+/// with `server` and refused with `off`.
+fn with_tls_settings(
+    config: ServerConfig,
+    settings: &BTreeMap<Setting, String>,
+) -> Result<ServerConfig, ConfigError> {
+    const FILES: [Setting; 2] = [Setting::TlsCertFile, Setting::TlsKeyFile];
+    match settings.get(&Setting::Tls).map(String::as_str) {
+        None | Some("off") => match FILES.iter().find(|key| settings.contains_key(key)) {
+            Some(key) => Err(ConfigError(format!(
+                "{key} requires {}=server",
+                Setting::Tls
+            ))),
+            None => Ok(config),
+        },
+        Some("server") => {
+            let [cert, key] = FILES.map(|key| {
+                settings
+                    .get(&key)
+                    .ok_or_else(|| ConfigError(format!("{}=server needs {key}", Setting::Tls)))
+            });
+            config.with_tls(cert?, key?)
+        }
+        Some(_) => Err(ConfigError(format!(
+            "{} must be off or server",
+            Setting::Tls
+        ))),
     }
 }
 
@@ -3414,6 +3516,9 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
                 "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
                 "KNOTREL_CLUSTER_INTERNAL_KEY_FILE",
+                "KNOTREL_TLS",
+                "KNOTREL_TLS_CERT_FILE",
+                "KNOTREL_TLS_KEY_FILE",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -3998,6 +4103,77 @@ pub(crate) mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn listener_tls_needs_its_files_and_refuses_gateway_identity() {
+        use crate::internal::tls::test_certs::pem;
+        let vars = |pairs: &[(&str, &str)]| {
+            ServerConfig::from_variables(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            )
+        };
+        let file = |name: &str| pem(name).to_str().unwrap().to_owned();
+        let (cert, key, other) = (file("n1"), file("n1-key"), file("n2-key"));
+        let files = [
+            ("KNOTREL_TLS_CERT_FILE", cert.as_str()),
+            ("KNOTREL_TLS_KEY_FILE", key.as_str()),
+        ];
+        let server = ("KNOTREL_TLS", "server");
+        assert!(vars(&[server, files[0], files[1]]).unwrap().tls());
+        assert!(!vars(&[]).unwrap().tls());
+        assert!(!vars(&[("KNOTREL_TLS", "off")]).unwrap().tls());
+        for (settings, expected) in [
+            (
+                vec![("KNOTREL_TLS", "mutual")],
+                "KNOTREL_TLS must be off or server",
+            ),
+            (
+                vec![server, files[1]],
+                "KNOTREL_TLS=server needs KNOTREL_TLS_CERT_FILE",
+            ),
+            (
+                vec![server, files[0]],
+                "KNOTREL_TLS=server needs KNOTREL_TLS_KEY_FILE",
+            ),
+            (
+                vec![files[1]],
+                "KNOTREL_TLS_KEY_FILE requires KNOTREL_TLS=server",
+            ),
+            (
+                vec![("KNOTREL_TLS", "off"), files[0]],
+                "KNOTREL_TLS_CERT_FILE requires KNOTREL_TLS=server",
+            ),
+            (
+                vec![server, files[0], ("KNOTREL_TLS_KEY_FILE", &other)],
+                "KNOTREL_TLS=server: invalid TLS key file",
+            ),
+            (
+                vec![
+                    server,
+                    files[0],
+                    files[1],
+                    ("KNOTREL_AUTH", "gateway-identity"),
+                ],
+                "KNOTREL_TLS=server cannot be used with KNOTREL_AUTH=gateway-identity",
+            ),
+        ] {
+            let error = vars(&settings).unwrap_err().to_string();
+            assert!(error.starts_with(expected), "{settings:?}: {error}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "gateway identity headers are not trusted on a TLS listener")]
+    fn gateway_identity_selected_after_tls_builds_no_router() {
+        use crate::internal::tls::test_certs::pem;
+        let config = ServerConfig::default()
+            .with_tls(pem("n1"), pem("n1-key"))
+            .unwrap()
+            .with_authentication(Authentication::gateway_identity(GatewayIdentity::new()));
+        let _ = crate::router_with_config(config);
     }
 
     #[test]

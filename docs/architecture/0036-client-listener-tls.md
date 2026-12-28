@@ -5,7 +5,9 @@ for [#402](https://github.com/knotrel/knotrel/issues/402) and
 [#223](https://github.com/knotrel/knotrel/issues/223) part 2, a 1.8.0 stretch
 goal. The maintainer approved the direction on 2026-12-17, choosing option A
 for Q7: gateway identity is refused on a TLS listener until #410. Final
-approval is pending. Nothing is implemented. This ADR amends
+approval is pending. An implementation for 1.9.0 is proposed for
+[#416](https://github.com/knotrel/knotrel/issues/416) (2026-12-29); it is
+merged only if this ADR is accepted. This ADR amends
 [ADR 0017](0017-authentication-and-trust-boundary.md) decision 4; the pending
 amendment is noted in that file.
 

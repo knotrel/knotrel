@@ -103,6 +103,7 @@ impl Metrics {
         service: Service,
         lifecycle: Lifecycle,
         backups: &crate::backup::Backups,
+        tls: Option<&crate::listener_tls::ListenerTls>,
     ) -> Arc<Self> {
         let mut registry = Registry::default();
         let requests = Family::<RequestLabels, Counter>::default();
@@ -122,6 +123,9 @@ impl Metrics {
             telemetry.register(&mut registry);
         }
         backups.register(&mut registry);
+        if let Some(tls) = tls {
+            tls.register(&mut registry);
+        }
         if let Some(cluster) = service.cluster() {
             cluster
                 .telemetry()

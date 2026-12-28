@@ -440,6 +440,7 @@ aliases) are reserved and ignored, so one environment file can serve both.
 | --- | --- | --- |
 | `KNOTREL_ADDR` | `127.0.0.1:8080` | IP address and port; non-loopback needs `KNOTREL_ALLOW_NON_LOOPBACK=true` |
 | `KNOTREL_ALLOW_NON_LOOPBACK` | `false` | `true` permits a non-loopback `KNOTREL_ADDR` (no auth/TLS; see [trust model](docs/http-api.md#trust-model)) |
+| `KNOTREL_TLS` | `off` | Experimental (new in 1.9): `server` makes the listener accept only TLS, with `KNOTREL_TLS_CERT_FILE` and `KNOTREL_TLS_KEY_FILE` ([guide](docs/deployment.md#tls-on-the-client-listener)) |
 | `KNOTREL_MODE` | `standalone` | `standalone` or `source_managed` (alternative spelling `source-managed`); the latter requires an external feeder |
 | `KNOTREL_ENGINE` | `compact-bfs` | `compact-bfs`, experimental `ett` or `hdt` (or `cluster-forest`, since 1.1); see [Choosing an engine](docs/choosing-an-engine.md) |
 | `KNOTREL_MAX_PENDING_JOBS` | `32` | Positive limit on queued plus running graph jobs |

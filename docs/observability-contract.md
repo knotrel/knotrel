@@ -2059,3 +2059,23 @@ reason and outcome.
 histogram update per claim and renewal, one counter update per audit event,
 authentication and probe, and two node reads per scrape; not
 measured, and no performance claim is made.
+
+## 28. Client listener TLS metrics (experimental, new in 1.9)
+
+Registered only with `KNOTREL_TLS=server`
+([ADR 0036](architecture/0036-client-listener-tls.md),
+[http-api.md](http-api.md#tls-on-the-client-listener-experimental-new-in-19));
+they are not among the stable families. All three series exist from startup.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `knotrel_tls_reloads_total{result}` | counter | reloads of the certificate and key files, re-read every 30 seconds, that found them changed: `success` (the new files apply to new connections) or `failure` (they do not load; the previous ones stay). Unchanged files are not counted; files that keep failing count at every read |
+| `knotrel_tls_handshake_failures_total` | counter | client connections closed because their TLS handshake failed or did not complete within `KNOTREL_HEADER_READ_TIMEOUT_MS`, plain HTTP requests included. Connections closed by the connection limit or by a drain are not counted |
+
+**Logs.** A reload logs its result, a failure as a warning with the reason. A
+failed handshake is logged at `debug` only, because port scans cause them on
+any reachable port.
+
+**Tests.** `listener_tls.rs` checks the reload counts through half a rotation
+and the rest of it, and `tests/tls.rs` the handshake failures of a plain HTTP
+client and of a silent one.
