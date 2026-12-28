@@ -128,7 +128,8 @@ pub use commit::{GroupCommit, GroupWriteError};
 pub use deletion::{Deletion, DrainOutcome};
 pub use durable::{
     CheckpointError, CheckpointReport, CheckpointTicket, DurabilityError, DurableLog,
-    DurableOptions, DurableStores, Recovered, RecoveryError, RecoveryReport, recover,
+    DurableOptions, DurableStores, Recovered, RecoveryError, RecoveryReport, open_checkpointed,
+    recover,
 };
 pub use fence::{
     FencedError, Fencing, LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Refusal,

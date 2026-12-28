@@ -747,23 +747,9 @@ pub fn recover<S>(
             durable,
         });
     }
-    let shared = Arc::new(Shared {
-        graph_id: stores.graph_id,
-        log: stores.log,
-        checkpoints: stores.checkpoints,
-        options: stores.options,
-        checkpointed: AtomicU64::new(checkpoint.unwrap_or(CommitPosition::ZERO).get()),
-        busy: AtomicBool::new(false),
-    });
     Ok(Recovered {
         state,
-        log: DurableLog {
-            shared,
-            window,
-            position,
-            unsynced: false,
-            failure: None,
-        },
+        log: opened_log(stores, window, checkpoint, position),
         report: RecoveryReport {
             checkpoint,
             skipped_checkpoints: skipped,
@@ -771,4 +757,85 @@ pub fn recover<S>(
             position,
         },
     })
+}
+
+/// The commit path of a graph at `position`, all of it durable, whose newest
+/// checkpoint is at `checkpoint`.
+fn opened_log(
+    stores: DurableStores,
+    window: IdempotencyWindow,
+    checkpoint: Option<CommitPosition>,
+    position: CommitPosition,
+) -> DurableLog {
+    DurableLog {
+        shared: Arc::new(Shared {
+            graph_id: stores.graph_id,
+            log: stores.log,
+            checkpoints: stores.checkpoints,
+            options: stores.options,
+            checkpointed: AtomicU64::new(checkpoint.unwrap_or(CommitPosition::ZERO).get()),
+            busy: AtomicBool::new(false),
+        }),
+        window,
+        position,
+        unsynced: false,
+        failure: None,
+    }
+}
+
+/// Opens the commit path of a graph whose files hold one checkpoint of
+/// `node_count` nodes and `edge_count` edges, with no idempotency key, and an
+/// empty log that starts at its position, when the caller already has the
+/// state built from the same content. Unlike [`recover`], it does not restore
+/// the checkpoint. Blocking.
+///
+/// The checkpoint is read once and verified: checksums, structure, graph
+/// identifier and counts.
+///
+/// # Errors
+///
+/// A [`RecoveryError`] if the files are not that; the graph must then not be
+/// served from them.
+pub fn open_checkpointed(
+    stores: DurableStores,
+    node_count: u64,
+    edge_count: u64,
+) -> Result<(DurableLog, RecoveryReport), RecoveryError> {
+    let (first, durable) = (stores.log.first_position(), stores.log.durable_position());
+    let infos = stores
+        .checkpoints
+        .checkpoints()
+        .map_err(RecoveryError::Checkpoints)?;
+    let [info] = &infos[..] else {
+        return Err(RecoveryError::Restore(format!(
+            "expected one usable checkpoint, found {}",
+            infos.len()
+        )));
+    };
+    let position = info.position;
+    if first != position || durable != position {
+        return Err(RecoveryError::Gap {
+            needed: position,
+            first,
+            durable,
+        });
+    }
+    let header = &info.snapshot.header;
+    if header.identity.graph_id != stores.graph_id
+        || (header.node_count, header.edge_count) != (node_count, edge_count)
+        || info.window_keys != 0
+    {
+        return Err(RecoveryError::Restore(
+            "the checkpoint does not hold the expected graph".into(),
+        ));
+    }
+    let window = IdempotencyWindow::with_capacity(stores.options.window_keys);
+    let report = RecoveryReport {
+        checkpoint: Some(position),
+        skipped_checkpoints: Vec::new(),
+        replayed: 0,
+        position,
+    };
+    let log = opened_log(stores, window, Some(position), position);
+    Ok((log, report))
 }

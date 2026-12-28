@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use knotrel_runtime::{
     AdmissionLimits, DurableLog, DurableOptions, DurableStores, GroupCommit, GroupWriteError,
-    Growth, Lane, RecoveryError, Runtime, RuntimeConfig, TenantId, TenantQuotas, recover,
+    Growth, Lane, RecoveryError, Runtime, RuntimeConfig, TenantId, TenantQuotas, open_checkpointed,
+    recover,
 };
 use knotrel_storage::checkpoint::{CheckpointState, CheckpointStore};
 use knotrel_storage::wal::{
-    CommitPosition, HoldId, IdempotencyLookup, IdempotencyStamp, LocalLogOptions, LocalLogStore,
-    LogRecord, LogStore, MemoryLogStore, SegmentInfo, WalError,
+    CommitPosition, HoldId, IdempotencyLookup, IdempotencyStamp, IdempotencyWindow,
+    LocalLogOptions, LocalLogStore, LogRecord, LogStore, MemoryLogStore, SegmentInfo, WalError,
+    WindowEntry,
 };
 use knotrel_storage::{
     GraphConfig, GraphIdentity, LocalStore, LocalStoreOptions, LogicalImage, NodeRecord,
@@ -1434,4 +1436,113 @@ fn a_served_writer_never_commits_the_writes_of_others() {
         .read_now(|state| (state.commits, state.foreign))
         .unwrap();
     assert_eq!(foreign, 0, "of {commits} commits");
+}
+
+/// Files as a bulk import stages them: one checkpoint of `nodes` at
+/// `position` and an empty log that starts at `log_position`.
+fn imported_files(dir: &TempDir, nodes: &[u64], position: u64, log_position: u64) {
+    let start = CommitPosition::new(log_position);
+    drop(LocalLogStore::create(dir.wal(), GRAPH, start, log_options()).unwrap());
+    publish_checkpoint_at(dir, nodes, position, IdempotencyWindow::new());
+}
+
+fn publish_checkpoint_at(dir: &TempDir, nodes: &[u64], position: u64, window: IdempotencyWindow) {
+    let state = CheckpointState {
+        position: CommitPosition::new(position),
+        window,
+    };
+    let image = image(&nodes.iter().copied().collect(), position);
+    checkpoint_store(dir)
+        .publish_checkpoint(&state, &mut image.source())
+        .unwrap();
+}
+
+/// Opens the files of `dir` for graph `graph_id` of `nodes` nodes.
+fn open_imported(dir: &TempDir, graph_id: &str, nodes: u64) -> Result<DurableLog, RecoveryError> {
+    let (log, _) = LocalLogStore::open(dir.wal(), GRAPH, log_options()).unwrap();
+    let stores = DurableStores {
+        graph_id: graph_id.into(),
+        ..stores(
+            Arc::new(log),
+            checkpoint_store(dir),
+            DurableOptions::default(),
+        )
+    };
+    open_checkpointed(stores, nodes, 0).map(|(log, report)| {
+        assert_eq!(report.checkpoint, Some(log.position()));
+        assert_eq!((report.replayed, report.position), (0, log.position()));
+        log
+    })
+}
+
+#[test]
+fn a_checkpointed_graph_opens_without_a_restore_and_takes_writes() {
+    let dir = TempDir::new("open-checkpointed");
+    imported_files(&dir, &[1, 2, 3], 3, 3);
+    let mut state = Nodes {
+        nodes: [1, 2, 3].into(),
+        version: 3,
+        log: Some(open_imported(&dir, GRAPH, 3).unwrap()),
+    };
+    commit(&mut state, &[4], Some("k"));
+    drop(state);
+    let recovered = open(&dir);
+    assert_eq!(recovered.nodes, [1, 2, 3, 4].into());
+    assert_eq!(recovered.version, 4);
+}
+
+#[test]
+fn a_checkpointed_graph_that_is_not_the_expected_one_is_refused() {
+    let restore = |result: Result<DurableLog, RecoveryError>| {
+        assert!(matches!(result, Err(RecoveryError::Restore(_))));
+    };
+    // Another number of nodes, or another graph.
+    let dir = TempDir::new("open-checkpointed-other");
+    imported_files(&dir, &[1, 2, 3], 3, 3);
+    restore(open_imported(&dir, GRAPH, 2));
+    restore(open_imported(&dir, "g_other", 3));
+    // A second checkpoint.
+    publish_checkpoint_at(&dir, &[1, 2, 3], 3, IdempotencyWindow::new());
+    restore(open_imported(&dir, GRAPH, 3));
+
+    // A checkpoint that remembers an idempotency key.
+    let dir = TempDir::new("open-checkpointed-key");
+    drop(LocalLogStore::create(dir.wal(), GRAPH, CommitPosition::new(3), log_options()).unwrap());
+    let mut window = IdempotencyWindow::new();
+    window
+        .insert(WindowEntry {
+            key: "k".into(),
+            request_digest: vec![1; 32],
+            position: CommitPosition::new(2),
+            outcomes: b"ok".to_vec(),
+        })
+        .unwrap();
+    publish_checkpoint_at(&dir, &[1, 2, 3], 3, window);
+    restore(open_imported(&dir, GRAPH, 3));
+
+    // A log that starts elsewhere.
+    let dir = TempDir::new("open-checkpointed-gap");
+    imported_files(&dir, &[1, 2, 3], 3, 2);
+    assert!(matches!(
+        open_imported(&dir, GRAPH, 3),
+        Err(RecoveryError::Gap { .. })
+    ));
+
+    // One flipped bit anywhere in the checkpoint.
+    let dir = TempDir::new("open-checkpointed-damaged");
+    imported_files(&dir, &[1, 2, 3], 3, 3);
+    let file = std::fs::read_dir(dir.snapshots())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+    let whole = std::fs::read(&file).unwrap();
+    for index in 0..whole.len() {
+        let mut damaged = whole.clone();
+        damaged[index] ^= 1;
+        std::fs::write(&file, damaged).unwrap();
+        assert!(open_imported(&dir, GRAPH, 3).is_err(), "byte {index}");
+    }
+    std::fs::write(&file, whole).unwrap();
+    assert!(open_imported(&dir, GRAPH, 3).is_ok());
 }
