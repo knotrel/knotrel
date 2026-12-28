@@ -10,8 +10,8 @@ Unreleased code on `main` is not a supported version.
 
 | Version  | Supported          |
 | -------- | ------------------ |
-| 0.9.x    | :white_check_mark: |
-| < 0.9    | :x:                |
+| 1.8.x    | :white_check_mark: |
+| < 1.8    | :x:                |
 
 When 1.0.0 is released, 1.0.x replaces 0.9.x and 0.9.x stops receiving fixes.
 

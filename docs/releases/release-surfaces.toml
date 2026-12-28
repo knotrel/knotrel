@@ -39,6 +39,7 @@
 # the latest release. Adding a version here is a maintainer decision.
 not_qualified = [
   "0.8.0", # docs/releases/v0.8.0-release-notes.md#performance-qualification
+  "1.8.0", # docs/releases/v1.8.0-release-notes.md#performance
 ]
 
 [stale]

@@ -17,9 +17,9 @@ Insight:
 
 ![Browser: the node list fills the height; the selected node shows its state, neighbors and a connectivity check](images/console/browser.jpg)
 
-> **Status: released (1.7.0, 2026-12-15)**, together with server 1.7.0.
-> Image `ghcr.io/knotrel/knotrel-console:1.7.0`; archive on the
-> [GitHub Release v1.7.0](https://github.com/knotrel/knotrel/releases/tag/v1.7.0).
+> **Status: released (1.8.0, 2026-12-28)**, together with server 1.8.0.
+> Image `ghcr.io/knotrel/knotrel-console:1.8.0`; archive on the
+> [GitHub Release v1.8.0](https://github.com/knotrel/knotrel/releases/tag/v1.8.0).
 
 The console is a static React application, released as its own artifacts
 (never inside the Rust crates or binary) and distributed in two forms:
@@ -552,7 +552,7 @@ see [Server flags, in short](#server-flags-in-short).
 
 The console declares the server versions it supports in
 `console/package.json` (`knotrel.supportedServer`, currently
-`>=1.6.0 <1.8.0`): servers 1.6.x and 1.7.x, the same and the previous
+`>=1.7.0 <1.9.0`): servers 1.7.x and 1.8.x, the same and the previous
 minor. The range is read with npm (node-semver) rules, under which it admits
 no prerelease.
 It also records the SHA-256 of the `docs/openapi.yaml` revision it was
