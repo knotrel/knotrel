@@ -8,7 +8,8 @@ import urllib.request
 
 def classify(data):
     """Distinguish successful, failed and not-yet-known build status."""
-    status = data.get('rustdoc_status')
+    # docs.rs now sends `doc_status`; it used to send `rustdoc_status`.
+    status = data.get('doc_status', data.get('rustdoc_status'))
     if status is True:
         return 'ready'
     if status is False:
