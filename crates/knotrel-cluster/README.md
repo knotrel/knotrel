@@ -57,15 +57,15 @@ live in one external authority, an etcd v3 cluster
   `EtcdObserver`: the gateway call (`EtcdRpc`), how it ended
   (`EtcdOutcome`) and how long it took, and each authentication with its
   reason (`EtcdAuthReason`) and outcome (`EtcdAuthOutcome`), for metrics.
-- `EtcdAuth` and `EtcdControlPlane::connect_with_auth` (new in 1.8,
-  unreleased): per-node etcd authentication. Each node signs in as its own
+- `EtcdAuth` and `EtcdControlPlane::connect_with_auth` (new in
+  1.8): per-node etcd authentication. Each node signs in as its own
   etcd user with a password file and sends a token with every request;
   etcd roles keep node registrations and operator records apart. The client
   certificate must then have no common name. `ControlPlane::probe_auth`
   reports whether authentication is still on (`AuthProbe`); after it finds
   authentication turned off without the operator's rollback record, the
   client refuses every other request until it is on again.
-- `EtcdLayout2` (new in 1.8, unreleased): control-plane layout 2, where
+- `EtcdLayout2` (new in 1.8): control-plane layout 2, where
   each node is an etcd user that writes only its own keys and the operator
   alone writes the shared records (#409, ADR 0037).
   `EtcdControlPlane::layout_version` reads which layout etcd holds;
