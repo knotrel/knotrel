@@ -28,6 +28,7 @@ use crate::checkpoint::{CHECKPOINT_FORMAT_VERSION, CheckpointState};
 use crate::crc::{Crc32c, crc32c};
 use crate::error::{CorruptKind, IoOp, Limit, StoreError};
 use crate::formats::Format;
+use crate::id_set::IdSet;
 use crate::image::{
     EdgeRecord, GraphConfig, GraphIdentity, ImageHeader, ImageSink, ImageSource,
     MAX_METADATA_ENTRIES, MAX_METADATA_KEY_BYTES, MAX_TEXT_BYTES, MAX_TOKEN_BYTES, NodeRecord,
@@ -259,6 +260,7 @@ pub(crate) fn encode_with<W: Write>(
         ));
     }
 
+    let known = IdSet::new(ids);
     let mut previous: Option<(u64, u64)> = None;
     for _ in 0..header.edge_count {
         let Some(edge) = source.next_edge()? else {
@@ -275,7 +277,7 @@ pub(crate) fn encode_with<W: Write>(
             ));
         }
         previous = Some((edge.low, edge.high));
-        if ids.binary_search(&edge.low).is_err() || ids.binary_search(&edge.high).is_err() {
+        if !known.contains(edge.low) || !known.contains(edge.high) {
             return Err(StoreError::InvalidImage(
                 "edge endpoint is not a node".into(),
             ));
@@ -677,6 +679,7 @@ pub(crate) fn decode_with<R: Read>(
         })?;
     }
 
+    let known = IdSet::new(ids);
     let mut previous: Option<(u64, u64)> = None;
     for _ in 0..edge_count {
         let mut record = [0u8; EDGE_RECORD_LEN as usize];
@@ -694,7 +697,7 @@ pub(crate) fn decode_with<R: Read>(
             return Err(StoreError::Corrupt(CorruptKind::OutOfOrder));
         }
         previous = Some((low, high));
-        if ids.binary_search(&low).is_err() || ids.binary_search(&high).is_err() {
+        if !known.contains(low) || !known.contains(high) {
             return Err(StoreError::Corrupt(CorruptKind::UnknownEndpoint));
         }
         sink.edge(EdgeRecord {
