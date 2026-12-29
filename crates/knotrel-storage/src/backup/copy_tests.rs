@@ -5,9 +5,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::EdgeRecord;
-use crate::image::{
-    GraphConfig, GraphIdentity, ImageSource, LogicalImage, NodeRecord, SourceProgress,
-};
+use crate::image::{GraphConfig, GraphIdentity, LogicalImage, NodeRecord, SourceProgress};
 use crate::local::{LocalStore, LocalStoreOptions};
 use crate::testfs::TestDir;
 use crate::wal::{IdempotencyWindow, LogRecord, WindowEntry};

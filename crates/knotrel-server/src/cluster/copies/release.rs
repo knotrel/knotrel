@@ -23,7 +23,7 @@
 //!
 //! [ADR 0053]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0053-rebuilding-the-catalog-and-releasing-copies.md
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -32,12 +32,12 @@ use axum::extract::{Path as UrlPath, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use knotrel_runtime::{CataloguedGraph, GraphId, Persistence};
+use knotrel_runtime::{CatalogWriteError, CataloguedGraph, GraphId, Persistence};
 use knotrel_storage::backup::{
     BackupError, BackupGraphRecord, CopyReport, RestoreTarget, copy_durable_graph,
     copy_snapshot_graph,
 };
-use knotrel_storage::catalog::{CatalogGraph, GraphLifecycle};
+use knotrel_storage::catalog::{CatalogError, CatalogGraph, GraphLifecycle};
 use knotrel_storage::wal::{LocalLogOptions, WalError};
 use knotrel_storage::{LocalStore, LocalStoreOptions, StoreError};
 use serde::Serialize;
@@ -146,6 +146,24 @@ fn stored_bytes(dir: &Path) -> std::io::Result<u64> {
     Ok(bytes)
 }
 
+/// Whether the disk refuses a small file in `dir`, a new graph's directory
+/// that is about to be removed: tells a full disk from a copy that does not
+/// open, whose errors carry no kind.
+fn disk_is_full(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    let written = std::fs::File::create(&probe).and_then(|mut file| {
+        file.write_all(&[1; 64 * 1024])?;
+        file.sync_all()
+    });
+    let _ = std::fs::remove_file(&probe);
+    written.is_err_and(|error| {
+        matches!(
+            error.kind(),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+        )
+    })
+}
+
 /// Writes the content of `source` as the files of `graph`, whose
 /// directories are new. Blocking.
 fn copy(source: &CataloguedGraph, graph: &CataloguedGraph) -> Result<CopyReport, BackupError> {
@@ -156,23 +174,15 @@ fn copy(source: &CataloguedGraph, graph: &CataloguedGraph) -> Result<CopyReport,
         generation: None,
     };
     let (from, to) = (&source.dirs, &graph.dirs);
-    let open = |dir: &Path| {
-        crate::durable::checkpoint_store(dir).map_err(|reason| BackupError::Io {
-            op: knotrel_storage::IoOp::Open,
-            kind: ErrorKind::Other,
-            message: reason,
-        })
-    };
     let id = source.id.as_str();
     // Read only: a copy quarantined since this node started is still open,
     // and holds its stores' locks.
     let snapshots = LocalStore::read_only(&from.snapshots, LocalStoreOptions::default());
+    let new = LocalStore::open(&to.snapshots, LocalStoreOptions::default())?;
     if graph.kind.persistence() == Persistence::Wal {
         let options = LocalLogOptions::default();
-        let new = open(&to.snapshots)?;
         return copy_durable_graph(id, &from.wal, &snapshots, &target, &to.wal, options, &new);
     }
-    let new = LocalStore::open(&to.snapshots, LocalStoreOptions::default())?;
     copy_snapshot_graph(id, &snapshots, &target, &new)
 }
 
@@ -217,13 +227,16 @@ fn make(
     let built = graph
         .dirs
         .create()
-        .map_err(|error| failed(copy_id, ErrorKind::Other, &error))
+        .map_err(|error| failed(copy_id, error.kind(), &error))
         .and_then(|()| copy(&source, &graph).map_err(|error| copy_error(copy_id, &error)))
         .and_then(|report| {
             crate::backup::open_restored(&graph, settings, &graphs.config, plan.kind)
                 .map(|state| (report, state))
                 .map_err(|(response, _)| {
-                    if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
+                    // Not the copy's fault: opening a log also writes.
+                    if disk_is_full(&graph.dirs.dir) {
+                        failed(copy_id, ErrorKind::StorageFull, &"the disk is full")
+                    } else if response.status() == StatusCode::UNPROCESSABLE_ENTITY {
                         corrupt(copy_id, &"its records do not replay")
                     } else {
                         response
@@ -235,7 +248,11 @@ fn make(
     if let Err(error) = txn.publish_creation(&graph, None, |_| Ok(())) {
         crate::backup::discard(&graph);
         return Err(match error {
-            knotrel_runtime::CatalogWriteError::Full { .. } => crate::graphs::server_graph_limit(),
+            CatalogWriteError::Full { .. } => crate::graphs::server_graph_limit(),
+            CatalogWriteError::Io { kind, .. }
+            | CatalogWriteError::Catalog(CatalogError::Io { kind, .. }) => {
+                failed(copy_id, kind, &error)
+            }
             error => failed(copy_id, ErrorKind::Other, &error),
         });
     }
