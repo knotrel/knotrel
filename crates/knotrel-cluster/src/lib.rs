@@ -166,6 +166,7 @@ pub(crate) use memory::layout2;
 mod migration;
 mod model;
 mod plane;
+mod rebuild;
 mod rules;
 mod token;
 mod transfer_step;
@@ -185,6 +186,7 @@ pub use etcd::layout2::node::{
 pub use etcd::layout2::probe::MemberLimit;
 #[cfg(feature = "test-support")]
 pub use etcd::layout2::testing::{Layout2Operator, ProvisionedNode};
+pub use etcd::layout2::upgrade::rebuild::{CatalogRebuild, read_catalog_rebuild};
 pub use etcd::{
     EtcdAuthOutcome, EtcdAuthReason, EtcdConfig, EtcdControlPlane, EtcdObserver, EtcdOutcome,
     EtcdRpc,
@@ -208,5 +210,6 @@ pub use model::{
     Versioned, WatchEvent, WatchScope,
 };
 pub use plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistration, Watcher};
+pub use rebuild::{CopyContent, CopyPosition, InventoryCopy, InventoryState, NodeInventory};
 pub use token::TransferToken;
 pub use transfer_step::{TransferStep, TransferStepSignature, TransferStepStatement};

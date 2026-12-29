@@ -271,6 +271,21 @@ impl EtcdControlPlane {
             }
         })
     }
+
+    /// Whether a catalog rebuild (ADR 0053, `cluster rebuild-catalog`) is
+    /// recorded in etcd and not finished: the catalog is incomplete, and no
+    /// node may start on it.
+    ///
+    /// # Errors
+    ///
+    /// The transport's error; [`ControlPlaneError::Corrupt`] when the
+    /// record does not decode.
+    pub fn catalog_rebuild_unfinished(&self) -> BoxFuture<'_, ControlPlaneResult<bool>> {
+        Box::pin(async move {
+            let record = super::upgrade::rebuild::read_record(self).await?;
+            Ok(record.is_some_and(|record| !record.finished))
+        })
+    }
 }
 
 impl EtcdLayout2 {

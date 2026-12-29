@@ -4,7 +4,8 @@ Status: Accepted on 2026-12-29 for
 [#343](https://github.com/knotrel/knotrel/issues/343) and
 [#344](https://github.com/knotrel/knotrel/issues/344), for 1.9.0. The
 maintainer accepted the three points under
-[For the maintainer](#for-the-maintainer) as proposed. Not implemented yet.
+[For the maintainer](#for-the-maintainer) as proposed. Part A (#343) is
+implemented; part B (#344) is not yet.
 
 It amends:
 - [ADR 0025](0025-etcd-control-plane.md): a data directory may move to another

@@ -699,6 +699,10 @@ pub enum CatalogError {
     /// [`crate::upgrade::prepare_data_dir`] must finish before the catalog
     /// is opened (new in 1.5.0).
     UpgradeUnfinished,
+    /// The data directory gave its inventory for a rebuild of the cluster's
+    /// catalog and waits for `knotrel-server cluster repin`
+    /// ([`LocalCatalogStore::open_for_rebuild`]; new in 1.9.0).
+    AwaitingRepin,
 }
 
 impl fmt::Display for CatalogError {
@@ -724,6 +728,11 @@ impl fmt::Display for CatalogError {
             Self::UpgradeUnfinished => f.write_str(
                 "an interrupted storage format upgrade of the data directory is unfinished; \
                  the release that started it finishes it at startup",
+            ),
+            Self::AwaitingRepin => f.write_str(
+                "the data directory gave its inventory for a rebuild of the cluster's catalog: \
+                 run `knotrel-server cluster repin` once the catalog is rebuilt, or \
+                 `knotrel-server cluster inventory --cancel` to give the rebuild up",
             ),
         }
     }
