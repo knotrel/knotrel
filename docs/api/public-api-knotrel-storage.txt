@@ -1463,6 +1463,45 @@ pub const fn knotrel_storage::wal::CommitPosition::get(self) -> u64
 pub const fn knotrel_storage::wal::CommitPosition::new(state_version: u64) -> Self
 pub const knotrel_storage::wal::DEFAULT_MAX_RECORD_BYTES: u32 = 67_108_864u32
 pub const knotrel_storage::wal::DEFAULT_SEGMENT_BYTES: u64 = 67_108_864u64
+pub const knotrel_storage::wal::EPOCH_SEGMENT_FORMAT_VERSION: u16 = 2u16
+pub struct knotrel_storage::wal::EpochHistory { /* private fields */ }
+impl core::clone::Clone for knotrel_storage::wal::EpochHistory
+impl core::cmp::Eq for knotrel_storage::wal::EpochHistory
+impl core::cmp::PartialEq for knotrel_storage::wal::EpochHistory
+impl core::fmt::Debug for knotrel_storage::wal::EpochHistory
+impl core::marker::Freeze for knotrel_storage::wal::EpochHistory
+impl core::marker::Send for knotrel_storage::wal::EpochHistory
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::EpochHistory
+impl core::marker::Sync for knotrel_storage::wal::EpochHistory
+impl core::marker::Unpin for knotrel_storage::wal::EpochHistory
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::EpochHistory
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::EpochHistory
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::EpochHistory
+pub fn knotrel_storage::wal::EpochHistory::agrees_until(&self, end: knotrel_storage::wal::CommitPosition, other: &Self, other_end: knotrel_storage::wal::CommitPosition) -> core::option::Option<knotrel_storage::wal::CommitPosition>
+pub fn knotrel_storage::wal::EpochHistory::epoch_at(&self, position: knotrel_storage::wal::CommitPosition) -> u64
+pub fn knotrel_storage::wal::EpochHistory::is_tagged(&self) -> bool
+pub fn knotrel_storage::wal::EpochHistory::last_epoch(&self) -> u64
+pub fn knotrel_storage::wal::EpochHistory::new(base: knotrel_storage::wal::CommitPosition, epoch: u64) -> Self
+pub fn knotrel_storage::wal::EpochHistory::record(&mut self, before: knotrel_storage::wal::CommitPosition, epoch: u64)
+pub fn knotrel_storage::wal::EpochHistory::runs(&self) -> &[knotrel_storage::wal::EpochRun]
+pub struct knotrel_storage::wal::EpochRun
+impl core::clone::Clone for knotrel_storage::wal::EpochRun
+impl core::clone::TrivialClone for knotrel_storage::wal::EpochRun
+impl core::cmp::Eq for knotrel_storage::wal::EpochRun
+impl core::cmp::PartialEq for knotrel_storage::wal::EpochRun
+impl core::fmt::Debug for knotrel_storage::wal::EpochRun
+impl core::hash::Hash for knotrel_storage::wal::EpochRun
+impl core::marker::Copy for knotrel_storage::wal::EpochRun
+impl core::marker::Freeze for knotrel_storage::wal::EpochRun
+impl core::marker::Send for knotrel_storage::wal::EpochRun
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::EpochRun
+impl core::marker::Sync for knotrel_storage::wal::EpochRun
+impl core::marker::Unpin for knotrel_storage::wal::EpochRun
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::EpochRun
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::EpochRun
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::EpochRun
+pub knotrel_storage::wal::EpochRun::epoch: u64
+pub knotrel_storage::wal::EpochRun::from: knotrel_storage::wal::CommitPosition
 pub struct knotrel_storage::wal::HoldId(_);
 impl core::clone::Clone for knotrel_storage::wal::HoldId
 impl core::clone::TrivialClone for knotrel_storage::wal::HoldId
@@ -1581,6 +1620,8 @@ pub fn knotrel_storage::wal::LocalLogStore::is_failed(&self) -> bool
 pub fn knotrel_storage::wal::LocalLogStore::open(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: knotrel_storage::wal::LocalLogOptions) -> core::result::Result<(Self, knotrel_storage::wal::RecoveryReport), knotrel_storage::wal::WalError>
 pub fn knotrel_storage::wal::LocalLogStore::options(&self) -> &knotrel_storage::wal::LocalLogOptions
 pub fn knotrel_storage::wal::LocalLogStore::segment_path(&self, segment: &knotrel_storage::wal::SegmentInfo) -> std::path::PathBuf
+pub fn knotrel_storage::wal::LocalLogStore::set_aside_after(&self, position: knotrel_storage::wal::CommitPosition) -> core::result::Result<core::option::Option<knotrel_storage::wal::SetAside>, knotrel_storage::wal::WalError>
+pub fn knotrel_storage::wal::LocalLogStore::set_base_epoch(&self, epoch: u64) -> core::result::Result<(), knotrel_storage::wal::WalError>
 pub struct knotrel_storage::wal::LogRecord
 impl core::clone::Clone for knotrel_storage::wal::LogRecord
 impl core::cmp::Eq for knotrel_storage::wal::LogRecord
@@ -1597,6 +1638,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::LogRecord
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::LogRecord
 pub knotrel_storage::wal::LogRecord::after: knotrel_storage::wal::CommitPosition
 pub knotrel_storage::wal::LogRecord::before: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::LogRecord::epoch: u64
 pub knotrel_storage::wal::LogRecord::idempotency: core::option::Option<knotrel_storage::wal::IdempotencyStamp>
 pub knotrel_storage::wal::LogRecord::operations: alloc::vec::Vec<u8>
 pub knotrel_storage::wal::LogRecord::outcomes: alloc::vec::Vec<u8>
@@ -1606,6 +1648,7 @@ pub trait knotrel_storage::wal::LogStore: core::marker::Send + core::marker::Syn
 pub fn knotrel_storage::wal::LogStore::append(&self, record: &knotrel_storage::wal::LogRecord) -> core::result::Result<knotrel_storage::wal::CommitPosition, knotrel_storage::wal::WalError>
 pub fn knotrel_storage::wal::LogStore::appended_position(&self) -> knotrel_storage::wal::CommitPosition
 pub fn knotrel_storage::wal::LogStore::durable_position(&self) -> knotrel_storage::wal::CommitPosition
+pub fn knotrel_storage::wal::LogStore::epochs(&self) -> knotrel_storage::wal::EpochHistory
 pub fn knotrel_storage::wal::LogStore::first_position(&self) -> knotrel_storage::wal::CommitPosition
 pub fn knotrel_storage::wal::LogStore::graph_id(&self) -> &str
 pub fn knotrel_storage::wal::LogStore::holds(&self) -> alloc::vec::Vec<knotrel_storage::wal::CommitPosition>
@@ -1676,6 +1719,23 @@ pub knotrel_storage::wal::SegmentInfo::base: knotrel_storage::wal::CommitPositio
 pub knotrel_storage::wal::SegmentInfo::end: knotrel_storage::wal::CommitPosition
 pub knotrel_storage::wal::SegmentInfo::records: u64
 pub knotrel_storage::wal::SegmentInfo::size_bytes: u64
+pub struct knotrel_storage::wal::SetAside
+impl core::clone::Clone for knotrel_storage::wal::SetAside
+impl core::cmp::Eq for knotrel_storage::wal::SetAside
+impl core::cmp::PartialEq for knotrel_storage::wal::SetAside
+impl core::fmt::Debug for knotrel_storage::wal::SetAside
+impl core::marker::Freeze for knotrel_storage::wal::SetAside
+impl core::marker::Send for knotrel_storage::wal::SetAside
+impl core::marker::StructuralPartialEq for knotrel_storage::wal::SetAside
+impl core::marker::Sync for knotrel_storage::wal::SetAside
+impl core::marker::Unpin for knotrel_storage::wal::SetAside
+impl core::marker::UnsafeUnpin for knotrel_storage::wal::SetAside
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::wal::SetAside
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::wal::SetAside
+pub knotrel_storage::wal::SetAside::file: std::path::PathBuf
+pub knotrel_storage::wal::SetAside::from: knotrel_storage::wal::CommitPosition
+pub knotrel_storage::wal::SetAside::records: u64
+pub knotrel_storage::wal::SetAside::to: knotrel_storage::wal::CommitPosition
 pub enum knotrel_storage::wal::WalError
 impl core::clone::Clone for knotrel_storage::wal::WalError
 impl core::cmp::Eq for knotrel_storage::wal::WalError
