@@ -1,17 +1,17 @@
 # ADR 0049: serve reads of a durable graph while a commit is syncing
 
-Status: Proposed on 2026-12-23 for
-[#446](https://github.com/knotrel/knotrel/issues/446). The maintainer asked
-for this draft on 2026-12-23 and has approved no decision in it. A prototype
-was built and measured the same day on a research branch, with the
-maintainer's approval; see [Prototype results](#prototype-results). Nothing
-here is part of the product.
+Status: Accepted on 2026-12-29, for 1.9.0. Proposed on 2026-12-23 for
+[#446](https://github.com/knotrel/knotrel/issues/446) in
+[#458](https://github.com/knotrel/knotrel/pull/458). The maintainer accepted
+decisions 1 to 5 on 2026-12-29, with the new failure described in
+[Consequences](#consequences). A prototype was built and measured on a
+research branch before that; see [Prototype results](#prototype-results).
+The product version is not implemented yet.
 
-If accepted, it supersedes one point of
-[ADR 0019](0019-durable-writes.md): the second paragraph of decision 3, by
-which the worker applies, appends and syncs while holding the graph write
-lock. The observable order of decision 3 (synced, then visible, then
-answered) and every other decision of ADR 0019 stand.
+It supersedes one point of [ADR 0019](0019-durable-writes.md): the second
+paragraph of decision 3, by which the worker applies, appends and syncs while
+holding the graph write lock. The observable order of decision 3 (synced,
+then visible, then answered) and every other decision of ADR 0019 stand.
 
 Related: [ADR 0020](0020-memory-budgets-and-whole-graph-residency.md) and
 [ADR 0023](0023-growth-reservation-and-reconciliation.md) (memory),
@@ -94,7 +94,7 @@ batch". The code today says something different:
   `Clone`, and all update in place. A checkpoint copies the graph's nodes and
   edges, not its engine.
 
-## Decision (proposed)
+## Decision
 
 1. **A group is planned, logged and synced before the engine changes.** Per
    graph, a new *commit token* admits one group at a time. Its holder:
@@ -134,7 +134,7 @@ prototyped, so its figures are measured; those of C to F are not.
 | Option | Extra memory, share of the graph | Extra CPU | Query p50 at the server | Update ceiling, 4 writers |
 | --- | --- | --- | --- | --- |
 | A. Nothing after #457 | 0 | 0 | 5.9 ms (measured) | about 660/s (655 measured) |
-| **B. Plan, sync, then apply** (proposed) | plan at most 1.1 MiB in the load, but peak process memory +13 to +19 % before a fix, below main after it (measured) | about 0.09 µs per operation (measured) | 0.03 ms (measured) | about 660/s (measured) |
+| **B. Plan, sync, then apply** (chosen) | plan at most 1.1 MiB in the load, but peak process memory +13 to +19 % before a fix, below main after it (measured) | about 0.09 µs per operation (measured) | 0.03 ms (measured) | about 660/s (measured) |
 | C. Two copies of the engine | about +100 % | every update applied twice | about 0.04 ms | about 660/s |
 | D. Copy-on-write pages | 1 to 5 %, plus new containers | page copies on each update, one more indirection on each read | about 0.04 to 0.05 ms | about 660/s |
 | E. In-place apply with an undo view | below 0.1 % | one check per visited node on each read | about 0.04 to 0.05 ms | about 660/s |
@@ -397,10 +397,3 @@ does not fit 1.8.0 realistically: that milestone is about operations and
 cluster security, and this change rewrites the commit path that carries the
 durability guarantee, with new crash tests on every engine. 1.9.0 is the
 better target, before the replication work builds on the current lock.
-
-## Decision requested
-
-1. Whether to accept decisions 1 to 5 and build the product version for
-   1.9.0, with the new failure described in Consequences.
-2. The wait for a fuller group is decided in
-   [#459](https://github.com/knotrel/knotrel/pull/459), not here.
