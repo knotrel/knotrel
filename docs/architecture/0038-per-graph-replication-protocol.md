@@ -12,6 +12,11 @@ decision 4 (decision 9, INV-3), and with
 [ADR 0047](0047-operator-records-by-epoch.md) ([#435](https://github.com/knotrel/knotrel/pull/435)), which
 keys operator records by graph and epoch (decision 9).
 
+An amendment is proposed on 2026-12-29 in
+[ADR 0056](0056-replicated-commits-and-the-turn.md): commits follow the writer's turn instead of the write lock
+(decision 6, INV-1, INV-5), a node without a complete copy is never in the
+in-sync set, and segments record the epoch at their base (decision 3).
+
 Roadmap set by the maintainer:
 
 - **1.8.0:** security and control-plane isolation (ADRs 0033 to 0037; #409
