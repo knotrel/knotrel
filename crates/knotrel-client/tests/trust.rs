@@ -122,6 +122,36 @@ async fn https_endpoints_use_the_configured_authorities() {
     );
 }
 
+#[test]
+fn an_unusable_client_certificate_fails_the_build() {
+    let read = |name: &str| std::fs::read(fixture(name)).unwrap();
+    let (cert, key) = (read("server.pem"), read("server-key.pem"));
+    let build = |cert: &[u8], key: &[u8]| {
+        Client::builder()
+            .endpoint("https://localhost:1")
+            .unwrap()
+            .client_certificate_pem(cert, key)
+            .build()
+    };
+    let client = build(&cert, &key).unwrap();
+    let text = format!("{client:?}");
+    assert!(
+        !text.contains("PRIVATE") && !text.contains("BEGIN"),
+        "{text}"
+    );
+    for (cert, key, detail) in [
+        (&b""[..], &key[..], "holds no certificate"),
+        (&cert[..], &b"secret"[..], "not a PEM private key"),
+        (&read("ca.pem")[..], &key[..], "unusable client certificate"),
+    ] {
+        let error = build(cert, key).unwrap_err().to_string();
+        assert!(
+            error.contains(detail) && !error.contains("secret"),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn opening_a_connection_is_bounded() {
     let url = https_node(200, INFO.to_owned(), false).await;

@@ -412,6 +412,7 @@ impl core::marker::UnsafeUnpin for knotrel_server::auth::Authentication
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Authentication
 impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Authentication
 pub fn knotrel_server::auth::Authentication::audit(&self) -> knotrel_server::auth::AuditLevel
+pub fn knotrel_server::auth::Authentication::client_certificate(certificates: knotrel_server::auth::ClientCertificates) -> Self
 pub fn knotrel_server::auth::Authentication::custom(authenticator: alloc::sync::Arc<dyn knotrel_server::auth::Authenticator>, authorizer: alloc::sync::Arc<dyn knotrel_server::auth::Authorizer>) -> Self
 pub fn knotrel_server::auth::Authentication::gateway(&self) -> core::option::Option<&knotrel_server::auth::GatewayIdentity>
 pub fn knotrel_server::auth::Authentication::gateway_identity(gateway: knotrel_server::auth::GatewayIdentity) -> Self
@@ -425,6 +426,18 @@ pub trait knotrel_server::auth::Authenticator: core::marker::Send + core::marker
 pub fn knotrel_server::auth::Authenticator::authenticate(&self, request: &knotrel_server::auth::RequestHead<'_>) -> core::result::Result<knotrel_server::auth::Principal, knotrel_server::auth::Unauthenticated>
 pub trait knotrel_server::auth::Authorizer: core::marker::Send + core::marker::Sync + core::panic::unwind_safe::RefUnwindSafe + 'static
 pub fn knotrel_server::auth::Authorizer::authorize(&self, principal: &knotrel_server::auth::Principal, action: knotrel_server::auth::Action, resource: &knotrel_server::auth::Resource) -> core::result::Result<(), knotrel_server::auth::Forbidden>
+pub struct knotrel_server::auth::ClientCertificates(_);
+impl core::clone::Clone for knotrel_server::auth::ClientCertificates
+impl core::fmt::Debug for knotrel_server::auth::ClientCertificates
+impl core::marker::Freeze for knotrel_server::auth::ClientCertificates
+impl core::marker::Send for knotrel_server::auth::ClientCertificates
+impl core::marker::Sync for knotrel_server::auth::ClientCertificates
+impl core::marker::Unpin for knotrel_server::auth::ClientCertificates
+impl core::marker::UnsafeUnpin for knotrel_server::auth::ClientCertificates
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::ClientCertificates
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::ClientCertificates
+pub fn knotrel_server::auth::ClientCertificates::load(ca_file: impl core::convert::Into<std::path::PathBuf>, map_file: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::auth::ClientCertificates::load_for_cluster(ca_file: impl core::convert::Into<std::path::PathBuf>, map_file: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub struct knotrel_server::auth::ControlError(_);
 impl core::clone::Clone for knotrel_server::auth::ControlError
 impl core::cmp::Eq for knotrel_server::auth::ControlError
@@ -579,8 +592,8 @@ impl<'a> core::marker::Send for knotrel_server::auth::RequestHead<'a>
 impl<'a> core::marker::Sync for knotrel_server::auth::RequestHead<'a>
 impl<'a> core::marker::Unpin for knotrel_server::auth::RequestHead<'a>
 impl<'a> core::marker::UnsafeUnpin for knotrel_server::auth::RequestHead<'a>
-impl<'a> core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
-impl<'a> core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
+impl<'a> !core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
+impl<'a> !core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
 pub fn knotrel_server::auth::RequestHead::header_names(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str> + '_
 pub fn knotrel_server::auth::RequestHead::header_values<'b>(&'b self, name: &'b str) -> impl core::iter::traits::iterator::Iterator<Item = &'b [u8]> + 'b
 pub fn knotrel_server::auth::RequestHead::method(&self) -> &str

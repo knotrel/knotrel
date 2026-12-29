@@ -69,6 +69,7 @@ experimental knotrel_client::ClientBuilder::DEFAULT_POOL_IDLE_TIMEOUT
 experimental knotrel_client::ClientBuilder::DEFAULT_TIMEOUT
 experimental knotrel_client::ClientBuilder::add_root_certificates_pem
 experimental knotrel_client::ClientBuilder::build
+experimental knotrel_client::ClientBuilder::client_certificate_pem
 experimental knotrel_client::ClientBuilder::connect_timeout
 experimental knotrel_client::ClientBuilder::credentials
 experimental knotrel_client::ClientBuilder::endpoint
@@ -3829,7 +3830,9 @@ stable       knotrel_server::ShutdownOutcome::DeadlineExceeded::abandoned
 stable       knotrel_server::ShutdownOutcome::Drained
 internal     knotrel_server::WorkerPauseHandle
 internal     impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_server::WorkerPauseHandle
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
 internal     impl !core::panic::unwind_safe::UnwindSafe for knotrel_server::WorkerPauseHandle
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
 internal     impl core::marker::Freeze for knotrel_server::WorkerPauseHandle
 internal     impl core::marker::Send for knotrel_server::WorkerPauseHandle
 internal     impl core::marker::Sync for knotrel_server::WorkerPauseHandle
@@ -3897,6 +3900,7 @@ experimental knotrel_server::auth::AuditLevel::Off
 experimental knotrel_server::auth::AuditLevel::as_str
 experimental knotrel_server::auth::Authentication
 experimental impl core::clone::Clone for knotrel_server::auth::Authentication
+experimental impl core::clone::Clone for knotrel_server::auth::ClientCertificates
 experimental impl core::default::Default for knotrel_server::auth::Authentication
 experimental impl core::fmt::Debug for knotrel_server::auth::Authentication
 internal     impl core::marker::Freeze for knotrel_server::auth::Authentication
@@ -3907,6 +3911,7 @@ internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Authentica
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Authentication
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Authentication
 experimental knotrel_server::auth::Authentication::audit
+experimental knotrel_server::auth::Authentication::client_certificate
 experimental knotrel_server::auth::Authentication::custom
 experimental knotrel_server::auth::Authentication::gateway
 experimental knotrel_server::auth::Authentication::gateway_identity
@@ -3920,6 +3925,9 @@ experimental knotrel_server::auth::Authenticator
 experimental knotrel_server::auth::Authenticator::authenticate
 experimental knotrel_server::auth::Authorizer
 experimental knotrel_server::auth::Authorizer::authorize
+experimental knotrel_server::auth::ClientCertificates
+experimental knotrel_server::auth::ClientCertificates::load
+experimental knotrel_server::auth::ClientCertificates::load_for_cluster
 experimental knotrel_server::auth::ControlError
 experimental impl core::clone::Clone for knotrel_server::auth::ControlError
 experimental impl core::cmp::Eq for knotrel_server::auth::ControlError
@@ -4142,15 +4150,23 @@ experimental impl core::clone::Clone for knotrel_server::auth::Unauthenticated
 experimental impl core::cmp::Eq for knotrel_server::auth::Unauthenticated
 experimental impl core::cmp::PartialEq for knotrel_server::auth::Unauthenticated
 experimental impl core::error::Error for knotrel_server::auth::Unauthenticated
+experimental impl core::fmt::Debug for knotrel_server::auth::ClientCertificates
 experimental impl core::fmt::Debug for knotrel_server::auth::Unauthenticated
 experimental impl core::fmt::Display for knotrel_server::auth::Unauthenticated
+internal     impl core::marker::Freeze for knotrel_server::auth::ClientCertificates
 internal     impl core::marker::Freeze for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Send for knotrel_server::auth::ClientCertificates
 experimental impl core::marker::Send for knotrel_server::auth::Unauthenticated
 internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Sync for knotrel_server::auth::ClientCertificates
 experimental impl core::marker::Sync for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Unpin for knotrel_server::auth::ClientCertificates
 experimental impl core::marker::Unpin for knotrel_server::auth::Unauthenticated
+internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::ClientCertificates
 internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Unauthenticated
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::ClientCertificates
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Unauthenticated
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::ClientCertificates
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Unauthenticated
 experimental knotrel_server::auth::Unauthenticated::new
 experimental knotrel_server::auth::Unauthenticated::reason

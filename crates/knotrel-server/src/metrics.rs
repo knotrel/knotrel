@@ -104,6 +104,7 @@ impl Metrics {
         lifecycle: Lifecycle,
         backups: &crate::backup::Backups,
         tls: Option<&crate::listener_tls::ListenerTls>,
+        client_certificates: Option<&crate::auth::ClientCertificates>,
     ) -> Arc<Self> {
         let mut registry = Registry::default();
         let requests = Family::<RequestLabels, Counter>::default();
@@ -125,6 +126,9 @@ impl Metrics {
         backups.register(&mut registry);
         if let Some(tls) = tls {
             tls.register(&mut registry);
+        }
+        if let Some(certificates) = client_certificates {
+            certificates.register(&mut registry);
         }
         if let Some(cluster) = service.cluster() {
             cluster

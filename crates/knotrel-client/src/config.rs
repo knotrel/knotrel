@@ -240,6 +240,7 @@ pub(crate) struct Settings {
     pub(crate) max_resends: u32,
     pub(crate) max_moving_retries: u32,
     pub(crate) root_certificates: Vec<Vec<u8>>,
+    pub(crate) client_certificate: Option<ClientCertificate>,
 }
 
 impl Settings {
@@ -268,8 +269,17 @@ impl fmt::Debug for Settings {
             .field("max_resends", &self.max_resends)
             .field("max_moving_retries", &self.max_moving_retries)
             .field("root_certificates", &self.root_certificates.len())
+            .field("client_certificate", &self.client_certificate.is_some())
             .finish()
     }
+}
+
+/// The PEM certificate chain and key a client presents to servers. Never
+/// shown: the key is a secret.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ClientCertificate {
+    pub(crate) chain: Vec<u8>,
+    pub(crate) key: Vec<u8>,
 }
 
 /// Builds a [`crate::Client`].
@@ -342,6 +352,7 @@ impl ClientBuilder {
                 max_resends: Self::DEFAULT_MAX_RESENDS,
                 max_moving_retries: Self::DEFAULT_MAX_MOVING_RETRIES,
                 root_certificates: Vec::new(),
+                client_certificate: None,
             },
         }
     }
@@ -460,6 +471,21 @@ impl ClientBuilder {
     #[must_use]
     pub fn add_root_certificates_pem(mut self, pem: &[u8]) -> Self {
         self.settings.root_certificates.push(pem.to_vec());
+        self
+    }
+
+    /// Presents a certificate to `https://` nodes that ask for one, as a
+    /// server with `KNOTREL_AUTH=client-certificate` does: the PEM chain
+    /// `chain_pem`, the client's own certificate first, and its PEM key
+    /// `key_pem`. It is presented to every trusted origin. To renew it, build
+    /// a new client. [`Self::build`] refuses a chain or key that cannot be
+    /// used.
+    #[must_use]
+    pub fn client_certificate_pem(mut self, chain_pem: &[u8], key_pem: &[u8]) -> Self {
+        self.settings.client_certificate = Some(ClientCertificate {
+            chain: chain_pem.to_vec(),
+            key: key_pem.to_vec(),
+        });
         self
     }
 

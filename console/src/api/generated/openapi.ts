@@ -487,7 +487,7 @@ export interface paths {
     /**
      * List the caller's tenant's graphs
      * @description Graph resources (experimental, new in 1.3). Lists the graphs owned by the caller's
-     *     tenant: the principal's tenant with `KNOTREL_AUTH=gateway-identity`, or the local
+     *     tenant: the principal's tenant with `KNOTREL_AUTH` other than `none`, or the local
      *     tenant without authentication. Another tenant's graphs are never listed. The default
      *     graph of the single-graph routes is not a graph resource and is never listed; neither
      *     is a graph being deleted. Ordered by identifier text (identifiers carry no order of
@@ -2266,7 +2266,7 @@ export interface components {
      *     | `edge_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
      *     | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
      *     | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
-     *     | `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the operation's role |
+     *     | `forbidden` | 403 | every route, only with `KNOTREL_AUTH` other than `none`: the principal lacks the operation's role |
      *     | `generation_exhausted` | 409 | import: the generation counter cannot advance |
      *     | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph; bulk import: the graph was written before (new in 1.8) |
      *     | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
@@ -2319,7 +2319,7 @@ export interface components {
      *     | `superseded_barrier` | 409 | barrier: `barrier_delivery_sequence` behind the applied sequence |
      *     | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
      *     | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
-     *     | `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or untrusted peer |
+     *     | `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH` other than `none`: missing or invalid identity, or untrusted peer |
      *     | `unavailable` | 503 | every default-graph route: the graph worker failed (restart required); `POST /v1/graphs`: no identifier could be generated |
      *     | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
      *     | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
@@ -2617,11 +2617,12 @@ export interface components {
       instance_id?: string;
       /**
        * @description Present only when an authentication extension is enabled (experimental, new in 1.3):
-       *     `gateway-identity` (`KNOTREL_AUTH=gateway-identity`) or `custom` (an embedded
+       *     `gateway-identity` (`KNOTREL_AUTH=gateway-identity`), `client-certificate`
+       *     (`KNOTREL_AUTH=client-certificate`, new in 1.9) or `custom` (an embedded
        *     caller's own authenticator); absent otherwise.
        * @enum {string}
        */
-      authentication?: 'gateway-identity' | 'custom';
+      authentication?: 'gateway-identity' | 'client-certificate' | 'custom';
       /**
        * @description Present only when a rate limit per authenticated identity is configured
        *     (`KNOTREL_RATE_LIMIT`, experimental, new in 1.4): each identity `(tenant, subject)` may
@@ -3330,7 +3331,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description Only with `KNOTREL_AUTH=gateway-identity`: the identity is missing or invalid, or the peer is not trusted (`unauthenticated`). The message is fixed and never echoes a header value. */
+    /** @description Only with `KNOTREL_AUTH` other than `none`: the identity is missing or invalid, or the peer is not trusted (`unauthenticated`). The message is fixed and never echoes a header value. */
     Unauthenticated: {
       headers: {
         /** @description Always `KnotrelGateway realm="knotrel"`. */
@@ -3348,7 +3349,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description Only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the role this operation needs (`forbidden`). Checked before the body is validated and before admission; for operations and batches, before any operation is applied. */
+    /** @description Only with `KNOTREL_AUTH` other than `none`: the principal lacks the role this operation needs (`forbidden`). Checked before the body is validated and before admission; for operations and batches, before any operation is applied. */
     Forbidden: {
       headers: {
         [name: string]: unknown;
@@ -3364,7 +3365,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description Only with `KNOTREL_RATE_LIMIT` (experimental, new in 1.4; requires `KNOTREL_AUTH=gateway-identity`): the authenticated identity `(tenant, subject)` exceeded its request rate, or the table of tracked identities is full (at most 10 000) and none of its entries can be reclaimed yet (`rate_limited`). Checked after authentication and before the body is read or the request admitted. Probes, metrics scrapes and feeder routes are never rate limited. The message is fixed and never names the identity. */
+    /** @description Only with `KNOTREL_RATE_LIMIT` (experimental, new in 1.4; requires `KNOTREL_AUTH` other than `none`): the authenticated identity `(tenant, subject)` exceeded its request rate, or the table of tracked identities is full (at most 10 000) and none of its entries can be reclaimed yet (`rate_limited`). Checked after authentication and before the body is read or the request admitted. Probes, metrics scrapes and feeder routes are never rate limited. The message is fixed and never names the identity. */
     RateLimited: {
       headers: {
         /** @description Whole seconds, at least 1, until a retry can succeed: the next token of the identity's bucket, or, for a full table, the first entry that can be reclaimed. */
@@ -3472,7 +3473,7 @@ export interface components {
         'application/json': components['schemas']['ErrorOutcome'];
       };
     };
-    /** @description Only with `KNOTREL_AUTH=gateway-identity` (`forbidden`): the principal lacks the operation's role, has no tenant, or selects another tenant without `tenant-admin`. Checked before any graph lookup, so it reveals nothing about which graphs exist. */
+    /** @description Only with `KNOTREL_AUTH` other than `none` (`forbidden`): the principal lacks the operation's role, has no tenant, or selects another tenant without `tenant-admin`. Checked before any graph lookup, so it reveals nothing about which graphs exist. */
     GraphForbidden: {
       headers: {
         [name: string]: unknown;
@@ -3632,7 +3633,7 @@ export interface components {
     GraphIdPath: string;
     /**
      * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-     *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+     *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
      *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
      *     otherwise). Without authentication, or when malformed, it answers 422
      *     `invalid_request`.
@@ -5061,7 +5062,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5103,7 +5104,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5179,7 +5180,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5219,7 +5220,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5277,7 +5278,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5338,7 +5339,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5398,7 +5399,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5454,7 +5455,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5529,7 +5530,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5596,7 +5597,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5669,7 +5670,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5716,7 +5717,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5769,7 +5770,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5818,7 +5819,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5873,7 +5874,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -5928,7 +5929,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6025,7 +6026,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6122,7 +6123,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6237,7 +6238,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6359,7 +6360,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6463,7 +6464,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6619,7 +6620,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6706,7 +6707,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6772,7 +6773,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.
@@ -6828,7 +6829,7 @@ export interface operations {
       query?: {
         /**
          * @description Administrative tenant selection: act on this tenant's graphs instead of the principal's
-         *     own. Honored only with `KNOTREL_AUTH=gateway-identity` for a principal holding the
+         *     own. Honored only with `KNOTREL_AUTH` other than `none` for a principal holding the
          *     `tenant-admin` role, which still needs the operation's own role (403 `forbidden`
          *     otherwise). Without authentication, or when malformed, it answers 422
          *     `invalid_request`.

@@ -1483,7 +1483,7 @@ with gateway identity (new in 1.3) no identity header value is logged, and the
 verified subject and tenant appear only in audit events, when enabled.
 
 **Audit events (experimental, new in 1.4).** With `KNOTREL_AUDIT=changes` or
-`all` (requires `KNOTREL_AUTH=gateway-identity`), the middleware
+`all` (requires `KNOTREL_AUTH=gateway-identity` or `client-certificate`), the middleware
 `abuse::audit` writes one event per selected request on the target
 **`knotrel::audit`** at level `info`, message `audit`, when the response is
 produced or the request is dropped. Fields: `identity` (`verified` or
@@ -2084,6 +2084,14 @@ they are not among the stable families. All three series exist from startup.
 failed handshake is logged at `debug` only, because port scans cause them on
 any reachable port.
 
-**Tests.** `listener_tls.rs` checks the reload counts through half a rotation
+With `KNOTREL_AUTH=client-certificate`
+([ADR 0055](architecture/0055-client-certificate-identity.md)) one more family is
+registered, with all four series from startup:
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `knotrel_client_certificate_reloads_total{file,result}` | counter | reads, every 10 seconds, that found the client CA file (`file="client_ca"`) or the certificate map (`certificate_map`) changed: `success` (the new content applies to every later request) or `failure` (it does not load; the previous one stays). A `failure` means that a revocation may not have been applied: alert on it. Files that keep failing count at every read |
+
+**Tests.** `client_certificates_tests.rs` checks these four, and `listener_tls.rs` the reload counts through half a rotation
 and the rest of it, and `tests/tls.rs` the handshake failures of a plain HTTP
 client and of a silent one.

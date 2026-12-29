@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "identities": [
+    {
+      "uri": "spiffe://example.org/feeder/orders",
+      "subject": "feeder-orders",
+      "roles": ["feeder-control", "feeder-data", "import", "read"]
+    },
+    {
+      "dns": "reports.example.org",
+      "subject": "reports",
+      "tenant": "acme",
+      "roles": ["read"]
+    },
+    {
+      "dns": "admin.example.org",
+      "subject": "admin",
+      "tenant": "globex",
+      "roles": ["read", "inspect", "mutate", "metrics", "graph-admin"]
+    },
+    {
+      "dns": "probe.example.org",
+      "subject": "probe",
+      "roles": ["probe"]
+    }
+  ]
+}

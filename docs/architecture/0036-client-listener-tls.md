@@ -13,7 +13,9 @@ the TLS cost planned below is still to be done
 ([#416](https://github.com/knotrel/knotrel/issues/416)).
 
 It amends [ADR 0017](0017-authentication-and-trust-boundary.md) decision 4;
-the amendment is noted in that file.
+the amendment is noted in that file. Decision 3 is amended by
+[ADR 0055](0055-client-certificate-identity.md) (2026-12-29): clients can be
+identified by a certificate, and identity headers stay refused.
 
 Related: [ADR 0033](0033-node-identity-and-certificate-binding.md) (reload
 rules), [ADR 0018](0018-additive-core-api-in-1x.md) (additive API),

@@ -1,8 +1,8 @@
 # ADR 0055: identity from a client certificate
 
-Status: Proposed on 2026-12-29 for
-[#410](https://github.com/knotrel/knotrel/issues/410), planned for 1.9.0.
-Nothing here is implemented yet. Once accepted, it amends
+Status: Accepted (maintainer decision of 2026-12-29, with the adjustments
+recorded below) for [#410](https://github.com/knotrel/knotrel/issues/410),
+planned for 1.9.0. It amends
 [ADR 0017](0017-authentication-and-trust-boundary.md) (decisions 2 and 4) and
 [ADR 0036](0036-client-listener-tls.md) (decision 3).
 
@@ -36,7 +36,10 @@ authenticator and roles of ADR 0017.
 2. **Every connection needs a certificate.** A client without one, or whose
    certificate is expired, not for client authentication or not signed by the
    client CA, does not get past the TLS handshake. This holds for `/health`,
-   `/ready` and `/metrics` too.
+   `/ready` and `/metrics` too. Kubernetes HTTP probes cannot present a
+   certificate, so liveness and readiness use an exec probe: a command that has
+   its own certificate with the role `probe`. A TCP probe is only a limited
+   alternative: it shows that the port is open, not that the server is ready.
 3. **A file maps certificates to principals.** JSON, one entry per identity:
 
    ```json
@@ -67,49 +70,67 @@ authenticator and roles of ADR 0017.
      as they do with a gateway.
    - A certificate that matches no entry, or more than one, answers 401
      `unauthenticated`. Being signed by the CA is not enough to be let in.
-   - An unknown field, role or version, or a name listed twice, makes the file
-     invalid.
-4. **Identity headers are never read.** `gateway-identity` with
-   `KNOTREL_TLS=server` keeps failing startup. A gateway may still connect with
-   its own certificate, but it then acts under its own identity.
-5. **Rotation.** The client CA file and the map are read again every 30
-   seconds, like the server's certificate. Files that do not load keep the
-   previous ones, log a warning and count in a metric. A CA change applies to
-   new connections; a map change applies to the next request, also on open
-   connections.
-6. **Revocation.**
-   - *An identity:* remove it from the map. It is refused within 30 seconds, on
-     open connections too.
-   - *One certificate of an identity that goes on, for example after its key
-     leaked:* rename the identity in the PKI and in the map, or replace the
-     client CA. A certificate is checked again for expiry on every request, so
-     an open connection does not outlive it.
-   - Revocation lists (CRL) and OCSP are not supported at first. The guide
-     recommends certificates that live for days.
-7. **API.** The connection's verified certificate reaches authenticators as
-   data of the connection, never as a header. `RequestHead`, `Authentication`
-   and `ServerConfig` gain additive items only. `knotrel-client` gains a
-   client certificate and key. Everything is experimental, like the TLS
-   listener, and off by default. No new dependency is needed.
+   - The file is checked strictly. It is invalid with an unknown field, role or
+     version, a malformed name, subject or tenant, an entry without roles, a
+     role or name listed twice, one subject with two different sets of rights,
+     or `cluster-admin` outside cluster mode.
+   - A certificate with a SPIFFE ID must have no other URI, as SPIFFE requires.
+4. **Identity headers are refused.** `gateway-identity` with
+   `KNOTREL_TLS=server` keeps failing startup, and with `client-certificate` a
+   request that carries any `X-Knotrel-Auth-*` header answers 401. Ignoring the
+   headers would be dangerous: a gateway that connects with its own certificate
+   and still sends them would act with its own rights for every user.
+5. **Rotation.** The client CA file may hold several CAs, and a certificate of
+   any of them is accepted. To change CA without an interruption: add the new
+   one, renew the clients' certificates, remove the old one. The client CA file
+   and the map are read every 10 seconds, separately from each other and from
+   the server's own certificate. A file that does not load keeps its previous
+   content, logs a warning and counts in a metric.
+6. **Revocation applies within 30 seconds, on open connections too.** Every
+   request is checked against the current map and client CAs, and for expiry.
+   A request already running is not interrupted.
+   - *An identity:* remove it from the map.
+   - *Its rights:* change its roles or tenant in the map.
+   - *A CA:* remove it from the client CA file.
+   - *One certificate, while its identity goes on:* add its fingerprint to
+     `revoked_keys` in the map:
+
+     ```json
+     { "version": 1, "identities": [], "revoked_keys": ["<64 hexadecimal digits>"] }
+     ```
+
+     The fingerprint is the SHA-256 of the certificate's **public key**
+     (its DER `SubjectPublicKeyInfo`), not of the whole certificate. Whoever
+     stole a key could change the fingerprint of the whole certificate: an
+     ECDSA signature has a second valid form, so the CA's signature can be
+     rewritten without the CA's key. The public key is covered by that
+     signature and cannot change. The entry also stops every other certificate
+     with the same key, so the replacement must have a new key.
+   - Revocation lists (CRL) and OCSP are out of scope. Certificates that live
+     for days keep `revoked_keys` short.
+7. **API.** The connection's verified certificate reaches the authenticator as
+   data of the connection, never as a header. `knotrel_server` gains
+   `auth::ClientCertificates` and `Authentication::client_certificate`;
+   `knotrel-client` gains a client certificate and key. Everything is
+   experimental, like the TLS listener, and off by default: without
+   `KNOTREL_AUTH=client-certificate` nothing changes. `ring`, already compiled
+   in through rustls, becomes a direct dependency for the fingerprint.
 8. **Direct exposure to untrusted clients (E4) stays unsupported.** The
    authenticator identifies services the operator knows. It adds no limit on
    what a request costs.
 
-## Points for the maintainer
+## Maintainer decisions (2026-12-29)
 
-- **Q1, probes.** Decision 2 makes Kubernetes HTTP probes impossible, because
-  the kubelet presents no client certificate. *Recommended:* accept that, and
-  document a TCP probe, or a command that has a certificate with the role
-  `probe`. The alternative lets clients connect without a certificate and
-  answers them 401 everywhere except `/health` and `/ready`: easier to operate,
-  but anyone on the network reaches the HTTP server.
-- **Q2, revocation lists.** *Recommended:* without them at first, as in
-  decision 6. They can be added later as one more file, with no change to the
-  rest.
-- **Q3, a gateway that forwards identities over TLS.** ADR 0036 left open
-  whether a certificate may authorize a gateway to send identity headers.
-  *Recommended:* not now. It is safe only if exactly that connection may send
-  them, and no deployment has asked for it.
+- **Q1, probes.** Certificates are required on every endpoint. Authenticated
+  exec probes are the recommended way, TCP probes a documented, limited one.
+- **Q2, revocation.** No CRL or OCSP for now, but one compromised certificate
+  must be revocable without disabling its identity: `revoked_keys`
+  (decision 6).
+- **Q3, a gateway that forwards identities over TLS.** Out of scope. Identity
+  headers are never accepted on a direct TLS connection.
+- Several client CAs at a time, 30 seconds for every change on open
+  connections too, strict checks of the map, and no change of behavior when the
+  feature is off.
 
 ## Alternatives considered
 
@@ -119,6 +140,9 @@ authenticator and roles of ADR 0017.
 - **Use every certificate the CA signed.** One CA often serves a whole
   organization. Rejected.
 - **Match the common name.** See decision 3. Rejected.
+- **Revoke by serial number, or by the fingerprint of the whole certificate.**
+  A serial number is unique only within one CA. For the whole certificate, see
+  decision 6. Rejected.
 - **Static tokens or JWT.** They stay possible as further authenticators
   (ADR 0017). Certificates need no secret in each request.
 
@@ -134,13 +158,16 @@ authenticator and roles of ADR 0017.
 - The threat model gets a new threat (a stolen or wrongly mapped client
   certificate), and updates to T7.2, T8.20 and N2.
 
-## Validation planned with the code
+## Validation
 
 - Refused at the handshake: no certificate, another CA, expired, server-only
   use. Refused with 401: no entry, two entries, only a common name.
-- Identity headers sent over such a connection change nothing.
+- A request with an identity header is refused, whatever its certificate.
 - Each role allows and refuses the same actions as with a gateway, across
   tenants too.
-- Removing an entry, and the expiry of a certificate, stop an open connection's
-  next request.
+- Removing an entry, changing its roles, revoking its key, removing its CA and
+  the expiry of its certificate stop the next request of an open connection.
+- A revoked certificate stays refused after its signature is rewritten, and
+  another certificate of the same identity goes on working.
+- During a CA change, certificates of both CAs work.
 - Half-replaced or invalid files keep the previous ones.
