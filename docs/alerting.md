@@ -418,10 +418,12 @@ withdrawn.
 
 A creation placed on this node, or a move to it, has not ended for over an hour,
 and its room stays reserved. During a drain of many or large graphs this is
-expected: moves are carried out one at a time. Otherwise read the node's
-requested moves (`GET /v1/cluster/graphs`) and its log; withdraw a move nobody
-needs, and delete a graph that stays `loading`. The age uses the clocks of two
-nodes: check their time synchronization if it makes no sense.
+expected: moves are carried out one at a time. Otherwise look in the node's log
+for the graphs it is taking, and read each with
+`GET /v1/cluster/graphs/{graph_id}`: withdraw a pending `move_request` nobody
+needs, and delete a graph that stays `loading`
+(`GET /v1/cluster/graphs` shows the state of every graph). The age uses the
+clocks of two nodes: check their time synchronization if it makes no sense.
 
 ### KnotrelClusterQuarantinedCopies
 
