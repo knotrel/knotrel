@@ -189,7 +189,7 @@ async fn an_inventory_describes_every_copy_and_keeps_the_server_out() {
     // The same command again gives the same inventory; no server starts.
     assert_eq!(inventoried(&dir, "a").await, inventory);
     let started = crate::ServerConfig::default().with_data_dir(&dir.0);
-    let refusal = started.err().expect("refused").to_string();
+    let refusal = started.expect_err("refused").to_string();
     assert!(refusal.contains("repin"), "{refusal}");
     // Given up, the server starts again.
     let cancelled = command(&dir, &["inventory", "--cancel"]).await.unwrap();
