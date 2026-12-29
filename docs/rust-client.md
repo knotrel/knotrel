@@ -118,6 +118,7 @@ fn client() -> Result<Client, knotrel_client::Error> {
 | `max_moving_retries` | 5 | Retries of one call after `503 graph_moving`. |
 | `max_resends` | 2 | Resends of one write whose outcome is unknown, when the server deduplicates it. |
 | `add_root_certificates_pem` | the operating system's | Certificate authorities trusted for `https://` endpoints, instead of the operating system's. |
+| `client_certificate_pem(chain, key)` | none | A certificate and its key, for a server with [`KNOTREL_AUTH=client-certificate`](http-api.md#client-certificates). Build a new client to renew it. |
 
 The client sends credentials, headers and request bodies only to the
 configured endpoints and trusted origins. The `Debug` output of the client

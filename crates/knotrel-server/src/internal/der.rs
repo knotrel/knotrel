@@ -1,10 +1,10 @@
-//! The DNS names of a certificate's subject alternative name extension, read
-//! from its DER encoding.
+//! The DNS names and URIs of a certificate's subject alternative name
+//! extension, read from its DER encoding.
 //!
 //! rustls checks whether a certificate is valid for a given name, but does
 //! not list the names it carries. ADR 0033 decision 3 refuses a node
 //! certificate with any wildcard name, wherever it points, so the names are
-//! read here.
+//! read here. ADR 0055 finds a client's identity by them.
 //!
 //! Structure (RFC 5280, sections 4.1 and 4.2.1.6):
 //!
@@ -18,7 +18,8 @@
 //! Extension       ::= SEQUENCE { extnID OID, critical BOOLEAN DEFAULT FALSE,
 //!                                extnValue OCTET STRING }
 //! SubjectAltName  ::= GeneralNames ::= SEQUENCE OF GeneralName
-//! GeneralName     ::= ... | dNSName [2] IA5String | ...
+//! GeneralName     ::= ... | dNSName [2] IA5String |
+//!                     uniformResourceIdentifier [6] IA5String | ...
 //! ```
 //!
 //! The reader accepts only definite-length, low-tag-number encodings, as
@@ -38,6 +39,8 @@ const OCTET_STRING: u8 = 0x04;
 const EXTENSIONS: u8 = 0xA3;
 /// Tag of a `dNSName` GeneralName (`[2]`, primitive).
 const DNS_NAME: u8 = 0x82;
+/// Tag of a `uniformResourceIdentifier` GeneralName (`[6]`, primitive).
+const URI: u8 = 0x86;
 /// The content of the OID 2.5.29.17, subjectAltName.
 const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
 
@@ -46,7 +49,7 @@ const SUBJECT_ALT_NAME: &[u8] = &[0x55, 0x1D, 0x11];
 pub(crate) struct Malformed;
 
 /// Splits the first TLV of `input`: its tag, its content and the rest.
-fn tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), Malformed> {
+pub(crate) fn tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), Malformed> {
     let (&tag, rest) = input.split_first().ok_or(Malformed)?;
     if tag & 0x1F == 0x1F {
         return Err(Malformed);
@@ -81,13 +84,38 @@ fn expect(input: &[u8], tag: u8) -> Result<(&[u8], &[u8]), Malformed> {
     }
 }
 
-/// The `dNSName` entries of the subject alternative name extension of the
+/// A name a certificate carries.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AlternativeName {
+    /// A `dNSName`.
+    Dns(String),
+    /// A `uniformResourceIdentifier`, such as a SPIFFE ID.
+    Uri(String),
+}
+
+/// The `dNSName` entries of the certificate `cert`, in order; empty without
+/// the extension.
+///
+/// # Errors
+///
+/// As [`alternative_names`].
+pub(crate) fn dns_names(cert: &[u8]) -> Result<Vec<String>, Malformed> {
+    let names = alternative_names(cert)?.into_iter();
+    Ok(names
+        .filter_map(|name| match name {
+            AlternativeName::Dns(name) => Some(name),
+            AlternativeName::Uri(_) => None,
+        })
+        .collect())
+}
+
+/// The DNS names and URIs of the subject alternative name extension of the
 /// DER certificate `cert`, in order; empty without the extension.
 ///
 /// # Errors
 ///
 /// [`Malformed`] if the encoding cannot be read, or a name is not ASCII.
-pub(crate) fn dns_names(cert: &[u8]) -> Result<Vec<&str>, Malformed> {
+pub(crate) fn alternative_names(cert: &[u8]) -> Result<Vec<AlternativeName>, Malformed> {
     let (certificate, _) = expect(cert, SEQUENCE)?;
     let (mut tbs, _) = expect(certificate, SEQUENCE)?;
     while !tbs.is_empty() {
@@ -106,27 +134,30 @@ pub(crate) fn dns_names(cert: &[u8]) -> Result<Vec<&str>, Malformed> {
             }
             let (value, _) = expect(fields, OCTET_STRING)?;
             if id == SUBJECT_ALT_NAME {
-                return general_dns_names(value);
+                return general_names(value);
             }
         }
     }
     Ok(Vec::new())
 }
 
-/// The `dNSName` entries of the GeneralNames `value`.
-fn general_dns_names(value: &[u8]) -> Result<Vec<&str>, Malformed> {
+/// The DNS names and URIs of the GeneralNames `value`.
+fn general_names(value: &[u8]) -> Result<Vec<AlternativeName>, Malformed> {
     let (mut names, _) = expect(value, SEQUENCE)?;
     let mut found = Vec::new();
     while !names.is_empty() {
         let (tag, content, rest) = tlv(names)?;
         names = rest;
-        if tag == DNS_NAME {
-            let name = std::str::from_utf8(content).map_err(|_| Malformed)?;
-            if !name.is_ascii() {
-                return Err(Malformed);
-            }
-            found.push(name);
+        let kind = match tag {
+            DNS_NAME => AlternativeName::Dns,
+            URI => AlternativeName::Uri,
+            _ => continue,
+        };
+        let name = std::str::from_utf8(content).map_err(|_| Malformed)?;
+        if !name.is_ascii() {
+            return Err(Malformed);
         }
+        found.push(kind(name.to_owned()));
     }
     Ok(found)
 }
@@ -170,8 +201,11 @@ mod tests {
         assert_eq!(dns_names(&[0x30, 0x85, 1, 1, 1, 1, 1]), Err(Malformed));
         // A non-ASCII dNSName.
         let names = [0x30, 0x04, DNS_NAME, 0x02, 0xC3, 0xA9];
-        assert_eq!(general_dns_names(&names), Err(Malformed));
+        assert_eq!(general_names(&names), Err(Malformed));
         let long = [0x30, 0x81, 0x03, DNS_NAME, 0x01, b'a'];
-        assert_eq!(general_dns_names(&long).unwrap(), ["a"]);
+        assert_eq!(
+            general_names(&long).unwrap(),
+            [AlternativeName::Dns("a".into())]
+        );
     }
 }

@@ -25,7 +25,7 @@
 //! [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
 
 mod client;
-mod der;
+pub(crate) mod der;
 pub(crate) mod identity;
 pub(crate) mod server;
 pub(crate) mod tls;

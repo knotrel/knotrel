@@ -101,10 +101,12 @@ enum Setting {
     Tls,
     TlsCertFile,
     TlsKeyFile,
+    TlsClientCaFile,
+    AuthCertificateMapFile,
 }
 
 impl Setting {
-    const ALL: [Self; 65] = [
+    const ALL: [Self; 67] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -170,6 +172,8 @@ impl Setting {
         Self::Tls,
         Self::TlsCertFile,
         Self::TlsKeyFile,
+        Self::TlsClientCaFile,
+        Self::AuthCertificateMapFile,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -239,6 +243,8 @@ impl Setting {
             Self::Tls => "KNOTREL_TLS",
             Self::TlsCertFile => "KNOTREL_TLS_CERT_FILE",
             Self::TlsKeyFile => "KNOTREL_TLS_KEY_FILE",
+            Self::TlsClientCaFile => "KNOTREL_TLS_CLIENT_CA_FILE",
+            Self::AuthCertificateMapFile => "KNOTREL_AUTH_CERTIFICATE_MAP_FILE",
         }
     }
 
@@ -329,7 +335,7 @@ impl Default for MemorySettings {
 
 /// A malformed or unsupported startup setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfigError(String);
+pub struct ConfigError(pub(crate) String);
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -760,6 +766,10 @@ impl ServerConfig {
     /// [`Self::new`]: untrusted exposure stays unsupported.
     pub fn with_authentication(mut self, authentication: Authentication) -> Self {
         self.authentication = authentication;
+        // Whether the listener asks for certificates depends on it.
+        self.listener_tls = self
+            .listener_tls
+            .map(|tls| std::sync::Arc::new(tls.for_clients(self.authentication.verifier())));
         self
     }
 
@@ -776,9 +786,10 @@ impl ServerConfig {
     /// connection beyond [`Self::max_connections`] is closed without an
     /// answer.
     ///
-    /// TLS encrypts the traffic and identifies the server. It does not
-    /// identify clients, so gateway identity headers are never trusted on
-    /// this listener.
+    /// TLS encrypts the traffic and identifies the server. It identifies
+    /// clients only with [`Authentication::client_certificate`]: every client
+    /// then needs a certificate, on every route. Gateway identity headers are
+    /// never trusted on this listener.
     ///
     /// # Errors
     ///
@@ -801,8 +812,12 @@ impl ServerConfig {
                 Setting::Auth
             )));
         }
-        let tls = ListenerTls::load(cert_file.into(), key_file.into())
-            .map_err(|error| ConfigError(format!("{}=server: {error}", Setting::Tls)))?;
+        let tls = ListenerTls::load(
+            cert_file.into(),
+            key_file.into(),
+            self.authentication.verifier(),
+        )
+        .map_err(|error| ConfigError(format!("{}=server: {error}", Setting::Tls)))?;
         self.listener_tls = Some(std::sync::Arc::new(tls));
         Ok(self)
     }
@@ -1726,7 +1741,10 @@ impl ServerConfig {
     /// [`Self::with_max_concurrent_queries`].
     ///
     /// `KNOTREL_AUTH` (experimental, new in 1.3) is `none` (default) or
-    /// `gateway-identity` ([`Self::with_authentication`]).
+    /// `gateway-identity` ([`Self::with_authentication`]), or, new in 1.9,
+    /// `client-certificate`, which needs `KNOTREL_TLS=server`,
+    /// `KNOTREL_TLS_CLIENT_CA_FILE` and `KNOTREL_AUTH_CERTIFICATE_MAP_FILE`
+    /// ([`Authentication::client_certificate`]).
     /// `KNOTREL_AUTH_TRUSTED_PEERS` is an optional comma-separated list of IP
     /// addresses or CIDR ranges ([`crate::auth::GatewayIdentity::with_trusted_peers`]),
     /// accepted only with `KNOTREL_AUTH=gateway-identity`.
@@ -1737,7 +1755,7 @@ impl ServerConfig {
     /// ([`crate::auth::Authentication::with_rate_limit`]). `KNOTREL_AUDIT`
     /// (experimental, new in 1.4) is `off` (default), `changes` or `all`
     /// ([`crate::auth::Authentication::with_audit`]). A rate limit and an
-    /// audit level other than `off` require `KNOTREL_AUTH=gateway-identity`;
+    /// audit level other than `off` require an identity (`KNOTREL_AUTH` other than `none`);
     /// the burst requires a rate limit.
     ///
     /// `KNOTREL_TENANT_MAX_GRAPHS` (16), `KNOTREL_TENANT_MAX_PENDING_JOBS`
@@ -1916,7 +1934,7 @@ impl ServerConfig {
             .map(|value| parse_peers(value))
             .transpose()?;
         let authentication = match settings.get(&Setting::Auth).map(String::as_str) {
-            None | Some("none") if trusted_peers.is_some() => {
+            None | Some("none" | "client-certificate") if trusted_peers.is_some() => {
                 return Err(ConfigError(format!(
                     "{} requires {}=gateway-identity",
                     Setting::AuthTrustedPeers,
@@ -1931,13 +1949,24 @@ impl ServerConfig {
                     None => gateway,
                 })
             }
+            Some("client-certificate") => client_certificate_settings(&settings)?,
             Some(_) => {
                 return Err(ConfigError(format!(
-                    "{} must be none or gateway-identity",
+                    "{} must be none, gateway-identity or client-certificate",
                     Setting::Auth
                 )));
             }
         };
+        if authentication.client_certificates().is_none()
+            && let Some(key) = [Setting::TlsClientCaFile, Setting::AuthCertificateMapFile]
+                .iter()
+                .find(|key| settings.contains_key(key))
+        {
+            return Err(ConfigError(format!(
+                "{key} requires {}=client-certificate",
+                Setting::Auth
+            )));
+        }
         let authentication = with_controls(authentication, &settings)?;
         let max_concurrent_queries = settings
             .get(&Setting::MaxConcurrentQueries)
@@ -2132,6 +2161,29 @@ impl ServerConfig {
     }
 }
 
+/// The authentication of `KNOTREL_AUTH=client-certificate`: it needs TLS on
+/// the client listener, the client CAs and the certificate map.
+fn client_certificate_settings(
+    settings: &BTreeMap<Setting, String>,
+) -> Result<Authentication, ConfigError> {
+    let selected = format!("{}=client-certificate", Setting::Auth);
+    if settings.get(&Setting::Tls).map(String::as_str) != Some("server") {
+        return Err(ConfigError(format!(
+            "{selected} requires {}=server",
+            Setting::Tls
+        )));
+    }
+    let [ca, map] = [Setting::TlsClientCaFile, Setting::AuthCertificateMapFile].map(|key| {
+        settings
+            .get(&key)
+            .ok_or_else(|| ConfigError(format!("{selected} needs {key}")))
+    });
+    let cluster = settings.get(&Setting::Cluster).map(String::as_str) == Some("true");
+    crate::auth::ClientCertificates::load_with(ca?.into(), map?.into(), cluster)
+        .map(Authentication::client_certificate)
+        .map_err(|error| ConfigError(format!("{selected}: {error}")))
+}
+
 /// Applies `KNOTREL_TLS` and its files to `config`: the files are required
 /// with `server` and refused with `off`.
 fn with_tls_settings(
@@ -2171,7 +2223,7 @@ fn with_controls(
 ) -> Result<Authentication, ConfigError> {
     let requires_auth = |key: Setting| {
         ConfigError(format!(
-            "{key} requires {} with a verified identity (gateway-identity)",
+            "{key} requires {} with a verified identity (gateway-identity or client-certificate)",
             Setting::Auth
         ))
     };
@@ -3603,6 +3655,8 @@ pub(crate) mod tests {
                 "KNOTREL_TLS",
                 "KNOTREL_TLS_CERT_FILE",
                 "KNOTREL_TLS_KEY_FILE",
+                "KNOTREL_TLS_CLIENT_CA_FILE",
+                "KNOTREL_AUTH_CERTIFICATE_MAP_FILE",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -4251,6 +4305,92 @@ pub(crate) mod tests {
             let error = vars(&settings).unwrap_err().to_string();
             assert!(error.starts_with(expected), "{settings:?}: {error}");
         }
+    }
+
+    #[test]
+    fn client_certificates_need_tls_and_their_files() {
+        use crate::internal::tls::test_certs::pem;
+        let vars = |pairs: &[(&str, &str)]| {
+            ServerConfig::from_variables(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            )
+        };
+        let file = |path: std::path::PathBuf| path.to_str().unwrap().to_owned();
+        let fixture = |name: &str| file(crate::client_certificates::test_files::path(name));
+        let (cert, key) = (file(pem("n1")), file(pem("n1-key")));
+        let (ca, map, cluster_map) = (
+            fixture("ca.pem"),
+            fixture("map.json"),
+            fixture("cluster-map.json"),
+        );
+        let auth = ("KNOTREL_AUTH", "client-certificate");
+        let ca = ("KNOTREL_TLS_CLIENT_CA_FILE", ca.as_str());
+        let map = ("KNOTREL_AUTH_CERTIFICATE_MAP_FILE", map.as_str());
+        let tls = [
+            ("KNOTREL_TLS", "server"),
+            ("KNOTREL_TLS_CERT_FILE", cert.as_str()),
+            ("KNOTREL_TLS_KEY_FILE", key.as_str()),
+        ];
+        let with = |more: &[(&str, &str)]| {
+            let all: Vec<_> = tls.iter().chain(more).copied().collect();
+            vars(&all)
+        };
+        let config = with(&[auth, ca, map, ("KNOTREL_RATE_LIMIT", "5/s")]).unwrap();
+        assert_eq!(config.authentication().mode(), Some("client-certificate"));
+        assert!(config.tls() && config.authentication().rate_limit().is_some());
+        for (result, expected) in [
+            (
+                vars(&[auth, ca, map]),
+                "KNOTREL_AUTH=client-certificate requires KNOTREL_TLS=server",
+            ),
+            (
+                with(&[auth, map]),
+                "KNOTREL_AUTH=client-certificate needs KNOTREL_TLS_CLIENT_CA_FILE",
+            ),
+            (
+                with(&[auth, ca]),
+                "KNOTREL_AUTH=client-certificate needs KNOTREL_AUTH_CERTIFICATE_MAP_FILE",
+            ),
+            (
+                with(&[ca]),
+                "KNOTREL_TLS_CLIENT_CA_FILE requires KNOTREL_AUTH=client-certificate",
+            ),
+            (
+                with(&[("KNOTREL_AUTH", "none"), map]),
+                "KNOTREL_AUTH_CERTIFICATE_MAP_FILE requires KNOTREL_AUTH=client-certificate",
+            ),
+            (
+                with(&[auth, ca, map, ("KNOTREL_AUTH_TRUSTED_PEERS", "10.0.0.5")]),
+                "KNOTREL_AUTH_TRUSTED_PEERS requires KNOTREL_AUTH=gateway-identity",
+            ),
+            (
+                with(&[auth, ca, ("KNOTREL_AUTH_CERTIFICATE_MAP_FILE", ca.1)]),
+                "KNOTREL_AUTH=client-certificate: invalid certificate map",
+            ),
+            (
+                with(&[
+                    auth,
+                    ca,
+                    ("KNOTREL_AUTH_CERTIFICATE_MAP_FILE", &cluster_map),
+                ]),
+                "KNOTREL_AUTH=client-certificate: invalid certificate map",
+            ),
+        ] {
+            let error = result.unwrap_err().to_string();
+            assert!(error.starts_with(expected), "{expected}: {error}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "client certificates need a TLS listener")]
+    fn client_certificates_without_tls_build_no_router() {
+        use crate::client_certificates::{ClientCertificates, test_files::path};
+        let certificates = ClientCertificates::load(path("ca.pem"), path("map.json")).unwrap();
+        let config = ServerConfig::default()
+            .with_authentication(Authentication::client_certificate(certificates));
+        let _ = crate::router_with_config(config);
     }
 
     #[test]

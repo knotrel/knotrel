@@ -440,8 +440,9 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
 Experimental, new in 1.9
 ([ADR 0036](architecture/0036-client-listener-tls.md)). Use it when clients
 reach Knotrel without a gateway over a network that others may read. It
-encrypts the traffic and lets clients check the server's name. **It does not
-identify clients:** keep the listener reachable only by clients you trust. For
+encrypts the traffic and lets clients check the server's name. **By itself it
+does not identify clients:** keep the listener reachable only by clients you
+trust, or [require a certificate](#clients-identified-by-certificate). For
 clients you do not trust, use a [gateway](#gateway-with-tls-and-authentication).
 
 ```sh
@@ -483,6 +484,110 @@ curl --cacert ca.pem https://knotrel.example.com:8080/ready
 `knotrel_tls_handshake_failures_total` counts connections closed without a
 completed handshake. If it grows right after the switch, some client probably
 still uses plain HTTP or does not trust the CA.
+
+### Clients identified by certificate
+
+Experimental, new in 1.9
+([ADR 0055](architecture/0055-client-certificate-identity.md)). Use it
+when a few services you know reach Knotrel without a gateway, and each should
+have its own rights. It does not make the listener safe for untrusted clients:
+for them, use a [gateway](#gateway-with-tls-and-authentication).
+
+You need a CA of your own that signs the clients' certificates. Add to the TLS
+settings above:
+
+```sh
+KNOTREL_AUTH=client-certificate
+KNOTREL_TLS_CLIENT_CA_FILE=/etc/knotrel/tls/client-ca.pem
+KNOTREL_AUTH_CERTIFICATE_MAP_FILE=/etc/knotrel/certificate-map.json
+```
+
+- **Each client certificate** needs the extended key usage `clientAuth` and a
+  DNS name or a URI, such as a SPIFFE ID, as subject alternative name. The
+  common name is not used.
+- **The [map](http-api.md#client-certificates)** gives each name a subject, an
+  optional tenant and roles. Give each service only the roles it needs. Only
+  the operator should be able to write the map and the CA file: they decide who
+  gets in.
+- **What cannot connect:** the [console](console.md), and the reference
+  PostgreSQL feeder, which does not support TLS. **Prometheus** can, with a
+  certificate that has the role `metrics`, set as `cert_file` and `key_file` in
+  its `tls_config`.
+
+**Check it:**
+
+```sh
+curl --cacert ca.pem --cert client.pem --key client-key.pem https://knotrel.example.com:8080/v1/info
+```
+
+A refused handshake means that the certificate is missing, expired, not for
+clients, or from another CA. A 401 means that it is valid but not in the map,
+or revoked; the server's log names the reason.
+
+**Health checks.** The probes need a certificate too, so a Kubernetes HTTP
+probe cannot work. Use an exec probe with its own certificate, whose only role
+is `probe`. The image must contain an HTTPS client, such as `curl`:
+
+```yaml
+readinessProbe:
+  exec:
+    command:
+      - curl
+      - --fail
+      - --silent
+      - --show-error
+      - --max-time
+      - "3"
+      - --cacert
+      - /etc/knotrel/probe/ca.pem
+      - --cert
+      - /etc/knotrel/probe/client.pem
+      - --key
+      - /etc/knotrel/probe/client-key.pem
+      - --connect-to
+      - "::127.0.0.1:8080"
+      - https://knotrel.example.com:8080/ready
+  timeoutSeconds: 5
+```
+
+For liveness, use the same command with `/health`. `--connect-to` reaches the
+server in its own pod while still checking the name in its certificate. Renew
+the probe's certificate in time: once it expires, the probes fail and
+Kubernetes restarts the pod.
+
+A TCP probe needs no certificate, but it only shows that the port is open. It
+does not show that the server is ready, so do not route traffic by it alone.
+
+**Changing the client CA** without an interruption:
+
+1. Put the old and the new CA certificates in the client CA file.
+2. Give every client a certificate of the new CA.
+3. Remove the old CA from the file.
+
+**Taking access away.** Every change of the two files applies within 30
+seconds, on open connections too; no restart is needed. Replace a file whole,
+by renaming a new one over it. A request already running is completed.
+
+- *A service:* remove its entry from the map.
+- *A stolen or lost certificate, while the service goes on:* give the service a
+  certificate with a **new key**, then add the old key's fingerprint to
+  `revoked_keys` in the map:
+
+  ```sh
+  openssl x509 -in old-client.pem -noout -pubkey | openssl pkey -pubin -outform DER | openssl dgst -sha256
+  ```
+
+  This is the fingerprint of the public key, not the one that
+  `openssl x509 -fingerprint` prints, which a thief could change. Keep the entry
+  until the certificate has expired.
+
+**Check that the change was applied.** If a file does not load, the server keeps
+the previous one, and with it the access you meant to remove. It logs a warning
+and counts `knotrel_client_certificate_reloads_total{result="failure"}`: alert
+on it.
+
+There is no support for revocation lists (CRL) or OCSP. Certificates that live
+for days, renewed automatically, limit what a stolen one is worth.
 
 ## Gateway with TLS and authentication
 
@@ -658,8 +763,7 @@ proxy_set_header X-Knotrel-Auth-Tenant  $knotrel_auth_tenant;
 - **Not covered:** this mode does not make direct untrusted exposure (E4)
   supported and does not add TLS between the gateway and Knotrel:
   [TLS on the client listener](#tls-on-the-client-listener) cannot be combined
-  with it until client certificates can identify the gateway
-  ([#410](https://github.com/knotrel/knotrel/issues/410)).
+  with it.
 
 ### Supported deployment for untrusted clients
 

@@ -54,6 +54,7 @@ pub const knotrel_client::ClientBuilder::DEFAULT_POOL_IDLE_TIMEOUT: core::time::
 pub const knotrel_client::ClientBuilder::DEFAULT_TIMEOUT: core::time::Duration
 pub fn knotrel_client::ClientBuilder::add_root_certificates_pem(self, pem: &[u8]) -> Self
 pub fn knotrel_client::ClientBuilder::build(self) -> core::result::Result<knotrel_client::Client, knotrel_client::Error>
+pub fn knotrel_client::ClientBuilder::client_certificate_pem(self, chain_pem: &[u8], key_pem: &[u8]) -> Self
 pub fn knotrel_client::ClientBuilder::connect_timeout(self, timeout: core::time::Duration) -> Self
 pub fn knotrel_client::ClientBuilder::credentials(self, credentials: knotrel_client::Credentials) -> Self
 pub fn knotrel_client::ClientBuilder::endpoint(self, url: &str) -> core::result::Result<Self, knotrel_client::Error>

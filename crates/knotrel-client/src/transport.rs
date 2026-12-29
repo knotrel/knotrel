@@ -19,7 +19,8 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1::{self, SendRequest};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use tokio::net::TcpStream;
 use tokio::time::timeout_at;
 use tokio_rustls::TlsConnector;
@@ -89,6 +90,8 @@ pub(crate) struct Transport {
     authorization: Option<HeaderValue>,
     /// The TLS configuration, made at the first `https://` connection.
     tls: OnceLock<TlsConnector>,
+    /// The certificate presented to servers that ask for one.
+    identity: Option<Arc<SingleCertAndKey>>,
     idle: Mutex<HashMap<Origin, Vec<Idle>>>,
 }
 
@@ -99,24 +102,31 @@ impl Transport {
             .as_ref()
             .map(crate::config::Credentials::header)
             .transpose()?;
+        let identity = settings
+            .client_certificate
+            .as_ref()
+            .map(|own| client_identity(&own.chain, &own.key).map_err(Error::InvalidArgument))
+            .transpose()?;
         // Configured roots are checked now, so a bad bundle fails `build`;
         // the operating system's roots are loaded at the first `https://`
         // connection.
         let tls = OnceLock::new();
         if !settings.root_certificates.is_empty() {
             let roots = pem_roots(&settings.root_certificates).map_err(Error::InvalidArgument)?;
-            let _ = tls.set(tls_connector(roots));
+            let _ = tls.set(tls_connector(roots, identity.clone()));
         }
         Ok(Self {
             settings,
             authorization,
             tls,
+            identity,
             idle: Mutex::new(HashMap::new()),
         })
     }
 
     fn connector(&self) -> &TlsConnector {
-        self.tls.get_or_init(|| tls_connector(native_roots()))
+        self.tls
+            .get_or_init(|| tls_connector(native_roots(), self.identity.clone()))
     }
 
     /// Sends `request` to `origin`, which the caller checked is trusted,
@@ -325,18 +335,44 @@ fn pem_roots(bundles: &[Vec<u8>]) -> Result<rustls::RootCertStore, String> {
     Ok(roots)
 }
 
-/// The TLS client configuration trusting `roots`.
-fn tls_connector(roots: rustls::RootCertStore) -> TlsConnector {
+/// The certificate a client presents, from PEM. The errors never quote the
+/// key.
+fn client_identity(chain: &[u8], key: &[u8]) -> Result<Arc<SingleCertAndKey>, String> {
+    let chain = CertificateDer::pem_slice_iter(chain)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("invalid client certificate: {error}"))?;
+    if chain.is_empty() {
+        return Err("the client certificate PEM holds no certificate".to_owned());
+    }
+    let key = PrivateKeyDer::from_pem_slice(key)
+        .map_err(|_| "the client key is not a PEM private key".to_owned())?;
+    // Also refuses a key that does not match the certificate.
+    CertifiedKey::from_der(chain, key, &provider())
+        .map(|certified| Arc::new(SingleCertAndKey::from(certified)))
+        .map_err(|error| format!("unusable client certificate or key: {error}"))
+}
+
+fn provider() -> rustls::crypto::CryptoProvider {
     // ring rather than aws-lc-rs: no CMake or C toolchain in an
     // application's build. rustls marks it deprecated for its lack of
     // post-quantum key exchange.
     #[expect(deprecated, reason = "ring keeps the build free of CMake; see above")]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ClientConfig::builder_with_provider(provider)
+    rustls::crypto::ring::default_provider()
+}
+
+/// The TLS client configuration trusting `roots` and presenting `identity`.
+fn tls_connector(
+    roots: rustls::RootCertStore,
+    identity: Option<Arc<SingleCertAndKey>>,
+) -> TlsConnector {
+    let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_safe_default_protocol_versions()
         .expect("ring supports the default protocol versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        .with_root_certificates(roots);
+    let config = match identity {
+        Some(identity) => config.with_client_cert_resolver(identity),
+        None => config.with_no_client_auth(),
+    };
     TlsConnector::from(Arc::new(config))
 }
 
