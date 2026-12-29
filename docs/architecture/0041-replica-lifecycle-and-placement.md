@@ -9,6 +9,10 @@ initial value to check in qualification. Issue:
 [#162](https://github.com/knotrel/knotrel/issues/162). Nothing in this ADR
 is implemented.
 
+Amended on 2026-12-29 by
+[ADR 0056](0056-replicated-commits-and-the-turn.md): a member that needs a new copy leaves the in-sync set
+first (decisions 3, 4 and 7).
+
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0039](0039-replication-acknowledgement-levels.md) (levels),
 [ADR 0042](0042-promotion-and-fencing.md) (promotion),

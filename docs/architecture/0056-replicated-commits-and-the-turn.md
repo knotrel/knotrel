@@ -1,0 +1,233 @@
+# ADR 0056: replicated commits under the writer's turn
+
+Status: Accepted on 2026-12-29 for
+[#162](https://github.com/knotrel/knotrel/issues/162), milestone 1.9.0
+([#508](https://github.com/knotrel/knotrel/pull/508)). The maintainer approved
+it with option (a) for Q1 and Q2. Not implemented yet.
+
+It amends four accepted decisions on replication, none of them implemented:
+
+- [ADR 0038](0038-per-graph-replication-protocol.md) decisions 3, 5 and 6, and
+  INV-1 and INV-5;
+- [ADR 0039](0039-replication-acknowledgement-levels.md) decisions 2 and 4;
+- [ADR 0041](0041-replica-lifecycle-and-placement.md) decisions 3, 4 and 7;
+- [ADR 0042](0042-promotion-and-fencing.md) decisions 1 and 3.
+
+Everything else in them stands: the protocol, the two levels, `min_in_sync`,
+the limits, promotion and fencing.
+
+## Context
+
+The replication ADRs were accepted on 2026-12-17, when a durable commit held
+the graph's write lock from the first change to the end of the sync. ADR 0039
+keeps that lock until the replicas confirm, and ADR 0038 uses it to add a
+replica safely.
+
+[ADR 0049](0049-reads-during-a-durable-commit.md) has since changed the commit.
+One writer at a time has the graph's *turn*. It plans a group of batches,
+appends and syncs their records with no lock held, and only then changes the
+graph. Queries run meanwhile. ADR 0049 left the consequences for replication
+to a separate ADR, which is this one.
+
+Going through the accepted text for the implementation also showed two gaps,
+which decisions 4 and 5 close:
+
+- **A member that lost its disk.** It is still listed in `in_sync` while it
+  copies the graph again. If the leader fails then, the promotion rule accepts
+  it with an incomplete copy, and acknowledged writes are lost.
+- **What a new leader may show.** Its log can end with records that it does not
+  know to be committed. ADR 0042 says when they become visible, but not what
+  reads answer until then.
+
+## Decision
+
+1. **A replicated group changes the graph only after its commit.** The writer
+   with the turn:
+   1. plans the group under the shared lock, after checking the ownership fence
+      and, at level `leader`, the lag limits;
+   2. appends the records and syncs its own log, with no lock held;
+   3. waits, with no lock held, until the graph's level commits them (INV-1).
+      At level `leader` that is at once;
+   4. confirms that its lease is still valid, takes the exclusive lock and
+      applies the group;
+   5. delivers the answers.
+
+   Queries read the last committed state during steps 2 and 3, so they wait
+   neither for a disk nor for the network. ADR 0039 decision 2 stands (commit,
+   then visible, then answered) without holding the write lock.
+
+2. **While a commit is blocked, reads continue.** This replaces the first two
+   points of ADR 0039 decision 4 for a planned group. The graph holds no
+   uncommitted change, so:
+   - reads answer from the last committed state;
+   - new writes, and queued writes not planned yet, get 503
+     `replication_unavailable`. They changed nothing;
+   - the writes of the waiting group get 503 `commit_unconfirmed` at their
+     deadline. Their outcome is unknown until the commit completes or another
+     leader decides.
+
+   The wait ends with the commit, the loss of the claim, or a shutdown.
+
+3. **Batches that cannot be planned keep the rule of ADR 0039.** These are
+   batches with a lifecycle command, or with both a mutation and a query
+   (ADR 0049 decision 4). They change the graph before their record is
+   written, so they hold the exclusive lock until the commit, and queries wait
+   for the replicas during that time. If such a commit is blocked, reads get
+   503 `replication_unavailable` too. (Q1)
+
+4. **Changes of the in-sync set are ordered with commits, not with the turn.**
+   This replaces the use of the write lock in ADR 0038 decision 6 and INV-5.
+   A leader keeps, per graph, the confirmed set, the nodes it also waits for,
+   and each node's reported position, under one short lock of its own.
+   - **Commit:** in one step under that lock, check that every node waited for
+     has reported the position, and that the confirmed set has `min_in_sync`
+     members.
+   - **Adding a member:** in one step under the same lock, check that its
+     reported position is at or beyond the commit position, and start waiting
+     for it. Then send the transaction. The leader keeps waiting for the node
+     until it knows the outcome.
+   - **Removing a member:** the leader stops waiting for it only once the
+     removal is confirmed, as today.
+
+   No commit has to stop while etcd answers. A blocked commit, whose writer
+   has the turn, can also be completed by adding a member back.
+
+   **A node without a complete copy is never a member.** The leader gives a
+   new copy (`snapshot_needed` and the checkpoint) only to a node that is not
+   in `in_sync`. If the node is a member, the leader removes it first and waits
+   for the confirmation. The node is added back like any other, once it has
+   caught up. A node added to `replicas` always starts from a new copy, never
+   from files left by an earlier membership.
+
+5. **A new leader serves only what it knows to be committed.** This applies to
+   a promoted replica, and to an owner that claims its graph again after a
+   restart or a lost lease.
+   - A replica applies records only up to the commit position it has learned,
+     also when it restarts and recovers from disk.
+   - If the new leader's log ends exactly at the commit position it had
+     learned, nothing is in doubt: it serves reads at once.
+   - Otherwise it serves neither reads nor writes, with 503
+     `replication_unavailable`, until its whole log is committed again in the
+     new epoch: at level `in_sync` with `min_in_sync` members, at level
+     `leader` at once.
+
+   Neither shortcut is safe. Answering at the position it knows can hide a
+   write that the old leader acknowledged; answering from its whole log can
+   show a write that a later leader does not have.
+
+   To keep the doubt short, a leader answers a waiting fetch also when only the
+   commit position has moved. After a quiet moment, every replica knows it.
+
+   **The cost, with two copies.** When the leader of a busy graph is lost, the
+   promoted replica may have to wait for a new replica to copy the graph before
+   it serves reads. With three copies the other replica is enough. An operator
+   who prefers to serve from the only copy left disables replication on the
+   graph, an explicit and audited choice (ADR 0039 decision 6).
+
+6. **The log knows the epoch where it starts.** ADR 0038 decision 3 puts the
+   epoch in each record. A log that starts at a checkpoint has no record at its
+   first position, so a replica that has just copied the checkpoint could not
+   answer `from_epoch`. In the new segment format, the header therefore also
+   holds the epoch of the record at the segment's base.
+   - Records written before replication was enabled count as epoch 0.
+   - A log that has started to carry epochs goes on carrying them after
+     replication is disabled.
+
+7. **Whole-graph replacements need replication off.** A bulk import (ADR 0048)
+   and a replace from a backup (ADR 0021) publish a checkpoint, with no log
+   records to send. On a graph with `replicas` above 0 they are refused with
+   409, and nothing changes. The operator loads the graph first and enables
+   replication afterwards; the replicas then copy the checkpoint. (Q2)
+
+8. **Replication needs control-plane layout 2.** Layout 2 shipped in 1.8.0, so
+   ADR 0038 decision 9 leaves only that case. On layout 1, enabling
+   replication is refused with 409. `/knotrel/replicas/<graph>` is never
+   written.
+
+9. **Rebuilding a catalog (ADR 0053) keeps replicas out of the choice.**
+   - The inventory reports a replica copy as such. It never wins by itself,
+     but the operator can choose it, for example when the leader's disk is
+     lost.
+   - Its position still counts: a replica ahead of the chosen copy sends the
+     graph to the operator.
+   - A rebuilt graph has no replicas until replication is enabled again.
+
+## Evidence
+
+An exhaustive [model](../design/adr-0056-replicated-commit/README.md) of
+decisions 1, 4 and 5 visits every state of three nodes within its bounds: up to
+three records, four epochs and two lost disks. It includes lost leaders,
+restarts, etcd transactions with an unknown outcome, returning leaders and new
+copies. With the rules above, no history loses or replaces something that a
+client was shown. Without any one of five rules, it finds a history that does.
+One of them is the lost disk described in Context.
+
+It is a check of the design, not of the code, and it does not cover clocks,
+level `leader` or a compromised node. The checker of ADR 0038 remains a
+condition for release.
+
+## Consequences
+
+- **Reads of a replicated graph no longer pay for replication,** except behind
+  the batches of decision 3.
+- **Writes pay as in ADR 0039:** one network round trip and one remote sync
+  per group.
+- **A blocked commit keeps threads.** Each waiting write holds its worker
+  thread until its deadline, and the writer with the turn until the wait ends.
+  The existing limits on pending jobs bound them; the implementation tests it.
+- **A difference between plan and apply** fails the graph on the leader, and
+  each replica meets the same record. This is the risk accepted with ADR 0049,
+  on more nodes.
+- **API.** `replication_unavailable` covers one more case, a new leader that
+  does not serve yet. The refusals of decisions 7 and 8 have their own codes.
+
+## Implementation order
+
+Each step is one pull request with its tests. Replication cannot be enabled
+until step 5, so the earlier ones change nothing for users.
+
+1. Storage: the segment format with epochs, truncation of a replica's log and
+   the quarantine file.
+2. The commit rule and the replica's rules as code without network or disk,
+   with the deterministic simulation and the history checker of ADR 0038.
+3. Control plane: the replica-set field, the capability gate and the promotion
+   transaction.
+4. The fetch route, the copy of a new replica, and the replicated commit.
+5. The `replication` setting, placement, budgets, retention, lag limits,
+   metrics and audit events.
+6. Manual promotion, the return of an old leader, planned switchover and
+   drains.
+7. The tests with real processes and faults, the guides, and the plan of the
+   measurements in knotrel-benchmarks.
+
+## Alternatives considered
+
+- **Keep the write lock until the replicas confirm,** as accepted. Every query
+  of the graph would wait for the network, and a blocked commit would block
+  reads. Rejected: it gives up what ADR 0049 gained.
+- **Hold the turn while a member is added.** It is safe, but commits stop
+  during an etcd transaction, and a blocked commit already has the turn.
+  Rejected.
+- **Apply first and withhold the answers.** The graph would hold changes that
+  may never commit, and engines have no undo. Rejected, as in ADR 0049.
+- **Send a replaced graph to the replicas as a new checkpoint** (decision 7).
+  The replicas would have to change copy together with the leader, a second
+  commit protocol. It can come later if it is needed.
+
+## Decided questions
+
+Decided by the maintainer on 2026-12-29, both option (a).
+
+- **Q1. Batches that cannot be planned, on a replicated graph.**
+  - (a) Accept them and hold the lock until the commit (decision 3).
+    *Chosen:* every write keeps working, and only these batches slow down
+    reads.
+  - (b) Refuse them. One commit path to test, but graphs with lifecycle could
+    not be replicated in practice.
+  - (c) Extend the planner to them first. The best result for reads, and more
+    work before replication starts. It can follow (a) without changing the
+    contract.
+- **Q2. Bulk import and replace on a replicated graph.**
+  - (a) Refuse them while replication is on (decision 7). *Chosen.*
+  - (b) Disable and enable replication automatically around them. More
+    convenient, but the graph silently has one copy meanwhile.

@@ -28,6 +28,10 @@ Issue:
 1.9.0) and [#412](https://github.com/knotrel/knotrel/issues/412) (automatic
 failover, 1.10.0). Nothing in this ADR is implemented.
 
+Amended on 2026-12-29 by
+[ADR 0056](0056-replicated-commits-and-the-turn.md): what a new leader may serve before its log is committed again
+(decisions 1 and 3).
+
 Related: [ADR 0038](0038-per-graph-replication-protocol.md) (protocol),
 [ADR 0039](0039-replication-acknowledgement-levels.md) (RPO and RTO),
 [ADR 0040](0040-read-consistency-from-replicas.md) (reads),
