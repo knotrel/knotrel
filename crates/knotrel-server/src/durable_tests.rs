@@ -762,6 +762,7 @@ fn replay_refuses_records_that_disagree_with_the_engine() {
         operations: encode_operations(RequestKind::Operation, &[link(1, 2)]),
         idempotency: None,
         outcomes: encode_outcomes(outcomes),
+        epoch: 0,
     };
     let error = replay(&mut graph, &mut sync, CommitPosition::ZERO, &record(&[])).unwrap_err();
     assert!(error.contains("outcomes"), "{error}");
@@ -1249,6 +1250,7 @@ fn recovery_reclamation_is_bounded_and_keeps_segments_on_errors() {
             operations: vec![1],
             idempotency: None,
             outcomes: vec![],
+            epoch: 0,
         })
         .unwrap();
     }

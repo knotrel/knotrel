@@ -115,6 +115,7 @@ impl Source {
                         request_digest: vec![n as u8],
                     }),
                     outcomes: vec![],
+                    epoch: 0,
                 })
                 .unwrap();
         }

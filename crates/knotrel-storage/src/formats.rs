@@ -12,7 +12,7 @@
 //! | --- | --- | --- | --- |
 //! | snapshot | `snapshot-<sequence>.knrs` of a snapshot store | 1 | 1 |
 //! | checkpoint | `snapshot-<sequence>.knrs` of a durable graph | 2 | 2 |
-//! | log segment | `wal/segment-<base>.knrw` | 1 | 1 |
+//! | log segment | `wal/segment-<base>.knrw` | 1; 2 once records carry epochs (new in 1.9, no release writes it yet) | 1, 2 |
 //! | catalog | `catalog-<sequence>.knrc` | 1; 2 in cluster mode (new in 1.5) | 1, 2 |
 //! | backup manifest | `<backup_id>/MANIFEST` | 1 | 1 |
 //! | migration mark | `MIGRATION` of a migration copy (new in 1.5) | 1 | 1 |
@@ -47,7 +47,7 @@ use crate::checkpoint::CHECKPOINT_FORMAT_VERSION;
 use crate::format::FORMAT_VERSION;
 use crate::transfer::MIGRATION_MARK_FORMAT_VERSION;
 use crate::upgrade::MARKER_FORMAT_VERSION;
-use crate::wal::SEGMENT_FORMAT_VERSION;
+use crate::wal::{EPOCH_SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION};
 
 /// A versioned storage format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -97,7 +97,8 @@ impl Format {
 
     /// The version this build writes by default. The catalog is written in
     /// version 2 instead when it holds cluster data
-    /// ([`crate::catalog::Catalog::required_version`]).
+    /// ([`crate::catalog::Catalog::required_version`]), and a log segment when
+    /// its records carry epochs.
     #[must_use]
     pub const fn written(self) -> u16 {
         match self {
@@ -117,7 +118,7 @@ impl Format {
         match self {
             Self::Snapshot => &[FORMAT_VERSION],
             Self::Checkpoint => &[CHECKPOINT_FORMAT_VERSION],
-            Self::LogSegment => &[SEGMENT_FORMAT_VERSION],
+            Self::LogSegment => &[SEGMENT_FORMAT_VERSION, EPOCH_SEGMENT_FORMAT_VERSION],
             Self::Catalog => &[CATALOG_FORMAT_VERSION, CLUSTER_CATALOG_FORMAT_VERSION],
             Self::BackupManifest => &[MANIFEST_FORMAT_VERSION],
             Self::MigrationMark => &[MIGRATION_MARK_FORMAT_VERSION],
@@ -197,7 +198,7 @@ mod tests {
             let newest = *format.readable().last().unwrap();
             assert!(format.reads(format.written()), "{format}");
             assert!(!format.reads(newest + 1), "{format}");
-            let words = if format == Format::Catalog {
+            let words = if matches!(format, Format::Catalog | Format::LogSegment) {
                 "versions 1 and 2"
             } else {
                 "version "

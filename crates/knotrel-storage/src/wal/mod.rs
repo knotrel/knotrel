@@ -29,13 +29,18 @@
 //! - After an append or sync error the store is failed: every later call
 //!   returns [`WalError::Failed`], and the graph comes back only by reopening
 //!   the log from disk. A failed `fsync` is never retried on the same file.
+//! - In the log of a replicated graph each record carries the epoch of the
+//!   leader that wrote it, and epochs never decrease along the log
+//!   ([`EpochHistory`], ADR 0038 decision 3). Once a record has an epoch,
+//!   every later one has.
 //!
 //! The store keeps the operations and outcomes as opaque bytes: their
 //! canonical encoding belongs to the runtime, so this crate stays independent
 //! of `knotrel-core` and of the engines.
 //!
 //! [`LocalLogStore`] keeps the log in local segment files (format version
-//! [`SEGMENT_FORMAT_VERSION`]); [`MemoryLogStore`] is an in-memory
+//! [`SEGMENT_FORMAT_VERSION`], or [`EPOCH_SEGMENT_FORMAT_VERSION`] from the
+//! first record with an epoch on); [`MemoryLogStore`] is an in-memory
 //! implementation with fault injection, for tests of the packages that build
 //! on this contract.
 
@@ -46,16 +51,18 @@ use std::io;
 use crate::crc::crc32c;
 use crate::error::{CorruptKind, IoOp};
 
+mod epochs;
 mod local;
 mod memory;
 pub(crate) mod segment;
 
+pub use epochs::{EpochHistory, EpochRun};
 pub use local::{
     DEFAULT_MAX_RECORD_BYTES, DEFAULT_SEGMENT_BYTES, LocalLogOptions, LocalLogStore,
-    RecoveryReport, read_log, verify_log,
+    RecoveryReport, SetAside, read_log, verify_log,
 };
 pub use memory::MemoryLogStore;
-pub use segment::SEGMENT_FORMAT_VERSION;
+pub use segment::{EPOCH_SEGMENT_FORMAT_VERSION, SEGMENT_FORMAT_VERSION};
 
 /// Maximum length in bytes of an idempotency key in a record or a window.
 /// The server applies its own, smaller bound to request headers.
@@ -134,6 +141,10 @@ pub struct LogRecord {
     /// [`MAX_OUTCOMES_BYTES`] bytes. Recovery compares the replayed outcomes
     /// with them, and an idempotent retry returns them.
     pub outcomes: Vec<u8>,
+    /// The ownership epoch of the leader that wrote the record, in the log of
+    /// a graph that is or was replicated; 0 in every other log (ADR 0038
+    /// decision 3). New in 1.9.0.
+    pub epoch: u64,
 }
 
 impl LogRecord {
@@ -148,6 +159,7 @@ impl LogRecord {
     ///     operations: b"ops".to_vec(),
     ///     idempotency: None,
     ///     outcomes: b"123456789".to_vec(),
+    ///     epoch: 0,
     /// };
     /// assert_eq!(record.outcomes_digest(), 0xE306_9283);
     /// ```
@@ -178,6 +190,16 @@ impl LogRecord {
         }
         Ok(())
     }
+}
+
+/// Checks that `record` may follow records of epoch `last`.
+fn check_epoch(record: &LogRecord, last: u64) -> Result<(), WalError> {
+    if record.epoch < last {
+        return Err(WalError::InvalidRecord(
+            "the epoch is older than the previous record's".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Checks an idempotency key and request digest against their bounds.
@@ -328,14 +350,17 @@ pub trait LogStore: Send + Sync + fmt::Debug {
     /// [`sync`](Self::sync).
     fn durable_position(&self) -> CommitPosition;
 
+    /// The epochs of the appended records, durable or not.
+    fn epochs(&self) -> EpochHistory;
+
     /// Appends `record` to the active segment, starting a new segment first
     /// if the active one is full. Returns `record.after`.
     ///
     /// # Errors
     ///
     /// - [`WalError::InvalidRecord`] or [`WalError::RecordTooLarge`] if the
-    ///   record breaks its rules; nothing is written and the store stays
-    ///   usable;
+    ///   record breaks its rules, or its epoch is older than the log's
+    ///   newest; nothing is written and the store stays usable;
     /// - [`WalError::PositionMismatch`] if `record.before` is not the
     ///   appended position; nothing is written and the store stays usable;
     /// - [`WalError::Io`] if writing fails; the store is then failed;

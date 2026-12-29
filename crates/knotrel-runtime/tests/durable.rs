@@ -135,6 +135,7 @@ fn write(state: &mut Nodes, ops: &[u64], key: Option<&str>) -> Answer {
                 request_digest: digest,
             }),
             outcomes: outcomes.clone(),
+            epoch: 0,
         };
         state.log.as_mut().unwrap().stage(record).expect("stage");
     }
@@ -595,6 +596,7 @@ fn recovery_refuses_a_gap_and_a_corrupt_record() {
         operations: encode(&[1]),
         idempotency: None,
         outcomes: vec![1],
+        epoch: 0,
     })
     .unwrap();
     log.sync().unwrap();
@@ -626,6 +628,10 @@ impl LogStore for Counting {
     }
     fn appended_position(&self) -> CommitPosition {
         self.inner.appended_position()
+    }
+
+    fn epochs(&self) -> knotrel_storage::wal::EpochHistory {
+        self.inner.epochs()
     }
     fn durable_position(&self) -> CommitPosition {
         self.inner.durable_position()
@@ -802,6 +808,7 @@ fn a_failed_log_refuses_every_later_call() {
         operations: encode(&[1]),
         idempotency: None,
         outcomes: vec![1],
+        epoch: 0,
     };
     let error = log.stage(record.clone()).unwrap_err();
     assert!(log.is_failed());
@@ -821,6 +828,7 @@ fn a_failed_log_refuses_every_later_call() {
             operations: Vec::new(),
             idempotency: None,
             outcomes: Vec::new(),
+            epoch: 0,
         })
         .unwrap_err();
     assert!(matches!(error.cause(), WalError::PositionMismatch { .. }));
@@ -858,6 +866,10 @@ impl LogStore for Faulty {
     }
     fn appended_position(&self) -> CommitPosition {
         self.inner.appended_position()
+    }
+
+    fn epochs(&self) -> knotrel_storage::wal::EpochHistory {
+        self.inner.epochs()
     }
     fn durable_position(&self) -> CommitPosition {
         self.inner.durable_position()
@@ -947,6 +959,7 @@ fn record(before: u64, after: u64, key: Option<&str>) -> LogRecord {
             request_digest: vec![1; 8],
         }),
         outcomes: vec![1],
+        epoch: 0,
     }
 }
 

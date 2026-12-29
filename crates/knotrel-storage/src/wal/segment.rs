@@ -1,11 +1,16 @@
-//! The log segment byte format, version 1.
+//! The log segment byte format, versions 1 and 2.
 //!
 //! All integers are little-endian and fixed-width.
 //!
 //! | Part | Content |
 //! | --- | --- |
 //! | Header | magic `KNRLWAL\0`, format version `u16`, flags `u16` (none defined), base position `u64`, graph ID (`u16` length + 1 to 256 bytes of UTF-8), CRC-32C `u32` of every preceding header byte |
+//! | Epoch, version 2 only | epoch `u64` of the record that ends at the base position (0 if it has none), CRC-32C `u32` of these eight bytes |
 //! | Records | frames, one after the other, up to the end of the file |
+//!
+//! The epoch has a checksum of its own, after the part both versions share,
+//! so a release that reads version 1 only still reports version 2 as
+//! unsupported, not as damaged.
 //!
 //! A frame is a 16-byte frame header, body length `u32`, position after
 //! `u64` and CRC-32C `u32` of the body length, the position and the body,
@@ -14,7 +19,8 @@
 //! | Body field | Content |
 //! | --- | --- |
 //! | before | position before `u64` |
-//! | flags | `u8`, bit 0: an idempotency stamp follows; other bits rejected |
+//! | flags | `u8`, bit 0: an idempotency stamp follows; bit 1, version 2 only: an epoch follows; other bits rejected |
+//! | epoch | `u64`, greater than 0, if flagged |
 //! | stamp | key (`u16` length + bytes) and request digest (`u16` length + bytes), if flagged |
 //! | operations | `u32` length + bytes |
 //! | outcomes | `u32` length + bytes |
@@ -34,8 +40,12 @@ use crate::image::MAX_TEXT_BYTES;
 
 use super::{CommitPosition, IdempotencyStamp, LogRecord, WalError};
 
-/// The log segment format version written and read by this build.
+/// The log segment format version of a log without epochs.
 pub const SEGMENT_FORMAT_VERSION: u16 = 1;
+/// The log segment format version of a log whose records carry epochs
+/// (ADR 0038 decision 3, ADR 0056 decision 6). New in 1.9.0. Written only
+/// from the first record with an epoch on.
+pub const EPOCH_SEGMENT_FORMAT_VERSION: u16 = 2;
 
 /// Magic bytes at the start of every segment.
 const MAGIC: [u8; 8] = *b"KNRLWAL\0";
@@ -45,14 +55,21 @@ const FIXED_HEADER_LEN: usize = 8 + 2 + 2 + 8;
 pub(crate) const FRAME_HEADER_LEN: u64 = 16;
 /// Body flag: an idempotency stamp follows.
 const STAMP: u8 = 1;
+/// Body flag: an epoch follows (version 2).
+const EPOCH: u8 = 2;
 /// Piece size used to checksum a body larger than the record bound.
 const SKIP_CHUNK: usize = 64 * 1024;
 
-/// The encoded segment header.
-pub(crate) fn encode_header(base: CommitPosition, graph_id: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(FIXED_HEADER_LEN + 2 + graph_id.len() + 4);
+/// The encoded segment header: in version 2 with the epoch at `base`, if
+/// given, otherwise in version 1.
+pub(crate) fn encode_header(base: CommitPosition, graph_id: &str, epoch: Option<u64>) -> Vec<u8> {
+    let version = match epoch {
+        None => SEGMENT_FORMAT_VERSION,
+        Some(_) => EPOCH_SEGMENT_FORMAT_VERSION,
+    };
+    let mut out = Vec::with_capacity(FIXED_HEADER_LEN + 2 + graph_id.len() + 4 + 12);
     out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&SEGMENT_FORMAT_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&base.get().to_le_bytes());
     // Bounded by MAX_TEXT_BYTES, checked when the store is opened.
@@ -60,6 +77,11 @@ pub(crate) fn encode_header(base: CommitPosition, graph_id: &str) -> Vec<u8> {
     out.extend_from_slice(graph_id.as_bytes());
     let crc = crc32c(&out);
     out.extend_from_slice(&crc.to_le_bytes());
+    if let Some(epoch) = epoch {
+        let epoch = epoch.to_le_bytes();
+        out.extend_from_slice(&epoch);
+        out.extend_from_slice(&crc32c(&epoch).to_le_bytes());
+    }
     out
 }
 
@@ -68,7 +90,15 @@ pub(crate) fn body_len(record: &LogRecord) -> u64 {
     let stamp = record.idempotency.as_ref().map_or(0, |stamp| {
         2 + stamp.key.len() as u64 + 2 + stamp.request_digest.len() as u64
     });
-    8 + 1 + stamp + 4 + record.operations.len() as u64 + 4 + record.outcomes.len() as u64 + 4
+    let epoch = if record.epoch > 0 { 8 } else { 0 };
+    8 + 1
+        + epoch
+        + stamp
+        + 4
+        + record.operations.len() as u64
+        + 4
+        + record.outcomes.len() as u64
+        + 4
 }
 
 /// The encoded frame of `record`, which must be valid and have a body of at
@@ -80,16 +110,22 @@ pub(crate) fn encode_record(record: &LogRecord) -> Vec<u8> {
     out.extend_from_slice(&record.after.get().to_le_bytes());
     out.extend_from_slice(&[0; 4]); // checksum, filled in below
     out.extend_from_slice(&record.before.get().to_le_bytes());
-    match &record.idempotency {
-        None => out.push(0),
-        Some(stamp) => {
-            out.push(STAMP);
-            // Both bounded by LogRecord::validate.
-            out.extend_from_slice(&(stamp.key.len() as u16).to_le_bytes());
-            out.extend_from_slice(stamp.key.as_bytes());
-            out.extend_from_slice(&(stamp.request_digest.len() as u16).to_le_bytes());
-            out.extend_from_slice(&stamp.request_digest);
-        }
+    let stamped = if record.idempotency.is_some() {
+        STAMP
+    } else {
+        0
+    };
+    let tagged = if record.epoch > 0 { EPOCH } else { 0 };
+    out.push(stamped | tagged);
+    if record.epoch > 0 {
+        out.extend_from_slice(&record.epoch.to_le_bytes());
+    }
+    if let Some(stamp) = &record.idempotency {
+        // Both bounded by LogRecord::validate.
+        out.extend_from_slice(&(stamp.key.len() as u16).to_le_bytes());
+        out.extend_from_slice(stamp.key.as_bytes());
+        out.extend_from_slice(&(stamp.request_digest.len() as u16).to_le_bytes());
+        out.extend_from_slice(&stamp.request_digest);
     }
     out.extend_from_slice(&(record.operations.len() as u32).to_le_bytes());
     out.extend_from_slice(&record.operations);
@@ -131,6 +167,8 @@ pub(crate) struct SegmentReader<R> {
     pos: u64,
     len: u64,
     segment: CommitPosition,
+    /// The epoch in the header, in version 2; set by [`Self::header`].
+    epoch: Option<u64>,
 }
 
 impl<R: Read> SegmentReader<R> {
@@ -141,7 +179,14 @@ impl<R: Read> SegmentReader<R> {
             pos: 0,
             len,
             segment,
+            epoch: None,
         }
+    }
+
+    /// The epoch at the segment's base, once the header was read; `None` in
+    /// version 1.
+    pub(crate) fn base_epoch(&self) -> Option<u64> {
+        self.epoch
     }
 
     /// The offset of the next byte to read.
@@ -225,6 +270,19 @@ impl<R: Read> SegmentReader<R> {
                 found: graph_id,
             });
         }
+        if version == EPOCH_SEGMENT_FORMAT_VERSION {
+            if self.left() < 12 {
+                return Err(self.corrupt(0, CorruptKind::Truncated));
+            }
+            let mut epoch = [0u8; 8];
+            self.take(&mut epoch)?;
+            let mut stored = [0u8; 4];
+            self.take(&mut stored)?;
+            if crc32c(&epoch) != u32::from_le_bytes(stored) {
+                return Err(self.corrupt(0, CorruptKind::HeaderChecksum));
+            }
+            self.epoch = Some(u64::from_le_bytes(epoch));
+        }
         let mut base = [0u8; 8];
         base.copy_from_slice(&fixed[12..20]);
         Ok(CommitPosition::new(u64::from_le_bytes(base)))
@@ -290,7 +348,8 @@ impl<R: Read> SegmentReader<R> {
         }
         // The checksum holds, so any defect below was written as such:
         // corruption, never a torn tail.
-        let record = parse_body(&body, after).map_err(|kind| self.corrupt(offset, kind))?;
+        let record = parse_body(&body, after, self.epoch.is_some())
+            .map_err(|kind| self.corrupt(offset, kind))?;
         Ok(Next::Record { record, offset })
     }
 }
@@ -331,14 +390,24 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Parses a record body whose checksum verified.
-fn parse_body(body: &[u8], after: CommitPosition) -> Result<LogRecord, CorruptKind> {
+/// Parses a record body whose checksum verified; `epochs` if the segment's
+/// version allows them.
+fn parse_body(body: &[u8], after: CommitPosition, epochs: bool) -> Result<LogRecord, CorruptKind> {
     let mut cursor = Cursor { bytes: body };
     let before = CommitPosition::new(cursor.u64()?);
     let flags = cursor.u8()?;
-    if flags & !STAMP != 0 {
+    let known = if epochs { STAMP | EPOCH } else { STAMP };
+    if flags & !known != 0 {
         return Err(CorruptKind::UnknownFlags);
     }
+    let epoch = if flags & EPOCH != 0 {
+        match cursor.u64()? {
+            0 => return Err(CorruptKind::InvalidValue),
+            epoch => epoch,
+        }
+    } else {
+        0
+    };
     let idempotency = if flags & STAMP != 0 {
         let len = usize::from(cursor.u16()?);
         let key = std::str::from_utf8(cursor.take(len)?)
@@ -367,6 +436,7 @@ fn parse_body(body: &[u8], after: CommitPosition) -> Result<LogRecord, CorruptKi
         operations,
         idempotency,
         outcomes,
+        epoch,
     };
     if record.outcomes_digest() != digest {
         return Err(CorruptKind::Checksum);
@@ -389,11 +459,12 @@ mod tests {
                 request_digest: vec![5; 32],
             }),
             outcomes: b"outcomes".to_vec(),
+            epoch: 0,
         }
     }
 
     fn segment(records: &[LogRecord]) -> Vec<u8> {
-        let mut bytes = encode_header(CommitPosition::new(41), "g");
+        let mut bytes = encode_header(CommitPosition::new(41), "g", None);
         for record in records {
             bytes.extend(encode_record(record));
         }
@@ -482,16 +553,16 @@ mod tests {
             bytes
         };
         let mut newer = good.clone();
-        newer[8] = 2;
+        newer[8] = 3;
         let refused = check(&reseal(newer), "g").unwrap_err();
         assert!(
-            matches!(refused, WalError::UnsupportedVersion { found: 2, .. }),
+            matches!(refused, WalError::UnsupportedVersion { found: 3, .. }),
             "{refused:?}"
         );
         assert!(
             refused
                 .to_string()
-                .ends_with("this release reads version 1"),
+                .ends_with("this release reads versions 1 and 2"),
             "{refused}"
         );
         let mut flagged = good.clone();
@@ -579,7 +650,7 @@ mod tests {
             let value = crc.value();
             frame[12..16].copy_from_slice(&value.to_le_bytes());
         };
-        let header = encode_header(CommitPosition::new(41), "g");
+        let header = encode_header(CommitPosition::new(41), "g", None);
         type Mutation = fn(&mut Vec<u8>);
         let cases: [(Mutation, CorruptKind); 6] = [
             (|f| f[24] = 0x80, CorruptKind::UnknownFlags),

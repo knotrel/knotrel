@@ -464,6 +464,7 @@ mod checkpoints {
                 request_digest: vec![1; 8],
             }),
             outcomes: vec![2; 4],
+            epoch: 0,
         }
     }
 

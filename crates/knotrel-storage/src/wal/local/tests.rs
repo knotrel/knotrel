@@ -21,6 +21,7 @@ fn record(before: u64) -> LogRecord {
             request_digest: vec![before as u8; 32],
         }),
         outcomes: vec![before as u8; 5],
+        epoch: 0,
     }
 }
 
@@ -253,7 +254,7 @@ fn corruption_outside_the_tail_is_refused() {
     let dir = written(3, LocalLogOptions::default());
     let file = segment_files(&dir.0).pop().unwrap();
     let mut bytes = fs::read(&file).unwrap();
-    let header = encode_header(p(0), "g").len();
+    let header = encode_header(p(0), "g", None).len();
     bytes[header + 20] ^= 0x01; // inside the first record's body
     fs::write(&file, &bytes).unwrap();
     assert_eq!(
@@ -622,7 +623,7 @@ fn lock_and_cleanup_errors_are_reported() {
 fn a_gap_inside_a_segment_is_corrupt() {
     let dir = TestDir::new();
     fs::create_dir_all(&dir.0).unwrap();
-    let mut bytes = encode_header(p(0), "g");
+    let mut bytes = encode_header(p(0), "g", None);
     bytes.extend(encode_record(&record(0)));
     let second = bytes.len() as u64;
     bytes.extend(encode_record(&record(5)));
@@ -644,7 +645,7 @@ fn read_faults_are_reported() {
     let dir = written(3, LocalLogOptions::default());
     let file = segment_files(&dir.0).pop().unwrap();
     let mut bytes = fs::read(&file).unwrap();
-    let header = encode_header(p(0), "g").len();
+    let header = encode_header(p(0), "g", None).len();
     bytes[header + 20] ^= 0x01;
     fs::write(&file, &bytes).unwrap();
     let mut skip = 0;

@@ -5,7 +5,8 @@ use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use super::{
-    CommitPosition, HoldId, LogRecord, LogStore, SegmentInfo, WalError, segment_deletable,
+    CommitPosition, EpochHistory, HoldId, LogRecord, LogStore, SegmentInfo, WalError, check_epoch,
+    segment_deletable,
 };
 use crate::error::IoOp;
 
@@ -35,6 +36,7 @@ const RECORD_OVERHEAD: u64 = 64;
 ///     operations: vec![n as u8],
 ///     idempotency: None,
 ///     outcomes: vec![],
+///     epoch: 0,
 /// };
 /// log.append(&record(0))?;
 /// log.append(&record(1))?;
@@ -58,6 +60,8 @@ pub struct MemoryLogStore {
 #[derive(Debug, Clone)]
 struct Segment {
     base: CommitPosition,
+    /// The epoch of the record that ends at `base`.
+    base_epoch: u64,
     records: Vec<LogRecord>,
 }
 
@@ -100,6 +104,28 @@ impl State {
         self.segments
             .last()
             .map_or(CommitPosition::ZERO, Segment::end)
+    }
+
+    fn epochs(&self) -> EpochHistory {
+        let (base, epoch) = self
+            .segments
+            .first()
+            .map_or((CommitPosition::ZERO, 0), |s| (s.base, s.base_epoch));
+        let mut epochs = EpochHistory::new(base, epoch);
+        for record in self.segments.iter().flat_map(|s| &s.records) {
+            epochs.record(record.before, record.epoch);
+        }
+        epochs
+    }
+
+    /// The epoch of the last record appended.
+    fn last_epoch(&self) -> u64 {
+        self.segments.last().map_or(0, |segment| {
+            segment
+                .records
+                .last()
+                .map_or(segment.base_epoch, |record| record.epoch)
+        })
     }
 
     fn first(&self) -> CommitPosition {
@@ -161,6 +187,7 @@ impl MemoryLogStore {
             state: Mutex::new(State {
                 segments: vec![Segment {
                     base,
+                    base_epoch: 0,
                     records: Vec::new(),
                 }],
                 durable: base,
@@ -233,6 +260,10 @@ impl LogStore for MemoryLogStore {
         self.lock().durable
     }
 
+    fn epochs(&self) -> EpochHistory {
+        self.lock().epochs()
+    }
+
     fn append(&self, record: &LogRecord) -> Result<CommitPosition, WalError> {
         let mut state = self.lock();
         state.check_usable()?;
@@ -244,6 +275,7 @@ impl LogStore for MemoryLogStore {
                 found: record.before,
             });
         }
+        check_epoch(record, state.last_epoch())?;
         if let Some(kind) = state.fail_append.take() {
             state.failed = true;
             return Err(WalError::Io {
@@ -256,8 +288,10 @@ impl LogStore for MemoryLogStore {
             .last()
             .is_some_and(|segment| segment.records.len() >= self.records_per_segment);
         if full {
+            let base_epoch = state.last_epoch();
             state.segments.push(Segment {
                 base: expected,
+                base_epoch,
                 records: Vec::new(),
             });
         }

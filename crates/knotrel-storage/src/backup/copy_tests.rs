@@ -24,6 +24,7 @@ fn record(after: u64) -> LogRecord {
         operations: format!("ops {after}").into_bytes(),
         idempotency: None,
         outcomes: format!("ok {after}").into_bytes(),
+        epoch: 0,
     }
 }
 
@@ -274,4 +275,20 @@ fn a_snapshot_is_copied_under_the_new_identity() {
     let header = new.latest().unwrap().unwrap().header;
     assert_eq!(header.identity.graph_id, TO);
     assert_eq!(header.progress.generation, 3);
+}
+
+/// The new graph starts a history of its own.
+#[test]
+fn a_copy_of_a_log_with_epochs_has_none() {
+    let (source, to) = (source(0, 3, &[]), TestDir::new());
+    let (log, _) = LocalLogStore::open(source.0.join("wal"), FROM, small()).unwrap();
+    let tagged = LogRecord {
+        epoch: 5,
+        ..record(4)
+    };
+    log.append(&tagged).unwrap();
+    log.sync().unwrap();
+    drop(log);
+    copy(&source, &to, 0).unwrap();
+    assert_eq!(copied(&to).0, (1..=4).map(record).collect::<Vec<_>>());
 }

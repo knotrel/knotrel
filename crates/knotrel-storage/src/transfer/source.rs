@@ -237,7 +237,13 @@ impl TransferSource {
                 "the chunk would end before it starts",
             ));
         }
-        let header = encode_header(after, &self.graph_id);
+        let epochs = self.log.epochs();
+        let tagged = epochs.is_tagged();
+        let header = encode_header(
+            after,
+            &self.graph_id,
+            tagged.then(|| epochs.epoch_at(after)),
+        );
         writer
             .write_all(&header)
             .map_err(|e| TransferError::io(IoOp::Write, &e))?;
@@ -252,6 +258,9 @@ impl TransferSource {
         let read = self.log.read_from(after, &mut |record| {
             if up_to.is_some_and(|up_to| record.after > up_to)
                 || (chunk.records > 0 && chunk.bytes >= max_bytes)
+                // The log's first epoch came after the header was written:
+                // the next chunk has it.
+                || (record.epoch > 0 && !tagged)
             {
                 stopped = true;
                 return Err(WalError::InvalidRecord("end of the chunk".into()));

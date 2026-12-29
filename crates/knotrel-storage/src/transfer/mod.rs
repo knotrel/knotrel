@@ -119,6 +119,7 @@
 //!         operations: vec![n as u8],
 //!         idempotency: None,
 //!         outcomes: vec![],
+//!         epoch: 0,
 //!     })?;
 //! }
 //! log.sync()?;

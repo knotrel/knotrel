@@ -334,7 +334,10 @@ fn copy_records(
     let mut records = 0_u64;
     let mut failure: Option<BackupError> = None;
     let mut last = from;
-    let mut visit = |record: LogRecord| -> Result<(), WalError> {
+    let mut visit = |mut record: LogRecord| -> Result<(), WalError> {
+        // Epochs order the copies of one replicated graph; a backup restores
+        // to a log of its own, which has none.
+        record.epoch = 0;
         if record.after > to {
             // Committed after E while the backup ran: not part of it.
             return Ok(());
@@ -343,7 +346,7 @@ fn copy_records(
             if open.is_none() {
                 let path = BackupManifest::segment_path(record.before.get());
                 let mut file = OutFile::create(fs, &dir.join(&path))?;
-                file.put(&encode_header(record.before, log.graph_id()))?;
+                file.put(&encode_header(record.before, log.graph_id(), None))?;
                 open = Some((record.before, path, file));
             }
             let (base, path, file) = open.as_mut().expect("opened above");
