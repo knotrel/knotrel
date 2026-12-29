@@ -39,6 +39,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   commit_unconfirmed:
     'The cluster node lost ownership of the graph while committing: the change may or may not be applied. For a durable graph, retry with the same idempotency key.',
   conflicting_duplicate: 'A redelivered feeder event conflicted with history.',
+  copy_corrupt:
+    'The quarantined copy is damaged, so no graph was made from it. Nothing was created or changed.',
   desynchronized: 'The graph is desynchronized from its source; a full rebuild is required.',
   direct_mutation_disabled:
     'The server is source-managed: topology changes must go through the authoritative source and its feeder.',
@@ -100,6 +102,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   precondition_failed: 'The replacement precondition (If-Match) did not match.',
   rate_limited:
     'The request rate limit of this identity (KNOTREL_RATE_LIMIT) was reached; nothing was done. Retry after the time the server indicated.',
+  release_refused:
+    'No graph can be made from this copy; the message says why. Nothing was created or changed.',
   request_timeout:
     'The server time limit expired. The effect is unknown: an admitted worker may still apply the change.',
   self_loop: 'Self-loops are not allowed: source and target must differ.',
