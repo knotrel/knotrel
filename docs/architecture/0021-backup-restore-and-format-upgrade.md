@@ -3,7 +3,10 @@
 Status: Accepted on 2026-12-02 (knotrel/knotrel#260). Scope decisions B1–B8
 approved by the maintainer on 2026-12-02 as proposed, with the restore
 contract made explicit in decisions 1, 3, 5 and 6. Issue:
-[#160](https://github.com/knotrel/knotrel/issues/160).
+[#160](https://github.com/knotrel/knotrel/issues/160). Amended on 2026-12-29
+for cluster mode by [ADR 0054](0054-shared-backup-directory.md): where backups
+are kept, several nodes using one backup directory, and restoring on another
+node.
 
 Related: [ADR 0019](0019-durable-writes.md) (durable writes),
 [ADR 0022](0022-persistent-catalog-and-idempotent-creation.md) (persistent

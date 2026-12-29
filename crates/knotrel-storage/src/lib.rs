@@ -137,6 +137,7 @@
 //! ```
 
 pub mod backup;
+mod bounded;
 pub mod catalog;
 pub mod checkpoint;
 mod crc;
@@ -144,6 +145,8 @@ mod error;
 mod format;
 pub mod formats;
 mod fsio;
+#[cfg(any(test, feature = "test-support"))]
+mod hanging;
 mod id_set;
 mod image;
 mod local;
@@ -156,6 +159,9 @@ pub mod wal;
 
 pub use error::{CorruptKind, ImageError, IoOp, Limit, StoreError};
 pub use format::{FORMAT_VERSION, ImageLimits, decode, encode};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use hanging::HangingFs;
 pub use image::{
     EdgeRecord, GraphConfig, GraphIdentity, ImageCollector, ImageHeader, ImageSink, ImageSource,
     LogicalImage, MAX_METADATA_ENTRIES, MAX_METADATA_KEY_BYTES, MAX_TEXT_BYTES, MAX_TOKEN_BYTES,

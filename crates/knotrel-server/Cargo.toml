@@ -54,6 +54,7 @@ knotrel-client.workspace = true
 # bound test (ADR 0035).
 tokio = { workspace = true, features = ["io-util", "test-util"] }
 knotrel-runtime = { workspace = true, features = ["test-support"] }
+knotrel-storage = { workspace = true, features = ["test-support"] }
 tower.workspace = true
 
 [lints]

@@ -52,10 +52,16 @@ jobs:
         run: |
           KNOTREL_L2_KEEP=1 bash scripts/etcd-layout2-check.sh "$RUNNER_TEMP/etcd-layout2" \
             | sed -n 's/^export //p' >> "$GITHUB_ENV"
+      - name: Install the NFS server for the shared backup directory tests
+        if: env.SONAR_TOKEN != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nfs-kernel-server
       - name: Generate Rust coverage
         if: env.SONAR_TOKEN != ''
         env:
           KNOTREL_TEST_ETCD_REQUIRED: '1'
+          KNOTREL_TEST_NFS: '1'
         run: bash scripts/coverage.sh
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: env.SONAR_TOKEN != ''

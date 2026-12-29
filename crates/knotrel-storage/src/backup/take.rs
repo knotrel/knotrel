@@ -10,7 +10,7 @@ use crate::backup::manifest::{
     BackupFile, BackupGraphRecord, BackupKind, BackupManifest, CHECKPOINT_FILE, FileDigester,
     FileRole, SEGMENTS_DIR, SourceReference,
 };
-use crate::backup::set::{create_backup_dir, publish_manifest_with};
+use crate::backup::set::{create_backup_dir_with, publish_manifest_with};
 use crate::checkpoint::{CHECKPOINT_FORMAT_VERSION, CheckpointState, CheckpointStore};
 use crate::error::{IoOp, StoreError};
 use crate::fsio::{Fs, RealFs, WriteFile};
@@ -124,9 +124,9 @@ pub(crate) fn take_durable_backup_with(
             "the record belongs to another graph than the log".into(),
         ));
     }
-    let dir = create_backup_dir(root, &request.backup_id)?;
+    let dir = create_backup_dir_with(fs, root, &request.backup_id)?;
     let result = copy_durable(fs, &dir, request, checkpoints, log);
-    finish_or_remove(dir, result)
+    finish_or_remove(fs, dir, result)
 }
 
 /// Takes a backup of an `external/snapshot` graph into
@@ -165,9 +165,9 @@ pub(crate) fn take_snapshot_backup_with(
     snapshots: &dyn SnapshotStore,
 ) -> Result<BackupReport, BackupError> {
     check_record(&request.record, BackupKind::ExternalSnapshot)?;
-    let dir = create_backup_dir(root, &request.backup_id)?;
+    let dir = create_backup_dir_with(fs, root, &request.backup_id)?;
     let result = copy_snapshot(fs, &dir, request, snapshots);
-    finish_or_remove(dir, result)
+    finish_or_remove(fs, dir, result)
 }
 
 /// Checks the record's tokens before anything is written.
@@ -182,6 +182,7 @@ fn check_record(record: &BackupGraphRecord, kind: BackupKind) -> Result<(), Back
 
 /// Returns the report, or removes the incomplete set and returns the error.
 fn finish_or_remove(
+    fs: &dyn Fs,
     dir: PathBuf,
     result: Result<(BackupManifest, u64, u64), BackupError>,
 ) -> Result<BackupReport, BackupError> {
@@ -195,7 +196,7 @@ fn finish_or_remove(
         Err(error) => {
             // Best effort: a leftover directory has no manifest and is never
             // taken for a backup.
-            let _ = std::fs::remove_dir_all(&dir);
+            let _ = fs.remove_tree(&dir);
             Err(error)
         }
     }

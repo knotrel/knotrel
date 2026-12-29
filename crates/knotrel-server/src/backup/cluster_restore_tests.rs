@@ -24,7 +24,7 @@ fn graph(id: &str) -> knotrel_cluster::GraphId {
 }
 
 /// The nodes of the graph every test backs up: a path of four.
-const LINKS: u64 = 3;
+pub(super) const LINKS: u64 = 3;
 
 fn with_backups(dir: &TempDir) -> Build {
     let dir = dir.0.clone();
@@ -38,7 +38,7 @@ fn with_backups(dir: &TempDir) -> Build {
 }
 
 /// A durable graph of `node` with [`LINKS`] links, and a backup of it.
-async fn backed_up(node: &Node) -> (String, String) {
+pub(super) async fn backed_up(node: &Node) -> (String, String) {
     let id = create(node, json!({"mode": "durable", "name": "ledger"})).await;
     for source in 0..LINKS {
         link(node, &id, source).await;
@@ -73,7 +73,7 @@ async fn restore_with(
 }
 
 /// Asserts that `node` serves `id` with the backup's content.
-async fn serves(node: &Node, id: &str) {
+pub(super) async fn serves(node: &Node, id: &str) {
     let query = json!({"op": "connected", "source": "0", "target": LINKS.to_string()});
     let path = format!("/v1/graphs/{id}/operations");
     let (status, body) = post_json(&node.app, &path, query).await;
@@ -216,7 +216,7 @@ async fn a_crash_during_a_restore_never_leaves_an_empty_graph() {
             digest: [0; 32],
             keep_graph_id: false,
             backup_id: backup.clone(),
-            root: backups.0.clone(),
+            share: Share::new(backups.0.clone(), std::time::Duration::from_secs(30)),
         };
         let restored = restore_blocking(&node.service, &graphs, &request)
             .map_err(|(response, _)| response.status())
@@ -273,4 +273,54 @@ async fn a_crash_during_a_restore_never_leaves_an_empty_graph() {
         assert_eq!(entry.unwrap().value.state, CatalogState::Active, "{step:?}");
         serves(node, &id).await;
     }
+}
+
+/// Nodes may share one backup directory (ADR 0054): a graph's backups follow
+/// it when it moves, for a restore and for a replace.
+#[tokio::test]
+async fn a_shared_backup_directory_follows_a_moved_graph() {
+    let plane = MemoryControlPlane::new();
+    let shared = TempDir::new("shared-backups");
+    let n0 = node_built(&plane, "n0", with_backups(&shared)).await;
+    let n1 = node_built(&plane, "n1", with_backups(&shared)).await;
+    let (id, backup) = backed_up(&n0).await;
+    link(&n0, &id, LINKS).await;
+    let path = format!("/v1/cluster/graphs/{id}/move");
+    let (status, body) = post_json(&n0.app, &path, json!({"destination": "n1"})).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    round(&n1.service, &Graphs::new(&n1.config)).await;
+    serves(&n1, &id).await;
+
+    // The new owner lists it, restores it as a new graph and goes back to it.
+    let list = format!("/v1/backups?graph_id={id}");
+    let (_, body) = get_json(&n1.app, &list).await;
+    assert_eq!(body["backups"][0]["backup_id"], json!(backup), "{body}");
+    let (status, body) = restore_with(&n1, &backup, None, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    serves(&n1, body["id"].as_str().unwrap()).await;
+    let connected = json!({"op": "connected", "source": "0", "target": (LINKS + 1).to_string()});
+    let query = format!("/v1/graphs/{id}/operations");
+    let (_, body) = post_json(&n1.app, &query, connected.clone()).await;
+    assert_eq!(body["connected"], true, "{body}");
+    let replace = format!("/v1/graphs/{id}/replace");
+    let (status, body) = post_json(&n1.app, &replace, json!({"backup_id": backup})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    serves(&n1, &id).await;
+    let (_, body) = post_json(&n1.app, &query, connected).await;
+    assert_ne!(body["connected"], true, "{body}");
+
+    // A name is used once, whichever node takes the backup, and the refusal
+    // leaves the first one whole.
+    let backups = format!("/v1/graphs/{id}/backups");
+    let (status, body) = post_json(&n1.app, &backups, json!({"backup_id": backup})).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (StatusCode::CONFLICT, &json!("backup_exists"))
+    );
+    let (status, body) = post_json(&n1.app, &backups, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let (_, body) = get_json(&n0.app, &list).await;
+    assert_eq!(body["backups"].as_array().unwrap().len(), 2, "{body}");
+    let (status, body) = restore_with(&n0, &backup, None, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

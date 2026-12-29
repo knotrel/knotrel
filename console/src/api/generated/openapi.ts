@@ -2768,8 +2768,10 @@ export interface components {
       files: number;
       /** @description Total size of those files. */
       size_bytes: number;
-      /** @description New in 1.8, in a `scope=cluster` listing only: the cluster node whose backup directory holds the set. Restore it on that node. */
+      /** @description New in 1.8, in a `scope=cluster` listing only: a cluster node whose backup directory holds the set, the answering node if it is one of them. Restore it on that node. */
       node?: string;
+      /** @description New in 1.9, in a `scope=cluster` listing only: every cluster node whose backup directory holds this same set (same manifest), because nodes share a directory or the set was copied. Any of them can restore it. */
+      nodes?: string[];
     };
     /** @description A backup just written, with what the copy did. */
     BackupCreated: components['schemas']['Backup'] & {
@@ -2790,7 +2792,7 @@ export interface components {
       /** @description The cluster node's identifier. */
       node: string;
       /**
-       * @description `listed`: its backups are in the listing. `backups_disabled`: it has no `KNOTREL_BACKUP_DIR`, so no backups. `unreachable`: no answer from its internal listener (refused connection, no answer within 5 seconds, or an internal URL that is not `http://`). `failed`: an error (for this node: its backup directory cannot be listed), an answer that is not a listing, or a listing with an entry of another tenant or graph (none of its entries is kept).
+       * @description `listed`: its backups are in the listing. `backups_disabled`: it has no `KNOTREL_BACKUP_DIR`, so no backups. `unreachable`: no answer from its internal listener (refused connection, no answer within 5 seconds, or an internal URL that is not `http://`), or, for this node, from its backup directory. `failed`: an error (for this node: its backup directory cannot be listed), an answer that is not a listing, or a listing with an entry of another tenant or graph (none of its entries is kept).
        * @enum {string}
        */
       status: 'listed' | 'backups_disabled' | 'unreachable' | 'failed';

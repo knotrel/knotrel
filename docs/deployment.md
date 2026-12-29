@@ -378,7 +378,8 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
 - **Placement.** `KNOTREL_BACKUP_DIR` must not be inside the data directory
   or contain it (startup fails). Put it on another volume, ideally another
   disk, and copy finished sets off the host: a backup on the same disk does
-  not survive the disk.
+  not survive the disk. The nodes of a cluster may
+  [share one](cluster-deployment.md#sharing-the-backup-directory).
 - **Take a backup.** `POST /v1/graphs/<graph_id>/backups` with the
   `graph-admin` role, optionally `{"backup_id": "orders-2026-12-03"}`. The
   201 reports `checkpoint_position`, `end_position` (E) and `completed_at`:

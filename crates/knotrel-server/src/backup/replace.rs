@@ -13,8 +13,10 @@
 //!    the graph's current one, then opened through recovery to check that
 //!    its records replay. The graph keeps serving meanwhile.
 //! 2. One exclusive job on the graph publishes it: writes admitted before
-//!    it complete first. If writes landed since the staging, it is staged
-//!    again at the new position, under the lock. The graph's log and
+//!    it complete first. If writes landed since the staging, the lock is let
+//!    go, the backup copied to this node's disk, and the job repeated: it is
+//!    staged again at the new position from that copy, under the lock, so
+//!    the backup directory is never read under it. The graph's log and
 //!    checkpoint stores are closed, the staged files are swapped in
 //!    ([`knotrel_runtime::DataLayout::swap_replacement`], the publication
 //!    point) and the graph is recovered from them. Later requests see the
@@ -43,8 +45,9 @@ struct ReplaceBody {
 
 /// The backup a replace restores, with the graph's settings.
 struct Source<'a> {
-    /// The backup set's directory.
-    dir: &'a Path,
+    /// The backup set.
+    set: Set<'a>,
+    storage: &'a BackupStorage,
     /// Its manifest, read when the request was checked.
     manifest: &'a BackupManifest,
     /// The replaced graph's settings (engine, limits).
@@ -64,7 +67,9 @@ struct ReplaceRequest {
     handle: GraphHandle<GraphState>,
     tenant: TenantId,
     backup_id: String,
-    root: PathBuf,
+    storage: BackupStorage,
+    /// Its turn on the backup directory.
+    _turn: tokio::sync::OwnedSemaphorePermit,
     /// Held until the replace ends: no backup or other replace of the
     /// graph runs meanwhile, so nothing else holds its stores.
     _mark: JobMark,
@@ -129,25 +134,38 @@ async fn prepare(
     let handle = crate::cluster::owned_graph(service, &tenant, id)
         .await
         .map_err(|response| *response)?;
-    let write = match service.cluster() {
-        Some(cluster) => Some(
-            crate::migration::source::admit_replace(cluster, handle.id())
-                .await
-                .map_err(|response| *response)?,
-        ),
-        None => None,
-    };
-    let root = backups.dir()?.to_path_buf();
+    // Refused first while the graph moves, then admitted again after the
+    // wait for a turn: a move's cutover does not wait for that.
+    drop(admit(service, &handle).await?);
+    let share = backups.share()?;
     let body: ReplaceBody = serde_json::from_slice(body).map_err(body_invalid)?;
+    let turn = share.job().await;
+    let write = admit(service, &handle).await?;
     let mark = backups.begin(handle.id())?;
     Ok(ReplaceRequest {
         handle,
         tenant,
         backup_id: body.backup_id,
-        root,
+        storage: share.storage.clone(),
+        _turn: turn,
         _mark: mark,
         _write: write,
     })
+}
+
+/// In cluster mode, the ticket that a move's cutover of the graph waits for,
+/// or the refusal while a move is open.
+async fn admit(
+    service: &Service,
+    handle: &GraphHandle<GraphState>,
+) -> Result<Option<crate::migration::source::WriteTicket>, Response> {
+    match service.cluster() {
+        Some(cluster) => crate::migration::source::admit_replace(cluster, handle.id())
+            .await
+            .map(Some)
+            .map_err(|response| *response),
+        None => Ok(None),
+    }
 }
 
 /// 422 for a body that is not `{"backup_id": "..."}`.
@@ -228,8 +246,9 @@ fn replace_blocking(
         .expect("a backup directory needs a data directory");
     let catalog = data_dir.catalog();
     let id = request.handle.id();
-    let (dir, manifest) =
-        tenant_manifest(&request.root, &request.backup_id, &request.tenant).map_err(refused)?;
+    let storage = &request.storage;
+    let manifest =
+        tenant_manifest(storage, &request.backup_id, &request.tenant).map_err(refused)?;
     let graph = current_graph(catalog, &request.handle, &request.tenant, manifest.kind)?;
     if manifest.record.graph_id != id.as_str() {
         return Err(refused(unsupported(format!(
@@ -244,7 +263,8 @@ fn replace_blocking(
     let mut staging = graph.clone();
     staging.dirs = catalog.layout().replace_staging(id);
     let source = Source {
-        dir: &dir,
+        set: Set::Shared(storage, &manifest.backup_id),
+        storage,
         manifest: &manifest,
         settings,
     };
@@ -301,9 +321,9 @@ fn publish_durable(
     let catalog = data_dir.catalog();
     let id = request.handle.id();
     let settings = source.settings;
-    let stage = |position| {
+    let stage = |set, position| {
         stage(
-            source.dir,
+            set,
             source.manifest,
             staging,
             settings,
@@ -328,37 +348,99 @@ fn publish_durable(
         .map_err(graph_unavailable)
         .map_err(refused)?
         .expect("a catalogued knotrel/wal graph has a log");
-    let staged = stage(position)?;
+    let staged = stage(source.set, position)?;
     // The restored graph's full size, held until the swap settles: the
     // previous content stays counted meanwhile (ADR 0020, decision 5).
     let estimate = crate::residency::restore_estimate(source.stored_bytes());
     let reservation = crate::residency::reserve(service, &request.tenant, Some(id), estimate)
         .map_err(memory_refusal)?;
-    let published = request.handle.write_now(|state| {
-        let current = state
-            .durable_position()
-            .expect("a catalogued knotrel/wal graph has a log");
-        // Writes admitted before this job completed since the staging.
-        let report = if current == position {
-            staged
-        } else {
-            stage(current)?
-        };
-        state
-            .close_durable()
-            .then_some(())
-            .ok_or_else(checkpoint_running)?;
-        // Afterwards the graph's files are complete either way: the
-        // restored ones, or the previous ones renamed back.
-        let swapped = catalog.layout().swap_replacement(id);
-        let reopened = crate::durable::open(graph, &settings, &graphs.config);
-        *state = reopened.map_err(|reason| unrecoverable(&request.handle, &reason))?;
-        swapped.map(|()| report).map_err(failed)
-    });
+    let copy = staging.dirs.dir.join(LOCAL_SET);
+    let local = copy.join(&source.manifest.backup_id);
+    let publish = |copied: bool| {
+        request.handle.write_now(|state| {
+            let current = state
+                .durable_position()
+                .expect("a catalogued knotrel/wal graph has a log");
+            // Writes admitted before this job completed since the staging.
+            let report = match (current == position, copied) {
+                (true, _) => staged.clone(),
+                (false, true) => stage(Set::Local(&local), current)?,
+                (false, false) => return Ok(None),
+            };
+            remove_tree(&copy).map_err(failed)?;
+            state
+                .close_durable()
+                .then_some(())
+                .ok_or_else(checkpoint_running)?;
+            // Afterwards the graph's files are complete either way: the
+            // restored ones, or the previous ones renamed back.
+            let swapped = catalog.layout().swap_replacement(id);
+            let reopened = crate::durable::open(graph, &settings, &graphs.config);
+            *state = reopened.map_err(|reason| unrecoverable(&request.handle, &reason))?;
+            swapped.map(|()| Some(report)).map_err(failed)
+        })
+    };
+    #[cfg(test)]
+    staged_hook::run(id);
+    let mut published = publish(false);
+    if matches!(published, Ok(Ok(None))) {
+        // The backup directory is never read under the lock: it may be slow
+        // or hang. The set is copied to this node's disk, off the lock, and
+        // staged again from there, under it.
+        source
+            .storage
+            .copy_to(&source.manifest.backup_id, &copy)
+            .map_err(backup_refusal)?;
+        #[cfg(test)]
+        staged_hook::run(id);
+        published = publish(true);
+    }
     let report = published.map_err(graph_unavailable).map_err(refused)?;
     drop(reservation);
     drop(job);
-    report
+    report.map(|report| report.expect("the second attempt has a local copy to stage"))
+}
+
+/// The local copy of a backup set, in the staging directory of the replace
+/// that made it: whatever removes that directory removes it.
+const LOCAL_SET: &str = "set";
+
+/// Removes directory `dir` if it exists.
+fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+/// Lets a test act on a graph between the staging of its replace and the
+/// exclusive lock.
+#[cfg(test)]
+pub(crate) mod staged_hook {
+    use std::sync::Mutex;
+
+    use knotrel_runtime::GraphId;
+
+    type Hook = Box<dyn FnMut() + Send>;
+
+    static HOOKS: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+
+    /// Runs `hook` before every lock taken by a replace of graph `id`.
+    pub(crate) fn set(id: &str, hook: Hook) {
+        HOOKS.lock().unwrap().push((id.to_owned(), hook));
+    }
+
+    pub(super) fn run(id: &GraphId) {
+        let found = {
+            let mut hooks = HOOKS.lock().unwrap();
+            let index = hooks.iter().position(|(graph, _)| graph == id.as_str());
+            index.map(|index| hooks.remove(index))
+        };
+        if let Some((graph, mut hook)) = found {
+            hook();
+            HOOKS.lock().unwrap().push((graph, hook));
+        }
+    }
 }
 
 /// Fails a graph whose files did not recover after its stores were closed
@@ -372,22 +454,28 @@ fn unrecoverable(handle: &GraphHandle<GraphState>, reason: &str) -> Refusal {
     ))
 }
 
-/// Stages durable backup `dir` for a replace of a graph at `position`:
+/// Stages durable backup `set` for a replace of a graph at `position`:
 /// every position is shifted past it, so the restored graph's checkpoint
 /// and state version follow every one a client has seen. The staged graph
 /// is opened through recovery and closed again. Blocking.
 fn stage(
-    dir: &Path,
+    set: Set<'_>,
     manifest: &BackupManifest,
     staging: &CataloguedGraph,
     settings: crate::snapshot::GraphSettings,
     config: &ServerConfig,
     position: u64,
 ) -> Result<RestoreReport, Refusal> {
-    discard(staging);
+    match set {
+        Set::Shared(..) => discard(staging),
+        // The copy is in the staging directory: only the graph's files go.
+        Set::Local(_) => remove_tree(&staging.dirs.wal)
+            .and_then(|()| remove_tree(&staging.dirs.snapshots))
+            .map_err(failed)?,
+    }
     staging.dirs.create().map_err(failed)?;
     let shift = position.checked_add(1).ok_or_else(position_overflow)?;
-    let report = materialize(dir, manifest, staging, &image_limits(settings), shift)?;
+    let report = materialize(set, manifest, staging, &image_limits(settings), shift)?;
     drop(open_restored(staging, settings, config, staging.kind)?);
     Ok(report)
 }

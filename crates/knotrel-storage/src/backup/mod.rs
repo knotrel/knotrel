@@ -68,6 +68,7 @@ mod sha256;
 pub(crate) fn digest(bytes: &[u8]) -> [u8; 32] {
     sha256::sha256(bytes)
 }
+mod storage;
 mod take;
 
 #[cfg(test)]
@@ -91,4 +92,5 @@ pub use set::{
     VerifiedBackup, check_backup_id, create_backup_dir, publish_manifest, read_manifest,
     verify_backup_set,
 };
+pub use storage::{BackupStorage, FoundBackup};
 pub use take::{BackupReport, BackupRequest, take_durable_backup, take_snapshot_backup};

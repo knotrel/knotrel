@@ -188,6 +188,7 @@ impl core::marker::UnsafeUnpin for knotrel_server::ServerConfig
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::ServerConfig
 impl core::panic::unwind_safe::UnwindSafe for knotrel_server::ServerConfig
 pub const knotrel_server::ServerConfig::DEFAULT_ADDRESS: core::net::socket_addr::SocketAddr
+pub const knotrel_server::ServerConfig::DEFAULT_BACKUP_STALL_TIMEOUT: core::time::Duration
 pub const knotrel_server::ServerConfig::DEFAULT_DEDUP_WINDOW_SIZE: usize = 10_000
 pub const knotrel_server::ServerConfig::DEFAULT_FEEDER_RESERVED_JOBS: usize = 4
 pub const knotrel_server::ServerConfig::DEFAULT_GRAPH_LIMITS: knotrel_core::GraphLimits
@@ -220,6 +221,7 @@ pub const knotrel_server::ServerConfig::MIN_WAL_CHECKPOINT_BYTES: u64
 pub fn knotrel_server::ServerConfig::address(&self) -> core::net::socket_addr::SocketAddr
 pub fn knotrel_server::ServerConfig::authentication(&self) -> &knotrel_server::auth::Authentication
 pub fn knotrel_server::ServerConfig::backup_dir(&self) -> core::option::Option<&std::path::Path>
+pub fn knotrel_server::ServerConfig::backup_stall_timeout(&self) -> core::time::Duration
 pub fn knotrel_server::ServerConfig::cluster(&self) -> core::option::Option<&knotrel_server::ClusterSettings>
 pub fn knotrel_server::ServerConfig::data_dir(&self) -> core::option::Option<&std::path::Path>
 pub fn knotrel_server::ServerConfig::dedup_window_size(&self) -> usize
@@ -261,6 +263,7 @@ pub async fn knotrel_server::ServerConfig::verify_etcd_cluster(&self) -> core::r
 pub fn knotrel_server::ServerConfig::wal_checkpoint_bytes(&self) -> u64
 pub fn knotrel_server::ServerConfig::with_authentication(self, authentication: knotrel_server::auth::Authentication) -> Self
 pub fn knotrel_server::ServerConfig::with_backup_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ServerConfig::with_backup_stall_timeout(self, timeout: core::time::Duration) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_cluster(self, settings: knotrel_server::ClusterSettings) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_data_dir(self, dir: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 #[cfg(feature = "test-support")] pub fn knotrel_server::ServerConfig::with_data_dir_and_clock_for_test(self, dir: impl core::convert::Into<std::path::PathBuf>, clock: knotrel_runtime::CatalogClock) -> core::result::Result<Self, knotrel_server::ConfigError>

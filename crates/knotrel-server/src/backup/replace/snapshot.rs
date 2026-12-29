@@ -108,7 +108,7 @@ fn stage(
     discard(staging);
     staging.dirs.create().map_err(failed)?;
     let limits = image_limits(source.settings);
-    let report = materialize(source.dir, source.manifest, staging, &limits, 0)?;
+    let report = materialize(source.set, source.manifest, staging, &limits, 0)?;
     let dir = SnapshotDir::open_graph(
         staging.dirs.snapshots.clone(),
         staging.id.as_str(),

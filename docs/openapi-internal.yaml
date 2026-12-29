@@ -760,8 +760,9 @@ components:
     NodeBackup:
       type: object
       description: |
-        The client API's backup resource (`Backup` in openapi.yaml), without `node`, and the
-        completion time in milliseconds, which orders the merged listing.
+        The client API's backup resource (`Backup` in openapi.yaml), without `node` and `nodes`,
+        the completion time in milliseconds, which orders the merged listing, and the digest of
+        the manifest, by which the same set on several nodes is listed once.
       required:
         - object
         - backup_id
@@ -812,6 +813,10 @@ components:
           type: string
           pattern: '^[0-9]+$'
           description: Unix time in milliseconds at which the backup completed, as a decimal string.
+        manifest_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: The SHA-256 digest of the set's manifest. New in 1.9; a 1.8 node omits it.
     Error:
       type: object
       required: [error]

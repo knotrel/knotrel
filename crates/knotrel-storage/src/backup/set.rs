@@ -1,6 +1,5 @@
 //! Backup set directories: creation, manifest publication and verification.
 
-use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -71,13 +70,25 @@ pub struct VerifiedBackup {
 /// - [`BackupError::AlreadyExists`] if the directory exists, complete or not;
 /// - [`BackupError::Io`] if it cannot be created.
 pub fn create_backup_dir(root: &Path, backup_id: &str) -> Result<PathBuf, BackupError> {
+    create_backup_dir_with(&RealFs, root, backup_id)
+}
+
+/// [`create_backup_dir`] over an injectable file system.
+pub(crate) fn create_backup_dir_with(
+    fs: &dyn Fs,
+    root: &Path,
+    backup_id: &str,
+) -> Result<PathBuf, BackupError> {
     check_backup_id(backup_id)?;
     let dir = root.join(backup_id);
-    fs::create_dir(&dir).map_err(|e| match e.kind() {
+    fs.create_dir(&dir).map_err(|e| match e.kind() {
         io::ErrorKind::AlreadyExists => BackupError::AlreadyExists,
         _ => BackupError::io(IoOp::CreateDir, &e),
     })?;
-    fs::create_dir(dir.join(SEGMENTS_DIR)).map_err(|e| BackupError::io(IoOp::CreateDir, &e))?;
+    if let Err(error) = fs.create_dir(&dir.join(SEGMENTS_DIR)) {
+        let _ = fs.remove_tree(&dir);
+        return Err(BackupError::io(IoOp::CreateDir, &error));
+    }
     Ok(dir)
 }
 
@@ -172,6 +183,42 @@ pub(crate) fn read_manifest_with(fs: &dyn Fs, dir: &Path) -> Result<BackupManife
         ));
     }
     Ok(manifest)
+}
+
+/// Checks that every file `manifest` lists is in `dir` with its recorded
+/// length, without reading it: a set still being copied into the backup
+/// directory by hand is not offered for a restore. `O(files)`.
+///
+/// # Errors
+///
+/// [`BackupError::MissingFile`], [`BackupError::LengthMismatch`] or
+/// [`BackupError::Io`] for the first file that fails.
+pub(crate) fn check_complete(
+    fs: &dyn Fs,
+    dir: &Path,
+    manifest: &BackupManifest,
+) -> Result<(), BackupError> {
+    for file in &manifest.files {
+        let found = fs
+            .file_len(&dir.join(&file.path))
+            .map_err(|e| BackupError::io(IoOp::Open, &e))?;
+        match found {
+            Some(length) if length == file.length => {}
+            Some(found) => {
+                return Err(BackupError::LengthMismatch {
+                    path: file.path.clone(),
+                    expected: file.length,
+                    found,
+                });
+            }
+            None => {
+                return Err(BackupError::MissingFile {
+                    path: file.path.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Verifies the backup set in `dir`: decodes its manifest, then checks the

@@ -9,6 +9,12 @@ license.workspace = true
 readme = "README.md"
 publish.workspace = true
 
+[features]
+default = []
+# Internal testing-only instrumentation: a backup storage that stops
+# answering. Unsupported for production use and disabled by default.
+test-support = []
+
 [dependencies]
 
 [lints]

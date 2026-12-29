@@ -68,9 +68,9 @@ use knotrel_runtime::{
     Persistence, RecordPatch, Residency, TenantId,
 };
 use knotrel_storage::backup::{
-    BackupError, BackupGraphRecord, BackupKind, BackupManifest, BackupRequest, RestoreReport,
-    RestoreTarget, check_backup_id, checkpoint_base, materialize_durable_backup,
-    materialize_snapshot_backup, read_manifest, take_durable_backup, take_snapshot_backup,
+    BackupError, BackupGraphRecord, BackupKind, BackupManifest, BackupRequest, BackupStorage,
+    FoundBackup, RestoreReport, RestoreTarget, check_backup_id, checkpoint_base,
+    materialize_durable_backup,
 };
 use knotrel_storage::catalog::CreationDecision;
 use knotrel_storage::wal::{LocalLogOptions, LocalLogStore};
@@ -91,7 +91,9 @@ use crate::service::{GraphState, Service};
 
 pub(crate) mod discovery;
 mod replace;
+mod share;
 pub(crate) use replace::replace;
+pub(crate) use share::{Share, resolve as resolve_share};
 
 /// Default number of backups in a `GET /v1/backups` page.
 const DEFAULT_LIMIT: usize = 100;
@@ -186,7 +188,7 @@ impl BackupMetrics {
 #[derive(Debug)]
 pub(crate) struct Backups {
     /// `KNOTREL_BACKUP_DIR`, resolved; `None` disables the routes.
-    dir: Option<PathBuf>,
+    share: Option<Share>,
     /// Graphs with a backup, replace or import running.
     jobs: Mutex<HashSet<GraphId>>,
     /// Whether cluster-scope discovery is enabled ([`discovery`]): only
@@ -198,7 +200,7 @@ pub(crate) struct Backups {
 impl Backups {
     pub(crate) fn new(config: &ServerConfig) -> Self {
         Self {
-            dir: config.backup_dir().map(Path::to_path_buf),
+            share: config.backup_share().cloned(),
             jobs: Mutex::new(HashSet::new()),
             discovery: config
                 .cluster()
@@ -210,7 +212,7 @@ impl Backups {
     /// Registers the backup metric families, present only with a backup
     /// directory.
     pub(crate) fn register(&self, registry: &mut Registry) {
-        if self.dir.is_none() {
+        if self.share.is_none() {
             return;
         }
         let metrics = &self.metrics;
@@ -277,8 +279,8 @@ impl Backups {
     }
 
     /// The backup directory, or the 409 `backups_disabled` response.
-    pub(crate) fn dir(&self) -> Result<&Path, Response> {
-        self.dir.as_deref().ok_or_else(|| {
+    pub(crate) fn share(&self) -> Result<&Share, Response> {
+        self.share.as_ref().ok_or_else(|| {
             error_response(
                 StatusCode::CONFLICT,
                 ErrorCode::BackupsDisabled,
@@ -339,6 +341,11 @@ pub(crate) struct BackupResource {
     /// (`GET /v1/backups?scope=cluster`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     node: Option<String>,
+    /// Every cluster node that holds this same backup, in a cluster listing
+    /// only: more than one when nodes share a backup directory or the set
+    /// was copied (ADR 0054).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    nodes: Option<Vec<String>>,
 }
 
 impl BackupResource {
@@ -357,6 +364,7 @@ impl BackupResource {
             files: manifest.files.len(),
             size_bytes: manifest.files.iter().map(|file| file.length).sum(),
             node: None,
+            nodes: None,
         }
     }
 }
@@ -440,6 +448,13 @@ pub(crate) fn backup_error(error: &BackupError) -> Refusal {
         }
         BackupError::InvalidBackupId => return refused(invalid(error.to_string())),
         BackupError::AlreadyExists => (StatusCode::CONFLICT, ErrorCode::BackupExists),
+        BackupError::Io {
+            kind: std::io::ErrorKind::TimedOut,
+            ..
+        } => {
+            tracing::error!(%error, "the backup directory did not answer in time");
+            return (unavailable(STALLED), Outcome::Failure);
+        }
         BackupError::NothingToBackUp => (StatusCode::CONFLICT, ErrorCode::NothingToBackUp),
         // The graph's snapshot store is locked by a snapshot being published.
         BackupError::Store(StoreError::Locked) => {
@@ -454,6 +469,10 @@ pub(crate) fn backup_error(error: &BackupError) -> Refusal {
     };
     refused(error_response(status, code, error.to_string()))
 }
+
+/// The message of a 503 after the backup directory stopped answering.
+const STALLED: &str = "the backup directory did not answer in time; a backup being taken may still \
+                       have been published: read it by its backup_id before retrying";
 
 /// [`backup_error`] of an owned error, for `map_err`.
 fn backup_refusal(error: BackupError) -> Refusal {
@@ -485,19 +504,16 @@ fn backup_tenant(record: &BackupGraphRecord) -> Option<TenantId> {
 /// Reads the manifest of backup `backup_id` of `tenant`. A missing backup,
 /// a malformed ID and another tenant's backup are all 404.
 fn tenant_manifest(
-    root: &Path,
+    storage: &BackupStorage,
     backup_id: &str,
     tenant: &TenantId,
-) -> Result<(PathBuf, BackupManifest), Response> {
-    let dir = root.join(backup_id);
-    if check_backup_id(backup_id).is_err() || !dir.is_dir() {
-        return Err(backup_not_found());
-    }
-    let manifest = read_manifest(&dir).map_err(|error| backup_error(&error).0)?;
-    if backup_tenant(&manifest.record).as_ref() != Some(tenant) {
-        return Err(backup_not_found());
-    }
-    Ok((dir, manifest))
+) -> Result<BackupManifest, Response> {
+    storage
+        .find(backup_id, &|manifest| {
+            backup_tenant(&manifest.record).as_ref() == Some(tenant)
+        })
+        .map_err(|error| backup_error(&error).0)?
+        .ok_or_else(backup_not_found)
 }
 
 /// The kind of backup a catalogued graph's record allows, if any.
@@ -526,12 +542,14 @@ fn graph_unavailable<E>(_: E) -> Response {
 struct PreparedBackup {
     handle: knotrel_runtime::GraphHandle<GraphState>,
     kind: BackupKind,
-    root: PathBuf,
+    storage: BackupStorage,
     request: BackupRequest,
     /// Durable graphs: the log and checkpoint stores.
     stores: Option<DurableStores>,
     /// `external/snapshot` graphs: the snapshot directory.
     snapshots: PathBuf,
+    /// Held until the backup ends: its turn on the backup directory.
+    _turn: tokio::sync::OwnedSemaphorePermit,
     /// Held until the backup ends.
     _mark: JobMark,
     /// Pins the graph loaded until the backup ends (ADR 0020).
@@ -568,6 +586,17 @@ pub(crate) async fn create(
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
+    // In a task of its own: a request that times out does not end the copy,
+    // which must keep its graph loaded and its mark until it does.
+    joined(tokio::spawn(finish_backup(service, backups, prepared)).await)
+}
+
+/// Takes the prepared backup and answers its request.
+async fn finish_backup(
+    service: Service,
+    backups: Arc<Backups>,
+    prepared: PreparedBackup,
+) -> Response {
     let started = Instant::now();
     match run_backup(&service, &prepared).await {
         Ok(report) => {
@@ -603,7 +632,7 @@ async fn prepare_backup(
     let handle = crate::cluster::owned_graph(service, &tenant, id)
         .await
         .map_err(|response| *response)?;
-    let root = backups.dir()?.to_path_buf();
+    let share = backups.share()?;
     let body: CreateBody = optional_body(body)?;
     let id = handle.id().clone();
     let backup_id = body
@@ -618,6 +647,7 @@ async fn prepare_backup(
         .map(BackupGraphRecord::from)
         .ok_or_else(not_backed_up)?;
     let kind = backup_kind_of(&record).ok_or_else(not_backed_up)?;
+    let turn = share.job().await;
     let job = handle
         .admit(knotrel_runtime::Lane::Shared)
         .map_err(graph_unavailable)?
@@ -634,13 +664,14 @@ async fn prepare_backup(
         snapshots: data_dir.catalog().layout().graph(&id).snapshots,
         handle,
         kind,
-        root,
+        storage: share.storage.clone(),
         request: BackupRequest {
             backup_id,
             writer_version: WRITER_VERSION.into(),
             record,
         },
         stores,
+        _turn: turn,
         _mark: mark,
         _job: job,
     })
@@ -657,11 +688,11 @@ async fn run_backup(
 ) -> Result<knotrel_storage::backup::BackupReport, Refusal> {
     let attempt = || {
         let kind = prepared.kind;
-        let root = prepared.root.clone();
+        let storage = prepared.storage.clone();
         let request = prepared.request.clone();
         let stores = prepared.stores.clone();
         let snapshots = prepared.snapshots.clone();
-        move || take_backup(kind, &root, &request, stores.as_ref(), &snapshots)
+        move || take_backup(kind, &storage, &request, stores.as_ref(), &snapshots)
     };
     match joined(tokio::task::spawn_blocking(attempt()).await) {
         Err(BackupError::NothingToBackUp) if prepared.kind == BackupKind::Durable => {
@@ -733,18 +764,18 @@ fn backup_created(
 /// `snapshot_in_progress` ([`backup_error`]).
 fn take_backup(
     kind: BackupKind,
-    root: &Path,
+    storage: &BackupStorage,
     request: &BackupRequest,
     stores: Option<&DurableStores>,
     snapshots: &Path,
 ) -> Result<knotrel_storage::backup::BackupReport, BackupError> {
     if kind == BackupKind::Durable {
         let (log, checkpoints) = stores.expect("a durable graph's state has its log");
-        return take_durable_backup(root, request, checkpoints.as_ref(), log.as_ref());
+        return storage.take_durable(request, checkpoints.as_ref(), log.as_ref());
     }
     let store =
         LocalStore::open(snapshots, LocalStoreOptions::default()).map_err(BackupError::Store)?;
-    take_snapshot_backup(root, request, &store)
+    storage.take_snapshot(request, &store)
 }
 
 /// `GET /v1/backups` query.
@@ -789,13 +820,6 @@ fn parse_limit(limit: Option<&str>) -> Option<usize> {
     }
 }
 
-/// Sorts manifests newest first: by completion time, then backup ID, both
-/// descending.
-fn sort_newest_first(manifests: &mut [BackupManifest]) {
-    manifests
-        .sort_by(|a, b| (b.completed_at_ms, &b.backup_id).cmp(&(a.completed_at_ms, &a.backup_id)));
-}
-
 /// [`list`]. The tenant scope and the role are checked before anything is
 /// read, in either scope.
 async fn list_backups(
@@ -816,17 +840,17 @@ async fn list_backups(
         }
         Some(_) => return Err(invalid("scope must be node or cluster")),
     }
-    let root = backups.dir()?.to_path_buf();
+    let share = backups.share()?;
     let graph = query.graph_id;
-    let mut manifests = joined(
-        tokio::task::spawn_blocking(move || list_manifests(&root, &tenant, graph.as_deref())).await,
-    )
-    .map_err(listing_failed)?;
-    sort_newest_first(&mut manifests);
-    let truncated = manifests.len() > limit;
-    manifests.truncate(limit);
+    let (found, truncated) = share
+        .read(move |storage| newest(storage, &tenant, graph.as_deref(), limit))
+        .await
+        .map_err(listing_failed)?;
     Ok(no_store(Json(BackupList {
-        backups: manifests.iter().map(BackupResource::new).collect(),
+        backups: found
+            .iter()
+            .map(|found| BackupResource::new(&found.manifest))
+            .collect(),
         truncated,
     })))
 }
@@ -837,7 +861,7 @@ fn list_query_invalid<E>(_: E) -> Response {
 }
 
 /// 503 when the backup directory cannot be listed, logged.
-fn listing_failed(error: std::io::Error) -> Response {
+fn listing_failed(error: BackupError) -> Response {
     tracing::error!(%error, "cannot list the backup directory");
     unavailable("cannot list the backup directory")
 }
@@ -851,24 +875,26 @@ fn no_store(body: impl IntoResponse) -> Response {
     response
 }
 
-/// The manifests of `tenant`'s complete backups in `root`, optionally of
-/// one graph. Entries without a readable manifest are skipped. Blocking.
-fn list_manifests(
-    root: &Path,
+/// The newest `limit` complete backups of `tenant` in `storage` (optionally
+/// of one graph), by completion time, then backup ID, both descending, and
+/// whether there were more. Blocking.
+fn newest(
+    storage: &BackupStorage,
     tenant: &TenantId,
     graph: Option<&str>,
-) -> std::io::Result<Vec<BackupManifest>> {
-    let mut manifests = Vec::new();
-    for entry in std::fs::read_dir(root)? {
-        let Ok(manifest) = read_manifest(&entry?.path()) else {
-            continue;
-        };
-        let mine = backup_tenant(&manifest.record).as_ref() == Some(tenant);
-        if mine && graph.is_none_or(|graph| manifest.record.graph_id == graph) {
-            manifests.push(manifest);
-        }
-    }
-    Ok(manifests)
+    limit: usize,
+) -> Result<(Vec<FoundBackup>, bool), BackupError> {
+    let mut found = storage.list(&|manifest| {
+        backup_tenant(&manifest.record).as_ref() == Some(tenant)
+            && graph.is_none_or(|graph| manifest.record.graph_id == graph)
+    })?;
+    found.sort_by(|a, b| {
+        let key = |found: &FoundBackup| found.manifest.completed_at_ms;
+        (key(b), &b.manifest.backup_id).cmp(&(key(a), &a.manifest.backup_id))
+    });
+    let truncated = found.len() > limit;
+    found.truncate(limit);
+    Ok((found, truncated))
 }
 
 /// `GET /v1/backups/{backup_id}`.
@@ -893,10 +919,10 @@ async fn get_backup(
     let Query(query) = query.map_err(scope_only)?;
     let tenant =
         graph_scope(grant, query.tenant.as_deref(), Action::GraphAdmin).map_err(scope_error)?;
-    let root = backups.dir()?.to_path_buf();
-    let (_, manifest) = joined(
-        tokio::task::spawn_blocking(move || tenant_manifest(&root, &backup_id, &tenant)).await,
-    )?;
+    let manifest = backups
+        .share()?
+        .read(move |storage| tenant_manifest(storage, &backup_id, &tenant))
+        .await?;
     Ok(no_store(Json(BackupResource::new(&manifest))))
 }
 
@@ -1006,6 +1032,7 @@ async fn restore_graph(
     graphs: Arc<Graphs>,
     request: RestoreRequest,
 ) -> Result<(Response, RestoreReport), Refusal> {
+    let turn = request.share.job().await;
     let (request, restored) = {
         let (service, graphs) = (service.clone(), Arc::clone(&graphs));
         joined(
@@ -1016,6 +1043,7 @@ async fn restore_graph(
             .await,
         )
     };
+    drop(turn);
     let restored = restored?;
     if let Some(cluster) = service.cluster() {
         let entering = crate::graphs::Entering {
@@ -1057,7 +1085,7 @@ struct RestoreRequest {
     digest: [u8; 32],
     keep_graph_id: bool,
     backup_id: String,
-    root: PathBuf,
+    share: Share,
 }
 
 /// Checks a restore request before the backup directory is used. A backup
@@ -1073,7 +1101,7 @@ fn prepare_restore(
     let Query(query) = query.map_err(scope_only)?;
     let tenant =
         graph_scope(grant, query.tenant.as_deref(), Action::GraphAdmin).map_err(scope_error)?;
-    let root = backups.dir()?.to_path_buf();
+    let share = backups.share()?.clone();
     let body: RestoreBody = optional_body(body)?;
     let key = crate::graphs::idempotency_key(headers).map_err(invalid)?;
     Ok(RestoreRequest {
@@ -1082,7 +1110,7 @@ fn prepare_restore(
         digest: restore_digest(&backup_id, body.keep_graph_id),
         keep_graph_id: body.keep_graph_id,
         backup_id,
-        root,
+        share,
     })
 }
 
@@ -1242,8 +1270,10 @@ fn restore_blocking(
         .as_ref()
         .expect("a backup directory needs a data directory");
     let catalog = data_dir.catalog();
-    let (dir, manifest) =
-        tenant_manifest(&request.root, &request.backup_id, &request.tenant).map_err(refused)?;
+    let storage = &request.share.storage;
+    let manifest =
+        tenant_manifest(storage, &request.backup_id, &request.tenant).map_err(refused)?;
+    let set = Set::Shared(storage, &manifest.backup_id);
     // In cluster mode the key is the cluster catalog's, decided when the
     // graph enters it.
     let local_key = match service.cluster() {
@@ -1296,7 +1326,7 @@ fn restore_blocking(
         .runtime()
         .register_catalogued(&graph, graphs.limits)
         .map_err(registration_refusal)?;
-    let (report, state) = build(&dir, &manifest, &graph, settings, &graphs.config, plan.kind)
+    let (report, state) = build(set, &manifest, &graph, settings, &graphs.config, plan.kind)
         .inspect_err(|_| discard(&graph))?;
     let mut txn = catalog.transaction();
     let published = txn.publish_creation(&graph, creation, |_| Ok(()));
@@ -1395,7 +1425,7 @@ fn decision_response(service: &Service, tenant: &TenantId, decision: CreationDec
 
 /// Writes the restored graph's files and builds its state. Blocking.
 fn build(
-    dir: &Path,
+    set: Set<'_>,
     manifest: &BackupManifest,
     graph: &CataloguedGraph,
     settings: crate::snapshot::GraphSettings,
@@ -1403,16 +1433,25 @@ fn build(
     kind: GraphKind,
 ) -> Result<(RestoreReport, GraphState), Refusal> {
     graph.dirs.create().map_err(failed)?;
-    let report = materialize(dir, manifest, graph, &image_limits(settings), 0)?;
+    let report = materialize(set, manifest, graph, &image_limits(settings), 0)?;
     let state = open_restored(graph, settings, config, kind)?;
     Ok((report, state))
 }
 
-/// Materializes `manifest`'s backup set `dir` into `graph`'s directories,
+/// Where a backup set is read from.
+#[derive(Clone, Copy)]
+enum Set<'a> {
+    /// The backup directory, by backup ID.
+    Shared(&'a BackupStorage, &'a str),
+    /// A copy on this node's own disk (a durable one).
+    Local(&'a Path),
+}
+
+/// Materializes `manifest`'s backup set `set` into `graph`'s directories,
 /// a durable backup's positions shifted by `shift` (ADR 0021, decision 6).
 /// Blocking.
 fn materialize(
-    dir: &Path,
+    set: Set<'_>,
     manifest: &BackupManifest,
     graph: &CataloguedGraph,
     limits: &ImageLimits,
@@ -1431,12 +1470,24 @@ fn materialize(
             .map_err(failed)?;
         let checkpoints =
             crate::durable::checkpoint_store(&graph.dirs.snapshots).map_err(failed)?;
-        return materialize_durable_backup(dir, limits, &target, &checkpoints, &log)
-            .map_err(backup_refusal);
+        return match set {
+            Set::Shared(storage, id) => {
+                storage.materialize_durable(id, limits, &target, &checkpoints, &log)
+            }
+            Set::Local(dir) => materialize_durable_backup(dir, limits, &target, &checkpoints, &log),
+        }
+        .map_err(backup_refusal);
     }
     let store =
         LocalStore::open(&graph.dirs.snapshots, LocalStoreOptions::default()).map_err(failed)?;
-    materialize_snapshot_backup(dir, limits, &target, &store).map_err(backup_refusal)
+    let Set::Shared(storage, id) = set else {
+        return Err(failed(
+            "a snapshot backup is read from the backup directory",
+        ));
+    };
+    storage
+        .materialize_snapshot(id, limits, &target, &store)
+        .map_err(backup_refusal)
 }
 
 /// Builds the state of a materialized graph through the ordinary recovery
@@ -1467,6 +1518,14 @@ pub(crate) fn open_restored(
 #[cfg(test)]
 #[path = "backup/cluster_restore_tests.rs"]
 mod cluster_restore_tests;
+
+#[cfg(test)]
+#[path = "backup/outage_tests.rs"]
+mod outage_tests;
+
+#[cfg(test)]
+#[path = "backup/nfs_tests.rs"]
+mod nfs_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1612,7 +1671,7 @@ mod tests {
         );
         drop(mark);
         assert!(backups.begin(&id).is_ok());
-        assert_eq!(backups.dir().unwrap_err().status(), StatusCode::CONFLICT);
+        assert_eq!(backups.share().unwrap_err().status(), StatusCode::CONFLICT);
     }
 
     #[test]
@@ -1679,9 +1738,8 @@ mod tests {
             graph_unavailable(()).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
-        let error = std::io::Error::other("x");
         assert_eq!(
-            listing_failed(error).status(),
+            listing_failed(BackupError::AlreadyExists).status(),
             StatusCode::SERVICE_UNAVAILABLE
         );
     }

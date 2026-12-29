@@ -1054,6 +1054,100 @@ cannot be read they answer 503 `cluster_unavailable`. During rolling
 restarts, `GET /ready/cluster` on each node tells you whether it serves its
 graphs; these routes show which graphs have no claim.
 
+## Backups in a cluster
+
+A backup is taken by the graph's owner into the owner's `KNOTREL_BACKUP_DIR`,
+and a move does not take it along. So that a graph's backups can be restored,
+or used for a replace, wherever the graph is, either share the directory or
+copy the sets. The routes are in
+[http-api.md](http-api.md#backups-in-a-cluster).
+
+### Sharing the backup directory
+
+Optional, experimental, new in 1.9
+([ADR 0054](architecture/0054-shared-backup-directory.md)). Mount the same
+directory on every node, name it in each node's `KNOTREL_BACKUP_DIR`, and give
+the nodes the same user ID, so that each can read the others' files.
+
+**What it is not.** Sharing makes backups reachable from every node. It does
+not make them highly available, and it is not a second copy: there is one copy
+of each backup, as safe as the storage that holds it. While that storage is
+away no node can take or restore a backup, and if it is lost all the backups
+are. Keep copies of finished sets elsewhere, out of the cluster's reach.
+
+**What the file system needs.** Atomic directory creation and rename seen by
+every node, durable syncs, and files that are read whole by other nodes once
+closed. Use NFS 4.1 or later with a `hard` mount. NFS 4.2 on Linux is what is
+tested, on one machine; run a backup, a move and a restore on your own storage
+before you rely on it. Object stores mounted as directories do not qualify.
+
+```text
+# /etc/fstab on every node
+nas.internal:/knotrel-backups  /srv/knotrel/backups  nfs4  vers=4.2,hard,_netdev  0 0
+```
+
+Make the empty mount point unwritable for the server (`chmod 000` before you
+mount). Otherwise, if the mount is missing, backups go to the node's own disk
+without a warning.
+
+**Who can read and change the backups.** Every node can read, change and
+delete every backup in the shared directory, of every tenant and of every
+other node. So can anyone else with access to the storage or its network.
+Knotrel checks tenants and roles on its own routes; the storage does not.
+Therefore:
+
+- let only the cluster's nodes reach the export, over a network you trust or
+  with the storage's own encryption and authentication (for NFS, Kerberos with
+  `sec=krb5p`, or a private network);
+- encrypt the storage at rest if the graphs need it: Knotrel does not encrypt
+  backups;
+- keep copies that the nodes cannot change. The digests in a set detect
+  damage, not a deliberate change by someone who can write there.
+
+**When the storage fails.** Backups, restores, replaces and listings answer
+503, and graphs go on being served, moved and deleted:
+
+- one file operation is waited for at most `KNOTREL_BACKUP_STALL_TIMEOUT_MS`
+  (30 seconds by default). Until then a running backup keeps its graph from
+  being unloaded or deleted, and a replace keeps it from moving;
+- a node starts without the directory, and logs an error;
+- when the storage is back, backups work again without a restart;
+- alert on `knotrel_backup_operations_total{outcome="failure"}` and on an old
+  `knotrel_backup_last_success_timestamp_seconds`.
+
+A backup that answered 503 may still have been published. Read it with
+`GET /v1/backups/{backup_id}` before you take another. A directory without a
+`MANIFEST` that no backup is writing is what a failed one left: it is never
+listed or restored, and you can delete it.
+
+A new backup can be read by name from every node at once. NFS clients cache
+directory contents, so it may take up to a minute to appear in another node's
+listing with the default mount options.
+
+A backup name is used once in the shared directory, whichever node takes it:
+the second answers 409 `backup_exists`. The default name contains the graph's
+identifier and the time.
+
+### Restoring a backup on another node
+
+Without a shared directory, copy the set to the node that will restore it.
+Copy it under a temporary name in that node's backup directory, then rename
+it: a set is offered only under its own name and once it is complete.
+
+```sh
+# From the node that holds the backup:
+rsync -a /srv/knotrel/backups/<backup_id>/ \
+  n2:/srv/knotrel/backups/<backup_id>.partial/
+ssh n2 mv /srv/knotrel/backups/<backup_id>.partial /srv/knotrel/backups/<backup_id>
+```
+
+The server's user must be able to read the files. Then send
+`POST /v1/backups/<backup_id>/restore` to that node for a new graph, or, on
+the graph's owner, `POST /v1/graphs/<graph_id>/replace`. Every file is verified
+before anything is written, so a copy that went wrong is refused.
+
+Copies are yours to keep or delete: Knotrel never deletes a backup.
+
 ## When a node is lost
 
 Nothing moves a graph on its own. While its owner is down, a graph answers
@@ -1066,16 +1160,18 @@ Nothing moves a graph on its own. While its owner is down, a graph answers
   with the lost owner's final data
   ([ADR 0031](architecture/0031-owner-loss-and-catalog-cleanup.md)).
 - **Restore a backup** under a new identity, as in 1.4: writes after the
-  backup are not in it. Backup directories are per node, and a move does not
-  take a graph's backups along. To find them, send
+  backup are not in it. A move does not take a graph's backups along, unless
+  the nodes [share a backup directory](#sharing-the-backup-directory). To find
+  them, send
   `GET /v1/backups?graph_id=<id>` to each node, then send the restore to the
   node that holds the backup
   ([backups in a cluster](http-api.md#backups-in-a-cluster)). Listing every
   node's backups from one node (`scope=cluster`) needs
   [internal mutual TLS](#internal-mutual-tls) between nodes: with `off` it
-  answers 409 `cluster_discovery_disabled`. A lost node's
-  backups are listed only once the node is back, or after you copy its
-  backup directory's sets to another node's backup directory.
+  answers 409 `cluster_discovery_disabled`. The backups in a lost node's own
+  directory are listed only once the node is back, or after you
+  [copy them to another node](#restoring-a-backup-on-another-node). Those in a
+  shared directory are still there.
 - **Delete** the graph from any node, with `graph-admin` on its tenant. If
   the lost node comes back, it quarantines its copy of the deleted graph.
 
