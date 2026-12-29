@@ -51,7 +51,8 @@ mod memory;
 pub(crate) mod segment;
 
 pub use local::{
-    DEFAULT_MAX_RECORD_BYTES, DEFAULT_SEGMENT_BYTES, LocalLogOptions, LocalLogStore, RecoveryReport,
+    DEFAULT_MAX_RECORD_BYTES, DEFAULT_SEGMENT_BYTES, LocalLogOptions, LocalLogStore,
+    RecoveryReport, verify_log,
 };
 pub use memory::MemoryLogStore;
 pub use segment::SEGMENT_FORMAT_VERSION;

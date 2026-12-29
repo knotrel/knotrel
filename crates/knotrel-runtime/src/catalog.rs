@@ -558,7 +558,11 @@ impl CataloguedGraph {
     }
 
     /// The catalog entry of this graph, active.
-    fn to_entry(&self) -> Result<CatalogGraph, CatalogWriteError> {
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogWriteError::Invalid`] if the record has no engine.
+    pub fn to_entry(&self) -> Result<CatalogGraph, CatalogWriteError> {
         let engine = self
             .record
             .engine()
@@ -582,7 +586,11 @@ impl CataloguedGraph {
     }
 
     /// Rebuilds a catalogued graph from its entry, checking every field.
-    fn from_entry(layout: &DataLayout, entry: &CatalogGraph) -> Result<Self, String> {
+    ///
+    /// # Errors
+    ///
+    /// The field that this release cannot read, and why.
+    pub fn from_entry(layout: &DataLayout, entry: &CatalogGraph) -> Result<Self, String> {
         let id = GraphId::parse(&entry.graph_id).map_err(|_| "malformed graph identifier")?;
         let tenant = match &entry.tenant_id {
             None => TenantId::local_default(),

@@ -8,13 +8,16 @@ etcd cluster that holds the
 [control plane](cluster-deployment.md#control-plane-layout-2), then exits.
 These commands set up a new cluster on control-plane layout 2, upgrade an
 existing cluster from layout 1, provision and exclude nodes, generate,
-list, retire and revoke signing keys, and assign the adoption of a lost
-node's graphs. Server nodes
-never run these commands.
+list, retire and revoke signing keys, assign the adoption of a lost
+node's graphs, and rebuild the catalog after etcd is lost. The operator runs
+them, never a server.
 
 Running `knotrel-server` without `cluster` starts the server, as before.
 With `cluster`, the binary starts nothing of the server: it reads no server
-setting, binds no port, starts no background task and writes no log.
+setting, binds no port, starts no background task and writes no log. Two
+commands, [`inventory`](#inventory---out-file----cancel) and
+[`repin`](#repin-etcd-cluster-id---yes----dry-run), are the exception: they
+work on the data directory of a stopped node, and read that node's settings.
 
 - [Before you start](#before-you-start)
 - [How every command behaves](#how-every-command-behaves)
@@ -80,7 +83,8 @@ nothing else. `next:` says what to do next. Errors go to standard error as
 
 **Changes need `--yes`.** A command that revokes access, or rewrites or
 deletes keys, runs only with `--yes`: `exclude`, `assign-adoption`,
-`retire-key`, `revoke-key` and every `upgrade-layout` step except `status`. Without `--yes` it does nothing and
+`retire-key`, `revoke-key`, `rebuild-catalog`, `repin` and every
+`upgrade-layout` step except `status`. Without `--yes` it does nothing and
 exits with status 2.
 
 **Dry runs.** These commands, `init` and `provision` accept `--dry-run`
@@ -492,6 +496,89 @@ the backup digest, since no layout 1 remains to compare it with. Wrong use
 is still refused: `finalize` on layout 1, `abort` or `rollback` after
 `finalize`, and any step while another one is in progress.
 
+### `inventory (--out <file> | --cancel)`
+
+New in 1.9. Run on a **stopped node, with that node's settings**
+(`KNOTREL_DATA_DIR`, `KNOTREL_CLUSTER_NODE_ID` and, if set,
+`KNOTREL_MAX_GRAPHS`), as the first step of
+[rebuilding the catalog](#etcd-is-lost-rebuilding-the-catalog). It does not
+contact etcd.
+
+It first marks the data directory, so that no server from version 1.9 on
+starts on it, then verifies every graph's files and writes what the directory
+holds to `<file>`. It changes no graph. The time grows with the size of the data.
+
+```bash
+knotrel-server cluster inventory --out /secure/n1.inventory
+```
+
+```text
+node: n1
+etcd_cluster_id: ff2731f8818d8719
+copies: 12
+unusable_copies: 0
+inventory_digest: 8862710398d6c25f52ef7f16530cb24582ac8cf90584033dfd2ddc01f25bfe26
+```
+
+`unusable_copies` counts the copies whose files do not verify; the file says
+why for each. The file is readable by its owner only, holds the graphs' names
+and metadata, and ends with a checksum. An existing file is never replaced.
+
+`--cancel` removes the mark, so that the node starts again on the etcd cluster
+it belonged to. Use it only to give the rebuild up: once the node has started, its
+inventory is no longer valid.
+
+### `rebuild-catalog --nodes <a,b,...> --inventory <file>... (--disks-intact | --disk-lost <node>...) [options] (--yes | --dry-run)`
+
+New in 1.9. Writes the catalog again on a **new, empty etcd cluster**, from the
+inventories of every node. Run it with the operator's credentials, after
+`init` and `provision`.
+
+| Option | Meaning |
+| --- | --- |
+| `--nodes` | Every node of the old cluster, comma-separated. The command refuses if the inventory of one is missing |
+| `--inventory <file>` | A node's inventory; once per node |
+| `--disks-intact` | Every node still has the data directory it had when etcd was lost |
+| `--disk-lost <node>` | This node's data directory was lost and replaced. Its inventory cannot show what it held before |
+| `--without <node>` | Go on without this node's inventory |
+| `--accept-data-loss` | Required with `--disk-lost` or `--without`: the missing data may have been the newest copy of any graph |
+| `--choose <graph>=<node>` | Use that node's copy of the graph |
+| `--leave-out <graph>` | Do not bring the graph back; its copies stay on disk, quarantined |
+| `--choices <file>` | The same decisions from a file, one per line: `choose <graph>=<node>` or `leave-out <graph>`; lines that start with `#` are ignored |
+
+**Which copy is used.** The command chooses by itself only when it is safe:
+one active copy, claimed by its own node, is alone at the highest epoch, and
+no other copy of the graph reaches a higher position. It lists every other
+graph as `undecided`, with its copies, and writes nothing until you decide each
+one. Prefer the copy with the higher position; if two differ in both epoch and position,
+compare their content first.
+
+For a `source_managed` graph the position is that of its last snapshot, and a
+node counts it from the start again after a restart. A higher position is then only a hint. The
+choice does not put data at risk: the graph is not ready until its feeder has
+synchronized it with the source.
+
+The command writes `plan_digest` and `catalog_digest`, reads the catalog back
+and compares it, and only then marks the rebuild finished. No node starts on
+an unfinished rebuild.
+
+### `repin <etcd-cluster-id> (--yes | --dry-run)`
+
+New in 1.9. Run on each **stopped node, with that node's settings**, after
+`rebuild-catalog`. It moves the data directory to the new etcd cluster: the
+graphs the catalog gives this node become active, and its other copies are
+quarantined. It deletes no graph.
+
+It refuses unless the node's endpoints reach the cluster you name, the rebuild
+there is finished and replaces the cluster this directory belonged to, and the
+directory still holds exactly what its inventory said. Like the inventory, it
+verifies every file.
+
+Besides the settings `inventory` reads, it needs the node's own
+`KNOTREL_CLUSTER_ETCD_ENDPOINTS`, `_CA_FILE`, `_CERT_FILE`, `_KEY_FILE`,
+`KNOTREL_CLUSTER_ETCD_AUTH=password` and `_PASSWORD_FILE`, and
+`KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` if you changed it.
+
 ## Procedures
 
 ### A new cluster on layout 2
@@ -764,6 +851,77 @@ compromised) and its data directory is available:
    graph. The response names the new owner.
 
 To exclude a node without moving its graphs yet, run `exclude` alone.
+
+### etcd is lost: rebuilding the catalog
+
+New in 1.9. When a majority of etcd's members lost their data, the nodes' own
+data directories are the only record of the cluster's graphs. This procedure
+writes the catalog again on a new etcd, on control-plane layout 2, without
+losing any write the nodes acknowledged, as long as their disks survive. Until
+it ends, created graphs are not served.
+
+**An etcd restored from a snapshot is a lost etcd.** It remembers old owners: a
+node started on it could serve an old copy of a graph that has moved since.
+Do not start nodes on it. Follow this procedure on a new, empty etcd.
+
+1. **Stop every node** and keep them stopped. Take a copy of each data
+   directory if you can.
+2. On each node, with its settings, write its inventory:
+
+   ```bash
+   knotrel-server cluster inventory --out /secure/n1.inventory
+   ```
+
+   Do not start a server older than 1.9 on a data directory after this: it
+   does not know the mark, and what it writes would make the rebuild refuse.
+3. Start a **new etcd cluster** with authentication on
+   ([etcd and its operator user](#etcd-and-its-operator-user)), then run
+   `init`, and `provision` for every node, with the operator's settings
+   pointing at it.
+4. Bring the inventories together and look at the plan:
+
+   ```bash
+   knotrel-server cluster rebuild-catalog --nodes n1,n2,n3 \
+     --inventory n1.inventory --inventory n2.inventory --inventory n3.inventory \
+     --disks-intact --dry-run
+   ```
+
+   Read the list of graphs. Decide each `undecided` graph with `--choose` or
+   `--leave-out`, and leave out graphs that you know were deleted. Then run the
+   same command with `--yes` in place of `--dry-run`.
+5. Read the new cluster's ID (`etcdctl endpoint status -w json` prints it in
+   decimal as `cluster_id`; convert it with `printf '%x\n' <cluster_id>`). Point
+   each node's `KNOTREL_CLUSTER_ETCD_*` settings at the new etcd and run on it:
+
+   ```bash
+   knotrel-server cluster repin <etcd-cluster-id> --yes
+   ```
+
+6. Start the nodes. Each claims its graphs and serves them. Feeders of
+   `source_managed` graphs connect again and synchronize them.
+7. Check the graphs, then list the copies that lost with
+   `GET /v1/cluster/copies` on each node, and delete those you no longer need.
+
+An interrupted command is completed by running it again.
+
+**What a rebuild cannot bring back:**
+
+- writes held only by a disk that was lost. Restore those graphs from a backup;
+- graphs without files: `standalone` ones, and `source_managed` ones without
+  persistence. Create them again;
+- the memory of deletions: a graph deleted while a node that held a copy was
+  away can come back. The plan lists every graph; use `--leave-out`;
+- idempotency keys of graph creations: a creation retried after the rebuild can
+  create a second graph;
+- moves and drains in progress: request them again.
+
+**If a node cannot give its inventory** (its disk is lost, or you no longer
+trust the node), pass `--without <node> --accept-data-loss`, and never start it on its
+old data again: give it a new data directory. If its disk was replaced and the
+node already runs on a new one, take the inventory of the new directory and pass
+`--disk-lost <node> --accept-data-loss`. An inventory cannot show that by itself, which is
+why the command asks. An inventory is believed as it is: leave out a node that may have been
+compromised.
 
 ## Reference
 

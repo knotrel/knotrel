@@ -70,6 +70,8 @@ enum Refusal {
     AuthMode(crate::EtcdAuthMode),
     /// Layout 2 needs a signing key, and none is configured.
     NoSigningKey,
+    /// A rebuild of the catalog was started and not finished (ADR 0053).
+    RebuildUnfinished,
     /// The operator has not provisioned this node.
     NotProvisioned(ClusterNodeId),
     /// More nodes than `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` allows; etcd's
@@ -96,6 +98,10 @@ impl std::fmt::Display for Refusal {
                 f,
                 "etcd holds control-plane layout {version}, which this server does not support \
                  (it supports layouts 1 and 2): run the server version that wrote it"
+            ),
+            Self::RebuildUnfinished => f.write_str(
+                "etcd holds an unfinished rebuild of the catalog: run the same \
+                 `knotrel-server cluster rebuild-catalog` command again to complete it",
             ),
             Self::AuthMode(mode) => write!(
                 f,
@@ -395,6 +401,9 @@ impl LayoutPlane {
         }
         let etcd = EtcdControlPlane::connect_with_auth(self.config.clone(), self.auth.clone())?
             .with_observer(Arc::clone(&self.observer));
+        if etcd.catalog_rebuild_unfinished().await? {
+            return Err(Refusal::RebuildUnfinished.into());
+        }
         let plane = EtcdLayout2::connect(etcd, key, self.max_txn_ops);
         let admission = plane.admission().await?;
         if !admission.provisioned {

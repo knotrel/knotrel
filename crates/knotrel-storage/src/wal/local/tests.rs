@@ -780,3 +780,51 @@ fn releasing_a_hold_on_a_failed_store_removes_nothing() {
     assert_eq!(reopened.first_position(), p(0), "no segment was removed");
     assert_eq!(segment_files(&dir.0), files);
 }
+
+/// Every file of `dir` with its bytes.
+fn contents(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), fs::read(path).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// [`verify_log`] reports what an open would, and changes no file.
+#[test]
+fn verifying_a_log_finds_what_an_open_finds_and_changes_nothing() {
+    let dir = written(12, small());
+    let last = segment_files(&dir.0).pop().unwrap();
+    // A torn tail: the last record cut short.
+    let whole = fs::read(&last).unwrap();
+    fs::write(&last, &whole[..whole.len() - 3]).unwrap();
+    let before = contents(&dir.0);
+    let verified = verify_log(&dir.0, "g", &small()).unwrap();
+    assert_eq!(contents(&dir.0), before);
+    assert_eq!((verified.first, verified.last), (p(0), p(11)));
+    assert!(verified.truncated_bytes > 0);
+    assert!(matches!(
+        verify_log(&dir.0, "other", &small()),
+        Err(WalError::GraphMismatch { .. })
+    ));
+    let (log, opened) = LocalLogStore::open(&dir.0, "g", small()).unwrap();
+    assert_eq!(verified, opened);
+    drop(log);
+    // Damage outside the tail is refused, as by an open.
+    let first = segment_files(&dir.0).remove(0);
+    let mut damaged = fs::read(&first).unwrap();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    fs::write(&first, damaged).unwrap();
+    assert_eq!(
+        verify_log(&dir.0, "g", &small()).err(),
+        LocalLogStore::open(&dir.0, "g", small()).err()
+    );
+    assert!(verify_log(&dir.0, "g", &small()).is_err());
+    assert_eq!(
+        verify_log(dir.0.join("missing"), "g", &small()),
+        Err(WalError::NotFound)
+    );
+}

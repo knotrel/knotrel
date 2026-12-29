@@ -764,3 +764,58 @@ fn the_store_never_writes_an_older_version_than_it_found() {
     store.publish(&sample()).unwrap();
     assert_eq!(versions(&dir.0), [2]);
 }
+
+/// ADR 0053: a marked directory opens only for the rebuild, and the mark
+/// survives until it is cleared.
+#[test]
+fn a_directory_marked_for_a_rebuild_opens_only_for_it() {
+    let dir = TestDir::new();
+    let options = LocalCatalogOptions::default;
+    let store = LocalCatalogStore::open(&dir.0, options()).unwrap();
+    store.publish(&sample()).unwrap();
+    assert!(!store.is_marked_for_rebuild().unwrap());
+    assert_eq!(
+        LocalCatalogStore::open_for_rebuild(&dir.0, options()).err(),
+        Some(CatalogError::Locked)
+    );
+    drop(store);
+    let store = LocalCatalogStore::open_for_rebuild(&dir.0, options()).unwrap();
+    store.mark_for_rebuild().unwrap();
+    store.mark_for_rebuild().unwrap();
+    assert!(store.is_marked_for_rebuild().unwrap());
+    drop(store);
+    assert_eq!(
+        LocalCatalogStore::open(&dir.0, options()).err(),
+        Some(CatalogError::AwaitingRepin)
+    );
+    assert!(
+        crate::upgrade::prepare_data_dir(&dir.0, crate::upgrade::UpgradeOptions::default())
+            .is_err()
+    );
+    let store = LocalCatalogStore::open_for_rebuild(&dir.0, options()).unwrap();
+    assert_eq!(store.load().unwrap(), sample());
+    store.clear_rebuild_mark().unwrap();
+    store.clear_rebuild_mark().unwrap();
+    drop(store);
+    LocalCatalogStore::open(&dir.0, options()).unwrap();
+}
+
+#[test]
+fn a_rebuild_never_creates_a_directory_nor_skips_a_format_upgrade() {
+    let dir = TestDir::new();
+    let missing = dir.0.join("missing");
+    assert!(matches!(
+        LocalCatalogStore::open_for_rebuild(&missing, LocalCatalogOptions::default()),
+        Err(CatalogError::Io {
+            kind: ErrorKind::NotFound,
+            ..
+        })
+    ));
+    assert!(!missing.exists());
+    fs::create_dir_all(&dir.0).unwrap();
+    fs::write(dir.0.join(crate::upgrade::MARKER_FILE), b"x").unwrap();
+    assert_eq!(
+        LocalCatalogStore::open_for_rebuild(&dir.0, LocalCatalogOptions::default()).err(),
+        Some(CatalogError::UpgradeUnfinished)
+    );
+}

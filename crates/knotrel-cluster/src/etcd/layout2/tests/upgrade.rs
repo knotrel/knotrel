@@ -7,6 +7,8 @@
 //! rewrite, leader changes and a partition during the upgrade, and the
 //! verified backup restored into a throwaway member.
 
+mod rebuild;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering::SeqCst;
 

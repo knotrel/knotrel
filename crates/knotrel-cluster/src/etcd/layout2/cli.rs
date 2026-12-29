@@ -40,11 +40,13 @@ use crate::etcd::{EtcdConfig, EtcdControlPlane};
 use crate::ids::{ClusterNodeId, GraphId};
 use crate::layout2::values::{KeyState, Kid, kid_of};
 use crate::plane::ControlPlaneResult;
+use crate::rebuild::{self, Decisions, NodeInventory};
 
 use super::Store;
 use super::exclusion::{EXCLUSION_DRIFT_PPM, EXCLUSION_LEASE_TTL, EXCLUSION_WAIT};
 use super::operator::{Operator, node_role, pairs};
 use super::probe;
+use super::upgrade::rebuild::catalog_digest;
 use super::upgrade::{Fresh, NodeKey, PlanStep, Upgrade};
 
 /// The clock-drift bound ρ of [`EXCLUSION_DRIFT_PPM`] as a fraction.
@@ -86,6 +88,21 @@ commands:
       revokes an exposed signing key: anchors each graph whose holder you
       confirmed, then marks the key revoked; refused while a holder that
       depends on the key is neither confirmed nor excluded
+  inventory --out <file>
+      on a stopped node: writes what its data directory holds to <file>,
+      which must not exist, and keeps the server from starting until repin
+  inventory --cancel
+      lets the server of this data directory start again, without a rebuild
+  rebuild-catalog --nodes <id>,<id>... --inventory <file>...
+      (--disks-intact | --disk-lost <node>...) [--without <node>]...
+      [--accept-data-loss] [--choose <graph>=<node>]...
+      [--leave-out <graph>]... [--choices <file>] (--yes | --dry-run)
+      after etcd was lost: writes the catalog to a new etcd (after init and
+      provision) from the inventories of every node; the dry run lists each
+      graph's owner and the graphs you must decide
+  repin <etcd-cluster-id> (--yes | --dry-run)
+      on a stopped node: ties its data directory to the new etcd once the
+      catalog is rebuilt; uses the node's own settings
   upgrade-layout status
       where the cluster stands; writes nothing
   upgrade-layout prepare --node <id>=<public key hex> ... (--yes | --dry-run)
@@ -171,6 +188,16 @@ pub struct OperatorCommandError {
 }
 
 impl OperatorCommandError {
+    /// A failure of `kind` that tells the operator `message`, for the
+    /// commands the server implements itself (`inventory` and `repin`).
+    #[must_use]
+    pub fn new(kind: OperatorErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+
     /// The kind of the failure.
     #[must_use]
     pub fn kind(&self) -> OperatorErrorKind {
@@ -347,6 +374,22 @@ async fn dispatch(args: &[String], env: Env<'_>) -> Done {
         "list-keys" => list_keys(env, &Parsed::new(rest, 1, &[], &[])?).await,
         "retire-key" => retire_key(env, &Parsed::new(rest, 2, &[], CHANGE)?).await,
         "revoke-key" => revoke_key(env, &Parsed::new(rest, 2, &["--confirm"], CHANGE)?).await,
+        "rebuild-catalog" => {
+            let valued = [
+                "--nodes",
+                "--inventory",
+                "--without",
+                "--disk-lost",
+                "--choose",
+                "--leave-out",
+                "--choices",
+            ];
+            let switches = ["--disks-intact", "--accept-data-loss", "--yes", "--dry-run"];
+            rebuild_catalog(env, &Parsed::new(rest, 0, &valued, &switches)?).await
+        }
+        "inventory" | "repin" => Err(refused(format!(
+            "{command} works on a node's data directory: run it with knotrel-server on the node"
+        ))),
         "upgrade-layout" => {
             let Some((step, rest)) = rest.split_first() else {
                 return Err(usage("upgrade-layout needs a step"));
@@ -1441,6 +1484,201 @@ async fn revoke_key(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
     Ok(lines.0)
 }
 
+/// The graphs the operator decided, by `--choose`, `--leave-out` and the
+/// lines of the `--choices` file.
+fn graph_choices(
+    parsed: &Parsed<'_>,
+    file: Option<&str>,
+) -> Result<BTreeMap<GraphId, Option<ClusterNodeId>>, Fail> {
+    let each = |flag: &str| parsed.values.get(flag).into_iter().flatten().copied();
+    let mut words: Vec<(bool, &str)> = each("--choose").map(|word| (true, word)).collect();
+    words.extend(each("--leave-out").map(|word| (false, word)));
+    for (at, line) in file.unwrap_or_default().lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        words.push(match line.split_once(char::is_whitespace) {
+            Some(("choose", word)) => (true, word.trim()),
+            Some(("leave-out", word)) => (false, word.trim()),
+            _ => {
+                return Err(usage(format!(
+                    "line {} of the --choices file is neither `choose <graph>=<node>` nor \
+                     `leave-out <graph>`",
+                    at + 1
+                )));
+            }
+        });
+    }
+    let mut graphs = BTreeMap::new();
+    for (choose, word) in words {
+        let (graph, node) = if choose {
+            let (graph, node) = word
+                .rsplit_once('=')
+                .ok_or_else(|| usage("--choose takes <graph>=<node>"))?;
+            (graph, Some(node_id(node)?))
+        } else {
+            (word, None)
+        };
+        let graph = argument(GraphId::new(graph))?;
+        if graphs.insert(graph.clone(), node).is_some() {
+            return Err(usage(format!("graph {graph} is decided twice")));
+        }
+    }
+    Ok(graphs)
+}
+
+/// What the operator says about the nodes and graphs of a rebuild.
+fn rebuild_decisions(parsed: &Parsed<'_>, file: Option<&str>) -> Result<Decisions, Fail> {
+    let nodes_of = |flag: &str| -> Result<BTreeSet<ClusterNodeId>, Fail> {
+        parsed
+            .values
+            .get(flag)
+            .into_iter()
+            .flatten()
+            .map(|node| node_id(node))
+            .collect()
+    };
+    let nodes = parsed
+        .required("--nodes")?
+        .split(',')
+        .map(|node| node_id(node.trim()))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let without = nodes_of("--without")?;
+    let disk_lost = nodes_of("--disk-lost")?;
+    if parsed.switches.contains("--disks-intact") != disk_lost.is_empty() {
+        return Err(usage(
+            "say whether every node still has the data directory it had when etcd was lost: \
+             pass --disks-intact, or --disk-lost <node> for each one that was lost and \
+             replaced (an inventory cannot show it), and not both",
+        ));
+    }
+    if !(without.is_empty() && disk_lost.is_empty())
+        && !parsed.switches.contains("--accept-data-loss")
+    {
+        return Err(usage(
+            "a node without its data may have held the newest copy of any graph, and no other \
+             inventory can show it: pass --accept-data-loss to go on, and never start that \
+             node on its old data again",
+        ));
+    }
+    Ok(Decisions {
+        nodes,
+        without,
+        disk_lost,
+        graphs: graph_choices(parsed, file)?,
+    })
+}
+
+/// Reads one text file named on the command line.
+async fn read_text(path: &str) -> Result<String, Fail> {
+    let file = PathBuf::from(path);
+    let name = path.to_owned();
+    Ok(blocking(move || {
+        std::fs::read_to_string(file).map_err(|error| {
+            ControlPlaneError::Invalid(format!("cannot read {name}: {}", error.kind()))
+        })
+    })
+    .await??)
+}
+
+/// `rebuild-catalog`: ADR 0053 decisions 3 to 5.
+async fn rebuild_catalog(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let mode = parsed.confirmed("rebuild-catalog")?;
+    let choices = match parsed.single("--choices")? {
+        Some(path) => Some(read_text(path).await?),
+        None => None,
+    };
+    let decisions = rebuild_decisions(parsed, choices.as_deref())?;
+    let files = parsed.values.get("--inventory");
+    let mut inventories = Vec::new();
+    for path in files.into_iter().flatten() {
+        let text = read_text(path).await?;
+        inventories.push(
+            NodeInventory::parse(&text).map_err(|error| refused(format!("{path}: {error}")))?,
+        );
+    }
+    let plan = rebuild::plan(&inventories, &decisions)?;
+    let mut lines = Lines::starting(mode);
+    describe_plan(&mut lines, &plan);
+    if !plan.undecided.is_empty() {
+        lines.put(
+            "next",
+            "nothing was written; decide each undecided graph with --choose <graph>=<node> or \
+             --leave-out <graph> (or in the --choices file), then run this command again",
+        );
+        return if mode == Mode::DryRun {
+            Ok(lines.0)
+        } else {
+            Err(refused(format!(
+                "{} graph(s) need your decision:\n{}",
+                plan.undecided.len(),
+                lines.0
+            )))
+        };
+    }
+    let connection = Connection::from_env(env).await?;
+    connection.members(&connection.operator()?).await?;
+    let tool = connection.probed().await?.upgrade()?;
+    if mode == Mode::DryRun {
+        lines.put("already_rebuilt", tool.rebuild_plan(&plan).await?);
+        return Ok(lines.rerun_with_yes());
+    }
+    let done = tool.rebuild(&plan).await?;
+    lines.put("keys_written", done.written);
+    lines.put("already_rebuilt", done.already);
+    lines.put(
+        "next",
+        "on each node, run `cluster repin <etcd-cluster-id> --yes` with the new etcd's cluster \
+         ID (etcdctl endpoint status shows it), then start the nodes",
+    );
+    Ok(lines.0)
+}
+
+/// The lines that show a plan: the nodes, every graph with its owner, and
+/// what is left to decide.
+fn describe_plan(lines: &mut Lines, plan: &rebuild::Plan) {
+    lines.put("old_etcd_cluster_id", plan.old_cluster);
+    for (node, inventory) in &plan.nodes {
+        let inventory = inventory.as_deref().unwrap_or("none: left out");
+        lines.put("node", format!("{node} inventory {inventory}"));
+    }
+    for (graph, planned) in &plan.graphs {
+        let entry = &planned.entry;
+        lines.put(
+            "graph",
+            format!(
+                "{graph} owner {} epoch {} position {} tenant {:?}{}",
+                entry.owner,
+                entry.epoch,
+                planned.position,
+                entry.tenant.name().unwrap_or_default(),
+                if planned.by_operator {
+                    " (your choice)"
+                } else {
+                    ""
+                }
+            ),
+        );
+    }
+    for (graph, undecided) in &plan.undecided {
+        lines.put("undecided", format!("{graph}: {}", undecided.reason));
+        for copy in &undecided.copies {
+            lines.put("  copy", copy);
+        }
+    }
+    for graph in &plan.left_out {
+        lines.put("left_out", graph);
+    }
+    for graph in &plan.without_files {
+        lines.put("without_files", format!("{graph}: create it again"));
+    }
+    lines.put("graphs", plan.graphs.len());
+    lines.put("undecided_graphs", plan.undecided.len());
+    lines.put("plan_digest", plan.digest());
+    lines.put("catalog_digest", catalog_digest(plan));
+}
+
 /// How many times an idempotent command step is run before its
 /// undecided outcome is reported.
 const RERUNS: usize = 5;
@@ -1656,6 +1894,64 @@ mod tests {
             (
                 &["revoke-key", "n1", "0123456789abcdef0123456789abcdef"],
                 "revoke-key changes the cluster: pass --yes",
+            ),
+            (
+                &["rebuild-catalog", "--nodes", "n1"],
+                "rebuild-catalog changes the cluster: pass --yes",
+            ),
+            (&["rebuild-catalog", "--yes"], "--nodes is required"),
+            (
+                &["rebuild-catalog", "--nodes", "n1", "--yes"],
+                "pass --disks-intact, or --disk-lost",
+            ),
+            (
+                &[
+                    "rebuild-catalog",
+                    "--nodes",
+                    "n1",
+                    "--disks-intact",
+                    "--disk-lost",
+                    "n1",
+                    "--yes",
+                ],
+                "and not both",
+            ),
+            (
+                &[
+                    "rebuild-catalog",
+                    "--nodes",
+                    "n1",
+                    "--disk-lost",
+                    "n1",
+                    "--yes",
+                ],
+                "pass --accept-data-loss",
+            ),
+            (
+                &[
+                    "rebuild-catalog",
+                    "--nodes",
+                    "n1,n2",
+                    "--disks-intact",
+                    "--without",
+                    "n2",
+                    "--yes",
+                ],
+                "pass --accept-data-loss",
+            ),
+            (
+                &[
+                    "rebuild-catalog",
+                    "--nodes",
+                    "n1",
+                    "--disks-intact",
+                    "--choose",
+                    "g1=n1",
+                    "--leave-out",
+                    "g1",
+                    "--yes",
+                ],
+                "graph g1 is decided twice",
             ),
             (&["help", "me"], "expected 0 argument(s)"),
         ] {

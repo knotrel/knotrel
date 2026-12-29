@@ -46,6 +46,23 @@ pub knotrel_cluster::CatalogEntry::owner: knotrel_cluster::ClusterNodeId
 pub knotrel_cluster::CatalogEntry::record: alloc::string::String
 pub knotrel_cluster::CatalogEntry::state: knotrel_cluster::GraphState
 pub knotrel_cluster::CatalogEntry::tenant: knotrel_cluster::TenantId
+pub struct knotrel_cluster::CatalogRebuild
+impl core::clone::Clone for knotrel_cluster::CatalogRebuild
+impl core::cmp::Eq for knotrel_cluster::CatalogRebuild
+impl core::cmp::PartialEq for knotrel_cluster::CatalogRebuild
+impl core::fmt::Debug for knotrel_cluster::CatalogRebuild
+impl core::marker::Freeze for knotrel_cluster::CatalogRebuild
+impl core::marker::Send for knotrel_cluster::CatalogRebuild
+impl core::marker::StructuralPartialEq for knotrel_cluster::CatalogRebuild
+impl core::marker::Sync for knotrel_cluster::CatalogRebuild
+impl core::marker::Unpin for knotrel_cluster::CatalogRebuild
+impl core::marker::UnsafeUnpin for knotrel_cluster::CatalogRebuild
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CatalogRebuild
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CatalogRebuild
+pub knotrel_cluster::CatalogRebuild::finished: bool
+pub knotrel_cluster::CatalogRebuild::inventory: core::option::Option<alloc::string::String>
+pub knotrel_cluster::CatalogRebuild::old_cluster: knotrel_cluster::EtcdClusterId
+pub knotrel_cluster::CatalogRebuild::owned: alloc::vec::Vec<knotrel_cluster::CatalogEntry>
 pub enum knotrel_cluster::Change
 impl core::clone::Clone for knotrel_cluster::Change
 impl core::cmp::Eq for knotrel_cluster::Change
@@ -269,6 +286,48 @@ pub knotrel_cluster::ControlPlaneError::Unavailable::0: alloc::string::String
 pub fn knotrel_cluster::ControlPlaneError::conflict(&self) -> core::option::Option<&knotrel_cluster::Conflict>
 pub fn knotrel_cluster::ControlPlaneError::may_have_applied(&self) -> bool
 pub type knotrel_cluster::ControlPlaneResult<T> = core::result::Result<T, knotrel_cluster::ControlPlaneError>
+pub enum knotrel_cluster::CopyContent
+impl core::clone::Clone for knotrel_cluster::CopyContent
+impl core::cmp::Eq for knotrel_cluster::CopyContent
+impl core::cmp::PartialEq for knotrel_cluster::CopyContent
+impl core::fmt::Debug for knotrel_cluster::CopyContent
+impl core::marker::Freeze for knotrel_cluster::CopyContent
+impl core::marker::Send for knotrel_cluster::CopyContent
+impl core::marker::StructuralPartialEq for knotrel_cluster::CopyContent
+impl core::marker::Sync for knotrel_cluster::CopyContent
+impl core::marker::Unpin for knotrel_cluster::CopyContent
+impl core::marker::UnsafeUnpin for knotrel_cluster::CopyContent
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CopyContent
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CopyContent
+impl<'de> serde_core::de::Deserialize<'de> for knotrel_cluster::CopyContent
+impl serde_core::ser::Serialize for knotrel_cluster::CopyContent
+pub knotrel_cluster::CopyContent::None
+pub knotrel_cluster::CopyContent::Unusable(alloc::string::String)
+pub knotrel_cluster::CopyContent::Unusable::0: alloc::string::String
+pub knotrel_cluster::CopyContent::Verified(knotrel_cluster::CopyPosition)
+pub knotrel_cluster::CopyContent::Verified::0: knotrel_cluster::CopyPosition
+pub struct knotrel_cluster::CopyPosition
+impl core::clone::Clone for knotrel_cluster::CopyPosition
+impl core::clone::TrivialClone for knotrel_cluster::CopyPosition
+impl core::cmp::Eq for knotrel_cluster::CopyPosition
+impl core::cmp::Ord for knotrel_cluster::CopyPosition
+impl core::cmp::PartialEq for knotrel_cluster::CopyPosition
+impl core::cmp::PartialOrd for knotrel_cluster::CopyPosition
+impl core::fmt::Debug for knotrel_cluster::CopyPosition
+impl core::fmt::Display for knotrel_cluster::CopyPosition
+impl core::marker::Copy for knotrel_cluster::CopyPosition
+impl core::marker::Freeze for knotrel_cluster::CopyPosition
+impl core::marker::Send for knotrel_cluster::CopyPosition
+impl core::marker::StructuralPartialEq for knotrel_cluster::CopyPosition
+impl core::marker::Sync for knotrel_cluster::CopyPosition
+impl core::marker::Unpin for knotrel_cluster::CopyPosition
+impl core::marker::UnsafeUnpin for knotrel_cluster::CopyPosition
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::CopyPosition
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::CopyPosition
+impl<'de> serde_core::de::Deserialize<'de> for knotrel_cluster::CopyPosition
+impl serde_core::ser::Serialize for knotrel_cluster::CopyPosition
+pub knotrel_cluster::CopyPosition::generation: u64
+pub knotrel_cluster::CopyPosition::position: u64
 pub enum knotrel_cluster::CreateOutcome
 impl core::clone::Clone for knotrel_cluster::CreateOutcome
 impl core::cmp::Eq for knotrel_cluster::CreateOutcome
@@ -612,6 +671,7 @@ impl core::marker::UnsafeUnpin for knotrel_cluster::EtcdControlPlane
 impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::EtcdControlPlane
 impl !core::panic::unwind_safe::UnwindSafe for knotrel_cluster::EtcdControlPlane
 impl knotrel_cluster::ControlPlane for knotrel_cluster::EtcdControlPlane
+pub fn knotrel_cluster::EtcdControlPlane::catalog_rebuild_unfinished(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<bool>>
 pub fn knotrel_cluster::EtcdControlPlane::connect(config: knotrel_cluster::EtcdConfig) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
 pub fn knotrel_cluster::EtcdControlPlane::connect_with_auth(config: knotrel_cluster::EtcdConfig, auth: knotrel_cluster::EtcdAuth) -> core::result::Result<Self, knotrel_cluster::ControlPlaneError>
 pub fn knotrel_cluster::EtcdControlPlane::layout_version(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<u64>>
@@ -756,6 +816,48 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::GraphState
 pub knotrel_cluster::GraphState::Active
 pub knotrel_cluster::GraphState::Deleting
 pub knotrel_cluster::GraphState::Loading
+pub struct knotrel_cluster::InventoryCopy
+impl core::clone::Clone for knotrel_cluster::InventoryCopy
+impl core::cmp::Eq for knotrel_cluster::InventoryCopy
+impl core::cmp::PartialEq for knotrel_cluster::InventoryCopy
+impl core::fmt::Debug for knotrel_cluster::InventoryCopy
+impl core::marker::Freeze for knotrel_cluster::InventoryCopy
+impl core::marker::Send for knotrel_cluster::InventoryCopy
+impl core::marker::StructuralPartialEq for knotrel_cluster::InventoryCopy
+impl core::marker::Sync for knotrel_cluster::InventoryCopy
+impl core::marker::Unpin for knotrel_cluster::InventoryCopy
+impl core::marker::UnsafeUnpin for knotrel_cluster::InventoryCopy
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::InventoryCopy
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::InventoryCopy
+pub knotrel_cluster::InventoryCopy::claim: core::option::Option<(knotrel_cluster::ClusterNodeId, knotrel_cluster::Epoch)>
+pub knotrel_cluster::InventoryCopy::content: knotrel_cluster::CopyContent
+pub knotrel_cluster::InventoryCopy::created_at_ms: u64
+pub knotrel_cluster::InventoryCopy::graph: knotrel_cluster::GraphId
+pub knotrel_cluster::InventoryCopy::record: alloc::string::String
+pub knotrel_cluster::InventoryCopy::state: knotrel_cluster::InventoryState
+pub knotrel_cluster::InventoryCopy::tenant: knotrel_cluster::TenantId
+pub enum knotrel_cluster::InventoryState
+impl core::clone::Clone for knotrel_cluster::InventoryState
+impl core::clone::TrivialClone for knotrel_cluster::InventoryState
+impl core::cmp::Eq for knotrel_cluster::InventoryState
+impl core::cmp::PartialEq for knotrel_cluster::InventoryState
+impl core::fmt::Debug for knotrel_cluster::InventoryState
+impl core::marker::Copy for knotrel_cluster::InventoryState
+impl core::marker::Freeze for knotrel_cluster::InventoryState
+impl core::marker::Send for knotrel_cluster::InventoryState
+impl core::marker::StructuralPartialEq for knotrel_cluster::InventoryState
+impl core::marker::Sync for knotrel_cluster::InventoryState
+impl core::marker::Unpin for knotrel_cluster::InventoryState
+impl core::marker::UnsafeUnpin for knotrel_cluster::InventoryState
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::InventoryState
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::InventoryState
+impl<'de> serde_core::de::Deserialize<'de> for knotrel_cluster::InventoryState
+impl serde_core::ser::Serialize for knotrel_cluster::InventoryState
+pub knotrel_cluster::InventoryState::Active
+pub knotrel_cluster::InventoryState::Deleting
+pub knotrel_cluster::InventoryState::Moving
+pub knotrel_cluster::InventoryState::Quarantined
+pub fn knotrel_cluster::InventoryState::as_str(self) -> &'static str
 pub struct knotrel_cluster::Layout2Admission
 impl core::clone::Clone for knotrel_cluster::Layout2Admission
 impl core::cmp::Eq for knotrel_cluster::Layout2Admission
@@ -1049,6 +1151,25 @@ pub knotrel_cluster::NewMoveRequest::destination: knotrel_cluster::ClusterNodeId
 pub knotrel_cluster::NewMoveRequest::graph: knotrel_cluster::GraphId
 pub knotrel_cluster::NewMoveRequest::now_ms: u64
 pub knotrel_cluster::NewMoveRequest::reservation: knotrel_cluster::ReservationRequest
+pub struct knotrel_cluster::NodeInventory
+impl core::clone::Clone for knotrel_cluster::NodeInventory
+impl core::cmp::Eq for knotrel_cluster::NodeInventory
+impl core::cmp::PartialEq for knotrel_cluster::NodeInventory
+impl core::fmt::Debug for knotrel_cluster::NodeInventory
+impl core::marker::Freeze for knotrel_cluster::NodeInventory
+impl core::marker::Send for knotrel_cluster::NodeInventory
+impl core::marker::StructuralPartialEq for knotrel_cluster::NodeInventory
+impl core::marker::Sync for knotrel_cluster::NodeInventory
+impl core::marker::Unpin for knotrel_cluster::NodeInventory
+impl core::marker::UnsafeUnpin for knotrel_cluster::NodeInventory
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NodeInventory
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NodeInventory
+pub knotrel_cluster::NodeInventory::copies: alloc::vec::Vec<knotrel_cluster::InventoryCopy>
+pub fn knotrel_cluster::NodeInventory::digest(&self) -> alloc::string::String
+pub fn knotrel_cluster::NodeInventory::encode(&self) -> alloc::string::String
+pub knotrel_cluster::NodeInventory::etcd_cluster: core::option::Option<knotrel_cluster::EtcdClusterId>
+pub knotrel_cluster::NodeInventory::node: knotrel_cluster::ClusterNodeId
+pub fn knotrel_cluster::NodeInventory::parse(text: &str) -> knotrel_cluster::ControlPlaneResult<Self>
 pub struct knotrel_cluster::NodeRegistration
 impl core::clone::Clone for knotrel_cluster::NodeRegistration
 impl core::cmp::Eq for knotrel_cluster::NodeRegistration
@@ -1128,6 +1249,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::OperatorComman
 impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::OperatorCommandError
 pub fn knotrel_cluster::OperatorCommandError::exit_code(&self) -> u8
 pub fn knotrel_cluster::OperatorCommandError::kind(&self) -> knotrel_cluster::OperatorErrorKind
+pub fn knotrel_cluster::OperatorCommandError::new(kind: knotrel_cluster::OperatorErrorKind, message: impl core::convert::Into<alloc::string::String>) -> Self
 pub enum knotrel_cluster::OperatorErrorKind
 impl core::clone::Clone for knotrel_cluster::OperatorErrorKind
 impl core::clone::TrivialClone for knotrel_cluster::OperatorErrorKind
@@ -1528,4 +1650,5 @@ pub knotrel_cluster::WriteRoleCheck::members: core::option::Option<usize>
 pub fn knotrel_cluster::max_nodes_for_max_txn_ops(max_txn_ops: usize) -> usize
 pub fn knotrel_cluster::parse_max_txn_ops(value: core::option::Option<&str>) -> knotrel_cluster::ControlPlaneResult<usize>
 pub async fn knotrel_cluster::probe_max_txn_ops(config: &knotrel_cluster::EtcdConfig, auth: &knotrel_cluster::EtcdAuth, max_txn_ops: usize) -> knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::MemberLimit>>
+pub fn knotrel_cluster::read_catalog_rebuild<'a>(config: &knotrel_cluster::EtcdConfig, auth: &knotrel_cluster::EtcdAuth, node: &'a knotrel_cluster::ClusterNodeId, max_txn_ops: usize) -> knotrel_cluster::BoxFuture<'a, knotrel_cluster::ControlPlaneResult<(knotrel_cluster::EtcdClusterId, core::option::Option<knotrel_cluster::CatalogRebuild>)>>
 pub async fn knotrel_cluster::run_operator_command(args: &[alloc::string::String], env: &dyn core::ops::function::Fn(&str) -> core::option::Option<alloc::string::String> + core::marker::Sync, out: &mut dyn core::io::write::Write + core::marker::Send) -> core::result::Result<(), knotrel_cluster::OperatorCommandError>

@@ -1030,7 +1030,7 @@ fn restore(
 /// Creates directory `to` and hard-links every file of directory `from`
 /// into it, then syncs `to`. The copy's stores keep only files at their
 /// top level.
-fn link_files(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn link_files(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
@@ -1055,7 +1055,7 @@ mod tests;
 
 #[cfg(test)]
 #[path = "destination_crash_tests.rs"]
-mod crash_tests;
+pub(crate) mod crash_tests;
 
 #[cfg(test)]
 #[path = "lost_lease_tests.rs"]

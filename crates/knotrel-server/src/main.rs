@@ -112,7 +112,7 @@ fn operator_command(args: &[String]) -> ! {
             std::process::exit(1);
         }
     };
-    match runtime.block_on(knotrel_cluster::run_operator_command(args, &env, &mut out)) {
+    match runtime.block_on(knotrel_server::run_operator_command(args, &env, &mut out)) {
         Ok(()) => std::process::exit(0),
         Err(error) => {
             eprintln!("knotrel-server cluster: {error}");

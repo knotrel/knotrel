@@ -288,3 +288,57 @@ fn cluster_generate_key_writes_a_new_key_file() {
     assert_eq!(std::fs::read(&path).unwrap(), key);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// The commands that work on a stopped node's data directory, with the
+/// binary: a marked directory starts no server until the mark is removed.
+#[test]
+fn a_data_directory_with_its_inventory_taken_starts_no_server() {
+    let dir = std::env::temp_dir().join(format!("knotrel-inventory-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let data = dir.join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let file = dir.join("n1.inventory");
+    let run = |args: &[&str]| {
+        command(args)
+            .env("KNOTREL_DATA_DIR", &data)
+            .env("KNOTREL_CLUSTER_NODE_ID", "n1")
+            .output()
+            .unwrap()
+    };
+    let taken = run(&["cluster", "inventory", "--out", file.to_str().unwrap()]);
+    assert!(taken.status.success(), "{taken:?}");
+    let text = String::from_utf8(taken.stdout).unwrap();
+    assert!(
+        text.contains("node: n1\n") && text.contains("copies: 0\n"),
+        "{text}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    let start = command(&[])
+        .env("KNOTREL_ADDR", ANY_LOOPBACK_PORT)
+        .env("KNOTREL_DATA_DIR", &data)
+        .output()
+        .unwrap();
+    assert!(!start.status.success());
+    let said = [start.stdout, start.stderr].concat();
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("repin"), "{said}");
+    assert_eq!(run(&["cluster", "repin", "1f"]).status.code(), Some(2));
+    assert_eq!(
+        run(&["cluster", "repin", "1f", "--yes"]).status.code(),
+        Some(1)
+    );
+    let cancelled = run(&["cluster", "inventory", "--cancel"]);
+    assert!(cancelled.status.success(), "{cancelled:?}");
+    let marks = std::fs::read_dir(&data).unwrap();
+    assert!(
+        marks
+            .map(|entry| entry.unwrap().file_name())
+            .all(|name| name != "catalog-rebuild.mark")
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

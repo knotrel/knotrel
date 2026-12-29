@@ -1,7 +1,7 @@
 //! The etcd v3 implementation of [`ControlPlane`].
 
 mod auth;
-mod codec;
+pub(crate) mod codec;
 #[cfg(test)]
 mod fake;
 #[allow(dead_code, reason = "wired to the server in W3 (#409)")]

@@ -628,6 +628,50 @@ impl From<&ClusterSettings> for ClusterInfo {
     }
 }
 
+/// Runs one operator command, the words after `knotrel-server cluster`:
+/// `inventory` and `repin`, which work on the data directory of this node,
+/// and every command of [`knotrel_cluster::run_operator_command`], with its
+/// conventions for settings, output and exit statuses. New in 1.9.0,
+/// Experimental.
+///
+/// ```
+/// let mut out = Vec::new();
+/// let env = |_: &str| None;
+/// let done = tokio::runtime::Builder::new_current_thread()
+///     .enable_all()
+///     .build()
+///     .unwrap()
+///     .block_on(knotrel_server::run_operator_command(
+///         &["help".to_owned()],
+///         &env,
+///         &mut out,
+///     ));
+/// assert!(done.is_ok());
+/// assert!(String::from_utf8(out).unwrap().contains("rebuild-catalog"));
+/// ```
+///
+/// # Errors
+///
+/// As [`knotrel_cluster::run_operator_command`].
+pub async fn run_operator_command(
+    args: &[String],
+    env: &(dyn Fn(&str) -> Option<String> + Sync),
+    out: &mut (dyn std::io::Write + Send),
+) -> Result<(), knotrel_cluster::OperatorCommandError> {
+    let Some(done) = cluster::rebuild::run(args, env).await else {
+        return knotrel_cluster::run_operator_command(args, env, out).await;
+    };
+    let text = done?;
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|error| {
+            knotrel_cluster::OperatorCommandError::new(
+                knotrel_cluster::OperatorErrorKind::Refused,
+                format!("cannot write the output: {error}"),
+            )
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

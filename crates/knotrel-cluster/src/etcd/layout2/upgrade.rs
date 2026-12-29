@@ -152,6 +152,8 @@ use crate::rules::TenantState;
 use super::operator::{READ_ROLE, node_role};
 use super::{Store, codec};
 
+pub(crate) mod rebuild;
+
 /// The tool's state record, written only by root.
 pub(crate) const UPGRADE_NAME: &str = "admin/upgrade";
 
@@ -638,6 +640,9 @@ struct Read {
     layout: Option<Result<LayoutRecord, String>>,
     /// `admin/upgrade` and its modification revision.
     state: Option<(UpgradeState, u64)>,
+    /// `admin/rebuild`, the record of a catalog rebuild ([`rebuild`]), and
+    /// its modification revision.
+    rebuild: Option<(rebuild::RebuildRecord, u64)>,
     /// Layout-2 keys (`n/`, `admin/members`, `admin/keys/`,
     /// `admin/operator/`) by name: value and modification revision.
     l2: BTreeMap<String, (Vec<u8>, u64)>,
@@ -716,6 +721,13 @@ impl Read {
         if rest == UPGRADE_NAME {
             match decode_state(key, &kv.value) {
                 Ok(state) => self.state = Some((state, kv.mod_revision)),
+                Err(error) => self.corrupt.push(error.to_string()),
+            }
+            return;
+        }
+        if rest == rebuild::REBUILD_NAME {
+            match rebuild::RebuildRecord::decode(key, &kv.value) {
+                Ok(record) => self.rebuild = Some((record, kv.mod_revision)),
                 Err(error) => self.corrupt.push(error.to_string()),
             }
             return;
@@ -881,13 +893,36 @@ impl Read {
 /// The layout-2 keys of the upgraded store, by name: see the module
 /// documentation.
 fn layout2_target(manifest: &Manifest, nodes: &[NodeKey]) -> BTreeMap<String, Vec<u8>> {
+    let first = nodes
+        .iter()
+        .map(|node| &node.node)
+        .min()
+        .expect("the node list is not empty");
+    let mut out = graphs_target(manifest, first);
+    for node in nodes {
+        let key = signing_key_key(&node.node, &kid_of(&node.public_key));
+        let value = codec::encode(&Value::Key(KeyState::Active), Some(&node.public_key));
+        out.insert(key, value);
+    }
+    let mut members: Vec<ClusterNodeId> = nodes.iter().map(|node| node.node.clone()).collect();
+    members.sort();
+    out.insert(
+        codec::MEMBERS_NAME.to_owned(),
+        codec::encode_members(&members),
+    );
+    out
+}
+
+/// The layout-2 keys of the graphs, tenants and reservations of
+/// `manifest`, by name; `first` keeps what belongs to no graph.
+fn graphs_target(manifest: &Manifest, first: &ClusterNodeId) -> BTreeMap<String, Vec<u8>> {
     let mut out = BTreeMap::new();
-    let mut put = |name: String, value: Value, public_key: Option<&[u8]>| {
-        out.insert(name, codec::encode(&value, public_key));
+    let mut put = |name: String, value: Value| {
+        out.insert(name, codec::encode(&value, None));
     };
     for (g, entry) in &manifest.graphs {
         let x = &entry.owner;
-        put(mark_key(x, g), Value::Mark, None);
+        put(mark_key(x, g), Value::Mark);
         let record = Record {
             graph: g.clone(),
             tenant: entry.tenant.clone(),
@@ -899,16 +934,11 @@ fn layout2_target(manifest: &Manifest, nodes: &[NodeKey]) -> BTreeMap<String, Ve
             receipt: None,
             phase: Phase::Holding,
         };
-        put(graph_key(x, g), Value::Record(Box::new(record)), None);
+        put(graph_key(x, g), Value::Record(Box::new(record)));
     }
     // Tenants: each owner counts its own graphs and keeps the creation
     // entries of its graphs; entries of no catalogued graph, and tenants
     // with neither, go to the first node.
-    let first = nodes
-        .iter()
-        .map(|node| &node.node)
-        .min()
-        .expect("the node list is not empty");
     for (t, state) in &manifest.tenants {
         let mut vals: BTreeMap<&ClusterNodeId, TenantVal> = BTreeMap::new();
         for entry in manifest.graphs.values().filter(|entry| entry.tenant == *t) {
@@ -942,22 +972,12 @@ fn layout2_target(manifest: &Manifest, nodes: &[NodeKey]) -> BTreeMap<String, Ve
             );
         }
         for (x, val) in vals {
-            put(tenant_key(x, t), Value::Tenant(Box::new(val)), None);
+            put(tenant_key(x, t), Value::Tenant(Box::new(val)));
         }
     }
     for (x, list) in &manifest.reservations {
-        put(reservations_key(x), Value::Reservations(list.clone()), None);
+        put(reservations_key(x), Value::Reservations(list.clone()));
     }
-    for node in nodes {
-        let key = signing_key_key(&node.node, &kid_of(&node.public_key));
-        put(key, Value::Key(KeyState::Active), Some(&node.public_key));
-    }
-    let mut members: Vec<ClusterNodeId> = nodes.iter().map(|node| node.node.clone()).collect();
-    members.sort();
-    out.insert(
-        codec::MEMBERS_NAME.to_owned(),
-        codec::encode_members(&members),
-    );
     out
 }
 
@@ -2129,6 +2149,21 @@ impl Upgrade {
     /// equals `manifest` and holds nothing in flight. Returns the
     /// modification revision of `admin/members` it read.
     async fn verify_layout2(&self, manifest: &Manifest) -> ControlPlaneResult<u64> {
+        let (members_rev, problems) = self.compare_layout2(manifest).await?;
+        if !problems.is_empty() {
+            return Err(refusal(
+                "layout 2 does not match the manifest of layout 1 (run abort, or restore \
+                 the backup)",
+                &problems,
+            ));
+        }
+        Ok(members_rev)
+    }
+
+    /// Reads layout 2 with the model's reader: the modification revision of
+    /// `admin/members`, and every difference from `manifest` with nothing
+    /// in flight.
+    async fn compare_layout2(&self, manifest: &Manifest) -> ControlPlaneResult<(u64, Vec<String>)> {
         let (snap, (logical, contested)) = self
             .retrying(|| async {
                 self.store
@@ -2161,14 +2196,7 @@ impl Upgrade {
             }
         }
         problems.extend(manifest.differences(&Manifest::of_logical(&logical)));
-        if !problems.is_empty() {
-            return Err(refusal(
-                "layout 2 does not match the manifest of layout 1 (run abort, or restore \
-                 the backup)",
-                &problems,
-            ));
-        }
-        Ok(snap.members_rev)
+        Ok((snap.members_rev, problems))
     }
 
     /// An upgrade found switched: checks again, then the roles.
