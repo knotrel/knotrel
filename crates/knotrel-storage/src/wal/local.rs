@@ -263,12 +263,14 @@ struct Scan {
     truncate_at: Option<(u64, u64)>,
 }
 
-/// Reads and verifies every segment in `dir`, in order. Changes nothing.
+/// Reads and verifies every segment in `dir`, in order, and passes each
+/// valid record to `visit`, whose error ends the reading. Changes nothing.
 fn scan(
     fs: &dyn Fs,
     dir: &Path,
     graph_id: &str,
     options: &LocalLogOptions,
+    visit: &mut dyn FnMut(LogRecord) -> Result<(), WalError>,
 ) -> Result<Scan, WalError> {
     let names = fs.list(dir).map_err(|e| WalError::io(IoOp::List, &e))?;
     let mut bases = Vec::new();
@@ -326,6 +328,7 @@ fn scan(
                     segment.end = record.after;
                     segment.records += 1;
                     segment.size = reader.position();
+                    visit(record)?;
                 }
                 Next::Torn { offset, kind } => {
                     if index != last_index {
@@ -374,12 +377,41 @@ pub fn verify_log(
     graph_id: &str,
     options: &LocalLogOptions,
 ) -> Result<RecoveryReport, WalError> {
+    read_log(
+        dir,
+        graph_id,
+        options,
+        CommitPosition::ZERO,
+        &mut |_| Ok(()),
+    )
+}
+
+/// [`verify_log`], passing each record that starts at `from` or later to
+/// `visit`, in order. New in 1.9.0, Experimental.
+///
+/// # Errors
+///
+/// As [`verify_log`], and any error `visit` returns, which stops the
+/// reading. A corrupt segment may be found after records of earlier
+/// segments were passed: verify the log first if that matters.
+pub fn read_log(
+    dir: impl AsRef<Path>,
+    graph_id: &str,
+    options: &LocalLogOptions,
+    from: CommitPosition,
+    visit: &mut dyn FnMut(LogRecord) -> Result<(), WalError>,
+) -> Result<RecoveryReport, WalError> {
     check_graph_id(graph_id)?;
     let dir = dir.as_ref();
     if !dir.is_dir() {
         return Err(WalError::NotFound);
     }
-    let mut scan = scan(&RealFs, dir, graph_id, options)?;
+    let mut scan = scan(&RealFs, dir, graph_id, options, &mut |record| {
+        if record.before < from {
+            return Ok(());
+        }
+        visit(record)
+    })?;
     if let Some((offset, file_len)) = scan.truncate_at {
         scan.report.truncated_bytes = file_len - offset;
     }
@@ -529,7 +561,7 @@ impl LocalLogStore {
             segments,
             mut report,
             truncate_at,
-        } = scan(fs.as_ref(), dir, graph_id, &options)?;
+        } = scan(fs.as_ref(), dir, graph_id, &options, &mut |_| Ok(()))?;
         let last_index = segments.len() - 1;
 
         let last_path = dir.join(segment_name(segments[last_index].base));

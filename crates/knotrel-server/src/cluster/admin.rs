@@ -66,6 +66,10 @@ pub(crate) fn routes(cluster: ClusterNode, resources: Arc<Graphs>) -> Router<Ser
         )
         .route(Route::ClusterCopies.as_str(), get(super::copies::list))
         .route(Route::ClusterCopy.as_str(), delete(super::copies::purge))
+        .route(
+            Route::ClusterCopyRelease.as_str(),
+            post(super::copies::release::release),
+        )
         .layer(Extension(cluster))
         .layer(Extension(resources))
 }

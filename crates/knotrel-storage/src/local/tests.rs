@@ -27,6 +27,29 @@ fn image(marker: u64) -> LogicalImage {
     LogicalImage::new(GraphIdentity::default(), config, progress, nodes, edges).unwrap()
 }
 
+#[test]
+fn a_read_only_store_reads_beside_its_owner_and_changes_nothing() {
+    let dir = TestDir::new();
+    let owner = LocalStore::open(&dir.0, LocalStoreOptions::default()).unwrap();
+    let id = owner.publish(&mut image(1).source()).unwrap().snapshot.id;
+    let leftover = dir.0.join(format!("{}{TEMP_SUFFIX}", snapshot_name(9)));
+    std::fs::write(&leftover, b"partial").unwrap();
+    let reader = LocalStore::read_only(&dir.0, LocalStoreOptions::default());
+    assert_eq!(reader.latest().unwrap().unwrap().id, id);
+    assert_eq!(restored(&reader, id), restored(&owner, id));
+    assert!(leftover.exists());
+    let refused = Some(StoreError::Locked);
+    assert_eq!(reader.publish(&mut image(2).source()).err(), refused);
+    assert_eq!(reader.prune(NonZeroUsize::MIN).err(), refused);
+    assert_eq!(reader.delete_all().err(), refused);
+    assert_eq!(owner.latest().unwrap().unwrap().id, id);
+    // A missing directory is not created.
+    let missing = dir.0.join("missing");
+    let reader = LocalStore::read_only(&missing, LocalStoreOptions::default());
+    assert!(reader.latest().is_err());
+    assert!(!missing.exists());
+}
+
 fn restored(store: &LocalStore, id: SnapshotId) -> LogicalImage {
     let mut collector = ImageCollector::new();
     store.restore(id, &mut collector).unwrap();

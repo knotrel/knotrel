@@ -402,7 +402,7 @@ fn optional_body<T: Default + for<'de> Deserialize<'de>>(body: &Bytes) -> Result
 }
 
 /// A refused or failed request: its response and metric outcome.
-type Refusal = (Response, Outcome);
+pub(crate) type Refusal = (Response, Outcome);
 
 /// The outcome of a request refused before anything was published.
 fn refused(response: Response) -> Refusal {
@@ -1101,11 +1101,11 @@ fn unsupported(message: String) -> Response {
 /// What a restore creates, from a backup's record: everything decided
 /// before anything is written.
 #[derive(Debug)]
-struct RestorePlan {
-    id: GraphId,
-    kind: GraphKind,
-    residency: Residency,
-    record: GraphRecord,
+pub(crate) struct RestorePlan {
+    pub(crate) id: GraphId,
+    pub(crate) kind: GraphKind,
+    pub(crate) residency: Residency,
+    pub(crate) record: GraphRecord,
 }
 
 impl RestorePlan {
@@ -1113,7 +1113,7 @@ impl RestorePlan {
     /// residency, a record created now with its engine and descriptive
     /// fields, and the backup's own identifier with `keep_graph_id` or a
     /// new one.
-    fn new(record: &BackupGraphRecord, keep_graph_id: bool) -> Result<Self, Refusal> {
+    pub(crate) fn new(record: &BackupGraphRecord, keep_graph_id: bool) -> Result<Self, Refusal> {
         let unrestorable = |reason: String| refused(unsupported(reason));
         let kind = backup_kind(record)
             .filter(|kind| kind.is_catalogued())
@@ -1358,7 +1358,7 @@ fn restore_blocking(
 
 /// Removes the files of a restore that was not published. Nothing is
 /// catalogued, so startup removes whatever this leaves.
-fn discard(graph: &CataloguedGraph) {
+pub(crate) fn discard(graph: &CataloguedGraph) {
     let _ = std::fs::remove_dir_all(&graph.dirs.dir);
 }
 
@@ -1441,7 +1441,7 @@ fn materialize(
 
 /// Builds the state of a materialized graph through the ordinary recovery
 /// path. Blocking.
-fn open_restored(
+pub(crate) fn open_restored(
     graph: &CataloguedGraph,
     settings: crate::snapshot::GraphSettings,
     config: &ServerConfig,

@@ -941,10 +941,12 @@ Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (exp
 - `cluster_node_not_found` (404): `POST` and `DELETE /v1/cluster/nodes/{node}/drain`: no such node is registered, or the identifier is malformed
 - `cluster_unavailable` (503): the routes under `/v1/cluster/`: the cluster catalog cannot be read or written now; nothing was changed ([cluster administration](#cluster-administration-cluster-mode-experimental))
 - `commit_unconfirmed` (503): routes of a created graph that write: the owner lost its lease after applying the change and before the answer; the outcome is unknown
+- `copy_corrupt` (422): new in 1.9: `POST /v1/cluster/copies/{graph_id}/release`: the copy does not verify; nothing was created
 - `graph_moving` (503): routes of a created graph: the graph is in the write cutover of a planned move (writes, imports, events, gaps, `replace`, `DELETE`); sent with `Retry-After`; nothing applied
 - `graph_not_owned` (421): `POST /v1/graphs` and the owner-only routes of a created graph, and on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2) (new in 1.8) also `PATCH` and `DELETE /v1/graphs/{graph_id}`: another node owns the graph; the body adds `owner`; nothing applied
 - `graph_owner_unavailable` (503): graph resource routes and routes of a created graph: no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node
 - `move_refused` (409): `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
+- `release_refused` (409): new in 1.9: `POST /v1/cluster/copies/{graph_id}/release`: the copy is `foreign`, or this server's settings cannot open it; the message says why, and nothing was created
 - `wrong_node` (421): new in 1.8, only on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2): `POST` and `DELETE /v1/cluster/nodes/{node}/drain` sent to another node than `{node}`, `POST /v1/cluster/graphs/{graph_id}/move` sent to another node than the graph's owner, and `DELETE /v1/cluster/graphs/{graph_id}/move` sent to another node than the move's destination: only that node may make the change, which the message names; nothing applied
 
 In a batch, per-operation errors appear in the `results` of a 200, without a
@@ -2388,6 +2390,7 @@ other route, they are open to whoever reaches the client listener.
 | `POST /v1/cluster/graphs/{graph_id}/adopt` | Sent to a node started on a lost owner's data: makes it the graph's owner; 200 |
 | `GET /v1/cluster/copies` | The copies of graphs the receiving node keeps without serving them |
 | `DELETE /v1/cluster/copies/{graph_id}` | Removes one of those copies from the receiving node: 204 |
+| `POST /v1/cluster/copies/{graph_id}/release` | New in 1.9: a new graph with the content of a quarantined copy on the receiving node: 201 |
 
 A node is listed while its lease is alive. A node that stopped, crashed or
 lost contact with the cluster catalog drops out of the list until it joins
@@ -2604,6 +2607,36 @@ know it is not needed. The answer is 204, or 202 while work admitted on the
 copy finishes. A graph the node serves, or one it keeps no such copy of,
 answers 404 `graph_not_found`; delete a served graph with
 `DELETE /v1/graphs/{graph_id}`.
+
+`POST /v1/cluster/copies/{graph_id}/release` (new in 1.9), sent to that node,
+makes a new graph from a `quarantined` copy, for example to look at writes
+that only this copy has:
+
+```json
+{"object":"graph","id":"g_5c1e7f20-3b9d-4a68-8e57-9f0a1b2c3d4e","mode":"durable",
+ "release":{"copy_of":"g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90","recorded_by":"n1",
+  "epoch":"3","generation":null,"position":"41870","truncated_bytes":0,"duration_ms":912}}
+```
+
+(The other fields of the graph resource are left out here.)
+
+- The graph has a new identifier; the old one never comes back. It has the
+  copy's tenant, name, description, environment and metadata, belongs to the
+  receiving node, and counts against the tenant's quotas.
+- The copy stays as it is, quarantined. Delete it once you have checked the
+  new graph. Until then the content takes disk space twice.
+- `release` says what came back: the node and the epoch that recorded the
+  copy, and its last commit `position` (for a `source_managed` graph, the
+  `generation` and state version of its newest snapshot). A `truncated_bytes`
+  above 0 means that the end of the copy's log was not valid and was left out:
+  usually a write a crash interrupted, but possibly damage, so compare the
+  position with what you expect.
+- A `source_managed` graph is not ready until its feeder synchronizes it.
+- A copy that does not verify answers 422 `copy_corrupt`; a `foreign` copy
+  answers 409 `release_refused`, because it can be adopted. When the disk has
+  no room for a second copy the answer is 503 `unavailable`, and says so. In
+  each case nothing is created.
+- With an `Idempotency-Key`, a retry answers 201 with the first graph.
 
 ### Backups in a cluster
 

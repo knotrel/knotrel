@@ -48,10 +48,11 @@ pub(crate) enum Route {
     ClusterGraphAdopt,
     ClusterCopies,
     ClusterCopy,
+    ClusterCopyRelease,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 33] = [
+    pub(crate) const ALL: [Self; 34] = [
         Self::Health,
         Self::Ready,
         Self::ClusterReady,
@@ -85,6 +86,7 @@ impl Route {
         Self::ClusterGraphAdopt,
         Self::ClusterCopies,
         Self::ClusterCopy,
+        Self::ClusterCopyRelease,
     ];
 
     pub(crate) const fn as_str(self) -> &'static str {
@@ -122,6 +124,7 @@ impl Route {
             Self::ClusterGraphAdopt => "/v1/cluster/graphs/{graph_id}/adopt",
             Self::ClusterCopies => "/v1/cluster/copies",
             Self::ClusterCopy => "/v1/cluster/copies/{graph_id}",
+            Self::ClusterCopyRelease => "/v1/cluster/copies/{graph_id}/release",
         }
     }
 }
@@ -250,6 +253,9 @@ pub(crate) enum ErrorCode {
     /// before the answer (cluster mode, experimental, new in 1.5).
     CommitUnconfirmed,
     ConflictingDuplicate,
+    /// A quarantined copy does not verify, so it is not released (cluster
+    /// mode, experimental, new in 1.9).
+    CopyCorrupt,
     Desynchronized,
     DirectMutationDisabled,
     DurabilityFailed,
@@ -306,6 +312,9 @@ pub(crate) enum ErrorCode {
     PersistenceUnavailable,
     PreconditionFailed,
     RateLimited,
+    /// The release of a copy is refused (cluster mode, experimental, new in
+    /// 1.9).
+    ReleaseRefused,
     RequestTimeout,
     SelfLoop,
     SequenceExhausted,
@@ -336,7 +345,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 89] = [
+    pub(crate) const ALL: [Self; 91] = [
         Self::AdoptionNotAssigned,
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
@@ -356,6 +365,7 @@ impl ErrorCode {
         Self::ClusterUnavailable,
         Self::CommitUnconfirmed,
         Self::ConflictingDuplicate,
+        Self::CopyCorrupt,
         Self::Desynchronized,
         Self::DirectMutationDisabled,
         Self::DurabilityFailed,
@@ -403,6 +413,7 @@ impl ErrorCode {
         Self::PersistenceUnavailable,
         Self::PreconditionFailed,
         Self::RateLimited,
+        Self::ReleaseRefused,
         Self::RequestTimeout,
         Self::SelfLoop,
         Self::SequenceExhausted,
@@ -449,6 +460,7 @@ impl ErrorCode {
             Self::ClusterUnavailable => "cluster_unavailable",
             Self::CommitUnconfirmed => "commit_unconfirmed",
             Self::ConflictingDuplicate => "conflicting_duplicate",
+            Self::CopyCorrupt => "copy_corrupt",
             Self::Desynchronized => "desynchronized",
             Self::DirectMutationDisabled => "direct_mutation_disabled",
             Self::DurabilityFailed => "durability_failed",
@@ -496,6 +508,7 @@ impl ErrorCode {
             Self::PersistenceUnavailable => "persistence_unavailable",
             Self::PreconditionFailed => "precondition_failed",
             Self::RateLimited => "rate_limited",
+            Self::ReleaseRefused => "release_refused",
             Self::RequestTimeout => "request_timeout",
             Self::SelfLoop => "self_loop",
             Self::SequenceExhausted => "sequence_exhausted",
@@ -3369,6 +3382,7 @@ mod tests {
                 "/v1/cluster/graphs/{graph_id}/adopt",
                 "/v1/cluster/copies",
                 "/v1/cluster/copies/{graph_id}",
+                "/v1/cluster/copies/{graph_id}/release",
             ]
         );
         assert_eq!(INSTANCE_ID_HEADER.as_str(), "x-knotrel-instance-id");
@@ -3444,6 +3458,7 @@ mod tests {
                 "cluster_unavailable",
                 "commit_unconfirmed",
                 "conflicting_duplicate",
+                "copy_corrupt",
                 "desynchronized",
                 "direct_mutation_disabled",
                 "durability_failed",
@@ -3491,6 +3506,7 @@ mod tests {
                 "persistence_unavailable",
                 "precondition_failed",
                 "rate_limited",
+                "release_refused",
                 "request_timeout",
                 "self_loop",
                 "sequence_exhausted",

@@ -51,6 +51,7 @@ pub(crate) enum Kind {
     Drain,
     DrainEnd,
     Adoption,
+    CopyRelease,
     EtcdAuthEnabled,
     EtcdAuthDisabled,
     EtcdAuthRollbackRecord,
@@ -61,7 +62,7 @@ pub(crate) enum Kind {
 
 impl Kind {
     /// Every event name.
-    pub(crate) const ALL: [Self; 23] = [
+    pub(crate) const ALL: [Self; 24] = [
         Self::Register,
         Self::LeaseLost,
         Self::LeaseRevoked,
@@ -79,6 +80,7 @@ impl Kind {
         Self::Drain,
         Self::DrainEnd,
         Self::Adoption,
+        Self::CopyRelease,
         Self::EtcdAuthEnabled,
         Self::EtcdAuthDisabled,
         Self::EtcdAuthRollbackRecord,
@@ -107,6 +109,7 @@ impl Kind {
             Self::Drain => "drain",
             Self::DrainEnd => "drain_end",
             Self::Adoption => "adoption",
+            Self::CopyRelease => "copy_release",
             Self::EtcdAuthEnabled => "etcd_auth_enabled",
             Self::EtcdAuthDisabled => "etcd_auth_disabled",
             Self::EtcdAuthRollbackRecord => "etcd_auth_rollback_record",
