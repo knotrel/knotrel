@@ -114,16 +114,23 @@ impl Drop for Server {
 
 fn start(binary: &str, engine: &str, data: &Path) -> Result<(Server, SocketAddr), Error> {
     let address = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
-    let mut child = Server(
-        Command::new(binary)
-            .env("KNOTREL_ADDR", address.to_string())
-            .env("KNOTREL_ENGINE", engine)
-            .env("KNOTREL_MODE", "durable")
-            .env("KNOTREL_DATA_DIR", data)
-            .env("RUST_LOG", "warn")
-            .stdout(Stdio::null())
-            .spawn()?,
-    );
+    let mut command = Command::new(binary);
+    // The server refuses unknown `KNOTREL_*` variables, such as those that
+    // point the etcd tests at their etcd.
+    command
+        .env_clear()
+        .env("KNOTREL_ADDR", address.to_string())
+        .env("KNOTREL_ENGINE", engine)
+        .env("KNOTREL_MODE", "durable")
+        .env("KNOTREL_DATA_DIR", data)
+        .env("RUST_LOG", "warn")
+        .stdout(Stdio::null());
+    for name in ["LLVM_PROFILE_FILE", "SYSTEMROOT", "TEMP", "TMP"] {
+        if let Ok(value) = std::env::var(name) {
+            command.env(name, value);
+        }
+    }
+    let mut child = Server(command.spawn()?);
     let started = Instant::now();
     loop {
         if let Some(status) = child.0.try_wait()? {
