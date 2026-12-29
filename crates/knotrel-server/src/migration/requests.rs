@@ -38,6 +38,7 @@ use knotrel_cluster::{
 
 use super::destination::{MoveError, Settled, migrate, recover_held, unfinished};
 use crate::cluster::ClusterNode;
+use crate::cluster::telemetry::MoveOutcome;
 use crate::graphs::Graphs;
 use crate::service::Service;
 
@@ -163,7 +164,9 @@ async fn local_id(
             .plane()
             .fail_move(graph.clone(), request.revision, NOT_LOCAL.to_owned())
             .await;
-        logged(failed, "a failed move request was not marked");
+        if logged(failed, "a failed move request was not marked").is_some() {
+            cluster.telemetry().move_ended(MoveOutcome::Refused);
+        }
     }
     id
 }
@@ -203,7 +206,16 @@ pub(super) async fn failed(
         .plane()
         .fail_move(graph, request.revision, reason(&error))
         .await;
-    logged(failed, "a failed move request was not marked");
+    if logged(failed, "a failed move request was not marked").is_some() {
+        cluster.telemetry().move_ended(match error {
+            MoveError::Refused(_) => MoveOutcome::Refused,
+            MoveError::Ended => MoveOutcome::Aborted,
+            MoveError::Copy(_) => MoveOutcome::CopyFailed,
+            MoveError::ControlPlane(_) | MoveError::Unsettled | MoveError::Install(_) => {
+                MoveOutcome::Error
+            }
+        });
+    }
 }
 
 /// Resolves, in a task of its own, the move of graph `id` to this
@@ -226,7 +238,9 @@ async fn finish(cluster: &ClusterNode, request: &Versioned<MoveRequest>) {
         .plane()
         .remove_move(request.value.graph.clone(), request.revision)
         .await;
-    logged(removed, "a completed move request was not removed");
+    if logged(removed, "a completed move request was not removed").is_some() {
+        cluster.telemetry().move_ended(MoveOutcome::Completed);
+    }
 }
 
 /// The reason a failed request keeps: the error's text, cut to

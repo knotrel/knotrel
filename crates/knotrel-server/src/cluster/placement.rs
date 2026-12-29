@@ -16,6 +16,7 @@ use knotrel_cluster::{
 use serde::{Deserialize, Serialize};
 
 use super::ClusterNode;
+use super::copies::CopyState;
 
 /// Pages of a tenant's catalog read to count its graphs per node under
 /// anti-affinity, and the entries per page: at most 4000 entries per
@@ -169,8 +170,15 @@ struct Advertised {
 /// Where a new persisted graph goes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Choice {
-    /// On the node that received the creation.
+    /// On the node that received the creation, which has room for it.
     Here,
+    /// No node has room for the graph: the node that received the creation
+    /// answers it by its own limits.
+    NoRoom {
+        /// Whether a node would have room if the graph's tenant were not at
+        /// its quota there.
+        tenant_quota: bool,
+    },
     /// On another node, whose room at `registration` the creation reserves
     /// in.
     On {
@@ -188,7 +196,8 @@ pub(crate) enum Choice {
 /// when it has room, else the node with the most room (graphs first, then
 /// bytes, then the smaller identifier). Spreading the tenant's graphs, the
 /// node with the fewest of them first, then the same order. Without any
-/// room, this node, whose own limits then answer the creation as in 1.4.
+/// room, [`Choice::NoRoom`]: this node's own limits then answer the creation
+/// as in 1.4.
 ///
 /// Time `O(n log t)` for `n` registrations and `t` counted nodes.
 pub(crate) fn choose(
@@ -217,19 +226,39 @@ pub(crate) fn choose(
                 })
                 .then_with(|| a.value.node.cmp(&b.value.node))
         });
+    let fits_here = here.room_for(tenant.on(this)).fits(1, bytes);
     match best {
-        Some((node, room))
-            if !here.room_for(tenant.on(this)).fits(1, bytes)
-                || held(&node.value.node) < held(this) =>
-        {
-            Choice::On {
-                node: node.value.node.clone(),
-                registration: node.revision,
-                room,
-            }
+        Some((node, room)) if !fits_here || held(&node.value.node) < held(this) => Choice::On {
+            node: node.value.node.clone(),
+            registration: node.revision,
+            room,
+        },
+        None if !fits_here => {
+            let others = nodes
+                .iter()
+                .filter(|node| node.value.node != *this && !full.contains(&node.value.node))
+                .filter_map(|node| Capacity::decode(&node.value.advertised));
+            let tenant_quota = std::iter::once(here)
+                .chain(others)
+                .any(|capacity| capacity.room().fits(1, bytes));
+            Choice::NoRoom { tenant_quota }
         }
         _ => Choice::Here,
     }
+}
+
+/// How the persisted graphs' slots of a node (`KNOTREL_MAX_GRAPHS`) are
+/// used: what its capacity advertises, told apart by kind of copy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Slots {
+    /// Persisted graphs of the node.
+    pub(crate) graphs: u64,
+    /// Quarantined copies it keeps.
+    pub(crate) quarantined: u64,
+    /// Copies it keeps that another node recorded.
+    pub(crate) foreign: u64,
+    /// Slots left for new graphs.
+    pub(crate) free: u64,
 }
 
 /// The node a creation names as owner, and the room it reserves in there.
@@ -276,16 +305,29 @@ impl ClusterNode {
             .runtime
             .memory_usage()
             .map(|usage| (usage.budgets.global(), usage.accounted_bytes));
-        let snapshot = catalog.snapshot();
-        let kept = snapshot
-            .graphs()
-            .filter(|graph| self.copy_state(graph).is_some());
-        let kept = kept.count() as u64;
-        let graphs = (snapshot.len() as u64).saturating_sub(kept);
+        let slots = self.slots();
         let tenant_max_graphs = self.inner.runtime.config().tenant_quotas().max_graphs();
-        Capacity::new(graphs, catalog.max_graphs(), memory)
-            .keeping(kept)
+        Capacity::new(slots.graphs, catalog.max_graphs(), memory)
+            .keeping(slots.quarantined + slots.foreign)
             .with_tenant_quota(tenant_max_graphs as u64)
+    }
+
+    /// How this node's graph slots are used now. Reads the local catalog:
+    /// `O(graphs on this node)`.
+    pub(crate) fn slots(&self) -> Slots {
+        let catalog = self.inner.persistence.catalog();
+        let snapshot = catalog.snapshot();
+        let mut slots = Slots::default();
+        for graph in snapshot.graphs() {
+            match self.copy_state(graph) {
+                Some(CopyState::Quarantined) => slots.quarantined += 1,
+                Some(CopyState::Foreign) => slots.foreign += 1,
+                None => slots.graphs += 1,
+            }
+        }
+        let used = slots.graphs + slots.quarantined + slots.foreign;
+        slots.free = catalog.max_graphs().saturating_sub(used);
+        slots
     }
 
     /// This node's registration under `lease`, advertising `advertised`.
@@ -686,7 +728,10 @@ mod tests {
             counts: BTreeMap::from([(id("n1"), 16), (id("n2"), 20), (id("n3"), 1)]),
             spread: false,
         };
-        assert_eq!(choose(&this, here, &nodes, &[], 0, &everyone), Choice::Here);
+        assert_eq!(
+            choose(&this, here, &nodes, &[], 0, &everyone),
+            Choice::NoRoom { tenant_quota: true }
+        );
     }
 
     #[test]
@@ -795,7 +840,9 @@ mod tests {
         let everyone = [id("n2"), id("n3"), id("n4"), id("n7")];
         assert_eq!(
             choose(&this, full, &nodes, &everyone, 1, &TenantGraphs::default()),
-            Choice::Here
+            Choice::NoRoom {
+                tenant_quota: false
+            }
         );
         // Spread: the node with the fewest of the tenant's graphs, this node
         // on a tie; a node without room is passed over even with fewer.

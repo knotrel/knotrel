@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::cluster::placement::{Capacity, Choice, Confirmation};
+use crate::cluster::telemetry::{Placed, Placing};
 
 const G1: &str = "g_00000000-0000-4000-8000-000000000001";
 const G2: &str = "g_00000000-0000-4000-8000-000000000002";
@@ -247,6 +248,36 @@ async fn placement_falls_back_to_this_node_and_reports_control_plane_failures() 
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_eq!(body["code"], "graph_quota_exceeded");
     assert_eq!(reservations(&plane, "n2").await, 0);
+
+    // The first graph went here; then one unreadable control plane, one
+    // creation sent to n2 whose entry failed, and two without room anywhere
+    // once n2 refused.
+    let telemetry = n1.cluster().telemetry();
+    let placed = |outcome| telemetry.placements(Placing::Create, outcome);
+    assert_eq!(placed(Placed::Local), 1);
+    assert_eq!(placed(Placed::Error), 1);
+    assert_eq!(placed(Placed::Remote), 1);
+    assert_eq!(placed(Placed::NoRoom), 2);
+    assert_eq!(placed(Placed::Fallback), 0);
+    assert_eq!(telemetry.reservation_refusals("changed"), 1);
+    assert_eq!(telemetry.reservation_refusals("draining"), 1);
+    assert_eq!(telemetry.reservation_refusals("capacity"), 0);
+}
+
+#[tokio::test]
+async fn a_creation_every_node_refuses_falls_back_to_this_node() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let n1 = full_node(&plane, "n1", "refused").await;
+    for name in ["n2", "n3", "n4", "n5"] {
+        node(&plane, name, "refused").await;
+    }
+    n1.script.fail("create_graph", mismatch(), 3);
+    let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let telemetry = n1.cluster().telemetry();
+    assert_eq!(telemetry.placements(Placing::Create, Placed::Fallback), 1);
+    assert_eq!(telemetry.reservation_refusals("changed"), 3);
 }
 
 #[tokio::test]
@@ -546,6 +577,7 @@ async fn draining_nodes_take_no_new_graph() {
     let on = |choice: Choice| match choice {
         Choice::On { node, .. } => node.as_str().to_owned(),
         Choice::Here => "here".to_owned(),
+        Choice::NoRoom { .. } => "nowhere".to_owned(),
     };
     assert_eq!(on(place().await.unwrap()), "here");
     // This node is drained: the other node with the most room.
@@ -555,7 +587,7 @@ async fn draining_nodes_take_no_new_graph() {
     assert_eq!(on(place().await.unwrap()), "n3");
     // Every node is drained: this node, whose reservation then fails.
     drain("n3").await;
-    assert_eq!(on(place().await.unwrap()), "here");
+    assert_eq!(on(place().await.unwrap()), "nowhere");
     let (status, _, body) = send(&n1, "POST", "/v1/graphs", &[], Some(durable())).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["code"], "graph_owner_unavailable");

@@ -112,6 +112,7 @@ pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
 pub(crate) mod rebuild;
+pub(crate) mod reservations;
 pub(crate) mod telemetry;
 
 /// The lease time-to-live and renewal pacing of a node.

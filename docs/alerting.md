@@ -186,6 +186,12 @@ may claim them about 10 seconds after its last renewal
 | `KnotrelClusterNodeExcluded` | warning | the operator excluded the node from the cluster |
 | `KnotrelClusterInternalTlsRefusals` | warning | the node refused a peer on the internal listener or as a client, in the last 10 min, per `reason` |
 | `KnotrelClusterInternalTlsReloadFailed` | warning | changed internal TLS files did not load, in the last hour |
+| `KnotrelClusterNodeNearlyFull` | warning | under 10% of the node's graph slots (`KNOTREL_MAX_GRAPHS`) are free for 15 min |
+| `KnotrelClusterNoRoom` | warning | a new graph found no node with room, in the last 10 min |
+| `KnotrelClusterDrainStuck` | warning | a drained node keeps finding no node for some of its graphs, for 10 min |
+| `KnotrelClusterMoveFailed` | warning | a requested move to the node failed, in the last 15 min |
+| `KnotrelClusterReservationStale` | warning | room on the node has been reserved for over 1 hour, for 10 min |
+| `KnotrelClusterQuarantinedCopies` | warning | the node has kept a quarantined copy for 1 hour |
 
 The three `EtcdAuth` and `EtcdStaleTokens` rules apply only to nodes with
 etcd authentication
@@ -193,7 +199,7 @@ etcd authentication
 series stay at zero otherwise. The two `InternalTls` rules apply only with
 `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`
 ([cluster deployment](cluster-deployment.md)), and `NodeExcluded` only on
-control-plane layout 2.
+control-plane layout 2. The last six, on room and moves, need Knotrel 1.9.
 
 ### KnotrelClusterLeaseInvalid
 
@@ -364,6 +370,70 @@ certificate and the key do not match, or a file was read half written. The
 node keeps its previous certificate and logs a warning. Fix the files before
 that certificate expires; the node reads them again within 30 seconds. The
 alert clears one hour after the last failure.
+
+### KnotrelClusterNodeNearlyFull
+
+`KNOTREL_MAX_GRAPHS` bounds the persisted graphs of a node, and quarantined
+and foreign copies hold a slot too: `knotrel_cluster_graph_slots` by `state`
+says which take the room. Remove copies you no longer need, move graphs to
+another node, raise the limit if the node's disk and memory allow it, or add a
+node. New graphs go to the other nodes meanwhile, except on control-plane
+layout 2, where the node that receives a creation keeps the graph.
+
+### KnotrelClusterNoRoom
+
+No node had a free slot, or enough memory under its budget, for a new graph, so
+the node that received the creation answered it by its own limits, usually with
+a refusal. Compare
+`knotrel_cluster_graph_slots` and `knotrel_memory_accounted_bytes` with its
+budget on every node, then add room as above. Nodes being drained take no
+graph. The outcome `tenant_quota` does not fire this alert: nodes have room, but
+the tenant reached `KNOTREL_TENANT_MAX_GRAPHS` on each. On control-plane
+layout 2 the alert speaks of the node alone.
+
+### KnotrelClusterDrainStuck
+
+The drained node still owns graphs, and no other node takes them. By `outcome`
+of `knotrel_cluster_placements_total{operation="drain"}`: `no_room`, add a node
+or room; `tenant_quota`, raise `KNOTREL_TENANT_MAX_GRAPHS` on the others;
+`fallback`, the other nodes kept refusing: see
+`knotrel_cluster_reservation_refusals_total` by `reason`; `error`, check the etcd
+alerts. Do not stop the node until its graphs have moved: they are unavailable
+while it is down. Graphs that cannot move at all (`standalone`), and graphs whose
+requested move failed, do not fire this alert: check `GET /v1/cluster/graphs`
+before you stop the node.
+
+### KnotrelClusterMoveFailed
+
+The graph stayed with its owner and keeps being served. The failed request keeps
+the reason (`GET /v1/cluster/graphs/{graph_id}`), and the destination logs
+`a requested move failed` with the graph. `copy_failed` usually means that the
+destination cannot reach the owner's internal listener; `refused`, that the
+destination has no room for the tenant or keeps an earlier copy of the graph;
+`aborted`, that the owner's writes did not stop in time. Remove the cause, then
+request the move again; a drain does so on its own once the failed request is
+withdrawn.
+
+### KnotrelClusterReservationStale
+
+A creation placed on this node, or a move to it, has not ended for over an hour,
+and its room stays reserved. During a drain of many or large graphs this is
+expected: moves are carried out one at a time. Otherwise look in the node's log
+for the graphs it is taking, and read each with
+`GET /v1/cluster/graphs/{graph_id}`: withdraw a pending `move_request` nobody
+needs, and delete a graph that stays `loading`
+(`GET /v1/cluster/graphs` shows the state of every graph). The age uses the
+clocks of two nodes: check their time synchronization if it makes no sense.
+
+### KnotrelClusterQuarantinedCopies
+
+The node keeps a copy of a graph that another node owns now, or that the catalog
+no longer lists. It is not served and nothing deletes it. After a move the source
+removes its copy on its own, so one that stays for an hour needs a decision:
+list them with `GET /v1/cluster/copies`, check that the graph is served elsewhere,
+then remove the copy, or release it as a new graph
+([when a node is lost](cluster-deployment.md#when-a-node-is-lost)). Until then it
+holds one of the node's graph slots.
 
 ## Not alerted
 
