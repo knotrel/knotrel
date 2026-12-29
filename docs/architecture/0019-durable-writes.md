@@ -4,6 +4,11 @@ Status: Accepted on 2026-12-02 (knotrel/knotrel#255). Scope decisions Q1–Q6
 approved by the maintainer on 2026-12-02. Q3 was decided as visibility after
 durability. Issue: [#158](https://github.com/knotrel/knotrel/issues/158).
 
+Amended on 2026-12-29: [ADR 0049](0049-reads-during-a-durable-commit.md),
+planned for 1.9.0, supersedes the second paragraph of decision 3. The log is
+written and synced before the engine changes, without the graph write lock.
+A change is still visible only after it is durable.
+
 Related: [ADR 0022](0022-persistent-catalog-and-idempotent-creation.md)
 (persistent catalog and idempotent creation), the
 [v1.4 durable storage integration specification](../design/v1.4-durable-storage-integration.md)
