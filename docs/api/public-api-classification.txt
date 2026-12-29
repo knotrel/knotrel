@@ -3830,9 +3830,7 @@ stable       knotrel_server::ShutdownOutcome::DeadlineExceeded::abandoned
 stable       knotrel_server::ShutdownOutcome::Drained
 internal     knotrel_server::WorkerPauseHandle
 internal     impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_server::WorkerPauseHandle
-experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
 internal     impl !core::panic::unwind_safe::UnwindSafe for knotrel_server::WorkerPauseHandle
-experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
 internal     impl core::marker::Freeze for knotrel_server::WorkerPauseHandle
 internal     impl core::marker::Send for knotrel_server::WorkerPauseHandle
 internal     impl core::marker::Sync for knotrel_server::WorkerPauseHandle

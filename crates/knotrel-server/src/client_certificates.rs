@@ -301,6 +301,12 @@ pub(crate) struct PeerCertificate {
     verified: Mutex<Option<(Arc<ClientCas>, u64)>>,
 }
 
+// `RequestHead` borrows this and is unwind safe in the public API. The chain
+// and its names never change, and the lock guards a value that is only ever
+// replaced whole, so a panic leaves nothing half changed.
+impl std::panic::UnwindSafe for PeerCertificate {}
+impl std::panic::RefUnwindSafe for PeerCertificate {}
+
 impl PeerCertificate {
     /// Reads the certificate `chain`, the client's own first.
     pub(crate) fn new(chain: &[CertificateDer<'_>]) -> Self {

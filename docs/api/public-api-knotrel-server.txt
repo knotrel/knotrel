@@ -592,8 +592,8 @@ impl<'a> core::marker::Send for knotrel_server::auth::RequestHead<'a>
 impl<'a> core::marker::Sync for knotrel_server::auth::RequestHead<'a>
 impl<'a> core::marker::Unpin for knotrel_server::auth::RequestHead<'a>
 impl<'a> core::marker::UnsafeUnpin for knotrel_server::auth::RequestHead<'a>
-impl<'a> !core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
-impl<'a> !core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::RequestHead<'a>
+impl<'a> core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::RequestHead<'a>
 pub fn knotrel_server::auth::RequestHead::header_names(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str> + '_
 pub fn knotrel_server::auth::RequestHead::header_values<'b>(&'b self, name: &'b str) -> impl core::iter::traits::iterator::Iterator<Item = &'b [u8]> + 'b
 pub fn knotrel_server::auth::RequestHead::method(&self) -> &str
