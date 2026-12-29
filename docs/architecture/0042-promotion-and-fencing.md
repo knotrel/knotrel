@@ -28,7 +28,7 @@ Issue:
 1.9.0) and [#412](https://github.com/knotrel/knotrel/issues/412) (automatic
 failover, 1.10.0). Nothing in this ADR is implemented.
 
-An amendment is proposed on 2026-12-29 in
+Amended on 2026-12-29 by
 [ADR 0056](0056-replicated-commits-and-the-turn.md): what a new leader may serve before its log is committed again
 (decisions 1 and 3).
 

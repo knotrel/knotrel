@@ -9,7 +9,7 @@ initial value to check in qualification. Issue:
 [#162](https://github.com/knotrel/knotrel/issues/162). Nothing in this ADR
 is implemented.
 
-An amendment is proposed on 2026-12-29 in
+Amended on 2026-12-29 by
 [ADR 0056](0056-replicated-commits-and-the-turn.md): a member that needs a new copy leaves the in-sync set
 first (decisions 3, 4 and 7).
 

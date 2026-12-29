@@ -1,7 +1,9 @@
 # ADR 0056: replicated commits under the writer's turn
 
-Status: Proposed on 2026-12-29 for
-[#162](https://github.com/knotrel/knotrel/issues/162), milestone 1.9.0.
+Status: Accepted on 2026-12-29 for
+[#162](https://github.com/knotrel/knotrel/issues/162), milestone 1.9.0
+([#508](https://github.com/knotrel/knotrel/pull/508)). The maintainer approved
+it with option (a) for Q1 and Q2. Not implemented yet.
 
 It amends four accepted decisions on replication, none of them implemented:
 
@@ -212,11 +214,13 @@ until step 5, so the earlier ones change nothing for users.
   The replicas would have to change copy together with the leader, a second
   commit protocol. It can come later if it is needed.
 
-## Questions for the maintainer
+## Decided questions
+
+Decided by the maintainer on 2026-12-29, both option (a).
 
 - **Q1. Batches that cannot be planned, on a replicated graph.**
   - (a) Accept them and hold the lock until the commit (decision 3).
-    *Recommended:* every write keeps working, and only these batches slow down
+    *Chosen:* every write keeps working, and only these batches slow down
     reads.
   - (b) Refuse them. One commit path to test, but graphs with lifecycle could
     not be replicated in practice.
@@ -224,6 +228,6 @@ until step 5, so the earlier ones change nothing for users.
     work before replication starts. It can follow (a) without changing the
     contract.
 - **Q2. Bulk import and replace on a replicated graph.**
-  - (a) Refuse them while replication is on (decision 7). *Recommended.*
+  - (a) Refuse them while replication is on (decision 7). *Chosen.*
   - (b) Disable and enable replication automatically around them. More
     convenient, but the graph silently has one copy meanwhile.

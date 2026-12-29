@@ -10,7 +10,7 @@ design for [#162](https://github.com/knotrel/knotrel/issues/162) and
 [#412](https://github.com/knotrel/knotrel/issues/412). Nothing in this ADR
 is implemented.
 
-An amendment is proposed on 2026-12-29 in
+Amended on 2026-12-29 by
 [ADR 0056](0056-replicated-commits-and-the-turn.md): the leader does not hold the write lock until the commit
 (decision 2), and reads continue while a commit is blocked (decision 4).
 
