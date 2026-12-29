@@ -22,6 +22,9 @@ pub(crate) struct ScriptedPlane {
     probes: Mutex<std::collections::VecDeque<Option<kc::AuthProbe>>>,
     /// Steps run once, before the next call of their method.
     steps: Mutex<Vec<(&'static str, Step)>>,
+    /// The move request `move_request` answers instead of the in-memory
+    /// client's, once set ([`Self::answer_move_request`]).
+    move_request: Mutex<Option<kc::Versioned<kc::MoveRequest>>>,
 }
 
 impl std::fmt::Debug for ScriptedPlane {
@@ -42,6 +45,7 @@ impl ScriptedPlane {
             script: Mutex::new(Vec::new()),
             probes: Mutex::new(std::collections::VecDeque::new()),
             steps: Mutex::new(Vec::new()),
+            move_request: Mutex::new(None),
         }
     }
 
@@ -49,6 +53,11 @@ impl ScriptedPlane {
     /// with `None`.
     pub(crate) fn probe(&self, outcome: Option<kc::AuthProbe>) {
         self.probes.lock().push_back(outcome);
+    }
+
+    /// Answers every later `move_request` call with `request`.
+    pub(crate) fn answer_move_request(&self, request: kc::Versioned<kc::MoveRequest>) {
+        *self.move_request.lock() = Some(request);
     }
 
     /// Runs `step` once, before the next call of `method` passes on.
@@ -94,6 +103,36 @@ macro_rules! scripted {
                 }
             }
 
+            fn move_request(
+                &self,
+                graph: kc::GraphId,
+            ) -> kc::BoxFuture<'_, kc::ControlPlaneResult<Option<kc::Versioned<kc::MoveRequest>>>> {
+                self.step("move_request");
+                if let Some(error) = self.scripted("move_request") {
+                    return Box::pin(std::future::ready(Err(error)));
+                }
+                match self.move_request.lock().clone() {
+                    Some(request) => Box::pin(std::future::ready(Ok(Some(request)))),
+                    None => self.inner.move_request(graph),
+                }
+            }
+
+            /// A placeholder signature (key `00`, 64 zero bytes): the
+            /// in-memory client signs no step, and tests of the sending
+            /// destination need one.
+            fn sign_transfer_step(
+                &self,
+                _statement: kc::TransferStepStatement,
+            ) -> kc::BoxFuture<'_, kc::ControlPlaneResult<kc::TransferStepSignature>> {
+                match self.scripted("sign_transfer_step") {
+                    Some(error) => Box::pin(std::future::ready(Err(error))),
+                    None => Box::pin(std::future::ready(Ok(kc::TransferStepSignature {
+                        kid: "00".to_owned(),
+                        signature: vec![0; 64],
+                    }))),
+                }
+            }
+
             $(fn $name(&self, $($arg: $ty),*) -> kc::BoxFuture<'_, kc::ControlPlaneResult<$out>> {
                 self.step(stringify!($name));
                 match self.scripted(stringify!($name)) {
@@ -130,7 +169,6 @@ scripted! {
     drains() -> Vec<kc::Versioned<kc::Drain>>;
     clear_drain(node: ClusterNodeId) -> ();
     request_move(request: kc::NewMoveRequest) -> kc::Versioned<kc::MoveRequest>;
-    move_request(graph: kc::GraphId) -> Option<kc::Versioned<kc::MoveRequest>>;
     move_requests(destination: ClusterNodeId) -> Vec<kc::Versioned<kc::MoveRequest>>;
     fail_move(graph: kc::GraphId, expected: kc::Revision, reason: String)
         -> kc::Versioned<kc::MoveRequest>;

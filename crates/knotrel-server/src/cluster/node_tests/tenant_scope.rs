@@ -120,6 +120,7 @@ fn routes() -> Vec<Route> {
         route("POST", "/snapshots", None, Served::ByOwner),
         route("POST", "/backups", Some(json!({})), Served::ByOwner),
         route("POST", "/replace", Some(json!({})), Served::ByOwner),
+        route("POST", "/import", Some(json!({})), Served::ByOwner),
         route("DELETE", "", None, Served::Anywhere),
     ]
 }

@@ -1,6 +1,7 @@
 //! Startup-only configuration loading and validation.
 
 use crate::auth::{AuditLevel, Authentication, GatewayIdentity, PeerRange, RateLimit};
+use crate::listener_tls::ListenerTls;
 use knotrel_cluster::{ClusterNodeId, MAX_URL_BYTES};
 use knotrel_core::{EngineConfig, GraphLimits};
 use knotrel_runtime::TenantQuotas;
@@ -45,6 +46,7 @@ enum Setting {
     HeaderReadTimeoutMs,
     RequestTimeoutMs,
     ShutdownTimeoutMs,
+    ImportStallTimeoutMs,
     Mode,
     MaxImportBodyBytes,
     DedupWindowSize,
@@ -95,10 +97,13 @@ enum Setting {
     ClusterInternalCaFile,
     ClusterInternalCertFile,
     ClusterInternalKeyFile,
+    Tls,
+    TlsCertFile,
+    TlsKeyFile,
 }
 
 impl Setting {
-    const ALL: [Self; 60] = [
+    const ALL: [Self; 64] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -109,6 +114,7 @@ impl Setting {
         Self::HeaderReadTimeoutMs,
         Self::RequestTimeoutMs,
         Self::ShutdownTimeoutMs,
+        Self::ImportStallTimeoutMs,
         Self::Mode,
         Self::MaxImportBodyBytes,
         Self::DedupWindowSize,
@@ -159,6 +165,9 @@ impl Setting {
         Self::ClusterInternalCaFile,
         Self::ClusterInternalCertFile,
         Self::ClusterInternalKeyFile,
+        Self::Tls,
+        Self::TlsCertFile,
+        Self::TlsKeyFile,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -173,6 +182,7 @@ impl Setting {
             Self::HeaderReadTimeoutMs => "KNOTREL_HEADER_READ_TIMEOUT_MS",
             Self::RequestTimeoutMs => "KNOTREL_REQUEST_TIMEOUT_MS",
             Self::ShutdownTimeoutMs => "KNOTREL_SHUTDOWN_TIMEOUT_MS",
+            Self::ImportStallTimeoutMs => "KNOTREL_IMPORT_STALL_TIMEOUT_MS",
             Self::Mode => "KNOTREL_MODE",
             Self::MaxImportBodyBytes => "KNOTREL_MAX_IMPORT_BODY_BYTES",
             Self::DedupWindowSize => "KNOTREL_DEDUP_WINDOW_SIZE",
@@ -223,6 +233,9 @@ impl Setting {
             Self::ClusterInternalCaFile => "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
             Self::ClusterInternalCertFile => "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
             Self::ClusterInternalKeyFile => "KNOTREL_CLUSTER_INTERNAL_KEY_FILE",
+            Self::Tls => "KNOTREL_TLS",
+            Self::TlsCertFile => "KNOTREL_TLS_CERT_FILE",
+            Self::TlsKeyFile => "KNOTREL_TLS_KEY_FILE",
         }
     }
 
@@ -254,6 +267,7 @@ pub struct ServerConfig {
     header_read_timeout: Duration,
     request_timeout: Duration,
     shutdown_timeout: Duration,
+    import_stall_timeout: Duration,
     mode: ServerMode,
     max_import_body_bytes: usize,
     dedup_window_size: usize,
@@ -273,6 +287,7 @@ pub struct ServerConfig {
     backup_dir: Option<std::path::PathBuf>,
     storage_format_upgrade: bool,
     cluster: Option<ClusterSettings>,
+    listener_tls: Option<std::sync::Arc<ListenerTls>>,
 }
 
 /// The memory budgets and residency settings (experimental, new in 1.4,
@@ -331,6 +346,7 @@ impl Default for ServerConfig {
             header_read_timeout: Self::DEFAULT_HEADER_READ_TIMEOUT,
             request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
             shutdown_timeout: Self::DEFAULT_SHUTDOWN_TIMEOUT,
+            import_stall_timeout: Self::DEFAULT_IMPORT_STALL_TIMEOUT,
             mode: ServerMode::default(),
             max_import_body_bytes: Self::DEFAULT_MAX_IMPORT_BODY_BYTES,
             dedup_window_size: Self::DEFAULT_DEDUP_WINDOW_SIZE,
@@ -350,6 +366,7 @@ impl Default for ServerConfig {
             backup_dir: None,
             storage_format_upgrade: false,
             cluster: None,
+            listener_tls: None,
         }
     }
 }
@@ -438,6 +455,9 @@ impl ServerConfig {
     pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
     /// Default time admitted requests may take to finish after shutdown begins.
     pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+    /// Default time the body of a bulk import may make no progress
+    /// (experimental, new in 1.8).
+    pub const DEFAULT_IMPORT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
     /// Largest accepted timeout; timeouts must be positive so every wait is bounded.
     pub const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
     /// Graph limits applied by [`Self::default`], [`Self::new`] and [`Self::from_env`].
@@ -508,6 +528,7 @@ impl ServerConfig {
             header_read_timeout: Self::DEFAULT_HEADER_READ_TIMEOUT,
             request_timeout: Self::DEFAULT_REQUEST_TIMEOUT,
             shutdown_timeout: Self::DEFAULT_SHUTDOWN_TIMEOUT,
+            import_stall_timeout: Self::DEFAULT_IMPORT_STALL_TIMEOUT,
             mode: ServerMode::default(),
             max_import_body_bytes: Self::DEFAULT_MAX_IMPORT_BODY_BYTES,
             dedup_window_size: Self::DEFAULT_DEDUP_WINDOW_SIZE,
@@ -527,6 +548,7 @@ impl ServerConfig {
             backup_dir: None,
             storage_format_upgrade: false,
             cluster: None,
+            listener_tls: None,
         })
     }
 
@@ -728,6 +750,60 @@ impl ServerConfig {
     pub fn with_authentication(mut self, authentication: Authentication) -> Self {
         self.authentication = authentication;
         self
+    }
+
+    /// Serves the client listener over TLS only (`KNOTREL_TLS=server`,
+    /// experimental, new in 1.9, [ADR 0036]), with the PEM certificate chain
+    /// in `cert_file`, the server's certificate first, and its PEM key in
+    /// `key_file`.
+    ///
+    /// [`crate::serve()`] then accepts TLS 1.2 and 1.3 and nothing else on its
+    /// listener, probes and metrics included, and reads the two files again
+    /// every 30 seconds: files that changed and load apply to new
+    /// connections, files that do not load keep the previous ones. A client
+    /// must complete the handshake within [`Self::header_read_timeout`]. A
+    /// connection beyond [`Self::max_connections`] is closed without an
+    /// answer.
+    ///
+    /// TLS encrypts the traffic and identifies the server. It does not
+    /// identify clients, so gateway identity headers are never trusted on
+    /// this listener.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_TLS` if a file cannot be read or
+    /// parsed, if the key does not match the certificate, or if this
+    /// configuration uses [`Authentication::gateway_identity`]. Selecting it
+    /// afterwards makes the routers panic.
+    ///
+    /// [ADR 0036]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0036-client-listener-tls.md
+    pub fn with_tls(
+        mut self,
+        cert_file: impl Into<std::path::PathBuf>,
+        key_file: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, ConfigError> {
+        if self.authentication.gateway().is_some() {
+            return Err(ConfigError(format!(
+                "{}=server cannot be used with {}=gateway-identity: a TLS listener accepts any \
+                 client, so the identity headers cannot be trusted",
+                Setting::Tls,
+                Setting::Auth
+            )));
+        }
+        let tls = ListenerTls::load(cert_file.into(), key_file.into())
+            .map_err(|error| ConfigError(format!("{}=server: {error}", Setting::Tls)))?;
+        self.listener_tls = Some(std::sync::Arc::new(tls));
+        Ok(self)
+    }
+
+    /// Reports whether the client listener serves TLS ([`Self::with_tls`]).
+    pub fn tls(&self) -> bool {
+        self.listener_tls.is_some()
+    }
+
+    /// The client listener's TLS material, if it serves TLS.
+    pub(crate) fn listener_tls(&self) -> Option<&std::sync::Arc<ListenerTls>> {
+        self.listener_tls.as_ref()
     }
 
     /// Returns the selected authentication extension.
@@ -1367,6 +1443,9 @@ impl ServerConfig {
         #[cfg(test)]
         {
             link.internal_loopback = settings.internal_loopback;
+            if settings.idle {
+                link.background = false;
+            }
         }
         settings.link = Some(link);
         self.cluster = Some(settings);
@@ -1427,10 +1506,10 @@ impl ServerConfig {
         };
         match layout.select().await {
             Ok(_) => Ok(()),
-            Err(knotrel_cluster::ControlPlaneError::Invalid(reason)) => Err(ConfigError(format!(
-                "{}: {reason}",
-                Setting::ClusterEtcdEndpoints
-            ))),
+            // The reason names the setting at fault, if one is (the
+            // layout's refusals, `cluster::layout`), or none: the cause is
+            // not always the endpoints.
+            Err(knotrel_cluster::ControlPlaneError::Invalid(reason)) => Err(ConfigError(reason)),
             Err(error) => {
                 tracing::warn!(%error, "the control-plane layout cannot be read yet; it is selected before joining");
                 Ok(())
@@ -1502,6 +1581,18 @@ impl ServerConfig {
         Ok(self)
     }
 
+    /// Replaces how long the body of a bulk import may make no progress
+    /// (`KNOTREL_IMPORT_STALL_TIMEOUT_MS`, experimental, new in 1.8).
+    ///
+    /// A bulk import is not covered by [`Self::with_request_timeout`]: it may
+    /// take as long as its body keeps arriving.
+    ///
+    /// Returns [`ConfigError`] unless the value is positive and at most [`Self::MAX_TIMEOUT`].
+    pub fn with_import_stall_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
+        self.import_stall_timeout = check_timeout(Setting::ImportStallTimeoutMs, timeout)?;
+        Ok(self)
+    }
+
     /// Returns the maximum number of simultaneously served connections.
     pub fn max_connections(&self) -> usize {
         self.max_connections
@@ -1520,6 +1611,12 @@ impl ServerConfig {
     /// Returns the drain deadline applied after a shutdown request.
     pub fn shutdown_timeout(&self) -> Duration {
         self.shutdown_timeout
+    }
+
+    /// Returns how long the body of a bulk import may make no progress
+    /// (experimental, new in 1.8).
+    pub fn import_stall_timeout(&self) -> Duration {
+        self.import_stall_timeout
     }
 
     /// Replaces the immutable graph cardinality limits; zero is valid, None is unlimited.
@@ -1548,7 +1645,9 @@ impl ServerConfig {
     /// `KNOTREL_MAX_CONNECTIONS` (default 1024) is a positive integer.
     /// `KNOTREL_HEADER_READ_TIMEOUT_MS` (5000), `KNOTREL_REQUEST_TIMEOUT_MS` (30000) and
     /// `KNOTREL_SHUTDOWN_TIMEOUT_MS` (10000) are positive millisecond counts of at most
-    /// one hour. `KNOTREL_METRICS_ENABLED` and
+    /// one hour, and so is `KNOTREL_IMPORT_STALL_TIMEOUT_MS` (30000, new in
+    /// 1.8), how long the body of a bulk import may make no progress.
+    /// `KNOTREL_METRICS_ENABLED` and
     /// `KNOTREL_TOPOLOGY_LIFECYCLE` are exactly `true` or `false` (default).
     /// `KNOTREL_MAX_CONCURRENT_QUERIES` (unset by default, meaning no bound) is
     /// a positive integer of at most `KNOTREL_MAX_PENDING_JOBS`; see
@@ -1600,6 +1699,10 @@ impl ServerConfig {
     /// `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` is optional, default 5000
     /// ([`ClusterSettings::with_cutover_timeout`]). Every `KNOTREL_CLUSTER_*`
     /// variable is refused unless `KNOTREL_CLUSTER=true`.
+    ///
+    /// `KNOTREL_TLS` (experimental, new in 1.9) is `off` (default) or
+    /// `server`, which needs `KNOTREL_TLS_CERT_FILE` and
+    /// `KNOTREL_TLS_KEY_FILE` ([`Self::with_tls`]).
     ///
     /// Returns [`ConfigError`] for unknown `KNOTREL_` keys, non-Unicode names
     /// or values in that namespace, unsupported engines and malformed values.
@@ -1866,6 +1969,10 @@ impl ServerConfig {
             .with_shutdown_timeout(timeout(
                 Setting::ShutdownTimeoutMs,
                 defaults.shutdown_timeout,
+            )?)?
+            .with_import_stall_timeout(timeout(
+                Setting::ImportStallTimeoutMs,
+                defaults.import_stall_timeout,
             )?)?;
         let config = match settings.get(&Setting::WalCheckpointBytes) {
             // Saturated: anything over the limit is refused the same way.
@@ -1917,6 +2024,7 @@ impl ServerConfig {
         } else {
             config
         };
+        let config = with_tls_settings(config, &settings)?;
         // Validated before any directory is opened, attached after.
         let cluster = cluster_settings(&settings, config.address)?;
         // Last: opening a directory has effects (creation, lock), so it
@@ -1938,6 +2046,36 @@ impl ServerConfig {
             Some(cluster) => config.with_cluster(cluster),
             None => Ok(config),
         }
+    }
+}
+
+/// Applies `KNOTREL_TLS` and its files to `config`: the files are required
+/// with `server` and refused with `off`.
+fn with_tls_settings(
+    config: ServerConfig,
+    settings: &BTreeMap<Setting, String>,
+) -> Result<ServerConfig, ConfigError> {
+    const FILES: [Setting; 2] = [Setting::TlsCertFile, Setting::TlsKeyFile];
+    match settings.get(&Setting::Tls).map(String::as_str) {
+        None | Some("off") => match FILES.iter().find(|key| settings.contains_key(key)) {
+            Some(key) => Err(ConfigError(format!(
+                "{key} requires {}=server",
+                Setting::Tls
+            ))),
+            None => Ok(config),
+        },
+        Some("server") => {
+            let [cert, key] = FILES.map(|key| {
+                settings
+                    .get(&key)
+                    .ok_or_else(|| ConfigError(format!("{}=server needs {key}", Setting::Tls)))
+            });
+            config.with_tls(cert?, key?)
+        }
+        Some(_) => Err(ConfigError(format!(
+            "{} must be off or server",
+            Setting::Tls
+        ))),
     }
 }
 
@@ -2351,6 +2489,11 @@ pub struct ClusterSettings {
     /// 127.0.0.1, so tests can name nodes by hosts that do not resolve.
     #[cfg(test)]
     internal_loopback: bool,
+    /// Whether the node runs without background tasks on etcd, as with
+    /// [`Self::with_control_plane_for_test`] and `background` false
+    /// (test instrumentation).
+    #[cfg(test)]
+    idle: bool,
     /// The connection to the control plane: built from `etcd` by
     /// [`ServerConfig::with_cluster`], or injected by a test.
     link: Option<crate::cluster::ControlPlaneLink>,
@@ -2430,6 +2573,8 @@ impl ClusterSettings {
             backup_discovery: false,
             #[cfg(test)]
             internal_loopback: false,
+            #[cfg(test)]
+            idle: false,
             link: None,
         })
     }
@@ -2630,6 +2775,15 @@ impl ClusterSettings {
     /// The internal TLS files, with [`InternalTlsMode::Mutual`].
     pub(crate) fn internal_tls_files(&self) -> Option<&crate::internal::tls::TlsFiles> {
         self.internal_tls_files.as_ref()
+    }
+
+    /// Runs the node on etcd without background tasks: no task joins the
+    /// cluster, renews the lease, recovers or carries out move requests;
+    /// the test drives them (test instrumentation).
+    #[cfg(all(test, feature = "test-support"))]
+    pub(crate) fn without_background_for_test(mut self) -> Self {
+        self.idle = true;
+        self
     }
 
     /// Connects this node's internal client to every peer at 127.0.0.1,
@@ -3311,6 +3465,7 @@ pub(crate) mod tests {
                 "KNOTREL_HEADER_READ_TIMEOUT_MS",
                 "KNOTREL_REQUEST_TIMEOUT_MS",
                 "KNOTREL_SHUTDOWN_TIMEOUT_MS",
+                "KNOTREL_IMPORT_STALL_TIMEOUT_MS",
                 "KNOTREL_MODE",
                 "KNOTREL_MAX_IMPORT_BODY_BYTES",
                 "KNOTREL_DEDUP_WINDOW_SIZE",
@@ -3361,6 +3516,9 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
                 "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
                 "KNOTREL_CLUSTER_INTERNAL_KEY_FILE",
+                "KNOTREL_TLS",
+                "KNOTREL_TLS_CERT_FILE",
+                "KNOTREL_TLS_KEY_FILE",
             ]
         );
         for (setting, name) in Setting::ALL.into_iter().zip(names) {
@@ -3642,17 +3800,20 @@ pub(crate) mod tests {
         assert_eq!(defaults.header_read_timeout(), Duration::from_secs(5));
         assert_eq!(defaults.request_timeout(), Duration::from_secs(30));
         assert_eq!(defaults.shutdown_timeout(), Duration::from_secs(10));
+        assert_eq!(defaults.import_stall_timeout(), Duration::from_secs(30));
         let loaded = ServerConfig::from_variables([
             ("KNOTREL_MAX_CONNECTIONS".into(), "3".into()),
             ("KNOTREL_HEADER_READ_TIMEOUT_MS".into(), "1".into()),
             ("KNOTREL_REQUEST_TIMEOUT_MS".into(), "250".into()),
             ("KNOTREL_SHUTDOWN_TIMEOUT_MS".into(), "3600000".into()),
+            ("KNOTREL_IMPORT_STALL_TIMEOUT_MS".into(), "75".into()),
         ])
         .unwrap();
         assert_eq!(loaded.max_connections(), 3);
         assert_eq!(loaded.header_read_timeout(), Duration::from_millis(1));
         assert_eq!(loaded.request_timeout(), Duration::from_millis(250));
         assert_eq!(loaded.shutdown_timeout(), Duration::from_secs(3600));
+        assert_eq!(loaded.import_stall_timeout(), Duration::from_millis(75));
         let common = [
             "",
             "0",
@@ -3669,6 +3830,7 @@ pub(crate) mod tests {
             ("KNOTREL_HEADER_READ_TIMEOUT_MS", "3600001"),
             ("KNOTREL_REQUEST_TIMEOUT_MS", "3600001"),
             ("KNOTREL_SHUTDOWN_TIMEOUT_MS", "3600001"),
+            ("KNOTREL_IMPORT_STALL_TIMEOUT_MS", "3600001"),
         ];
         for (key, over_limit) in cases {
             for value in common.into_iter().chain([over_limit]) {
@@ -3941,6 +4103,77 @@ pub(crate) mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn listener_tls_needs_its_files_and_refuses_gateway_identity() {
+        use crate::internal::tls::test_certs::pem;
+        let vars = |pairs: &[(&str, &str)]| {
+            ServerConfig::from_variables(
+                pairs
+                    .iter()
+                    .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+            )
+        };
+        let file = |name: &str| pem(name).to_str().unwrap().to_owned();
+        let (cert, key, other) = (file("n1"), file("n1-key"), file("n2-key"));
+        let files = [
+            ("KNOTREL_TLS_CERT_FILE", cert.as_str()),
+            ("KNOTREL_TLS_KEY_FILE", key.as_str()),
+        ];
+        let server = ("KNOTREL_TLS", "server");
+        assert!(vars(&[server, files[0], files[1]]).unwrap().tls());
+        assert!(!vars(&[]).unwrap().tls());
+        assert!(!vars(&[("KNOTREL_TLS", "off")]).unwrap().tls());
+        for (settings, expected) in [
+            (
+                vec![("KNOTREL_TLS", "mutual")],
+                "KNOTREL_TLS must be off or server",
+            ),
+            (
+                vec![server, files[1]],
+                "KNOTREL_TLS=server needs KNOTREL_TLS_CERT_FILE",
+            ),
+            (
+                vec![server, files[0]],
+                "KNOTREL_TLS=server needs KNOTREL_TLS_KEY_FILE",
+            ),
+            (
+                vec![files[1]],
+                "KNOTREL_TLS_KEY_FILE requires KNOTREL_TLS=server",
+            ),
+            (
+                vec![("KNOTREL_TLS", "off"), files[0]],
+                "KNOTREL_TLS_CERT_FILE requires KNOTREL_TLS=server",
+            ),
+            (
+                vec![server, files[0], ("KNOTREL_TLS_KEY_FILE", &other)],
+                "KNOTREL_TLS=server: invalid TLS key file",
+            ),
+            (
+                vec![
+                    server,
+                    files[0],
+                    files[1],
+                    ("KNOTREL_AUTH", "gateway-identity"),
+                ],
+                "KNOTREL_TLS=server cannot be used with KNOTREL_AUTH=gateway-identity",
+            ),
+        ] {
+            let error = vars(&settings).unwrap_err().to_string();
+            assert!(error.starts_with(expected), "{settings:?}: {error}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "gateway identity headers are not trusted on a TLS listener")]
+    fn gateway_identity_selected_after_tls_builds_no_router() {
+        use crate::internal::tls::test_certs::pem;
+        let config = ServerConfig::default()
+            .with_tls(pem("n1"), pem("n1-key"))
+            .unwrap()
+            .with_authentication(Authentication::gateway_identity(GatewayIdentity::new()));
+        let _ = crate::router_with_config(config);
     }
 
     #[test]

@@ -15,7 +15,10 @@ use bytes::Bytes;
 use knotrel_cluster::{BoxFuture, TransferRequest};
 use knotrel_storage::wal::{CommitPosition, DEFAULT_MAX_RECORD_BYTES};
 
-use super::listener::{DESTINATION_HEADER, EPOCH_HEADER, TOKEN_HEADER};
+use super::listener::{
+    DESTINATION_HEADER, EPOCH_HEADER, REVISION_HEADER, STEP_KID_HEADER, STEP_SIGNATURE_HEADER,
+    TOKEN_HEADER,
+};
 use super::transfer::{CHUNK_BYTES, PeerError, TransferPeer};
 use crate::internal::{InternalClient, Peer};
 
@@ -119,7 +122,7 @@ impl HttpPeer {
 
     async fn exchange(&self, method: &str, path: String, limit: usize) -> Result<Bytes, PeerError> {
         let (status, body) = self
-            .round_trip(method, path, limit)
+            .round_trip(method, path, limit, &[])
             .await
             .map_err(|error| {
                 PeerError::Unavailable(format!("{}: {error}", self.source.authority()))
@@ -174,6 +177,45 @@ impl HttpPeer {
         Ok(body.to_vec())
     }
 
+    /// Asks the source to write step `step` (`begin`, `commit`, `abort` or
+    /// `clear`) of this migration on control-plane layout 2, where only the
+    /// source writes its migration record ([`super::via_source`]); a
+    /// `revision` is the record's revision the step expects, and
+    /// `signature` the destination's signature of the step (ADR 0052).
+    /// Returns the answer's status and body, whatever the
+    /// status.
+    ///
+    /// # Errors
+    ///
+    /// The transport's failure, or no answer within the request timeout:
+    /// the request may or may not have been delivered.
+    pub(crate) async fn coordinate(
+        &self,
+        step: knotrel_cluster::TransferStep,
+        revision: Option<knotrel_cluster::Revision>,
+        signature: &knotrel_cluster::TransferStepSignature,
+    ) -> Result<(hyper::StatusCode, Bytes), String> {
+        let revision = revision.map(|revision| revision.get().to_string());
+        let signed = signature.signature_hex();
+        let mut extra: Vec<(&str, &str)> = revision
+            .iter()
+            .map(|revision| (REVISION_HEADER, revision.as_str()))
+            .collect();
+        extra.push((STEP_KID_HEADER, signature.kid.as_str()));
+        extra.push((STEP_SIGNATURE_HEADER, signed.as_str()));
+        let path = self.path(&format!("/{step}"));
+        let exchange = self.round_trip("POST", path, MAX_SMALL_BODY, &extra);
+        match tokio::time::timeout(self.timeout, exchange).await {
+            Ok(Ok(answer)) => Ok(answer),
+            Ok(Err(error)) => Err(format!("{}: {error}", self.source.authority())),
+            Err(_) => Err(format!(
+                "no answer from {} within {} ms",
+                self.source.authority(),
+                self.timeout.as_millis()
+            )),
+        }
+    }
+
     /// The decimal position named `field` in a JSON answer.
     fn position(&self, body: &[u8], field: &str) -> Result<CommitPosition, PeerError> {
         serde_json::from_slice::<serde_json::Value>(body)
@@ -193,13 +235,15 @@ impl HttpPeer {
         method: &str,
         path: String,
         limit: usize,
+        extra: &[(&str, &str)],
     ) -> Result<(hyper::StatusCode, Bytes), crate::internal::TransportError> {
         let epoch = self.request.epoch.get().to_string();
-        let headers = [
+        let mut headers = vec![
             (EPOCH_HEADER, epoch.as_str()),
             (DESTINATION_HEADER, self.request.destination.as_str()),
             (TOKEN_HEADER, self.request.token.as_str()),
         ];
+        headers.extend_from_slice(extra);
         self.client
             .send(&self.source, method, &path, &headers, limit)
             .await

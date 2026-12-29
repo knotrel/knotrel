@@ -651,6 +651,13 @@ async fn a_rolling_enablement_moves_nodes_from_none_through_transition_to_passwo
         );
     }
     n0.create(&graph("g_enabled")).await.unwrap();
+    // A node in `none` now gets a definite refusal from its probe, not a
+    // lost answer: it can do nothing without credentials.
+    let none = Node::connect(&settings, EtcdAuth::none());
+    assert!(matches!(
+        none.probe_auth().await,
+        Err(ControlPlaneError::Invalid(message)) if message.contains("user name is empty")
+    ));
 
     // Step 4: a rolling restart into `password`.
     let mut nodes = Vec::new();

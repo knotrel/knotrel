@@ -9,14 +9,18 @@
 //! `UNLOADING`, `UNLOADED` or `LOADING`. Eviction of a graph proceeds as
 //! follows, every access `SeqCst`:
 //!
-//! 1. CAS `RESIDENT → UNLOADING`, then read the pin count. If a pin exists,
-//!    CAS back to `RESIDENT` and skip the graph.
+//! 1. Draw a *marker*, a value of `UNLOADING` that no other eviction has
+//!    used or will use. CAS `RESIDENT → UNLOADING` with it, then read the pin
+//!    count. If a pin exists, CAS back to `RESIDENT` and skip the graph.
 //! 2. Under the graph's read lock, call [`GraphLoader::prepare_unload`]
 //!    (checkpoint or fresh snapshot). On error, CAS back to `RESIDENT`: the
 //!    graph and its feeder session stay as they were.
 //! 3. Under the graph's write lock, CAS `UNLOADING → UNLOADED` and take the
 //!    state. If the CAS fails, the eviction was cancelled and nothing is
 //!    taken.
+//!
+//! Every CAS of an eviction from `UNLOADING` expects its own marker, so it
+//! fails on another eviction's.
 //!
 //! A job that needs the state ([`Job::ensure_resident`](crate::Job::ensure_resident))
 //! holds a pin, then reads the residency state. On `UNLOADING` it cancels
@@ -33,6 +37,19 @@
 //! `ensure_resident` and still holds its pin always finds the state: no
 //! later eviction can pass step 1 while that pin exists.
 //!
+//! *Concurrent evictions.* The background eviction and a load making room
+//! can evict the same graph at once: a job cancels eviction A during step 2,
+//! and eviction B marks the graph before A reaches step 3. A must not take
+//! the state on B's mark: B may not have read the pin count yet, or may be
+//! about to skip the graph, and jobs may have written since A's preparation.
+//! It cannot: only A writes A's marker, once, so A's CAS in step 3 succeeds
+//! only if the graph has held that marker since step 1. Then no job has
+//! cancelled A, the argument above applies to A alone, and the prepared
+//! state is the one taken: a job writes only after `ensure_resident`, which
+//! would have replaced the marker. B is a separate eviction with its own
+//! marker, pin read and preparation. Both may prepare at once, under the
+//! shared lock, which keeps writers out until both have finished.
+//!
 //! Concurrent jobs for an unloaded graph share one load (a *flight*): the
 //! first one moves `UNLOADED → LOADING` under the graph's flight lock and
 //! loads; the others wait for the flight's result until their deadline.
@@ -41,7 +58,7 @@
 //! the others, and the load itself is never cancelled by a timeout.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use parking_lot::{Condvar, Mutex};
@@ -75,17 +92,19 @@ pub enum ResidencyState {
     Loading,
 }
 
-pub(crate) const RESIDENT: u8 = 0;
-pub(crate) const UNLOADING: u8 = 1;
-pub(crate) const UNLOADED: u8 = 2;
-pub(crate) const LOADING: u8 = 3;
+pub(crate) const RESIDENT: u64 = 0;
+pub(crate) const UNLOADED: u64 = 1;
+pub(crate) const LOADING: u64 = 2;
+/// The first marker of an eviction. This value and every one above it mean
+/// `UNLOADING` (module documentation, step 1).
+const UNLOADING: u64 = 3;
 
-pub(crate) fn state_of(code: u8) -> ResidencyState {
+pub(crate) fn state_of(code: u64) -> ResidencyState {
     match code {
-        UNLOADING => ResidencyState::Unloading,
+        RESIDENT => ResidencyState::Resident,
         UNLOADED => ResidencyState::Unloaded,
         LOADING => ResidencyState::Loading,
-        _ => ResidencyState::Resident,
+        UNLOADING.. => ResidencyState::Unloading,
     }
 }
 
@@ -348,6 +367,9 @@ pub(crate) struct ResidencyCore<S> {
     pub(crate) loader: Option<Arc<dyn GraphLoader<S>>>,
     pub(crate) footprint: fn(&S) -> u64,
     epoch: Instant,
+    /// The next eviction's marker. Counts up from `UNLOADING` and never
+    /// wraps: 2^64 evictions are out of reach.
+    next_marker: AtomicU64,
 }
 
 impl<S> ResidencyCore<S> {
@@ -361,6 +383,7 @@ impl<S> ResidencyCore<S> {
             loader,
             footprint,
             epoch: Instant::now(),
+            next_marker: AtomicU64::new(UNLOADING),
         }
     }
 
@@ -465,10 +488,10 @@ impl<S> GraphCell<S> {
                     self.touch();
                     return Ok(());
                 }
-                UNLOADING => {
+                marker @ UNLOADING.. => {
                     if self
                         .residency_state
-                        .compare_exchange(UNLOADING, RESIDENT, Ordering::SeqCst, Ordering::SeqCst)
+                        .compare_exchange(marker, RESIDENT, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                     {
                         self.touch();
@@ -675,9 +698,12 @@ impl<S> GraphCell<S> {
         eligible: &dyn Fn(&Self) -> bool,
         report: &mut EvictionReport,
     ) {
+        // Unique, so the exchanges below fail once a job cancelled this
+        // eviction, even if another one marked the graph since.
+        let marker = core.next_marker.fetch_add(1, Ordering::SeqCst);
         if self
             .residency_state
-            .compare_exchange(RESIDENT, UNLOADING, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(RESIDENT, marker, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
             return;
@@ -685,7 +711,7 @@ impl<S> GraphCell<S> {
         let revert = || {
             // Fails only if a job already cancelled the eviction.
             let _ = self.residency_state.compare_exchange(
-                UNLOADING,
+                marker,
                 RESIDENT,
                 Ordering::SeqCst,
                 Ordering::SeqCst,
@@ -731,7 +757,7 @@ impl<S> GraphCell<S> {
             }
             if self
                 .residency_state
-                .compare_exchange(UNLOADING, UNLOADED, Ordering::SeqCst, Ordering::SeqCst)
+                .compare_exchange(marker, UNLOADED, Ordering::SeqCst, Ordering::SeqCst)
                 .is_err()
             {
                 return;
@@ -844,7 +870,7 @@ fn freeable_bytes<S>(
             cell.residency == Residency::Bounded
                 && matches!(
                     cell.residency_state.load(Ordering::SeqCst),
-                    RESIDENT | UNLOADING
+                    RESIDENT | UNLOADING..
                 )
                 && cell.lifecycle.load(Ordering::SeqCst) == ACTIVE
                 && !cell.failed_flag()
@@ -853,4 +879,208 @@ fn freeable_bytes<S>(
         })
         .map(|cell| state.graph_settled(&cell.id))
         .fold(0_u64, u64::saturating_add)
+}
+
+#[cfg(test)]
+mod tests {
+    //! Overlapping evictions of one graph (#468). Each interleaving is
+    //! driven by the loader hook and the graph lock: a step starts only once
+    //! the previous one is observed, so no timing is involved.
+
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use parking_lot::RwLockWriteGuard;
+
+    use super::*;
+    use crate::{
+        AdmissionLimits, GraphHandle, GraphRecord, Job, Lane, MemoryBudgets, ResidencyConfig,
+        Runtime, RuntimeConfig,
+    };
+
+    /// A graph of 95 accounted bytes that counts its writes.
+    struct State {
+        revision: u64,
+    }
+
+    impl Footprint for State {
+        fn accounted_bytes(&self) -> u64 {
+            95
+        }
+    }
+
+    /// Saves the revision when an unload is prepared and loads the saved
+    /// one, like the snapshots of an `external/snapshot` graph. The first
+    /// preparation reports that it saved, then waits to be let go.
+    struct Snapshots {
+        saved: AtomicU64,
+        first: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    }
+
+    impl GraphLoader<State> for Snapshots {
+        fn load_estimate(&self, _: &GraphKey) -> Result<u64, LoadError> {
+            Ok(95)
+        }
+
+        fn load(&self, _: &GraphKey) -> Result<State, LoadError> {
+            Ok(State {
+                revision: self.saved.load(Ordering::SeqCst),
+            })
+        }
+
+        fn prepare_unload(&self, _: &GraphKey, state: &State) -> Result<(), LoadError> {
+            self.saved.store(state.revision, Ordering::SeqCst);
+            let first = self.first.lock().take();
+            if let Some((saved, go)) = first {
+                saved.send(()).unwrap();
+                go.recv().unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    /// A resident graph over the high watermark whose first eviction, on its
+    /// own thread, has prepared the unload and waits for `go`.
+    struct Evicting {
+        runtime: Runtime<State>,
+        graph: GraphHandle<State>,
+        first: std::thread::JoinHandle<EvictionReport>,
+        go: mpsc::Sender<()>,
+    }
+
+    fn evicting() -> Evicting {
+        let config = ResidencyConfig::default()
+            .with_budgets(MemoryBudgets::new(100).unwrap())
+            .with_graph_overhead(0)
+            .with_cooldown(Duration::ZERO)
+            .with_watermarks(90, 50)
+            .unwrap();
+        let (saved, prepared) = mpsc::channel();
+        let (go, gone) = mpsc::channel();
+        let loader = Arc::new(Snapshots {
+            saved: AtomicU64::new(0),
+            first: Mutex::new(Some((saved, gone))),
+        });
+        let runtime = Runtime::with_residency(RuntimeConfig::default(), config, Some(loader));
+        let (tenant, id) = (TenantId::new("a").unwrap(), GraphId::generate().unwrap());
+        let limits = AdmissionLimits::new(16, 2, 1).unwrap();
+        runtime
+            .register_unloaded(&tenant, id.clone(), limits, GraphRecord::new(0))
+            .unwrap();
+        drop(resident_job(&runtime.get(&tenant, &id).unwrap()));
+        let first = evict_on_a_thread(&runtime);
+        prepared.recv().unwrap();
+        // Taken only now: a handle is a pin, and the eviction checked them.
+        let graph = runtime.get(&tenant, &id).unwrap();
+        Evicting {
+            runtime,
+            graph,
+            first,
+            go,
+        }
+    }
+
+    fn evict_on_a_thread(runtime: &Runtime<State>) -> std::thread::JoinHandle<EvictionReport> {
+        let runtime = runtime.clone();
+        std::thread::spawn(move || runtime.evict_to_low_watermark())
+    }
+
+    /// A job that made the graph resident, cancelling an eviction.
+    fn resident_job(graph: &GraphHandle<State>) -> Job<State> {
+        let job = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(graph.admit(Lane::Shared).unwrap().start());
+        job.ensure_resident(Instant::now() + Duration::from_secs(60))
+            .unwrap();
+        job
+    }
+
+    fn wait_until(condition: impl Fn() -> bool) {
+        while !condition() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// With the graph lock held shared by the caller and the first eviction
+    /// let go: waits until that eviction queues for the write lock, its last
+    /// step, then starts a second one and waits until it marks the graph.
+    /// The second then waits for the lock behind the first.
+    fn overlap(
+        runtime: &Runtime<State>,
+        cell: &GraphCell<State>,
+    ) -> std::thread::JoinHandle<EvictionReport> {
+        wait_until(|| cell.slot.try_read().is_none());
+        let second = evict_on_a_thread(runtime);
+        wait_until(|| {
+            state_of(cell.residency_state.load(Ordering::SeqCst)) == ResidencyState::Unloading
+        });
+        second
+    }
+
+    #[test]
+    fn a_cancelled_eviction_never_unloads_a_pinned_graph_marked_by_another() {
+        let Evicting {
+            runtime,
+            graph,
+            first,
+            go,
+        } = evicting();
+        let job = resident_job(&graph);
+        let second = job
+            .read(&(), |_| {
+                go.send(()).unwrap();
+                overlap(&runtime, graph.cell())
+            })
+            .unwrap();
+        let unloaded = first.join().unwrap().unloaded + second.join().unwrap().unloaded;
+        assert_eq!(
+            job.read(&(), |state| state.revision),
+            Ok(0),
+            "a job holding a pin lost the state"
+        );
+        assert_eq!(unloaded, 0);
+        assert_eq!(graph.residency_state(), ResidencyState::Resident);
+    }
+
+    #[test]
+    fn a_write_after_a_cancelled_preparation_survives_the_next_unload() {
+        let Evicting {
+            runtime,
+            graph,
+            first,
+            go,
+        } = evicting();
+        let (tenant, id) = (graph.tenant().clone(), graph.id().clone());
+        let cell = Arc::clone(resident_job(&graph).cell());
+        // The write queues for the lock before the first eviction does.
+        let writer = {
+            let job = resident_job(&graph);
+            let runtime = runtime.clone();
+            std::thread::spawn(move || {
+                let cell = Arc::clone(job.cell());
+                let mut guard = cell.slot.write();
+                guard.state.as_mut().expect("resident").revision += 1;
+                // The write is done and its job ends. Keeping the lock shared
+                // holds both evictions at their next step.
+                let guard = RwLockWriteGuard::downgrade(guard);
+                drop(job);
+                let second = overlap(&runtime, &cell);
+                drop(guard);
+                second
+            })
+        };
+        wait_until(|| cell.slot.try_read().is_none());
+        drop(graph);
+        go.send(()).unwrap();
+        let second = writer.join().unwrap();
+        let unloaded = first.join().unwrap().unloaded + second.join().unwrap().unloaded;
+        assert_eq!(unloaded, 1);
+        let job = resident_job(&runtime.get(&tenant, &id).unwrap());
+        assert_eq!(
+            job.read(&(), |state| state.revision),
+            Ok(1),
+            "an applied write was lost by the unload"
+        );
+    }
 }

@@ -120,6 +120,7 @@ mod abuse;
 mod api;
 pub mod auth;
 mod backup;
+mod bulk;
 mod cluster;
 mod configuration;
 mod durable;
@@ -128,6 +129,7 @@ mod graph_data;
 mod graphs;
 mod internal;
 mod lifecycle;
+mod listener_tls;
 mod logging;
 mod metrics;
 mod migration;
@@ -338,6 +340,10 @@ fn build_router_from_service(
         middleware,
         routing::{get, post},
     };
+    assert!(
+        config.listener_tls().is_none() || config.authentication().gateway().is_none(),
+        "gateway identity headers are not trusted on a TLS listener"
+    );
     let graph_resources = std::sync::Arc::new(graphs::Graphs::new(&config));
     // In cluster mode the owner completes the deletions other nodes mark,
     // and the node leaves the cluster once a graceful shutdown drained.
@@ -347,6 +353,8 @@ fn build_router_from_service(
     }
     // In cluster mode a restarted node resolves the moves it took part in.
     migration::recovery::start(&service, &graph_resources);
+    // In cluster mode a restarted node removes its lost standalone graphs.
+    cluster::leftovers::start(&service);
     // In cluster mode a node carries out the moves requested to it.
     migration::requests::start(&service, &graph_resources);
     migration::drain::start(&service);
@@ -356,9 +364,14 @@ fn build_router_from_service(
     let ready_lifecycle = lifecycle.clone();
     let cluster_ready_lifecycle = lifecycle.clone();
     let request_timeout = config.request_timeout();
-    let metrics = config
-        .metrics_enabled()
-        .then(|| metrics::Metrics::new(service.clone(), lifecycle.clone(), &backups));
+    let metrics = config.metrics_enabled().then(|| {
+        metrics::Metrics::new(
+            service.clone(),
+            lifecycle.clone(),
+            &backups,
+            config.listener_tls().map(|tls| &**tls),
+        )
+    });
     let mut router = axum::Router::new()
         .route(
             api::Route::Health.as_str(),
@@ -390,6 +403,10 @@ fn build_router_from_service(
         .route(
             api::Route::Batch.as_str(),
             post(api::batch).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::Route::Import.as_str(),
+            post(bulk::import).layer(DefaultBodyLimit::disable()),
         )
         .route(
             api::Route::FeederSession.as_str(),
@@ -476,6 +493,10 @@ fn build_router_from_service(
         .route(
             api::GraphRoute::Replace.as_str(),
             post(backup::replace).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
+        )
+        .route(
+            api::GraphRoute::Import.as_str(),
+            post(graph_data::import).layer(DefaultBodyLimit::disable()),
         )
         .route(api::Route::Backups.as_str(), get(backup::list))
         .route(api::Route::Backup.as_str(), get(backup::get))

@@ -34,15 +34,35 @@
 //! runs it with `sh -c` while it holds the answer or the request, for
 //! example a command that moves or kills the etcd leader.
 //! `scripts/etcd-stall-check.sh` runs this file against a three-member
-//! etcd, once with a leader move and once with a leader kill. The other
-//! endpoints of `KNOTREL_TEST_ETCD_ENDPOINTS` remain the node's fallbacks.
+//! etcd, once with a leader move and once with a leader kill. The node
+//! under test has the proxy as its only endpoint: since knotrel 1.8.0 a
+//! read that one member leaves unanswered is sent again to another member,
+//! and the operation then succeeds. With a single endpoint a read gets one
+//! attempt, as before, so a lost read still ends the operation. After a
+//! leader kill the node reaches etcd again once the member behind the proxy
+//! is back; its retries keep trying while that lasts.
 //!
-//! The proxy cannot see inside TLS, so it counts exchanges, a request
-//! followed by its answer. It does not know in advance which exchange of an
-//! operation is the write, so each test tries exchange 1, 2, 3 and so on
-//! on a fresh connection. A lost read ends the operation with
+//! The proxy cannot see inside TLS, so it counts exchanges, a flight of
+//! the client followed by the answer. It does not know in advance which
+//! exchange of an operation is the write, so each test tries exchange 1, 2,
+//! 3 and so on on a fresh connection. A lost read ends the operation with
 //! `Unavailable` and changes nothing, so the search is safe. It stops at
 //! the first exchange that ends in `OutcomeUnknown`, which is the write.
+//! An operation that succeeds although its planned exchange was held or
+//! lost fails the test: the node must have sent something again.
+//!
+//! **The TLS handshake is not an exchange.** A client flight that starts
+//! with a TLS handshake record (content type 22) carries no request: it
+//! is the ClientHello. Holding it would only make the connection fail before
+//! any request was sent (with several endpoints, since knotrel 1.8.0, the
+//! node would connect to another one instead and succeed with nothing sent
+//! twice). So the proxy forwards such flights and
+//! counts only the others. The node negotiates TLS 1.3 with etcd (its
+//! client offers 1.3 and 1.2; etcd's Go server picks 1.3), where the
+//! handshake has one such flight: the client's next flight is encrypted and
+//! already carries its Finished, and may carry the request, so it counts as
+//! an exchange. Every test checks that each connection had exactly one
+//! handshake flight; with TLS 1.2 there would be two, and the test fails.
 //!
 //! Settings are those of `tests/etcd_faults.rs`; without them each test
 //! returns at once.
@@ -104,12 +124,18 @@ struct State {
     hit: bool,
     /// Bytes etcd answered to a held request after its release.
     late_answer: Option<usize>,
+    /// The most client flights that started with a TLS handshake record on
+    /// one connection: 1 with TLS 1.3, 2 with TLS 1.2.
+    handshake_flights: usize,
     hook: Option<std::thread::JoinHandle<()>>,
     /// Incremented by each [`Proxy::arm`]. A plan applies only to
     /// connections accepted after it was armed, never to an older one that
     /// is still closing.
     generation: u64,
 }
+
+/// The content type of a TLS handshake record (RFC 8446, section 5.1).
+const TLS_HANDSHAKE: u8 = 22;
 
 /// A TCP proxy in front of one etcd endpoint.
 #[derive(Clone)]
@@ -159,6 +185,25 @@ impl Proxy {
 
     fn hit(&self) -> bool {
         self.state().hit
+    }
+
+    /// Panics unless every connection since [`Proxy::arm`] used TLS 1.3:
+    /// one handshake flight of the client (see the module documentation).
+    fn assert_tls13(&self) {
+        let flights = self.state().handshake_flights;
+        assert!(
+            flights <= 1,
+            "{flights} handshake flights on one connection: not TLS 1.3"
+        );
+    }
+
+    /// Records a client flight that starts with a TLS handshake record, the
+    /// `count`th on its connection.
+    fn handshake_flight(&self, generation: u64, count: usize) {
+        let mut state = self.state();
+        if state.generation == generation {
+            state.handshake_flights = state.handshake_flights.max(count);
+        }
     }
 
     /// Delivers a held request to etcd.
@@ -218,6 +263,7 @@ impl Proxy {
         let mut release = self.release.subscribe();
         let (mut cbuf, mut sbuf) = (vec![0u8; 16 * 1024], vec![0u8; 16 * 1024]);
         let mut from_client = false;
+        let mut handshake_flights = 0;
         let mut lose_this = false;
         let mut dropping = false;
         let mut held: Option<Vec<u8>> = None;
@@ -240,10 +286,17 @@ impl Proxy {
                     Ok(n) => {
                         if !from_client {
                             from_client = true;
-                            let (lose, hold) = self.next_exchange(generation);
-                            lose_this = lose;
-                            if hold {
-                                held = Some(Vec::new());
+                            if cbuf[0] == TLS_HANDSHAKE {
+                                // Not an exchange: no request can be in it.
+                                handshake_flights += 1;
+                                self.handshake_flight(generation, handshake_flights);
+                                lose_this = false;
+                            } else {
+                                let (lose, hold) = self.next_exchange(generation);
+                                lose_this = lose;
+                                if hold {
+                                    held = Some(Vec::new());
+                                }
                             }
                         }
                         if let Some(buffer) = held.as_mut() {
@@ -307,10 +360,9 @@ fn hook() -> Option<std::thread::JoinHandle<()>> {
 
 /// A node's connection through the proxy, with the other endpoints as
 /// fallbacks and the client timeout of the check.
+/// A node whose only endpoint is the proxy (see the module documentation).
 fn through(etcd: &Etcd, proxy: &Proxy) -> EtcdControlPlane {
-    let mut endpoints = vec![proxy.url.clone()];
-    endpoints.extend(etcd.endpoints().iter().skip(1).cloned());
-    etcd.connect_to(endpoints, STALL)
+    etcd.connect_to(vec![proxy.url.clone()], STALL)
 }
 
 /// Repeats `op` while etcd is unavailable (an election), up to [`SETTLE`].
@@ -354,6 +406,7 @@ where
         // member behind the proxy, which closes the connection.
         let waited = started.elapsed();
         proxy.hook_done().await;
+        proxy.assert_tls13();
         match result {
             Err(ControlPlaneError::OutcomeUnknown(detail)) => {
                 assert!(
@@ -381,7 +434,7 @@ where
 
 /// Waits until the etcd member behind the proxy answers through it. After
 /// the hook killed and restarted that member, a fresh connection would
-/// otherwise fall back to another endpoint and miss the planned fault.
+/// otherwise fail on it before the planned exchange.
 async fn proxy_ready(etcd: &Etcd, proxy: &Proxy) {
     proxy.arm(Plan::Pass);
     let until = Instant::now() + SETTLE;

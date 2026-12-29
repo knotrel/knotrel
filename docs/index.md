@@ -2,7 +2,7 @@
 layout: home
 title: Knotrel Documentation
 body_class: home
-release: v1.7.0
+release: v1.8.0
 ---
 <p class="eyebrow">Architecture</p>
 

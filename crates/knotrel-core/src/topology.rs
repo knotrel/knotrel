@@ -870,8 +870,8 @@ impl LifecycleGraph {
 
     /// Incremental engine construction through
     /// [`ConnectivityGraph::try_from_edges`]: vertices in `order`, then the
-    /// effective edges. `O(V + E)` catalog work plus one engine insertion per
-    /// effective edge. Used for engines other than `compact-bfs` and as the
+    /// effective edges. `O(V + E)` catalog work plus the engine's own bulk
+    /// construction. Used for engines other than `compact-bfs` and as the
     /// differential reference in tests.
     fn build_engine_incremental(
         engine: EngineConfig,

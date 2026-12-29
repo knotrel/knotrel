@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Knotrel internal listener (cluster mode)
-  version: 1.7.0
+  version: 1.8.0
   description: |
     **Experimental, new in 1.5. For cluster nodes only; these routes may change between
     releases.** Clients never call them, and they are not part of the client API described in
@@ -44,6 +44,19 @@ info:
     values of the open transfer exactly. With internal mutual TLS, the client certificate must
     also identify the destination the headers name. Checksums in the checkpoint and log formats detect
     corruption in transit; they do not detect tampering, which the channel prevents.
+
+    **Control-plane layout 2 (new in 1.8).** On layout 2 each node writes only its own keys
+    ([ADR 0037](architecture/0037-per-node-write-isolation.md) decision 3), so a migration
+    record is written by its source, not by the destination that coordinates the move. The
+    destination sends the four steps the source writes to the source's listener: `begin` opens
+    the record with the transfer token the destination generated, only for a pending move
+    request the source recorded as the graph's owner that names this destination; `commit`
+    and `abort` are written for the open migration's token; `clear` removes a record once the
+    move ended. The answer of a step is that of the source's control plane: a conflict, which
+    changed nothing, is 409 `migration_conflict` naming it, and an unknown outcome is 503
+    `migration_outcome_unknown`, which the destination settles by reading the record. A node
+    on layout 1 refuses these routes with 403 `transfer_refused`; there the destination writes
+    the record itself.
 
     **Two kinds of move.** A durable graph moves as its newest checkpoint and the later log
     records: open the transfer, read the checkpoint and the records, then cut over. A
@@ -248,9 +261,9 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           description: |
-            `transfer_unavailable`: the cluster catalog cannot be read, or P is not recorded
-            yet (the source records it again, for example once a snapshot in progress ends, or
-            settles the move); retry.
+            `transfer_unavailable`: the cluster catalog cannot be read, the graph was evicted
+            from memory and cannot be loaded now, or P is not recorded yet (the source records
+            it again, for example once a snapshot in progress ends, or settles the move); retry.
           content:
             application/json:
               schema:
@@ -304,6 +317,183 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /internal/v1/transfers/{graph_id}/begin:
+    post:
+      operationId: beginTransfer
+      summary: Open the migration record on the source (layout 2)
+      description: |
+        Control-plane layout 2 only. The source opens the migration record of the graph to the
+        destination the headers name, at the epoch they name, with their transfer token, which
+        later requests present. Only for a pending move request the source recorded, as the
+        graph's owner, that names this destination: a node cannot make itself a move's
+        destination. The source must own the graph at that epoch. The token is never logged.
+        Repeated with the same token after a lost answer, it answers the record that token
+        opened; another token never replaces an open record. With
+        `KNOTREL_CLUSTER_INTERNAL_TLS=off` the caller's identity is only claimed: the step
+        must carry the destination's signature (`X-Knotrel-Transfer-Step-Signature`, ADR 0052,
+        proposed); see the threat model (T8.22).
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
+      responses:
+        '200':
+          $ref: '#/components/responses/StepWritten'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/StepRefused'
+        '404':
+          description: Cluster mode is off (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `migration_conflict`, nothing written: `move_request_not_found` (no pending move
+            request of this source names this destination, for example once withdrawn),
+            `migration_aborted` (this request was begun with this token before, and that move
+            ended), `not_owner`, `epoch_mismatch`, `graph_not_found`, `migration_open` or another
+            conflict of the source's control plane.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/StepUnavailable'
+  /internal/v1/transfers/{graph_id}/commit:
+    post:
+      operationId: commitTransfer
+      summary: Commit the move on the source (layout 2)
+      description: |
+        Control-plane layout 2 only. The destination, once it published its copy at the final
+        position P, has the source commit the move: the record, in cutover at the revision of
+        `X-Knotrel-Migration-Revision`, records the commit. The source then stops serving the
+        graph and releases its claim, as after a commit on layout 1. A commit repeated after a
+        lost answer is refused with the move's outcome.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+        - $ref: '#/components/parameters/Revision'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
+      responses:
+        '200':
+          $ref: '#/components/responses/StepWritten'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/StepRefused'
+        '404':
+          description: Cluster mode is off (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `migration_conflict`, nothing written: `migration_committed` or
+            `migration_aborted` (the move already ended), `migration_not_found` (no record of
+            this move remains), `revision_mismatch` (the record changed, or is not in cutover),
+            or `epoch_mismatch`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/StepUnavailable'
+  /internal/v1/transfers/{graph_id}/abort:
+    post:
+      operationId: abortTransfer
+      summary: Abort the move on the source (layout 2)
+      description: |
+        Control-plane layout 2 only. The destination has the source abort the move before the
+        commit, the record at the revision of `X-Knotrel-Migration-Revision`; the source then
+        clears the record and resumes writes. A restarted destination presents the token it
+        recorded before the move began. An abort repeated after a lost answer is refused with
+        `migration_not_found`.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+        - $ref: '#/components/parameters/Revision'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
+      responses:
+        '200':
+          $ref: '#/components/responses/StepWritten'
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/StepRefused'
+        '404':
+          description: Cluster mode is off (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `migration_conflict`, nothing written: `migration_committed` (the move cannot be
+            aborted any more), `migration_aborted`, `migration_not_found` or
+            `revision_mismatch`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/StepUnavailable'
+  /internal/v1/transfers/{graph_id}/clear:
+    post:
+      operationId: clearTransfer
+      summary: Clear an ended migration record on the source (layout 2)
+      description: |
+        Control-plane layout 2 only. The source removes the record of the move the headers
+        name once it ended: aborted, or committed and claimed since by the destination. A
+        record still open, or committed and not claimed yet, is left alone, and the answer is
+        the same. The source also clears these records by itself.
+      parameters:
+        - $ref: '#/components/parameters/GraphId'
+        - $ref: '#/components/parameters/Epoch'
+        - $ref: '#/components/parameters/Destination'
+        - $ref: '#/components/parameters/Token'
+        - $ref: '#/components/parameters/Revision'
+        - $ref: '#/components/parameters/StepKid'
+        - $ref: '#/components/parameters/StepSignature'
+      responses:
+        '200':
+          description: The record is cleared if the move ended.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+        '400':
+          $ref: '#/components/responses/InvalidTransferRequest'
+        '403':
+          $ref: '#/components/responses/StepRefused'
+        '404':
+          description: Cluster mode is off (`not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            `migration_conflict` `migration_not_found`: no record of this move remains.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/StepUnavailable'
   /internal/v1/backups:
     get:
       operationId: listNodeBackups
@@ -417,6 +607,44 @@ components:
       schema:
         type: string
         pattern: '^[0-9]+$'
+    Revision:
+      name: X-Knotrel-Migration-Revision
+      in: header
+      required: true
+      description: |
+        The migration record's revision the step expects, a decimal integer, as the
+        destination last read it (layout 2).
+      schema:
+        type: string
+        pattern: '^[0-9]+$'
+    StepKid:
+      name: X-Knotrel-Transfer-Step-Kid
+      in: header
+      required: true
+      description: |
+        The identifier of the destination's signing key that signed the step (layout 2,
+        ADR 0052): the key registered at `admin/keys/<destination>/<kid>`, 32
+        lowercase hexadecimal characters for a node's Ed25519 key.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{1,64}$'
+    StepSignature:
+      name: X-Knotrel-Transfer-Step-Signature
+      in: header
+      required: true
+      description: |
+        The destination's Ed25519 signature of the step, 128 lowercase hexadecimal characters
+        (layout 2, ADR 0052). It signs, under the domain `knotrel/v1/transfer-step`,
+        the step, the cluster's layout identifier, the graph, the epoch, the source, the
+        destination, the SHA-256 of the transfer token, a revision and the key identifier. The
+        revision is, for `begin`, that of the pending move request the step answers (not sent:
+        the source reads the request), and otherwise that of
+        `X-Knotrel-Migration-Revision` (0 without one). The source checks it, before it reads
+        the graph or writes anything for the step, against the destination's key record read
+        at etcd's current revision, which must be active; in both internal TLS modes.
+      schema:
+        type: string
+        pattern: '^[0-9a-f]{128}$'
     Destination:
       name: X-Knotrel-Transfer-Destination
       in: header
@@ -453,13 +681,50 @@ components:
             $ref: '#/components/schemas/Error'
     TransferUnavailable:
       description: |
-        The cluster catalog cannot check the request, or the source's storage failed
-        (`transfer_unavailable`); retry.
+        The cluster catalog cannot check the request, the source's storage failed, or the
+        graph was evicted from memory and cannot be loaded now (`transfer_unavailable`); retry.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    StepWritten:
+      description: The source wrote the step.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/StepWritten'
+    StepRefused:
+      description: |
+        `transfer_refused`, nothing written: the node runs control-plane layout 1, where the
+        destination writes the record; or the step's signature is missing, malformed, made
+        with a key that is not an active key of the destination the request names, or made
+        for another step, move, epoch, token or revision (ADR 0052); or, for
+        `commit` and `abort`, the token does not match the open migration; or, with internal
+        mutual TLS, the client certificate does not identify the destination the request
+        names.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    StepUnavailable:
+      description: |
+        `transfer_unavailable`: the source's control plane cannot be reached, so neither the
+        destination's key nor anything else could be read, and nothing was written; retry. `migration_outcome_unknown`: the step may or may not have been written;
+        read the record.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    StepWritten:
+      type: object
+      required: [revision]
+      additionalProperties: false
+      properties:
+        revision:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The migration record's revision after the step, as a decimal string.
     TransferOpened:
       type: object
       required: [checkpoint_position]
@@ -559,6 +824,32 @@ components:
               $ref: '#/components/schemas/ErrorCode'
             message:
               type: string
+            conflict:
+              description: |
+                With `migration_conflict`: the conflict of the source's control plane, which
+                changed nothing. A destination reads an unknown name as a refusal.
+              type: string
+              enum:
+                - graph_not_found
+                - not_owner
+                - epoch_mismatch
+                - claim_not_held
+                - migration_in_cutover
+                - migration_open
+                - migration_not_found
+                - migration_committed
+                - migration_aborted
+                - move_requested
+                - move_request_not_found
+                - node_draining
+                - epoch_exhausted
+                - revision_mismatch
+                - transfer_refused
+            detail:
+              description: |
+                With `not_owner` the owner's node identifier, with `move_requested` the
+                destination's, and with `epoch_mismatch` the current epoch as a decimal string.
+              type: string
     ErrorCode:
       type: string
       enum:
@@ -572,6 +863,8 @@ components:
         - transfer_gap
         - move_ended
         - transfer_unavailable
+        - migration_conflict
+        - migration_outcome_unknown
         - invalid_backup_listing
         - cluster_discovery_disabled
         - backups_disabled

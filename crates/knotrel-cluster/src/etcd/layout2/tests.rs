@@ -105,6 +105,20 @@ impl Env {
         eprint!("{}", String::from_utf8_lossy(&output.stdout));
         assert!(output.status.success(), "hook {name} failed: {output:?}");
     }
+
+    /// Runs a fault hook while the test is already failing: reports a
+    /// failure instead of panicking again, which would abort the run.
+    fn hook_while_failing(&self, name: &str, args: &[&str]) {
+        match std::process::Command::new(self.hooks.join(name))
+            .args(args)
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                eprint!("{}", String::from_utf8_lossy(&output.stdout));
+            }
+            other => eprintln!("hook {name} failed after the test failed: {other:?}"),
+        }
+    }
 }
 
 /// Resets etcd: authentication off, no user or role but root, no lease, no
@@ -234,6 +248,15 @@ async fn join(env: &Env, operator: &Operator, name: &str) -> Node {
         .provision(&x, &password, Some(&signer.public_key().expect("ed25519")))
         .await
         .expect("provisions");
+    connect(env, operator, name, pkcs8).await
+}
+
+/// Connects provisioned node `name` with a new client and registers it
+/// under a new lease, as a restarted server does.
+async fn connect(env: &Env, operator: &Operator, name: &str, pkcs8: Vec<u8>) -> Node {
+    let x = id(name);
+    let signer = Signer::ed25519_from_pkcs8(&x, &pkcs8).expect("parses");
+    let password = format!("{name}-password");
     let cp = Arc::new(EtcdLayout2::new(
         Store {
             etcd: env.client(name, &password),
@@ -552,6 +575,194 @@ async fn exclusion_then_adoption() {
     operator.readmit(&a.id).await.expect("readmits");
 }
 
+/// ADR 0051 on etcd: a holder excluded during its cutover. Its commit,
+/// built before the exclusion and delivered after, is refused for lack of
+/// permission; once the exclusion is complete the graph is adopted over the
+/// open cutover, and readers no longer show the abandoned move.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_holder_excluded_in_its_cutover_cannot_commit_and_is_adopted() {
+    use super::TestFault::HoldRequest;
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let record =
+        a.cp.begin_migration(NewMigration {
+            graph: g.clone(),
+            source: a.id.clone(),
+            destination: b.id.clone(),
+            token: TransferToken::generate().expect("token"),
+        })
+        .await
+        .expect("begins");
+    let record =
+        a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+            .await
+            .expect("cuts over");
+    // Held: a's commit, built and authorized before the exclusion.
+    a.cp.faults.arm(HoldRequest);
+    unknown(a.cp.commit_migration(g.clone(), record.revision).await);
+    let ttl = Duration::from_secs(TTL_SECS);
+    let exclusion = operator.exclude(&a.id, ttl, 0.01).await.expect("excludes");
+    let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+    assert!(
+        matches!(&late[0], Err(failure) if super::is_permission_denied(failure)),
+        "{late:?}"
+    );
+    let open =
+        c.cp.migration(g.clone())
+            .await
+            .unwrap()
+            .expect("still open");
+    assert!(
+        matches!(open.value.state, crate::MigrationState::Cutover { .. }),
+        "{open:?}"
+    );
+    // Once the exclusion is complete, the adoption ignores the cutover.
+    tokio::time::sleep_until(exclusion.complete_at.into()).await;
+    operator.assign_adoption(&g, &c.id).await.expect("assigns");
+    let entry = c.cp.graph(g.clone()).await.unwrap().expect("entry");
+    let claim =
+        c.cp.adopt(
+            ClaimRequest {
+                graph: g.clone(),
+                node: c.id.clone(),
+                lease: c.lease,
+                expected_epoch: entry.value.epoch,
+            },
+            a.id.clone(),
+        )
+        .await
+        .expect("c adopts over the abandoned cutover");
+    assert_eq!(claim.value.owner, c.id);
+    assert_eq!(owner(&b, &g).await, Some(c.id.clone()));
+    assert_eq!(b.cp.migration(g.clone()).await.unwrap(), None);
+    operator.readmit(&a.id).await.expect("readmits");
+}
+
+/// ADR 0051 on etcd: the adoption record outlives the exclusion. a is
+/// excluded in its cutover with a commit held since the cutover; the
+/// operator's record names c; c does not adopt; a is readmitted and
+/// restarts. Then, in turn: c adopts first; a aborts and claims g again
+/// before c tries; a commits before c tries. a's held commit, delivered
+/// last, never applies: it compares a's claim, which the lease revoke
+/// deleted, even though a's write role is back.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn an_adoption_record_that_outlives_the_exclusion_stays_safe() {
+    use super::TestFault::HoldRequest;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Order {
+        AdoptFirst,
+        AbortThenClaim,
+        CommitFirst,
+    }
+    for order in [Order::AdoptFirst, Order::AbortThenClaim, Order::CommitFirst] {
+        let env = env();
+        let operator = reset(&env).await;
+        let a = join(&env, &operator, "a").await;
+        let b = join(&env, &operator, "b").await;
+        let c = join(&env, &operator, "c").await;
+        let g = gid("g");
+        create_active(&a, &g).await;
+        let record =
+            a.cp.begin_migration(NewMigration {
+                graph: g.clone(),
+                source: a.id.clone(),
+                destination: b.id.clone(),
+                token: TransferToken::generate().expect("token"),
+            })
+            .await
+            .expect("begins");
+        let record =
+            a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+                .await
+                .expect("cuts over");
+        a.cp.faults.arm(HoldRequest);
+        unknown(a.cp.commit_migration(g.clone(), record.revision).await);
+        let ttl = Duration::from_secs(TTL_SECS);
+        let exclusion = operator.exclude(&a.id, ttl, 0.01).await.expect("excludes");
+        tokio::time::sleep_until(exclusion.complete_at.into()).await;
+        operator.assign_adoption(&g, &c.id).await.expect("assigns");
+        let entry = c.cp.graph(g.clone()).await.unwrap().expect("entry");
+        let request = ClaimRequest {
+            graph: g.clone(),
+            node: c.id.clone(),
+            lease: c.lease,
+            expected_epoch: entry.value.epoch,
+        };
+        operator.readmit(&a.id).await.expect("readmits");
+        // a restarts: a new client, a new lease, a new registration.
+        let a2 = connect(&env, &operator, "a", a.pkcs8.clone()).await;
+        let adoption = match order {
+            Order::AdoptFirst => c.cp.adopt(request, a.id.clone()).await,
+            Order::AbortThenClaim => {
+                a2.cp
+                    .abort_migration(g.clone(), record.revision)
+                    .await
+                    .expect("a aborts its own move");
+                let entry = a2.cp.graph(g.clone()).await.unwrap().expect("entry");
+                a2.cp
+                    .claim(ClaimRequest {
+                        graph: g.clone(),
+                        node: a2.id.clone(),
+                        lease: a2.lease,
+                        expected_epoch: entry.value.epoch,
+                    })
+                    .await
+                    .expect("a claims g again");
+                c.cp.adopt(request, a.id.clone()).await
+            }
+            Order::CommitFirst => {
+                a2.cp
+                    .commit_migration(g.clone(), record.revision)
+                    .await
+                    .expect("a commits its own move");
+                c.cp.adopt(request, a.id.clone()).await
+            }
+        };
+        let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+        assert!(!succeeded(&late[0]), "{order:?}: {late:?}");
+        let holder =
+            b.cp.claim_of(g.clone())
+                .await
+                .unwrap()
+                .map(|claim| claim.value.owner);
+        match order {
+            Order::AdoptFirst => {
+                assert!(adoption.is_ok(), "{adoption:?}");
+                assert_eq!(holder, Some(c.id.clone()));
+                assert_eq!(b.cp.migration(g.clone()).await.unwrap(), None);
+            }
+            Order::AbortThenClaim => {
+                // a's claim moved the epoch past the record's.
+                assert!(
+                    matches!(
+                        adoption,
+                        Err(ControlPlaneError::Conflict(Conflict::EpochMismatch { .. }))
+                    ),
+                    "{adoption:?}"
+                );
+                assert_eq!(holder, Some(a.id.clone()));
+            }
+            Order::CommitFirst => {
+                assert!(
+                    matches!(
+                        adoption,
+                        Err(ControlPlaneError::Conflict(Conflict::NotOwner { .. }))
+                    ),
+                    "{adoption:?}"
+                );
+                assert_eq!(owner(&b, &g).await, Some(b.id.clone()));
+            }
+        }
+    }
+}
+
 /// Two operator tools assign the same graph to different nodes at once
 /// (ADR 0047 decision 2): at most one candidate adopts, and the graph has
 /// one holder.
@@ -630,11 +841,34 @@ async fn concurrent_admissions_stop_at_the_limit() {
             .map(|(tool, x)| tool.provision(x, "password", None)),
     )
     .await;
+    let raced = results.iter().filter(|result| result.is_ok()).count();
+    eprintln!("admitted {raced} of 8 in the race: {results:?}");
+    assert!(raced <= limit, "{results:?}");
+    // A tool that is not answered (etcd refused a user or role change made
+    // while the others changed the auth store, "revision of auth store is
+    // old", twice; or its list write lost too many compares) tries again,
+    // as an operator would and as the CLI does; provisioning is idempotent.
+    // It ends admitted or refused for the limit.
+    let mut results = results;
+    for (at, result) in results.iter_mut().enumerate() {
+        let mut tries = 0;
+        while matches!(
+            result,
+            Err(ControlPlaneError::Unavailable(_) | ControlPlaneError::OutcomeUnknown(_))
+        ) {
+            tries += 1;
+            assert!(tries <= 10, "{}: {result:?}", nodes[at]);
+            *result = tools[at].provision(&nodes[at], "password", None).await;
+        }
+    }
     let admitted = results.iter().filter(|result| result.is_ok()).count();
-    eprintln!("admitted {admitted} of 8: {results:?}");
-    assert_eq!(admitted, limit);
+    eprintln!("admitted {admitted} of 8 after the undecided tools retried");
+    assert_eq!(admitted, limit, "{results:?}");
     for refused in results.iter().filter_map(|result| result.as_ref().err()) {
-        assert!(matches!(refused, ControlPlaneError::Invalid(m) if m.contains("at most 5 nodes")));
+        assert!(
+            matches!(refused, ControlPlaneError::Invalid(m) if m.contains("at most 5 nodes")),
+            "{refused:?}"
+        );
     }
     let snap = tools[0].store.base().await.expect("reads");
     assert_eq!(snap.members.len(), limit);
@@ -765,6 +999,7 @@ async fn writes_survive_leader_changes_and_partitions() {
     let operator = reset(&env).await;
     let a = join(&env, &operator, "a").await;
     let b = join(&env, &operator, "b").await;
+    let _reconnect = Reconnect(&env, "1");
     let faults: [(&str, &[&str]); 5] = [
         ("leader-move.sh", &[]),
         ("leader-kill.sh", &[]),
@@ -818,12 +1053,270 @@ async fn writes_survive_leader_changes_and_partitions() {
     assert!(page.entries.iter().all(|entry| entry.value.owner == a.id));
 }
 
+/// Reconnects member e`<i>` when dropped, then waits until each member can
+/// lead and is heard by the other two (`settle.sh`), so the next test
+/// starts from a whole cluster, also when this one failed. A reconnected
+/// member can keep stale connections to its peers for up to about 25 s, and
+/// a leader moved to it meanwhile is not heard.
+struct Reconnect<'a>(&'a Env, &'static str);
+
+impl Drop for Reconnect<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.hook_while_failing("partition.sh", &[self.1, "off"]);
+            self.0.hook_while_failing("settle.sh", &[]);
+        } else {
+            self.0.hook("partition.sh", &[self.1, "off"]);
+            self.0.hook("settle.sh", &[]);
+        }
+    }
+}
+
+/// A node whose etcd member falls silent keeps its lease, goes on writing
+/// and keeps its watch, through the other two members (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_member_falls_silent() {
+    member_stops_serving(Cut::Whole).await;
+}
+
+/// A node whose etcd member leads and loses its peers, while the node still
+/// reaches it, keeps its lease, goes on writing and keeps its watch (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_leading_member_loses_its_peers() {
+    member_stops_serving(Cut::PeersOfTheLeader).await;
+}
+
+/// A node whose etcd member follows and loses its peers, while the node
+/// still reaches it, keeps its lease, goes on writing and keeps its watch
+/// (#409).
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_node_keeps_its_lease_and_watch_when_its_following_member_loses_its_peers() {
+    member_stops_serving(Cut::PeersOfAFollower).await;
+}
+
+/// How member e1 stops serving in [`member_stops_serving`].
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// e1 loses its network. With Docker Desktop, connections to it are
+    /// accepted by the port forwarding and never answered; with Docker on
+    /// Linux, its port proxy breaks open connections and refuses new ones.
+    Whole,
+    /// e1 leads, then loses its peers; the node still reaches it.
+    PeersOfTheLeader,
+    /// e1 follows, then loses its peers; the node still reaches it.
+    PeersOfAFollower,
+}
+
+/// Member e1 stops serving as `cut` says; the node keeps its lease, goes on
+/// writing and keeps its watch, through the other two members.
+///
+/// Deterministic: every member answers at first, so the node's catalog and
+/// lease connections and its watch all go to e1, the first endpoint; e1 is
+/// cut off right after a renewal. The lease has the server's timing
+/// (10 s, renewed every 3 s and 1 s after a failure, local deadline 9 s
+/// after sending the renewal), with the default 5 s request timeout. Before
+/// the fix the renewals stayed on e1 until the deadline passed.
+async fn member_stops_serving(cut_how: Cut) {
+    use crate::model::{Change, WatchScope};
+
+    const RENEW_EVERY: Duration = Duration::from_secs(3);
+    const RETRY: Duration = Duration::from_secs(1);
+    const LOCAL: Duration = Duration::from_secs(9);
+    let env = env();
+    assert_eq!(
+        env.config().request_timeout,
+        EtcdConfig::DEFAULT_REQUEST_TIMEOUT
+    );
+    let operator = reset(&env).await;
+    match cut_how {
+        Cut::Whole => {}
+        Cut::PeersOfTheLeader => env.hook("leader-move.sh", &["1"]),
+        Cut::PeersOfAFollower => env.hook("leader-move.sh", &["2"]),
+    }
+    let a = join(&env, &operator, "a").await;
+    // The server-paced lease has a client of its own, as node a, whose
+    // only traffic is its renewals: its pooled lease connection to e1 is
+    // the one that falls silent, with no other call to notice it first.
+    let renewer = env.client("a", "a-password");
+    let lease = renewer
+        .grant_lease(LeaseTtl::from_secs(10).unwrap())
+        .await
+        .expect("grants")
+        .lease;
+    create(&a, &gid("before")).await.expect("creates");
+    let start = a.cp.current_revision().await.expect("reads");
+    let mut watcher =
+        a.cp.watch(WatchScope::Catalog, start)
+            .await
+            .expect("watches");
+    let sent = Instant::now();
+    renewer.keep_alive(lease).await.expect("renews");
+    let mut deadline = sent + LOCAL;
+    let how = match cut_how {
+        Cut::Whole => "on",
+        Cut::PeersOfTheLeader | Cut::PeersOfAFollower => "peers",
+    };
+    env.hook("partition.sh", &["1", how]);
+    let _reconnect = Reconnect(&env, "1");
+    let cut = Instant::now();
+    eprintln!("{cut_how:?}");
+
+    // The server's renewal loop, for 25 s.
+    let renewing = async {
+        let mut pause = RENEW_EVERY;
+        let mut failures = 0;
+        while cut.elapsed() < Duration::from_secs(25) {
+            tokio::time::sleep(pause).await;
+            let sent = Instant::now();
+            let renewed = renewer.keep_alive(lease).await;
+            assert!(
+                Instant::now() < deadline,
+                "the lease deadline passed {:?} after e1 was cut off",
+                cut.elapsed()
+            );
+            eprintln!(
+                "renewal at {:.2} s after the cut: {} in {} ms",
+                (sent - cut).as_secs_f64(),
+                if renewed.is_ok() { "renewed" } else { "failed" },
+                sent.elapsed().as_millis()
+            );
+            if renewed.is_ok() {
+                deadline = sent + LOCAL;
+                pause = RENEW_EVERY;
+            } else {
+                failures += 1;
+                pause = RETRY;
+            }
+        }
+        failures
+    };
+    // Creations while e1 is cut off: a pooled connection to e1 costs one
+    // request timeout, then another member answers.
+    let writing = async {
+        let mut slowest = Duration::ZERO;
+        for i in 0..4 {
+            let g = gid(&format!("during-{i}"));
+            let began = Instant::now();
+            loop {
+                assert!(
+                    began.elapsed() < Duration::from_secs(12),
+                    "{g} not created in 12 s"
+                );
+                match create(&a, &g).await {
+                    Ok(_) | Err(ControlPlaneError::Conflict(Conflict::GraphExists)) => break,
+                    Err(
+                        ControlPlaneError::OutcomeUnknown(_) | ControlPlaneError::Unavailable(_),
+                    ) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    Err(other) => panic!("{g}: {other:?}"),
+                }
+            }
+            slowest = slowest.max(began.elapsed());
+        }
+        eprintln!(
+            "slowest creation while e1 was cut off: {} ms",
+            slowest.as_millis()
+        );
+        // The watch delivers the first of them. Where the cut leaves e1's
+        // connections open and silent (Docker Desktop's port forwarding),
+        // the watch leaves e1 by itself. Where it breaks them (Docker's
+        // port proxy on Linux), the watch reports Unavailable, and the node
+        // watches again from `start`, as the server's watch consumers do:
+        // no event after `start` is missed. Any other error fails.
+        let watched = gid("during-0");
+        let began = Instant::now();
+        let limit = began + Duration::from_secs(30);
+        let mut path = "silent";
+        loop {
+            let next = tokio::time::timeout_at(limit.into(), watcher.next())
+                .await
+                .expect("the watch delivered the event within 30 s");
+            let event = match next {
+                Ok(event) => event,
+                Err(ControlPlaneError::Unavailable(why)) => {
+                    eprintln!(
+                        "the watch broke {:.1} s after the cut ({why}); watching again",
+                        cut.elapsed().as_secs_f64()
+                    );
+                    path = "broken";
+                    watcher = loop {
+                        let opened = tokio::time::timeout_at(
+                            limit.into(),
+                            a.cp.watch(WatchScope::Catalog, start),
+                        )
+                        .await
+                        .expect("the watch reopened within 30 s");
+                        match opened {
+                            Ok(watcher) => break watcher,
+                            Err(ControlPlaneError::Unavailable(why)) => {
+                                eprintln!("reopening the watch: {why}");
+                                tokio::time::sleep(Duration::from_millis(200)).await;
+                            }
+                            Err(other) => panic!("reopening the watch: {other:?}"),
+                        }
+                    };
+                    continue;
+                }
+                Err(other) => panic!("the watch goes on: {other:?}"),
+            };
+            if matches!(&event.change, Change::Graph(entry) if entry.value.graph == watched) {
+                break;
+            }
+        }
+        eprintln!(
+            "watch event for {watched} ({path} path) {} ms after it was looked for, {:.1} s after the cut",
+            began.elapsed().as_millis(),
+            cut.elapsed().as_secs_f64()
+        );
+    };
+    let (failures, ()) = tokio::join!(renewing, writing);
+    eprintln!("renewals that failed while e1 was cut off: {failures}");
+    // Leave the cluster settled for the next test: e1 back, and caught up
+    // with the others (a linearizable read on it alone answers at the
+    // current revision).
+    drop(_reconnect);
+    let target = renewer.current_revision().await.expect("reads");
+    let mut config = env.config();
+    config.endpoints = vec![env.endpoints[0].clone()];
+    let e1 = EtcdControlPlane::connect_with_auth(
+        config,
+        EtcdAuth::password("root", env.password_file("root", ROOT_PASSWORD)),
+    )
+    .expect("connects");
+    let settle = Instant::now();
+    while !matches!(e1.current_revision().await, Ok(revision) if revision >= target) {
+        assert!(
+            settle.elapsed() < Duration::from_secs(60),
+            "e1 did not catch up in 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    eprintln!(
+        "e1 caught up {} ms after it was reconnected",
+        settle.elapsed().as_millis()
+    );
+}
+
 /// Key rotation and revocation (ADR 0045 decision 3, ADR 0047 decisions 6
-/// and 8): an old key is retired only once its handovers are taken, and a
-/// revocation anchors the records its receipts justify.
+/// and 8): an old key is retired only once its handovers are taken, in one
+/// transaction with that check, and a revocation anchors the records whose
+/// receipts the operator confirms, refusing while a holder is neither
+/// confirmed nor stopped. Unknown nodes and keys, a node's only active key
+/// and a key that was retired or revoked coming back are refused.
 #[tokio::test]
 #[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
 async fn key_rotation_retirement_and_revocation() {
+    use crate::layout2::values::{KeyState, Kid};
+    use std::collections::BTreeSet;
+
+    let invalid = |result: ControlPlaneResult<()>, text: &str| match result {
+        Err(ControlPlaneError::Invalid(why)) => assert!(why.contains(text), "{why}"),
+        other => panic!("expected a refusal with {text:?}, got {other:?}"),
+    };
     let env = env();
     let operator = reset(&env).await;
     let a = join(&env, &operator, "a").await;
@@ -831,6 +1324,33 @@ async fn key_rotation_retirement_and_revocation() {
     let g = gid("g");
     create_active(&a, &g).await;
     let old = a.signer();
+    let nobody = BTreeSet::new();
+
+    // Unknown node, unknown key, the only active key.
+    let stranger = ClusterNodeId::new("z").unwrap();
+    invalid(
+        operator.retire_key(&stranger, &old.kid).await.map(drop),
+        "node z is not provisioned",
+    );
+    invalid(
+        operator
+            .retire_key(&a.id, &Kid("00".repeat(16)))
+            .await
+            .map(drop),
+        "has no registered key",
+    );
+    invalid(
+        operator.retire_key(&a.id, &old.kid).await.map(drop),
+        "only active key",
+    );
+    invalid(
+        operator
+            .revoke_key(&a.id, &old.kid, &[], &nobody)
+            .await
+            .map(drop),
+        "only active key",
+    );
+
     // a commits a handover to b, not yet taken.
     let record =
         a.cp.begin_migration(NewMigration {
@@ -845,6 +1365,9 @@ async fn key_rotation_retirement_and_revocation() {
         a.cp.enter_cutover(g.clone(), record.revision, CutoverPosition(0))
             .await
             .unwrap();
+    // The retirement's check reads before the commit (a node still running
+    // its old key), so its write must fail its compare.
+    let stale = operator.store.whole(|_| ()).await.unwrap().0;
     a.cp.commit_migration(g.clone(), record.revision)
         .await
         .unwrap();
@@ -852,25 +1375,46 @@ async fn key_rotation_retirement_and_revocation() {
         .await
         .expect("releases");
     // Rotation: a new key, then the old one may not retire yet.
-    let (_, fresh, _) = new_key();
-    let fresh = Signer::ed25519_from_pkcs8(&a.id, &{
-        let _ = fresh;
+    let fresh = Signer::ed25519_from_pkcs8(
+        &a.id,
         Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
             .unwrap()
-            .as_ref()
-            .to_vec()
-    })
+            .as_ref(),
+    )
     .unwrap();
+    let fresh_public = fresh.public_key().unwrap();
+    operator.add_key(&a.id, &fresh_public).await.expect("adds");
     operator
-        .add_key(&a.id, &fresh.public_key().unwrap())
+        .add_key(&a.id, &fresh_public)
         .await
-        .expect("adds");
+        .expect("again: no change");
+    let stale = {
+        // The same read, with the new key in it: only the handover differs.
+        let mut stale = stale;
+        let now = operator.store.base().await.unwrap();
+        stale.members_rev = now.members_rev;
+        stale
+    };
+    assert!(
+        !operator
+            .key_write(&stale, &a.id, &old.kid, KeyState::Retired)
+            .await
+            .unwrap(),
+        "a retirement checked before the handover was committed must not apply"
+    );
     assert_eq!(
         operator.untaken_under(&old.kid).await.unwrap(),
         vec![g.clone()]
     );
-    assert!(operator.retire_key(&a.id, &old.kid).await.is_err());
-    // b takes over; the old key retires.
+    invalid(
+        operator.retire_key(&a.id, &old.kid).await.map(drop),
+        "signs handovers not yet taken, of graphs g",
+    );
+    let keys = operator.keys_of(&a.id).await.unwrap();
+    assert!(keys.provisioned);
+    assert!(keys.keys.contains(&(old.kid.clone(), KeyState::Active)));
+
+    // b takes over; the old key retires, once.
     let epoch = b.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
     b.cp.claim(ClaimRequest {
         graph: g.clone(),
@@ -880,15 +1424,541 @@ async fn key_rotation_retirement_and_revocation() {
     })
     .await
     .expect("takes over");
-    operator.retire_key(&a.id, &old.kid).await.expect("retires");
-    // Revocation: b's record, justified by a receipt under the old key, is
-    // anchored first and stays current.
-    let anchored = operator
-        .revoke_key(&a.id, &old.kid, None)
+    assert!(!operator.retire_key(&a.id, &old.kid).await.expect("retires"));
+    assert!(operator.retire_key(&a.id, &old.kid).await.expect("again"));
+    invalid(
+        operator
+            .add_key(&a.id, &old.public_key().unwrap())
+            .await
+            .map(drop),
+        "is retired, and a key never becomes active again",
+    );
+
+    // Revocation: b's record is justified by a receipt under the old key.
+    // Nobody confirmed b: refused, nothing written.
+    let plan = operator.revoke_plan(&a.id, &old.kid, &[]).await.unwrap();
+    assert_eq!(plan.held, vec![(g.clone(), b.id.clone())]);
+    assert_eq!(plan.unconfirmed, vec![(g.clone(), b.id.clone())]);
+    assert!(plan.to_anchor.is_empty());
+    invalid(
+        operator
+            .revoke_key(&a.id, &old.kid, &[], &nobody)
+            .await
+            .map(drop),
+        "nobody confirmed: g=b",
+    );
+    invalid(
+        operator
+            .revoke_plan(&a.id, &old.kid, &[(g.clone(), a.id.clone())])
+            .await
+            .map(drop),
+        "--confirm g=a",
+    );
+    // b confirmed: anchored first, and b stays the owner.
+    let confirms = [(g.clone(), b.id.clone())];
+    let plan = operator
+        .revoke_plan(&a.id, &old.kid, &confirms)
+        .await
+        .unwrap();
+    assert_eq!(plan.to_anchor, vec![(g.clone(), b.id.clone())]);
+    assert!(plan.unconfirmed.is_empty());
+    let revoked = operator
+        .revoke_key(&a.id, &old.kid, &confirms, &nobody)
         .await
         .expect("revokes");
-    assert_eq!(anchored, vec![g.clone()]);
+    assert_eq!(revoked.anchored, vec![g.clone()]);
+    assert!(!revoked.already);
     assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+    let again = operator
+        .revoke_key(&a.id, &old.kid, &confirms, &nobody)
+        .await
+        .expect("again");
+    assert!(again.already && again.anchored.is_empty());
+    invalid(
+        operator
+            .add_key(&a.id, &old.public_key().unwrap())
+            .await
+            .map(drop),
+        "is revoked",
+    );
+    invalid(
+        operator.retire_key(&a.id, &old.kid).await.map(drop),
+        "revoked already",
+    );
+}
+
+/// `from` commits a handover of `g` to `to` and releases it, untaken.
+async fn commit_handover(from: &Node, to: &Node, g: &GraphId) {
+    let epoch = from.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
+    let record = from
+        .cp
+        .begin_migration(NewMigration {
+            graph: g.clone(),
+            source: from.id.clone(),
+            destination: to.id.clone(),
+            token: TransferToken::generate().unwrap(),
+        })
+        .await
+        .unwrap();
+    let record = from
+        .cp
+        .enter_cutover(g.clone(), record.revision, CutoverPosition(0))
+        .await
+        .unwrap();
+    from.cp
+        .commit_migration(g.clone(), record.revision)
+        .await
+        .unwrap();
+    from.cp
+        .release(g.clone(), from.id.clone(), epoch)
+        .await
+        .expect("releases");
+}
+
+/// `to` takes the handover of `g` committed to it.
+async fn take(to: &Node, g: &GraphId) {
+    let epoch = to.cp.graph(g.clone()).await.unwrap().unwrap().value.epoch;
+    to.cp
+        .claim(ClaimRequest {
+            graph: g.clone(),
+            node: to.id.clone(),
+            lease: to.lease,
+            expected_epoch: epoch,
+        })
+        .await
+        .expect("takes over");
+}
+
+/// Writes, with `thief`'s own etcd user, a record of `g` copied from
+/// `holder`'s with a receipt to `thief` signed by `stolen` (a leaked
+/// key), handed `bump` epochs later than `holder`'s: 0 ties with it, more
+/// beats it.
+async fn forge(
+    env: &Env,
+    operator: &Operator,
+    thief: &Node,
+    holder: &Node,
+    stolen: &Signer,
+    g: &GraphId,
+    bump: u64,
+) {
+    use crate::layout2::reader::Reader;
+    use crate::layout2::values::{Value, graph_key};
+    let (_, record) = operator
+        .store
+        .whole(|plane| {
+            Reader::untracked(&plane.kv, &plane.ring)
+                .record(&holder.id, g)
+                .map(|(record, _)| record.clone())
+        })
+        .await
+        .unwrap();
+    let mut record = record.expect("the holder's record");
+    let mut payload = record.receipt.as_ref().expect("a receipt").payload.clone();
+    payload.destination = thief.id.clone();
+    payload.handed_epoch = Epoch::new(payload.handed_epoch.get() + bump);
+    record.received = payload.handed_epoch.next().unwrap();
+    record.epoch = record.received;
+    record.receipt = Some(stolen.sign(payload));
+    let key = operator.store.etcd_key(&graph_key(&thief.id, g));
+    let value = super::codec::encode(&Value::Record(Box::new(record)), None);
+    env.client(thief.id.as_str(), &format!("{}-password", thief.id))
+        .call(
+            "/v3/kv/put",
+            &json!({"key": base64_encode(key.as_bytes()), "value": base64_encode(&value)}),
+        )
+        .await
+        .expect("the thief writes in its own namespace");
+}
+
+/// ADR 0047 decision 8: the retirement's check and its write are one
+/// transaction. A handover committed under the key between the check and
+/// the write makes the write fail its compare, read again and refuse; the
+/// destination can still take the graph. (Before this check was atomic,
+/// the key was retired and the handover could never be taken.)
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_retirement_never_strands_a_handover_committed_during_its_check() {
+    let env = env();
+    let operator = Arc::new(reset(&env).await);
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let g = gid("g");
+    create_active(&a, &g).await;
+    let old = a.signer();
+    let (fresh, _, _) = new_key();
+    let fresh = Signer::ed25519_from_pkcs8(&a.id, &fresh).unwrap();
+    operator
+        .add_key(&a.id, &fresh.public_key().unwrap())
+        .await
+        .expect("adds");
+    // The retirement reads (nothing untaken), then stops before its write.
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let go = Arc::new(tokio::sync::Notify::new());
+    operator
+        .faults
+        .pause_next(Arc::clone(&reached), Arc::clone(&go));
+    let retiring = {
+        let operator = Arc::clone(&operator);
+        let (x, kid) = (a.id.clone(), old.kid.clone());
+        tokio::spawn(async move { operator.retire_key(&x, &kid).await.map(drop) })
+    };
+    reached.notified().await;
+    // a, still running on its old key, hands g over meanwhile.
+    commit_handover(&a, &b, &g).await;
+    go.notify_one();
+    let retired = retiring.await.unwrap();
+    assert!(
+        matches!(&retired, Err(ControlPlaneError::Invalid(why)) if why.contains("not yet taken")),
+        "{retired:?}"
+    );
+    take(&b, &g).await;
+    assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+}
+
+/// Two operators who retire or revoke a running node's last two active
+/// keys at once cannot both succeed: each write compares every key record
+/// of the node, so the one that read before the other's write fails its
+/// compare, reads again and refuses the node's only active key.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn two_operators_never_leave_a_running_node_without_an_active_key() {
+    use crate::layout2::values::{KeyState, Kid};
+
+    let env = env();
+    let first = Arc::new(reset(&env).await);
+    let second = env.operator(128);
+    let a = join(&env, &first, "a").await;
+    for revoke in [false, true] {
+        // a has two active keys: its own, then one more.
+        let (pkcs8, _, _) = new_key();
+        let other = Signer::ed25519_from_pkcs8(&a.id, &pkcs8).unwrap();
+        first
+            .add_key(&a.id, &other.public_key().unwrap())
+            .await
+            .expect("adds");
+        let keys = first.keys_of(&a.id).await.unwrap().keys;
+        let active: Vec<Kid> = keys
+            .iter()
+            .filter(|(_, state)| *state == KeyState::Active)
+            .map(|(kid, _)| kid.clone())
+            .collect();
+        assert_eq!(active.len(), 2, "{keys:?}");
+        // The first operator reads, then stops before its write.
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let go = Arc::new(tokio::sync::Notify::new());
+        first
+            .faults
+            .pause_next(Arc::clone(&reached), Arc::clone(&go));
+        let racing = {
+            let operator = Arc::clone(&first);
+            let (x, kid) = (a.id.clone(), active[0].clone());
+            tokio::spawn(async move {
+                if revoke {
+                    operator
+                        .revoke_key(&x, &kid, &[], &std::collections::BTreeSet::new())
+                        .await
+                        .map(drop)
+                } else {
+                    operator.retire_key(&x, &kid).await.map(drop)
+                }
+            })
+        };
+        reached.notified().await;
+        // The second operator takes the other key meanwhile.
+        if revoke {
+            second
+                .revoke_key(&a.id, &active[1], &[], &std::collections::BTreeSet::new())
+                .await
+                .expect("revokes");
+        } else {
+            second.retire_key(&a.id, &active[1]).await.expect("retires");
+        }
+        go.notify_one();
+        let result = racing.await.unwrap();
+        assert!(
+            matches!(&result, Err(ControlPlaneError::Invalid(why)) if why.contains("only active key")),
+            "revoke {revoke}: {result:?}"
+        );
+        let keys = first.keys_of(&a.id).await.unwrap().keys;
+        assert_eq!(
+            keys.iter()
+                .filter(|(_, state)| *state == KeyState::Active)
+                .count(),
+            1,
+            "{keys:?}"
+        );
+    }
+}
+
+/// ADR 0047 decision 6 with a leaked key: c, holding a's key, writes a
+/// record of g that ties with b's (g contested) and one of h that beats
+/// b's. The revocation judges anchors in the view after it: with b
+/// confirmed and the thief stopped, both graphs return to b, anchored. A
+/// confirmation of a holder that is no longer the holder (k moved on to
+/// d) refuses rather than anchoring the new one. An excluded node's only
+/// active key may be retired or revoked; a running member's may not.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_revocation_judges_holders_in_the_view_after_it() {
+    use std::collections::BTreeSet;
+
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let d = join(&env, &operator, "d").await;
+    let (g, h, k) = (gid("g"), gid("h"), gid("k"));
+    for graph in [&g, &h, &k] {
+        create_active(&a, graph).await;
+        commit_handover(&a, &b, graph).await;
+        take(&b, graph).await;
+    }
+    let old = a.signer();
+    let (fresh, _, _) = new_key();
+    let fresh = Signer::ed25519_from_pkcs8(&a.id, &fresh).unwrap();
+    operator
+        .add_key(&a.id, &fresh.public_key().unwrap())
+        .await
+        .expect("adds");
+
+    // The theft: a tie on g, a win on h.
+    forge(&env, &operator, &c, &b, &old, &g, 0).await;
+    forge(&env, &operator, &c, &b, &old, &h, 3).await;
+    assert_eq!(owner(&a, &g).await, None, "contested");
+    assert_eq!(owner(&a, &h).await, Some(c.id.clone()), "taken");
+    let plan = operator.revoke_plan(&a.id, &old.kid, &[]).await.unwrap();
+    assert_eq!(plan.contested, vec![g.clone()]);
+    assert!(plan.held.contains(&(h.clone(), c.id.clone())));
+    assert!(plan.held.contains(&(k.clone(), b.id.clone())));
+
+    // k moves on to d, under b's key: a confirmation of b for k refuses.
+    let confirms = [
+        (g.clone(), b.id.clone()),
+        (h.clone(), b.id.clone()),
+        (k.clone(), b.id.clone()),
+    ];
+    commit_handover(&b, &d, &k).await;
+    take(&d, &k).await;
+    let moved = operator
+        .revoke_key(&a.id, &old.kid, &confirms, &BTreeSet::new())
+        .await;
+    assert!(
+        matches!(&moved, Err(ControlPlaneError::Invalid(why)) if why.contains("--confirm k=b")),
+        "{moved:?}"
+    );
+    let confirms = &confirms[..2];
+    // The thief unconfirmed and not stopped: refused, nothing written.
+    let open = operator
+        .revoke_key(&a.id, &old.kid, confirms, &BTreeSet::new())
+        .await;
+    assert!(
+        matches!(&open, Err(ControlPlaneError::Invalid(why)) if why.contains("h=c")),
+        "{open:?}"
+    );
+    assert_eq!(owner(&a, &h).await, Some(c.id.clone()));
+    // b confirmed, c stopped: both graphs are anchored for b.
+    let plan = operator
+        .revoke_plan(&a.id, &old.kid, confirms)
+        .await
+        .unwrap();
+    let mut to_anchor = plan.to_anchor.clone();
+    to_anchor.sort();
+    assert_eq!(
+        to_anchor,
+        vec![(g.clone(), b.id.clone()), (h.clone(), b.id.clone())]
+    );
+    let revoked = operator
+        .revoke_key(&a.id, &old.kid, confirms, &[c.id.clone()].into())
+        .await
+        .expect("revokes");
+    let mut anchored = revoked.anchored.clone();
+    anchored.sort();
+    assert_eq!(anchored, vec![g.clone(), h.clone()]);
+    assert_eq!(owner(&a, &g).await, Some(b.id.clone()));
+    assert_eq!(owner(&a, &h).await, Some(b.id.clone()));
+    assert_eq!(owner(&a, &k).await, Some(d.id.clone()));
+
+    // d's only active key: refused while d runs, allowed once excluded.
+    let only = d.signer().kid;
+    let running = operator.retire_key(&d.id, &only).await;
+    assert!(
+        matches!(&running, Err(ControlPlaneError::Invalid(why)) if why.contains("only active key")),
+        "{running:?}"
+    );
+    operator
+        .exclude(&d.id, Duration::from_secs(TTL_SECS), 0.01)
+        .await
+        .expect("excludes");
+    assert!(operator.is_stopped(&d.id).await.unwrap());
+    let revoked = operator
+        .revoke_key(&d.id, &only, &[], &BTreeSet::new())
+        .await;
+    // d holds k under b's key, not its own: nothing to anchor.
+    assert!(revoked.expect("revokes").anchored.is_empty());
+}
+
+/// Signed transfer steps (ADR 0052): the source accepts a step only with
+/// the named destination's signature of that very step, under an active
+/// key it reads from etcd; a retired or revoked key, another node's key,
+/// another step's, move's, revision's or epoch's signature, or a damaged
+/// one is refused, and a source that cannot read etcd refuses too.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn signed_transfer_steps_need_the_destinations_active_key() {
+    use crate::{TransferStep, TransferStepStatement};
+
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let token = TransferToken::generate().unwrap();
+    let statement = |step, destination: &Node, token: &TransferToken, revision| {
+        TransferStepStatement::new(
+            step,
+            gid("g"),
+            Epoch::new(1),
+            a.id.clone(),
+            destination.id.clone(),
+            token,
+            revision,
+        )
+    };
+    let begin = statement(TransferStep::Begin, &b, &token, None);
+    let refused = |result: ControlPlaneResult<()>| {
+        assert!(
+            matches!(
+                result,
+                Err(ControlPlaneError::Conflict(Conflict::TransferRefused))
+            ),
+            "{result:?}"
+        );
+    };
+
+    // The destination's own signature of the step verifies.
+    let signed = b.cp.sign_transfer_step(begin.clone()).await.unwrap();
+    assert_eq!(signed.kid, b.signer().kid.0);
+    a.cp.verify_transfer_step(begin.clone(), signed.clone())
+        .await
+        .expect("verifies");
+
+    // A damaged signature, another node's, another step's, and a
+    // signature of another token, revision or epoch: refused.
+    let mut damaged = signed.clone();
+    damaged.signature[0] ^= 1;
+    refused(a.cp.verify_transfer_step(begin.clone(), damaged).await);
+    let by_c =
+        c.cp.sign_transfer_step(statement(TransferStep::Begin, &c, &token, None))
+            .await
+            .unwrap();
+    refused(a.cp.verify_transfer_step(begin.clone(), by_c).await);
+    let at = Some(crate::ids::Revision::new(7));
+    let commit =
+        b.cp.sign_transfer_step(statement(TransferStep::Commit, &b, &token, at))
+            .await
+            .unwrap();
+    refused(
+        a.cp.verify_transfer_step(
+            statement(TransferStep::Abort, &b, &token, at),
+            commit.clone(),
+        )
+        .await,
+    );
+    let other = TransferToken::generate().unwrap();
+    refused(
+        a.cp.verify_transfer_step(
+            statement(TransferStep::Commit, &b, &other, at),
+            commit.clone(),
+        )
+        .await,
+    );
+    let later = Some(crate::ids::Revision::new(8));
+    refused(
+        a.cp.verify_transfer_step(statement(TransferStep::Commit, &b, &token, later), commit)
+            .await,
+    );
+    let mut next_epoch = begin.clone();
+    next_epoch.epoch = Epoch::new(2);
+    refused(a.cp.verify_transfer_step(next_epoch, signed.clone()).await);
+
+    // Neither node signs or checks a step for another node.
+    assert!(matches!(
+        c.cp.sign_transfer_step(begin.clone()).await,
+        Err(ControlPlaneError::Invalid(_))
+    ));
+    assert!(matches!(
+        b.cp.verify_transfer_step(begin.clone(), signed.clone())
+            .await,
+        Err(ControlPlaneError::Invalid(_))
+    ));
+
+    // A source that cannot read etcd refuses; it never skips the check.
+    let blind = EtcdLayout2::new(
+        Store {
+            etcd: env.client("a", "not-a-password"),
+            max_txn_ops: operator.store.max_txn_ops,
+        },
+        a.id.clone(),
+        None,
+    );
+    let unread = blind
+        .verify_transfer_step(begin.clone(), signed.clone())
+        .await;
+    assert!(
+        matches!(unread, Err(ref error) if !matches!(error, ControlPlaneError::Conflict(_))),
+        "{unread:?}"
+    );
+
+    // Rotation: b's new key signs; once the old one is retired, its
+    // signatures are refused, even one made before.
+    let fresh = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    let rotated = Signer::ed25519_from_pkcs8(&b.id, &fresh).unwrap();
+    operator
+        .add_key(&b.id, &rotated.public_key().unwrap())
+        .await
+        .expect("adds");
+    operator
+        .retire_key(&b.id, &b.signer().kid)
+        .await
+        .expect("retires");
+    refused(a.cp.verify_transfer_step(begin.clone(), signed).await);
+    let b2 = EtcdLayout2::new(
+        Store {
+            etcd: env.client("b", "b-password"),
+            max_txn_ops: operator.store.max_txn_ops,
+        },
+        b.id.clone(),
+        Some(rotated.clone()),
+    );
+    let renewed = b2.sign_transfer_step(begin.clone()).await.unwrap();
+    assert_eq!(renewed.kid, rotated.kid.0);
+    a.cp.verify_transfer_step(begin.clone(), renewed.clone())
+        .await
+        .expect("the new key verifies");
+
+    // Revocation: refused at once (b gets a third key first: its only
+    // active key is never revoked).
+    let third = Signer::ed25519_from_pkcs8(
+        &b.id,
+        Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .unwrap()
+            .as_ref(),
+    )
+    .unwrap();
+    operator
+        .add_key(&b.id, &third.public_key().unwrap())
+        .await
+        .expect("adds");
+    operator
+        .revoke_key(&b.id, &rotated.kid, &[], &std::collections::BTreeSet::new())
+        .await
+        .expect("revokes");
+    refused(a.cp.verify_transfer_step(begin, renewed).await);
 }
 
 fn unknown<T: std::fmt::Debug>(result: ControlPlaneResult<T>) {
@@ -1158,6 +2228,30 @@ async fn an_operator_record_between_read_and_take_over_refuses_it() {
 #[path = "replay.rs"]
 mod replay;
 
+/// The ADR 0051 scripted runs (a holder lost during its cutover: excluded,
+/// committed first, partitioned, down) replayed against etcd: the same
+/// outcomes and the same final store.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn cutover_adoption_traces_replay_identically() {
+    let env = env();
+    let mut failures = Vec::new();
+    for seed in 0..3 {
+        for (case, violation, events) in crate::layout2::sim::cutover_runs_recorded(seed) {
+            assert_eq!(violation, None, "{case} seed {seed}");
+            let report = replay::replay_events(&env, events).await;
+            if !report.mismatches.is_empty() || !report.state.is_empty() {
+                failures.push(format!(
+                    "{case} seed {seed}: {:?} {:?}",
+                    &report.mismatches[..report.mismatches.len().min(5)],
+                    &report.state[..report.state.len().min(5)]
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Model runs replayed against etcd, each event as its principal: the same
 /// outcomes and the same final store (see `replay.rs`).
 #[tokio::test]
@@ -1203,7 +2297,7 @@ async fn model_traces_replay_identically() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// The write-role check of a node's maintenance step (#409 W3): it reads
+/// The write-role check a node runs every few seconds (#409 W3): it reads
 /// the node count and writes nothing while the role is granted, and finds
 /// the revocation of step (a) before the lease is revoked.
 #[tokio::test]
@@ -1360,6 +2454,7 @@ async fn the_watch_follows_the_catalog_through_faults() {
         }
         (catalog, breaks)
     });
+    let _reconnect = Reconnect(&env, "2");
     let faults: [(&str, &[&str]); 4] = [
         ("leader-move.sh", &[]),
         ("leader-kill.sh", &[]),

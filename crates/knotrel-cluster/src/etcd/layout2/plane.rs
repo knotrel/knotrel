@@ -11,10 +11,11 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use serde_json::{Value as Json, json};
+use serde_json::Value as Json;
 
 use crate::auth::AuthProbe;
 use crate::error::{Conflict, ControlPlaneError};
@@ -35,10 +36,11 @@ use crate::plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistrat
 use crate::rules;
 
 use super::super::transport::{Failure, status_failure};
-use super::super::{base64_encode, gateway_error, int, kv, prefix_end, uint};
+use super::super::watch::{self, EtcdWatcher, WatchRange};
+use super::super::{gateway_error, int, kv, uint};
 use super::codec;
 use super::mirror::{KeyChange, Mirror, Stored, invalid_event};
-use super::{EtcdLayout2, Who};
+use super::{EtcdLayout2, Store, Who};
 
 impl EtcdLayout2 {
     /// A point read of the logical state: `look` gets the logical view of
@@ -585,6 +587,84 @@ impl ControlPlane for EtcdLayout2 {
         })
     }
 
+    fn sign_transfer_step(
+        &self,
+        statement: crate::TransferStepStatement,
+    ) -> BoxFuture<'_, ControlPlaneResult<crate::TransferStepSignature>> {
+        Box::pin(async move {
+            if statement.destination != self.node {
+                return Err(ControlPlaneError::Invalid(format!(
+                    "layout 2: node {} cannot sign a step as node {}",
+                    self.node, statement.destination
+                )));
+            }
+            let Some(signer) = self.signer.as_ref() else {
+                return Err(ControlPlaneError::Invalid(
+                    "layout 2: this node has no signing key".to_owned(),
+                ));
+            };
+            let snap = self.store.base().await?;
+            if snap.layout_id == 0 {
+                return Err(ControlPlaneError::Unavailable(
+                    "layout 2: the layout record cannot be read".to_owned(),
+                ));
+            }
+            let bytes = statement.canonical(snap.layout_id, &signer.kid.0);
+            let signature = signer.sign_bytes(&bytes).ok_or_else(|| {
+                ControlPlaneError::Invalid("layout 2: the signing key is not Ed25519".to_owned())
+            })?;
+            Ok(crate::TransferStepSignature {
+                kid: signer.kid.0.clone(),
+                signature,
+            })
+        })
+    }
+
+    fn verify_transfer_step(
+        &self,
+        statement: crate::TransferStepStatement,
+        signature: crate::TransferStepSignature,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        use crate::layout2::values::{KeyState, Kid, Value, kid_of, signing_key_key};
+        Box::pin(async move {
+            if statement.source != self.node {
+                return Err(ControlPlaneError::Invalid(format!(
+                    "layout 2: node {} cannot check a step written by node {}",
+                    self.node, statement.source
+                )));
+            }
+            // Read now, never from a cache: a key revoked or retired a
+            // moment ago is refused at once. A store that cannot be read is
+            // an error, and the step is refused.
+            let snap = self.store.base().await?;
+            if snap.layout_id == 0 {
+                return Err(ControlPlaneError::Unavailable(
+                    "layout 2: the layout record cannot be read".to_owned(),
+                ));
+            }
+            let kid = Kid(signature.kid.clone());
+            let name = signing_key_key(&statement.destination, &kid);
+            let active = matches!(
+                snap.entries.get(&name).map(|entry| &entry.value),
+                Some(Value::Key(KeyState::Active))
+            );
+            let refused = || ControlPlaneError::Conflict(Conflict::TransferRefused);
+            if !active {
+                return Err(refused());
+            }
+            let Some(public) = snap.public_key(&name) else {
+                return Err(refused());
+            };
+            if kid_of(&public) != kid {
+                return Err(refused());
+            }
+            let bytes = statement.canonical(snap.layout_id, &kid.0);
+            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &public)
+                .verify(&bytes, &signature.signature)
+                .map_err(|_| refused())
+        })
+    }
+
     fn watch(
         &self,
         scope: WatchScope,
@@ -595,26 +675,31 @@ impl ControlPlane for EtcdLayout2 {
             let (snap, ()) = store.whole_at(after.get(), |_| ()).await?;
             let prefix = store.prefix().to_owned();
             let mirror = Mirror::new(&snap, &prefix, store.max_txn_ops);
-            let request = json!({"create_request": {
-                "key": base64_encode(prefix.as_bytes()),
-                "range_end": base64_encode(&prefix_end(&prefix)),
-                "start_revision": (snap.revision + 1).to_string(),
-            }});
-            let body = serde_json::to_vec(&request).expect("a JSON value always encodes");
-            let stream = store
-                .etcd
-                .auth
-                .stream(&store.etcd.transport, "/v3/watch", body)
-                .await
-                .map_err(Failure::for_read)?;
+            let range = WatchRange {
+                prefix: prefix.clone(),
+                start: snap.revision + 1,
+            };
+            let (stream, endpoint) = watch::open(
+                &store.etcd.transport,
+                &store.etcd.auth,
+                &range,
+                range.start,
+                None,
+            )
+            .await
+            .map_err(Failure::for_read)?;
             let watcher: Box<dyn Watcher> = Box::new(LogicalWatcher {
                 prefix,
                 scope,
                 body: stream,
+                endpoint,
                 buffer: Vec::new(),
                 revisions: VecDeque::new(),
                 pending: VecDeque::new(),
                 mirror,
+                idle: EtcdWatcher::idle(store.etcd.transport.timeout()),
+                store,
+                range,
             });
             Ok(watcher)
         })
@@ -624,6 +709,13 @@ impl ControlPlane for EtcdLayout2 {
 /// A watch of the logical changes of layout 2: one etcd watch on the
 /// prefix feeds a [`Mirror`], which derives the logical changes of each
 /// revision incrementally (see [`super::mirror`]).
+///
+/// Like [`EtcdWatcher`], it opens the etcd watch again, after the last
+/// revision received, when nothing arrives for three request timeouts:
+/// the member it was on may have stopped answering. As there, the reopened
+/// watch can end in [`ControlPlaneError::Compacted`] if that revision was
+/// compacted meanwhile, and each member that lost its peers and accepts
+/// the watch silently costs another three request timeouts.
 struct LogicalWatcher {
     prefix: String,
     scope: WatchScope,
@@ -634,6 +726,13 @@ struct LogicalWatcher {
     revisions: VecDeque<(u64, Vec<KeyChange>)>,
     pending: VecDeque<WatchEvent>,
     mirror: Mirror,
+    /// The index of the stream's endpoint.
+    endpoint: usize,
+    /// The store the watch is opened again on.
+    store: Arc<Store>,
+    range: WatchRange,
+    /// How long the stream may stay silent before it is opened again.
+    idle: Duration,
 }
 
 impl std::fmt::Debug for LogicalWatcher {
@@ -751,6 +850,28 @@ impl LogicalWatcher {
         }
     }
 
+    /// Opens the etcd watch again after the newest revision received,
+    /// applied or queued. Bytes of an incomplete message are dropped: a
+    /// revision's events arrive in one message, so they come again.
+    async fn reopen(&mut self) -> ControlPlaneResult<()> {
+        let newest = self
+            .revisions
+            .back()
+            .map_or(self.mirror.revision(), |(revision, _)| *revision);
+        let etcd = &self.store.etcd;
+        (self.body, self.endpoint) = watch::open(
+            &etcd.transport,
+            &etcd.auth,
+            &self.range,
+            newest + 1,
+            Some(self.endpoint),
+        )
+        .await
+        .map_err(Failure::for_read)?;
+        self.buffer.clear();
+        Ok(())
+    }
+
     async fn next_event(&mut self) -> ControlPlaneResult<WatchEvent> {
         loop {
             if let Some(event) = self.pending.pop_front() {
@@ -767,7 +888,11 @@ impl LogicalWatcher {
                 }
                 continue;
             }
-            match self.body.frame().await {
+            let Ok(frame) = tokio::time::timeout(self.idle, self.body.frame()).await else {
+                self.reopen().await?;
+                continue;
+            };
+            match frame {
                 None => {
                     return Err(ControlPlaneError::Unavailable(
                         "etcd closed the watch".to_owned(),

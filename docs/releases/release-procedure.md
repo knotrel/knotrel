@@ -215,6 +215,19 @@ compares against the GitHub Release.
 The method, the excluded metadata, the macOS UUID cause and the v0.9.0 result are in
 [Reproducible release builds](reproducible-build.md).
 
+### 3.5 macOS test gate
+
+Pull requests are tested on Linux and Windows only. The macOS jobs
+(`test (macos-latest)` in the `ci` workflow and `portability (macos-latest)` in
+`console`) run on every push to `main` and on demand, so a problem that exists
+only on macOS can appear after a merge.
+
+Before a release, both jobs must be green on the exact candidate commit. If
+they did not run on it, or were cancelled because no runner was available, run
+**Actions > ci** and **Actions > console** on its branch, or rerun the
+cancelled jobs. A cancelled or skipped macOS job does not pass this gate. A
+macOS failure on `main` is fixed before the next release.
+
 ---
 
 ## 4. GitHub Actions Release Workflow (Dry Run)

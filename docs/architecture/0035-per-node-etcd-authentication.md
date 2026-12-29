@@ -1,6 +1,6 @@
 # ADR 0035: one etcd user per node
 
-Status: Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414)
+Status: Accepted on 2026-12-24. Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414)
 for [#402](https://github.com/knotrel/knotrel/issues/402) and
 [#333](https://github.com/knotrel/knotrel/issues/333) part 1, milestone 1.8.0.
 The maintainer approved the direction on 2026-12-17:
@@ -10,15 +10,15 @@ The maintainer approved the direction on 2026-12-17:
   decision 4).
 
 For Q5 the maintainer required an explicit migration mode and the refusal of
-an unexpected disable (decision 1). Final approval is pending. Nothing is
-implemented.
+an unexpected disable (decision 1). Implemented for 1.8.0 in
+[#422](https://github.com/knotrel/knotrel/pull/422). The maintainer gave final approval on 2026-12-24.
 
 It amends:
 - [ADR 0025](0025-etcd-control-plane.md) decision 3;
 - [ADR 0026](0026-ownership-epochs-and-fencing.md) decision 2;
 - [ADR 0029](0029-migration-transport-trust-boundary.md) condition 4.
 
-The pending amendments are noted in those files.
+The amendments are noted in those files.
 
 Related: [ADR 0033](0033-node-identity-and-certificate-binding.md) (identity,
 revocation, order of change), [ADR 0037](0037-per-node-write-isolation.md)

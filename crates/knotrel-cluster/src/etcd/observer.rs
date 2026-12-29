@@ -10,15 +10,18 @@ use std::time::Duration;
 /// One control-plane operation may send several requests: a write reads
 /// what its preconditions depend on, then sends a transaction, and starts
 /// again when the transaction's comparisons fail. Each request is observed
-/// on its own. A transaction whose comparisons failed was answered by etcd,
-/// so it is a [`EtcdOutcome::Success`].
+/// on its own. A read that one member cannot serve is sent again to another
+/// member, and each attempt is a request: a read that ends well can leave a
+/// failed attempt before its success. A transaction whose comparisons failed
+/// was answered by etcd, so it is a [`EtcdOutcome::Success`].
 ///
 /// The observer is called on the task that sent the request, after the
 /// answer: it must be cheap and must not block.
 pub trait EtcdObserver: Send + Sync + fmt::Debug {
     /// `rpc` finished with `outcome` after `elapsed`, measured from the call
-    /// (waiting for a free connection included) to the complete answer, or,
-    /// for [`EtcdRpc::Watch`], to the answer's head.
+    /// (waiting for a free connection included; for a read sent again, from
+    /// the start of that attempt) to the complete answer, or, for
+    /// [`EtcdRpc::Watch`], to the answer's head.
     fn request(&self, rpc: EtcdRpc, outcome: EtcdOutcome, elapsed: Duration);
 
     /// An authentication for `reason` ended with `outcome`
@@ -182,7 +185,9 @@ pub enum EtcdOutcome {
     /// connection stayed busy for the request timeout.
     NotSent,
     /// The request may have been delivered, but no complete answer arrived
-    /// within the request timeout, or the answer could not be read.
+    /// within its time limit (the request timeout; a third of it for a
+    /// keep-alive, and for an attempt of a read that is not its last), or
+    /// the answer could not be read.
     NoAnswer,
 }
 

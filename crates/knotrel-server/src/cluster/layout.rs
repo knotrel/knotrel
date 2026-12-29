@@ -57,6 +57,113 @@ use knotrel_cluster::{
 };
 use parking_lot::Mutex;
 
+/// Why this node must not run on the layout etcd holds. Its message starts
+/// with the setting at fault (`KNOTREL_...: `) when one setting of this node
+/// is the cause, and with no setting name otherwise: the operator's action
+/// or another component (etcd's own settings) is the fix. Startup shows it
+/// as it is ([`crate::ServerConfig::verify_etcd_cluster`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Refusal {
+    /// etcd holds a layout this server does not know.
+    UnknownLayout(u64),
+    /// Layout 2 runs only with etcd authentication `password`.
+    AuthMode(crate::EtcdAuthMode),
+    /// Layout 2 needs a signing key, and none is configured.
+    NoSigningKey,
+    /// The operator has not provisioned this node.
+    NotProvisioned(ClusterNodeId),
+    /// More nodes than `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` allows; etcd's
+    /// own `--max-txn-ops` must be raised first, so no one setting of this
+    /// node is at fault.
+    TooManyNodes {
+        members: usize,
+        limit: usize,
+        max_txn_ops: usize,
+    },
+    /// The configured signing key is not active: unregistered (`None`),
+    /// retired or revoked.
+    SigningKey {
+        node: ClusterNodeId,
+        kid: String,
+        state: Option<SigningKeyState>,
+    },
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownLayout(version) => write!(
+                f,
+                "etcd holds control-plane layout {version}, which this server does not support \
+                 (it supports layouts 1 and 2): run the server version that wrote it"
+            ),
+            Self::AuthMode(mode) => write!(
+                f,
+                "KNOTREL_CLUSTER_ETCD_AUTH: etcd holds control-plane layout 2, which runs only \
+                 with KNOTREL_CLUSTER_ETCD_AUTH=password (this node has {}): without etcd \
+                 authentication it isolates nothing",
+                mode.as_str()
+            ),
+            Self::NoSigningKey => f.write_str(
+                "KNOTREL_CLUSTER_SIGNING_KEY_FILE: etcd holds control-plane layout 2, which \
+                 needs this node's signing key: set KNOTREL_CLUSTER_SIGNING_KEY_FILE",
+            ),
+            Self::NotProvisioned(node) => write!(
+                f,
+                "node {node} is not provisioned in control-plane layout 2 (admin/members does \
+                 not list it): provision it with the operator tool"
+            ),
+            Self::TooManyNodes {
+                members,
+                limit,
+                max_txn_ops,
+            } => write!(
+                f,
+                "control-plane layout 2 has {members} nodes, more than the {limit} that \
+                 KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS={max_txn_ops} allows: raise etcd's \
+                 --max-txn-ops on every member, then KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS"
+            ),
+            Self::SigningKey { node, kid, state } => {
+                let register = format!(
+                    "`knotrel-server cluster provision {node} --password-file <file> \
+                     --public-key <hex>`"
+                );
+                let (state, fix) = match state {
+                    None => (
+                        "not registered",
+                        format!("the operator registers its public key with {register}"),
+                    ),
+                    Some(state) => (
+                        match state {
+                            SigningKeyState::Retired => "retired",
+                            SigningKeyState::Revoked => "revoked",
+                            // Never refused; named for completeness.
+                            _ => "active",
+                        },
+                        format!(
+                            "a key never becomes active again: generate a new key \
+                             (`knotrel-server cluster generate-key <path>`), register it \
+                             ({register}) and start the node with \
+                             KNOTREL_CLUSTER_SIGNING_KEY_FILE naming the new file"
+                        ),
+                    ),
+                };
+                write!(
+                    f,
+                    "KNOTREL_CLUSTER_SIGNING_KEY_FILE: this node's signing key {kid} \
+                     (KNOTREL_CLUSTER_SIGNING_KEY_FILE) is {state}: {fix}"
+                )
+            }
+        }
+    }
+}
+
+impl From<Refusal> for ControlPlaneError {
+    fn from(refusal: Refusal) -> Self {
+        Self::Invalid(refusal.to_string())
+    }
+}
+
 /// The layout this node runs, once selected.
 enum Selected {
     /// Layout 1: shared keys, the layout of 1.5 to 1.7.
@@ -132,6 +239,50 @@ pub(crate) struct LayoutPlane {
     selected: tokio::sync::OnceCell<Selected>,
     state: Arc<LayoutState>,
     on_exclusion: Mutex<Option<ExclusionHandler>>,
+    /// Faults the tests inject into the write-role checks and renewals.
+    #[cfg(test)]
+    pub(crate) faults: TestFaults,
+}
+
+/// Faults the tests inject into a [`LayoutPlane`], on top of a real etcd:
+/// write-role checks that a member holds, and renewals that get no answer.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct TestFaults {
+    /// While set, every write-role check waits this long and then proves
+    /// nothing, as one a member holds for the whole request timeout.
+    pub(crate) probe_hangs: Mutex<Option<std::time::Duration>>,
+    /// How many write-role checks started on layout 2.
+    pub(crate) probes: AtomicUsize,
+    /// The next this many renewals send nothing and fail after the
+    /// keep-alive limit (a third of the request timeout), as one a silent
+    /// member leaves unanswered.
+    pub(crate) unanswered_renewals: AtomicUsize,
+    /// When each renewal started, the unanswered ones included.
+    pub(crate) renewals: Mutex<Vec<std::time::Instant>>,
+}
+
+#[cfg(test)]
+impl TestFaults {
+    /// Records a renewal; the failure it gets instead of being sent, if
+    /// one is armed, after `limit`.
+    async fn renewal(&self, limit: std::time::Duration) -> Option<ControlPlaneError> {
+        self.renewals.lock().push(std::time::Instant::now());
+        let armed = self
+            .unanswered_renewals
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        if !armed {
+            return None;
+        }
+        tokio::time::sleep(limit).await;
+        Some(ControlPlaneError::Unavailable(format!(
+            "no answer from etcd within {} ms (injected)",
+            limit.as_millis()
+        )))
+    }
 }
 
 impl std::fmt::Debug for LayoutPlane {
@@ -177,6 +328,8 @@ impl LayoutPlane {
             selected: tokio::sync::OnceCell::new(),
             state: Arc::default(),
             on_exclusion: Mutex::new(None),
+            #[cfg(test)]
+            faults: TestFaults::default(),
         })
     }
 
@@ -215,12 +368,7 @@ impl LayoutPlane {
         let selected = match version {
             1 => Selected::One,
             2 => Selected::Two(Arc::new(self.layout2().await?)),
-            other => {
-                return Err(ControlPlaneError::Invalid(format!(
-                    "etcd holds control-plane layout {other}, which this server does not support \
-                     (it supports layouts 1 and 2): run the server version that wrote it"
-                )));
-            }
+            other => return Err(Refusal::UnknownLayout(other).into()),
         };
         self.state.version.store(version, Ordering::Release);
         tracing::info!(node = %self.node, layout = version, "control-plane layout selected");
@@ -230,19 +378,10 @@ impl LayoutPlane {
     /// The checks of a layout-2 start, and its client.
     async fn layout2(&self) -> ControlPlaneResult<EtcdLayout2> {
         if self.mode != crate::EtcdAuthMode::Password {
-            return Err(ControlPlaneError::Invalid(format!(
-                "etcd holds control-plane layout 2, which runs only with \
-                 KNOTREL_CLUSTER_ETCD_AUTH=password (this node has {}): without etcd \
-                 authentication it isolates nothing",
-                self.mode.as_str()
-            )));
+            return Err(Refusal::AuthMode(self.mode).into());
         }
         let Some(key) = self.key.clone() else {
-            return Err(ControlPlaneError::Invalid(
-                "etcd holds control-plane layout 2, which needs this node's signing key: set \
-                 KNOTREL_CLUSTER_SIGNING_KEY_FILE"
-                    .to_owned(),
-            ));
+            return Err(Refusal::NoSigningKey.into());
         };
         let kid = key.kid().to_owned();
         for member in
@@ -259,32 +398,23 @@ impl LayoutPlane {
         let plane = EtcdLayout2::connect(etcd, key, self.max_txn_ops);
         let admission = plane.admission().await?;
         if !admission.provisioned {
-            return Err(ControlPlaneError::Invalid(format!(
-                "node {} is not provisioned in control-plane layout 2 (admin/members does not \
-                 list it): provision it with the operator tool",
-                self.node
-            )));
+            return Err(Refusal::NotProvisioned(self.node.clone()).into());
         }
         if admission.members > admission.limit {
-            return Err(ControlPlaneError::Invalid(format!(
-                "control-plane layout 2 has {} nodes, more than the {} that \
-                 KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS={} allows: raise etcd's --max-txn-ops on every \
-                 member, then KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS",
-                admission.members, admission.limit, self.max_txn_ops
-            )));
+            return Err(Refusal::TooManyNodes {
+                members: admission.members,
+                limit: admission.limit,
+                max_txn_ops: self.max_txn_ops,
+            }
+            .into());
         }
         if admission.key != Some(SigningKeyState::Active) {
-            let state = match admission.key {
-                None => "not registered",
-                Some(SigningKeyState::Retired) => "retired",
-                Some(SigningKeyState::Revoked) => "revoked",
-                Some(SigningKeyState::Active) => unreachable!("checked above"),
-            };
-            return Err(ControlPlaneError::Invalid(format!(
-                "this node's signing key {kid} (KNOTREL_CLUSTER_SIGNING_KEY_FILE) is {state}: \
-                 the operator registers it as active at admin/keys/{}/{kid}",
-                self.node
-            )));
+            return Err(Refusal::SigningKey {
+                node: self.node.clone(),
+                kid,
+                state: admission.key,
+            }
+            .into());
         }
         self.state.limit.store(admission.limit, Ordering::Release);
         self.state.members_read(&self.node, admission.members);
@@ -296,13 +426,23 @@ impl LayoutPlane {
         Ok(plane)
     }
 
-    /// The maintenance step's check on layout 2: whether etcd still grants
-    /// this node its write role, and the node count. `None` on layout 1,
-    /// before the selection, or when etcd did not answer.
+    /// The write-role check on layout 2 ([`super::ClusterNode::check_write_role`]):
+    /// whether etcd still grants this node its write role, and the node
+    /// count. `None` on layout 1, before the selection, or when etcd did not
+    /// answer.
     pub(crate) async fn check(&self) -> Option<knotrel_cluster::WriteRoleCheck> {
         let Some(Selected::Two(plane)) = self.selected.get() else {
             return None;
         };
+        #[cfg(test)]
+        {
+            self.faults.probes.fetch_add(1, Ordering::AcqRel);
+            let hang = *self.faults.probe_hangs.lock();
+            if let Some(hang) = hang {
+                tokio::time::sleep(hang).await;
+                return None;
+            }
+        }
         let check = plane.check_write_role().await.ok()?;
         if let Some(members) = check.members {
             self.state.members_read(&self.node, members);
@@ -357,9 +497,25 @@ impl ControlPlane for LayoutPlane {
         self.layout1.probe_auth()
     }
 
+    fn keep_alive(&self, lease: LeaseId) -> BoxFuture<'_, ControlPlaneResult<LeaseTtl>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Some(lost) = self.faults.renewal(self.config.request_timeout / 3).await {
+                return Err(lost);
+            }
+            match self.selected().await? {
+                Selected::One => self.layout1.keep_alive(lease).await,
+                Selected::Two(plane) => {
+                    let result = plane.keep_alive(lease).await;
+                    self.observe(plane);
+                    result
+                }
+            }
+        })
+    }
+
     delegate! {
         fn grant_lease(&self, ttl: LeaseTtl) -> LeaseGrant;
-        fn keep_alive(&self, lease: LeaseId) -> LeaseTtl;
         fn revoke_lease(&self, lease: LeaseId) -> ();
         fn register_node(&self, registration: NodeRegistration) -> Versioned<NodeRegistration>;
         fn node(&self, node: ClusterNodeId) -> Option<Versioned<NodeRegistration>>;
@@ -394,12 +550,94 @@ impl ControlPlane for LayoutPlane {
         fn clear_migration(&self, graph: GraphId, expected: Revision) -> ();
         fn migration(&self, graph: GraphId) -> Option<Versioned<MigrationRecord>>;
         fn verify_transfer(&self, request: TransferRequest) -> Versioned<MigrationRecord>;
+        fn sign_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement) -> knotrel_cluster::TransferStepSignature;
+        fn verify_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement, signature: knotrel_cluster::TransferStepSignature) -> ();
         fn watch(&self, scope: WatchScope, after: Revision) -> Box<dyn Watcher>;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// Each refusal names the setting at fault, or none, and never the
+    /// endpoints, which are not the cause.
+    #[test]
+    fn each_refusal_names_the_setting_at_fault_or_none() {
+        let node = ClusterNodeId::new("n2").unwrap();
+        let kid = "0802".to_owned();
+        let cases = [
+            (Refusal::UnknownLayout(3), None),
+            (
+                Refusal::AuthMode(crate::EtcdAuthMode::None),
+                Some("KNOTREL_CLUSTER_ETCD_AUTH"),
+            ),
+            (
+                Refusal::NoSigningKey,
+                Some("KNOTREL_CLUSTER_SIGNING_KEY_FILE"),
+            ),
+            (Refusal::NotProvisioned(node.clone()), None),
+            (
+                Refusal::TooManyNodes {
+                    members: 21,
+                    limit: 20,
+                    max_txn_ops: 64,
+                },
+                None,
+            ),
+            (
+                Refusal::SigningKey {
+                    node: node.clone(),
+                    kid: kid.clone(),
+                    state: None,
+                },
+                Some("KNOTREL_CLUSTER_SIGNING_KEY_FILE"),
+            ),
+            (
+                Refusal::SigningKey {
+                    node: node.clone(),
+                    kid: kid.clone(),
+                    state: Some(SigningKeyState::Retired),
+                },
+                Some("KNOTREL_CLUSTER_SIGNING_KEY_FILE"),
+            ),
+            (
+                Refusal::SigningKey {
+                    node,
+                    kid,
+                    state: Some(SigningKeyState::Revoked),
+                },
+                Some("KNOTREL_CLUSTER_SIGNING_KEY_FILE"),
+            ),
+        ];
+        for (refusal, setting) in cases {
+            let message = refusal.to_string();
+            assert!(
+                !message.contains("KNOTREL_CLUSTER_ETCD_ENDPOINTS"),
+                "{message}"
+            );
+            match setting {
+                Some(setting) => {
+                    assert!(message.starts_with(&format!("{setting}: ")), "{message}");
+                }
+                None => assert!(!message.starts_with("KNOTREL_"), "{message}"),
+            }
+            assert_eq!(
+                ControlPlaneError::from(refusal),
+                ControlPlaneError::Invalid(message)
+            );
+        }
+        let key = Refusal::SigningKey {
+            node: ClusterNodeId::new("n2").unwrap(),
+            kid: "0802".into(),
+            state: None,
+        }
+        .to_string();
+        assert!(
+            key.contains("0802 (KNOTREL_CLUSTER_SIGNING_KEY_FILE) is not registered"),
+            "{key}"
+        );
+        assert!(key.contains("cluster provision n2"), "{key}");
+    }
+
     use super::*;
 
     const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/internal-tls");

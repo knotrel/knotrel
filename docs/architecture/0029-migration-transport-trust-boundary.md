@@ -6,10 +6,10 @@ in v1.5.0, leaving native mTLS to
 [#223](https://github.com/knotrel/knotrel/issues/223) (Q5). The same decision
 requires the infrastructure's guarantees to be stated. Condition 4 amended
 by the maintainer on 2026-12-07 ([amendment](#amendment-of-2026-12-07)).
-Further amendments are proposed in
-[ADR 0034](0034-internal-listener-mutual-tls.md) (conditions 2 and 3) and
-[ADR 0035](0035-per-node-etcd-authentication.md) (condition 4), pending approval
-([pending amendments](#pending-amendments-adr-0034-and-adr-0035-proposed-on-2026-12-17)).
+Condition 4 amended again on 2026-12-24 by
+[ADR 0035](0035-per-node-etcd-authentication.md); an amendment of conditions
+2 and 3 is proposed in [ADR 0034](0034-internal-listener-mutual-tls.md)
+([amendments](#amendments-from-adr-0034-and-adr-0035)).
 Issue:
 [#161](https://github.com/knotrel/knotrel/issues/161).
 
@@ -78,12 +78,12 @@ write any Knotrel key. Per-node key isolation is deferred to
 [#333](https://github.com/knotrel/knotrel/issues/333), together with native mTLS
 ([#223](https://github.com/knotrel/knotrel/issues/223)).
 
-## Pending amendments (ADR 0034 and ADR 0035, proposed on 2026-12-17)
+## Amendments from ADR 0034 and ADR 0035
 
-Not approved. ADR 0029 is amended, not superseded, because plain HTTP stays
+ADR 0029 is amended, not superseded, because plain HTTP stays
 the default.
 
-- **From [ADR 0034](0034-internal-listener-mutual-tls.md)**, if accepted:
+- **From [ADR 0034](0034-internal-listener-mutual-tls.md)**, proposed:
   - New setting `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` (default `off`). It
     requires `KNOTREL_CLUSTER_ETCD_AUTH=password`.
   - The internal listener then accepts only TLS 1.3 with a client
@@ -101,11 +101,12 @@ the default.
   - Condition 1 (reachability) stays a condition in both modes.
   - A new condition applies with `mutual`: the internal CA signs only
     Knotrel node certificates, or is name-constrained to the nodes' hosts.
-- **From [ADR 0035](0035-per-node-etcd-authentication.md)**, if accepted:
+- **From [ADR 0035](0035-per-node-etcd-authentication.md)**, accepted on
+  2026-12-24:
   - Condition 4 adds, with `KNOTREL_CLUSTER_ETCD_AUTH=password`, one etcd
     user per node with the roles of ADR 0035 decision 3, and etcd client
     certificates without a common name.
-  - Until [#409](https://github.com/knotrel/knotrel/issues/409)
+  - Without control-plane layout 2
     ([ADR 0037](0037-per-node-write-isolation.md)), any node can still write
     any Knotrel key except other nodes' registrations, and read the transfer
     tokens.

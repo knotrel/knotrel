@@ -23,6 +23,8 @@ use tokio::task::JoinHandle;
 const MAX_BATCH_DELAY: Duration = Duration::from_millis(50);
 /// Idle delay after which a non-empty batch is sent.
 const FLUSH_IDLE: Duration = Duration::from_millis(5);
+/// Interval of the frontier checks after an import whose effect is unknown.
+const IMPORT_POLL: Duration = Duration::from_millis(250);
 /// Longest backoff between retries.
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
@@ -154,6 +156,25 @@ impl Frontier {
             status: r.str("status").unwrap_or("").to_string(),
         })
     }
+
+    /// The slot of the lineage Knotrel has published, if this feeder's
+    /// format names one.
+    fn published_slot(&self) -> Option<String> {
+        published_slot(self.applied_pos.as_deref()?)
+    }
+}
+
+fn published_slot(position: &str) -> Option<String> {
+    Position::parse(position).ok().map(|p| p.lineage.slot)
+}
+
+/// Whether an import answer leaves the import's effect unknown: Knotrel may
+/// have applied it, or may still apply it.
+fn import_effect_unknown(answer: &Result<Reply, Uncertain>) -> bool {
+    match answer {
+        Ok(r) => r.is("request_timeout"),
+        Err(_) => true,
+    }
 }
 
 /// Classifies a non-success Knotrel answer that every route can give.
@@ -209,6 +230,9 @@ pub struct Feeder {
     backoff: Backoff,
     /// A rebuild is required before resuming is allowed again.
     force_rebuild: Option<String>,
+    /// Slot of the last import sent without a known success. If Knotrel's
+    /// frontier names it, that import was applied after all.
+    attempted_slot: Option<String>,
 }
 
 /// Preflight checks shared by `run` and `check` (design document, section
@@ -281,6 +305,7 @@ impl Feeder {
             clock: EpochClock::default(),
             backoff: Backoff::new(),
             force_rebuild: None,
+            attempted_slot: None,
         })
     }
 
@@ -387,6 +412,14 @@ impl Feeder {
             Ok(v) => v,
             Err(e) => return e,
         };
+        // The registration fenced every earlier import: from here on, the
+        // last one is either in this frontier or will never be applied.
+        if let Some(slot) = self.attempted_slot.take()
+            && frontier.published_slot().as_deref() == Some(slot.as_str())
+        {
+            tracing::info!(%slot, "the last import was applied; no rebuild needed");
+            self.force_rebuild = None;
+        }
         let plan = match &self.force_rebuild {
             Some(reason) => Plan::Rebuild(reason.clone()),
             None => match self.decide(&frontier).await {
@@ -498,6 +531,10 @@ impl Feeder {
             random_u64() & 0xFFFF_FFFF_FFFF
         );
         tracing::info!(%slot, %reason, "bootstrapping a new lineage");
+        // Slots of failed bootstraps go first, so that they never add up. The
+        // slot of the graph Knotrel holds stays until the new one replaces it.
+        self.drop_old_slots(frontier.published_slot().as_deref())
+            .await;
         // Keep the lease alive while the image is read and imported, which can
         // take longer than the lease; the stream starts its own heartbeat.
         let _keepalive =
@@ -544,6 +581,7 @@ impl Feeder {
             slot: slot.clone(),
         };
         let position = Position::snapshot(lineage.clone(), consistent_point);
+        let position_text = position.to_string();
         let source_id = source_id(&system.system_id, &self.cfg);
         let source_epoch = lineage.source_epoch();
         let etag = if frontier.generation > 0 {
@@ -566,23 +604,36 @@ impl Feeder {
         } else {
             None
         };
-        let r = self
+        self.attempted_slot = Some(slot.clone());
+        let mut answer = self
             .knotrel
             .import(
                 &session,
                 etag.as_deref(),
                 &source_id,
                 &source_epoch,
-                &position.to_string(),
+                &position_text,
                 &nodes,
                 &edges,
             )
-            .await
-            .map_err(|e| reconnect(format!("import: {e}")))?;
-        if !r.ok() {
-            return Err(import_failure(&r));
+            .await;
+        let applied = answer.as_ref().is_ok_and(Reply::ok);
+        let give_up = applied && fault::lose("lose_import_outcome");
+        if give_up || (applied && fault::lose("lose_import_response")) {
+            answer = Err(Uncertain("fault injection".into()));
         }
-        let generation = r.u64("generation").unwrap_or(frontier.generation + 1);
+        let generation = if import_effect_unknown(&answer)
+            && !give_up
+            && let Some(generation) = self.await_import(&session, &position_text).await
+        {
+            generation
+        } else {
+            let r = answer.map_err(|e| reconnect(format!("import: {e}")))?;
+            if !r.ok() {
+                return Err(import_failure(&r));
+            }
+            r.u64("generation").unwrap_or(frontier.generation + 1)
+        };
         tracing::info!(
             generation,
             nodes = nodes.len(),
@@ -592,9 +643,10 @@ impl Feeder {
         );
         fault::hit("after_import");
         self.force_rebuild = None;
+        self.attempted_slot = None;
         drop((nodes, edges));
 
-        self.drop_old_slots(&slot).await;
+        self.drop_old_slots(Some(&slot)).await;
         repl.start()
             .await
             .map_err(|e| reconnect(format!("START_REPLICATION: {e}")))?;
@@ -646,7 +698,7 @@ impl Feeder {
             self.declare_gap(&session, &frontier, &reason).await?;
             return Err(rebuild(reason));
         }
-        self.drop_old_slots(&slot).await;
+        self.drop_old_slots(Some(&slot)).await;
         repl.start()
             .await
             .map_err(|e| reconnect(format!("START_REPLICATION: {e}")))?;
@@ -676,13 +728,38 @@ impl Feeder {
         ))
     }
 
+    /// Waits, up to the request timeout, for an import whose effect is
+    /// unknown to be published at `position`; returns its generation. A new
+    /// registration would fence an import that Knotrel is still building, so
+    /// it must not come first. The caller keeps the lease alive.
+    async fn await_import(&self, session: &Session, position: &str) -> Option<u64> {
+        tracing::warn!("the import's effect is unknown; checking whether Knotrel applied it");
+        let deadline = Instant::now() + self.cfg.request_timeout;
+        loop {
+            if let Ok(stats) = self.knotrel.stats().await
+                && stats.ok()
+            {
+                if stats.str("instance_id") != Some(session.instance_id.as_str()) {
+                    return None;
+                }
+                if stats.str("source_position") == Some(position) {
+                    return stats.u64("generation");
+                }
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(IMPORT_POLL).await;
+        }
+    }
+
     /// Drops this feeder's other slots (section 9). A slot still held by a
     /// closing session is retried briefly, then left for the next cleanup.
-    async fn drop_old_slots(&self, keep: &str) {
+    async fn drop_old_slots(&self, keep: Option<&str>) {
         for attempt in 0..10 {
             match self
                 .control
-                .drop_own_slots(&self.cfg.slot_prefix, Some(keep))
+                .drop_own_slots(&self.cfg.slot_prefix, keep)
                 .await
             {
                 Ok(_) => {}
@@ -694,7 +771,8 @@ impl Feeder {
             match self.control.slots(&self.cfg.slot_prefix).await {
                 Ok(slots)
                     if slots.iter().all(|s| {
-                        s.name == keep || !self.control.owns(s, &self.cfg.slot_prefix)
+                        Some(s.name.as_str()) == keep
+                            || !self.control.owns(s, &self.cfg.slot_prefix)
                     }) =>
                 {
                     return;
@@ -1574,6 +1652,31 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_lost_answer_or_a_server_timeout_leaves_an_import_unknown() {
+        let reply = |status, code: &str| {
+            Ok(Reply {
+                status,
+                code: Some(code.into()),
+                body: serde_json::Value::Null,
+                etag: None,
+            })
+        };
+        assert!(import_effect_unknown(&Err(Uncertain("closed".into()))));
+        assert!(import_effect_unknown(&reply(503, "request_timeout")));
+        assert!(!import_effect_unknown(&reply(409, "import_in_progress")));
+        assert!(!import_effect_unknown(&reply(413, "payload_too_large")));
+    }
+
+    #[test]
+    fn the_published_slot_comes_from_this_feeders_positions_only() {
+        assert_eq!(
+            published_slot("pg1;sys=7;tli=1;slot=kf_0123456789ab;lsn=0/10;i=0;end").as_deref(),
+            Some("kf_0123456789ab")
+        );
+        assert_eq!(published_slot("someone-else:42"), None);
+    }
 
     #[test]
     fn epochs_strictly_increase() {

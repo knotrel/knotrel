@@ -82,9 +82,11 @@ pub(crate) fn copy_dir(data_dir: &Path, graph_id: &str) -> PathBuf {
 pub(crate) const INTENT_SUFFIX: &str = ".move";
 
 /// Where the intent of a move of graph `graph_id` to this node lives in
-/// `data_dir`: an empty file, written durably before the destination opens
-/// the migration record and removed once the move ended, so a restarted
-/// destination finds every move it may have opened.
+/// `data_dir`: a file written durably before the migration record is
+/// opened and removed once the move ended, so a restarted destination finds
+/// every move it may have opened. It is empty, or on control-plane layout 2
+/// holds the move's transfer token, which the destination presents to have
+/// the source abort the move ([`super::via_source`]).
 pub(crate) fn intent_file(data_dir: &Path, graph_id: &str) -> PathBuf {
     data_dir
         .join(MIGRATIONS_DIR)

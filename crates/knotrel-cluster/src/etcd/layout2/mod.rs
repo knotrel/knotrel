@@ -155,13 +155,31 @@ pub(crate) enum TestFault {
 pub(crate) struct TestFaults {
     next: std::sync::Mutex<Vec<TestFault>>,
     held: std::sync::Mutex<Vec<(String, Json)>>,
+    /// A pause before the next request: `reached` is notified, then the
+    /// request waits for `go`.
+    pause: std::sync::Mutex<Option<TestPause>>,
 }
+
+/// The two signals of a [`TestFaults::pause_next`].
+#[cfg(test)]
+type TestPause = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 #[cfg(test)]
 impl TestFaults {
     /// Injects `fault` into the next request (after those already armed).
     pub(crate) fn arm(&self, fault: TestFault) {
         self.next.lock().unwrap().insert(0, fault);
+    }
+
+    /// Stops the next transaction before it is sent: notifies `reached`, then
+    /// waits for `go`. A test changes the store in between, as a concurrent
+    /// actor between a read and its transaction.
+    pub(crate) fn pause_next(
+        &self,
+        reached: Arc<tokio::sync::Notify>,
+        go: Arc<tokio::sync::Notify>,
+    ) {
+        *self.pause.lock().unwrap() = Some((reached, go));
     }
 
     fn take(&self) -> Option<TestFault> {
@@ -185,6 +203,15 @@ impl TestFaults {
         path: &str,
         request: &Json,
     ) -> Result<Json, Failure> {
+        let pause = if path == "/v3/kv/txn" {
+            self.pause.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some((reached, go)) = pause {
+            reached.notify_one();
+            go.notified().await;
+        }
         match self.take() {
             None => etcd.call(path, request).await,
             Some(TestFault::LoseAnswer) => {
@@ -475,7 +502,7 @@ impl Store {
             }
             let answer = self
                 .etcd
-                .call("/v3/kv/txn", &json!({ "success": success }))
+                .read_call("/v3/kv/txn", &json!({ "success": success }))
                 .await
                 .map_err(Failure::for_read)?;
             if snap.revision == 0 {
@@ -550,7 +577,12 @@ impl Store {
         }
     }
 
-    /// A lease's remaining time to live, `None` when it does not exist.
+    /// A lease's remaining time to live, `None` when it does not exist. It
+    /// goes into the snapshot's live leases, which the layout-2 rules read
+    /// only to check the lease of a write this node is about to send (etcd
+    /// checks it again and refuses the write if the lease is gone). Sent
+    /// once, never tried again on another member: see
+    /// [`super::EtcdControlPlane::lease_alive`].
     async fn lease_ttl_ms(&self, lease: LeaseId) -> ControlPlaneResult<Option<u64>> {
         let answer = self
             .etcd

@@ -140,7 +140,9 @@ impl EtcdConfig {
 /// other failure is [`ControlPlaneError::Unavailable`].
 #[derive(Debug)]
 pub struct EtcdControlPlane {
-    transport: Transport,
+    /// Shared with the watches, which open their stream again on their
+    /// own ([`watch::EtcdWatcher`]).
+    transport: Arc<Transport>,
     layout: Layout,
     auth: Arc<auth::Authenticator>,
 }
@@ -220,7 +222,7 @@ impl EtcdControlPlane {
         )?;
         let auth = Arc::new(auth::Authenticator::new(auth, &config.prefix)?);
         Ok(Self {
-            transport,
+            transport: Arc::new(transport),
             layout: Layout::new(&config.prefix),
             auth,
         })
@@ -230,7 +232,7 @@ impl EtcdControlPlane {
     /// gateway call, how it ended and how long it took. A server uses it for
     /// its etcd metrics.
     #[must_use]
-    pub fn with_observer(mut self, observer: std::sync::Arc<dyn EtcdObserver>) -> Self {
+    pub fn with_observer(self, observer: std::sync::Arc<dyn EtcdObserver>) -> Self {
         self.transport.set_observer(observer);
         self
     }
@@ -241,6 +243,27 @@ impl EtcdControlPlane {
         let body = serde_json::to_vec(body).expect("a JSON value always encodes");
         self.auth
             .post(&self.transport, Lane::Catalog, path, body)
+            .await
+    }
+
+    /// A read, on the catalog connections, which the transport tries again
+    /// on another member when one cannot serve it
+    /// ([`Transport::post_read`]). The caller says that the request is a
+    /// read; it is never guessed from the path. As a guard, only a range
+    /// and a transaction made only of ranges (no comparison, no `failure`
+    /// branch) are accepted: anything else is refused without being sent,
+    /// so a write cannot be sent twice by mistake. A lease's time to live
+    /// changes nothing either, but is not a linearizable read and does not
+    /// take this route ([`Self::lease_alive`]).
+    async fn read_call(&self, path: &str, body: &Json) -> Result<Json, Failure> {
+        if !is_read(path, body) {
+            return Err(Failure::NotSent(format!(
+                "a request to {path} that may write was offered as a read"
+            )));
+        }
+        let body = serde_json::to_vec(body).expect("a JSON value always encodes");
+        self.auth
+            .post_read(&self.transport, Lane::Catalog, path, body)
             .await
     }
 
@@ -255,7 +278,7 @@ impl EtcdControlPlane {
 
     async fn range(&self, body: Json) -> ControlPlaneResult<(u64, Vec<Kv>)> {
         let answer = self
-            .call("/v3/kv/range", &body)
+            .read_call("/v3/kv/range", &body)
             .await
             .map_err(Failure::for_read)?;
         Ok((header_revision(&answer)?, kvs(&answer)?))
@@ -272,12 +295,26 @@ impl EtcdControlPlane {
             .map(|key| json!({"request_range": {"key": b64_key(&self.layout, key)}}))
             .collect();
         let answer = self
-            .call("/v3/kv/txn", &json!({ "success": success }))
+            .read_call("/v3/kv/txn", &json!({ "success": success }))
             .await
             .map_err(Failure::for_read)?;
         Snapshot::from_answer(&self.layout, keys, &answer, alive.clone())
     }
 
+    /// Whether `lease` exists, for the rules that check this node's own
+    /// lease before it registers or claims a graph
+    /// ([`crate::rules::View::lease_alive`]): "not alive" refuses the registration or
+    /// claim with [`Conflict::LeaseNotFound`]; "alive" lets the write go,
+    /// and etcd refuses it if the lease is gone after all.
+    ///
+    /// Sent once ([`Self::call`]), never tried again on another member:
+    /// etcd answers a lease's time to live from the lease table of the
+    /// member that believes it leads, not through a linearizable read. A
+    /// leader cut off from its peers keeps believing so until it steps
+    /// down (about one election timeout), and in that time it answers "not
+    /// found" for a lease granted through the new leader. A read that moved
+    /// there after another member failed could then refuse a registration
+    /// that would only have failed.
     async fn lease_alive(&self, lease: LeaseId) -> ControlPlaneResult<bool> {
         let answer = self
             .call(
@@ -498,6 +535,32 @@ fn uint(value: Option<&Json>) -> ControlPlaneResult<u64> {
             .and_then(|value| u64::try_from(value).ok())
             .ok_or_else(|| gateway_error("invalid integer"))
     })
+}
+
+/// Whether a request to `path` with `body` is a linearizable read, which
+/// changes nothing in etcd and answers the same on every member: a range, or
+/// a transaction with no comparison, no `failure` branch and only ranges in
+/// its `success` branch. The guard of [`EtcdControlPlane::read_call`].
+fn is_read(path: &str, body: &Json) -> bool {
+    match path {
+        "/v3/kv/range" => true,
+        "/v3/kv/txn" => {
+            let empty = |field: &str| {
+                body.get(field)
+                    .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty))
+            };
+            let ranges_only = body.get("success").is_none_or(|success| {
+                success.as_array().is_some_and(|ops| {
+                    ops.iter().all(|op| {
+                        op.as_object()
+                            .is_some_and(|op| op.len() == 1 && op.contains_key("request_range"))
+                    })
+                })
+            });
+            empty("compare") && empty("failure") && ranges_only
+        }
+        _ => false,
+    }
 }
 
 fn header_revision(answer: &Json) -> ControlPlaneResult<u64> {
@@ -807,7 +870,7 @@ impl ControlPlane for EtcdControlPlane {
             let key = base64_encode(self.layout.prefix().as_bytes());
             let request = json!({"key": key, "limit": "1", "keys_only": true});
             let answer = self
-                .call("/v3/kv/range", &request)
+                .read_call("/v3/kv/range", &request)
                 .await
                 .map_err(Failure::for_read)?;
             header_cluster_id(&answer)
@@ -829,7 +892,7 @@ impl ControlPlane for EtcdControlPlane {
         Box::pin(async move {
             let request = json!({"ID": lease.get().to_string()});
             let answer = self
-                .lease_call("/v3/lease/keepalive", &request)
+                .lease_call(transport::KEEP_ALIVE, &request)
                 .await
                 .map_err(Failure::for_read)?;
             kept_alive(&answer, lease)
@@ -1393,16 +1456,11 @@ impl ControlPlane for EtcdControlPlane {
         after: Revision,
     ) -> BoxFuture<'_, ControlPlaneResult<Box<dyn Watcher>>> {
         Box::pin(async move {
-            let prefix = watch::prefix(&self.layout, &scope);
-            let request = json!({"create_request": {
-                "key": base64_encode(prefix.as_bytes()),
-                "range_end": base64_encode(&prefix_end(&prefix)),
-                "start_revision": (after.get() + 1).to_string(),
-            }});
-            let body = serde_json::to_vec(&request).expect("a JSON value always encodes");
-            let stream = self
-                .auth
-                .stream(&self.transport, "/v3/watch", body)
+            let range = watch::WatchRange {
+                prefix: watch::prefix(&self.layout, &scope),
+                start: after.get() + 1,
+            };
+            let stream = watch::open(&self.transport, &self.auth, &range, range.start, None)
                 .await
                 .map_err(Failure::for_read)?;
             let watcher: Box<dyn Watcher> = Box::new(watch::EtcdWatcher::new(
@@ -1410,6 +1468,8 @@ impl ControlPlane for EtcdControlPlane {
                 self.layout.clone(),
                 scope,
                 Arc::clone(&self.auth),
+                Arc::clone(&self.transport),
+                range,
             ));
             Ok(watcher)
         })

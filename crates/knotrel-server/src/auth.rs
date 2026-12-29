@@ -114,7 +114,8 @@ pub enum Action {
     Read,
     /// The inspection routes `GET /v1/nodes…` and `GET /v1/edges`.
     Inspect,
-    /// Operations that change the graph (`link`, `cut`, lifecycle changes…).
+    /// Operations that change the graph (`link`, `cut`, lifecycle changes…)
+    /// and the bulk import of an empty durable graph (new in 1.8).
     Mutate,
     /// Feeder session, heartbeat, barrier and gap declarations.
     FeederControl,
@@ -1295,6 +1296,7 @@ pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
         Route::FeederSession | Route::FeederHeartbeat | Route::FeederBarrier | Route::FeederGap => {
             (Action::FeederControl, default_graph())
         }
+        Route::Import => (Action::Mutate, default_graph()),
         Route::FeederEvents => (Action::FeederData, default_graph()),
         Route::FeederImport => (Action::Import, default_graph()),
         Route::Snapshots => (Action::GraphAdmin, default_graph()),

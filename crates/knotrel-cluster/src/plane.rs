@@ -75,11 +75,20 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
     /// The default implementation answers [`AuthProbe::NotUsed`]: a control
     /// plane without authentication has nothing to probe.
     ///
+    /// For a node in [`EtcdAuthMode::None`](crate::EtcdAuthMode::None) the
+    /// probe sends one request without credentials: it answers
+    /// [`AuthProbe::NotUsed`] when etcd accepts it.
+    ///
     /// # Errors
     ///
     /// [`ControlPlaneError::Unavailable`] when the probe got no answer or an
     /// unexpected one: it proves nothing either way, and the node probes
     /// again at the next interval.
+    ///
+    /// [`ControlPlaneError::Invalid`] for a node in
+    /// [`EtcdAuthMode::None`](crate::EtcdAuthMode::None) when etcd has
+    /// authentication on: etcd answers a request without credentials with
+    /// "user name is empty", so the node can read and write nothing.
     fn probe_auth(&self) -> BoxFuture<'_, ControlPlaneResult<AuthProbe>> {
         Box::pin(std::future::ready(Ok(AuthProbe::NotUsed)))
     }
@@ -599,6 +608,60 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
         &self,
         request: TransferRequest,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<MigrationRecord>>>;
+
+    /// Signs `statement` with this node's signing key, for the source to
+    /// write the step (control-plane layout 2,
+    /// [ADR 0052](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0052-signed-transfer-steps-on-layout-2.md)).
+    /// The statement's destination must be this node; the plane
+    /// adds the layout identifier it reads from the store.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Invalid`] on
+    /// a plane that does not sign steps (layout 1, the in-memory plane), on
+    /// a node without a signing key, or for a statement whose destination is
+    /// another node; the store's error if the layout record cannot be read.
+    fn sign_transfer_step(
+        &self,
+        statement: crate::TransferStepStatement,
+    ) -> BoxFuture<'_, ControlPlaneResult<crate::TransferStepSignature>> {
+        drop(statement);
+        Box::pin(async {
+            Err(crate::ControlPlaneError::Invalid(
+                "signed transfer steps need control-plane layout 2".to_owned(),
+            ))
+        })
+    }
+
+    /// Checks that `signature` is the destination's signature of
+    /// `statement`, made with a key whose record at
+    /// `admin/keys/<destination>/<kid>` is active, under this cluster's
+    /// layout identifier (layout 2, ADR 0052). Both records are read from
+    /// the store; a store that cannot be read is an error, never an
+    /// acceptance.
+    ///
+    /// # Errors
+    ///
+    /// [`Conflict::TransferRefused`](crate::Conflict::TransferRefused) if the
+    /// key is unknown, not the destination's, retired or revoked, or the
+    /// signature does not verify;
+    /// [`ControlPlaneError::Unavailable`]
+    /// if the store cannot be read;
+    /// [`ControlPlaneError::Invalid`] on a
+    /// plane that does not verify steps, or for a statement whose source is
+    /// another node.
+    fn verify_transfer_step(
+        &self,
+        statement: crate::TransferStepStatement,
+        signature: crate::TransferStepSignature,
+    ) -> BoxFuture<'_, ControlPlaneResult<()>> {
+        drop((statement, signature));
+        Box::pin(async {
+            Err(crate::ControlPlaneError::Invalid(
+                "signed transfer steps need control-plane layout 2".to_owned(),
+            ))
+        })
+    }
 
     // ----- Watches -----------------------------------------------------------
 

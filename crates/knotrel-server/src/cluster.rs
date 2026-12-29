@@ -63,6 +63,8 @@
 //! when the catalog names another owner or epoch, or has no entry for the
 //! graph ([ADR 0026] decision 5, [ADR 0031]). A local copy is deleted only
 //! on a deletion record, never because an entry is missing.
+//! The `standalone` graphs of the earlier process, which have no local copy,
+//! are removed from the catalog ([`leftovers`]).
 //!
 //! # The etcd cluster of a data directory
 //!
@@ -105,6 +107,7 @@ pub(crate) mod admin;
 pub(crate) mod audit;
 pub(crate) mod copies;
 pub(crate) mod layout;
+pub(crate) mod leftovers;
 pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
@@ -309,10 +312,28 @@ fn forget_auth_seen(data_dir: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
+/// What a node in mode `none` says when etcd has authentication on: the
+/// mode it runs, and the modes that sign in. `reason` is etcd's answer.
+fn auth_required(reason: &str) -> String {
+    format!(
+        "{reason}, and this node runs with KNOTREL_CLUSTER_ETCD_AUTH=none, which sends no \
+         credentials: it can read neither the control-plane layout nor its keys. Set \
+         KNOTREL_CLUSTER_ETCD_AUTH=password with KNOTREL_CLUSTER_ETCD_PASSWORD_FILE, or \
+         transition while the cluster is still on layout 1 and authentication is being turned \
+         on (see turning authentication on in the deployment guide)"
+    )
+}
+
+/// How often a running node in mode `none` repeats why it cannot join
+/// while etcd has authentication on.
+const AUTH_REQUIRED_LOG_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The startup check of etcd authentication ([ADR 0035] decision 1), for
 /// the node whose data directory is `data_dir`:
 ///
-/// - `none` deletes the record that a `transition` node saw
+/// - `none` refuses to start while etcd has authentication on (etcd
+///   answers its requests without credentials with "user name is empty"),
+///   and otherwise deletes the record that a `transition` node saw
 ///   authentication on;
 /// - `password`, or a `transition` node that saw authentication on,
 ///   refuses to start while etcd has authentication off;
@@ -331,6 +352,13 @@ pub(crate) async fn verify_etcd_auth(
     data_dir: &std::path::Path,
 ) -> Result<(), String> {
     if link.etcd_auth == crate::EtcdAuthMode::None {
+        // etcd with authentication on refuses every request of a node
+        // without credentials: the layout cannot even be read. An etcd
+        // that does not answer proves nothing, and the node starts.
+        let probe = tokio::time::timeout(AUTH_PROBE_TIMEOUT, link.plane.probe_auth()).await;
+        if let Ok(Err(ControlPlaneError::Invalid(reason))) = probe {
+            return Err(auth_required(&reason));
+        }
         return match forget_auth_seen(data_dir) {
             Ok(true) => {
                 tracing::info!(
@@ -408,6 +436,9 @@ struct AuthState {
     rolled_back: bool,
     /// etcd refuses this node's user name and password.
     refused: bool,
+    /// When this node, in mode `none`, last logged that etcd has
+    /// authentication on ([`AUTH_REQUIRED_LOG_INTERVAL`]).
+    required_logged: Option<Instant>,
     /// The operator excluded this node from control-plane layout 2 (its
     /// write role was revoked): it stopped serving and writing for good,
     /// and reports not ready ([`ClusterNode::exclude`]).
@@ -495,6 +526,29 @@ impl WeakClusterNode {
     }
 }
 
+/// The right to carry out or settle the move of one graph to this node
+/// ([`ClusterNode::hold_move`]), given back when dropped.
+#[derive(Debug)]
+pub(crate) struct MoveHold<'a> {
+    held: &'a Mutex<HashMap<knotrel_runtime::GraphId, bool>>,
+    id: knotrel_runtime::GraphId,
+}
+
+impl MoveHold<'_> {
+    /// Records that nothing of an earlier move is left: what the graph has
+    /// here from now on is the holder's new move
+    /// ([`ClusterNode::earlier_move_settled`]).
+    pub(crate) fn settled(&self) {
+        self.held.lock().insert(self.id.clone(), true);
+    }
+}
+
+impl Drop for MoveHold<'_> {
+    fn drop(&mut self) {
+        self.held.lock().remove(&self.id);
+    }
+}
+
 struct Inner {
     node: ClusterNodeId,
     client_url: String,
@@ -524,6 +578,10 @@ struct Inner {
     /// The registry places reserved for graphs moving to this node, until
     /// each is installed or its move ends without it ([`ClusterNode::reserve_move`]).
     move_slots: Mutex<HashMap<knotrel_runtime::GraphId, knotrel_runtime::LoadingGraph<GraphState>>>,
+    /// The graphs whose move to this node is being carried out or settled,
+    /// one task at a time for each ([`ClusterNode::hold_move`]), and whether
+    /// nothing of an earlier move is left ([`MoveHold::settled`]).
+    held_moves: Mutex<HashMap<knotrel_runtime::GraphId, bool>>,
     /// The write gates of planned moves from this node.
     gates: Arc<crate::migration::source::Gates>,
     /// The data directory, whose catalog records the epochs and the
@@ -697,6 +755,7 @@ impl ClusterNode {
                 registration: Mutex::new((knotrel_cluster::Revision::ZERO, String::new())),
                 creating: Mutex::default(),
                 move_slots: Mutex::default(),
+                held_moves: Mutex::default(),
                 gates: Arc::default(),
                 persistence,
                 owners: Arc::default(),
@@ -728,6 +787,7 @@ impl ClusterNode {
         };
         self.watch_owners(&handle);
         self.probe_auth_every(&handle);
+        self.check_write_role_every(&handle);
         if let Some(tls) = self.internal_tls() {
             crate::internal::InternalTls::reload_every(tls, &handle);
         }
@@ -790,6 +850,63 @@ impl ClusterNode {
         });
     }
 
+    /// Starts the write-role check of layout 2 on `handle`: every
+    /// [`LeaseTiming::renew_every`], at a fixed rate, one check at a time, on
+    /// its own task, apart from the lease renewals. A check that a member
+    /// holds for the whole request timeout (5 s) then delays only the next
+    /// check, never a renewal: the renewals keep the cadence of layout 1,
+    /// which leaves room for a renewal lost on a silent member before the
+    /// lease deadline. The task ends with the node, once it left or was
+    /// excluded, or at once on layout 1.
+    ///
+    /// The bound on an exclusion does not depend on this check (gate section
+    /// 9.1, step c): it is the operator's wait after the lease revocation,
+    /// which no renewal outlasts. The check is how a node that is not
+    /// writing notices the revocation of its role sooner, within about one
+    /// interval while etcd answers (step b).
+    fn check_write_role_every(&self, handle: &tokio::runtime::Handle) {
+        if self.inner.link.layout.is_none() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let every = self.inner.link.timing.renew_every;
+        handle.spawn(async move {
+            let mut ticks = tokio::time::interval(every);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticks.tick().await;
+                let Some(inner) = weak.upgrade() else { return };
+                let node = ClusterNode { inner };
+                if node.has_left() || node.excluded() || node.layout_version() == 1 {
+                    return;
+                }
+                node.check_write_role().await;
+            }
+        });
+    }
+
+    /// One write-role check on layout 2, while this node holds a lease: it
+    /// asks etcd whether the node still has its write role, without writing
+    /// ([`knotrel_cluster::EtcdLayout2::check_write_role`]). A refusal calls
+    /// [`Self::exclude`] from inside the check, which is safe against a
+    /// renewal or a join in flight: a renewal moves the deadline only of the
+    /// lease still held, and a join installs its lease only if the node was
+    /// not excluded meanwhile, both under the lease lock [`Self::exclude`]
+    /// takes. Does nothing on layout 1, before the selection, without a
+    /// lease, or once the node left or was excluded.
+    pub(crate) async fn check_write_role(&self) {
+        let Some(layout) = &self.inner.link.layout else {
+            return;
+        };
+        if self.has_left() || self.excluded() {
+            return;
+        }
+        if !matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. }) {
+            return;
+        }
+        let _ = layout.check().await;
+    }
+
     /// Runs one authentication probe and acts on its outcome ([ADR 0035]
     /// decision 1): an unexpected disable stops serving and writing at once
     /// ([`Self::fence`]); authentication on again lets the node join again
@@ -802,6 +919,27 @@ impl ClusterNode {
             tokio::time::timeout(AUTH_PROBE_TIMEOUT, self.inner.link.plane.probe_auth()).await;
         let outcome = match probe {
             Ok(Ok(outcome)) => Some(outcome),
+            Ok(Err(ControlPlaneError::Invalid(reason)))
+                if self.inner.link.etcd_auth == crate::EtcdAuthMode::None =>
+            {
+                // etcd was unreachable at the start and now has
+                // authentication on: say why the node does not join, at a
+                // bounded rate. It keeps running and probing.
+                let due = {
+                    let mut auth = self.inner.auth.lock();
+                    let due = auth
+                        .required_logged
+                        .is_none_or(|at| at.elapsed() >= AUTH_REQUIRED_LOG_INTERVAL);
+                    if due {
+                        auth.required_logged = Some(Instant::now());
+                    }
+                    due
+                };
+                if due {
+                    tracing::error!(node = %self.inner.node, "not joining the cluster: {}", auth_required(&reason));
+                }
+                None
+            }
             Ok(Err(error)) => {
                 tracing::debug!(node = %self.inner.node, %error, "the etcd authentication probe got no answer");
                 None
@@ -949,7 +1087,7 @@ impl ClusterNode {
 
     /// The operator excluded this node from control-plane layout 2
     /// ([`layout`], gate document section 9.1): etcd refused a write for
-    /// its role, or the write-role check of the maintenance step found it
+    /// its role, or the write-role check ([`Self::check_write_role`]) found it
     /// revoked. The node stops serving every graph at once, without waiting
     /// for its lease deadline: it forgets its lease and claims, as when
     /// authentication goes off ([`Self::fence`]), and it never joins again
@@ -1014,7 +1152,10 @@ impl ClusterNode {
         &self.inner.owners
     }
 
-    /// One maintenance step: join when there is no lease, else renew.
+    /// One maintenance step: join when there is no lease, else renew. The
+    /// same on both layouts: the write-role check of layout 2 runs on its
+    /// own task ([`Self::check_write_role`]), so a check that a member holds
+    /// never delays a renewal.
     pub(crate) async fn maintain(&self) -> Result<(), ControlPlaneError> {
         if self.has_left() {
             return Ok(());
@@ -1029,13 +1170,6 @@ impl ClusterNode {
             ));
         }
         let held = matches!(*self.inner.state.lease.lock(), LeaseState::Held { .. });
-        if held && let Some(layout) = &self.inner.link.layout {
-            // Layout 2: is the write role still granted? An exclusion
-            // calls [`Self::exclude`] from inside the check.
-            if layout.check().await.is_some_and(|check| check.excluded) {
-                return Ok(());
-            }
-        }
         let outcome = if held {
             match self.renew().await {
                 Ok(()) => self.advertise().await,
@@ -1075,6 +1209,29 @@ impl ClusterNode {
     /// This node's data directory: a node in cluster mode always has one.
     pub(crate) fn data_dir(&self) -> &Arc<crate::persistence::Persistence> {
         &self.inner.persistence
+    }
+
+    /// Takes the right to carry out, or to settle, the move of graph `id` to
+    /// this node; `None` while another task has it. Both work on the same
+    /// copy, intent file, reserved place and migration record, so an earlier
+    /// move settled during a new one could delete the new one's copy.
+    pub(crate) fn hold_move(&self, id: &knotrel_runtime::GraphId) -> Option<MoveHold<'_>> {
+        let held = &self.inner.held_moves;
+        let mut moves = held.lock();
+        if moves.contains_key(id) {
+            return None;
+        }
+        moves.insert(id.clone(), false);
+        Some(MoveHold {
+            held,
+            id: id.clone(),
+        })
+    }
+
+    /// Whether the task that holds the move of graph `id` has settled every
+    /// earlier one and carries out a new move ([`MoveHold::settled`]).
+    pub(crate) fn earlier_move_settled(&self, id: &knotrel_runtime::GraphId) -> bool {
+        self.inner.held_moves.lock().get(id) == Some(&true)
     }
 
     /// Reserves `graph`'s place in this node's registry for its move here,
@@ -1664,6 +1821,13 @@ impl ClusterNode {
         let claims = self.inner.state.claims.lock();
         let (_, epoch) = claims.recorded.get(graph)?;
         Some(self.stamp(*epoch))
+    }
+
+    /// Whether this process claimed `graph`, or was about to, since it
+    /// started and has not forgotten it: held now, or to be claimed again
+    /// at the next join after a lost lease.
+    pub(crate) fn recorded(&self, graph: &str) -> bool {
+        self.inner.state.claims.lock().recorded.contains_key(graph)
     }
 
     /// Forgets the claim of `graph` (after a release or a deletion).

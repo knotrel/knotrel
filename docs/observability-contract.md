@@ -1718,7 +1718,7 @@ capacity always refer to the same lane.
 | `busy` | `shared` | both |
 | `busy` | `feeder_data` | source-managed |
 | `busy` | `feeder_control` | source-managed |
-| `import_capacity` | `import` | both (always 0 in standalone mode, kept from v0.4.0) |
+| `import_capacity` | `import` | both (in standalone mode always 0 until 1.8, whose [bulk import](http-api.md#bulk-import-experimental-new-in-18) takes the same permit) |
 | `shutting_down` | `none` | both |
 | `unavailable` | `none` | both |
 
@@ -1984,8 +1984,8 @@ events, its etcd authentication and its internal TLS. Suggested alerts are in
 
 | Series | Type | Meaning |
 | --- | --- | --- |
-| `knotrel_cluster_etcd_requests_total{rpc, outcome}` | counter | requests this node sent to etcd's gateway. `rpc` is the gateway call (below). `outcome` is `success` when etcd answered, `error` when etcd answered with an error (for example "request timed out", "permission denied" or "requested lease not found"), `not_sent` when nothing was sent (no endpoint accepted a connection, or every connection stayed busy for the request timeout), and `no_answer` when the request may have been delivered but no complete answer arrived within the request timeout. A transaction whose comparisons failed was answered: it is a `success` |
-| `knotrel_cluster_etcd_request_duration_seconds{rpc}` | histogram, s | time from sending a request (waiting for a free connection included) to its complete answer or its failure; for `watch`, to the answer's head, as a watch then stays open |
+| `knotrel_cluster_etcd_requests_total{rpc, outcome}` | counter | requests this node sent to etcd's gateway. `rpc` is the gateway call (below). A read that a member cannot serve is sent again to another member ([cluster deployment](cluster-deployment.md)), and each attempt counts: a read that ended well can leave a `no_answer` or an `error` before its `success`. `outcome` is `success` when etcd answered, `error` when etcd answered with an error (for example "request timed out", "permission denied" or "requested lease not found"), `not_sent` when nothing was sent (no endpoint accepted a connection, or every connection stayed busy for the request timeout), and `no_answer` when the request may have been delivered but no complete answer arrived in time (the 5 s request timeout; a third of it for a lease renewal, and for an attempt of a read that is not its last). A transaction whose comparisons failed was answered: it is a `success` |
+| `knotrel_cluster_etcd_request_duration_seconds{rpc}` | histogram, s | time from sending a request (waiting for a free connection included) to its complete answer or its failure, for each attempt of a read sent again; for `watch`, to the answer's head, as a watch then stays open |
 | `knotrel_cluster_claim_duration_seconds{outcome}` | histogram, s | time of each claim of a graph this node asks the control plane for: when it joins and claims its graphs again, creates or adopts a graph, or takes a moved graph over. `outcome` is `success`, `conflict` (refused: another claim, another epoch, a move that ended elsewhere) or `error` (etcd unreachable, or the outcome is unknown) |
 | `knotrel_cluster_lease_renewal_duration_seconds{outcome}` | histogram, s | time of each renewal of the node lease. `outcome` is `success`, `lost` (etcd no longer knows the lease: it expired) or `error` (etcd unreachable; the node retries while its deadline lasts) |
 | `knotrel_cluster_lease_losses_total` | counter | times the node found its lease expired and dropped every claim. The node then joins again with a new lease and claims its graphs again; joining again is not counted |
@@ -2059,3 +2059,23 @@ reason and outcome.
 histogram update per claim and renewal, one counter update per audit event,
 authentication and probe, and two node reads per scrape; not
 measured, and no performance claim is made.
+
+## 28. Client listener TLS metrics (experimental, new in 1.9)
+
+Registered only with `KNOTREL_TLS=server`
+([ADR 0036](architecture/0036-client-listener-tls.md),
+[http-api.md](http-api.md#tls-on-the-client-listener-experimental-new-in-19));
+they are not among the stable families. All three series exist from startup.
+
+| Series | Type | Meaning |
+| --- | --- | --- |
+| `knotrel_tls_reloads_total{result}` | counter | reloads of the certificate and key files, re-read every 30 seconds, that found them changed: `success` (the new files apply to new connections) or `failure` (they do not load; the previous ones stay). Unchanged files are not counted; files that keep failing count at every read |
+| `knotrel_tls_handshake_failures_total` | counter | client connections closed because their TLS handshake failed or did not complete within `KNOTREL_HEADER_READ_TIMEOUT_MS`, plain HTTP requests included. Connections closed by the connection limit or by a drain are not counted |
+
+**Logs.** A reload logs its result, a failure as a warning with the reason. A
+failed handshake is logged at `debug` only, because port scans cause them on
+any reachable port.
+
+**Tests.** `listener_tls.rs` checks the reload counts through half a rotation
+and the rest of it, and `tests/tls.rs` the handshake failures of a plain HTTP
+client and of a silent one.

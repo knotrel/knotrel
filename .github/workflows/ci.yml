@@ -20,8 +20,11 @@ jobs:
     name: test (${{ matrix.os }})
     strategy:
       fail-fast: false
+      # macOS runs after the merge and on demand, not on pull requests: hosted
+      # macOS runners are scarce and jobs were cancelled before they started.
+      # A release needs it green (docs/releases/release-procedure.md, 3.5).
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-latest", "windows-latest"]' || '["ubuntu-latest", "windows-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -72,6 +75,22 @@ jobs:
       - name: Run README network quickstart (windows)
         if: runner.os == 'Windows'
         run: python examples/quickstart/network_demo.py target/release/knotrel-server.exe
+      - name: Run road closures example (unix)
+        if: runner.os != 'Windows'
+        run: python3 examples/road-closures/road_closures_demo.py target/release/knotrel-server
+      - name: Run road closures example (windows)
+        if: runner.os == 'Windows'
+        run: python examples/road-closures/road_closures_demo.py target/release/knotrel-server.exe
+      - name: Run durable graph example (unix)
+        if: runner.os != 'Windows'
+        run: python3 examples/durable-restart/durable_restart_demo.py target/release/knotrel-server
+      - name: Run durable graph example (windows)
+        if: runner.os == 'Windows'
+        run: python examples/durable-restart/durable_restart_demo.py target/release/knotrel-server.exe
+      # Needs Docker, for etcd.
+      - name: Run cluster example (linux)
+        if: runner.os == 'Linux'
+        run: python3 examples/cluster/cluster_demo.py target/release/knotrel-server
       - name: Run release binary smoke test (unix)
         if: runner.os != 'Windows'
         run: ./scripts/smoke-test-release-binary.sh target/release/knotrel-server
@@ -90,7 +109,7 @@ jobs:
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-semver-checks@0.51.0
       # The previous stable release: the newest v* tag reachable from HEAD,
@@ -193,7 +212,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@8ec25d6ca4de8cb6c8261af8377a9b9bab4fa112 # v2.91.5
         with:
           tool: cargo-deny@0.19.0
       - name: Licenses, advisories, bans and sources of knotrel-client

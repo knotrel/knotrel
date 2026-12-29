@@ -14,6 +14,7 @@ use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 
 /// How the server answers one request.
+#[derive(Clone)]
 pub(super) enum Reply {
     /// A complete answer with this status and body.
     Json(u16, String),
@@ -29,6 +30,25 @@ pub(super) enum Reply {
     After(std::time::Duration, String),
     /// A chunked answer of these chunks, then close without the last chunk.
     Chunks(Vec<String>),
+    /// A chunked answer of these chunks, then silence: the connection
+    /// stays open, as on a watch whose member stops answering.
+    ChunksThenHang(Vec<String>),
+}
+
+/// Starts a listener that accepts TCP connections and then never reads or
+/// writes, as a cut-off member behind a proxy does, and returns its
+/// `https://127.0.0.1:port` endpoint. Connections stay open until the
+/// client closes them.
+pub(super) async fn serve_silent() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((tcp, _)) = listener.accept().await {
+            held.push(tcp);
+        }
+    });
+    format!("https://127.0.0.1:{port}")
 }
 
 /// The path of a test certificate file.
@@ -136,13 +156,14 @@ async fn serve_inner(
                             tokio::time::sleep(delay).await;
                             (answer(200, &body), false)
                         }
-                        Reply::Chunks(chunks) => {
-                            let mut bytes =
-                                b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
-                            for chunk in chunks {
-                                bytes.extend(format!("{:x}\r\n{chunk}\r\n", chunk.len()).bytes());
+                        Reply::Chunks(chunks) => (chunked(&chunks), true),
+                        Reply::ChunksThenHang(chunks) => {
+                            if tls.write_all(&chunked(&chunks)).await.is_err() {
+                                return;
                             }
-                            (bytes, true)
+                            let mut byte = [0_u8; 1];
+                            while tls.read(&mut byte).await.is_ok_and(|read| read > 0) {}
+                            return;
                         }
                     };
                     if tls.write_all(&bytes).await.is_err() || close {
@@ -163,6 +184,16 @@ impl Drop for Closed<'_> {
     fn drop(&mut self) {
         self.0.closed();
     }
+}
+
+/// The head of a chunked 200 answer and these chunks, without the last
+/// (empty) chunk.
+fn chunked(chunks: &[String]) -> Vec<u8> {
+    let mut bytes = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+    for chunk in chunks {
+        bytes.extend(format!("{:x}\r\n{chunk}\r\n", chunk.len()).bytes());
+    }
+    bytes
 }
 
 fn answer(status: u16, body: &str) -> Vec<u8> {

@@ -72,6 +72,7 @@ export const ERROR_CODES = [
   'idempotency_key_reused',
   'idempotency_window_full',
   'import_in_progress',
+  'import_stalled',
   'inspection_disabled',
   'inspection_unsupported',
   'invalid_batch_size',

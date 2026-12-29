@@ -189,6 +189,25 @@ treat it as critical state.
 - **Run a dedicated etcd cluster** of three or five members, on separate
   machines or failure domains, with its data on low-latency disks. Do not
   share it with Kubernetes or another application.
+- **List every member** in `KNOTREL_CLUSTER_ETCD_ENDPOINTS`. A node talks to
+  one member at a time, the first one at startup, and moves to the next when
+  a member cannot serve it: one that is down, cut off by the network, that
+  accepts connections and never answers (behind a proxy, for example), or
+  that the node still reaches but that has lost the other members (it
+  answers that it has no leader, or nothing at all). Opening a connection to
+  one member takes at most the 5 second request timeout divided by the
+  number of endpoints, but at least half a second; a lease renewal takes at
+  most a third of the timeout; and a watch that stays silent for 15 seconds
+  is opened again on another member (15 more seconds for each member that
+  lost its peers and accepts the watch without sending anything). So while the other members answer, a
+  node keeps its lease and goes on serving. A read already sent to that
+  member (a node reads the catalog to answer graph requests) is sent again
+  to another member after a third of the timeout, or at once when the
+  member answers that it has no leader or that its leader changed, at most
+  three times and within the 5 second timeout in all. A write already sent
+  to it ends like a timeout: the outcome is unknown, and the node does not
+  send it again. Before 1.8.0, a node could stay on such a member until its
+  lease ran out, and a read waited for the whole timeout on it.
 - **TLS with client certificates.** Start every member with
   `--client-cert-auth` and `--trusted-ca-file`, and with HTTPS client URLs
   only. Give each Knotrel node its own client certificate (extended key usage
@@ -450,7 +469,7 @@ The node's etcd user name is its `KNOTREL_CLUSTER_NODE_ID`.
 
 | Mode | When to use it | What the node does |
 | --- | --- | --- |
-| `none` (default) | Authentication off, as before 1.8 | Sends no credentials |
+| `none` (default) | Authentication off, as before 1.8 | Sends no credentials. Refuses to start while etcd has authentication on, on either layout: etcd answers it "user name is empty", so it could read nothing. If etcd was unreachable at startup and has authentication on once it answers, the node keeps running without joining and logs why once a minute |
 | `transition` | While turning authentication on | Works without credentials while etcd has authentication off, and logs a warning every 5 seconds. Once it has signed in, it records this in its data directory and behaves as `password` from then on, also after a restart. `none` deletes the record |
 | `password` | Normal operation with authentication on | Signs in with its password and sends its token with every request. Refuses to start while etcd has authentication off |
 
@@ -738,9 +757,30 @@ A node refuses to start on layout 2 unless:
   in the node list), and the node list has no more nodes than that limit
   allows.
 
-Each message names the setting or the operator step to fix. When etcd
-cannot be reached at startup, the node runs these checks before it first
-joins instead.
+Each refusal names what to fix. When one setting of the node is the cause,
+the message starts with that setting's name, such as
+`KNOTREL_CLUSTER_SIGNING_KEY_FILE: ...`. Otherwise it starts with no
+setting name: the fix is an operator step or a change in etcd.
+
+| Refused because | The message names |
+| --- | --- |
+| `KNOTREL_CLUSTER_ETCD_AUTH` is not `password` | `KNOTREL_CLUSTER_ETCD_AUTH=password` and the node's current mode |
+| Mode `none` while etcd has authentication on (on layout 1 as well) | etcd's answer "user name is empty", `KNOTREL_CLUSTER_ETCD_AUTH=none`, and `KNOTREL_CLUSTER_ETCD_AUTH=password` with `KNOTREL_CLUSTER_ETCD_PASSWORD_FILE`, or `transition` on layout 1 while authentication is being turned on |
+| No signing key | `KNOTREL_CLUSTER_SIGNING_KEY_FILE` |
+| The key is not registered | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the state `not registered`, and `cluster provision <node> --public-key` to register it |
+| The key is `retired` or `revoked` | the key id, `KNOTREL_CLUSTER_SIGNING_KEY_FILE`, the state, and what to do: a key never becomes active again, so generate a new key (`cluster generate-key`), register it (`cluster provision <node> --public-key`) and start the node on the new file |
+| A member's `--max-txn-ops` is too low | the member's endpoint and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` |
+| The node is not provisioned | the node and `admin/members`, with the operator step (`provision`) |
+| More nodes than the limit | the node count, the limit and `KNOTREL_CLUSTER_ETCD_MAX_TXN_OPS` |
+
+When etcd cannot be reached at startup, the node runs these checks before it
+first joins instead.
+
+A node reads its signing key only at startup. To change it, register the
+new key, restart the node on it, then retire the old one
+([rotating a node's signing key](cluster-operations.md#rotating-a-nodes-signing-key));
+for a key that may be exposed, see
+[when a signing key is exposed](cluster-operations.md#when-a-signing-key-is-exposed).
 
 ### Node limit
 
@@ -770,8 +810,9 @@ To exclude a node whose credentials may be compromised, run
 revokes the node's etcd write role, then its lease, then waits 10.1 seconds (the
 lease TTL of 10 seconds plus 1 % for clock drift) before reassigning its
 graphs. The node stops serving every graph as soon as it notices: a write
-refused for its role, its write-role check at each lease renewal (every few
-seconds), or its lease gone. It then reports `excluded` on
+refused for its role, its write-role check (every few seconds, apart from
+the lease renewals, so a check that etcd holds never delays a renewal), or
+its lease gone. It then reports `excluded` on
 `GET /ready/cluster`, answers 503 on `/ready`, sets `knotrel_cluster_excluded`
 to 1, writes the audit event `excluded`, and never joins again until it is
 restarted after being admitted again. A node cut off from etcd that never
@@ -795,6 +836,17 @@ keep growing is a reason to exclude it.
   owner requests its move, and only a move's destination withdraws it.
   Elsewhere these routes answer 421 `wrong_node`, whose message names the
   node to send the request to.
+- A planned move or a drain works as on layout 1, but the migration record
+  is written by the source: the destination still coordinates the move,
+  and has the source open, commit, abort and clear the record over the
+  internal listener
+  ([internal routes](http-api.md#internal-listener-cluster-mode-experimental)).
+  The source opens a record only for a pending move request it recorded
+  as the graph's owner that names that destination, and a request
+  withdrawn before then never starts. If the source cannot be reached, a
+  move that has not committed stays open until the source is back: the
+  source aborts it when it restarts, or, during the cutover, once its
+  cutover bound passes.
 - Adopting a lost owner's graph needs the operator's assignment first
   ([ADR 0047](architecture/0047-operator-records-by-epoch.md)). Assign it
   to the node started on the lost owner's data with
@@ -821,6 +873,8 @@ keep growing is a reason to exclude it.
   graph, its data directory included, while the source still serves it.
   Keep enough free capacity on the other nodes to move one node's graphs
   away before you take that node out.
+  With a memory budget, the source loads a `bounded` graph to move it and
+  keeps it in memory until the move ends.
 - **Failure domains.** Without replication, a lost node makes its graphs
   unavailable. `KNOTREL_CLUSTER_ANTI_AFFINITY=tenant` spreads each tenant's
   graphs so that one node holds as few of them as possible.
@@ -830,15 +884,11 @@ keep growing is a reason to exclude it.
   its record (name, description, metadata): the default 2 GiB etcd quota
   holds about 30,000 graphs whose records are at that maximum, far more with
   small records, plus the older revisions that compaction removes.
-- **Node count under the per-node key layout (planned, not available).**
-  The key layout that isolates each node's writes (ADR 0037, still being
-  verified) makes some etcd transactions grow with the number of nodes:
-  creating a graph compares about three keys per node. etcd refuses a
-  transaction larger than its `--max-txn-ops` setting (default 128), so at
-  the default that layout supports at most 41 nodes. Raising
-  `--max-txn-ops` on every etcd member raises the limit, at a cost not yet
-  measured. The planned release will refuse to add a node beyond the
-  limit instead of failing later. Today's layout has no such limit.
+- **Node count on layout 2.** On [layout 2](#control-plane-layout-2) some
+  etcd transactions grow with the number of nodes, so etcd's `--max-txn-ops`
+  limits the cluster: 41 nodes at the default of 128. Raising it on every etcd
+  member raises the limit, at a cost not yet measured
+  ([node limit](#node-limit)). Layout 1 has no such limit.
 - **Cutover bound.** During a move, writes to the graph get 503
   `graph_moving` for at most `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` (default
   5 s) while the source finishes the writes it already admitted. Keep it
@@ -1035,6 +1085,34 @@ assign-adoption <graph_id> <node> --yes` excludes the lost node, waits until
 it can no longer write, and names the adopting node; only then does the
 adoption route accept the graph
 ([a lost node](cluster-operations.md#a-lost-node-exclusion-then-adoption)).
+
+A node lost **during a move** of one of its graphs leaves the graph's
+migration open. On layout 2:
+
+- **Copying:** the steps above. The destination finds the graph adopted
+  and drops its copy, its token file and its reserved place.
+- **Cutover:** writes were suspended at the lost node, and only it can end
+  the move. The adoption is refused (409 `adoption_refused`, "a move of
+  the graph is in cutover") until
+  `assign-adoption` has completed the node's exclusion. After that, the
+  adoption goes ahead and the move is abandoned
+  ([ADR 0051](architecture/0051-adoption-over-an-excluded-holders-cutover.md)). The
+  destination drops its copy, as above. A node that is only unreachable
+  still blocks the adoption: if it comes back, it settles the move itself.
+
+  Do not shorten or skip the exclusion's wait (TTL × (1 + ρ), 10.1 s with
+  the defaults), for example by writing the adoption record by hand: it is
+  what guarantees that the lost node has stopped serving the graph, reads
+  included, before another node serves it. `assign-adoption` enforces it:
+  it writes the adoption record only once the role and lease revocations
+  have applied and the wait has passed (`excluded` in
+  `crates/knotrel-cluster/src/etcd/layout2/cli.rs`). If the command is
+  interrupted, run it again; it repeats the exclusion and the wait.
+- **Committed:** the destination takes the graph over as usual; nothing to
+  adopt.
+
+On layout 1 an open cutover still blocks the adoption until the lost node
+returns.
 
 A copy that a node finds the catalog has given to another node, recorded
 under an older epoch, or no longer listed at all is **quarantined**: kept on

@@ -202,6 +202,30 @@ pub(crate) async fn batch(
     api::batch_on(&service, &target, &headers, batch).await
 }
 
+/// `POST /v1/graphs/{graph_id}/import` ([`crate::bulk`]).
+pub(crate) async fn import(
+    State(service): State<Service>,
+    (Extension(graphs), Extension(backups)): (
+        Extension<std::sync::Arc<crate::graphs::Graphs>>,
+        Extension<std::sync::Arc<crate::backup::Backups>>,
+    ),
+    grant: Option<Extension<Grant>>,
+    Path(id): Path<String>,
+    query: QueryPairs,
+    headers: HeaderMap,
+    body: axum::body::Body,
+) -> Response {
+    let selection = match selection_only(query) {
+        Ok(selection) => selection,
+        Err(response) => return *response,
+    };
+    let grant = grant.as_deref();
+    match resolve(&service, grant, selection.as_deref(), &id, Action::Mutate).await {
+        Ok(target) => crate::bulk::run(service, graphs, backups, target, &headers, body).await,
+        Err(response) => *response,
+    }
+}
+
 /// `GET /v1/graphs/{graph_id}/stats`.
 pub(crate) async fn stats(
     State(service): State<Service>,

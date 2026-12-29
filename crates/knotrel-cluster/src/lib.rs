@@ -41,7 +41,7 @@
 //! client certificate per node ([`EtcdConfig`]); its operations need a Tokio
 //! runtime. Both check the preconditions with the same code.
 //!
-//! **etcd authentication (new in 1.8, unreleased).** With
+//! **etcd authentication (new in 1.8).** With
 //! [`EtcdControlPlane::connect_with_auth`] and an [`EtcdAuth`], each node
 //! also signs in to etcd as a user of its own, with a password file, and
 //! sends its token with every request
@@ -52,7 +52,7 @@
 //! other request, lease keep-alives included, until authentication is on
 //! again.
 //!
-//! **Control-plane layout 2 (new in 1.8, unreleased).** [`EtcdLayout2`]
+//! **Control-plane layout 2 (new in 1.8).** [`EtcdLayout2`]
 //! implements [`ControlPlane`] on an etcd where each node is a user that can
 //! write only its own keys, and the operator alone writes the shared records
 //! ([#409](https://github.com/knotrel/knotrel/issues/409),
@@ -168,6 +168,7 @@ mod model;
 mod plane;
 mod rules;
 mod token;
+mod transfer_step;
 
 #[cfg(test)]
 mod tests;
@@ -208,3 +209,4 @@ pub use model::{
 };
 pub use plane::{BoxFuture, ControlPlane, ControlPlaneResult, CreatedRegistration, Watcher};
 pub use token::TransferToken;
+pub use transfer_step::{TransferStep, TransferStepSignature, TransferStepStatement};

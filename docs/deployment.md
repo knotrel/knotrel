@@ -17,8 +17,9 @@ Several nodes sharing graphs through etcd (cluster mode, experimental, new in
 ## Assumptions
 
 - **Security.**
-  - Knotrel has no TLS and, by default, no authentication or authorization
-    ([trust model](http-api.md#trust-model)); the optional
+  - By default Knotrel has no TLS, authentication or authorization
+    ([trust model](http-api.md#trust-model)). [TLS](#tls-on-the-client-listener)
+    is optional (experimental, new in 1.9). The optional
     [gateway-verified identity](#gateway-verified-identity) (experimental,
     new in 1.3) relies on a gateway.
   - Publish the port only on `127.0.0.1` or a trusted network. Anyone who can
@@ -157,7 +158,8 @@ lock-wait and execution times, graph-operation and feeder-event outcome
 counts, feeder rejection and desynchronization counts, feeder lease time
 remaining, time since the last applied event or import, import progress,
 results and phase durations, readiness and build version. Scrape it only from inside the same trusted boundary that may reach
-the API. Neither Knotrel nor this image adds authentication or TLS for it.
+the API. Neither Knotrel nor this image adds authentication for it, and TLS
+only with [`KNOTREL_TLS=server`](#tls-on-the-client-listener).
 A minimal Prometheus scrape job:
 
 ```yaml
@@ -432,9 +434,58 @@ docker run -d --name knotrel -p 127.0.0.1:8080:8080 \
   sees and restores only its own backups; a backup copied in from another
   server keeps the tenant recorded in it.
 
+## TLS on the client listener
+
+Experimental, new in 1.9
+([ADR 0036](architecture/0036-client-listener-tls.md)). Use it when clients
+reach Knotrel without a gateway over a network that others may read. It
+encrypts the traffic and lets clients check the server's name. **It does not
+identify clients:** keep the listener reachable only by clients you trust. For
+clients you do not trust, use a [gateway](#gateway-with-tls-and-authentication).
+
+```sh
+KNOTREL_TLS=server
+KNOTREL_TLS_CERT_FILE=/etc/knotrel/tls/cert.pem   # the server's certificate, then its intermediates
+KNOTREL_TLS_KEY_FILE=/etc/knotrel/tls/key.pem     # readable only by the server's user
+```
+
+- **The certificate** must name the host that clients use, and clients must
+  trust its CA. The server checks that the key matches the certificate. It does
+  not check the name, the issuer or the expiry date: watch the expiry yourself.
+- **Switch everything at the same time.** The port stops answering plain HTTP,
+  so clients, health checks and Prometheus change to `https://` together with
+  the server. In cluster mode, `KNOTREL_CLUSTER_ADVERTISE_URL` becomes
+  `https://` too. The health check built into the example image uses plain
+  HTTP: replace it.
+- **The reference PostgreSQL feeder cannot connect**, because it does not
+  support TLS.
+- **The console** connects with `KNOTREL_CONSOLE_UPSTREAM=https://...`, but
+  does not verify the server's certificate. Run it next to the server, or on a
+  network you trust.
+- **Not with gateway identity.** `KNOTREL_AUTH=gateway-identity` with
+  `KNOTREL_TLS=server` fails startup.
+
+**Renewing the certificate.** Replace the two files; no restart is needed. The
+server reads them every 30 seconds. New connections use the new certificate,
+and open ones keep the old one until they close. If the files do not load, for
+example because only one of them was replaced, the server keeps the previous
+certificate, logs a warning and counts
+`knotrel_tls_reloads_total{result="failure"}`. It tries again 30 seconds
+later.
+
+**Check it:**
+
+```sh
+curl --cacert ca.pem https://knotrel.example.com:8080/ready
+```
+
+`knotrel_tls_handshake_failures_total` counts connections closed without a
+completed handshake. If it grows right after the switch, some client probably
+still uses plain HTTP or does not trust the CA.
+
 ## Gateway with TLS and authentication
 
-Knotrel has no TLS or authentication of its own. The supported way to expose
+By default Knotrel has no TLS or authentication of its own. The supported way to expose
 it beyond a trusted host is a gateway in front of it, with Knotrel reachable
 only by that gateway. [`examples/gateway/`](../examples/gateway/compose.yaml)
 is a validated example (roadmap 0.9.5):
@@ -604,8 +655,10 @@ proxy_set_header X-Knotrel-Auth-Tenant  $knotrel_auth_tenant;
   gateway (per client address or credential) remains useful for traffic that
   never authenticates, which Knotrel answers with 401 at no token cost.
 - **Not covered:** this mode does not make direct untrusted exposure (E4)
-  supported and does not add TLS between the gateway and Knotrel (native TLS
-  is evaluated in [#223](https://github.com/knotrel/knotrel/issues/223)).
+  supported and does not add TLS between the gateway and Knotrel:
+  [TLS on the client listener](#tls-on-the-client-listener) cannot be combined
+  with it until client certificates can identify the gateway
+  ([#410](https://github.com/knotrel/knotrel/issues/410)).
 
 ### Supported deployment for untrusted clients
 

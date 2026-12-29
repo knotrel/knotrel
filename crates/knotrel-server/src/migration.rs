@@ -42,3 +42,4 @@ pub(crate) mod source;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub(crate) mod transfer;
+pub(crate) mod via_source;

@@ -591,6 +591,15 @@ impl Signer {
         }
     }
 
+    /// The Ed25519 signature of `bytes`, for a signer made from an Ed25519
+    /// key; `None` for the model's symbolic signers.
+    pub(crate) fn sign_bytes(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        match &self.key {
+            SigningKey::Ed25519(pair) => Some(pair.sign(bytes).as_ref().to_vec()),
+            SigningKey::Symbolic(_) => None,
+        }
+    }
+
     pub(crate) fn sign(&self, payload: Payload) -> Receipt {
         let signature = match &self.key {
             SigningKey::Symbolic(secret) => Signature::Symbolic(tag(*secret, &payload)),

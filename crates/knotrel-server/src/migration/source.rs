@@ -61,7 +61,6 @@ use std::time::{Duration, Instant};
 use knotrel_cluster::{
     CutoverBound, CutoverPosition, Epoch, MigrationRecord, SourceMove, SourceStatus, Versioned,
 };
-use knotrel_storage::wal::LogStore;
 use parking_lot::Mutex;
 
 use super::transfer::Exports;
@@ -255,10 +254,11 @@ impl Gates {
     }
 }
 
-/// Admits a replace of `graph`, which this node serves, in cluster mode:
-/// refused while a move of the graph from this node is open, copying
-/// included, since the copy follows the graph's log. The ticket is held
-/// until the replace ends, so a cutover waits for it.
+/// Admits a replace of `graph`'s files, by a backup or an import, on this
+/// node, which serves it, in cluster mode: refused while a move of the graph
+/// from this node is open, copying included, since the copy follows the
+/// graph's log. The ticket is held until the replace ends, so a cutover
+/// waits for it.
 ///
 /// # Errors
 ///
@@ -302,8 +302,11 @@ struct Cutover {
 /// How the source records the final position P once every admitted write
 /// ended (ADR 0028 decision 3).
 pub(crate) enum Final {
-    /// A durable graph: P is its log's durable position.
-    Log(Arc<dyn LogStore>),
+    /// A durable graph: P is its durable position, read from the graph once
+    /// the writes ended, never from a log opened before: an import or a
+    /// replace among those writes installs another log. The handle keeps the
+    /// graph, resident when the cutover starts, in memory until it ends.
+    Log(knotrel_runtime::GraphHandle<crate::service::GraphState>),
     /// A `source_managed` graph: P is the identifier of a snapshot taken
     /// then, which carries its generation, state version, source position
     /// and delivery state.
@@ -466,6 +469,52 @@ pub(crate) async fn follow_recovered(
     status
 }
 
+/// Clears, on control-plane layout 2, the migration record of `graph` this
+/// node wrote as source, once the move ended: aborted, or committed and
+/// claimed since by the destination (or the graph gone from the catalog).
+/// A committed record stays until the claim, so a destination restarted
+/// meanwhile still finds its committed move. On layout 1 the destination
+/// clears the record, and nothing is done here.
+///
+/// Costs one read of the record, one of the catalog entry for a committed
+/// record, and one transaction when it clears.
+///
+/// # Errors
+///
+/// The control plane's errors other than conflicts: the record changed
+/// meanwhile, so a later call decides again.
+pub(crate) async fn clear_ended(
+    cluster: &ClusterNode,
+    graph: &knotrel_cluster::GraphId,
+) -> Result<(), knotrel_cluster::ControlPlaneError> {
+    if !cluster.layout2() {
+        return Ok(());
+    }
+    let plane = cluster.plane();
+    let Some(record) = plane.migration(graph.clone()).await? else {
+        return Ok(());
+    };
+    if record.value.source != *cluster.node_id() {
+        return Ok(());
+    }
+    let ended = match record.value.state {
+        knotrel_cluster::MigrationState::Aborted => true,
+        knotrel_cluster::MigrationState::Committed { .. } => plane
+            .graph(graph.clone())
+            .await?
+            .is_none_or(|entry| entry.value.epoch > record.value.epoch),
+        knotrel_cluster::MigrationState::Copying
+        | knotrel_cluster::MigrationState::Cutover { .. } => false,
+    };
+    if !ended {
+        return Ok(());
+    }
+    match plane.clear_migration(graph.clone(), record.revision).await {
+        Ok(()) | Err(knotrel_cluster::ControlPlaneError::Conflict(_)) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Logs the failure of a step of a move on `graph`; the next step retries.
 pub(super) fn warn_failed<T, E: std::fmt::Display>(graph: &str, step: &str, result: Result<T, E>) {
     if let Err(error) = result {
@@ -492,6 +541,10 @@ impl Cutover {
                 };
                 match claimed_since(&alive, &graph, epoch).await {
                     Some(true) => {
+                        if let Some(cluster) = alive.cluster() {
+                            let cleared = clear_ended(cluster, &graph).await;
+                            warn_failed(graph.as_str(), "clearing the migration record", cleared);
+                        }
                         return crate::graphs::remove_handed_over(&alive, tenant, local).await;
                     }
                     // Gone from the catalog: the copy stays quarantined,
@@ -507,10 +560,16 @@ impl Cutover {
     }
 
     /// P, once every admitted write ended ([`Final`]); `None` after a
-    /// restart, or if the snapshot cannot be taken.
+    /// restart, or if the graph cannot be read or its snapshot taken.
     async fn position(&self) -> Option<CutoverPosition> {
         match self.last.as_ref()? {
-            Final::Log(log) => Some(CutoverPosition(log.durable_position().get())),
+            // A graph that cannot be read records no P: the move aborts
+            // once the bound passes.
+            Final::Log(handle) => handle
+                .read_now(crate::service::GraphState::durable_position)
+                .ok()
+                .flatten()
+                .map(CutoverPosition),
             Final::Snapshot(snapshotter) => snapshotter.take().await,
         }
     }
@@ -581,6 +640,12 @@ impl Cutover {
         match status {
             SourceStatus::Resumed | SourceStatus::Lost => {
                 self.exports.close(&self.graph);
+                let cleared = clear_ended(&self.cluster, &self.graph).await;
+                warn_failed(
+                    self.graph.as_str(),
+                    "clearing the migration record",
+                    cleared,
+                );
                 tracing::info!(graph = %self.graph, ?status, "the move ended without a commit");
                 crate::cluster::audit::Event::new(
                     crate::cluster::audit::Kind::MoveAbort,

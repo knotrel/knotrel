@@ -91,6 +91,11 @@ fn stale_token(failure: &Failure) -> bool {
     }
 }
 
+/// Why a node without credentials can do nothing: etcd has
+/// authentication on.
+pub(crate) const AUTH_REQUIRED: &str = "etcd has authentication on and answers a request without \
+     credentials with \"user name is empty\"";
+
 /// etcd's answer to a request without a token while authentication is on.
 fn empty_user(message: &str) -> bool {
     message.contains("user name is empty")
@@ -158,7 +163,21 @@ impl Authenticator {
         path: &str,
         body: Vec<u8>,
     ) -> Result<Json, Failure> {
-        self.send(transport, lane, path, body, false).await
+        self.send(transport, lane, path, body, Route::Once).await
+    }
+
+    /// [`Self::post`] for a read, which the transport may send again on
+    /// another member ([`Transport::post_read`]). The caller decides that
+    /// `body` changes nothing in etcd. A stale token still causes at most
+    /// one new authentication and one more read.
+    pub(super) async fn post_read(
+        &self,
+        transport: &Transport,
+        lane: Lane,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<Json, Failure> {
+        self.send(transport, lane, path, body, Route::Read).await
     }
 
     async fn send(
@@ -167,24 +186,28 @@ impl Authenticator {
         lane: Lane,
         path: &str,
         body: Vec<u8>,
-        probe: bool,
+        how: Route,
     ) -> Result<Json, Failure> {
+        let probe = how == Route::Probe;
+        let post = |body: Vec<u8>, token: Option<Arc<str>>| async move {
+            if how == Route::Read {
+                transport
+                    .post_read(lane, path, body, token.as_deref())
+                    .await
+            } else {
+                transport.post(lane, path, body, token.as_deref()).await
+            }
+        };
         let token = self
             .token(transport, probe, EtcdAuthReason::Initial)
             .await?;
-        match transport
-            .post(lane, path, body.clone(), token.as_deref())
-            .await
-        {
+        match post(body.clone(), token.clone()).await {
             Err(failure) if self.retries(&failure, token.as_deref()) => {
                 self.invalidate(token.as_deref()).await;
                 let token = self
                     .token(transport, probe, EtcdAuthReason::StaleToken)
                     .await?;
-                transport
-                    .post(lane, path, body, token.as_deref())
-                    .await
-                    .map_err(explain)
+                post(body, token).await.map_err(explain)
             }
             other => other.map_err(explain),
         }
@@ -192,23 +215,29 @@ impl Authenticator {
 
     /// Opens a watch stream with the current token, re-authenticating and
     /// retrying once on a stale token. Refused at once while fenced.
+    /// Returns the stream and its endpoint; `after` is passed on to
+    /// [`Transport::stream`].
     pub(super) async fn stream(
         &self,
         transport: &Transport,
         path: &str,
         body: Vec<u8>,
-    ) -> Result<Incoming, Failure> {
+        after: Option<usize>,
+    ) -> Result<(Incoming, usize), Failure> {
         let token = self
             .token(transport, false, EtcdAuthReason::Initial)
             .await?;
-        match transport.stream(path, body.clone(), token.as_deref()).await {
+        match transport
+            .stream(path, body.clone(), token.as_deref(), after)
+            .await
+        {
             Err(failure) if self.retries(&failure, token.as_deref()) => {
                 self.invalidate(token.as_deref()).await;
                 let token = self
                     .token(transport, false, EtcdAuthReason::StaleToken)
                     .await?;
                 transport
-                    .stream(path, body, token.as_deref())
+                    .stream(path, body, token.as_deref(), after)
                     .await
                     .map_err(explain)
             }
@@ -412,10 +441,22 @@ impl Authenticator {
     /// [`ControlPlaneError::Unavailable`] when a read got no answer or
     /// another refusal: the probe proves nothing either way.
     pub(super) async fn probe(&self, transport: &Transport) -> ControlPlaneResult<AuthProbe> {
-        if self.auth.mode() == EtcdAuthMode::None {
-            return Ok(AuthProbe::NotUsed);
-        }
         let tokenless = json!({"key": self.record_key, "count_only": true});
+        if self.auth.mode() == EtcdAuthMode::None {
+            // A node without credentials: one request tells whether etcd
+            // accepts it at all.
+            let tokenless = serde_json::to_vec(&tokenless).expect("a JSON value always encodes");
+            return match transport
+                .post(Lane::Lease, "/v3/kv/range", tokenless, None)
+                .await
+            {
+                Ok(_) => Ok(AuthProbe::NotUsed),
+                Err(Failure::Status { code: 3, message }) if empty_user(&message) => {
+                    Err(ControlPlaneError::Invalid(AUTH_REQUIRED.to_owned()))
+                }
+                Err(failure) => Err(explain(failure).for_read()),
+            };
+        }
         let tokenless = serde_json::to_vec(&tokenless).expect("a JSON value always encodes");
         match transport
             .post(Lane::Lease, "/v3/kv/range", tokenless, None)
@@ -432,7 +473,7 @@ impl Authenticator {
         // An authentication etcd refuses, for the first token or after the
         // current one was refused, reports the refusal.
         let answer = match self
-            .send(transport, Lane::Lease, "/v3/kv/range", read, true)
+            .send(transport, Lane::Lease, "/v3/kv/range", read, Route::Probe)
             .await
         {
             Err(failure) if bad_password(&failure) => return Ok(AuthProbe::Refused),
@@ -443,6 +484,18 @@ impl Authenticator {
         self.refresh_if_due(transport).await;
         Ok(outcome)
     }
+}
+
+/// How [`Authenticator::send`] sends a request.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Route {
+    /// Once, as [`Transport::post`] does: writes and every other request.
+    Once,
+    /// As a read the transport may send again ([`Transport::post_read`]).
+    Read,
+    /// Once, as a probe of the authentication state, which works without a
+    /// token while authentication is off.
+    Probe,
 }
 
 /// The password in the password file, without a trailing line break.
@@ -901,9 +954,19 @@ mod tests {
         let cp = client(&endpoint, EtcdAuth::password("n1", &file));
         assert!(cp.probe_auth().await.is_err());
         assert!(!cp.auth.fenced());
-        // Without authentication there is nothing to probe.
+        // Without authentication, no answer proves nothing either.
         let none = client(&endpoint, EtcdAuth::none());
-        assert_eq!(none.probe_auth().await.unwrap(), AuthProbe::NotUsed);
+        assert!(matches!(
+            none.probe_auth().await,
+            Err(ControlPlaneError::Unavailable(_))
+        ));
+        // etcd with authentication on refuses a node without credentials.
+        let on = serve_with_token(|_, _, _| refusal(3, "etcdserver: user name is empty")).await;
+        let none = client(&on, EtcdAuth::none());
+        assert!(matches!(
+            none.probe_auth().await,
+            Err(ControlPlaneError::Invalid(message)) if message == AUTH_REQUIRED
+        ));
         let _ = std::fs::remove_file(file);
     }
 

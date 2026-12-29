@@ -4,7 +4,9 @@
 mod common;
 
 use common::{Env, Writers, preload, wait_for};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
 
 /// C1, C2: writes before, during and after the snapshot and the import.
 #[tokio::test(flavor = "multi_thread")]
@@ -352,4 +354,116 @@ async fn foreign_slots_untouched_and_slot_count_bounded() {
     })
     .await;
     env.cleanup().await;
+}
+
+/// Holds Knotrel's only import permit with an unfinished request: until the
+/// returned connection is dropped, every other import is refused as busy.
+async fn block_imports(env: &Env) -> TcpStream {
+    let info = common::get_json(&format!("{}/v1/info", env.server.url())).await;
+    let instance = info["instance_id"].as_str().unwrap();
+    let mut connection = TcpStream::connect(("127.0.0.1", env.server.port))
+        .await
+        .unwrap();
+    connection
+        .write_all(
+            format!(
+                "POST /v1/feeder/import HTTP/1.1\r\nHost: localhost\r\n\
+                 X-Knotrel-Instance-Id: {instance}\r\nContent-Type: application/json\r\n\
+                 Content-Length: 1000\r\n\r\n{{"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    connection
+}
+
+/// Number of times the feeder log contains `text`.
+fn logged(env: &Env, text: &str) -> usize {
+    env.log().matches(text).count()
+}
+
+/// Waits for `failures` more refused imports and checks the slots meanwhile:
+/// never more than `max`, and `published` (if any) always among them.
+async fn slots_stay_bounded(env: &Env, failures: usize, max: usize, published: Option<&str>) {
+    let refused = "import_in_progress";
+    let target = logged(env, refused) + failures;
+    let deadline = Instant::now() + Duration::from_secs(25);
+    while logged(env, refused) < target {
+        let slots = env.slots().await;
+        assert!(slots.len() <= max, "slots accumulate: {slots:?}");
+        if let Some(published) = published {
+            assert!(
+                slots.iter().any(|(name, ..)| name == published),
+                "the published lineage lost its slot {published}: {slots:?}"
+            );
+        }
+        if Instant::now() > deadline {
+            env.dump_log();
+            panic!("fewer than {failures} refused imports");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// C8: imports that keep failing do not accumulate slots, the slot of the
+/// graph Knotrel holds is kept, and the feeder recovers by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_imports_keep_the_slots_bounded() {
+    let Some(mut env) = Env::new("importfail").await else {
+        return;
+    };
+    preload(&env, 200, 400).await;
+
+    // The first import: Knotrel holds no graph, so one slot is enough.
+    let blocked = block_imports(&env).await;
+    env.start_feeder(None);
+    slots_stay_bounded(&env, 5, 1, None).await;
+    drop(blocked);
+    env.converge().await;
+    assert_eq!(env.stats().await["generation"], 1);
+
+    // A replacement: the slot of the published graph and one new slot.
+    let published = env.slots().await[0].0.clone();
+    let blocked = block_imports(&env).await;
+    env.sql(
+        "TRUNCATE knotrel_graph.nodes CASCADE; INSERT INTO knotrel_graph.nodes VALUES (1, true)",
+    )
+    .await;
+    slots_stay_bounded(&env, 5, 2, Some(&published)).await;
+    drop(blocked);
+    env.converge().await;
+    assert_eq!(env.stats().await["generation"], 2);
+    wait_for("one feeder slot", Duration::from_secs(10), || async {
+        env.slots().await.len() == 1
+    })
+    .await;
+    env.cleanup().await;
+}
+
+/// C1, C5: an import that Knotrel applied but whose answer was lost is not
+/// repeated, whether the feeder sees it while waiting or only when it
+/// registers again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_applied_import_with_a_lost_answer_is_not_repeated() {
+    for (fault, evidence) in [
+        ("lose_import_response", "image imported"),
+        ("lose_import_outcome", "the last import was applied"),
+    ] {
+        let Some(mut env) = Env::new("importlost").await else {
+            return;
+        };
+        preload(&env, 200, 400).await;
+        env.start_feeder(Some(fault));
+        env.converge().await;
+        env.sql("INSERT INTO knotrel_graph.nodes VALUES (900001, true)")
+            .await;
+        env.converge().await;
+        assert_eq!(logged(&env, "discarding the answer"), 1, "{fault}");
+        assert_eq!(logged(&env, evidence), 1, "{fault}");
+        assert_eq!(logged(&env, "bootstrapping a new lineage"), 1, "{fault}");
+        assert_eq!(env.stats().await["generation"], 1, "{fault}");
+        assert_eq!(env.slots().await.len(), 1, "{fault}");
+        env.cleanup().await;
+    }
 }

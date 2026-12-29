@@ -4,11 +4,11 @@ title: Getting started
 ---
 # Getting started
 
-Knotrel answers connectivity queries on a changing undirected graph. The server keeps its graph in memory; it does not persist data or provide authentication.
+Knotrel answers connectivity queries on a changing undirected graph. By default the server keeps its graph in memory only, so a restart empties it, and it provides no authentication.
 
 ## Try a graph locally
 
-1. Download the server for your platform from [release v1.7.0](https://github.com/knotrel/knotrel/releases/tag/v1.7.0) and [verify the checksum](https://github.com/knotrel/knotrel#installing-a-release).
+1. Download the server for your platform from [release v1.8.0](https://github.com/knotrel/knotrel/releases/tag/v1.8.0) and [verify the checksum](https://github.com/knotrel/knotrel#installing-a-release).
 2. Clone the [repository](https://github.com/knotrel/knotrel) for the example. Install Python 3.9 or newer.
 3. From the repository root, run:
 
@@ -24,6 +24,7 @@ The browser console is distributed separately from the server. Follow the [conso
 
 ## Next steps
 
+- Try more [examples](examples.md): road closures during a flood, a durable graph that survives a crash, a cluster of three nodes, and a power grid.
 - Read the [architecture](architecture-site.md) and [HTTP API](http-api.md).
 - For an external source, read the [integration contract](integration-contract.md).
 - Before deploying, follow the [deployment guide](deployment.md) and place Knotrel behind an appropriate trusted boundary.

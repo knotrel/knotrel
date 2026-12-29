@@ -1400,3 +1400,149 @@ fn lifecycle_stays_within_the_engine_capacity() {
         );
     });
 }
+
+// ----- bulk construction -----
+
+/// The graph that inserts `nodes`, then `edges`, one by one.
+fn inserted(nodes: &[u64], edges: &[(u64, u64)]) -> ClusterForestGraph {
+    let mut graph = ClusterForestGraph::new();
+    for &node in nodes {
+        graph.add_node(node).unwrap();
+    }
+    for &(a, b) in edges {
+        graph.link(a, b).unwrap();
+    }
+    graph
+}
+
+/// Stored clusters as `(level, sorted vertex IDs)`.
+fn clusters(graph: &ClusterForestGraph) -> BTreeSet<(u8, Vec<u64>)> {
+    let mut inside: HashMap<u32, Vec<u64>> = HashMap::new();
+    for (&node, &handle) in &graph.ids {
+        let mut current = graph.forest_parent(handle);
+        while current != NONE {
+            inside.entry(current).or_default().push(node);
+            current = graph.forest_parent(current);
+        }
+    }
+    inside
+        .into_iter()
+        .map(|(cluster, mut nodes)| {
+            nodes.sort_unstable();
+            (graph.nodes[cluster as usize].level, nodes)
+        })
+        .collect()
+}
+
+#[test]
+fn bulk_construction_gives_the_structure_of_single_insertions() {
+    for seed in 0..120 {
+        let mut rng = Rng(seed);
+        let vertices = 1 + rng.below(70);
+        let nodes: Vec<u64> = (0..vertices).map(|node| node * 7).collect();
+        let edges: Vec<(u64, u64)> = (0..rng.below(3 * vertices))
+            .map(|_| (rng.below(vertices) * 7, rng.below(vertices) * 7))
+            .filter(|(a, b)| a != b)
+            .collect();
+        let mut bulk =
+            ClusterForestGraph::from_edges(GraphLimits::default(), &nodes, &edges).unwrap();
+        bulk.check_invariants();
+        bulk.check_accounting();
+        let single = inserted(&nodes, &edges);
+        assert_eq!(clusters(&bulk), clusters(&single), "seed {seed}");
+        assert_eq!(bulk.edge_count(), single.edge_count());
+        for &(a, b) in &edges {
+            assert_eq!(level_of(&bulk, a, b), level_of(&single, a, b));
+        }
+
+        // The same later changes, with a new vertex among them, down to the
+        // last edge.
+        let mut oracle = Oracle::default();
+        for &node in &nodes {
+            oracle.add_node(node);
+        }
+        let mut present: Vec<(u64, u64)> = edges
+            .iter()
+            .copied()
+            .filter(|&(a, b)| oracle.link(a, b))
+            .collect();
+        for _ in 0..20 {
+            let (a, b) = (rng.below(vertices + 1) * 7, rng.below(vertices + 1) * 7);
+            if a != b && oracle.link(a, b) {
+                assert!(bulk.link(a, b).unwrap());
+                bulk.check_invariants();
+                present.push((a, b));
+            }
+        }
+        while !present.is_empty() {
+            let (a, b) = present.swap_remove(rng.below(present.len() as u64) as usize);
+            oracle.cut(a, b);
+            assert!(bulk.cut(a, b).unwrap());
+            bulk.check_invariants();
+            bulk.check_accounting();
+            assert_same_answers(&bulk, &oracle, &format!("seed {seed}"));
+        }
+    }
+}
+
+#[test]
+fn bulk_construction_registers_endpoints_and_ignores_repeats() {
+    let graph = ClusterForestGraph::from_edges(
+        GraphLimits::default(),
+        &[9, 9, 5],
+        &[(1, 2), (2, 1), (2, 3), (1, 2)],
+    )
+    .unwrap();
+    graph.check_invariants();
+    assert_eq!((graph.node_count(), graph.edge_count()), (5, 2));
+    assert!(graph.connected(1, 3).unwrap());
+    assert!(!graph.connected(9, 1).unwrap());
+    let empty = ClusterForestGraph::from_edges(GraphLimits::default(), &[], &[]).unwrap();
+    assert_eq!((empty.node_count(), empty.edge_count()), (0, 0));
+}
+
+#[test]
+fn bulk_construction_fails_as_single_insertions_do() {
+    use crate::{ConnectivityGraph, EngineConfig};
+    let limits = |max_nodes, max_edges| GraphLimits {
+        max_nodes,
+        max_edges,
+    };
+    type Case = (GraphLimits, Vec<u64>, Vec<(u64, u64)>);
+    let cases: Vec<Case> = vec![
+        (limits(None, None), vec![1, 2], vec![(1, 2), (3, 3)]),
+        (limits(Some(2), None), vec![1, 2, 3], vec![]),
+        (limits(Some(2), None), vec![1, 2, 1], vec![(1, 2), (2, 3)]),
+        (limits(None, Some(1)), vec![1, 2, 3], vec![(1, 2), (2, 3)]),
+        (limits(Some(2), Some(1)), vec![], vec![(1, 2), (3, 4)]),
+        // At capacity, repeats are still accepted.
+        (
+            limits(Some(2), Some(1)),
+            vec![1, 2, 2],
+            vec![(1, 2), (2, 1)],
+        ),
+    ];
+    for (limits, nodes, edges) in cases {
+        let mut single = ConnectivityGraph::with_limits(EngineConfig::ClusterForest, limits);
+        let expected = nodes
+            .iter()
+            .try_for_each(|&node| single.add_node(node).map(drop))
+            .and_then(|()| {
+                edges
+                    .iter()
+                    .try_for_each(|&(a, b)| single.link(a, b).map(drop))
+            });
+        let bulk =
+            ConnectivityGraph::try_from_edges(EngineConfig::ClusterForest, limits, &nodes, &edges);
+        assert_eq!(bulk.map(drop), expected, "{nodes:?} {edges:?}");
+    }
+    // The backend's own capacity counts too.
+    with_max_elements(2, || {
+        let bulk = |nodes: &[u64], edges: &[(u64, u64)]| {
+            ClusterForestGraph::from_edges(GraphLimits::default(), nodes, edges)
+        };
+        assert!(bulk(&[1, 2], &[(1, 2)]).is_some());
+        assert!(bulk(&[1, 2, 3], &[]).is_none());
+        assert!(bulk(&[1], &[(2, 3)]).is_none());
+    });
+}
