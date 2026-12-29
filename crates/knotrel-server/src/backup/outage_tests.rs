@@ -27,9 +27,10 @@ async fn sharing(
     name: &str,
     dir: &TempDir,
     outage: &HangingFs,
+    stall: Duration,
 ) -> Node {
     std::fs::create_dir_all(&dir.0).unwrap();
-    let storage = BackupStorage::hanging(dir.0.clone(), STALL, outage);
+    let storage = BackupStorage::hanging(dir.0.clone(), stall, outage);
     let build = Build {
         listening: true,
         keep_lease: true,
@@ -48,11 +49,13 @@ fn stalled((status, body): &(StatusCode, Value)) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn graphs_go_on_while_everything_that_uses_the_directory_hangs() {
+    // Long, so that work held up by the directory could not end before it.
+    const STALL: Duration = Duration::from_secs(4);
     let plane = MemoryControlPlane::new();
     let shared = TempDir::new("outage");
     let outage = HangingFs::after(usize::MAX);
-    let n0 = Arc::new(sharing(&plane, "n0", &shared, &outage).await);
-    let n1 = sharing(&plane, "n1", &shared, &HangingFs::after(usize::MAX)).await;
+    let n0 = Arc::new(sharing(&plane, "n0", &shared, &outage, STALL).await);
+    let n1 = sharing(&plane, "n1", &shared, &HangingFs::after(usize::MAX), STALL).await;
     let (id, backup) = backed_up(&n0).await;
     let (other, _) = backed_up(&n0).await;
 
@@ -82,7 +85,7 @@ async fn graphs_go_on_while_everything_that_uses_the_directory_hangs() {
     );
     let replace = format!("/v1/graphs/{other}/replace");
     ask(&mut hanging, replace, Some(json!({"backup_id": backup})));
-    tokio::time::sleep(STALL / 4).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
     let started = Instant::now();
     for source in LINKS..LINKS + 20 {
@@ -92,7 +95,8 @@ async fn graphs_go_on_while_everything_that_uses_the_directory_hangs() {
     serves(&n0, &id).await;
     let fresh = create(&n0, json!({"mode": "durable"})).await;
     link(&n0, &fresh, 1).await;
-    assert!(started.elapsed() < STALL / 2, "{:?}", started.elapsed());
+    // Not one of the requests has ended: the work waited for none of them.
+    assert!(hanging.try_join_next().is_none(), "{:?}", started.elapsed());
 
     let mut refused = 0;
     while let Some(answer) = hanging.join_next().await {
@@ -144,7 +148,7 @@ async fn an_outage_midway_leaves_the_graph_as_it_was() {
     let plane = MemoryControlPlane::new();
     let shared = TempDir::new("outage-midway");
     let outage = HangingFs::after(usize::MAX);
-    let n0 = sharing(&plane, "n0", &shared, &outage).await;
+    let n0 = sharing(&plane, "n0", &shared, &outage, STALL).await;
     let (id, backup) = backed_up(&n0).await;
     let graphs = |body: &Value| body["graphs"].as_array().unwrap().len();
     let mut link_at = LINKS;
@@ -181,7 +185,7 @@ async fn a_replace_does_not_read_the_directory_under_the_graphs_lock() {
     let plane = MemoryControlPlane::new();
     let shared = TempDir::new("outage-replace");
     let outage = HangingFs::after(usize::MAX);
-    let n0 = Arc::new(sharing(&plane, "n0", &shared, &outage).await);
+    let n0 = Arc::new(sharing(&plane, "n0", &shared, &outage, STALL).await);
     let (id, backup) = backed_up(&n0).await;
     let runtime = tokio::runtime::Handle::current();
     let (node, graph, silence) = (Arc::clone(&n0), id.clone(), outage.clone());

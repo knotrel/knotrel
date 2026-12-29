@@ -20,7 +20,7 @@ use super::*;
 use crate::migration::requests::round;
 use crate::migration::test_support::{Build, Node, create, get_json, link, node_built, post_json};
 
-const STALL: Duration = Duration::from_secs(2);
+const STALL: Duration = Duration::from_secs(4);
 
 /// A directory of the export named `name`, through each mount.
 fn mounts(name: &str) -> [PathBuf; 2] {
@@ -244,7 +244,7 @@ async fn nfs_outage_does_not_reach_the_graphs() {
     }
     serves(&n0, &id).await;
     let worked = working.elapsed();
-    assert!(worked < STALL / 2, "{worked:?}");
+    assert!(asked.try_join_next().is_none(), "{worked:?}");
     while let Some(answer) = asked.join_next().await {
         let (status, body) = answer.unwrap();
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
