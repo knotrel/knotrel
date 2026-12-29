@@ -151,7 +151,6 @@ impl CertificateMap {
         })
     }
 
-    #[expect(clippy::type_complexity, reason = "the two halves of the map")]
     fn entries(
         contents: &[u8],
         cluster: bool,
