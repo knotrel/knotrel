@@ -138,6 +138,31 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     assert_eq!(value(&samples, "knotrel_cluster_etcd_auth_fenced"), 0.0);
     assert!(samples.contains_key("knotrel_cluster_etcd_auth_fenced"));
 
+    let placements = label_values(&samples, "knotrel_cluster_placements_total");
+    assert_eq!(placements["operation"], set(&["create", "drain"]));
+    let outcomes = [
+        "local",
+        "remote",
+        "no_room",
+        "tenant_quota",
+        "fallback",
+        "error",
+    ];
+    assert_eq!(placements["outcome"], set(&outcomes));
+    assert_eq!(placements.len(), 2);
+    let refused = label_values(&samples, "knotrel_cluster_reservation_refusals_total");
+    let reasons = ["capacity", "changed", "not_registered", "draining"];
+    assert_eq!(refused["reason"], set(&reasons));
+    assert_eq!(refused.len(), 1);
+    let moves = label_values(&samples, "knotrel_cluster_moves_total");
+    let outcomes = ["completed", "refused", "aborted", "copy_failed", "error"];
+    assert_eq!(moves["outcome"], set(&outcomes));
+    assert_eq!(moves.len(), 1);
+    let slots = label_values(&samples, "knotrel_cluster_graph_slots");
+    let states = ["graphs", "quarantined", "foreign", "free"];
+    assert_eq!(slots["state"], set(&states));
+    assert_eq!(slots.len(), 1);
+
     // Nothing else: every cluster family is listed here, and no series
     // carries a graph, tenant or node identifier.
     let families: BTreeSet<_> = samples
@@ -155,6 +180,10 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
         "knotrel_cluster_excluded",
         "knotrel_cluster_internal_tls_refusals_total",
         "knotrel_cluster_internal_tls_reloads_total",
+        "knotrel_cluster_placements_total",
+        "knotrel_cluster_reservation_refusals_total",
+        "knotrel_cluster_moves_total",
+        "knotrel_cluster_graph_slots",
     ]
     .into_iter()
     .map(str::to_owned)
@@ -173,10 +202,12 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     // count each, the loss counter, the lease gauge, 24 x 3 audit counters,
     // 3 x 4 authentication counters, 6 probe counters, the fence and
     // exclusion gauges, 2 x 9 internal TLS refusal counters and 2 reload
-    // counters (no layout gauges without etcd).
+    // counters, 2 x 6 placement counters, 4 reservation refusal counters, 5
+    // move counters and 4 slot gauges (no layout gauges without etcd, no
+    // reservation gauges before the first reading).
     assert_eq!(
         samples.len(),
-        36 + (9 + 3 + 3) * 17 + 2 + 72 + 12 + 6 + 2 + 18 + 2
+        36 + (9 + 3 + 3) * 17 + 2 + 72 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4
     );
 }
 
@@ -299,6 +330,7 @@ async fn cluster_alert_rules_reference_only_exported_series() {
     let rules = std::fs::read_to_string(path).unwrap();
     let plane = MemoryControlPlane::new();
     let node = metrics_node(&plane, "metrics-alerts");
+    node.cluster().read_reservations().await;
     let samples = scrape(&node).await;
     let families: BTreeSet<_> = samples
         .keys()
@@ -321,7 +353,7 @@ async fn cluster_alert_rules_reference_only_exported_series() {
             in_block = false;
         }
     }
-    assert_eq!(exprs.len(), 15, "{exprs:#?}");
+    assert_eq!(exprs.len(), 21, "{exprs:#?}");
 
     let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     for expr in &exprs {
@@ -403,4 +435,76 @@ async fn audit_events_and_authentications_are_counted() {
     let stale =
         r#"knotrel_cluster_etcd_authentications_total{reason="stale_token",outcome="success"}"#;
     assert_eq!(value(&samples, stale), 1.0);
+}
+
+#[tokio::test]
+async fn slots_and_reservations_are_read_from_the_node() {
+    let _logs = quiet_logs();
+    let plane = MemoryControlPlane::new();
+    let node = metrics_node(&plane, "metrics-slots");
+    let cluster = node.cluster();
+    cluster.join().await.unwrap();
+    let slots = async |state: &str| {
+        let series = format!(r#"knotrel_cluster_graph_slots{{state="{state}"}}"#);
+        value(&scrape(&node).await, &series)
+    };
+    let limit = slots("free").await;
+    assert!(limit > 2.0);
+    // A graph with persistence none takes no slot.
+    create(&node, json!({})).await;
+    let id = create(&node, json!({"mode": "durable"})).await;
+    create(&node, json!({"mode": "durable"})).await;
+    assert_eq!(slots("graphs").await, 2.0);
+    assert_eq!(slots("free").await, limit - 2.0);
+    let tenant = knotrel_runtime::TenantId::local_default();
+    cluster.quarantine_durably(&tenant, &id).await;
+    assert_eq!(slots("graphs").await, 1.0);
+    assert_eq!(slots("quarantined").await, 1.0);
+    assert_eq!(slots("foreign").await, 0.0);
+    assert_eq!(slots("free").await, limit - 2.0);
+
+    // The reservations: absent until read, and after a failed reading.
+    let count = "knotrel_cluster_reservations";
+    let bytes = "knotrel_cluster_reserved_bytes";
+    let age = "knotrel_cluster_oldest_reservation_age_seconds";
+    assert!(!scrape(&node).await.contains_key(count));
+    cluster.read_reservations().await;
+    let samples = scrape(&node).await;
+    for series in [count, bytes, age] {
+        assert_eq!(samples.get(series), Some(&0.0), "{series}");
+    }
+    let client = plane.connect();
+    let registration = client.node(node_id("n1")).await.unwrap().unwrap();
+    client
+        .create_graph(knotrel_cluster::NewGraph {
+            graph: graph("g_0123456789abcdef0123456789abcdef"),
+            tenant: TenantId::local_default(),
+            record: "{}".into(),
+            owner: node_id("n1"),
+            creation: None,
+            tenant_max_graphs: None,
+            reservation: knotrel_cluster::ReservationRequest {
+                bytes: 4096,
+                registration: registration.revision,
+                room: knotrel_cluster::Room::UNBOUNDED,
+            },
+            now_ms: 0,
+        })
+        .await
+        .unwrap();
+    cluster.read_reservations().await;
+    let samples = scrape(&node).await;
+    assert_eq!(value(&samples, count), 1.0);
+    assert_eq!(value(&samples, bytes), 4096.0);
+    assert!(value(&samples, age) > 1e9, "made at the Unix epoch");
+    node.script.fail(
+        "reservations",
+        ControlPlaneError::Unavailable("down".into()),
+        1,
+    );
+    cluster.read_reservations().await;
+    let samples = scrape(&node).await;
+    for series in [count, bytes, age] {
+        assert!(!samples.contains_key(series), "{series}");
+    }
 }

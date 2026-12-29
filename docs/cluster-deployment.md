@@ -1054,6 +1054,12 @@ cannot be read they answer 503 `cluster_unavailable`. During rolling
 restarts, `GET /ready/cluster` on each node tells you whether it serves its
 graphs; these routes show which graphs have no claim.
 
+New in 1.9, each node's metrics also tell you how much room it has left for
+graphs, which copies it keeps, where new graphs were placed and why not, and how
+the moves to it ended
+([observability contract](observability-contract.md#27-cluster-metrics-experimental-new-in-18)).
+[Suggested alerts](alerting.md#cluster-mode) use them.
+
 ## Backups in a cluster
 
 A backup is taken by the graph's owner into the owner's `KNOTREL_BACKUP_DIR`,

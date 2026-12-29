@@ -31,6 +31,7 @@ use knotrel_cluster::{
 use crate::cluster::ClusterNode;
 use crate::cluster::admin::movable;
 use crate::cluster::placement::{Capacity, Choice, TenantGraphs, choose, wall_clock_ms};
+use crate::cluster::telemetry::{Placed, Placing};
 use crate::service::Service;
 
 /// The pause between two rounds of a drain.
@@ -155,9 +156,11 @@ async fn empty(cluster: &ClusterNode, drain: &Drain, graph: GraphId, targets: &m
 /// the node with room holding the fewest of the tenant's graphs first),
 /// trying another when the chosen one turns out full or changed.
 async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targets: &mut Targets) {
+    let count = |placed| cluster.telemetry().placement(Placing::Drain, placed);
     if !targets.tenants.contains_key(tenant) {
         let counted = cluster.tenant_graphs(tenant).await;
         let Some(counted) = logged(counted, "the tenant's graphs cannot be counted") else {
+            count(Placed::Error);
             return;
         };
         let counted = Counted {
@@ -171,6 +174,7 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             let nodes = logged(cluster.plane().nodes().await, "the nodes cannot be read");
             let draining = logged(cluster.draining().await, "the drains cannot be read");
             let (Some(nodes), Some(draining)) = (nodes, draining) else {
+                count(Placed::Error);
                 return;
             };
             targets.full.extend(draining);
@@ -186,22 +190,27 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
         // This node, being drained, has no room.
         let here = Capacity::new(1, 1, None);
         let this = cluster.node_id();
-        let Choice::On {
-            node,
-            registration,
-            room,
-        } = choose(
+        let choice = choose(
             this,
             here,
             nodes,
             &targets.full,
             0,
             &targets.tenants[tenant].placing,
-        )
-        else {
-            let id = graph.as_str();
-            tracing::warn!(graph_id = id, "no node has room for a drained graph");
-            return;
+        );
+        let (node, registration, room) = match choice {
+            Choice::On {
+                node,
+                registration,
+                room,
+            } => (node, registration, room),
+            // Not chosen without room here.
+            Choice::Here => return,
+            Choice::NoRoom { tenant_quota } => {
+                let id = graph.as_str();
+                tracing::warn!(graph_id = id, "no node has room for a drained graph");
+                return count(Placed::no_room(tenant_quota));
+            }
         };
         let request = NewMoveRequest {
             graph: graph.clone(),
@@ -218,7 +227,11 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             },
             now_ms: wall_clock_ms(),
         };
-        match cluster.plane().request_move(request).await {
+        let requested = cluster.plane().request_move(request).await;
+        if let Err(error) = &requested {
+            cluster.telemetry().reservation_refused(error);
+        }
+        match requested {
             Err(ControlPlaneError::Conflict(Conflict::CapacityExceeded { .. })) => {
                 targets.full.push(node);
             }
@@ -227,6 +240,7 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             }
             result => {
                 let requested = logged(result, "a drained graph's move was not requested");
+                count(requested.as_ref().map_or(Placed::Error, |_| Placed::Remote));
                 if let Some(counted) = targets
                     .tenants
                     .get_mut(tenant)
@@ -238,6 +252,7 @@ async fn request(cluster: &ClusterNode, graph: GraphId, tenant: &TenantId, targe
             }
         }
     }
+    count(Placed::Fallback);
 }
 
 /// `result`'s value, or `None` after logging its error with `what`; the

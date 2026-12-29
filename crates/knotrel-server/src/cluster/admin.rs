@@ -638,7 +638,10 @@ async fn request_move(
             "move to node {} requested",
             request.value.destination
         )),
-        Err(error) => event.failed(error),
+        Err(error) => {
+            event.failed(error);
+            cluster.telemetry().reservation_refused(error);
+        }
     }
     match requested {
         Ok(request) => {
