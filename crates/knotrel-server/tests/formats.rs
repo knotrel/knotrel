@@ -174,13 +174,16 @@ async fn a_newer_log_segment_stops_startup_naming_the_graph() {
         .collect();
     let segment = segments.iter().max().unwrap();
     // Fixed header (20 bytes), graph ID length (2), graph ID, then the CRC.
-    set_version(segment, 2, |bytes| {
+    set_version(segment, 3, |bytes| {
         22 + usize::from(u16::from_le_bytes([bytes[20], bytes[21]]))
     });
     let error = startup_panic(&dir);
     assert!(error.contains(&id), "{error}");
-    assert!(error.contains("version 2"), "{error}");
-    assert!(error.contains("this release reads version 1"), "{error}");
+    assert!(error.contains("version 3"), "{error}");
+    assert!(
+        error.contains("this release reads versions 1 and 2"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

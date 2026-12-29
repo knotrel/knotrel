@@ -399,7 +399,7 @@ The same table, for the running build, is
   error naming the data directory or the graph and file, the version found
   and the versions the release reads, for example `cannot reopen catalogued
   graph g_…: cannot open the log of graph g_…: log segment 0 has unsupported
-  format version 2; this release reads version 1`. A newer checkpoint is never
+  format version 3; this release reads versions 1 and 2`. A newer checkpoint is never
   skipped in favour of an older one. A snapshot graph's newer snapshot is
   logged and the graph is rebuilt by its feeder, as for any unusable
   snapshot.
