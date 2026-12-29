@@ -12,6 +12,9 @@ proposed in [ADR 0034](0034-internal-listener-mutual-tls.md)
 ([amendments](#amendments-from-adr-0034-adr-0035-and-adr-0037)).
 Decision 3 amended on 2026-12-24 for adoptions on control-plane layout 2 by
 [ADR 0051](0051-adoption-over-an-excluded-holders-cutover.md).
+Decision 5 amended on 2026-12-29 by [ADR 0053](0053-rebuilding-the-catalog-and-releasing-copies.md): the operator may return a
+quarantined copy to service, by a catalog rebuild or by releasing it as a new
+graph.
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0025](0025-etcd-control-plane.md) (control plane),

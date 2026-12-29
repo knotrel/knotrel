@@ -7,6 +7,8 @@ starts from a state that contains every confirmed commit. Issue:
 Amended on 2026-12-24 for adoptions on control-plane layout 2 by
 [ADR 0051](0051-adoption-over-an-excluded-holders-cutover.md): the open
 cutover of an excluded holder no longer blocks the adoption.
+Amended on 2026-12-29 by [ADR 0053](0053-rebuilding-the-catalog-and-releasing-copies.md), which adds the release of a
+quarantined copy as a new graph.
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (no failover),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (claims and epochs),
