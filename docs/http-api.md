@@ -1010,7 +1010,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_RESIDENCY_COOLDOWN_MS` | Experimental (new in 1.4). Time after a load during which a graph is not evicted, except by a load with no other way to make room; 0 to 3 600 000. Used only with `KNOTREL_DATA_DIR` | `30000` |
 | `KNOTREL_MEMORY_HIGH_WATERMARK` | Experimental (new in 1.4). Percent of the global budget from which inactive `bounded` graphs are evicted in the background, and from which `knotrel_memory_pressure` is 1; `1 <= low < high <= 100` | `90` |
 | `KNOTREL_MEMORY_LOW_WATERMARK` | Experimental (new in 1.4). Percent of the global budget down to which background eviction frees memory | `80` |
-| `KNOTREL_BACKUP_DIR` | Experimental (new in 1.4, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md); [backup and restore](#backup-and-restore-experimental-new-in-14)). Directory where backups are written and from which restores read. Needs `KNOTREL_DATA_DIR`; created if missing; startup fails if it cannot be created or resolved, or if it is inside the data directory or contains it. Without it the backup routes answer 409 `backups_disabled` | unset (backups disabled) |
+| `KNOTREL_BACKUP_DIR` | Experimental (new in 1.4, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md); [backup and restore](#backup-and-restore-experimental-new-in-14)). Directory where backups are written and from which restores read. Needs `KNOTREL_DATA_DIR`; created if missing; startup fails if it is inside the data directory or contains it, or if it cannot be created or resolved (from 1.9 a cluster node logs the latter and starts). Nodes of a cluster [may share one](#backups-in-a-cluster). Without it the backup routes answer 409 `backups_disabled` | unset (backups disabled) |
+| `KNOTREL_BACKUP_STALL_TIMEOUT_MS` | Experimental (new in 1.9, [ADR 0054](architecture/0054-shared-backup-directory.md)). The longest time one file operation on the backup directory may take before the backup, restore, replace or listing fails with 503 and releases the graph. Not a limit on the whole operation. ASCII decimal milliseconds from 1 through 3600000 | `30000` |
 | `KNOTREL_TENANT_MAX_GRAPHS` | Experimental (new in 1.3). Graphs a tenant may own through [`POST /v1/graphs`](#graph-resources-experimental-new-in-13), counting graphs being deleted until they are removed; the default graph is exempt. Nonnegative integer (0 refuses every creation) | `16` |
 | `KNOTREL_TENANT_MAX_PENDING_JOBS` | Experimental (new in 1.3, in effect from 1.4 with the per-graph routes). Admitted jobs of one tenant over all its graph resources; a job beyond it answers 503 `busy`. The default graph is exempt. Nonnegative integer | `64` |
 | `KNOTREL_TENANT_MAX_EXECUTING_JOBS` | Experimental (new in 1.3, in effect from 1.4 with the per-graph routes). Running jobs of one tenant over all its graph resources; further admitted jobs wait for a slot. The default graph is exempt. Positive integer | available parallelism |
@@ -2023,7 +2024,7 @@ identifier inside the backup directory and never accept a filesystem path.
 | --- | --- |
 | `POST /v1/graphs/{graph_id}/backups` | 201: writes one backup of the graph, optional body `{"backup_id": "..."}` |
 | `GET /v1/backups?graph_id=&limit=` | The tenant's complete backups, newest first (`limit` 1–1000, default 100; `truncated` when more match) |
-| `GET /v1/backups?scope=cluster&graph_id=&limit=` | New in 1.8, cluster mode: the same on every node of the cluster, each backup with the node that holds it; 409 `cluster_discovery_disabled` without internal mutual TLS ([backups in a cluster](#backups-in-a-cluster)) |
+| `GET /v1/backups?scope=cluster&graph_id=&limit=` | New in 1.8, cluster mode: the same on every node of the cluster, each backup with the nodes that hold it; 409 `cluster_discovery_disabled` without internal mutual TLS ([backups in a cluster](#backups-in-a-cluster)) |
 | `GET /v1/backups/{backup_id}` | One backup, from its manifest |
 | `POST /v1/backups/{backup_id}/restore` | 201: a new graph restored from the backup, optional body `{"keep_graph_id": true}` |
 | `POST /v1/graphs/{graph_id}/replace` | 200: the graph's content replaced with a backup of it, body `{"backup_id": "..."}` (durable graphs; `external/snapshot` graphs new in 1.5) |
@@ -2048,6 +2049,13 @@ One backup at a time per graph (409 `backup_in_progress`); a `backup_id` is
 used once (409 `backup_exists`, default `<graph_id>-<unix milliseconds>`). A
 failed backup removes its partial set and publishes nothing. The response is
 the backup resource with `records` copied and `duration_ms`.
+
+If the backup directory stops answering, as a network mount may, every backup
+route answers 503 `unavailable` after at most
+`KNOTREL_BACKUP_STALL_TIMEOUT_MS` per file operation, and the graphs go on
+being served (new in 1.9). A backup that ended this way, or with
+`request_timeout`, may still have been published: read it with
+`GET /v1/backups/{backup_id}` before you take another.
 
 **Backup resource.** `object: "backup"`, `backup_id`, `graph_id`, `tenant`
 (`null` for the local tenant), `kind` (`durable` or `external_snapshot`),
@@ -2640,8 +2648,15 @@ that only this copy has:
 
 ### Backups in a cluster
 
-Each node keeps its backups in its own `KNOTREL_BACKUP_DIR`, and a move does
-not take them along.
+Each node uses its own `KNOTREL_BACKUP_DIR`, and a move does not take a
+graph's backups along. There are two ways to restore on another node:
+
+- **Share one backup directory** (optional, new in 1.9): mount the same
+  directory on every node and name it in each `KNOTREL_BACKUP_DIR`. Every node
+  then lists every backup, and any of them can restore it. Read first
+  [what it needs and what it does not give](cluster-deployment.md#sharing-the-backup-directory).
+- **Copy the set** to the node that will restore it
+  ([how](cluster-deployment.md#restoring-a-backup-on-another-node)).
 
 **Finding a graph's backups today.** Send `GET /v1/backups?graph_id=<id>` to
 each node, at the `url` that `GET /v1/cluster/nodes` lists for it. Each node
@@ -2671,7 +2686,7 @@ all at once and each within 5 seconds. The answer:
 ```json
 {
   "backups": [
-    {"object": "backup", "backup_id": "g_…-1765958400000", "graph_id": "g_…", "node": "n2", "…": "…"}
+    {"object": "backup", "backup_id": "g_…-1765958400000", "graph_id": "g_…", "node": "n2", "nodes": ["n2"], "…": "…"}
   ],
   "truncated": false,
   "partial": true,
@@ -2684,12 +2699,15 @@ all at once and each within 5 seconds. The answer:
 ```
 
 - `backups` are newest first, across all nodes, cut at `limit`
-  (`truncated` when more match). Each has the backup resource's fields and
-  `node`, the node that holds it.
+  (`truncated` when more match). Each has the backup resource's fields,
+  `nodes`, every node that holds it (new in 1.9), and `node`, one of them:
+  the answering node if it has it. The same set on several nodes is one
+  entry; different sets with one name are separate entries.
 - `nodes` names every node asked, this one included, with its status:
   `listed`; `backups_disabled` (no backup directory, so no backups);
-  `unreachable` (no answer within 5 seconds, or its internal listener
-  refused the connection); `failed` (an error, such as a backup directory
+  `unreachable` (no answer within 5 seconds, from the node or from this
+  node's own backup directory, or its internal listener refused the
+  connection); `failed` (an error, such as a backup directory
   that cannot be read, or an answer that is not a valid listing; none of its
   entries is kept).
 - `partial` is `true` when a node is `unreachable` or `failed`: its backups
@@ -2704,13 +2722,15 @@ without a backup directory answers this scope too, and lists the others. If
 the cluster catalog cannot be read, the answer is 503 `cluster_unavailable`.
 
 **Restoring a backup listed on another node.** A restore reads the node's
-own backup directory, so send `POST /v1/backups/{backup_id}/restore` to the
-node named in `node` (its client URL is the `url` that
+own backup directory, so send `POST /v1/backups/{backup_id}/restore` to a
+node named in `nodes` (its client URL is the `url` that
 `GET /v1/cluster/nodes` lists). The
 restored graph is a new graph, created on that node. Keeping the original
 identifier (`keep_graph_id`) is refused while the graph is still in the
-cluster catalog, as on a single node. Restoring from another node directly
-is planned ([#418](https://github.com/knotrel/knotrel/issues/418)).
+cluster catalog, as on a single node. To restore on a node that does not hold
+the backup, or to replace a graph whose owner does not hold it, share the
+backup directory or copy the set, as above. Nodes never send each other backup
+files.
 
 ### Internal listener (cluster mode, Experimental)
 

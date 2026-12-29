@@ -95,6 +95,20 @@ pub knotrel_storage::GraphIdentity::graph_id: alloc::string::String
 pub knotrel_storage::GraphIdentity::metadata: alloc::collections::btree::map::BTreeMap<alloc::string::String, alloc::string::String>
 pub knotrel_storage::GraphIdentity::store_key: alloc::vec::Vec<u8>
 pub knotrel_storage::GraphIdentity::tenant_id: core::option::Option<alloc::string::String>
+#[cfg(feature = "test-support")] pub struct knotrel_storage::HangingFs(_);
+#[cfg(feature = "test-support")] impl core::clone::Clone for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::fmt::Debug for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::marker::Freeze for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::marker::Send for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::marker::Sync for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::marker::Unpin for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::marker::UnsafeUnpin for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::HangingFs
+#[cfg(feature = "test-support")] pub fn knotrel_storage::HangingFs::after(before: usize) -> Self
+#[cfg(feature = "test-support")] pub fn knotrel_storage::HangingFs::answer(&self)
+#[cfg(feature = "test-support")] pub fn knotrel_storage::HangingFs::calls(&self) -> usize
+#[cfg(feature = "test-support")] pub fn knotrel_storage::HangingFs::hang_after(&self, more: usize)
 pub struct knotrel_storage::ImageCollector { /* private fields */ }
 impl core::clone::Clone for knotrel_storage::ImageCollector
 impl core::default::Default for knotrel_storage::ImageCollector
@@ -602,6 +616,27 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupReq
 pub knotrel_storage::backup::BackupRequest::backup_id: alloc::string::String
 pub knotrel_storage::backup::BackupRequest::record: knotrel_storage::backup::BackupGraphRecord
 pub knotrel_storage::backup::BackupRequest::writer_version: alloc::string::String
+pub struct knotrel_storage::backup::BackupStorage { /* private fields */ }
+impl core::clone::Clone for knotrel_storage::backup::BackupStorage
+impl core::fmt::Debug for knotrel_storage::backup::BackupStorage
+impl core::marker::Freeze for knotrel_storage::backup::BackupStorage
+impl core::marker::Send for knotrel_storage::backup::BackupStorage
+impl core::marker::Sync for knotrel_storage::backup::BackupStorage
+impl core::marker::Unpin for knotrel_storage::backup::BackupStorage
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::BackupStorage
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::BackupStorage
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::BackupStorage
+pub fn knotrel_storage::backup::BackupStorage::copy_to(&self, backup_id: &str, parent: &std::path::Path) -> core::result::Result<std::path::PathBuf, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::BackupStorage::find(&self, backup_id: &str, wanted: &dyn core::ops::function::Fn(&knotrel_storage::backup::BackupManifest) -> bool) -> core::result::Result<core::option::Option<knotrel_storage::backup::BackupManifest>, knotrel_storage::backup::BackupError>
+#[cfg(feature = "test-support")] pub fn knotrel_storage::backup::BackupStorage::hanging(root: impl core::convert::Into<std::path::PathBuf>, stall: core::time::Duration, fs: &knotrel_storage::HangingFs) -> Self
+pub fn knotrel_storage::backup::BackupStorage::list(&self, wanted: &dyn core::ops::function::Fn(&knotrel_storage::backup::BackupManifest) -> bool) -> core::result::Result<alloc::vec::Vec<knotrel_storage::backup::FoundBackup>, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::BackupStorage::materialize_durable(&self, backup_id: &str, limits: &knotrel_storage::ImageLimits, target: &knotrel_storage::backup::RestoreTarget<'_>, checkpoints: &dyn knotrel_storage::checkpoint::CheckpointStore, log: &dyn knotrel_storage::wal::LogStore) -> core::result::Result<knotrel_storage::backup::RestoreReport, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::BackupStorage::materialize_snapshot(&self, backup_id: &str, limits: &knotrel_storage::ImageLimits, target: &knotrel_storage::backup::RestoreTarget<'_>, snapshots: &dyn knotrel_storage::SnapshotStore) -> core::result::Result<knotrel_storage::backup::RestoreReport, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::BackupStorage::new(root: impl core::convert::Into<std::path::PathBuf>, stall: core::time::Duration) -> Self
+pub fn knotrel_storage::backup::BackupStorage::root(&self) -> &std::path::Path
+pub fn knotrel_storage::backup::BackupStorage::stalled(&self) -> usize
+pub fn knotrel_storage::backup::BackupStorage::take_durable(&self, request: &knotrel_storage::backup::BackupRequest, checkpoints: &dyn knotrel_storage::checkpoint::CheckpointStore, log: &dyn knotrel_storage::wal::LogStore) -> core::result::Result<knotrel_storage::backup::BackupReport, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::BackupStorage::take_snapshot(&self, request: &knotrel_storage::backup::BackupRequest, snapshots: &dyn knotrel_storage::SnapshotStore) -> core::result::Result<knotrel_storage::backup::BackupReport, knotrel_storage::backup::BackupError>
 pub const knotrel_storage::backup::CHECKPOINT_FILE: &str = "checkpoint"
 pub struct knotrel_storage::backup::CopyReport
 impl core::clone::Clone for knotrel_storage::backup::CopyReport
@@ -654,6 +689,21 @@ pub knotrel_storage::backup::FileRole::Checkpoint
 pub knotrel_storage::backup::FileRole::Segment { base, end }
 pub knotrel_storage::backup::FileRole::Segment::base: u64
 pub knotrel_storage::backup::FileRole::Segment::end: u64
+pub struct knotrel_storage::backup::FoundBackup
+impl core::clone::Clone for knotrel_storage::backup::FoundBackup
+impl core::cmp::Eq for knotrel_storage::backup::FoundBackup
+impl core::cmp::PartialEq for knotrel_storage::backup::FoundBackup
+impl core::fmt::Debug for knotrel_storage::backup::FoundBackup
+impl core::marker::Freeze for knotrel_storage::backup::FoundBackup
+impl core::marker::Send for knotrel_storage::backup::FoundBackup
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::FoundBackup
+impl core::marker::Sync for knotrel_storage::backup::FoundBackup
+impl core::marker::Unpin for knotrel_storage::backup::FoundBackup
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::FoundBackup
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::FoundBackup
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::FoundBackup
+pub knotrel_storage::backup::FoundBackup::digest: [u8; 32]
+pub knotrel_storage::backup::FoundBackup::manifest: knotrel_storage::backup::BackupManifest
 pub const knotrel_storage::backup::MANIFEST_FILE: &str = "MANIFEST"
 pub const knotrel_storage::backup::MANIFEST_FORMAT_VERSION: u16 = 1u16
 pub const knotrel_storage::backup::MAX_BACKUP_FILES: usize = 65_536usize

@@ -60,6 +60,7 @@ By default, the server binds to `127.0.0.1:8080`.
 | `KNOTREL_SNAPSHOT_DIR` | unset | Experimental (from 1.3), source-managed mode: directory for snapshots of the default graph |
 | `KNOTREL_DATA_DIR` | unset | Experimental (from 1.4): data directory for persisted and durable graphs |
 | `KNOTREL_BACKUP_DIR` | unset | Experimental (from 1.4): backup directory, outside the data directory |
+| `KNOTREL_BACKUP_STALL_TIMEOUT_MS` | `30000` | Experimental (from 1.9): longest time one file operation on the backup directory may take |
 | `KNOTREL_MEMORY_BUDGET` | unset | Experimental (from 1.4): global budget of accounted bytes (not an RSS limit); unset turns memory accounting off |
 | `KNOTREL_RATE_LIMIT` | `off` | Experimental (from 1.4): `<n>/s` or `<n>/min` per authenticated identity; requires `KNOTREL_AUTH=gateway-identity` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | `4` | Source-managed mode: admission permits reserved for feeder events, barriers and gaps, which queries never use (since 0.9) |
