@@ -116,6 +116,7 @@ async fn a_destination_at_its_tenant_quota_fails_the_request_before_the_cutover(
     let tenant = knotrel_runtime::TenantId::local_default();
     let parsed = crate::graphs::graph_id(&id).unwrap();
     assert!(n1.service.runtime().get(&tenant, &parsed).is_err());
+    assert_eq!(n1.cluster().telemetry().moves(), [0, 1, 0, 0, 0]);
     link(&n0, &id, 10).await;
 }
 
@@ -138,6 +139,10 @@ async fn a_requested_move_is_carried_out_by_its_destination() {
     let advertised = registration.unwrap().unwrap().value.advertised;
     assert_eq!(Capacity::decode(&advertised).unwrap().graphs, 1);
     link(&n1, &id, 10).await;
+    // Counted once, by the destination.
+    round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(n1.cluster().telemetry().moves(), [1, 0, 0, 0, 0]);
+    assert_eq!(n0.cluster().telemetry().moves(), [0; 5]);
 }
 
 #[tokio::test]
@@ -156,8 +161,9 @@ async fn a_requested_move_that_fails_is_marked_failed() {
     assert!(reason.contains("copy failed"), "{reason}");
     assert_eq!(owner(&n0, &id).await, "n0");
     assert_eq!(reserved(&n0, "n1").await, 0);
-    // A failed request is not tried again.
+    // A failed request is not tried again, nor counted again.
     round(&n1.service, &graphs(&n1)).await;
+    assert_eq!(n1.cluster().telemetry().moves(), [0, 0, 0, 1, 0]);
     assert!(matches!(
         state(&n0, &id).await,
         Some(MoveRequestState::Failed { .. })
@@ -471,6 +477,7 @@ async fn a_request_naming_no_local_graph_is_failed_and_the_next_one_is_carried_o
     };
     assert_eq!(reason, NOT_LOCAL);
     assert_eq!(owner(&n0, bad).await, "n0");
+    assert_eq!(n1.cluster().telemetry().moves(), [1, 1, 0, 0, 0]);
     // The valid request after it is carried out in the same round.
     assert_eq!(owner(&n0, &id).await, "n1");
     assert_eq!(state(&n0, &id).await, None);
@@ -492,4 +499,21 @@ async fn an_unsettled_move_naming_no_local_graph_is_failed_not_settled() {
         Some(MoveRequestState::Failed { .. })
     ));
     assert_eq!(reserved(&n0, "n1").await, 0);
+}
+
+#[tokio::test]
+async fn failed_moves_are_counted_by_cause() {
+    let plane = MemoryControlPlane::new();
+    let (n0, n1, id) = pair(&plane).await;
+    let errors = [
+        MoveError::Ended,
+        MoveError::ControlPlane(ControlPlaneError::Unavailable("down".into())),
+        MoveError::Install("no space".into()),
+    ];
+    for error in errors {
+        request(&n0, &id, "n1").await;
+        let pending = n0.client.move_request(graph(&id)).await.unwrap().unwrap();
+        failed(&n1.service, &graphs(&n1), &pending, error).await;
+    }
+    assert_eq!(n1.cluster().telemetry().moves(), [0, 0, 1, 0, 2]);
 }

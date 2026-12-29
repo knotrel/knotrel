@@ -149,3 +149,58 @@ groups:
         annotations:
           summary: "New internal TLS files do not load: the node keeps its previous certificate, which will expire"
           runbook: "docs/alerting.md#knotrelclusterinternaltlsreloadfailed"
+
+      - alert: KnotrelClusterNodeNearlyFull
+        expr: |
+          sum without (state) (knotrel_cluster_graph_slots{state="free"})
+            / sum without (state) (knotrel_cluster_graph_slots)
+            < 0.1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Less than 10% of the node's graph slots are free"
+          runbook: "docs/alerting.md#knotrelclusternodenearlyfull"
+
+      - alert: KnotrelClusterNoRoom
+        expr: increase(knotrel_cluster_placements_total{operation="create",outcome="no_room"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A new graph found no node with room for it"
+          runbook: "docs/alerting.md#knotrelclusternoroom"
+
+      - alert: KnotrelClusterDrainStuck
+        expr: sum without (outcome) (increase(knotrel_cluster_placements_total{operation="drain",outcome!="remote"}[10m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "The drained node keeps graphs that no other node takes"
+          runbook: "docs/alerting.md#knotrelclusterdrainstuck"
+
+      - alert: KnotrelClusterMoveFailed
+        expr: sum without (outcome) (increase(knotrel_cluster_moves_total{outcome!="completed"}[15m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A requested move of a graph to this node failed"
+          runbook: "docs/alerting.md#knotrelclustermovefailed"
+
+      - alert: KnotrelClusterReservationStale
+        expr: knotrel_cluster_oldest_reservation_age_seconds > 3600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Room on this node has been reserved for over 1 hour by a creation or a move that does not end"
+          runbook: "docs/alerting.md#knotrelclusterreservationstale"
+
+      - alert: KnotrelClusterQuarantinedCopies
+        expr: knotrel_cluster_graph_slots{state="quarantined"} > 0
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The node has kept a quarantined copy of a graph for 1 hour"
+          runbook: "docs/alerting.md#knotrelclusterquarantinedcopies"

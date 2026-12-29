@@ -1987,7 +1987,8 @@ Registered only in cluster mode (`KNOTREL_CLUSTER=true`) with
 the stable families. Every series is created at startup, so a dashboard
 sees zeros before the node's first request to etcd. They describe one node:
 its requests to etcd, its claims and its lease, its control-plane audit
-events, its etcd authentication and its internal TLS. Suggested alerts are in
+events, its etcd authentication, its internal TLS, and its room, placements
+and moves. Suggested alerts are in
 [alerting.md](alerting.md#cluster-mode).
 
 | Series | Type | Meaning |
@@ -2008,6 +2009,13 @@ events, its etcd authentication and its internal TLS. Suggested alerts are in
 | `knotrel_cluster_layout2_node_margin` | gauge | on layout 2, how many more nodes the operator can provision under that limit, as this node last read the node list (at startup and at each maintenance step). The node logs a warning when the node count reaches 80 % of the limit. New in 1.8; present only on layout 2. Read at each scrape |
 | `knotrel_cluster_internal_tls_refusals_total{side, reason}` | counter | peers this node refused on the internal listener with `KNOTREL_CLUSTER_INTERNAL_TLS=mutual` ([ADR 0034](architecture/0034-internal-listener-mutual-tls.md)), new in 1.8. `side` is `listener` (a connection or request this node's listener refused) or `client` (a peer this node refused to talk to). `reason` is `no_certificate`, `invalid_certificate` (not signed by the internal CA, expired, or without the needed key usage), `not_registered` (no live registration names the node), `wrong_host` (not valid for the host of the node's registration), `wildcard`, `other_node` (also valid for another live registration's host), `contested_host` (another, older registration names the same host), `handshake` (any other TLS handshake failure, including plain HTTP) or `mixed_settings` (the peer runs with the other setting). Zero with `off` |
 | `knotrel_cluster_internal_tls_reloads_total{result}` | counter | reloads of the internal TLS files, re-read every 30 seconds with `mutual`, that found them changed: `success` (the new files apply to new connections) or `failure` (they do not load; the previous ones stay). Unchanged files are not counted |
+| `knotrel_cluster_graph_slots{state}` | gauge | the node's slots for persisted graphs (`KNOTREL_MAX_GRAPHS`), new in 1.9: `graphs` (its own graphs), `quarantined` and `foreign` (copies it keeps without serving them, which hold a slot until the operator removes them, [cluster deployment](cluster-deployment.md#when-a-node-is-lost)) and `free`. Read at each scrape from the local catalog. Room in memory is in the `knotrel_memory_*` families, with a memory budget |
+| `knotrel_cluster_placements_total{operation, outcome}` | counter | the node's decisions on where a persisted graph goes, new in 1.9. `operation` is `create` (a creation the node received) or `drain` (a graph the node moves away while it is drained; a graph no node takes is tried, and counted, again every 5 seconds). `outcome` is `local` (this node, which had room), `remote` (another node), `no_room` (no node had room), `tenant_quota` (nodes had room, but the graph's tenant is at its quota there), `fallback` (each of the 3 nodes tried refused the reservation) or `error` (the control plane failed) |
+| `knotrel_cluster_reservation_refusals_total{reason}` | counter | reservations of room on a node that the control plane refused to this node, for a creation, a drain or a requested move, new in 1.9: `capacity` (no room left), `changed` (that node registered again meanwhile), `not_registered` or `draining`. A creation or a drain then tries another node |
+| `knotrel_cluster_moves_total{outcome}` | counter | requested moves **to** this node that ended, new in 1.9: `completed` (the graph is here), `refused` (the move could not start, or the graph cannot move now), `aborted` (its source or another node ended it), `copy_failed` or `error` (the control plane failed). Except when completed, the graph stayed with its owner. A move that committed but is not finished is counted once it completes |
+| `knotrel_cluster_reservations` | gauge | reservations of room on this node, held for graphs that other nodes are creating on it or that are moving to it, new in 1.9. A task reads them from the control plane every 5 seconds: this and the next two series are absent before the first reading and while the last one failed |
+| `knotrel_cluster_reserved_bytes` | gauge, bytes | the accounted bytes these reservations hold; a move reserves a slot and no bytes |
+| `knotrel_cluster_oldest_reservation_age_seconds` | gauge, s | the age of the oldest of them, `0` without one, by the wall clocks of this node and of the node that made it |
 
 **Calls.** `rpc` is one of `range`, `txn`, `lease_grant`,
 `lease_keepalive`, `lease_revoke`, `lease_timetolive`, `watch`,
@@ -2017,18 +2025,22 @@ depend on and sends a transaction, and starts again when the transaction's
 comparisons fail. Each request counts on its own.
 
 **Labels.** `rpc` has nine values and `outcome` four for the etcd series,
-three for claims and three for renewals; `event` has the 23 names of the
+three for claims and three for renewals; `event` has the 24 names of the
 audit events and `outcome` three; `reason` has three values and `outcome`
 four for authentications; `result` has six for probes; `side` has two
 values and `reason` nine for internal TLS refusals, and `result` two for
-reloads. All are fixed at compile time,
+reloads. `state` has four values for slots, `operation` two and `outcome`
+six for placements, `reason` four for reservation refusals, and `outcome`
+five for moves. All are fixed at compile time,
 and no series carries a graph, tenant or node identifier. The bound grows by
 36 request counters, 15 histograms of 14 buckets (plus `+Inf`, a sum and a
-count each), the loss counter, 69 audit counters, 12 authentication
-counters, 6 probe counters, three gauges, 18 internal TLS refusal counters and
-two reload counters: 402 series, and only in cluster mode. A node on etcd
+count each), the loss counter, 72 audit counters, 12 authentication
+counters, 6 probe counters, three gauges, 18 internal TLS refusal counters,
+two reload counters, 12 placement counters, four reservation refusal
+counters, five move counters, four slot gauges and three reservation gauges:
+433 series, and only in cluster mode. A node on etcd
 adds the layout gauge once it selected its layout, and on layout 2 the node
-limit and margin gauges: at most 405 series. The buckets run
+limit and margin gauges: at most 436 series. The buckets run
 from 1 ms to 30 s, past the 5 s etcd request timeout, as a claim may send
 several requests.
 
@@ -2045,28 +2057,37 @@ names a graph. Each audit event counted here is also a log line with its
 graph, epoch, revision and reason, which the counter leaves out: search the
 `knotrel::audit::cluster` target for the detail behind a count.
 
-**Not here yet.** Placement pressure and rejections, reservations,
-quarantined copies and moves by outcome come with
-[#417](https://github.com/knotrel/knotrel/issues/417), and certificate
-reloads and refused peers with internal mutual TLS
-([ADR 0034](architecture/0034-internal-listener-mutual-tls.md)).
+**Which node counts.** A creation is counted by the node that received it, a
+drain by the drained node, and a move by its destination. The source of a move
+writes the audit event `move_commit` or `move_abort`, counted in
+`knotrel_cluster_audit_events_total`. A placement counts where the graph was
+sent, not whether its creation then succeeded: refusals by the catalog, such as
+the cluster-wide tenant quota, are `create_place` audit events. On control-plane
+layout 2 a node creates every graph on itself, so a creation is `local`, or
+`no_room` when the node has no room.
+
+**Not here yet.** Replica lag, in-sync set size and blocked commits come with
+replication ([#162](https://github.com/knotrel/knotrel/issues/162)).
 
 **Tests.** `cluster/node_tests/metrics.rs` checks that every series exists
 from startup with exactly its closed label values and nothing else, that
 claims, renewals, lease losses, audit events and the lease gauge move with
-the events they count, that requests and authentications reported by the
-etcd client reach the exposition, and that every series and label value
+the events they count, that the slot and reservation gauges follow the graphs,
+a quarantined copy and a failed reading, that requests and authentications
+reported by the etcd client reach the exposition, and that every series and label value
 named by the cluster alert rules exists. `cluster/node_tests/auth.rs`
 checks the probe counter, the fence gauge and the authentication audit
 events through a disable and a return. In `knotrel-cluster`,
 `etcd/transport.rs` checks that each request is reported with its call and
 outcome, and `etcd/auth.rs` that each authentication is reported with its
-reason and outcome.
+reason and outcome. `cluster/node_tests/placement.rs`,
+`migration/drain_tests.rs` and `migration/requests_tests.rs` check the placement, refusal and move counts.
 
 **Overhead.** One counter and one histogram update per etcd request, one
 histogram update per claim and renewal, one counter update per audit event,
-authentication and probe, and two node reads per scrape; not
-measured, and no performance claim is made.
+authentication, probe, placement and move, one etcd read every 5 seconds for the
+reservations, and per scrape two node reads and one pass over the node's local
+catalog; not measured, and no performance claim is made.
 
 ## 28. Client listener TLS metrics (experimental, new in 1.9)
 

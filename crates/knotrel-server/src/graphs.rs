@@ -902,17 +902,34 @@ async fn placed_creation(
     request: PersistedCreation,
 ) -> Result<Response, CreateError> {
     use crate::cluster::placement::{Choice, Owner};
+    use crate::cluster::telemetry::{Placed, Placing};
 
     let bytes = crate::residency::creation_bytes(&graphs.config, request.engine);
     // On control-plane layout 2 a node writes only its own keys, so it
     // cannot write an entry naming another owner (ADR 0037 decision 2): it
     // creates every graph on itself, and the operator balances with moves.
-    if request.kind.is_catalogued() && !cluster.layout2() {
+    let count = |placed| cluster.telemetry().placement(Placing::Create, placed);
+    if request.kind.is_catalogued() && cluster.layout2() {
+        let room = cluster.capacity().room();
+        count(if room.fits(1, bytes) {
+            Placed::Local
+        } else {
+            Placed::NoRoom
+        });
+    } else if request.kind.is_catalogued() {
+        let mut placed = Placed::Fallback;
         let scope = crate::cluster::cluster_tenant(&request.tenant);
         let mut full = Vec::new();
         for _ in 0..PLACEMENT_ATTEMPTS {
             let owner = match cluster.placement(&scope, &full, bytes).await {
-                Ok(Choice::Here) => break,
+                Ok(Choice::Here) => {
+                    placed = Placed::Local;
+                    break;
+                }
+                Ok(Choice::NoRoom { tenant_quota }) => {
+                    placed = Placed::no_room(tenant_quota);
+                    break;
+                }
                 Ok(Choice::On {
                     node,
                     registration,
@@ -922,14 +939,21 @@ async fn placed_creation(
                     registration,
                     room,
                 },
-                Err(error) => return Ok(placement_failure(&error)),
+                Err(error) => {
+                    count(Placed::Error);
+                    return Ok(placement_failure(&error));
+                }
             };
             let node = owner.node.clone();
             match create_elsewhere(&service, &graphs, &cluster, &request, owner, bytes).await? {
-                Some(response) => return Ok(response),
+                Some(response) => {
+                    count(Placed::Remote);
+                    return Ok(response);
+                }
                 None => full.push(node),
             }
         }
+        count(placed);
     }
     Ok(create_here(service, graphs, cluster, request, bytes).await)
 }
@@ -993,6 +1017,9 @@ async fn create_elsewhere(
             Some(owner),
         )
         .await;
+    if let Err(error) = &placed {
+        cluster.telemetry().reservation_refused(error);
+    }
     let wait = confirmation_wait(graphs);
     Ok(Some(match placed {
         Ok(CreateOutcome::Created(_)) => match cluster.confirmation(&graph, wait).await {

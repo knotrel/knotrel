@@ -1,6 +1,7 @@
 //! Metrics of cluster mode (#405): etcd requests, claims, lease renewals
-//! and lease losses, audit events, etcd authentication, and internal mutual
-//! TLS (refusals and reloads, ADR 0034).
+//! and lease losses, audit events, etcd authentication, internal mutual
+//! TLS (refusals and reloads, ADR 0034), and, since #417, graph slots,
+//! placements, reservations and moves.
 //!
 //! One [`ClusterTelemetry`] lives in each [`super::ControlPlaneLink`], so
 //! it exists before the etcd client sends its first request; the router's
@@ -12,8 +13,8 @@
 //! first event. Semantics are specified in `docs/observability-contract.md`.
 
 use knotrel_cluster::{
-    AuthProbe, ControlPlaneError, EtcdAuthOutcome, EtcdAuthReason, EtcdObserver, EtcdOutcome,
-    EtcdRpc,
+    AuthProbe, Conflict, ControlPlaneError, EtcdAuthOutcome, EtcdAuthReason, EtcdObserver,
+    EtcdOutcome, EtcdRpc,
 };
 use prometheus_client::{
     collector::Collector,
@@ -23,10 +24,14 @@ use prometheus_client::{
     },
     registry::Registry,
 };
+use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use super::WeakClusterNode;
 use super::audit;
+use super::reservations::Held;
 
 /// Upper bounds, in seconds, of the etcd, claim and renewal histograms
 /// (plus `+Inf`): from 1 ms to the 5 s etcd request timeout and beyond, as
@@ -164,6 +169,133 @@ impl ProbeResult {
     }
 }
 
+/// What a placement is for: the `operation` label of
+/// `knotrel_cluster_placements_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placing {
+    /// A persisted graph whose creation this node received.
+    Create,
+    /// A graph this node moves away because it is being drained.
+    Drain,
+}
+
+impl Placing {
+    const ALL: [Self; 2] = [Self::Create, Self::Drain];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Drain => "drain",
+        }
+    }
+}
+
+/// Where a placement sent its graph: the `outcome` label of
+/// `knotrel_cluster_placements_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Placed {
+    /// To this node, which had room.
+    Local,
+    /// To another node.
+    Remote,
+    /// Nowhere: no node had room. A creation is then answered by this
+    /// node's own limits.
+    NoRoom,
+    /// Nowhere: the nodes with room had the graph's tenant at its quota.
+    TenantQuota,
+    /// Every node tried refused the reservation. A creation then stays on
+    /// this node; a drain tries again.
+    Fallback,
+    /// Nowhere: the control plane failed.
+    Error,
+}
+
+impl Placed {
+    const ALL: [Self; 6] = [
+        Self::Local,
+        Self::Remote,
+        Self::NoRoom,
+        Self::TenantQuota,
+        Self::Fallback,
+        Self::Error,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Remote => "remote",
+            Self::NoRoom => "no_room",
+            Self::TenantQuota => "tenant_quota",
+            Self::Fallback => "fallback",
+            Self::Error => "error",
+        }
+    }
+
+    /// The outcome without a node with room, `tenant_quota` telling whether
+    /// only the tenant's quota is in the way.
+    pub(crate) fn no_room(tenant_quota: bool) -> Self {
+        if tenant_quota {
+            Self::TenantQuota
+        } else {
+            Self::NoRoom
+        }
+    }
+}
+
+/// How a move requested to this node ended: the `outcome` label of
+/// `knotrel_cluster_moves_total`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveOutcome {
+    /// The graph is here.
+    Completed,
+    /// The move could not start, or the source found the graph cannot move.
+    Refused,
+    /// The source or another node ended it, or the graph went elsewhere.
+    Aborted,
+    /// The copy failed.
+    CopyFailed,
+    /// The control plane failed.
+    Error,
+}
+
+impl MoveOutcome {
+    const ALL: [Self; 5] = [
+        Self::Completed,
+        Self::Refused,
+        Self::Aborted,
+        Self::CopyFailed,
+        Self::Error,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::Refused => "refused",
+            Self::Aborted => "aborted",
+            Self::CopyFailed => "copy_failed",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// The `reason` labels of `knotrel_cluster_reservation_refusals_total`.
+const RESERVATION_REFUSALS: [&str; 4] = ["capacity", "changed", "not_registered", "draining"];
+
+/// Why the control plane refused a reservation with `error`; `None` for an
+/// error that is not about the reserved node.
+fn reservation_refusal(error: &ControlPlaneError) -> Option<&'static str> {
+    let ControlPlaneError::Conflict(conflict) = error else {
+        return None;
+    };
+    match conflict {
+        Conflict::CapacityExceeded { .. } => Some("capacity"),
+        Conflict::RevisionMismatch { .. } => Some("changed"),
+        Conflict::NodeNotRegistered => Some("not_registered"),
+        Conflict::NodeDraining => Some("draining"),
+        _ => None,
+    }
+}
+
 /// The cluster metric families of one process; cheap to clone (the
 /// families share their series).
 #[derive(Clone, Debug)]
@@ -178,6 +310,12 @@ pub(crate) struct ClusterTelemetry {
     auth_probes: Family<Labels1, Counter>,
     internal_tls_refusals: Family<Labels2, Counter>,
     internal_tls_reloads: Family<Labels1, Counter>,
+    placements: Family<Labels2, Counter>,
+    reservation_refusals: Family<Labels1, Counter>,
+    moves: Family<Labels1, Counter>,
+    /// The reservations as last read; `None` before the first reading and
+    /// after one that failed.
+    reservations: Arc<Mutex<Option<Held>>>,
 }
 
 /// Which end of an internal connection refused the other: the `side`
@@ -216,7 +354,29 @@ impl ClusterTelemetry {
             auth_probes: Family::default(),
             internal_tls_refusals: Family::default(),
             internal_tls_reloads: Family::default(),
+            placements: Family::default(),
+            reservation_refusals: Family::default(),
+            moves: Family::default(),
+            reservations: Arc::default(),
         };
+        for operation in Placing::ALL {
+            for outcome in Placed::ALL {
+                let _ = telemetry.placements.get_or_create(&[
+                    ("operation", operation.label()),
+                    ("outcome", outcome.label()),
+                ]);
+            }
+        }
+        for reason in RESERVATION_REFUSALS {
+            let _ = telemetry
+                .reservation_refusals
+                .get_or_create(&[("reason", reason)]);
+        }
+        for outcome in MoveOutcome::ALL {
+            let _ = telemetry
+                .moves
+                .get_or_create(&[("outcome", outcome.label())]);
+        }
         for side in TlsSide::ALL {
             for reason in crate::internal::Refusal::ALL {
                 let _ = telemetry
@@ -324,7 +484,88 @@ impl ClusterTelemetry {
             "Reloads of the internal TLS files that found them changed, by result: success (the new material applies to new connections) or failure (the previous material stays); only with KNOTREL_CLUSTER_INTERNAL_TLS=mutual",
             self.internal_tls_reloads.clone(),
         );
-        registry.register_collector(Box::new(LeaseCollector { node }));
+        registry.register(
+            "knotrel_cluster_placements",
+            "Decisions of this node on where a persisted graph goes, by operation (create: a creation it received; drain: a graph it moves away) and outcome: local, remote, no_room (no node has room), tenant_quota (only the tenant's quota is in the way), fallback (every node tried refused the reservation), error (the control plane failed)",
+            self.placements.clone(),
+        );
+        registry.register(
+            "knotrel_cluster_reservation_refusals",
+            "Reservations on another node that the control plane refused to this node, by reason: capacity (no room left there), changed (it registered again meanwhile), not_registered, draining",
+            self.reservation_refusals.clone(),
+        );
+        registry.register(
+            "knotrel_cluster_moves",
+            "Move requests to this node that ended, by outcome: completed (the graph is here), refused (it could not start), aborted, copy_failed, error (the control plane failed); except when completed, the graph stayed with its owner",
+            self.moves.clone(),
+        );
+        registry.register_collector(Box::new(LeaseCollector { node: node.clone() }));
+        registry.register_collector(Box::new(CapacityCollector {
+            node,
+            reservations: Arc::clone(&self.reservations),
+        }));
+    }
+
+    /// Counts one placement.
+    pub(crate) fn placement(&self, operation: Placing, outcome: Placed) {
+        self.placements
+            .get_or_create(&[
+                ("operation", operation.label()),
+                ("outcome", outcome.label()),
+            ])
+            .inc();
+    }
+
+    /// Counts a creation or a move request that failed with `error`, if
+    /// that refused its reservation.
+    pub(crate) fn reservation_refused(&self, error: &ControlPlaneError) {
+        if let Some(reason) = reservation_refusal(error) {
+            self.reservation_refusals
+                .get_or_create(&[("reason", reason)])
+                .inc();
+        }
+    }
+
+    /// Counts one ended move request.
+    pub(crate) fn move_ended(&self, outcome: MoveOutcome) {
+        self.moves
+            .get_or_create(&[("outcome", outcome.label())])
+            .inc();
+    }
+
+    /// The placements counted for `operation` with `outcome`.
+    #[cfg(test)]
+    pub(crate) fn placements(&self, operation: Placing, outcome: Placed) -> u64 {
+        self.placements
+            .get_or_create(&[
+                ("operation", operation.label()),
+                ("outcome", outcome.label()),
+            ])
+            .get()
+    }
+
+    /// The reservation refusals counted for `reason`.
+    #[cfg(test)]
+    pub(crate) fn reservation_refusals(&self, reason: &'static str) -> u64 {
+        assert!(RESERVATION_REFUSALS.contains(&reason));
+        self.reservation_refusals
+            .get_or_create(&[("reason", reason)])
+            .get()
+    }
+
+    /// The ended moves counted, in the order of [`MoveOutcome::ALL`].
+    #[cfg(test)]
+    pub(crate) fn moves(&self) -> [u64; 5] {
+        MoveOutcome::ALL.map(|outcome| {
+            self.moves
+                .get_or_create(&[("outcome", outcome.label())])
+                .get()
+        })
+    }
+
+    /// Records the reservations as read now, or that they cannot be read.
+    pub(crate) fn reservations_read(&self, held: Option<Held>) {
+        *self.reservations.lock() = held;
     }
 
     /// The audit events counted for `event` with `outcome`.
@@ -503,10 +744,83 @@ impl Collector for LeaseCollector {
     }
 }
 
+/// Reads the node's graph slots from its local catalog at scrape time, and
+/// reports its reservations as last read ([`super::reservations`]): no
+/// control-plane call.
+#[derive(Debug)]
+struct CapacityCollector {
+    node: WeakClusterNode,
+    reservations: Arc<Mutex<Option<Held>>>,
+}
+
+impl Collector for CapacityCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), std::fmt::Error> {
+        let signed = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
+        let slots = self.node.upgrade().map(|node| node.slots());
+        let slots = slots.unwrap_or_default();
+        let mut gauge = encoder.encode_descriptor(
+            "knotrel_cluster_graph_slots",
+            "Slots for persisted graphs of this node (KNOTREL_MAX_GRAPHS), by state: graphs (its own graphs), quarantined and foreign (copies it keeps without serving them), free",
+            None,
+            MetricType::Gauge,
+        )?;
+        for (state, count) in [
+            ("graphs", slots.graphs),
+            ("quarantined", slots.quarantined),
+            ("foreign", slots.foreign),
+            ("free", slots.free),
+        ] {
+            ConstGauge::new(signed(count)).encode(gauge.encode_family(&[("state", state)])?)?;
+        }
+        let Some(held) = *self.reservations.lock() else {
+            return Ok(());
+        };
+        for (name, help, value) in [
+            (
+                "knotrel_cluster_reservations",
+                "Reservations of room on this node, for graphs being created on it by other nodes or moving to it, as last read from the control plane (every 5 s)",
+                held.count,
+            ),
+            (
+                "knotrel_cluster_reserved_bytes",
+                "Accounted bytes those reservations hold; a move reserves none",
+                held.bytes,
+            ),
+            (
+                "knotrel_cluster_oldest_reservation_age_seconds",
+                "Age of the oldest of those reservations, by the wall clocks of this node and of the node that made it; 0 without one",
+                super::reservations::oldest_age_seconds(&held),
+            ),
+        ] {
+            let gauge = encoder.encode_descriptor(name, help, None, MetricType::Gauge)?;
+            ConstGauge::new(signed(value)).encode(gauge)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use knotrel_cluster::Conflict;
+
+    #[test]
+    fn only_refusals_by_the_reserved_node_are_reservation_refusals() {
+        let refusals = [
+            Conflict::CapacityExceeded { reservations: 1 },
+            Conflict::RevisionMismatch { current: None },
+            Conflict::NodeNotRegistered,
+            Conflict::NodeDraining,
+        ];
+        let reasons = refusals
+            .map(|conflict| reservation_refusal(&ControlPlaneError::Conflict(conflict)).unwrap());
+        assert_eq!(reasons, RESERVATION_REFUSALS);
+        for other in [
+            ControlPlaneError::Conflict(Conflict::CreationWindowFull),
+            ControlPlaneError::Unavailable("down".into()),
+        ] {
+            assert_eq!(reservation_refusal(&other), None);
+        }
+    }
 
     #[test]
     fn claim_outcomes_follow_the_answer() {

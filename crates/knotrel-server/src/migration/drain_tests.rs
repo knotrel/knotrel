@@ -238,6 +238,17 @@ async fn a_destination_found_full_or_changed_is_passed_over() {
     assert_eq!(destination(&n0, &id).await, None);
     round(n0.cluster()).await;
     assert_eq!(destination(&n0, &id).await.as_deref(), Some("n1"));
+
+    let telemetry = n0.cluster().telemetry();
+    let placed = |outcome| telemetry.placements(Placing::Drain, outcome);
+    assert_eq!(placed(Placed::Remote), 3);
+    assert_eq!(placed(Placed::NoRoom), 1);
+    assert_eq!(placed(Placed::Fallback), 1);
+    assert_eq!(telemetry.reservation_refusals("capacity"), 3);
+    assert_eq!(
+        telemetry.reservation_refusals("changed"),
+        1 + ATTEMPTS as u64
+    );
 }
 
 #[tokio::test]
@@ -256,6 +267,13 @@ async fn a_drain_waits_for_room_and_a_readable_control_plane() {
     drain(&n0, "n2", false).await;
     round(n0.cluster()).await;
     assert_eq!(destination(&n0, &id).await, None);
+    let telemetry = n0.cluster().telemetry();
+    let placed = |outcome| telemetry.placements(Placing::Drain, outcome);
+    assert_eq!(placed(Placed::NoRoom), 1);
+    // The nodes, the drains and the move request; the unread marker and
+    // catalog entry left nothing to place.
+    assert_eq!(placed(Placed::Error), 3);
+    assert_eq!(placed(Placed::Remote), 0);
 }
 
 #[tokio::test]
