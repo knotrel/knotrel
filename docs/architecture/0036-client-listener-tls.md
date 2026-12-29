@@ -1,15 +1,19 @@
 # ADR 0036: optional TLS on the client listener
 
-Status: Proposed on 2026-12-17 in [#414](https://github.com/knotrel/knotrel/pull/414)
-for [#402](https://github.com/knotrel/knotrel/issues/402) and
-[#223](https://github.com/knotrel/knotrel/issues/223) part 2, a 1.8.0 stretch
-goal. The maintainer approved the direction on 2026-12-17, choosing option A
-for Q7: gateway identity is refused on a TLS listener until #410. Final
-approval is pending. An implementation for 1.9.0 is proposed for
-[#416](https://github.com/knotrel/knotrel/issues/416) (2026-12-29); it is
-merged only if this ADR is accepted. This ADR amends
-[ADR 0017](0017-authentication-and-trust-boundary.md) decision 4; the pending
-amendment is noted in that file.
+Status: Accepted on 2026-12-29. Proposed on 2026-12-17 in
+[#414](https://github.com/knotrel/knotrel/pull/414) for
+[#402](https://github.com/knotrel/knotrel/issues/402) and
+[#223](https://github.com/knotrel/knotrel/issues/223) part 2. The maintainer
+approved the direction on 2026-12-17, choosing option A for Q7: gateway
+identity is refused on a TLS listener until #410. The maintainer gave final
+approval on 2026-12-29. Implemented for 1.9.0 in
+[#499](https://github.com/knotrel/knotrel/pull/499); where the text below
+says 1.8.0, the planned release at the time, read 1.9.0. The measurement of
+the TLS cost planned below is still to be done
+([#416](https://github.com/knotrel/knotrel/issues/416)).
+
+It amends [ADR 0017](0017-authentication-and-trust-boundary.md) decision 4;
+the amendment is noted in that file.
 
 Related: [ADR 0033](0033-node-identity-and-certificate-binding.md) (reload
 rules), [ADR 0018](0018-additive-core-api-in-1x.md) (additive API),
