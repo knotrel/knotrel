@@ -6,7 +6,11 @@ Status: Accepted on 2026-12-29, for 1.9.0. Proposed on 2026-12-23 for
 decisions 1 to 5 on 2026-12-29, with the new failure described in
 [Consequences](#consequences). A prototype was built and measured on a
 research branch before that; see [Prototype results](#prototype-results).
-The product version is not implemented yet.
+Implemented for 1.9.0 on 2026-12-29: the group commit is in
+`crates/knotrel-runtime/src/commit.rs`, the planner in
+`crates/knotrel-core/src/plan.rs` and its use in
+`crates/knotrel-server/src/plan.rs`. The text below describes the state
+before the implementation.
 
 It supersedes one point of [ADR 0019](0019-durable-writes.md): the second
 paragraph of decision 3, by which the worker applies, appends and syncs while
