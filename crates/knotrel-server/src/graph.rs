@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use knotrel_core::BatchOp;
+use knotrel_core::{BatchOp, BatchPlanner, GrowthBound};
 use knotrel_runtime::Growth;
 use std::ops::Bound;
 
@@ -202,6 +202,22 @@ impl ServiceGraph {
             Topology::Plain(graph) => graph.growth_bound(ops),
             Topology::Lifecycle(graph) => graph.growth_bound(ops),
         };
+        self.with_index_growth(engine, ops)
+    }
+
+    /// [`Self::growth_bound`] for a batch planned next with `planner`: what
+    /// it adds to the bound of the batches planned before it, the planner's
+    /// own tables included.
+    pub(crate) fn planned_growth(&self, planner: &mut BatchPlanner, ops: &[BatchOp]) -> Growth {
+        let engine = match &self.topology {
+            Topology::Plain(graph) => planner.growth(graph, ops),
+            Topology::Lifecycle(graph) => planner.growth(graph, ops),
+        };
+        self.with_index_growth(engine, ops)
+    }
+
+    /// `engine` plus the inspection index's entries for the nodes of `ops`.
+    fn with_index_growth(&self, engine: GrowthBound, ops: &[BatchOp]) -> Growth {
         let engine = Growth::new(engine.bytes(), engine.may_exceed());
         if self.order.is_none() {
             return engine;

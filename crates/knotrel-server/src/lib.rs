@@ -134,6 +134,7 @@ mod logging;
 mod metrics;
 mod migration;
 mod persistence;
+mod plan;
 mod residency;
 #[cfg(test)]
 mod scripted_plane;

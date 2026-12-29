@@ -6724,3 +6724,52 @@ experimental knotrel_storage::catalog::OwnershipStamp::epoch
 experimental knotrel_storage::catalog::OwnershipStamp::node
 experimental knotrel_storage::catalog::OwnershipStamp::validate
 experimental knotrel_storage::upgrade::UpgradeOptions::cluster
+experimental knotrel_core::BatchPlanner
+experimental impl core::default::Default for knotrel_core::BatchPlanner
+experimental impl core::fmt::Debug for knotrel_core::BatchPlanner
+internal     impl core::marker::Freeze for knotrel_core::BatchPlanner
+experimental impl core::marker::Send for knotrel_core::BatchPlanner
+experimental impl core::marker::Sync for knotrel_core::BatchPlanner
+experimental impl core::marker::Unpin for knotrel_core::BatchPlanner
+internal     impl core::marker::UnsafeUnpin for knotrel_core::BatchPlanner
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::BatchPlanner
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_core::BatchPlanner
+experimental knotrel_core::BatchPlanner::add_node
+experimental knotrel_core::BatchPlanner::allocated_bytes
+experimental knotrel_core::BatchPlanner::clear
+experimental knotrel_core::BatchPlanner::cut
+experimental knotrel_core::BatchPlanner::growth
+experimental knotrel_core::BatchPlanner::link
+experimental impl knotrel_core::Plannable for knotrel_core::ConnectivityGraph
+experimental impl knotrel_core::Plannable for knotrel_core::LifecycleGraph
+experimental knotrel_core::Plannable
+experimental knotrel_runtime::DurabilityError::diverged
+experimental knotrel_runtime::DurableLog::adopt
+experimental knotrel_runtime::DurableLog::appender
+internal     knotrel_runtime::GraphHandle::queued_writes
+experimental knotrel_runtime::GroupCommit::plan_group
+experimental knotrel_runtime::GroupPlan
+experimental knotrel_runtime::GroupPlan::diverged
+experimental knotrel_runtime::GroupPlan::finish
+experimental knotrel_runtime::GroupPlan::is_full
+experimental knotrel_runtime::GroupPlan::persist
+experimental knotrel_runtime::Job::write_planned_fenced
+experimental knotrel_runtime::LogAppender
+experimental impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::LogAppender
+experimental impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::LogAppender
+experimental impl core::fmt::Debug for knotrel_runtime::LogAppender
+internal     impl core::marker::Freeze for knotrel_runtime::LogAppender
+experimental impl core::marker::Send for knotrel_runtime::LogAppender
+experimental impl core::marker::Sync for knotrel_runtime::LogAppender
+experimental impl core::marker::Unpin for knotrel_runtime::LogAppender
+internal     impl core::marker::UnsafeUnpin for knotrel_runtime::LogAppender
+experimental knotrel_runtime::LogAppender::persist
+experimental knotrel_runtime::PlannedBatch
+experimental knotrel_runtime::PlannedBatch::Answer
+experimental knotrel_runtime::PlannedBatch::apply
+experimental knotrel_runtime::PlannedBatch::growth
+experimental knotrel_runtime::PlannedBatch::plan
+experimental knotrel_runtime::PlannedBatch::plannable
+experimental knotrel_runtime::PlannedBatch::planned_growth
+experimental knotrel_runtime::PlannedBatch::run
+experimental knotrel_storage::wal::IdempotencyWindow::insert_bound_after

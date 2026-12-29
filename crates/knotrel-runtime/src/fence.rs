@@ -354,6 +354,54 @@ mod tests {
         /// Deadline the sync must still be before, and how far the clock
         /// moves during the sync.
         sync: Option<(Instant, u64)>,
+        /// Whether its groups are planned (ADR 0049).
+        plans: bool,
+    }
+
+    /// The commit of a planned run: the clock's move during its sync.
+    struct CounterPlan(Arc<ManualClock>, Option<(Instant, u64)>);
+
+    impl crate::GroupPlan<Counter> for CounterPlan {
+        fn persist(&mut self) -> Result<(), String> {
+            if let Some((deadline, ms)) = self.1 {
+                assert!(self.0.now() < deadline, "synced before the deadline");
+                self.0.advance(ms);
+            }
+            Ok(())
+        }
+
+        fn finish(&mut self, state: &mut Counter) {
+            state.synced += 1;
+        }
+
+        fn diverged(&self) -> String {
+            "diverged".into()
+        }
+    }
+
+    /// Adds one and answers the value.
+    struct Increment;
+
+    impl crate::PlannedBatch<Counter> for Increment {
+        type Answer = u64;
+
+        fn plannable(&self) -> bool {
+            true
+        }
+        fn growth(&self, _: &Counter) -> crate::Growth {
+            crate::Growth::NONE
+        }
+        fn run(self, state: &mut Counter) -> u64 {
+            state.value += 1;
+            state.value
+        }
+        fn planned_growth(&self, _: &Counter, _: &mut dyn std::any::Any) -> crate::Growth {
+            crate::Growth::NONE
+        }
+        fn plan(&mut self, _: &Counter, _: &mut dyn std::any::Any) {}
+        fn apply(self, state: &mut Counter, _: &mut dyn std::any::Any) -> Option<u64> {
+            Some(self.run(state))
+        }
     }
 
     impl GroupCommit for Counter {
@@ -366,6 +414,11 @@ mod tests {
             }
             self.synced += 1;
             Ok(())
+        }
+
+        fn plan_group(&self) -> Option<Box<dyn crate::GroupPlan<Self>>> {
+            self.plans
+                .then(|| Box::new(CounterPlan(Arc::clone(&self.clock), self.sync)) as _)
         }
     }
 
@@ -400,6 +453,7 @@ mod tests {
                 synced: 0,
                 clock: self.clock.clone(),
                 sync: None,
+                plans: false,
             }
         }
 
@@ -683,6 +737,33 @@ mod tests {
         assert!(!graph.is_failed());
     }
 
+    /// A planned group keeps both checks (ADR 0049): refused before anything
+    /// is planned, and unconfirmed when the lease ends during its sync.
+    #[test]
+    fn a_planned_group_is_fenced_like_a_locked_one() {
+        let fixture = Fixture::new();
+        let graph = fixture.owned(1, 1_000);
+        let deadline = fixture.clock.at(1_000);
+        let (first, late) = (job(&graph), job(&graph));
+        graph.write_now(|c| c.plans = true).unwrap();
+        assert_eq!(first.write_planned_fenced(&(), Increment), Ok(1));
+        graph
+            .write_now(|c| c.sync = Some((deadline, 1_000)))
+            .unwrap();
+        assert_eq!(
+            first.write_planned_fenced(&(), Increment),
+            Err(FencedError::Unconfirmed(2))
+        );
+        assert_eq!(graph.raw_counts(), (2, 2));
+        fixture.provider.set(graph.id(), Ownership::Unavailable);
+        assert_eq!(
+            late.write_planned_fenced(&(), Increment),
+            Err(FencedError::Refused(Refusal::Unavailable))
+        );
+        assert_eq!(graph.raw_counts(), (2, 2));
+        assert!(!graph.is_failed());
+    }
+
     #[test]
     fn a_refused_group_runs_no_batch_and_commits_nothing() {
         let fixture = Fixture::new();
@@ -892,6 +973,7 @@ mod tests {
             synced: 0,
             clock: clock.clone(),
             sync: None,
+            plans: false,
         };
         let graph = runtime
             .create(&TenantId::new("acme").unwrap(), limits(), counter)

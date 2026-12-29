@@ -677,15 +677,32 @@ impl IdempotencyWindow {
     /// at its peak. The entry it may evict is not subtracted. O(1).
     #[must_use]
     pub fn insert_bound(&self, key_bytes: u64, digest_bytes: u64, outcome_bytes: u64) -> u64 {
-        let len = self.by_position.len();
+        self.insert_bound_after(0, key_bytes, digest_bytes, outcome_bytes)
+    }
+
+    /// [`Self::insert_bound`] for an entry inserted after `pending` others
+    /// that are not in the window yet, whose own bounds are counted already:
+    /// a table that grows once for several of them is counted once. O(1).
+    #[must_use]
+    pub fn insert_bound_after(
+        &self,
+        pending: usize,
+        key_bytes: u64,
+        digest_bytes: u64,
+        outcome_bytes: u64,
+    ) -> u64 {
+        let len = self.by_position.len() + pending;
         let nodes = btree_bytes(len + 1).saturating_sub(btree_bytes(len));
-        let items = len + 1;
-        let table = if items <= self.by_key.capacity() {
-            0
-        } else {
-            // The new table, allocated while the old one is still counted.
-            table_bytes(items.max(self.by_key.capacity().saturating_mul(2)))
+        let grown = |items: usize| {
+            if items <= self.by_key.capacity() {
+                0
+            } else {
+                // The new table, allocated while the old one is still counted.
+                table_bytes(items.max(self.by_key.capacity().saturating_mul(2)))
+            }
         };
+        let counted = if pending == 0 { 0 } else { grown(len) };
+        let table = grown(len + 1).saturating_sub(counted);
         nodes
             .saturating_add(table)
             .saturating_add(key_bytes.saturating_mul(2))

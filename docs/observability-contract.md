@@ -674,6 +674,14 @@ exists in source-managed mode.
 | Lock wait | In the worker, immediately before it requests the graph lock | Lock acquired | By the worker, after it releases the lock |
 | Execution | Lock acquired | Lock released, on normal release, early return or unwinding | By the worker, immediately after release |
 
+**Durable graphs, from 1.9.** A write whose operations are only `add_node`,
+`link` and `cut` is planned and synced before it takes the lock exclusively
+([ADR 0049](architecture/0049-reads-during-a-durable-commit.md)). Its lock
+wait therefore includes the wait for its turn, the planning and the sync, and
+its execution is only the time the lock is held to apply the group. Other
+durable writes keep the sync inside execution. Compare the sum of the two
+phases, not each one, with versions before 1.9.
+
 Execution covers everything inside the critical section: the
 failed/unavailable check, validation, graph work, the readiness-word store,
 graph-count publication and, for imports, session and lease fencing, mode,
