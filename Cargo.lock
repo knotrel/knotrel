@@ -483,6 +483,7 @@ dependencies = [
  "mime",
  "parking_lot 0.13.0",
  "prometheus-client",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

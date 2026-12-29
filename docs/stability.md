@@ -97,6 +97,7 @@ fail when it disagrees with the classification file.
 | `ServerConfig::with_import_stall_timeout`, `ServerConfig::import_stall_timeout`, `ServerConfig::DEFAULT_IMPORT_STALL_TIMEOUT` | Experimental | New in 1.8, with `KNOTREL_IMPORT_STALL_TIMEOUT_MS` and the bulk import routes ([ADR 0048](architecture/0048-bulk-import-of-durable-graphs.md)) |
 | `run_operator_command` | Experimental | New in 1.9: the operator commands behind `knotrel-server cluster ...`, those of `knotrel-cluster` and the two that work on a stopped node's data directory, `inventory` and `repin` ([ADR 0053](architecture/0053-rebuilding-the-catalog-and-releasing-copies.md), [cluster operations guide](cluster-operations.md)) |
 | `ServerConfig::with_tls`, `ServerConfig::tls` | Experimental | New in 1.9, with `KNOTREL_TLS`: TLS on the client listener ([ADR 0036](architecture/0036-client-listener-tls.md)). Call `with_tls` after `with_authentication`; the routers panic if gateway identity is selected afterwards |
+| `auth::ClientCertificates`, `auth::Authentication::client_certificate` | Experimental | New in 1.9, with `KNOTREL_AUTH=client-certificate` ([ADR 0055](architecture/0055-client-certificate-identity.md)). The routers panic if it is selected without `ServerConfig::with_tls` |
 | `ServerConfig::with_max_concurrent_queries`, `ServerConfig::max_concurrent_queries` | Experimental | New in 1.2, with `KNOTREL_MAX_CONCURRENT_QUERIES` (B2) |
 | `ServerConfig::with_authentication`, `ServerConfig::authentication` | Experimental | New in 1.3, with `KNOTREL_AUTH` ([ADR 0017](architecture/0017-authentication-and-trust-boundary.md)) |
 | `ServerConfig::with_tenant_quotas`, `ServerConfig::tenant_max_graphs`, `ServerConfig::tenant_max_pending_jobs`, `ServerConfig::tenant_max_executing_jobs` | Experimental | New in 1.3, with `KNOTREL_TENANT_MAX_*` and the graph resource routes ([#155](https://github.com/knotrel/knotrel/issues/155)) |
@@ -401,6 +402,7 @@ done only with an entry in `docs/api/approved-breaking-changes.yaml`.
 | `KNOTREL_STORAGE_FORMAT_UPGRADE` | Experimental (new in 1.5, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md) decision 7) |
 | `KNOTREL_IMPORT_STALL_TIMEOUT_MS` | Experimental (new in 1.8, [ADR 0048](architecture/0048-bulk-import-of-durable-graphs.md)) |
 | `KNOTREL_TLS`, `KNOTREL_TLS_CERT_FILE`, `KNOTREL_TLS_KEY_FILE` | Experimental (new in 1.9, [ADR 0036](architecture/0036-client-listener-tls.md)) |
+| `KNOTREL_AUTH=client-certificate`, `KNOTREL_TLS_CLIENT_CA_FILE`, `KNOTREL_AUTH_CERTIFICATE_MAP_FILE` and the format of the map | Experimental (new in 1.9, [ADR 0055](architecture/0055-client-certificate-identity.md)) |
 | `KNOTREL_MODE=durable` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md)); the other `KNOTREL_MODE` values stay Stable |
 | `LOG_FORMAT` | Stable: `json` (any case) selects JSON log lines, any other value or none selects text. The content of log lines is internal |
 | `RUST_LOG` | Internal: filter syntax owned by `tracing-subscriber`; the default is `info` |
@@ -423,6 +425,9 @@ describe:
 - the families `knotrel_tls_reloads_total` and
   `knotrel_tls_handshake_failures_total` (new in 1.9, registered only with
   `KNOTREL_TLS=server`); they are not among the 27 stable families;
+- the family `knotrel_client_certificate_reloads_total` (new in 1.9,
+  registered only with `KNOTREL_AUTH=client-certificate`); it is not among the
+  27 stable families;
 - the families `knotrel_backup_operations_total`, `knotrel_backup_bytes_total`,
   `knotrel_backup_records_total`, `knotrel_backup_duration_seconds_total` and
   `knotrel_backup_last_success_timestamp_seconds` (new in 1.4, registered only

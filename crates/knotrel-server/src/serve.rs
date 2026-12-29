@@ -1,6 +1,8 @@
 //! Accept loop with bounded connections, timeouts and bounded graceful drain.
 
-use crate::{Lifecycle, ServerConfig, listener_tls::ListenerTls};
+use crate::{
+    Lifecycle, ServerConfig, client_certificates::PeerCertificate, listener_tls::ListenerTls,
+};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -111,6 +113,9 @@ pub async fn serve(
     if let Some(tls) = config.listener_tls() {
         reloads.spawn(ListenerTls::reload_regularly(tls));
     }
+    if let Some(certificates) = config.authentication().client_certificates() {
+        reloads.spawn(certificates.clone().reload_regularly());
+    }
     let mut deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     tokio::pin!(shutdown);
     lifecycle.mark_ready();
@@ -213,6 +218,7 @@ fn admit(
     let service = WithPeer {
         inner: TowerToHyperService::new(app.clone()),
         peer,
+        certificate: None,
     };
     // Two tasks, so that a plain connection does not carry the TLS state.
     let Some(tls) = tls.map(Arc::clone) else {
@@ -232,6 +238,12 @@ fn admit(
             }
         };
         if let Some(stream) = stream {
+            // Present only if the listener asks for one, and then verified.
+            let certificate = stream.get_ref().1.peer_certificates();
+            let service = WithPeer {
+                certificate: certificate.map(|chain| Arc::new(PeerCertificate::new(chain))),
+                ..service
+            };
             serve_connection(stream, service, header_read_timeout, drain).await;
         }
     });
@@ -274,12 +286,14 @@ async fn serve_connection(
     }
 }
 
-/// Attaches the connection's peer address to every request, for the peer
-/// allowlist of [`crate::auth::GatewayIdentity`]; attaches nothing (and costs
-/// nothing) when no allowlist is configured.
+/// Attaches to every request what the connection says about its client: the
+/// peer address, for the peer allowlist of [`crate::auth::GatewayIdentity`],
+/// and the certificate, for [`crate::auth::ClientCertificates`]. Attaches
+/// nothing (and costs nothing) when neither is configured.
 struct WithPeer<S> {
     inner: S,
     peer: Option<SocketAddr>,
+    certificate: Option<Arc<PeerCertificate>>,
 }
 
 impl<S> hyper::service::Service<hyper::Request<hyper::body::Incoming>> for WithPeer<S>
@@ -293,6 +307,9 @@ where
     fn call(&self, mut request: hyper::Request<hyper::body::Incoming>) -> Self::Future {
         if let Some(peer) = self.peer {
             request.extensions_mut().insert(crate::auth::PeerAddr(peer));
+        }
+        if let Some(certificate) = &self.certificate {
+            request.extensions_mut().insert(Arc::clone(certificate));
         }
         self.inner.call(request)
     }

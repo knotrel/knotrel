@@ -4,9 +4,10 @@
 //! - TLS 1.2 and 1.3 with rustls's `ring` suites, all ECDHE with AES-GCM or
 //!   ChaCha20-Poly1305; no early data; ALPN `http/1.1`.
 //! - No plain listener beside it: a plain request fails the handshake.
-//! - Clients are not asked for a certificate, so the connection says nothing
-//!   about who they are. That is why gateway identity headers are refused
-//!   together with it.
+//! - Clients are asked for a certificate only with
+//!   `KNOTREL_AUTH=client-certificate` ([`crate::client_certificates`]).
+//!   Otherwise the connection says nothing about who they are. Gateway
+//!   identity headers are refused in both cases.
 //! - The certificate chain and key are read again every
 //!   [`RELOAD_EVERY`]. Files that changed and load apply to new connections;
 //!   files that do not load keep the previous ones.
@@ -21,6 +22,7 @@ use parking_lot::RwLock;
 use prometheus_client::metrics::{counter::Counter, family::Family};
 use prometheus_client::registry::Registry;
 use rustls::ServerConfig;
+use rustls::server::danger::ClientCertVerifier;
 use rustls::sign::SingleCertAndKey;
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
@@ -36,6 +38,8 @@ type Contents = [Vec<u8>; 2];
 pub(crate) struct ListenerTls {
     cert: PathBuf,
     key: PathBuf,
+    /// Verifies client certificates, if clients need one.
+    clients: Option<Arc<dyn ClientCertVerifier>>,
     current: RwLock<(Arc<ServerConfig>, Contents)>,
     reloads: Family<[(&'static str, &'static str); 1], Counter>,
     handshake_failures: Counter,
@@ -63,28 +67,42 @@ fn contents(cert: &Path, key: &Path) -> Result<Contents, String> {
     ])
 }
 
-fn build(cert: &Path, key: &Path, contents: &Contents) -> Result<Arc<ServerConfig>, String> {
+/// Clients must present a certificate that `clients` accepts, if there is one.
+fn build(
+    cert: &Path,
+    key: &Path,
+    contents: &Contents,
+    clients: Option<&Arc<dyn ClientCertVerifier>>,
+) -> Result<Arc<ServerConfig>, String> {
     let provider = provider();
     let (_, certified) = own_certificate("TLS", (cert, &contents[0]), (key, &contents[1]))?;
-    let mut server = ServerConfig::builder_with_provider(provider)
+    let server = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .expect("the ring provider has TLS 1.2 and 1.3 suites")
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
+        .expect("the ring provider has TLS 1.2 and 1.3 suites");
+    let mut server = match clients {
+        Some(clients) => server.with_client_cert_verifier(Arc::clone(clients)),
+        None => server.with_no_client_auth(),
+    }
+    .with_cert_resolver(Arc::new(SingleCertAndKey::from(certified)));
     server.alpn_protocols = vec![ALPN.to_vec()];
     Ok(Arc::new(server))
 }
 
 impl ListenerTls {
-    /// Loads the certificate chain `cert` and its key `key`, both PEM.
+    /// Loads the certificate chain `cert` and its key `key`, both PEM. With
+    /// `clients`, every client needs a certificate it accepts.
     ///
     /// # Errors
     ///
     /// Why they cannot be used: a file that cannot be read or parsed, or a
     /// key that does not match the certificate.
-    pub(crate) fn load(cert: PathBuf, key: PathBuf) -> Result<Self, String> {
+    pub(crate) fn load(
+        cert: PathBuf,
+        key: PathBuf,
+        clients: Option<Arc<dyn ClientCertVerifier>>,
+    ) -> Result<Self, String> {
         let contents = contents(&cert, &key)?;
-        let config = build(&cert, &key, &contents)?;
+        let config = build(&cert, &key, &contents, clients.as_ref())?;
         let reloads = Family::<[(&'static str, &'static str); 1], Counter>::default();
         for result in ["success", "failure"] {
             let _ = reloads.get_or_create(&[("result", result)]);
@@ -92,10 +110,27 @@ impl ListenerTls {
         Ok(Self {
             cert,
             key,
+            clients,
             current: RwLock::new((config, contents)),
             reloads,
             handshake_failures: Counter::default(),
         })
+    }
+
+    /// The same material for a listener whose clients `clients` verifies, or
+    /// that asks for no certificate.
+    pub(crate) fn for_clients(&self, clients: Option<Arc<dyn ClientCertVerifier>>) -> Self {
+        let contents = self.current.read().1.clone();
+        let config = build(&self.cert, &self.key, &contents, clients.as_ref())
+            .expect("the same files loaded before");
+        Self {
+            cert: self.cert.clone(),
+            key: self.key.clone(),
+            clients,
+            current: RwLock::new((config, contents)),
+            reloads: self.reloads.clone(),
+            handshake_failures: self.handshake_failures.clone(),
+        }
     }
 
     /// Registers the counters in `registry`.
@@ -116,9 +151,8 @@ impl ListenerTls {
     pub(crate) fn reload(&self) -> Reload {
         let loaded = match contents(&self.cert, &self.key) {
             Ok(contents) if contents == self.current.read().1 => return Reload::Unchanged,
-            Ok(contents) => {
-                build(&self.cert, &self.key, &contents).map(|config| (config, contents))
-            }
+            Ok(contents) => build(&self.cert, &self.key, &contents, self.clients.as_ref())
+                .map(|config| (config, contents)),
             Err(error) => Err(error),
         };
         let (outcome, result) = match loaded {
@@ -180,7 +214,7 @@ mod tests {
     use crate::internal::tls::test_certs::pem;
 
     fn load(cert: &str, key: &str) -> Result<ListenerTls, String> {
-        ListenerTls::load(pem(cert), pem(key))
+        ListenerTls::load(pem(cert), pem(key), None)
     }
 
     #[test]
@@ -227,7 +261,7 @@ mod tests {
             std::fs::copy(pem(&format!("{name}-key")), &key).unwrap();
         };
         put("n1");
-        let tls = Arc::new(ListenerTls::load(cert.clone(), key.clone()).unwrap());
+        let tls = Arc::new(ListenerTls::load(cert.clone(), key.clone(), None).unwrap());
         let count = |result| tls.reloads.get_or_create(&[("result", result)]).get();
         let first = Arc::clone(&tls.current.read().0);
         assert_eq!(tls.reload(), Reload::Unchanged);

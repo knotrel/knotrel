@@ -121,6 +121,7 @@ mod api;
 pub mod auth;
 mod backup;
 mod bulk;
+mod client_certificates;
 mod cluster;
 mod configuration;
 mod durable;
@@ -345,6 +346,10 @@ fn build_router_from_service(
         config.listener_tls().is_none() || config.authentication().gateway().is_none(),
         "gateway identity headers are not trusted on a TLS listener"
     );
+    assert!(
+        config.listener_tls().is_some() || config.authentication().client_certificates().is_none(),
+        "client certificates need a TLS listener"
+    );
     let graph_resources = std::sync::Arc::new(graphs::Graphs::new(&config));
     // In cluster mode the owner completes the deletions other nodes mark,
     // and the node leaves the cluster once a graceful shutdown drained.
@@ -372,6 +377,7 @@ fn build_router_from_service(
             lifecycle.clone(),
             &backups,
             config.listener_tls().map(|tls| &**tls),
+            config.authentication().client_certificates(),
         )
     });
     let mut router = axum::Router::new()
