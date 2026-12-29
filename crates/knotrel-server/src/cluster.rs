@@ -1815,6 +1815,13 @@ impl ClusterNode {
         }
     }
 
+    /// The ownership stamp of a graph's first claim by this node, for a
+    /// local graph published with its content before its catalog entry
+    /// exists ([`crate::graphs::enter_catalog`]).
+    pub(crate) fn first_stamp(&self) -> knotrel_storage::catalog::OwnershipStamp {
+        self.stamp(Epoch::new(1))
+    }
+
     /// The ownership stamp this node recorded for `graph`, for its local
     /// creation after the first claim; `None` if it recorded none.
     pub(crate) fn stamp_of(&self, graph: &str) -> Option<knotrel_storage::catalog::OwnershipStamp> {

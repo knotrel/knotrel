@@ -937,15 +937,20 @@ async fn placed_creation(
 /// The creation key of `request`, if it has one. An Idempotency-Key (1 to
 /// 64 printable bytes) is a valid creation key.
 fn creation_request(request: &PersistedCreation) -> Option<knotrel_cluster::CreationRequest> {
-    request
-        .key
-        .as_deref()
-        .map(|key| knotrel_cluster::CreationRequest {
-            key: knotrel_cluster::CreationKey::new(key)
-                .expect("Idempotency-Key is a valid creation key"),
-            digest: knotrel_cluster::RequestDigest::new(request.digest.to_vec())
-                .expect("a SHA-256 digest is a valid request digest"),
-        })
+    catalog_creation(request.key.as_deref(), &request.digest)
+}
+
+/// The cluster catalog's creation key of a request with `key` and `digest`.
+fn catalog_creation(
+    key: Option<&str>,
+    digest: &[u8; 32],
+) -> Option<knotrel_cluster::CreationRequest> {
+    key.map(|key| knotrel_cluster::CreationRequest {
+        key: knotrel_cluster::CreationKey::new(key)
+            .expect("Idempotency-Key is a valid creation key"),
+        digest: knotrel_cluster::RequestDigest::new(digest.to_vec())
+            .expect("a SHA-256 digest is a valid request digest"),
+    })
 }
 
 /// How long a creation waits for its owner's confirmation: most of the
@@ -1186,6 +1191,96 @@ async fn create_here(
         handle.status(),
         Residence::of(&handle),
     )
+}
+
+/// A graph published on this node with its content, about to enter the
+/// cluster catalog ([`enter_catalog`]).
+pub(crate) struct Entering {
+    pub(crate) tenant: TenantId,
+    pub(crate) id: GraphId,
+    pub(crate) residency: Residency,
+    /// The request's `Idempotency-Key` and digest.
+    pub(crate) key: Option<String>,
+    pub(crate) digest: [u8; 32],
+    /// The memory the graph takes on this node.
+    pub(crate) bytes: u64,
+}
+
+/// Enters a graph this node already published locally, content included and
+/// stamped with [`ClusterNode::first_stamp`], into the cluster catalog as
+/// this node's: the entry, the claim at epoch 1 and the confirmation.
+///
+/// Unlike an empty creation ([`create_here`]), the content comes first, so
+/// the catalog never names a graph whose content is missing. After a crash,
+/// the restarted node adopts the copy if the entry was created
+/// ([`ClusterNode::adopt_read`]), and otherwise quarantines it: nothing is
+/// lost, and nobody was told the graph exists.
+///
+/// # Errors
+///
+/// The answer when the graph is not confirmed, or when the key replays an
+/// earlier graph. The local copy is deleted when the catalog certainly has
+/// no entry for it, and kept otherwise.
+///
+/// [`ClusterNode::first_stamp`]: crate::cluster::ClusterNode::first_stamp
+/// [`ClusterNode::adopt_read`]: crate::cluster::ClusterNode::adopt_read
+pub(crate) async fn enter_catalog(
+    service: &Service,
+    graphs: &Graphs,
+    cluster: &crate::cluster::ClusterNode,
+    entering: Entering,
+) -> Result<(), Response> {
+    use knotrel_cluster::{Conflict, ControlPlaneError, CreateOutcome};
+
+    let Entering {
+        tenant,
+        id,
+        residency,
+        key,
+        digest,
+        bytes,
+    } = entering;
+    let Ok(handle) = service.runtime().get(&tenant, &id) else {
+        return Err(not_found());
+    };
+    let scope = crate::cluster::cluster_tenant(&tenant);
+    let graph = crate::cluster::cluster_graph(&id);
+    let record = crate::cluster::encode_record(&handle.record(), residency);
+    // Held until the confirmation, as in `create_here`.
+    let _creating = cluster.begin_creation(id.as_str());
+    let creation = catalog_creation(key.as_deref(), &digest);
+    let placed = cluster
+        .place(scope.clone(), graph.clone(), record, creation, bytes, None)
+        .await;
+    let refusal = match placed {
+        Ok(CreateOutcome::Created(_)) => None,
+        Ok(CreateOutcome::Replay(entry)) => {
+            let wait = confirmation_wait(graphs);
+            Some(replayed(service, cluster, &tenant, &scope, &entry, wait).await)
+        }
+        Ok(CreateOutcome::Deleted { .. }) => Some(not_found()),
+        Err(ControlPlaneError::Conflict(Conflict::GraphExists)) => {
+            Some(crate::backup::graph_id_taken())
+        }
+        Err(error) if error.may_have_applied() => return Err(placement_failure(&error)),
+        Err(error) => Some(placement_failure(&error)),
+    };
+    if let Some(refusal) = refusal {
+        let _ = delete_local(service, graphs, tenant, handle, Precondition::None).await;
+        return Err(refusal);
+    }
+    drop(handle);
+    let entered = match cluster
+        .claim(&tenant, &graph, knotrel_cluster::Epoch::ZERO)
+        .await
+    {
+        Ok(epoch) => cluster.confirm(graph, epoch).await,
+        Err(error) => Err(error),
+    };
+    entered.map_err(|error| {
+        tracing::error!(%error, graph_id = id.as_str(), "the graph's catalog entry was not claimed and activated; the copy is kept");
+        unavailable("the graph could not be confirmed in the cluster catalog")
+    })
 }
 
 /// The answer to a creation whose catalog entry was not created: the key's
@@ -2242,6 +2337,11 @@ pub(crate) async fn finish_cluster_creation(
             return;
         }
     };
+    // A graph that entered the catalog with its content ([`enter_catalog`])
+    // and was interrupted: this node's recovery adopts the copy it has.
+    if GraphId::parse(graph.as_str()).is_ok_and(|id| cluster.data_dir().catalog().contains(&id)) {
+        return;
+    }
     let tenant = crate::cluster::runtime_tenant(&entry.tenant);
     let (Ok(id), Some((engine, kind, residency, record))) =
         (GraphId::parse(graph.as_str()), placed_graph(&entry.record))

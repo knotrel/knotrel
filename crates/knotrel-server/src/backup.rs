@@ -942,7 +942,7 @@ fn restore_digest(backup_id: &str, keep_graph_id: bool) -> [u8; 32] {
 }
 
 /// 409 `graph_id_taken`.
-fn graph_id_taken() -> Response {
+pub(crate) fn graph_id_taken() -> Response {
     error_response(
         StatusCode::CONFLICT,
         ErrorCode::GraphIdTaken,
@@ -977,9 +977,9 @@ pub(crate) async fn restore(
         Err(response) => return response,
     };
     let started = Instant::now();
-    let restored = joined(
-        tokio::task::spawn_blocking(move || restore_blocking(&service, &graphs, &request)).await,
-    );
+    // In a task of its own: a request that times out must not leave the
+    // graph restored and never entered in the cluster catalog.
+    let restored = joined(tokio::spawn(restore_graph(service, graphs, request)).await);
     match restored {
         Ok((response, report)) => {
             let (bytes, records) = (report.bytes_read, report.records);
@@ -997,6 +997,57 @@ pub(crate) async fn restore(
             response
         }
     }
+}
+
+/// Restores the graph on this node and, in cluster mode, enters it in the
+/// cluster catalog as this node's ([`crate::graphs::enter_catalog`]).
+async fn restore_graph(
+    service: Service,
+    graphs: Arc<Graphs>,
+    request: RestoreRequest,
+) -> Result<(Response, RestoreReport), Refusal> {
+    let (request, restored) = {
+        let (service, graphs) = (service.clone(), Arc::clone(&graphs));
+        joined(
+            tokio::task::spawn_blocking(move || {
+                let restored = restore_blocking(&service, &graphs, &request);
+                (request, restored)
+            })
+            .await,
+        )
+    };
+    let restored = restored?;
+    if let Some(cluster) = service.cluster() {
+        let entering = crate::graphs::Entering {
+            tenant: request.tenant,
+            id: restored.id,
+            residency: restored.residency,
+            key: request.key,
+            digest: request.digest,
+            bytes: restored.bytes,
+        };
+        crate::graphs::enter_catalog(&service, &graphs, cluster, entering)
+            .await
+            .map_err(|response| {
+                let outcome = if response.status().is_server_error() {
+                    Outcome::Failure
+                } else {
+                    Outcome::Refused
+                };
+                (response, outcome)
+            })?;
+    }
+    Ok((restored.response, restored.report))
+}
+
+/// A graph restored on this node.
+struct Restored {
+    response: Response,
+    report: RestoreReport,
+    id: GraphId,
+    residency: Residency,
+    /// The memory reserved for the graph while it was restored.
+    bytes: u64,
 }
 
 /// A restore request, resolved.
@@ -1179,12 +1230,12 @@ fn publication_refusal(
 }
 
 /// Restores a backup into a new catalogued graph (module documentation).
-/// Blocking. Returns the response and the materialization report.
+/// Blocking. In cluster mode the graph still has to enter the catalog.
 fn restore_blocking(
     service: &Service,
     graphs: &Graphs,
     request: &RestoreRequest,
-) -> Result<(Response, RestoreReport), Refusal> {
+) -> Result<Restored, Refusal> {
     let started = Instant::now();
     let data_dir = graphs
         .data_dir
@@ -1193,7 +1244,13 @@ fn restore_blocking(
     let catalog = data_dir.catalog();
     let (dir, manifest) =
         tenant_manifest(&request.root, &request.backup_id, &request.tenant).map_err(refused)?;
-    let creation = request.key.as_deref().map(|key| CreationKey {
+    // In cluster mode the key is the cluster catalog's, decided when the
+    // graph enters it.
+    let local_key = match service.cluster() {
+        Some(_) => None,
+        None => request.key.as_deref(),
+    };
+    let creation = local_key.map(|key| CreationKey {
         key,
         request_digest: &request.digest,
     });
@@ -1212,7 +1269,7 @@ fn restore_blocking(
         }
     }
     let plan = RestorePlan::new(&manifest.record, request.keep_graph_id)?;
-    let graph = CataloguedGraph::new(
+    let mut graph = CataloguedGraph::new(
         catalog.layout(),
         plan.id.clone(),
         request.tenant.clone(),
@@ -1221,18 +1278,17 @@ fn restore_blocking(
         plan.record,
     )
     .expect("a catalogued kind");
+    if let Some(cluster) = service.cluster() {
+        graph = graph.with_ownership(cluster.first_stamp());
+    }
     let settings =
         crate::persistence::settings(&graphs.config, &graph).map_err(not_restorable_here)?;
     // Memory first (ADR 0020): the backup's stored bytes, held until the
     // graph is installed, where its real size is accounted.
     let stored = manifest.files.iter().map(|file| file.length).sum();
-    let reservation = crate::residency::reserve(
-        service,
-        &request.tenant,
-        None,
-        crate::residency::restore_estimate(stored),
-    )
-    .map_err(memory_refusal)?;
+    let bytes = crate::residency::restore_estimate(stored);
+    let reservation =
+        crate::residency::reserve(service, &request.tenant, None, bytes).map_err(memory_refusal)?;
     // Registered next: the tenant's quota, a catalogued graph with this
     // identifier and a concurrent restore of it are refused before anything
     // is written.
@@ -1252,6 +1308,7 @@ fn restore_blocking(
         .finish(state)
         .expect("a catalogued graph is deleted only under the catalog transaction");
     drop(reservation);
+    let residency = graph.residency;
     // A `bounded` graph can be unloaded later; its loader must know it.
     if graph.residency == Residency::Bounded
         && let Some(loader) = &service.loader
@@ -1290,7 +1347,13 @@ fn restore_blocking(
         HeaderValue::from_str(&format!("/v1/graphs/{}", plan.id.as_str()))
             .expect("graph identifiers are valid header text"),
     );
-    Ok((response, report))
+    Ok(Restored {
+        response,
+        report,
+        id: plan.id,
+        residency,
+        bytes,
+    })
 }
 
 /// Removes the files of a restore that was not published. Nothing is
@@ -1400,6 +1463,10 @@ fn open_restored(
         .ok_or_else(unusable_snapshot)?;
     GraphState::restored(restored, config.dedup_window_size(), id).map_err(not_replayable)
 }
+
+#[cfg(test)]
+#[path = "backup/cluster_restore_tests.rs"]
+mod cluster_restore_tests;
 
 #[cfg(test)]
 mod tests {

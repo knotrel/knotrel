@@ -2286,8 +2286,12 @@ cannot move.
 **Backups and owner loss.** Backup directories are per node: a move does
 not take a graph's backups along, and `GET /v1/backups` lists only the
 receiving node's backups. To find a graph's backups, ask each node
-([backups in a cluster](#backups-in-a-cluster)). A restore that keeps the
-identity of a graph still in the cluster catalog answers 409
+([backups in a cluster](#backups-in-a-cluster)). A restored graph belongs to
+the node that restored it and counts against
+`KNOTREL_CLUSTER_TENANT_MAX_GRAPHS`, like a created one. (In 1.5 to 1.8 a graph
+restored on a cluster node was not entered in the cluster catalog, so every
+request for it answered 503; restore the backup again on 1.9.) A restore that
+keeps the identity of a graph still in the cluster catalog answers 409
 `graph_id_taken`. A graph whose owner is lost comes back
 only on a node given that owner's data
 ([adoption](#cluster-administration-cluster-mode-experimental)), or it can be
