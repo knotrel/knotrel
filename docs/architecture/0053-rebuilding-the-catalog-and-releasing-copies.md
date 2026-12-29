@@ -1,12 +1,12 @@
 # ADR 0053: rebuilding the catalog on a new etcd, and releasing quarantined copies
 
-Status: Proposed on 2026-12-29 for
+Status: Accepted on 2026-12-29 for
 [#343](https://github.com/knotrel/knotrel/issues/343) and
-[#344](https://github.com/knotrel/knotrel/issues/344), for 1.9.0. Nothing is
-implemented. The maintainer decides on the points under
-[For the maintainer](#for-the-maintainer).
+[#344](https://github.com/knotrel/knotrel/issues/344), for 1.9.0. The
+maintainer accepted the three points under
+[For the maintainer](#for-the-maintainer) as proposed. Not implemented yet.
 
-If accepted, it amends:
+It amends:
 - [ADR 0025](0025-etcd-control-plane.md): a data directory may move to another
   etcd cluster, by the procedure below only;
 - [ADR 0026](0026-ownership-epochs-and-fencing.md) decision 5: a quarantined

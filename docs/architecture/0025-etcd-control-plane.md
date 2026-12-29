@@ -8,6 +8,8 @@ Decision 3 amended by the maintainer on 2026-12-07
 Decision 3 amended again on 2026-12-24 by
 [ADR 0035](0035-per-node-etcd-authentication.md)
 ([amendment](#amendment-of-2026-12-24-adr-0035)).
+Amended on 2026-12-29 by [ADR 0053](0053-rebuilding-the-catalog-and-releasing-copies.md): a data directory may move to another
+etcd cluster, by the procedure described there only.
 
 Related: [ADR 0024](0024-whole-graph-distribution.md) (scope),
 [ADR 0026](0026-ownership-epochs-and-fencing.md) (what the control plane
