@@ -223,6 +223,13 @@ answer to a mutation is then treated as uncertain.
 - **Server-provided text** (error messages) is always rendered as text, never
   as HTML.
 
+## Servers that require client certificates
+
+The console cannot connect to a server with
+[`KNOTREL_AUTH=client-certificate`](http-api.md#client-certificates) (new in
+1.9): it has no certificate to present, so every connection fails the TLS
+handshake.
+
 ## Gateway-verified identity
 
 New in 1.3 ([#226](https://github.com/knotrel/knotrel/issues/226)).

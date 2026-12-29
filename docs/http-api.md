@@ -59,7 +59,7 @@ The server does not provide any of the following:
 | Feeder source positions | event `source_position` and `prev_source_position`, import `source_position`, `barrier_source_position` (when present): 1 to 256 **bytes** of UTF-8; otherwise 422 `invalid_request`, after the earlier checks of the request (see `applied_source_position` under "Graph identity") |
 | Feeder `event_id` | at most 64 **bytes** of UTF-8; otherwise 422 `invalid_request` |
 | Shutdown drain | `KNOTREL_SHUTDOWN_TIMEOUT_MS`, default 10000 ms |
-| Request rate per identity | Experimental, new in 1.4, only with `KNOTREL_AUTH=gateway-identity`: `KNOTREL_RATE_LIMIT` (off by default) and `KNOTREL_RATE_LIMIT_BURST` per authenticated `(tenant, subject)`, at most 10 000 identities tracked; excess gets 429 `rate_limited` with `Retry-After` ([rate limits](#rate-limits)). Probes, metrics and feeder routes are not limited |
+| Request rate per identity | Experimental, new in 1.4, only with an identity (`KNOTREL_AUTH` other than `none`): `KNOTREL_RATE_LIMIT` (off by default) and `KNOTREL_RATE_LIMIT_BURST` per authenticated `(tenant, subject)`, at most 10 000 identities tracked; excess gets 429 `rate_limited` with `Retry-After` ([rate limits](#rate-limits)). Probes, metrics and feeder routes are not limited |
 | Graphs and jobs per tenant | `KNOTREL_TENANT_MAX_GRAPHS`, `KNOTREL_TENANT_MAX_PENDING_JOBS`, `KNOTREL_TENANT_MAX_EXECUTING_JOBS` ([graph resources](#graph-resources-experimental-new-in-13)) |
 | Write timeouts, per-request memory, CPU and graph-lock time | **not bounded** beyond the limits above |
 
@@ -82,7 +82,7 @@ defaults above.
 By default Knotrel has **no TLS, authentication or authorization**. TLS on
 the listener is optional ([below](#tls-on-the-client-listener-experimental-new-in-19))
 and does not identify clients. The optional [gateway-verified identity](#authentication-opt-in)
-(experimental, new in 1.3) is off unless `KNOTREL_AUTH=gateway-identity` is
+(experimental, new in 1.3) is off unless `KNOTREL_AUTH` is
 set. Without it, anyone who can
 open a TCP connection to the listener can read and mutate the graph and, in
 source-managed mode, take over the feeder session. Every client that can reach
@@ -134,10 +134,11 @@ deployments that have no gateway and whose network is not fully trusted
   HTTP answer.
 - **Protocol:** TLS 1.2 and 1.3 with ECDHE and AES-GCM or ChaCha20-Poly1305,
   HTTP/1.1, no early data.
-- **Clients are not identified.** Everyone who can connect is still trusted
-  with full read and write access. `KNOTREL_AUTH=gateway-identity` therefore
-  fails startup together with it: on a listener open to any client, the
-  identity headers could be forged.
+- **Clients are not identified by default.** Everyone who can connect is still
+  trusted with full read and write access.
+  [`KNOTREL_AUTH=client-certificate`](#client-certificates) identifies them.
+  `KNOTREL_AUTH=gateway-identity` fails startup together with TLS: on a
+  listener open to any client, the identity headers could be forged.
 - **Limits:** a client must complete the handshake within
   `KNOTREL_HEADER_READ_TIMEOUT_MS`, and its connection counts toward
   `KNOTREL_MAX_CONNECTIONS` meanwhile. A connection beyond that limit is
@@ -180,14 +181,14 @@ the response, and nothing is executed unless every step passes:
 | Step | Check | Failure |
 | --- | --- | --- |
 | 1 | Route and method | 404 / 405 (Axum default, empty body) |
-| 1a | Only with `KNOTREL_AUTH=gateway-identity`: a valid identity (checked before routing, so it precedes 404/405) with the `read` role | 401 `unauthenticated` / 403 `forbidden` |
+| 1a | Only with `KNOTREL_AUTH` other than `none`: a valid identity (checked before routing, so it precedes 404/405) with the `read` role | 401 `unauthenticated` / 403 `forbidden` |
 | 1b | Only with `KNOTREL_RATE_LIMIT`: a token in the identity's bucket (also before the body is read) | 429 `rate_limited` |
 | 2 | `Content-Type` is a JSON media type | 415 `invalid_request` |
 | 3 | Body is at most 1 MiB | 413 `invalid_request` |
 | 3a | Body is read to its end (no client abort, malformed chunked encoding or receive error) | 400 `invalid_request` |
 | 4 | Body is syntactically valid JSON | 400 `invalid_request` |
 | 5 | Shape: known `op`, required fields, no unknown or duplicate fields, valid node IDs (the whole batch). The five [lifecycle operations](#node-and-edge-lifecycle-opt-in) always parse, whatever the setting; `active` or `enabled` on a legacy operation is an unknown field | 422 `invalid_request` |
-| 5' | Only with `KNOTREL_AUTH=gateway-identity`: if any operation is not a query, the `mutate` role | 403 `forbidden` |
+| 5' | Only with `KNOTREL_AUTH` other than `none`: if any operation is not a query, the `mutate` role | 403 `forbidden` |
 | 5a | Lifecycle support off (`KNOTREL_TOPOLOGY_LIFECYCLE=false`): no operation is `set_node_active`, `set_edge_enabled`, `remove_node`, `node_state` or `edge_state` | 409 `topology_lifecycle_disabled` |
 | 6 | Source-managed mode only: no operation is a mutation (`add_node`, `link`, `cut`, `set_node_active`, `set_edge_enabled`, `remove_node`) | 409 `direct_mutation_disabled` |
 | 7 | Batch length is 1–1024 | 422 `invalid_batch_size` |
@@ -874,7 +875,7 @@ code, its status and where it comes from (the same table is in the
 | `edge_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
 | `event_failed` | 422 | events: top-level `code` of a multi-event partial failure caused by a graph-domain error; the domain code is in `error.code` |
 | `fenced_feeder_session` | 409 | session (older epoch), heartbeat, import, events, gap, barrier |
-| `forbidden` | 403 | every route, only with `KNOTREL_AUTH=gateway-identity`: the principal lacks the route's role ([authentication](#authentication-opt-in)) |
+| `forbidden` | 403 | every route, only with `KNOTREL_AUTH` other than `none`: the principal lacks the route's role ([authentication](#authentication-opt-in)) |
 | `generation_exhausted` | 409 | import: the generation counter cannot advance |
 | `graph_already_initialized` | 409 | import: `create_only` on an initialized graph; bulk import: the graph was written before (new in 1.8) |
 | `graph_desynchronized` | 409 | events, barrier, snapshots: the graph is desynchronized |
@@ -927,7 +928,7 @@ code, its status and where it comes from (the same table is in the
 | `superseded_barrier` | 409 | barrier: `barrier_delivery_sequence` behind the applied sequence |
 | `too_many_connections` | 503 | no route: written by the accept loop to a connection beyond `KNOTREL_MAX_CONNECTIONS`, before any request is read |
 | `topology_lifecycle_disabled` | 409 | operations, batch, events, import: a lifecycle operation, event or flag without lifecycle support |
-| `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH=gateway-identity`: missing or invalid identity, or a peer outside `KNOTREL_AUTH_TRUSTED_PEERS`; sent with `WWW-Authenticate: KnotrelGateway realm="knotrel"` |
+| `unauthenticated` | 401 | every route, only with `KNOTREL_AUTH` other than `none`: missing or invalid identity, or a peer outside `KNOTREL_AUTH_TRUSTED_PEERS`; sent with `WWW-Authenticate: KnotrelGateway realm="knotrel"` |
 | `unavailable` | 503 | every default-graph route: the graph worker failed (restart required); `POST /v1/graphs`: no identifier could be generated |
 | `uninitialized` | 503 | operations in source-managed mode before a baseline; in a batch, every item of a 200 |
 | `unknown_edge` | 404, 422 | operations: `set_edge_enabled` on an unregistered edge (404); the same as a batch item; lifecycle events (422) |
@@ -977,11 +978,11 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_MAX_PENDING_JOBS` | ASCII decimal integer from 1 through Tokio's `Semaphore::MAX_PERMITS` | `32` |
 | `KNOTREL_FEEDER_RESERVED_JOBS` | ASCII decimal integer from 1 through 64; admission permits for feeder events, barriers and gaps, used in source-managed mode only | `4` |
 | `KNOTREL_MAX_CONCURRENT_QUERIES` | Experimental (B2, new in 1.2). ASCII decimal integer from 1 through `KNOTREL_MAX_PENDING_JOBS`. When set, at most that many all-query requests (`/v1/batch` or `/v1/operations` whose operations are all queries) run at once; further admitted query requests wait, keeping their admission permit, until one ends, within `KNOTREL_REQUEST_TIMEOUT_MS`. Writers, feeder jobs, stats and inspection never wait on it. Admission and `503 busy` are unchanged. It trades query throughput and latency for CPU and lock time left to the feeder. Unset is recommended: in the v1.4.0 qualification, on 8 CPUs, feeder catch-up under query load (Q3) passed unset. Status, use case and costs: [bounded query concurrency](#bounded-query-concurrency-experimental-new-in-12); [design](design/b2-bounded-query-concurrency.md) | unset (no bound) |
-| `KNOTREL_AUTH` | Experimental (new in 1.3). Exactly `none` or `gateway-identity`; `gateway-identity` authenticates every request from gateway-set identity headers ([authentication](#authentication-opt-in)). It does not relax the loopback rule of `KNOTREL_ADDR` | `none` |
+| `KNOTREL_AUTH` | Experimental (new in 1.3). Exactly `none`, `gateway-identity` or `client-certificate`. `gateway-identity` authenticates every request from gateway-set identity headers ([authentication](#authentication-opt-in)); `client-certificate` (new in 1.9) from the [certificate of the client](#client-certificates). It does not relax the loopback rule of `KNOTREL_ADDR` | `none` |
 | `KNOTREL_AUTH_TRUSTED_PEERS` | Experimental (new in 1.3). Comma-separated IP addresses or CIDR ranges (such as `10.0.0.5,10.0.1.0/24,fd00::/8`); accepted only with `KNOTREL_AUTH=gateway-identity`. Requests from a connection whose peer address is not listed answer 401 | unset (no allowlist) |
-| `KNOTREL_RATE_LIMIT` | Experimental (new in 1.4). `off`, `<n>/s` or `<n>/min` with `n` from 1 to 1 000 000: requests per authenticated identity `(tenant, subject)`, refilled continuously ([rate limits](#rate-limits)). Requires `KNOTREL_AUTH=gateway-identity` (startup fails otherwise) | `off` |
+| `KNOTREL_RATE_LIMIT` | Experimental (new in 1.4). `off`, `<n>/s` or `<n>/min` with `n` from 1 to 1 000 000: requests per authenticated identity `(tenant, subject)`, refilled continuously ([rate limits](#rate-limits)). Requires `KNOTREL_AUTH=gateway-identity` or `client-certificate` (startup fails otherwise) | `off` |
 | `KNOTREL_RATE_LIMIT_BURST` | Experimental (new in 1.4). Bucket size from 1 to 1 000 000: requests an idle identity may send at once. Requires `KNOTREL_RATE_LIMIT` | `n` of `KNOTREL_RATE_LIMIT` |
-| `KNOTREL_AUDIT` | Experimental (new in 1.4). `off`, `changes` or `all`: which requests write an [audit event](#audit-output). A level other than `off` requires `KNOTREL_AUTH=gateway-identity` | `off` |
+| `KNOTREL_AUDIT` | Experimental (new in 1.4). `off`, `changes` or `all`: which requests write an [audit event](#audit-output). A level other than `off` requires `KNOTREL_AUTH=gateway-identity` or `client-certificate` | `off` |
 | `KNOTREL_DATA_DIR` | Experimental (new in 1.4, [ADR 0022](architecture/0022-persistent-catalog-and-idempotent-creation.md); [persisted graphs](#persisted-graphs-experimental-new-in-14)). Path of the data directory: the catalog of persisted graphs and one directory per graph, `graphs/<graph_id>/`. Created if missing and locked at startup, after every other setting is validated; startup fails if another process holds the lock, the directory cannot be created, read or locked, it needs a storage format upgrade that `KNOTREL_STORAGE_FORMAT_UPGRADE` does not allow, the catalog is corrupt, of an unknown format version or holds more than `KNOTREL_MAX_GRAPHS` graphs, or a catalogued graph cannot be reopened with the current settings (an engine without topology lifecycle support while `KNOTREL_TOPOLOGY_LIFECYCLE=true`, or more graphs for a tenant than `KNOTREL_TENANT_MAX_GRAPHS`). In source-managed mode the default graph's snapshots are in `graphs/default/snapshots/`, as with `KNOTREL_SNAPSHOT_DIR`. The logs and checkpoints of [durable graphs](#durable-graphs-experimental-new-in-14) are in `graphs/<graph_id>/wal/` and `graphs/<graph_id>/snapshots/`; startup also fails if a durable graph's log is missing, locked or corrupt, has a gap, or replays differently. With `KNOTREL_MODE=durable` the default graph's log is created on first start in `graphs/default/wal/`, or the graph is recovered from it; startup fails if `graphs/default/` holds checkpoints or snapshots but no log. Mutually exclusive with `KNOTREL_SNAPSHOT_DIR` | unset (nothing persisted) |
 | `KNOTREL_WAL_CHECKPOINT_BYTES` | Experimental (new in 1.4, [ADR 0019](architecture/0019-durable-writes.md); [durable graphs](#durable-graphs-experimental-new-in-14)). Log bytes written since the newest checkpoint of a durable graph after which an automatic checkpoint is taken in the background; `0` or 1 048 576 (1 MiB) to 1 099 511 627 776 (1 TiB). `0` takes none: checkpoints are then only taken on demand, and the log grows until one is. It also sets the size of the log's segment files, a quarter of it from 256 KiB to 64 MiB, which bounds how much log is kept ([log space](#durable-graphs-experimental-new-in-14)) | `67108864` (64 MiB) |
 | `KNOTREL_STORAGE_FORMAT_UPGRADE` | Experimental (new in 1.5, [ADR 0021](architecture/0021-backup-restore-and-format-upgrade.md) decision 7). Exactly `true` or `false`; `true` requires `KNOTREL_DATA_DIR`. `true` allows the server to rewrite a data directory whose files hold an older format version, which this release reads but no longer writes, into the newest version, before it opens the directory. With `false`, such a directory fails startup with the format, the version found and the version required, and nothing is written. After an upgrade the previous release can no longer open the directory: take backups first, since restoring one with the previous release is the only way back. An upgrade interrupted by a crash is finished at the next start, with or without the opt-in. Outside cluster mode no format of this release needs an upgrade: a 1.4 data directory opens unchanged either way. Cluster mode upgrades the catalog to version 2 at its first start ([storage format versions](compatibility.md#71-storage-format-versions)) | `false` |
@@ -1025,6 +1026,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_IMPORT_STALL_TIMEOUT_MS` | Experimental (new in 1.8). The longest time a [bulk import](#bulk-import-experimental-new-in-18) waits for the next part of its body. ASCII decimal milliseconds from 1 through 3600000 | `30000` |
 | `KNOTREL_TLS` | Experimental (new in 1.9, [ADR 0036](architecture/0036-client-listener-tls.md)). Exactly `off` or `server`. `server` makes the client listener accept [only TLS](#tls-on-the-client-listener-experimental-new-in-19); startup fails without the two files below, or with `KNOTREL_AUTH=gateway-identity` | `off` |
 | `KNOTREL_TLS_CERT_FILE`, `KNOTREL_TLS_KEY_FILE` | Experimental (new in 1.9). Paths of PEM files: the server's certificate followed by its intermediates, and its private key (ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 bits). Required with `KNOTREL_TLS=server` and refused otherwise. Read again every 30 seconds | unset |
+| `KNOTREL_TLS_CLIENT_CA_FILE` | Experimental (new in 1.9, [ADR 0055](architecture/0055-client-certificate-identity.md)). Path of a PEM file with one or more CA certificates that sign client certificates. Required with `KNOTREL_AUTH=client-certificate` and refused otherwise. Read again every 10 seconds | unset |
+| `KNOTREL_AUTH_CERTIFICATE_MAP_FILE` | Experimental (new in 1.9). Path of the [certificate map](#client-certificates). Required with `KNOTREL_AUTH=client-certificate` and refused otherwise. Read again every 10 seconds | unset |
 
 Unknown variables in the reserved `KNOTREL_` namespace, empty or non-Unicode
 values, unsupported engines and invalid addresses/limits fail startup. Within
@@ -1177,6 +1180,64 @@ router served by an embedder's own listener has no peer address, so every
 request is refused there. The allowlist adds nothing on loopback in a shared
 namespace (every peer is `127.0.0.1`) and does not replace either condition.
 
+### Client certificates
+
+Experimental, new in 1.9 ([ADR 0055](architecture/0055-client-certificate-identity.md),
+[how to set it up](deployment.md#clients-identified-by-certificate)). With
+`KNOTREL_AUTH=client-certificate` and `KNOTREL_TLS=server`, no gateway is
+needed: every client proves who it is with a certificate.
+
+- **Every connection needs one,** on every route, `/health`, `/ready` and
+  `/metrics` included. A client without a certificate, or whose certificate is
+  expired, not for client authentication or not signed by a CA of
+  `KNOTREL_TLS_CLIENT_CA_FILE`, fails the TLS handshake and gets no HTTP
+  answer.
+- **The certificate map says who it is.** A valid certificate that is not in
+  the map, or that matches two entries, answers 401.
+- **Any `X-Knotrel-Auth-*` header answers 401.** Identities are not forwarded
+  over a direct TLS connection.
+- Roles, tenants, rate limits and audit events work as with a gateway.
+
+The map is a JSON file:
+
+```json
+{
+  "version": 1,
+  "identities": [
+    {
+      "uri": "spiffe://example.org/feeder/orders",
+      "subject": "feeder-orders",
+      "roles": ["feeder-control", "feeder-data", "import"]
+    },
+    {
+      "dns": "reports.example.org",
+      "subject": "reports",
+      "tenant": "acme",
+      "roles": ["read"]
+    }
+  ],
+  "revoked_keys": []
+}
+```
+
+| Field | Required | Value |
+| --- | --- | --- |
+| `uri` or `dns` | exactly one | A subject alternative name of the certificate, compared whole. `uri`: at most 2048 bytes; a `spiffe://` one must be a valid SPIFFE ID. `dns`: lowercase, without wildcards |
+| `subject` | yes | As `X-Knotrel-Auth-Subject` above |
+| `tenant` | no | As `X-Knotrel-Auth-Tenant` above; leave it out for no tenant |
+| `roles` | yes | At least one [role](#roles-and-actions) |
+| `revoked_keys` | no | Fingerprints of revoked certificates' keys, each 64 lowercase hexadecimal digits: the SHA-256 of the DER public key |
+
+- The certificate's common name is not used.
+- An unknown field, role or version, a malformed value, and a name or role
+  listed twice make the whole file invalid. So do two entries with the same
+  subject and different tenants or roles.
+- A certificate with a SPIFFE ID must have no other URI.
+- **Changes apply within 30 seconds, on open connections too:** removing or
+  changing an entry, revoking a key, removing a CA. The expiry of a certificate
+  also stops its open connections. A request already running is completed. A file that does
+  not load keeps its previous content, so check that a revocation was applied.
+
 ### Roles and actions
 
 Each role grants exactly the action of the same name; no role implies another.
@@ -1221,9 +1282,11 @@ Probes and metrics need an identity too. A mutation needs both `read` and
   ever contains a header value, subject, tenant, role or peer address**; the log
   line of a refusal records only a reason category (such as `missing_subject`,
   `duplicate_identity_header`, `unknown_role`, `peer_not_trusted`,
-  `missing_role`). Successful requests do not log the subject; only
+  `missing_role`, `revoked_client_certificate`). The message and the challenge
+  are the same with client certificates. Successful requests do not log the subject; only
   [audit events](#audit-output), when enabled, record the verified subject and tenant.
-- `GET /v1/info` adds `"authentication": "gateway-identity"` (or `"custom"`
+- `GET /v1/info` adds `"authentication": "gateway-identity"` (or
+  `"client-certificate"`, or `"custom"`
   for an embedder's own authenticator) when the extension is enabled.
 - The operational console works with `gateway-identity`: its container
   forwards exactly the three identity headers set by the authenticating
@@ -1280,7 +1343,7 @@ Experimental, new in 1.4 (issue [#185](https://github.com/knotrel/knotrel/issues
 log event per selected request on the **`knotrel::audit`** target at level
 INFO, when the response is produced (or when the request is dropped, then
 without `status`). It needs a verified identity, so a level other than `off`
-requires `KNOTREL_AUTH=gateway-identity`.
+requires `KNOTREL_AUTH=gateway-identity` or `client-certificate`.
 
 | Level | Recorded |
 | --- | --- |

@@ -19,7 +19,9 @@ credential of its own. Native TLS/mTLS stays in #223. The M8 acceptance is recor
 [threat model](../threat-model.md), section 1.
 
 Decision 4 is amended by [ADR 0036](0036-client-listener-tls.md)
-([amendment](#amendment-from-adr-0036)).
+([amendment](#amendment-from-adr-0036)), decisions 2 and 4 by
+[ADR 0055](0055-client-certificate-identity.md)
+([amendment](#amendment-from-adr-0055)).
 
 Related: [threat model](../threat-model.md), [ADR 0015](0015-graph-runtime-and-registry.md)
 (runtime and registry).
@@ -77,6 +79,17 @@ implemented for 1.9.0, adds to decision 4:
 - The gateway-identity authenticator of decision 2 is refused at startup on
   such a listener. A client certificate that authorizes a gateway to forward
   identities is [#410](https://github.com/knotrel/knotrel/issues/410).
+
+## Amendment from ADR 0055
+
+[ADR 0055](0055-client-certificate-identity.md), accepted on 2026-12-29 for
+1.9.0, adds a second authenticator to decision 2 and to decision 4:
+
+- With `KNOTREL_AUTH=client-certificate` and `KNOTREL_TLS=server`, the server
+  itself verifies each client's certificate, and a file maps it to a
+  principal. No gateway is involved.
+- Identity headers are refused there. Forwarding identities over a direct TLS
+  connection stays unsupported.
 
 ## Alternatives considered
 

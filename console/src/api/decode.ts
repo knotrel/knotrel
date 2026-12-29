@@ -161,7 +161,7 @@ export interface ServerInfo {
    * Authentication extension reported by the server (new in 1.3); `undefined`
    * when none is enabled.
    */
-  authentication: 'gateway-identity' | 'custom' | undefined;
+  authentication: 'gateway-identity' | 'client-certificate' | 'custom' | undefined;
   /**
    * Rate limit per authenticated identity (new in 1.4); `undefined` when none
    * is configured.
@@ -284,7 +284,7 @@ export function decodeInfo(value: JsonValue): ServerInfo {
     topologyLifecycle: lifecycle === true,
     inspection: inspection === true,
     authentication: optional(body, 'authentication', 'info', (v, p) =>
-      oneOf(['gateway-identity', 'custom'] as const, v, p),
+      oneOf(['gateway-identity', 'client-certificate', 'custom'] as const, v, p),
     ),
     rateLimit: optional(body, 'rate_limit', 'info', decodeRateLimit),
     cluster: optional(body, 'cluster', 'info', decodeCluster),

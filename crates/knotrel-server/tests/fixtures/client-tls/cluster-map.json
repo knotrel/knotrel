@@ -1,0 +1,6 @@
+{
+  "version": 1,
+  "identities": [
+    { "dns": "admin.example.org", "subject": "admin", "roles": ["cluster-admin"] }
+  ]
+}

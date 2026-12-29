@@ -51,6 +51,15 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
+//! # Client certificates
+//!
+//! [`ClientCertificates`] (`KNOTREL_AUTH=client-certificate`, experimental,
+//! new in 1.9) needs no gateway: the client proves who it is in the TLS
+//! handshake of [`crate::ServerConfig::with_tls`], and a file maps its
+//! certificate to a subject, a tenant and roles
+//! ([ADR 0055](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0055-client-certificate-identity.md)).
+//! A request with an identity header is refused there.
+//!
 //! See the [HTTP API documentation](https://github.com/knotrel/knotrel/blob/main/docs/http-api.md#authentication-opt-in)
 //! for the wire contract and the
 //! [deployment guide](https://github.com/knotrel/knotrel/blob/main/docs/deployment.md#gateway-verified-identity)
@@ -58,6 +67,8 @@
 
 use crate::abuse::AuditSlot;
 use crate::api::{ErrorCode, Route, error_response};
+pub use crate::client_certificates::ClientCertificates;
+use crate::client_certificates::PeerCertificate;
 use axum::{
     extract::{MatchedPath, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, header::WWW_AUTHENTICATE},
@@ -414,6 +425,7 @@ pub struct RequestHead<'a> {
     path: &'a str,
     headers: &'a HeaderMap,
     peer: Option<SocketAddr>,
+    certificate: Option<&'a PeerCertificate>,
 }
 
 impl RequestHead<'_> {
@@ -782,6 +794,27 @@ impl GatewayIdentity {
     }
 }
 
+/// The identity of [`Authentication::client_certificate`]. Identity headers
+/// are refused rather than ignored: a gateway that still sends them would
+/// otherwise act with its own rights for every one of its users.
+struct CertificateIdentity(ClientCertificates);
+
+impl Authenticator for CertificateIdentity {
+    fn authenticate(&self, request: &RequestHead<'_>) -> Result<Principal, Unauthenticated> {
+        let certificate = request
+            .certificate
+            .ok_or(Unauthenticated::new("no_client_certificate"))?;
+        if request
+            .header_names()
+            .any(|name| name.starts_with(IDENTITY_HEADER_PREFIX))
+        {
+            return Err(Unauthenticated::new("identity_header_refused"));
+        }
+        self.0
+            .identify(certificate, rustls::pki_types::UnixTime::now())
+    }
+}
+
 /// The value of a header that must appear at most once.
 fn single_value<'a>(
     request: &'a RequestHead<'_>,
@@ -1031,6 +1064,7 @@ impl Error for ControlError {}
 enum Kind {
     None,
     Gateway(GatewayIdentity),
+    Certificate(ClientCertificates),
     Custom {
         authenticator: Arc<dyn Authenticator>,
         authorizer: Arc<dyn Authorizer>,
@@ -1058,6 +1092,17 @@ impl Authentication {
     /// (`KNOTREL_AUTH=gateway-identity`).
     pub fn gateway_identity(gateway: GatewayIdentity) -> Self {
         Self::of(Kind::Gateway(gateway))
+    }
+
+    /// Identity from client certificates with [`RoleAuthorizer`]
+    /// (`KNOTREL_AUTH=client-certificate`, experimental, new in 1.9).
+    ///
+    /// It needs [`crate::ServerConfig::with_tls`] and [`crate::serve()`],
+    /// which reads the certificate of each connection. The routers panic
+    /// without the first, and a router served by another listener refuses
+    /// every request.
+    pub fn client_certificate(certificates: ClientCertificates) -> Self {
+        Self::of(Kind::Certificate(certificates))
     }
 
     /// A caller-supplied authenticator and authorizer.
@@ -1126,11 +1171,13 @@ impl Authentication {
     }
 
     /// The mode reported by `GET /v1/info` as `authentication`:
-    /// `gateway-identity`, `custom`, or `None` when disabled.
+    /// `gateway-identity`, `client-certificate`, `custom`, or `None` when
+    /// disabled.
     pub fn mode(&self) -> Option<&'static str> {
         match self.kind {
             Kind::None => None,
             Kind::Gateway(_) => Some("gateway-identity"),
+            Kind::Certificate(_) => Some("client-certificate"),
             Kind::Custom { .. } => Some("custom"),
         }
     }
@@ -1141,6 +1188,19 @@ impl Authentication {
             Kind::Gateway(gateway) => Some(gateway),
             _ => None,
         }
+    }
+
+    /// The client certificate settings, when that mode is selected.
+    pub(crate) fn client_certificates(&self) -> Option<&ClientCertificates> {
+        match &self.kind {
+            Kind::Certificate(certificates) => Some(certificates),
+            _ => None,
+        }
+    }
+
+    /// The verifier of client certificates, when that mode is selected.
+    pub(crate) fn verifier(&self) -> Option<Arc<dyn rustls::server::danger::ClientCertVerifier>> {
+        self.client_certificates().map(ClientCertificates::verifier)
     }
 
     /// The installed checks, or `None` when disabled. `cluster` says whether
@@ -1155,6 +1215,10 @@ impl Authentication {
                     Arc::new(RoleAuthorizer),
                 ),
                 Kind::Gateway(gateway) => (Arc::new(gateway.clone()), Arc::new(RoleAuthorizer)),
+                Kind::Certificate(certificates) => (
+                    Arc::new(CertificateIdentity(certificates.clone())),
+                    Arc::new(RoleAuthorizer),
+                ),
                 Kind::Custom {
                     authenticator,
                     authorizer,
@@ -1188,6 +1252,10 @@ impl fmt::Debug for Authentication {
             Kind::Gateway(gateway) => formatter
                 .debug_tuple("Authentication::GatewayIdentity")
                 .field(gateway)
+                .finish(),
+            Kind::Certificate(certificates) => formatter
+                .debug_tuple("Authentication::ClientCertificate")
+                .field(certificates)
                 .finish(),
             Kind::Custom { .. } => formatter.write_str("Authentication::Custom"),
         }?;
@@ -1416,6 +1484,10 @@ pub(crate) async fn middleware(
         path: request.uri().path(),
         headers: request.headers(),
         peer,
+        certificate: request
+            .extensions()
+            .get::<Arc<PeerCertificate>>()
+            .map(|certificate| &**certificate),
     };
     let audit = request.extensions().get::<AuditSlot>().cloned();
     let principal = match checks.authenticator.authenticate(&head) {
@@ -1517,6 +1589,7 @@ mod tests {
             path: "/v1/info",
             headers,
             peer,
+            certificate: None,
         }
     }
 
