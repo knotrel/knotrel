@@ -20,6 +20,12 @@ use crate::migration::test_support::{
 /// Short, but longer than any operation of these tests on a busy machine.
 const STALL: Duration = Duration::from_millis(700);
 
+/// The backup directory `dir`, which `outage` can silence.
+fn storage_in(dir: &TempDir, outage: &HangingFs, stall: Duration) -> BackupStorage {
+    std::fs::create_dir_all(&dir.0).unwrap();
+    BackupStorage::hanging(dir.0.clone(), stall, outage)
+}
+
 /// Node `name` on the shared directory `dir`, which `outage` can silence for
 /// this node.
 async fn sharing(
@@ -29,8 +35,7 @@ async fn sharing(
     outage: &HangingFs,
     stall: Duration,
 ) -> Node {
-    std::fs::create_dir_all(&dir.0).unwrap();
-    let storage = BackupStorage::hanging(dir.0.clone(), stall, outage);
+    let storage = storage_in(dir, outage, stall);
     let build = Build {
         listening: true,
         keep_lease: true,
@@ -230,9 +235,8 @@ async fn a_replace_does_not_read_the_directory_under_the_graphs_lock() {
 async fn a_backup_whose_request_timed_out_still_holds_its_graph() {
     let plane = MemoryControlPlane::new();
     let shared = TempDir::new("outage-timeout");
-    std::fs::create_dir_all(&shared.0).unwrap();
     let outage = HangingFs::after(usize::MAX);
-    let storage = BackupStorage::hanging(shared.0.clone(), Duration::from_secs(60), &outage);
+    let storage = storage_in(&shared, &outage, Duration::from_secs(60));
     let build = Build {
         server: Some(Box::new(move |config: crate::ServerConfig| {
             config

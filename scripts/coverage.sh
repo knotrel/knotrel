@@ -35,6 +35,12 @@ if [[ -n "${KNOTREL_TEST_L2_ENDPOINTS:-}" ]]; then
     cargo llvm-cov --locked --all-features --no-report ${remap[@]+"${remap[@]}"} -p knotrel-server --lib -- \
         --ignored --test-threads=1 cluster::layout2_etcd_tests::
 fi
+# Two nodes on one NFS export (ADR 0054): needs an NFS server, sudo and a
+# disposable Linux machine, so only where KNOTREL_TEST_NFS=1 says so.
+if [[ "${KNOTREL_TEST_NFS:-}" == 1 ]]; then
+    scripts/nfs-backup-check.sh cargo llvm-cov --locked --all-features --no-report \
+        ${remap[@]+"${remap[@]}"} -p knotrel-server --lib --
+fi
 
 if [[ "${1:-}" == "--html" ]]; then
     cargo llvm-cov report --html

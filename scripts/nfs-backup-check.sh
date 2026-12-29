@@ -5,7 +5,10 @@
 # restores and replaces run.
 #
 #   sudo apt-get install nfs-kernel-server
-#   scripts/nfs-backup-check.sh
+#   scripts/nfs-backup-check.sh [command ...]
+#
+# The command runs knotrel-server's unit tests, up to and without the test
+# filter; scripts/coverage.sh passes its own.
 #
 # Linux only, for a disposable machine: it needs sudo, exports a new
 # directory to 127.0.0.1, mounts it twice over NFS 4.2 with separate caches
@@ -57,7 +60,7 @@ chmod +x "$control"
 export KNOTREL_TEST_NFS_MOUNTS="$work/n0:$work/n1"
 export KNOTREL_TEST_NFS_CONTROL="$control"
 log="$work/test.log"
-cargo test -p knotrel-server --locked --features test-support --lib backup::nfs_tests \
-  -- --ignored --test-threads=1 --nocapture | tee "$log"
+[ $# -gt 0 ] || set -- cargo test -p knotrel-server --locked --features test-support --lib --
+"$@" backup::nfs_tests:: --ignored --test-threads=1 --nocapture | tee "$log"
 # A renamed test must not turn this check into one of nothing.
 grep -q "test result: ok. 3 passed" "$log"
