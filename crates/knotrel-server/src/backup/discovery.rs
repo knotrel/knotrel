@@ -1,9 +1,10 @@
 //! Discovering a tenant's backups on every node of a cluster (experimental,
 //! new in 1.8, #406).
 //!
-//! Backup directories are per node, and a move does not take a graph's
-//! backups along. `GET /v1/backups?scope=cluster` on any node lists the
-//! tenant's backups wherever they are, each with the node that holds it:
+//! A backup directory is a node's own, unless the operator shares one
+//! between nodes (ADR 0054), and a move does not take a graph's backups
+//! along. `GET /v1/backups?scope=cluster` on any node lists the
+//! tenant's backups wherever they are, each with the nodes that hold it:
 //!
 //! 1. The client route authorizes first, as in node scope: `graph-admin` on
 //!    the tenant (the principal's, or `?tenant=` with `tenant-admin`). A
@@ -14,7 +15,7 @@
 //!    request bounded by [`PEER_TIMEOUT`].
 //! 3. Each answer is checked again: an entry of another tenant or another
 //!    graph is dropped and the node marked `failed`. The entries are merged
-//!    newest first and cut at `limit`.
+//!    newest first, the same set on several nodes once, and cut at `limit`.
 //!
 //! The answer names every node asked and its status. A node that did not
 //! answer, or answered something unusable, makes the listing `partial`: its
@@ -53,8 +54,7 @@
 //!
 //! [ADR 0046]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0046-backup-discovery-over-the-internal-listener.md
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,14 +67,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use knotrel_cluster::ClusterNodeId;
 use knotrel_runtime::TenantId;
-use knotrel_storage::backup::BackupManifest;
+use knotrel_storage::backup::FoundBackup;
 use serde::{Deserialize, Serialize};
 
-use super::{BackupResource, Backups, list_manifests, no_store};
+use super::{BackupResource, Backups, Share, newest, no_store};
 use crate::api::{ErrorCode, error_response};
 use crate::cluster::ClusterNode;
 use crate::cluster::telemetry::TlsSide;
-use crate::graphs::{invalid, joined};
+use crate::graphs::invalid;
 use crate::internal::identity;
 use crate::internal::{InternalClient, InternalTls, PeerChain, Refusal};
 use crate::service::Service;
@@ -104,13 +104,17 @@ pub(crate) struct InternalQuery {
     limit: Option<String>,
 }
 
-/// One backup in a node's answer: the client resource and the completion
-/// time in milliseconds (a decimal string), the merge's sort key.
+/// One backup in a node's answer: the client resource, the completion time
+/// in milliseconds (a decimal string), the merge's sort key, and the SHA-256
+/// digest of the manifest in hexadecimal, which tells the same set on two
+/// nodes from two sets with one name. A 1.8 node sends no digest.
 #[derive(Serialize, Deserialize)]
 struct PeerBackup {
     #[serde(flatten)]
     backup: BackupResource,
     completed_at_ms: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest_sha256: Option<String>,
 }
 
 /// A node's answer on [`INTERNAL_ROUTE`]: its newest backups that match,
@@ -125,7 +129,7 @@ struct PeerListing {
 #[derive(Clone)]
 struct Listing {
     /// The backup directory.
-    dir: Option<Arc<Path>>,
+    share: Option<Share>,
     /// Internal mutual TLS and this node, which reads the registrations:
     /// every request's client certificate must identify the node named in
     /// [`NODE_HEADER`]. `None` with `off` (tests only).
@@ -133,12 +137,12 @@ struct Listing {
 }
 
 /// The routes this module adds to the internal listener, for a node whose
-/// backup directory is `dir` and whose internal mutual TLS, if any, is
+/// backup directory is `share` and whose internal mutual TLS, if any, is
 /// `tls`. Unless `enabled` (ADR 0046: internal mutual TLS is active),
 /// [`INTERNAL_ROUTE`] refuses every request before reading its query or the
 /// directory.
 pub(crate) fn internal_routes(
-    dir: Option<PathBuf>,
+    share: Option<Share>,
     enabled: bool,
     tls: Option<Arc<InternalTls>>,
     cluster: Option<ClusterNode>,
@@ -149,7 +153,7 @@ pub(crate) fn internal_routes(
     Router::new()
         .route(INTERNAL_ROUTE, get(internal_list))
         .with_state(Listing {
-            dir: dir.map(Arc::<Path>::from),
+            share,
             identity: tls.zip(cluster),
         })
 }
@@ -246,7 +250,6 @@ async fn internal_list(
     if let Err(refused) = identified(&listing, &headers, peer.as_deref()).await {
         return refused;
     }
-    let dir = listing.dir;
     let bad = |message: &str| {
         internal_refusal(StatusCode::BAD_REQUEST, "invalid_backup_listing", message)
     };
@@ -263,7 +266,7 @@ async fn internal_list(
     let Some(limit) = super::parse_limit(query.limit.as_deref()) else {
         return bad("invalid limit");
     };
-    let Some(root) = dir else {
+    let Some(share) = listing.share else {
         return internal_refusal(
             StatusCode::CONFLICT,
             "backups_disabled",
@@ -271,16 +274,17 @@ async fn internal_list(
         );
     };
     let graph = query.graph_id;
-    let listed = joined(
-        tokio::task::spawn_blocking(move || newest(&root, &tenant, graph.as_deref(), limit)).await,
-    );
+    let listed = share
+        .read(move |storage| newest(storage, &tenant, graph.as_deref(), limit))
+        .await;
     match listed {
-        Ok((manifests, truncated)) => axum::Json(PeerListing {
-            backups: manifests
+        Ok((found, truncated)) => axum::Json(PeerListing {
+            backups: found
                 .iter()
-                .map(|manifest| PeerBackup {
-                    backup: BackupResource::new(manifest),
-                    completed_at_ms: manifest.completed_at_ms.to_string(),
+                .map(|found| PeerBackup {
+                    backup: BackupResource::new(&found.manifest),
+                    completed_at_ms: found.manifest.completed_at_ms.to_string(),
+                    manifest_sha256: Some(digest(found)),
                 })
                 .collect(),
             truncated,
@@ -297,19 +301,13 @@ async fn internal_list(
     }
 }
 
-/// The newest `limit` manifests of `tenant` in `root` (optionally of one
-/// graph), newest first, and whether more matched. Blocking.
-fn newest(
-    root: &Path,
-    tenant: &TenantId,
-    graph: Option<&str>,
-    limit: usize,
-) -> std::io::Result<(Vec<BackupManifest>, bool)> {
-    let mut manifests = list_manifests(root, tenant, graph)?;
-    super::sort_newest_first(&mut manifests);
-    let truncated = manifests.len() > limit;
-    manifests.truncate(limit);
-    Ok((manifests, truncated))
+/// The digest of a found set's manifest, in hexadecimal.
+fn digest(found: &FoundBackup) -> String {
+    found
+        .digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// What a node's part of a cluster listing came to.
@@ -359,11 +357,19 @@ struct ClusterBackupList {
     nodes: Vec<NodeAnswer>,
 }
 
-/// One node's part: its status, its entries (each with its sort key) and
-/// whether it had more.
+/// One backup of a node's part.
+struct Entry {
+    /// The sort key.
+    completed_at_ms: u64,
+    /// The digest of the manifest, unless the node is of 1.8.
+    digest: Option<String>,
+    backup: BackupResource,
+}
+
+/// One node's part: its status, its entries and whether it had more.
 struct Part {
     status: NodeStatus,
-    entries: Vec<(u64, BackupResource)>,
+    entries: Vec<Entry>,
     truncated: bool,
 }
 
@@ -427,7 +433,7 @@ pub(crate) async fn cluster_list(
     let mut parts = BTreeMap::new();
     parts.insert(
         me.clone(),
-        local_part(backups, &tenant, graph.clone(), limit).await,
+        local_part(backups, &tenant, graph.clone(), limit, PEER_TIMEOUT).await,
     );
     while let Some(joined) = asks.join_next().await {
         let (node, part) =
@@ -435,6 +441,7 @@ pub(crate) async fn cluster_list(
         parts.insert(node, part);
     }
     Ok(no_store(axum::Json(merge(
+        &me,
         parts,
         &tenant,
         graph.as_deref(),
@@ -443,32 +450,40 @@ pub(crate) async fn cluster_list(
 }
 
 /// This node's part, from its own backup directory. A directory that
-/// cannot be listed is logged and marks this node `failed`, like another.
+/// cannot be listed is logged and marks this node `failed`, and one that
+/// does not answer within `wait` `unreachable`, like another node.
 async fn local_part(
     backups: &Backups,
     tenant: &TenantId,
     graph: Option<String>,
     limit: usize,
+    wait: Duration,
 ) -> Part {
-    let Ok(root) = backups.dir().map(Path::to_path_buf) else {
+    let Ok(share) = backups.share() else {
         return Part::without(NodeStatus::BackupsDisabled);
     };
     let tenant = tenant.clone();
-    let listed = joined(
-        tokio::task::spawn_blocking(move || newest(&root, &tenant, graph.as_deref(), limit)).await,
-    );
-    let (manifests, truncated) = match listed {
-        Ok(listed) => listed,
-        Err(error) => {
+    let listing = share.read(move |storage| newest(storage, &tenant, graph.as_deref(), limit));
+    let (found, truncated) = match tokio::time::timeout(wait, listing).await {
+        Ok(Ok(listed)) => listed,
+        Ok(Err(error)) => {
             tracing::error!(%error, "cannot list the backup directory");
             return Part::without(NodeStatus::Failed);
+        }
+        Err(_) => {
+            tracing::error!("the backup directory was not listed in time");
+            return Part::without(NodeStatus::Unreachable);
         }
     };
     Part {
         status: NodeStatus::Listed,
-        entries: manifests
+        entries: found
             .iter()
-            .map(|manifest| (manifest.completed_at_ms, BackupResource::new(manifest)))
+            .map(|found| Entry {
+                completed_at_ms: found.manifest.completed_at_ms,
+                digest: Some(digest(found)),
+                backup: BackupResource::new(&found.manifest),
+            })
             .collect(),
         truncated,
     }
@@ -553,7 +568,11 @@ async fn remote_part(
             tracing::warn!(node, "the node's backup listing is invalid");
             return Part::without(NodeStatus::Failed);
         };
-        entries.push((completed, entry.backup));
+        entries.push(Entry {
+            completed_at_ms: completed,
+            digest: entry.manifest_sha256,
+            backup: entry.backup,
+        });
     }
     Part {
         status: NodeStatus::Listed,
@@ -570,27 +589,35 @@ fn error_code(body: &[u8]) -> String {
         .unwrap_or_default()
 }
 
-/// Merges the nodes' parts: every entry of `tenant` (and `graph`) with its
-/// node, newest first, cut at `limit`.
+/// Merges the nodes' parts for node `me`: every backup of `tenant` (and
+/// `graph`) once, newest first, cut at `limit`.
+///
+/// Sets with the same manifest digest are one backup, held by several nodes:
+/// they share a backup directory, or the set was copied. `nodes` names them
+/// all and `node` one, `me` if it is among them. Two different sets with one
+/// name on two nodes stay two entries.
 ///
 /// An entry outside the request (a node that answered for another tenant
 /// or graph) is dropped and its node marked [`NodeStatus::Failed`], so a
 /// faulty node can neither leak another tenant's backups nor pass
 /// unnoticed. `O(n log n)` for `n` entries, at most `limit` per node.
 fn merge(
+    me: &str,
     parts: BTreeMap<String, Part>,
     tenant: &TenantId,
     graph: Option<&str>,
     limit: usize,
 ) -> ClusterBackupList {
-    let mut entries = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut seen: HashMap<String, usize> = HashMap::new();
     let mut nodes = Vec::with_capacity(parts.len());
     let mut truncated = false;
     let mut partial = false;
     for (node, part) in parts {
         let mut status = part.status;
         let mut kept = Vec::with_capacity(part.entries.len());
-        for (completed, mut backup) in part.entries {
+        for mut entry in part.entries {
+            let backup = &mut entry.backup;
             let theirs = backup.tenant.as_deref() != tenant.name();
             let other_graph = graph.is_some_and(|graph| backup.graph_id != graph);
             if theirs || other_graph {
@@ -599,11 +626,25 @@ fn merge(
                 break;
             }
             backup.node = Some(node.clone());
-            kept.push((completed, backup));
+            backup.nodes = Some(vec![node.clone()]);
+            kept.push(entry);
         }
         // Nothing is kept of a node whose answer was partly wrong.
         if status == NodeStatus::Listed {
-            entries.append(&mut kept);
+            for entry in kept {
+                let known = entry.digest.as_ref().and_then(|digest| seen.get(digest));
+                if let Some(first) = known.map(|&index| &mut entries[index].backup) {
+                    if node == me {
+                        first.node = Some(node.clone());
+                    }
+                    first.nodes.get_or_insert_default().push(node.clone());
+                    continue;
+                }
+                if let Some(digest) = &entry.digest {
+                    seen.insert(digest.clone(), entries.len());
+                }
+                entries.push(entry);
+            }
             truncated |= part.truncated;
         }
         partial |= status.incomplete();
@@ -612,13 +653,18 @@ fn merge(
             status: status.label(),
         });
     }
-    entries.sort_by(|(a_time, a), (b_time, b)| {
-        (b_time, &b.backup_id, &b.node).cmp(&(a_time, &a.backup_id, &a.node))
+    entries.sort_by(|a, b| {
+        let key = |entry: &Entry| entry.completed_at_ms;
+        (key(b), &b.backup.backup_id, &b.backup.node).cmp(&(
+            key(a),
+            &a.backup.backup_id,
+            &a.backup.node,
+        ))
     });
     truncated |= entries.len() > limit;
     entries.truncate(limit);
     ClusterBackupList {
-        backups: entries.into_iter().map(|(_, backup)| backup).collect(),
+        backups: entries.into_iter().map(|entry| entry.backup).collect(),
         truncated,
         partial,
         nodes,

@@ -68,7 +68,7 @@ CRATES = [
     ("knotrel-core", "knotrel_core", []),
     ("knotrel-runtime", "knotrel_runtime", ["test-support"]),
     ("knotrel-server", "knotrel_server", ["test-support"]),
-    ("knotrel-storage", "knotrel_storage", []),
+    ("knotrel-storage", "knotrel_storage", ["test-support"]),
 ]
 
 CLASSES = ("stable", "experimental", "internal")

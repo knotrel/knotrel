@@ -86,6 +86,15 @@ pub fn read_backup(
     read_backup_with(&RealFs, dir, limits, sink, visit)
 }
 
+/// [`verify_backup`] over an injectable file system.
+pub(crate) fn verify_backup_with(
+    fs: &dyn Fs,
+    dir: &Path,
+    limits: &ImageLimits,
+) -> Result<RestoredBackup, BackupError> {
+    read_backup_with(fs, dir, limits, &mut VerifySink, &mut |_| Ok(()))
+}
+
 /// [`read_backup`] over an injectable file system.
 pub(crate) fn read_backup_with(
     fs: &dyn Fs,

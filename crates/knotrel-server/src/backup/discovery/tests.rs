@@ -659,3 +659,95 @@ async fn an_unreadable_cluster_catalog_answers_503() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["code"], "cluster_unavailable", "{body}");
 }
+
+/// The `nodes` of each listed backup, in order.
+fn holders(body: &Value) -> Vec<Value> {
+    let backups = body["backups"].as_array().unwrap();
+    backups
+        .iter()
+        .map(|backup| backup["nodes"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_backup_on_several_nodes_is_listed_once() {
+    let plane = MemoryControlPlane::new();
+    let (shared, own) = (TempDir::new("once-shared"), TempDir::new("once-own"));
+    let n0 = backup_node(&plane, "n0", Some(&shared), false).await;
+    let n1 = backup_node(&plane, "n1", Some(&shared), false).await;
+    let n2 = backup_node(&plane, "n2", Some(&own), false).await;
+    let id = create(&n0, json!({"mode": "durable"})).await;
+    let backup = back_up(&n0, &id).await;
+    let path = format!("/v1/backups?scope=cluster&graph_id={id}");
+
+    // Two nodes share it: the one that answers names itself if it has it.
+    for (node, named) in [(&n0, "n0"), (&n1, "n1"), (&n2, "n0")] {
+        let (_, body) = get(node, &path).await;
+        assert_eq!(listed(&body), vec![pair(&backup, named)], "{body}");
+        assert_eq!(holders(&body), vec![json!(["n0", "n1"])], "{body}");
+        assert_eq!(body["truncated"], false, "{body}");
+    }
+
+    // Copied to the third node by hand, under a temporary name first.
+    let partial = own.0.join("copy.partial");
+    std::fs::create_dir_all(partial.join("segments")).unwrap();
+    for entry in std::fs::read_dir(shared.0.join(&backup)).unwrap() {
+        let entry = entry.unwrap();
+        if entry.path().is_file() {
+            std::fs::copy(entry.path(), partial.join(entry.file_name())).unwrap();
+        }
+    }
+    for entry in std::fs::read_dir(shared.0.join(&backup).join("segments")).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(
+            entry.path(),
+            partial.join("segments").join(entry.file_name()),
+        )
+        .unwrap();
+    }
+    let (_, body) = get(&n2, &path).await;
+    assert_eq!(holders(&body), vec![json!(["n0", "n1"])], "{body}");
+    std::fs::rename(&partial, own.0.join(&backup)).unwrap();
+    let (_, body) = get(&n2, &path).await;
+    assert_eq!(listed(&body), vec![pair(&backup, "n2")], "{body}");
+    assert_eq!(holders(&body), vec![json!(["n0", "n1", "n2"])], "{body}");
+    let restore = format!("/v1/backups/{backup}/restore");
+    let (status, body) = post_json(&n2.app, &restore, json!({})).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
+/// One name, two backups: both stay. A 1.8 node sends no digest, so its
+/// entry stays apart too.
+#[test]
+fn different_sets_with_one_name_stay_apart() {
+    let entry = |digest: Option<&str>, completed_at_ms| Entry {
+        completed_at_ms,
+        digest: digest.map(str::to_owned),
+        backup: serde_json::from_value(json!({
+            "object": "backup", "backup_id": "nightly", "graph_id": "g", "tenant": null,
+            "kind": "durable", "engine": "e", "checkpoint_position": "0", "end_position": "0",
+            "completed_at": "2026-01-01T00:00:00Z", "writer_version": "1.9.0", "files": 1,
+            "size_bytes": 1
+        }))
+        .unwrap(),
+    };
+    let part = |entries| Part {
+        status: NodeStatus::Listed,
+        entries,
+        truncated: false,
+    };
+    let parts = BTreeMap::from([
+        ("n0".to_owned(), part(vec![entry(Some("a"), 2)])),
+        ("n1".to_owned(), part(vec![entry(Some("b"), 2)])),
+        ("n2".to_owned(), part(vec![entry(None, 2)])),
+        ("n3".to_owned(), part(vec![entry(Some("a"), 2)])),
+    ]);
+    let merged = merge("n9", parts, &TenantId::local_default(), None, 3);
+    let merged = serde_json::to_value(merged).unwrap();
+    assert_eq!(
+        holders(&merged),
+        vec![json!(["n2"]), json!(["n1"]), json!(["n0", "n3"])],
+        "{merged}"
+    );
+    assert_eq!(merged["truncated"], false, "{merged}");
+}

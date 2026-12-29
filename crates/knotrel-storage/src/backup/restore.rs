@@ -11,9 +11,10 @@ use std::path::Path;
 
 use crate::backup::error::BackupError;
 use crate::backup::manifest::{BackupKind, BackupManifest};
-use crate::backup::read::{read_backup, verify_backup};
+use crate::backup::read::{read_backup_with, verify_backup_with};
 use crate::checkpoint::{CheckpointState, CheckpointStore};
 use crate::format::ImageLimits;
+use crate::fsio::{Fs, RealFs};
 use crate::image::{GraphIdentity, ImageCollector, LogicalImage};
 use crate::store::SnapshotStore;
 use crate::wal::{CommitPosition, IdempotencyWindow, LogRecord, LogStore, WindowEntry};
@@ -82,7 +83,7 @@ pub struct RestoreReport {
 ///
 /// # Errors
 ///
-/// - every error of [`verify_backup`]: nothing is written then;
+/// - every error of [`verify_backup`](super::verify_backup): nothing is written then;
 /// - [`BackupError::InvalidManifest`] if the set is not a durable backup, or
 ///   a shifted position overflows; nothing is written;
 /// - [`BackupError::Store`] if the checkpoint cannot be relabeled or
@@ -98,7 +99,19 @@ pub fn materialize_durable_backup(
     checkpoints: &dyn CheckpointStore,
     log: &dyn LogStore,
 ) -> Result<RestoreReport, BackupError> {
-    let verified = verify_backup(dir, limits)?;
+    materialize_durable_with(&RealFs, dir, limits, target, checkpoints, log)
+}
+
+/// [`materialize_durable_backup`] over an injectable file system.
+pub(crate) fn materialize_durable_with(
+    fs: &dyn Fs,
+    dir: &Path,
+    limits: &ImageLimits,
+    target: &RestoreTarget<'_>,
+    checkpoints: &dyn CheckpointStore,
+    log: &dyn LogStore,
+) -> Result<RestoreReport, BackupError> {
+    let verified = verify_backup_with(fs, dir, limits)?;
     let manifest = &verified.manifest;
     if manifest.kind != BackupKind::Durable {
         return Err(BackupError::InvalidManifest(
@@ -121,7 +134,7 @@ pub fn materialize_durable_backup(
     let window = shift_window(window, shift)?;
 
     let mut collector = ImageCollector::new();
-    let read = read_backup(dir, limits, &mut collector, &mut |record: LogRecord| {
+    let read = read_backup_with(fs, dir, limits, &mut collector, &mut |record: LogRecord| {
         let record = LogRecord {
             before: CommitPosition::new(shifted(record.before.get())?),
             after: CommitPosition::new(shifted(record.after.get())?),
@@ -159,7 +172,7 @@ pub fn materialize_durable_backup(
 ///
 /// # Errors
 ///
-/// - every error of [`verify_backup`]: nothing is written then;
+/// - every error of [`verify_backup`](super::verify_backup): nothing is written then;
 /// - [`BackupError::InvalidManifest`] if the set is not an
 ///   `external/snapshot` backup;
 /// - [`BackupError::Store`] if the snapshot cannot be relabeled or
@@ -170,14 +183,25 @@ pub fn materialize_snapshot_backup(
     target: &RestoreTarget<'_>,
     snapshots: &dyn SnapshotStore,
 ) -> Result<RestoreReport, BackupError> {
-    let verified = verify_backup(dir, limits)?;
+    materialize_snapshot_with(&RealFs, dir, limits, target, snapshots)
+}
+
+/// [`materialize_snapshot_backup`] over an injectable file system.
+pub(crate) fn materialize_snapshot_with(
+    fs: &dyn Fs,
+    dir: &Path,
+    limits: &ImageLimits,
+    target: &RestoreTarget<'_>,
+    snapshots: &dyn SnapshotStore,
+) -> Result<RestoreReport, BackupError> {
+    let verified = verify_backup_with(fs, dir, limits)?;
     if verified.manifest.kind != BackupKind::ExternalSnapshot {
         return Err(BackupError::InvalidManifest(
             "not the backup of an external/snapshot graph".into(),
         ));
     }
     let mut collector = ImageCollector::new();
-    let read = read_backup(dir, limits, &mut collector, &mut |_| Ok(()))?;
+    let read = read_backup_with(fs, dir, limits, &mut collector, &mut |_| Ok(()))?;
     let image = collector.into_image().map_err(BackupError::Store)?;
     let mut progress = image.header().progress.clone();
     progress.generation = target.generation.unwrap_or(progress.generation);

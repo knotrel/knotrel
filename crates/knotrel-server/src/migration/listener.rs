@@ -312,21 +312,21 @@ impl Drop for BeginClaim {
 }
 
 /// The routes of the internal listener, for a node with data directory
-/// `data_dir` and backup directory `backup_dir`. The backup listing
+/// `data_dir` and backup directory `backup_share`. The backup listing
 /// refuses every request unless `backup_discovery` (ADR 0046). The node's
 /// internal mutual TLS, if any, comes from `service`'s cluster node.
 pub(crate) fn router(
     service: Service,
     exports: Arc<Exports>,
     data_dir: Option<Arc<crate::persistence::Persistence>>,
-    backup_dir: Option<std::path::PathBuf>,
+    backup_share: Option<crate::backup::Share>,
     backup_discovery: bool,
 ) -> Router {
     let tls = service
         .cluster()
         .and_then(|cluster| cluster.internal_tls().cloned());
     let listing = crate::backup::discovery::internal_routes(
-        backup_dir,
+        backup_share,
         backup_discovery,
         tls.clone(),
         service.cluster().cloned(),
@@ -371,7 +371,7 @@ pub(crate) fn start(service: &Service, exports: Arc<Exports>, config: &crate::Se
         service.clone(),
         exports,
         config.persistence().cloned(),
-        config.backup_dir().map(std::path::Path::to_path_buf),
+        config.backup_share().cloned(),
         settings.backup_discovery(),
     );
     // Serves until the runtime stops: accept errors are retried inside.

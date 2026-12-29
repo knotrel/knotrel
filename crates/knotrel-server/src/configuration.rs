@@ -76,6 +76,7 @@ enum Setting {
     MemoryHighWatermark,
     MemoryLowWatermark,
     BackupDir,
+    BackupStallTimeoutMs,
     StorageFormatUpgrade,
     Cluster,
     ClusterNodeId,
@@ -103,7 +104,7 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Self; 64] = [
+    const ALL: [Self; 65] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -144,6 +145,7 @@ impl Setting {
         Self::MemoryHighWatermark,
         Self::MemoryLowWatermark,
         Self::BackupDir,
+        Self::BackupStallTimeoutMs,
         Self::StorageFormatUpgrade,
         Self::Cluster,
         Self::ClusterNodeId,
@@ -212,6 +214,7 @@ impl Setting {
             Self::MemoryHighWatermark => "KNOTREL_MEMORY_HIGH_WATERMARK",
             Self::MemoryLowWatermark => "KNOTREL_MEMORY_LOW_WATERMARK",
             Self::BackupDir => "KNOTREL_BACKUP_DIR",
+            Self::BackupStallTimeoutMs => "KNOTREL_BACKUP_STALL_TIMEOUT_MS",
             Self::StorageFormatUpgrade => "KNOTREL_STORAGE_FORMAT_UPGRADE",
             Self::Cluster => "KNOTREL_CLUSTER",
             Self::ClusterNodeId => "KNOTREL_CLUSTER_NODE_ID",
@@ -284,7 +287,8 @@ pub struct ServerConfig {
     durable_default_graph: bool,
     persistence: Option<crate::persistence::SharedPersistence>,
     memory: MemorySettings,
-    backup_dir: Option<std::path::PathBuf>,
+    backup_share: Option<crate::backup::Share>,
+    backup_stall_timeout: Duration,
     storage_format_upgrade: bool,
     cluster: Option<ClusterSettings>,
     listener_tls: Option<std::sync::Arc<ListenerTls>>,
@@ -363,7 +367,8 @@ impl Default for ServerConfig {
             durable_default_graph: false,
             persistence: None,
             memory: MemorySettings::default(),
-            backup_dir: None,
+            backup_share: None,
+            backup_stall_timeout: Self::DEFAULT_BACKUP_STALL_TIMEOUT,
             storage_format_upgrade: false,
             cluster: None,
             listener_tls: None,
@@ -458,6 +463,11 @@ impl ServerConfig {
     /// Default time the body of a bulk import may make no progress
     /// (experimental, new in 1.8).
     pub const DEFAULT_IMPORT_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Default time one file operation on the backup directory may take
+    /// (experimental, new in 1.9).
+    pub const DEFAULT_BACKUP_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+    /// How long the start of a cluster node waits for the backup directory.
+    const BACKUP_DIR_START_WAIT: Duration = Duration::from_secs(5);
     /// Largest accepted timeout; timeouts must be positive so every wait is bounded.
     pub const MAX_TIMEOUT: Duration = Duration::from_secs(3600);
     /// Graph limits applied by [`Self::default`], [`Self::new`] and [`Self::from_env`].
@@ -545,7 +555,8 @@ impl ServerConfig {
             memory: MemorySettings::default(),
             durable_default_graph: false,
             persistence: None,
-            backup_dir: None,
+            backup_share: None,
+            backup_stall_timeout: Self::DEFAULT_BACKUP_STALL_TIMEOUT,
             storage_format_upgrade: false,
             cluster: None,
             listener_tls: None,
@@ -1301,13 +1312,25 @@ impl ServerConfig {
     /// no data directory is set, the directory cannot be created or
     /// resolved, or it overlaps the data directory (one contains the
     /// other): a backup must survive the loss of the data directory.
+    /// [`Self::from_env`] on a cluster node logs a directory that cannot be
+    /// created or resolved instead, and starts.
     ///
     /// [ADR 0021]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0021-backup-restore-and-format-upgrade.md
-    pub fn with_backup_dir(
+    pub fn with_backup_dir(self, dir: impl Into<std::path::PathBuf>) -> Result<Self, ConfigError> {
+        let limit = self.backup_stall_timeout;
+        self.backup_dir_resolved(dir.into(), limit, false)
+    }
+
+    /// [`Self::with_backup_dir`] waiting at most `limit` for the directory.
+    /// If it may be `absent`, a directory that cannot be created or resolved
+    /// now is logged and used as named: a cluster node serves its graphs
+    /// whether or not the directory it shares answers (ADR 0054).
+    fn backup_dir_resolved(
         mut self,
-        dir: impl Into<std::path::PathBuf>,
+        dir: std::path::PathBuf,
+        limit: Duration,
+        absent: bool,
     ) -> Result<Self, ConfigError> {
-        let dir = dir.into();
         let refuse = |reason: String| ConfigError(format!("{}: {reason}", Setting::BackupDir));
         if dir.as_os_str().is_empty() {
             return Err(refuse("must be a nonempty directory path".into()));
@@ -1315,12 +1338,22 @@ impl ServerConfig {
         let Some(data_dir) = self.data_dir() else {
             return Err(refuse(format!("requires {}", Setting::DataDir)));
         };
-        let resolve = |path: &std::path::Path| {
-            std::fs::create_dir_all(path)
-                .and_then(|()| std::fs::canonicalize(path))
-                .map_err(|error| refuse(format!("cannot create {}: {error}", path.display())))
+        let cannot = |path: &std::path::Path, error: std::io::Error| {
+            refuse(format!("cannot create {}: {error}", path.display()))
         };
-        let (backups, data) = (resolve(&dir)?, resolve(data_dir)?);
+        let data = std::fs::canonicalize(data_dir).map_err(|error| cannot(data_dir, error))?;
+        let backups = match crate::backup::resolve_share(dir.clone(), limit) {
+            Ok(backups) => backups,
+            Err(error) if absent => {
+                tracing::error!(
+                    dir = %dir.display(), %error,
+                    "the backup directory is not available: the node starts, and backups, \
+                     restores and listings fail until it is"
+                );
+                std::path::absolute(&dir).map_err(|error| cannot(&dir, error))?
+            }
+            Err(error) => return Err(cannot(&dir, error)),
+        };
         if backups.starts_with(&data) || data.starts_with(&backups) {
             return Err(refuse(format!(
                 "{} overlaps the data directory {}: a backup must survive the loss of the data \
@@ -1329,14 +1362,32 @@ impl ServerConfig {
                 data_dir.display()
             )));
         }
-        self.backup_dir = Some(backups);
+        self.backup_share = Some(crate::backup::Share::new(
+            backups,
+            self.backup_stall_timeout,
+        ));
         Ok(self)
+    }
+
+    /// [`Self::with_backup_dir`] of a directory that can stop answering.
+    #[cfg(test)]
+    pub(crate) fn with_backup_storage_for_test(
+        mut self,
+        storage: knotrel_storage::backup::BackupStorage,
+    ) -> Self {
+        self.backup_share = Some(crate::backup::Share::over(storage));
+        self
+    }
+
+    /// The backup directory with its limits.
+    pub(crate) fn backup_share(&self) -> Option<&crate::backup::Share> {
+        self.backup_share.as_ref()
     }
 
     /// The backup directory set by [`Self::with_backup_dir`], resolved, if
     /// any (experimental, new in 1.4).
     pub fn backup_dir(&self) -> Option<&std::path::Path> {
-        self.backup_dir.as_deref()
+        self.backup_share.as_ref().map(crate::backup::Share::dir)
     }
 
     /// Turns cluster mode on with `settings` (`KNOTREL_CLUSTER=true`,
@@ -1591,6 +1642,27 @@ impl ServerConfig {
     pub fn with_import_stall_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
         self.import_stall_timeout = check_timeout(Setting::ImportStallTimeoutMs, timeout)?;
         Ok(self)
+    }
+
+    /// Replaces how long one file operation on the backup directory may take
+    /// (`KNOTREL_BACKUP_STALL_TIMEOUT_MS`, experimental, new in 1.9). Call it
+    /// before [`Self::with_backup_dir`].
+    ///
+    /// It is not a limit on a backup or restore, which may take as long as
+    /// the storage keeps answering. When it is exceeded the backup, restore,
+    /// replace or listing fails and the graph is released: a network file
+    /// system that hangs does not hold the graphs.
+    ///
+    /// Returns [`ConfigError`] unless the value is positive and at most [`Self::MAX_TIMEOUT`].
+    pub fn with_backup_stall_timeout(mut self, timeout: Duration) -> Result<Self, ConfigError> {
+        self.backup_stall_timeout = check_timeout(Setting::BackupStallTimeoutMs, timeout)?;
+        Ok(self)
+    }
+
+    /// Returns how long one file operation on the backup directory may take
+    /// ([`Self::with_backup_stall_timeout`]).
+    pub fn backup_stall_timeout(&self) -> Duration {
+        self.backup_stall_timeout
     }
 
     /// Returns the maximum number of simultaneously served connections.
@@ -1973,6 +2045,10 @@ impl ServerConfig {
             .with_import_stall_timeout(timeout(
                 Setting::ImportStallTimeoutMs,
                 defaults.import_stall_timeout,
+            )?)?
+            .with_backup_stall_timeout(timeout(
+                Setting::BackupStallTimeoutMs,
+                defaults.backup_stall_timeout,
             )?)?;
         let config = match settings.get(&Setting::WalCheckpointBytes) {
             // Saturated: anything over the limit is refused the same way.
@@ -2039,6 +2115,13 @@ impl ServerConfig {
             (None, None) => Ok(config),
         }?;
         let config = match settings.get(&Setting::BackupDir) {
+            // A cluster node serves its graphs without it (ADR 0054).
+            Some(dir) if cluster.is_some() => {
+                let limit = config
+                    .backup_stall_timeout
+                    .min(ServerConfig::BACKUP_DIR_START_WAIT);
+                config.backup_dir_resolved(dir.into(), limit, true)?
+            }
             Some(dir) => config.with_backup_dir(dir)?,
             None => config,
         };
@@ -3495,6 +3578,7 @@ pub(crate) mod tests {
                 "KNOTREL_MEMORY_HIGH_WATERMARK",
                 "KNOTREL_MEMORY_LOW_WATERMARK",
                 "KNOTREL_BACKUP_DIR",
+                "KNOTREL_BACKUP_STALL_TIMEOUT_MS",
                 "KNOTREL_STORAGE_FORMAT_UPGRADE",
                 "KNOTREL_CLUSTER",
                 "KNOTREL_CLUSTER_NODE_ID",
@@ -3801,12 +3885,14 @@ pub(crate) mod tests {
         assert_eq!(defaults.request_timeout(), Duration::from_secs(30));
         assert_eq!(defaults.shutdown_timeout(), Duration::from_secs(10));
         assert_eq!(defaults.import_stall_timeout(), Duration::from_secs(30));
+        assert_eq!(defaults.backup_stall_timeout(), Duration::from_secs(30));
         let loaded = ServerConfig::from_variables([
             ("KNOTREL_MAX_CONNECTIONS".into(), "3".into()),
             ("KNOTREL_HEADER_READ_TIMEOUT_MS".into(), "1".into()),
             ("KNOTREL_REQUEST_TIMEOUT_MS".into(), "250".into()),
             ("KNOTREL_SHUTDOWN_TIMEOUT_MS".into(), "3600000".into()),
             ("KNOTREL_IMPORT_STALL_TIMEOUT_MS".into(), "75".into()),
+            ("KNOTREL_BACKUP_STALL_TIMEOUT_MS".into(), "80".into()),
         ])
         .unwrap();
         assert_eq!(loaded.max_connections(), 3);
@@ -3814,6 +3900,7 @@ pub(crate) mod tests {
         assert_eq!(loaded.request_timeout(), Duration::from_millis(250));
         assert_eq!(loaded.shutdown_timeout(), Duration::from_secs(3600));
         assert_eq!(loaded.import_stall_timeout(), Duration::from_millis(75));
+        assert_eq!(loaded.backup_stall_timeout(), Duration::from_millis(80));
         let common = [
             "",
             "0",
@@ -3831,6 +3918,7 @@ pub(crate) mod tests {
             ("KNOTREL_REQUEST_TIMEOUT_MS", "3600001"),
             ("KNOTREL_SHUTDOWN_TIMEOUT_MS", "3600001"),
             ("KNOTREL_IMPORT_STALL_TIMEOUT_MS", "3600001"),
+            ("KNOTREL_BACKUP_STALL_TIMEOUT_MS", "0"),
         ];
         for (key, over_limit) in cases {
             for value in common.into_iter().chain([over_limit]) {
@@ -4914,6 +5002,39 @@ pub(crate) mod tests {
             .collect();
         all.push(("KNOTREL_DATA_DIR", dir.as_os_str()));
         (ServerConfig::from_variables(variables(&all)), dir)
+    }
+
+    /// ADR 0054: the directory nodes share may be away when one starts.
+    #[test]
+    fn a_cluster_node_starts_without_its_backup_directory() {
+        let file = data_dir_for("backup-away-file");
+        std::fs::write(&file, b"x").unwrap();
+        let away = file.join("backups");
+        let mut pairs = cluster_variables();
+        pairs.push(("KNOTREL_BACKUP_DIR", away.to_str().unwrap()));
+        let (config, dir) = load_cluster("backup-away", &pairs);
+        let config = config.unwrap();
+        assert_eq!(config.backup_dir(), Some(away.as_path()));
+        drop(config);
+        std::fs::remove_dir_all(&dir).unwrap();
+        // A wrong setting is still refused: this one is inside the data
+        // directory and cannot be created either.
+        let dir = data_dir_for("backup-away-inside");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        let error = ServerConfig::default()
+            .with_data_dir(&dir)
+            .unwrap()
+            .backup_dir_resolved(
+                std::fs::canonicalize(&dir).unwrap().join("file/sub"),
+                Duration::from_secs(5),
+                true,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("overlaps"), "{error}");
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]

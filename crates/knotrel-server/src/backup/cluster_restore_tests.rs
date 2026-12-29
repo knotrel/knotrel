@@ -24,7 +24,7 @@ fn graph(id: &str) -> knotrel_cluster::GraphId {
 }
 
 /// The nodes of the graph every test backs up: a path of four.
-const LINKS: u64 = 3;
+pub(super) const LINKS: u64 = 3;
 
 fn with_backups(dir: &TempDir) -> Build {
     let dir = dir.0.clone();
@@ -38,7 +38,7 @@ fn with_backups(dir: &TempDir) -> Build {
 }
 
 /// A durable graph of `node` with [`LINKS`] links, and a backup of it.
-async fn backed_up(node: &Node) -> (String, String) {
+pub(super) async fn backed_up(node: &Node) -> (String, String) {
     let id = create(node, json!({"mode": "durable", "name": "ledger"})).await;
     for source in 0..LINKS {
         link(node, &id, source).await;
@@ -73,7 +73,7 @@ async fn restore_with(
 }
 
 /// Asserts that `node` serves `id` with the backup's content.
-async fn serves(node: &Node, id: &str) {
+pub(super) async fn serves(node: &Node, id: &str) {
     let query = json!({"op": "connected", "source": "0", "target": LINKS.to_string()});
     let path = format!("/v1/graphs/{id}/operations");
     let (status, body) = post_json(&node.app, &path, query).await;
@@ -216,7 +216,7 @@ async fn a_crash_during_a_restore_never_leaves_an_empty_graph() {
             digest: [0; 32],
             keep_graph_id: false,
             backup_id: backup.clone(),
-            root: backups.0.clone(),
+            share: Share::new(backups.0.clone(), std::time::Duration::from_secs(30)),
         };
         let restored = restore_blocking(&node.service, &graphs, &request)
             .map_err(|(response, _)| response.status())

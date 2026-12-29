@@ -26,14 +26,14 @@ use crate::wal::{
 };
 use crate::{EdgeRecord, ImageLimits};
 
-const GRAPH: &str = "g_backup";
+pub(super) const GRAPH: &str = "g_backup";
 
-fn p(position: u64) -> CommitPosition {
+pub(super) fn p(position: u64) -> CommitPosition {
     CommitPosition::new(position)
 }
 
 /// A new, existing temporary directory.
-fn temp() -> TestDir {
+pub(super) fn temp() -> TestDir {
     let dir = TestDir::new();
     fs::create_dir_all(&dir.0).unwrap();
     dir
@@ -54,7 +54,7 @@ fn record(before: u64, after: u64) -> LogRecord {
 }
 
 /// Appends and syncs records one position apart up to `to`.
-fn grow(log: &dyn LogStore, to: u64) -> Vec<LogRecord> {
+pub(super) fn grow(log: &dyn LogStore, to: u64) -> Vec<LogRecord> {
     let mut appended = Vec::new();
     while log.appended_position().get() < to {
         let before = log.appended_position().get();
@@ -66,7 +66,7 @@ fn grow(log: &dyn LogStore, to: u64) -> Vec<LogRecord> {
     appended
 }
 
-fn durable_record() -> BackupGraphRecord {
+pub(super) fn durable_record() -> BackupGraphRecord {
     BackupGraphRecord {
         graph_id: GRAPH.into(),
         tenant_id: Some("acme".into()),
@@ -80,7 +80,7 @@ fn durable_record() -> BackupGraphRecord {
     }
 }
 
-fn request(id: &str, record: BackupGraphRecord) -> BackupRequest {
+pub(super) fn request(id: &str, record: BackupGraphRecord) -> BackupRequest {
     BackupRequest {
         backup_id: id.into(),
         writer_version: env!("CARGO_PKG_VERSION").into(),
@@ -126,15 +126,15 @@ fn window_at(position: u64) -> IdempotencyWindow {
 
 /// A durable graph: a checkpoint store with a checkpoint at `checkpoint`,
 /// and a log grown to `end`, three records per segment.
-struct Durable {
+pub(super) struct Durable {
     _dir: TestDir,
-    checkpoints: LocalStore,
-    log: MemoryLogStore,
+    pub(super) checkpoints: LocalStore,
+    pub(super) log: MemoryLogStore,
     image: LogicalImage,
     records: Vec<LogRecord>,
 }
 
-fn durable_graph(checkpoint: u64, end: u64) -> Durable {
+pub(super) fn durable_graph(checkpoint: u64, end: u64) -> Durable {
     let dir = temp();
     let checkpoints =
         LocalStore::open(dir.0.join("snapshots"), LocalStoreOptions::default()).unwrap();
