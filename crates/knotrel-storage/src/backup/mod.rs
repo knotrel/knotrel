@@ -56,6 +56,7 @@
 //! controlling access and encrypting are the operator's responsibility
 //! (ADR 0021, decision 3).
 
+mod copy;
 mod error;
 mod manifest;
 mod read;
@@ -74,6 +75,7 @@ mod flow_tests;
 #[cfg(test)]
 mod tests;
 
+pub use copy::{CopyReport, copy_durable_graph, copy_snapshot_graph};
 pub use error::BackupError;
 pub use manifest::{
     BackupFile, BackupGraphRecord, BackupKind, BackupManifest, CHECKPOINT_FILE, FileDigester,

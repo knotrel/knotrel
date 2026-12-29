@@ -1786,6 +1786,47 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/cluster/copies/{graph_id}/release': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Make a new graph from a quarantined copy
+     * @description Experimental, new in 1.9, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body). It answers for the node that receives it: send
+     *     it to the node that keeps the copy.
+     *
+     *     Creates a graph with a new `GraphId` from the content of a `quarantined` copy listed by
+     *     `GET /v1/cluster/copies` (ADR 0053). The new graph has the copy's tenant and descriptive
+     *     record, counts against the tenant's quotas, and is owned by this node. The copy is not
+     *     changed: it stays quarantined until it is removed with
+     *     `DELETE /v1/cluster/copies/{graph_id}`, so the release needs memory and disk for a second
+     *     copy.
+     *
+     *     The whole copy is verified first. A copy that does not verify answers 422 `copy_corrupt`,
+     *     and any refusal or failure before the graph enters the cluster catalog creates nothing.
+     *     A durable graph is at the copy's last valid position. A `source_managed` graph is at the
+     *     copy's newest snapshot, and is not ready before its feeder's barrier.
+     *
+     *     **Idempotency.** As for `POST /v1/graphs`: with an `Idempotency-Key`, a retry for the same
+     *     copy answers 201 with the graph the first release created (without `release`), and the
+     *     same key with a different request answers 422 `idempotency_key_reused`.
+     */
+    post: operations['release_cluster_copy'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -1936,7 +1977,7 @@ export interface components {
       /** @description The owning tenant; `null` for the local tenant of a server without authentication. */
       tenant: string | null;
       /**
-       * @description `quarantined`: the cluster gave the graph to another node, or no longer has it; the copy is never served or adopted again. `foreign`: recorded by another node; it can be adopted with `POST /v1/cluster/graphs/{graph_id}/adopt`.
+       * @description `quarantined`: the cluster gave the graph to another node, or no longer has it; the copy is never served or adopted again, and can be released as a new graph with `POST /v1/cluster/copies/{graph_id}/release` (new in 1.9). `foreign`: recorded by another node; it can be adopted with `POST /v1/cluster/graphs/{graph_id}/adopt`.
        * @enum {string}
        */
       state: 'quarantined' | 'foreign';
@@ -2307,6 +2348,10 @@ export interface components {
      *       not registered; nothing was changed.
      *     - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
      *       read the cluster catalog; nothing was changed.
+     *     - `copy_corrupt` (422): new in 1.9: a quarantined copy does not verify, so it is not
+     *       released. Nothing was created.
+     *     - `release_refused` (409): new in 1.9: the release of a copy is refused; the message says
+     *       why. Nothing was created.
      *     - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
      *       why. Nothing was changed.
      *     - `wrong_node` (421): new in 1.8, only on control-plane layout 2: only the node the
@@ -2334,6 +2379,7 @@ export interface components {
       | 'cluster_unavailable'
       | 'commit_unconfirmed'
       | 'conflicting_duplicate'
+      | 'copy_corrupt'
       | 'desynchronized'
       | 'direct_mutation_disabled'
       | 'durability_failed'
@@ -2381,6 +2427,7 @@ export interface components {
       | 'persistence_unavailable'
       | 'precondition_failed'
       | 'rate_limited'
+      | 'release_refused'
       | 'request_timeout'
       | 'self_loop'
       | 'sequence_exhausted'
@@ -2770,6 +2817,25 @@ export interface components {
         records_replayed: number;
         /** @description Bytes read from the set, over verification and copy. */
         bytes_read: number;
+        duration_ms: number;
+      };
+    };
+    /** @description The resource of a graph made from a quarantined copy, with where its content came from. */
+    ReleasedGraph: components['schemas']['GraphResource'] & {
+      /** @description Absent when a retried `Idempotency-Key` answers with the earlier graph. */
+      release?: {
+        /** @description The quarantined copy, still on this node. */
+        copy_of: string;
+        /** @description The node that recorded the copy's newest claim, if any. */
+        recorded_by: string | null;
+        /** @description That claim's ownership epoch, as a decimal string. */
+        epoch: string | null;
+        /** @description The snapshot's generation; `null` for a durable graph. */
+        generation: string | null;
+        /** @description The last commit position of a durable graph, or the snapshot's state version. */
+        position: string;
+        /** @description Bytes at the end of the copy's log that are not valid records and were left out. Usually a write interrupted by a crash, never acknowledged; it can also be damage, and then acknowledged writes may be missing. */
+        truncated_bytes: number;
         duration_ms: number;
       };
     };
@@ -7348,6 +7414,74 @@ export interface operations {
       };
       429: components['responses']['RateLimited'];
       /** @description `unavailable`: the copy is deleted, but its files could not be removed; the node removes them when it starts again. Also draining (`shutting_down`) or `request_timeout`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  release_cluster_copy: {
+    parameters: {
+      query?: never;
+      header?: {
+        /** @description 1 to 64 bytes of printable ASCII, at most once. */
+        'Idempotency-Key'?: string;
+      };
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody?: never;
+    responses: {
+      /** @description The new graph (or, for a retried key, the graph created before) */
+      201: {
+        headers: {
+          /** @description `/v1/graphs/{graph_id}` */
+          Location?: string;
+          ETag: components['headers']['GraphETag'];
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ReleasedGraph'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description This node keeps no quarantined copy of the graph, the identifier is malformed, or a retried key's graph was deleted (`graph_not_found`). */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description `release_refused`: the copy is `foreign` (adopt it instead), or this server's settings cannot open it. `graph_quota_exceeded`, `idempotency_window_full`. Nothing was created. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description `copy_corrupt` (the copy does not verify, or holds no snapshot), `idempotency_key_reused`, `invalid_request`. Nothing was created. */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      /** @description `memory_budget_exceeded` or `memory_busy`: no memory for a second copy; nothing was created. `graph_owner_unavailable`: this node has no lease or cannot reach the cluster catalog; nothing was created. `unavailable`: the message says whether nothing was created (for example the disk is full) or the outcome is unknown; retry with the same `Idempotency-Key`. Also draining (`shutting_down`) or `request_timeout` (a started release may still complete). */
       503: {
         headers: {
           [name: string]: unknown;

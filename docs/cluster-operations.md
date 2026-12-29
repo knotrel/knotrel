@@ -900,7 +900,11 @@ Do not start nodes on it. Follow this procedure on a new, empty etcd.
 6. Start the nodes. Each claims its graphs and serves them. Feeders of
    `source_managed` graphs connect again and synchronize them.
 7. Check the graphs, then list the copies that lost with
-   `GET /v1/cluster/copies` on each node, and delete those you no longer need.
+   `GET /v1/cluster/copies` on each node. To look at what one of them holds,
+   make a new graph from it with
+   `POST /v1/cluster/copies/{graph_id}/release`
+   ([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)).
+   Delete the copies you no longer need.
 
 An interrupted command is completed by running it again.
 

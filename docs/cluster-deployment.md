@@ -246,7 +246,8 @@ catalog it reads, with two safeguards:
   catalog entry is gone: the copy is kept on disk and never served or loaded
   again. Removing a quarantined copy is an operator action: on that node,
   `GET /v1/cluster/copies` lists the copies it keeps without serving them and
-  `DELETE /v1/cluster/copies/{graph_id}` removes one
+  `DELETE /v1/cluster/copies/{graph_id}` removes one. New in 1.9,
+  `POST /v1/cluster/copies/{graph_id}/release` makes a new graph from one
   ([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)).
   A node deletes a local copy only when the catalog records the deletion
   for it: a deletion marked while it still held the graph, which it
@@ -657,7 +658,7 @@ etcd authentication.
 Events: `register`, `lease_lost`, `lease_revoked`, `claim`, `release`,
 `create_place`, `create`, `delete_start`, `delete`, `move_request`,
 `move_start`, `move_takeover`, `move_commit`, `move_abort`, `drain`,
-`drain_end`, `adoption`, `etcd_auth_enabled`, `etcd_auth_disabled`,
+`drain_end`, `adoption`, `copy_release` (new in 1.9), `etcd_auth_enabled`, `etcd_auth_disabled`,
 `etcd_auth_rollback_record`, `etcd_auth_refused` and, new in 1.8,
 `internal_peer_refused` (the internal listener refused a request whose
 client certificate does not identify the node it comes from;
@@ -1119,5 +1120,6 @@ disk for the operator, never served and never adopted. Remove it once you
 have confirmed that the data is no longer needed or that the current owner
 has it: send `GET /v1/cluster/copies` to that node to list the copies it
 keeps, then `DELETE /v1/cluster/copies/{graph_id}` to remove one. The
-deletion cannot be undone
+deletion cannot be undone. If you need the copy's data, first make a new graph
+from it with `POST /v1/cluster/copies/{graph_id}/release` (new in 1.9)
 ([cluster administration](http-api.md#cluster-administration-cluster-mode-experimental)).

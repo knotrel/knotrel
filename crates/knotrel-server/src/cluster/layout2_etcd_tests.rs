@@ -2611,4 +2611,14 @@ async fn layout2_a_lost_etcd_is_rebuilt_from_the_nodes_inventories() {
     // The new cluster works as any other: the graph moves again.
     move_to(&n2, &moved, "n1", 4).await;
     serving(&n1, &moved, 30).await;
+    // A copy kept in quarantine comes back as a new graph, which the node
+    // enters in the catalog with its own etcd role.
+    let tenant = knotrel_runtime::TenantId::local_default();
+    n2.cluster().quarantine_durably(&tenant, &stays).await;
+    let path = format!("/v1/cluster/copies/{stays}/release");
+    let released = send(&n2, "POST", &path, None, None).await;
+    assert_eq!(released.status, StatusCode::CREATED, "{}", released.body);
+    let new_id = released.body["id"].as_str().unwrap();
+    owned_by(&n1, new_id, "n2", 1, limit).await;
+    serves_with(&n2, new_id, &[0], 20).await;
 }

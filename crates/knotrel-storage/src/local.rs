@@ -126,8 +126,9 @@ pub struct LocalStore {
     dir: PathBuf,
     options: LocalStoreOptions,
     fs: Box<dyn Fs>,
-    /// Holds the advisory lock while the store is alive.
-    _lock: File,
+    /// Holds the advisory lock while the store is alive; `None` for a store
+    /// opened to be read only.
+    lock: Option<File>,
     /// Next sequence number; the mutex also serializes all operations.
     next: Mutex<u64>,
 }
@@ -188,9 +189,27 @@ impl LocalStore {
             dir: dir.to_path_buf(),
             options,
             fs,
-            _lock: lock,
+            lock: Some(lock),
             next: Mutex::new(next),
         })
+    }
+
+    /// The existing store in `dir`, to be read only: no lock is taken, also
+    /// while another owner holds it, and nothing in `dir` is created,
+    /// changed or removed. The caller makes sure that nothing writes the
+    /// store meanwhile; a file removed while it is read is
+    /// [`StoreError::NotFound`]. New in 1.9.0, Experimental.
+    ///
+    /// Every operation that writes returns [`StoreError::Locked`].
+    #[must_use]
+    pub fn read_only(dir: impl AsRef<Path>, options: LocalStoreOptions) -> Self {
+        Self {
+            dir: dir.as_ref().to_path_buf(),
+            options,
+            fs: Box::new(RealFs),
+            lock: None,
+            next: Mutex::new(1),
+        }
     }
 
     /// The store directory.
@@ -319,6 +338,15 @@ impl LocalStore {
         Ok(removed)
     }
 
+    /// [`Self::lock`] for an operation that writes, which needs the
+    /// directory's lock.
+    fn lock_to_write(&self) -> Result<std::sync::MutexGuard<'_, u64>, StoreError> {
+        if self.lock.is_none() {
+            return Err(StoreError::Locked);
+        }
+        Ok(self.lock())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
         // The guarded value is a counter that is always valid.
         self.next.lock().unwrap_or_else(PoisonError::into_inner)
@@ -342,7 +370,7 @@ impl LocalStore {
         source: &mut dyn ImageSource,
         checkpoint: Option<&CheckpointState>,
     ) -> Result<PublishReport, StoreError> {
-        let mut next = self.lock();
+        let mut next = self.lock_to_write()?;
         let sequence = *next;
         // Never reuse a number, even after a failed attempt.
         *next = sequence.saturating_add(1);
@@ -405,12 +433,12 @@ impl SnapshotStore for LocalStore {
     }
 
     fn prune(&self, keep: NonZeroUsize) -> Result<usize, StoreError> {
-        let _guard = self.lock();
+        let _guard = self.lock_to_write()?;
         self.prune_locked(keep)
     }
 
     fn delete_all(&self) -> Result<(), StoreError> {
-        let _guard = self.lock();
+        let _guard = self.lock_to_write()?;
         let names = self
             .fs
             .list(&self.dir)

@@ -4897,6 +4897,101 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+  /v1/cluster/copies/{graph_id}/release:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: release_cluster_copy
+      x-knotrel-role: cluster-admin
+      summary: Make a new graph from a quarantined copy
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.9, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body). It answers for the node that receives it: send
+        it to the node that keeps the copy.
+
+        Creates a graph with a new `GraphId` from the content of a `quarantined` copy listed by
+        `GET /v1/cluster/copies` (ADR 0053). The new graph has the copy's tenant and descriptive
+        record, counts against the tenant's quotas, and is owned by this node. The copy is not
+        changed: it stays quarantined until it is removed with
+        `DELETE /v1/cluster/copies/{graph_id}`, so the release needs memory and disk for a second
+        copy.
+
+        The whole copy is verified first. A copy that does not verify answers 422 `copy_corrupt`,
+        and any refusal or failure before the graph enters the cluster catalog creates nothing.
+        A durable graph is at the copy's last valid position. A `source_managed` graph is at the
+        copy's newest snapshot, and is not ready before its feeder's barrier.
+
+        **Idempotency.** As for `POST /v1/graphs`: with an `Idempotency-Key`, a retry for the same
+        copy answers 201 with the graph the first release created (without `release`), and the
+        same key with a different request answers 422 `idempotency_key_reused`.
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: 1 to 64 bytes of printable ASCII, at most once.
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+      responses:
+        '201':
+          description: The new graph (or, for a retried key, the graph created before)
+          headers:
+            Location:
+              description: '`/v1/graphs/{graph_id}`'
+              schema:
+                type: string
+            ETag:
+              $ref: '#/components/headers/GraphETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleasedGraph'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: >-
+            This node keeps no quarantined copy of the graph, the identifier is malformed, or a
+            retried key's graph was deleted (`graph_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '409':
+          description: >-
+            `release_refused`: the copy is `foreign` (adopt it instead), or this server's settings
+            cannot open it. `graph_quota_exceeded`, `idempotency_window_full`. Nothing was created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '422':
+          description: >-
+            `copy_corrupt` (the copy does not verify, or holds no snapshot),
+            `idempotency_key_reused`, `invalid_request`. Nothing was created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: >-
+            `memory_budget_exceeded` or `memory_busy`: no memory for a second copy; nothing was
+            created. `graph_owner_unavailable`: this node has no lease or cannot reach the cluster
+            catalog; nothing was created. `unavailable`: the message says whether nothing was
+            created (for example the disk is full) or the outcome is unknown; retry with the same
+            `Idempotency-Key`. Also draining (`shutting_down`) or `request_timeout` (a started
+            release may still complete).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
 
 components:
   securitySchemes:
@@ -5687,7 +5782,8 @@ components:
           enum: [quarantined, foreign]
           description: >-
             `quarantined`: the cluster gave the graph to another node, or no longer has it; the
-            copy is never served or adopted again. `foreign`: recorded by another node; it can be
+            copy is never served or adopted again, and can be released as a new graph with
+            `POST /v1/cluster/copies/{graph_id}/release` (new in 1.9). `foreign`: recorded by another node; it can be
             adopted with `POST /v1/cluster/graphs/{graph_id}/adopt`.
         recorded_by:
           type: [string, 'null']
@@ -6258,6 +6354,10 @@ components:
           not registered; nothing was changed.
         - `cluster_unavailable` (503): the cluster administration routes (`/v1/cluster/`) cannot
           read the cluster catalog; nothing was changed.
+        - `copy_corrupt` (422): new in 1.9: a quarantined copy does not verify, so it is not
+          released. Nothing was created.
+        - `release_refused` (409): new in 1.9: the release of a copy is refused; the message says
+          why. Nothing was created.
         - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
           why. Nothing was changed.
         - `wrong_node` (421): new in 1.8, only on control-plane layout 2: only the node the
@@ -6283,6 +6383,7 @@ components:
         - cluster_unavailable
         - commit_unconfirmed
         - conflicting_duplicate
+        - copy_corrupt
         - desynchronized
         - direct_mutation_disabled
         - durability_failed
@@ -6330,6 +6431,7 @@ components:
         - persistence_unavailable
         - precondition_failed
         - rate_limited
+        - release_refused
         - request_timeout
         - self_loop
         - sequence_exhausted
@@ -6965,6 +7067,52 @@ components:
                   type: integer
                   minimum: 0
                   description: Bytes read from the set, over verification and copy.
+                duration_ms:
+                  type: integer
+                  minimum: 0
+    ReleasedGraph:
+      description: The resource of a graph made from a quarantined copy, with where its content came from.
+      allOf:
+        - $ref: '#/components/schemas/GraphResource'
+        - type: object
+          properties:
+            release:
+              type: object
+              description: Absent when a retried `Idempotency-Key` answers with the earlier graph.
+              required:
+                - copy_of
+                - recorded_by
+                - epoch
+                - generation
+                - position
+                - truncated_bytes
+                - duration_ms
+              properties:
+                copy_of:
+                  type: string
+                  description: The quarantined copy, still on this node.
+                recorded_by:
+                  type: [string, 'null']
+                  description: The node that recorded the copy's newest claim, if any.
+                epoch:
+                  type: [string, 'null']
+                  pattern: '^[0-9]+$'
+                  description: That claim's ownership epoch, as a decimal string.
+                generation:
+                  type: [string, 'null']
+                  pattern: '^[0-9]+$'
+                  description: The snapshot's generation; `null` for a durable graph.
+                position:
+                  type: string
+                  pattern: '^[0-9]+$'
+                  description: The last commit position of a durable graph, or the snapshot's state version.
+                truncated_bytes:
+                  type: integer
+                  minimum: 0
+                  description: >-
+                    Bytes at the end of the copy's log that are not valid records and were left
+                    out. Usually a write interrupted by a crash, never acknowledged; it can also be
+                    damage, and then acknowledged writes may be missing.
                 duration_ms:
                   type: integer
                   minimum: 0

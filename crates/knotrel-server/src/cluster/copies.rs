@@ -14,7 +14,8 @@
 //! Unlike the other administration routes, these answer for the node that
 //! receives them: its data directory holds the copies. `GET
 //! /v1/cluster/copies` lists them, and `DELETE /v1/cluster/copies/{graph_id}`
-//! removes one's files. `POST /v1/cluster/graphs/{graph_id}/adopt`, sent to
+//! removes one's files. `POST /v1/cluster/copies/{graph_id}/release` makes a
+//! new graph from a quarantined one ([`release`], new in 1.9). `POST /v1/cluster/graphs/{graph_id}/adopt`, sent to
 //! the node holding a foreign copy, makes it the graph's owner, once the
 //! copy passes the checks of [ADR 0031] decision 2: recorded by the
 //! catalog's owner, that owner not registered, and recorded at the catalog
@@ -22,6 +23,8 @@
 //!
 //! [ADR 0026]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0026-ownership-epochs-and-fencing.md
 //! [ADR 0031]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0031-owner-loss-and-catalog-cleanup.md
+
+pub(super) mod release;
 
 use std::sync::Arc;
 

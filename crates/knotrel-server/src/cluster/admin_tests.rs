@@ -708,6 +708,7 @@ async fn the_routes_need_the_cluster_admin_role() {
     }
     let adopt = format!("/v1/cluster/graphs/{G1}/adopt");
     let copy = format!("/v1/cluster/copies/{G1}");
+    let release = format!("/v1/cluster/copies/{G1}/release");
     for (path, method, expected) in [
         ("/v1/cluster/nodes/n9/drain", "POST", StatusCode::NOT_FOUND),
         (
@@ -717,6 +718,7 @@ async fn the_routes_need_the_cluster_admin_role() {
         ),
         (adopt.as_str(), "POST", StatusCode::CONFLICT),
         (copy.as_str(), "DELETE", StatusCode::NOT_FOUND),
+        (release.as_str(), "POST", StatusCode::NOT_FOUND),
     ] {
         for (headers, expected) in [
             (&tenant_admin[..], StatusCode::FORBIDDEN),
@@ -756,6 +758,7 @@ async fn the_routes_are_unknown_without_cluster_mode() {
         "/v1/cluster/nodes/n0/drain".to_owned(),
         format!("/v1/cluster/graphs/{G1}/adopt"),
         format!("/v1/cluster/copies/{G1}"),
+        format!("/v1/cluster/copies/{G1}/release"),
     ] {
         for method in ["POST", "DELETE"] {
             let (status, body) = send(&app, method, &path, Some("{}")).await;

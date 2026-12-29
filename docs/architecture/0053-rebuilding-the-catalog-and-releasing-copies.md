@@ -4,8 +4,15 @@ Status: Accepted on 2026-12-29 for
 [#343](https://github.com/knotrel/knotrel/issues/343) and
 [#344](https://github.com/knotrel/knotrel/issues/344), for 1.9.0. The
 maintainer accepted the three points under
-[For the maintainer](#for-the-maintainer) as proposed. Part A (#343) is
-implemented; part B (#344) is not yet.
+[For the maintainer](#for-the-maintainer) as proposed. Part A (#343) and part B
+(#344) are implemented.
+
+Note of 2026-12-29 on decision 9: memory for the second copy is reserved
+before anything is read. Free disk space is not measured, which would need a
+new dependency of the server: the copy is written before anything is
+published, and a disk that fills up removes it and answers that nothing was
+created. The answer also reports `truncated_bytes`, the invalid bytes left out
+at the end of the copy's log.
 
 It amends:
 - [ADR 0025](0025-etcd-control-plane.md): a data directory may move to another

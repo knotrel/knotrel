@@ -206,7 +206,7 @@ pub fn checkpoint_base(manifest: &BackupManifest, shift: u64) -> Option<CommitPo
 
 /// The image under the target identity: store key and graph ID set to the
 /// target graph, the tenant to the target tenant, the metadata kept.
-fn relabel(
+pub(super) fn relabel(
     image: LogicalImage,
     target: &RestoreTarget<'_>,
     progress: crate::image::SourceProgress,
@@ -228,7 +228,10 @@ fn overflow() -> BackupError {
 }
 
 /// `window` with every entry's position shifted by `shift`. `O(entries)`.
-fn shift_window(window: &IdempotencyWindow, shift: u64) -> Result<IdempotencyWindow, BackupError> {
+pub(super) fn shift_window(
+    window: &IdempotencyWindow,
+    shift: u64,
+) -> Result<IdempotencyWindow, BackupError> {
     let mut shifted = IdempotencyWindow::with_capacity(window.capacity());
     for entry in window.iter() {
         let position = entry

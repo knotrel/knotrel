@@ -239,6 +239,7 @@ impl knotrel_storage::checkpoint::CheckpointStore for knotrel_storage::LocalStor
 pub fn knotrel_storage::LocalStore::dir(&self) -> &std::path::Path
 pub fn knotrel_storage::LocalStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::LocalStoreOptions) -> core::result::Result<Self, knotrel_storage::StoreError>
 pub fn knotrel_storage::LocalStore::options(&self) -> &knotrel_storage::LocalStoreOptions
+pub fn knotrel_storage::LocalStore::read_only(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::LocalStoreOptions) -> Self
 pub struct knotrel_storage::LocalStoreOptions
 impl core::clone::Clone for knotrel_storage::LocalStoreOptions
 impl core::clone::TrivialClone for knotrel_storage::LocalStoreOptions
@@ -602,6 +603,23 @@ pub knotrel_storage::backup::BackupRequest::backup_id: alloc::string::String
 pub knotrel_storage::backup::BackupRequest::record: knotrel_storage::backup::BackupGraphRecord
 pub knotrel_storage::backup::BackupRequest::writer_version: alloc::string::String
 pub const knotrel_storage::backup::CHECKPOINT_FILE: &str = "checkpoint"
+pub struct knotrel_storage::backup::CopyReport
+impl core::clone::Clone for knotrel_storage::backup::CopyReport
+impl core::cmp::Eq for knotrel_storage::backup::CopyReport
+impl core::cmp::PartialEq for knotrel_storage::backup::CopyReport
+impl core::fmt::Debug for knotrel_storage::backup::CopyReport
+impl core::marker::Freeze for knotrel_storage::backup::CopyReport
+impl core::marker::Send for knotrel_storage::backup::CopyReport
+impl core::marker::StructuralPartialEq for knotrel_storage::backup::CopyReport
+impl core::marker::Sync for knotrel_storage::backup::CopyReport
+impl core::marker::Unpin for knotrel_storage::backup::CopyReport
+impl core::marker::UnsafeUnpin for knotrel_storage::backup::CopyReport
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::backup::CopyReport
+impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::backup::CopyReport
+pub knotrel_storage::backup::CopyReport::generation: u64
+pub knotrel_storage::backup::CopyReport::position: u64
+pub knotrel_storage::backup::CopyReport::records: u64
+pub knotrel_storage::backup::CopyReport::truncated_bytes: u64
 pub struct knotrel_storage::backup::FileDigester(_);
 impl core::clone::Clone for knotrel_storage::backup::FileDigester
 impl core::default::Default for knotrel_storage::backup::FileDigester
@@ -756,6 +774,8 @@ pub knotrel_storage::backup::VerifiedBackup::dir: std::path::PathBuf
 pub knotrel_storage::backup::VerifiedBackup::manifest: knotrel_storage::backup::BackupManifest
 pub fn knotrel_storage::backup::check_backup_id(id: &str) -> core::result::Result<(), knotrel_storage::backup::BackupError>
 pub fn knotrel_storage::backup::checkpoint_base(manifest: &knotrel_storage::backup::BackupManifest, shift: u64) -> core::option::Option<knotrel_storage::wal::CommitPosition>
+pub fn knotrel_storage::backup::copy_durable_graph(source_id: &str, source_log: &std::path::Path, source_checkpoints: &dyn knotrel_storage::checkpoint::CheckpointStore, target: &knotrel_storage::backup::RestoreTarget<'_>, log_dir: &std::path::Path, options: knotrel_storage::wal::LocalLogOptions, checkpoints: &dyn knotrel_storage::checkpoint::CheckpointStore) -> core::result::Result<knotrel_storage::backup::CopyReport, knotrel_storage::backup::BackupError>
+pub fn knotrel_storage::backup::copy_snapshot_graph(source_id: &str, source: &dyn knotrel_storage::SnapshotStore, target: &knotrel_storage::backup::RestoreTarget<'_>, snapshots: &dyn knotrel_storage::SnapshotStore) -> core::result::Result<knotrel_storage::backup::CopyReport, knotrel_storage::backup::BackupError>
 pub fn knotrel_storage::backup::create_backup_dir(root: &std::path::Path, backup_id: &str) -> core::result::Result<std::path::PathBuf, knotrel_storage::backup::BackupError>
 pub fn knotrel_storage::backup::materialize_durable_backup(dir: &std::path::Path, limits: &knotrel_storage::ImageLimits, target: &knotrel_storage::backup::RestoreTarget<'_>, checkpoints: &dyn knotrel_storage::checkpoint::CheckpointStore, log: &dyn knotrel_storage::wal::LogStore) -> core::result::Result<knotrel_storage::backup::RestoreReport, knotrel_storage::backup::BackupError>
 pub fn knotrel_storage::backup::materialize_snapshot_backup(dir: &std::path::Path, limits: &knotrel_storage::ImageLimits, target: &knotrel_storage::backup::RestoreTarget<'_>, snapshots: &dyn knotrel_storage::SnapshotStore) -> core::result::Result<knotrel_storage::backup::RestoreReport, knotrel_storage::backup::BackupError>
@@ -1670,6 +1690,7 @@ pub knotrel_storage::wal::WindowEntry::key: alloc::string::String
 pub knotrel_storage::wal::WindowEntry::outcomes: alloc::vec::Vec<u8>
 pub knotrel_storage::wal::WindowEntry::position: knotrel_storage::wal::CommitPosition
 pub knotrel_storage::wal::WindowEntry::request_digest: alloc::vec::Vec<u8>
+pub fn knotrel_storage::wal::read_log(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: &knotrel_storage::wal::LocalLogOptions, from: knotrel_storage::wal::CommitPosition, visit: &mut dyn core::ops::function::FnMut(knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_storage::wal::WalError>) -> core::result::Result<knotrel_storage::wal::RecoveryReport, knotrel_storage::wal::WalError>
 pub fn knotrel_storage::wal::retained_floor(published: &[knotrel_storage::wal::CommitPosition]) -> core::option::Option<knotrel_storage::wal::CommitPosition>
 pub fn knotrel_storage::wal::segment_deletable(segment: &knotrel_storage::wal::SegmentInfo, floor: core::option::Option<knotrel_storage::wal::CommitPosition>, holds: &[knotrel_storage::wal::CommitPosition]) -> bool
 pub fn knotrel_storage::wal::verify_log(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: &knotrel_storage::wal::LocalLogOptions) -> core::result::Result<knotrel_storage::wal::RecoveryReport, knotrel_storage::wal::WalError>
