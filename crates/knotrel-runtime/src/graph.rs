@@ -581,6 +581,24 @@ impl<S> GraphCell<S> {
         }
     }
 
+    /// The exclusive lock, for a write outside the group commit. If a group
+    /// is planned but not applied yet, a write now would make its plan wrong:
+    /// it waits for that group's turn first (`commit.rs`).
+    fn lock_exclusive(
+        &self,
+    ) -> (
+        Option<crate::commit::Turn<'_, S>>,
+        parking_lot::RwLockWriteGuard<'_, Slot<S>>,
+    ) {
+        let guard = self.slot.write();
+        if !self.group.is_planned() {
+            return (None, guard);
+        }
+        drop(guard);
+        let turn = self.group.take_turn(|| false);
+        (turn, self.slot.write())
+    }
+
     /// Shared body of every write job without a reservation.
     fn run_write<R>(
         &self,
@@ -605,7 +623,8 @@ impl<S> GraphCell<S> {
         // Declared first so it runs last: after the guard is released.
         let _released = ReleaseNotice(observer);
         observer.before_lock();
-        let mut guard = self.slot.write();
+        // Declared before the guard, so given back after the lock is released.
+        let (_turn, mut guard) = self.lock_exclusive();
         observer.lock_acquired();
         if guard.failed || self.failed.load(Ordering::Acquire) {
             self.failed.store(true, Ordering::Release);
@@ -1027,6 +1046,11 @@ impl<S> GraphHandle<S> {
 /// behavior, and may change at any time.
 #[cfg(feature = "test-support")]
 impl<S> GraphHandle<S> {
+    /// Writes queued for a group commit and not yet taken by one.
+    pub fn queued_writes(&self) -> usize {
+        self.cell().group.queued()
+    }
+
     /// Locks the graph exclusively, bypassing admission and the fail-stop
     /// check. Panics if the graph holds no state.
     pub fn raw_write(&self) -> impl std::ops::DerefMut<Target = S> + '_ {

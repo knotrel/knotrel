@@ -1,28 +1,46 @@
-//! Group commit (ADR 0019 decision 4): the writer that takes a graph's lock
-//! applies every write queued on that graph, in admission order, each as its
-//! own atomic batch, then commits once for all of them.
+//! Group commit (ADR 0019 decision 4, ADR 0049): one writer at a time runs
+//! the writes queued on a graph, in admission order, each as its own atomic
+//! batch, with one commit for all of them.
 //!
 //! # Protocol
 //!
-//! [`Job::write_group`] pushes its write onto the graph's queue, then waits
-//! for the graph's *turn*, which one writer has at a time. The writer that
-//! gets the turn may wait briefly for a fuller group (see below), takes the
-//! exclusive lock and drains the whole queue: for each write it reserves the
-//! batch's growth (ADR 0023) and runs the batch; then it calls
-//! [`GroupCommit::commit`] once, delivers every result, settles the graph's
-//! accounted bytes and releases the reservations, all before releasing the
-//! lock and then the turn. A job whose write another job already ran finds
-//! its result delivered when the turn is given back, and leaves without
-//! taking the turn or the lock: deliveries happen before both are released.
-//! Every write still queued has its own job waiting for the turn, so none is
-//! stranded, and the first of those jobs runs them all in one group.
+//! [`Job::write_group`] and [`Job::write_planned_fenced`] push their write
+//! onto the graph's queue, then wait for the graph's *turn*, which one writer
+//! has at a time. The writer that gets the turn may wait briefly for a fuller
+//! group (see below), then runs the queue in *runs* until its own write is
+//! answered. A job whose write another job already ran finds its result
+//! delivered when the turn is given back, and leaves without taking the turn
+//! or the lock: deliveries happen before the turn is given back. Every write
+//! still queued has its own job waiting for the turn, so none is stranded.
 //!
-//! The queue is drained only once the lock is held. Drained earlier, writes
+//! **A planned run** (ADR 0049) takes the writes at the front of the queue
+//! that can be planned, if the state plans ([`GroupCommit::plan_group`]):
+//!
+//! 1. under the *shared* lock it checks the fence, then for each write
+//!    reserves the batch's growth (ADR 0023) and plans its outcome;
+//! 2. with *no* graph lock it makes the planned batches durable
+//!    ([`GroupPlan::persist`]). Reads run meanwhile, on the state before the
+//!    run, which is the last durable one;
+//! 3. under the *exclusive* lock it applies the batches, checks that each did
+//!    what was planned, settles the graph's accounted bytes and releases the
+//!    reservations;
+//! 4. it delivers the results.
+//!
+//! **A locked run** takes the writes at the front that cannot be planned, all
+//! of them if the state does not plan. Under the exclusive lock it reserves
+//! and runs each batch, calls [`GroupCommit::commit`] once, delivers every
+//! result, settles the bytes and releases the reservations. Its writes are
+//! taken from the queue only once the lock is held. Taken earlier, writes
 //! that queue while the writer waits for the lock behind a reader would need
 //! a second commit.
 //!
-//! The turn is only for group writes. Every other job takes the lock alone,
-//! as before, and nothing takes the turn while holding the lock.
+//! **A plan stays valid** because nothing else changes the state before it is
+//! applied. Another group needs the turn. Every other write takes the
+//! exclusive lock, finds that a run is planned, and then lets the lock go and
+//! waits for the turn first (`GraphCell::lock_exclusive`). The mark is set
+//! under the shared lock, so a writer that finds it unset knows that no plan
+//! can start before it releases the lock. Nothing takes the turn while
+//! holding the lock.
 //!
 //! # Waiting for a fuller group
 //!
@@ -45,29 +63,37 @@
 //! The limit follows the commit because a fixed one would be wrong on other
 //! disks: 0.3 ms is a tenth of a 3 ms sync, and three times a 0.1 ms one.
 //!
-//! **Invariant.** Every result is delivered under the lock that ran its
-//! batch, after the commit that covers it. A write whose batch did not run
-//! (graph failed or unloaded, a panic in an earlier batch of the group)
-//! finds no result and answers [`GroupWriteError::Unavailable`].
+//! # Guarantees
 //!
-//! A failed commit fails the graph before the lock is released, so no later
-//! job, reads included, observes the uncommitted batches (decision 5).
+//! **Invariant.** Every result is delivered after the commit that covers it
+//! and after its batch is visible. A write whose batch did not run (graph
+//! failed or unloaded, a panic in an earlier batch of the group) finds no
+//! result and answers [`GroupWriteError::Unavailable`].
 //!
-//! **Fencing** (ADR 0026 decision 4, `fence.rs`). The writer holding the
-//! lock checks the ownership fence once, before any batch of the group
-//! runs; a refusal is delivered to every queued write, none of which ran.
+//! **Failure.** A failed commit fails the graph (ADR 0019 decision 5). In a
+//! locked run that happens before the lock is released, so no later job
+//! observes the uncommitted batches. In a planned run the state never held
+//! them. A planned run that is durable but does not do what was planned fails
+//! the graph too, under the exclusive lock: memory is then behind the log,
+//! and only recovery may serve the graph.
+//!
+//! **Fencing** (ADR 0026 decision 4, `fence.rs`). The writer checks the
+//! ownership fence once per run, under the lock and before any of its batches
+//! is planned or runs; a refusal is delivered to every queued write, none of
+//! which ran.
 //! [`Job::write_group_fenced`] confirms the lease after the lock is
 //! released, that is after the sync: a write synced under a lease that
 //! cannot be confirmed by then is reported as unconfirmed, never as not
 //! applied.
 //!
-//! Cost: one queue push and one drain per job, `O(1)` amortized, and one
-//! commit per critical section instead of one per write.
+//! Cost: one queue push and one pop per job, `O(1)`, and one commit per run
+//! instead of one per write.
 
 use std::any::Any;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::budget::Reservation;
@@ -98,6 +124,76 @@ pub trait GroupCommit {
     ///
     /// When the writes could not be made durable; their outcome is unknown.
     fn commit(&mut self) -> Result<(), Self::Error>;
+
+    /// Starts the plan of a run on this state ([ADR 0049]), called under the
+    /// shared lock. `None`, the default, means that every write of this state
+    /// runs and commits under the exclusive lock.
+    ///
+    /// [ADR 0049]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0049-reads-during-a-durable-commit.md
+    fn plan_group(&self) -> Option<Box<dyn GroupPlan<Self>>>
+    where
+        Self: Sized,
+    {
+        None
+    }
+}
+
+/// What the batches of a run will do, filled by [`PlannedBatch::plan`] under
+/// the shared lock ([ADR 0049]).
+///
+/// [ADR 0049]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0049-reads-during-a-durable-commit.md
+pub trait GroupPlan<S: GroupCommit>: Any {
+    /// Makes every planned batch durable. Called once with no graph lock,
+    /// before any of them is applied.
+    ///
+    /// # Errors
+    ///
+    /// When the batches could not be made durable; their outcome is unknown
+    /// and the graph is failed.
+    fn persist(&mut self) -> Result<(), S::Error>;
+
+    /// Whether the run should take no further batch.
+    fn is_full(&self) -> bool {
+        false
+    }
+
+    /// Called under the exclusive lock once every batch is applied, before
+    /// the graph's bytes are settled.
+    fn finish(&mut self, _state: &mut S) {}
+
+    /// The error of a run that is durable but was not applied as planned; the
+    /// graph is failed.
+    fn diverged(&self) -> S::Error;
+}
+
+/// A batch for [`Job::write_planned_fenced`]: its outcome can be decided under
+/// the shared lock, before it is applied. In every method `plan` is the value
+/// that [`GroupCommit::plan_group`] returned.
+pub trait PlannedBatch<S: GroupCommit>: Send + 'static {
+    /// What the batch answers.
+    type Answer: Send + 'static;
+
+    /// Whether this batch can be planned. Otherwise it runs and commits under
+    /// the exclusive lock.
+    fn plannable(&self) -> bool;
+
+    /// The growth of the batch on `state`, when it is not planned.
+    fn growth(&self, state: &S) -> Growth;
+
+    /// Runs the batch under the exclusive lock, before its commit, when it is
+    /// not planned.
+    fn run(self, state: &mut S) -> Self::Answer;
+
+    /// The growth the batch adds after the batches already in `plan`. Called
+    /// just before [`Self::plan`], which follows unless the growth is refused.
+    fn planned_growth(&self, state: &S, plan: &mut dyn Any) -> Growth;
+
+    /// Decides the outcome of the batch after the batches already in `plan`.
+    fn plan(&mut self, state: &S, plan: &mut dyn Any);
+
+    /// Applies the planned, durable batch under the exclusive lock; `None` if
+    /// it did anything else than planned, which fails the graph.
+    fn apply(self, state: &mut S, plan: &mut dyn Any) -> Option<Self::Answer>;
 }
 
 impl GroupCommit for crate::durable::DurableLog {
@@ -135,22 +231,71 @@ impl<E: fmt::Display> fmt::Display for GroupWriteError<E> {
 
 impl<E: fmt::Debug + fmt::Display> std::error::Error for GroupWriteError<E> {}
 
+/// What a fenced group write returns.
+type FencedWrite<R, E> = Result<R, FencedError<R, GroupWriteError<E>>>;
+
 /// Delivers one write's result after the group's commit; the commit error
 /// is passed type-erased and downcast by the closure that queued it.
 type Delivery = Box<dyn FnOnce(Result<(), &(dyn Any + Send + Sync)>) + Send>;
 
-/// One ran batch of a group: its delivery and its reservation, released
+/// One batch of a locked run: its delivery and its reservation, released
 /// after the graph's bytes are settled.
 pub(crate) struct Applied {
     deliver: Delivery,
     _reservation: Option<Reservation>,
 }
 
-/// One write waiting in a graph's group-commit queue. It is called with the
-/// state and the lease the fence check accepted, or with the fence's
-/// refusal, in which case it does not run.
-pub(crate) type Queued<S> =
-    Box<dyn FnOnce(&GraphCell<S>, Result<(&mut S, Ticket), Refusal>) -> Applied + Send>;
+impl Applied {
+    /// A batch that did not run; its refusal has landed.
+    fn unrun() -> Self {
+        Self {
+            deliver: Box::new(|_| {}),
+            _reservation: None,
+        }
+    }
+}
+
+/// One write waiting in a graph's group-commit queue. Dropped without a call,
+/// it leaves no result.
+pub(crate) type Queued<S> = Box<dyn QueuedWrite<S>>;
+
+/// What the writer with the turn does with a queued write: [`Self::run`], or
+/// [`Self::plan`], [`Self::apply`] and [`Self::deliver`] in this order.
+pub(crate) trait QueuedWrite<S>: Send {
+    /// Runs the batch under the exclusive lock with the lease the fence check
+    /// accepted, or takes the fence's refusal, in which case it does not run.
+    fn run(
+        self: Box<Self>,
+        cell: &GraphCell<S>,
+        fenced: Result<(&mut S, Ticket), Refusal>,
+    ) -> Applied;
+
+    /// Whether the write can be planned; the other methods are only called
+    /// if it can.
+    fn plannable(&self) -> bool {
+        false
+    }
+
+    /// Reserves the growth of the batch and plans it, under the shared lock.
+    /// `false` if the reservation was refused: the refusal has landed and the
+    /// batch is not part of the run.
+    fn plan(&mut self, _cell: &GraphCell<S>, _state: &S, _plan: &mut dyn Any) -> bool {
+        unreachable!("only a plannable write is planned")
+    }
+
+    /// Applies the planned batch; `false` if it did not do what was planned.
+    fn apply(&mut self, _state: &mut S, _plan: &mut dyn Any) -> bool {
+        unreachable!("only a plannable write is planned")
+    }
+
+    /// Gives back the reservation, once the graph's bytes are settled.
+    fn release(&mut self) {}
+
+    /// Lands the result of an applied batch, or the run's commit error.
+    fn deliver(self: Box<Self>, _committed: Result<Ticket, &(dyn Any + Send + Sync)>) {
+        unreachable!("only a plannable write is planned")
+    }
+}
 
 /// The writes waiting on a graph, and what the wait for a fuller group needs.
 pub(crate) struct GroupQueue<S> {
@@ -190,6 +335,9 @@ pub(crate) struct Group<S> {
     turn: parking_lot::Mutex<bool>,
     /// Signalled when the turn is given back.
     turn_free: parking_lot::Condvar,
+    /// Whether the writer with the turn has planned a run that is not applied
+    /// yet. Set under the shared graph lock.
+    planned: AtomicBool,
 }
 
 impl<S> Default for Group<S> {
@@ -199,6 +347,7 @@ impl<S> Default for Group<S> {
             filled: parking_lot::Condvar::new(),
             turn: parking_lot::Mutex::new(false),
             turn_free: parking_lot::Condvar::new(),
+            planned: AtomicBool::new(false),
         }
     }
 }
@@ -216,7 +365,7 @@ impl<S> Group<S> {
     /// Waits for the turn, or until `delivered`: another writer then ran this
     /// job's write, and the job leaves without the turn. Every result is
     /// delivered before the turn is given back, so none is missed.
-    fn take_turn(&self, delivered: impl Fn() -> bool) -> Option<Turn<'_, S>> {
+    pub(crate) fn take_turn(&self, delivered: impl Fn() -> bool) -> Option<Turn<'_, S>> {
         let mut taken = self.turn.lock();
         loop {
             if delivered() {
@@ -250,6 +399,33 @@ impl<S> Group<S> {
         }
     }
 
+    /// Whether a run is planned and not applied yet. Under the exclusive
+    /// graph lock, `false` holds until that lock is released.
+    pub(crate) fn is_planned(&self) -> bool {
+        self.planned.load(Ordering::Acquire)
+    }
+
+    /// Takes the write at the front of the queue if `take` accepts it.
+    fn pop_if(&self, take: impl FnOnce(&Queued<S>) -> bool) -> Option<Queued<S>> {
+        let mut queue = self.queue.lock();
+        if queue.items.front().is_some_and(take) {
+            queue.items.pop_front()
+        } else {
+            None
+        }
+    }
+
+    /// Writes queued now.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn queued(&self) -> usize {
+        self.queue.lock().items.len()
+    }
+
+    /// Takes every queued write.
+    fn drain(&self) -> Vec<Queued<S>> {
+        self.queue.lock().items.drain(..).collect()
+    }
+
     /// Notes the end of a group of `answered` writes whose commit took
     /// `commit`.
     fn ended(&self, answered: usize, commit: Duration) {
@@ -260,12 +436,28 @@ impl<S> Group<S> {
 }
 
 /// The turn to run a graph's queued writes, given back when dropped.
-struct Turn<'a, S>(&'a Group<S>);
+pub(crate) struct Turn<'a, S>(&'a Group<S>);
 
 impl<S> Drop for Turn<'_, S> {
     fn drop(&mut self) {
         *self.0.turn.lock() = false;
         self.0.turn_free.notify_all();
+    }
+}
+
+/// Marks a planned run until dropped.
+struct Planned<'a>(&'a AtomicBool);
+
+impl<'a> Planned<'a> {
+    fn mark(planned: &'a AtomicBool) -> Self {
+        planned.store(true, Ordering::Release);
+        Self(planned)
+    }
+}
+
+impl Drop for Planned<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
@@ -283,6 +475,145 @@ enum Landed<R, E> {
 
 /// Where a queued write's result lands; empty if its batch never ran.
 type ResultSlot<R, E> = Arc<parking_lot::Mutex<Option<Landed<R, E>>>>;
+
+/// A run's type-erased commit error.
+fn commit_error<S: GroupCommit>(error: &(dyn Any + Send + Sync)) -> S::Error {
+    error
+        .downcast_ref::<S::Error>()
+        .expect("a group commits with its own state's error type")
+        .clone()
+}
+
+/// The start of a batch in a locked run: the state, the accepted lease and
+/// the reservation, or `None` with the refusal landed.
+fn start_locked<'a, S: GroupCommit, R>(
+    cell: &GraphCell<S>,
+    fenced: Result<(&'a mut S, Ticket), Refusal>,
+    landing: &ResultSlot<R, S::Error>,
+    growth: impl FnOnce(&S) -> Growth,
+) -> Option<(&'a mut S, Ticket, Option<Reservation>)> {
+    let refusal = match fenced {
+        Ok((state, ticket)) => match cell.reserve_growth(|| growth(state)) {
+            Ok(reservation) => return Some((state, ticket, reservation)),
+            Err(error) => Landed::Memory(error),
+        },
+        Err(refusal) => Landed::Refused(refusal),
+    };
+    *landing.lock() = Some(refusal);
+    None
+}
+
+/// The end of a batch in a locked run, which answers `result` once committed.
+fn ran<S: GroupCommit, R: Send + 'static>(
+    landing: ResultSlot<R, S::Error>,
+    result: R,
+    ticket: Ticket,
+    reservation: Option<Reservation>,
+) -> Applied {
+    Applied {
+        deliver: Box::new(move |committed| {
+            *landing.lock() = Some(match committed {
+                Ok(()) => Landed::Done(result, ticket),
+                Err(error) => Landed::Commit(commit_error::<S>(error)),
+            });
+        }),
+        _reservation: reservation,
+    }
+}
+
+/// A write given as two closures: always part of a locked run.
+struct ClosureWrite<S: GroupCommit, G, W, R> {
+    growth: G,
+    work: W,
+    landing: ResultSlot<R, S::Error>,
+}
+
+impl<S, G, W, R> QueuedWrite<S> for ClosureWrite<S, G, W, R>
+where
+    S: GroupCommit,
+    G: FnOnce(&S) -> Growth + Send,
+    W: FnOnce(&mut S) -> R + Send,
+    R: Send + 'static,
+{
+    fn run(
+        self: Box<Self>,
+        cell: &GraphCell<S>,
+        fenced: Result<(&mut S, Ticket), Refusal>,
+    ) -> Applied {
+        let Some((state, ticket, reservation)) =
+            start_locked(cell, fenced, &self.landing, self.growth)
+        else {
+            return Applied::unrun();
+        };
+        let result = (self.work)(state);
+        ran::<S, R>(self.landing, result, ticket, reservation)
+    }
+}
+
+/// A write that can be planned.
+struct PlannedWrite<S: GroupCommit, B: PlannedBatch<S>> {
+    /// `None` once applied.
+    batch: Option<B>,
+    answer: Option<B::Answer>,
+    reservation: Option<Reservation>,
+    landing: ResultSlot<B::Answer, S::Error>,
+}
+
+impl<S: GroupCommit, B: PlannedBatch<S>> QueuedWrite<S> for PlannedWrite<S, B> {
+    fn run(
+        self: Box<Self>,
+        cell: &GraphCell<S>,
+        fenced: Result<(&mut S, Ticket), Refusal>,
+    ) -> Applied {
+        let batch = self.batch.expect("a write runs once");
+        let Some((state, ticket, reservation)) =
+            start_locked(cell, fenced, &self.landing, |state| batch.growth(state))
+        else {
+            return Applied::unrun();
+        };
+        let result = batch.run(state);
+        ran::<S, _>(self.landing, result, ticket, reservation)
+    }
+
+    fn plannable(&self) -> bool {
+        self.batch.as_ref().is_some_and(PlannedBatch::plannable)
+    }
+
+    fn plan(&mut self, cell: &GraphCell<S>, state: &S, plan: &mut dyn Any) -> bool {
+        let batch = self.batch.as_mut().expect("a write is planned once");
+        match cell.reserve_growth(|| batch.planned_growth(state, plan)) {
+            Ok(reservation) => {
+                self.reservation = reservation;
+                batch.plan(state, plan);
+                true
+            }
+            Err(error) => {
+                *self.landing.lock() = Some(Landed::Memory(error));
+                false
+            }
+        }
+    }
+
+    fn apply(&mut self, state: &mut S, plan: &mut dyn Any) -> bool {
+        let batch = self.batch.take().expect("a write is applied once");
+        self.answer = batch.apply(state, plan);
+        self.answer.is_some()
+    }
+
+    fn release(&mut self) {
+        self.reservation = None;
+    }
+
+    fn deliver(self: Box<Self>, committed: Result<Ticket, &(dyn Any + Send + Sync)>) {
+        *self.landing.lock() = Some(match committed {
+            Ok(ticket) => Landed::Done(
+                self.answer.expect("an applied batch has its answer"),
+                ticket,
+            ),
+            Err(error) => Landed::Commit(commit_error::<S>(error)),
+        });
+    }
+}
 
 impl<S: GroupCommit + 'static> Job<S> {
     /// Runs a write batch under the exclusive lock with group commit (ADR
@@ -351,8 +682,43 @@ impl<S: GroupCommit + 'static> Job<S> {
         observer: &impl LockObserver,
         growth: impl FnOnce(&S) -> Growth + Send + 'static,
         work: impl FnOnce(&mut S) -> R + Send + 'static,
-    ) -> Result<R, FencedError<R, GroupWriteError<S::Error>>> {
-        match self.queue_and_run(observer, growth, work) {
+    ) -> FencedWrite<R, S::Error> {
+        self.confirmed(self.queue_and_run(observer, growth, work))
+    }
+
+    /// [`Self::write_group_fenced`] for a batch that can be planned. If the
+    /// state plans too ([`GroupCommit::plan_group`]), the batch is planned
+    /// under the shared lock, made durable with no graph lock, and only then
+    /// applied under the exclusive lock, so reads run while it is synced
+    /// ([ADR 0049]). They see the batch once it is durable, never before, and
+    /// this returns once they can.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_group_fenced`]. [`GroupWriteError::Commit`] is also
+    /// the answer of a batch that is durable but was not applied as planned;
+    /// the graph is then failed, like after a failed commit.
+    ///
+    /// [ADR 0049]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0049-reads-during-a-durable-commit.md
+    #[allow(clippy::type_complexity)] // The errors of `write_group_fenced`.
+    pub fn write_planned_fenced<B: PlannedBatch<S>>(
+        &self,
+        observer: &impl LockObserver,
+        batch: B,
+    ) -> Result<B::Answer, FencedError<B::Answer, GroupWriteError<S::Error>>> {
+        let slot: ResultSlot<B::Answer, S::Error> = Arc::new(parking_lot::Mutex::new(None));
+        let queued = Box::new(PlannedWrite {
+            batch: Some(batch),
+            answer: None,
+            reservation: None,
+            landing: Arc::clone(&slot),
+        });
+        self.confirmed(self.enqueue(observer, queued, &slot))
+    }
+
+    /// Confirms the lease of a write that ran, after its lock is released.
+    fn confirmed<R>(&self, landed: Option<Landed<R, S::Error>>) -> FencedWrite<R, S::Error> {
+        match landed {
             Some(Landed::Done(result, ticket)) if self.cell().confirm(ticket) => Ok(result),
             Some(Landed::Done(result, _)) => Err(FencedError::Unconfirmed(result)),
             Some(Landed::Memory(error)) => Err(FencedError::Job(GroupWriteError::Memory(error))),
@@ -370,101 +736,226 @@ impl<S: GroupCommit + 'static> Job<S> {
         growth: impl FnOnce(&S) -> Growth + Send + 'static,
         work: impl FnOnce(&mut S) -> R + Send + 'static,
     ) -> Option<Landed<R, S::Error>> {
-        let cell = self.cell();
         let slot: ResultSlot<R, S::Error> = Arc::new(parking_lot::Mutex::new(None));
-        let landing = Arc::clone(&slot);
-        let queued: Queued<S> = Box::new(move |cell, fenced| {
-            let unrun = || Applied {
-                deliver: Box::new(|_| {}),
-                _reservation: None,
-            };
-            let (state, ticket) = match fenced {
-                Ok(ran) => ran,
-                Err(refusal) => {
-                    *landing.lock() = Some(Landed::Refused(refusal));
-                    return unrun();
-                }
-            };
-            let reservation = match cell.reserve_growth(|| growth(state)) {
-                Ok(reservation) => reservation,
-                Err(error) => {
-                    *landing.lock() = Some(Landed::Memory(error));
-                    return unrun();
-                }
-            };
-            let result = work(state);
-            Applied {
-                deliver: Box::new(move |committed| {
-                    *landing.lock() = Some(match committed {
-                        Ok(()) => Landed::Done(result, ticket),
-                        Err(error) => Landed::Commit(
-                            error
-                                .downcast_ref::<S::Error>()
-                                .expect("a group commits with its own state's error type")
-                                .clone(),
-                        ),
-                    });
-                }),
-                _reservation: reservation,
-            }
+        let queued = Box::new(ClosureWrite {
+            growth,
+            work,
+            landing: Arc::clone(&slot),
         });
+        self.enqueue(observer, queued, &slot)
+    }
+
+    /// Queues `queued` and runs the group; returns what landed in `slot`.
+    fn enqueue<R>(
+        &self,
+        observer: &impl LockObserver,
+        queued: Queued<S>,
+        slot: &ResultSlot<R, S::Error>,
+    ) -> Option<Landed<R, S::Error>> {
+        let cell = self.cell();
         cell.group.push(queued);
         run_group(cell, observer, || slot.lock().is_some());
         slot.lock().take()
     }
 }
 
-/// Takes the turn and the lock and, unless this job's own write was
-/// `delivered` by another job meanwhile, runs every queued write of `cell`,
-/// then commits once.
-fn run_group<S: GroupCommit>(
+/// How a run ended.
+enum Run {
+    /// It answered this many writes, with a commit of this duration.
+    Answered(usize, Duration),
+    /// The state does not plan; nothing was done.
+    Unplanned,
+    /// The graph takes no write. Every queued write was dropped or refused.
+    Refused,
+}
+
+/// Takes the turn and, unless this job's own write was `delivered` by another
+/// job meanwhile, runs the queued writes of `cell` until it is.
+fn run_group<S: GroupCommit + 'static>(
     cell: &GraphCell<S>,
     observer: &impl LockObserver,
     delivered: impl Fn() -> bool,
 ) {
-    // Declared first so it runs last: after the guard is released.
+    // Declared first so it runs last: after the lock is released.
     let _released = ReleaseNotice(observer);
     observer.before_lock();
-    // Declared before the guard, so given back after the lock is released.
-    let Some(_turn) = cell.group.take_turn(delivered) else {
+    let Some(_turn) = cell.group.take_turn(&delivered) else {
         observer.lock_acquired();
         return;
     };
     cell.group.wait();
+    let mut plans = true;
+    // The queue is in admission order, so this job's write is reached after
+    // the writes before it, whatever arrives later.
+    while !delivered() {
+        let planned = plans
+            && cell
+                .group
+                .queue
+                .lock()
+                .items
+                .front()
+                .is_some_and(|queued| queued.plannable());
+        let run = if planned {
+            run_planned(cell, observer)
+        } else {
+            run_locked(cell, observer, plans)
+        };
+        match run {
+            Run::Answered(0, _) | Run::Refused => return,
+            Run::Answered(writes, commit) => cell.group.ended(writes, commit),
+            Run::Unplanned => plans = false,
+        }
+    }
+}
+
+/// Drops every queued write of a graph that takes none.
+fn refuse_all<S>(cell: &GraphCell<S>) -> Run {
+    drop(cell.group.drain());
+    Run::Refused
+}
+
+/// A planned run (see the module documentation). The caller has the turn.
+fn run_planned<S: GroupCommit + 'static>(cell: &GraphCell<S>, observer: &impl LockObserver) -> Run {
+    let _planned;
+    // Declared after the mark so it drops first: a panic in any step
+    // publishes the failure before another writer goes on.
+    let _marker = PanicMarker(&cell.failed);
+    let mut ready: Vec<Queued<S>> = Vec::new();
+    let mut writes = 0;
+    let (mut plan, ticket) = {
+        let guard = cell.slot.read();
+        if guard.failed || cell.failed_flag() {
+            cell.mark_failed();
+            observer.lock_acquired();
+            return refuse_all(cell);
+        }
+        let Some(state) = guard.state.as_ref() else {
+            observer.lock_acquired();
+            return refuse_all(cell);
+        };
+        let Some(mut plan) = state.plan_group() else {
+            return Run::Unplanned;
+        };
+        // Once for the whole run, before any batch is planned.
+        let ticket = match cell.fence_check() {
+            Ok(ticket) => ticket,
+            Err(refusal) => {
+                observer.lock_acquired();
+                for queued in cell.group.drain() {
+                    let _unrun = queued.run(cell, Err(refusal));
+                }
+                return Run::Refused;
+            }
+        };
+        _planned = Planned::mark(&cell.group.planned);
+        while !plan.is_full()
+            && let Some(mut queued) = cell.group.pop_if(|queued| queued.plannable())
+        {
+            writes += 1;
+            if queued.plan(cell, state, &mut *plan) {
+                ready.push(queued);
+            }
+        }
+        (plan, ticket)
+    };
+    let committing = Instant::now();
+    let persisted = plan.persist();
+    let commit = committing.elapsed();
+    let committed = persisted.and_then(|()| apply_planned(cell, observer, &mut ready, &mut *plan));
+    if committed.is_err() {
+        // The state holds no batch of the run, or the lock that applied a
+        // part of them has already failed the graph.
+        cell.mark_failed();
+        observer.lock_acquired();
+    }
+    let answer = committed
+        .as_ref()
+        .map(|()| ticket)
+        .map_err(|error| error as &(dyn Any + Send + Sync));
+    for queued in ready {
+        queued.deliver(answer);
+    }
+    Run::Answered(writes, commit)
+}
+
+/// Applies a durable run under the exclusive lock, checking that every batch
+/// does what was planned.
+fn apply_planned<S: GroupCommit + 'static>(
+    cell: &GraphCell<S>,
+    observer: &impl LockObserver,
+    ready: &mut [Queued<S>],
+    plan: &mut dyn GroupPlan<S>,
+) -> Result<(), S::Error> {
     let mut guard = cell.slot.write();
     observer.lock_acquired();
-    // Drained under the graph lock, so the order of the queue is the order
-    // in which the batches run, and the group is every write queued by now.
-    let batch: Vec<Queued<S>> = cell.group.queue.lock().items.drain(..).collect();
+    // A reader may have failed the graph during the sync: the run is durable
+    // but is not served.
+    if guard.failed || cell.failed_flag() {
+        return Err(plan.diverged());
+    }
+    let slot = &mut *guard;
+    let Some(state) = slot.state.as_mut() else {
+        return Err(plan.diverged());
+    };
+    // Stays set, also if a batch unwinds, unless every batch is applied.
+    slot.failed = true;
+    for queued in &mut *ready {
+        if !queued.apply(state, &mut *plan) {
+            cell.mark_failed();
+            return Err(plan.diverged());
+        }
+    }
+    plan.finish(state);
+    cell.settle_from(state);
+    for queued in ready {
+        queued.release();
+    }
+    slot.failed = false;
+    Ok(())
+}
+
+/// A locked run (see the module documentation), up to the next write that can
+/// be planned if the state `plans`. The caller has the turn.
+fn run_locked<S: GroupCommit>(
+    cell: &GraphCell<S>,
+    observer: &impl LockObserver,
+    plans: bool,
+) -> Run {
+    let mut guard = cell.slot.write();
+    observer.lock_acquired();
     if guard.failed || cell.failed_flag() {
         cell.mark_failed();
-        return;
+        return refuse_all(cell);
     }
     // Declared after the guard so it drops first: an unwinding writer
     // publishes the failure before the lock is released.
     let _marker = PanicMarker(&cell.failed);
     let slot = &mut *guard;
     let Some(state) = slot.state.as_mut() else {
-        return;
+        return refuse_all(cell);
     };
-    if batch.is_empty() {
-        return;
-    }
-    // Once for the whole group, before any batch runs.
+    // Once for the whole run, before any batch runs.
     let ticket = match cell.fence_check() {
         Ok(ticket) => ticket,
         Err(refusal) => {
-            for queued in batch {
-                let _unrun = queued(cell, Err(refusal));
+            for queued in cell.group.drain() {
+                let _unrun = queued.run(cell, Err(refusal));
             }
-            return;
+            return Run::Refused;
         }
     };
+    // Taken under the graph lock, so the run is every write queued by now.
+    let batch: Vec<Queued<S>> =
+        std::iter::from_fn(|| cell.group.pop_if(|queued| !(plans && queued.plannable()))).collect();
+    if batch.is_empty() {
+        return Run::Answered(0, Duration::ZERO);
+    }
     let writes = batch.len();
     slot.failed = true;
     let applied: Vec<Applied> = batch
         .into_iter()
-        .map(|queued| queued(cell, Ok((&mut *state, ticket))))
+        .map(|queued| queued.run(cell, Ok((&mut *state, ticket))))
         .collect();
     let committing = Instant::now();
     let committed = state.commit();
@@ -488,8 +979,7 @@ fn run_group<S: GroupCommit>(
     cell.settle_from(state);
     drop(reservations);
     slot.failed = false;
-    drop(guard);
-    cell.group.ended(writes, commit);
+    Run::Answered(writes, commit)
 }
 
 #[cfg(test)]
@@ -681,5 +1171,368 @@ mod tests {
             later.write_group(&(), |_| Growth::NONE, |_| ()),
             Err(GroupWriteError::Unavailable)
         );
+    }
+
+    type Persisting = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+    /// A state that plans: a sum, with the values made durable.
+    #[derive(Default)]
+    struct Sum {
+        applied: u64,
+        durable: Arc<parking_lot::Mutex<Vec<u64>>>,
+        /// Called at the start of [`GroupPlan::persist`], with no graph lock.
+        persisting: Option<Persisting>,
+        /// The most batches in one run; `0` for no limit.
+        most: usize,
+        finished: usize,
+    }
+
+    struct SumPlan {
+        durable: Arc<parking_lot::Mutex<Vec<u64>>>,
+        persisting: Option<Persisting>,
+        most: usize,
+        sum: u64,
+        values: Vec<u64>,
+    }
+
+    impl GroupCommit for Sum {
+        type Error = String;
+
+        fn commit(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn plan_group(&self) -> Option<Box<dyn GroupPlan<Self>>> {
+            Some(Box::new(SumPlan {
+                durable: Arc::clone(&self.durable),
+                persisting: self.persisting.clone(),
+                most: self.most,
+                sum: self.applied,
+                values: Vec::new(),
+            }))
+        }
+    }
+
+    impl GroupPlan<Sum> for SumPlan {
+        fn persist(&mut self) -> Result<(), String> {
+            if let Some(persisting) = &self.persisting {
+                persisting()?;
+            }
+            self.durable.lock().append(&mut self.values);
+            Ok(())
+        }
+
+        fn is_full(&self) -> bool {
+            self.most > 0 && self.values.len() >= self.most
+        }
+
+        fn finish(&mut self, state: &mut Sum) {
+            state.finished += 1;
+        }
+
+        fn diverged(&self) -> String {
+            "diverged".into()
+        }
+    }
+
+    /// Where a batch of [`Add`] misbehaves.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Fault {
+        None,
+        PanicInPlan,
+        PanicInApply,
+        Diverges,
+    }
+
+    /// Adds `value` and answers the sum after it.
+    struct Add {
+        value: u64,
+        plannable: bool,
+        planned: u64,
+        fault: Fault,
+    }
+
+    impl Add {
+        fn of(value: u64) -> Self {
+            Self {
+                value,
+                plannable: true,
+                planned: 0,
+                fault: Fault::None,
+            }
+        }
+        fn locked(value: u64) -> Self {
+            Self {
+                plannable: false,
+                ..Self::of(value)
+            }
+        }
+        fn with(fault: Fault) -> Self {
+            Self {
+                fault,
+                ..Self::of(100)
+            }
+        }
+    }
+
+    impl PlannedBatch<Sum> for Add {
+        type Answer = u64;
+
+        fn plannable(&self) -> bool {
+            self.plannable
+        }
+        fn growth(&self, _: &Sum) -> Growth {
+            Growth::NONE
+        }
+        fn run(self, state: &mut Sum) -> u64 {
+            state.applied += self.value;
+            state.durable.lock().push(self.value);
+            state.applied
+        }
+        fn planned_growth(&self, _: &Sum, _: &mut dyn Any) -> Growth {
+            Growth::NONE
+        }
+        fn plan(&mut self, state: &Sum, plan: &mut dyn Any) {
+            assert!(self.fault != Fault::PanicInPlan, "plan");
+            let plan: &mut SumPlan = plan.downcast_mut().unwrap();
+            assert!(plan.sum >= state.applied);
+            plan.sum += self.value;
+            plan.values.push(self.value);
+            self.planned = plan.sum;
+        }
+        fn apply(self, state: &mut Sum, _: &mut dyn Any) -> Option<u64> {
+            assert!(self.fault != Fault::PanicInApply, "apply");
+            state.applied += self.value;
+            (self.fault != Fault::Diverges && state.applied == self.planned)
+                .then_some(state.applied)
+        }
+    }
+
+    fn sum_graph(state: Sum) -> (Runtime<Sum>, GraphHandle<Sum>) {
+        let quotas = TenantQuotas::new(4, 64, 16).unwrap();
+        let runtime = Runtime::new(RuntimeConfig::default().with_tenant_quotas(quotas));
+        let limits = AdmissionLimits::new(64, 4, 2).unwrap();
+        let graph = runtime
+            .create(&TenantId::new("t").unwrap(), limits, state)
+            .unwrap();
+        (runtime, graph)
+    }
+
+    fn add(graph: &GraphHandle<Sum>, batch: Add) -> Result<u64, GroupWriteError<String>> {
+        let job = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(graph.admit(Lane::Shared).unwrap().start());
+        job.write_planned_fenced(&(), batch)
+            .map_err(|error| match error {
+                FencedError::Job(error) => error,
+                _ => unreachable!("the graph is not fenced"),
+            })
+    }
+
+    fn until(condition: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !condition() {
+            assert!(started.elapsed() < Duration::from_secs(20), "stuck");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A state whose first `persist` stops until the sender is used, after
+    /// saying that it has started.
+    fn held() -> (Sum, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let gate = parking_lot::Mutex::new(Some((started_tx, go_rx)));
+        let state = Sum {
+            persisting: Some(Arc::new(move || {
+                if let Some((started, go)) = gate.lock().take() {
+                    started.send(()).unwrap();
+                    go.recv().unwrap();
+                }
+                Ok(())
+            })),
+            ..Sum::default()
+        };
+        (state, started_rx, go_tx)
+    }
+
+    #[test]
+    fn reads_run_during_a_planned_commit_and_other_writes_wait_for_it() {
+        let (state, started, go) = held();
+        let (_runtime, graph) = sum_graph(state);
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| add(&graph, Add::of(5)));
+            started.recv().unwrap();
+            assert_eq!(graph.read_now(|state| state.applied), Ok(0));
+            let direct = scope.spawn(|| {
+                graph.write_now(|state| {
+                    state.applied *= 10;
+                    state.applied
+                })
+            });
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!direct.is_finished());
+            assert_eq!(graph.read_now(|state| state.applied), Ok(0));
+            go.send(()).unwrap();
+            assert_eq!(write.join().unwrap(), Ok(5));
+            assert_eq!(direct.join().unwrap(), Ok(50));
+        });
+    }
+
+    /// Planned and locked writes queued together run in admission order.
+    #[test]
+    fn a_mixed_queue_runs_in_order() {
+        for most in [0, 1, 2] {
+            let (state, started, go) = held();
+            let (_runtime, graph) = sum_graph(Sum { most, ..state });
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| add(&graph, Add::of(1)));
+                started.recv().unwrap();
+                let cell = graph.cell();
+                let mut rest = Vec::new();
+                for (index, plannable) in [true, true, false, false, true, false, true]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let graph = &graph;
+                    rest.push(scope.spawn(move || {
+                        add(
+                            graph,
+                            if plannable {
+                                Add::of(1)
+                            } else {
+                                Add::locked(1)
+                            },
+                        )
+                    }));
+                    until(|| cell.group.queued() == index + 1);
+                }
+                go.send(()).unwrap();
+                assert_eq!(first.join().unwrap(), Ok(1));
+                for (index, write) in rest.into_iter().enumerate() {
+                    assert_eq!(write.join().unwrap(), Ok(index as u64 + 2), "{most}");
+                }
+            });
+            let (applied, durable, finished) = graph
+                .read_now(|state| (state.applied, state.durable.lock().len(), state.finished))
+                .unwrap();
+            assert_eq!((applied, durable), (8, 8));
+            assert_eq!(finished, if most == 1 { 5 } else { 4 });
+            assert!(!graph.cell().group.is_planned());
+        }
+    }
+
+    /// Whatever goes wrong, the graph serves nothing afterwards, no write is
+    /// answered as applied, and nothing stays blocked.
+    #[test]
+    fn a_planned_run_that_goes_wrong_fails_the_graph() {
+        let commit = |error: &str| Err(GroupWriteError::Commit(error.into()));
+        for (fault, sync_fails, answer, durable) in [
+            (Fault::None, true, Some(commit("disk")), 0),
+            (Fault::Diverges, false, Some(commit("diverged")), 1),
+            (Fault::PanicInPlan, false, None, 0),
+            (Fault::PanicInApply, false, None, 1),
+        ] {
+            let state = Sum {
+                persisting: sync_fails
+                    .then(|| Arc::new(|| Err::<(), _>("disk".to_owned())) as Arc<_>),
+                ..Sum::default()
+            };
+            let log = Arc::clone(&state.durable);
+            let (_runtime, graph) = sum_graph(state);
+            let later = job_of(&graph);
+            let result = std::thread::scope(|scope| {
+                scope.spawn(|| add(&graph, Add::with(fault))).join().ok()
+            });
+            assert_eq!(result, answer);
+            assert_eq!(log.lock().len(), durable);
+            assert!(graph.is_failed());
+            assert!(graph.read_now(|_| ()).is_err());
+            assert!(graph.write_now(|_| ()).is_err());
+            assert!(!later.cell().group.is_planned());
+            assert_eq!(
+                later.write_planned_fenced(&(), Add::of(1)),
+                Err(FencedError::Job(GroupWriteError::Unavailable))
+            );
+        }
+    }
+
+    fn job_of(graph: &GraphHandle<Sum>) -> Job<Sum> {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(graph.admit(Lane::Shared).unwrap().start())
+    }
+
+    /// A graph that fails during the sync does not apply the durable run.
+    #[test]
+    fn a_graph_failed_during_the_sync_applies_nothing() {
+        let (state, started, go) = held();
+        let log = Arc::clone(&state.durable);
+        let (_runtime, graph) = sum_graph(state);
+        std::thread::scope(|scope| {
+            let write = scope.spawn(|| add(&graph, Add::of(5)));
+            started.recv().unwrap();
+            graph.fail();
+            go.send(()).unwrap();
+            assert_eq!(
+                write.join().unwrap(),
+                Err(GroupWriteError::Commit("diverged".into()))
+            );
+        });
+        assert_eq!(*log.lock(), [5]);
+    }
+
+    /// Many writers, direct writes and readers at once: every sum answered is
+    /// the one after the write, and no reader sees more than is durable.
+    #[test]
+    fn planned_locked_and_direct_writes_interleave_safely() {
+        let state = Sum::default();
+        let log = Arc::clone(&state.durable);
+        let (_runtime, graph) = sum_graph(state);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let mut last = 0;
+                    while !done.load(Ordering::Relaxed) {
+                        let (seen, durable) = graph
+                            .read_now(|state| (state.applied, state.durable.lock().len() as u64))
+                            .unwrap();
+                        assert!(last <= seen && seen <= durable);
+                        last = seen;
+                    }
+                });
+            }
+            let mut writers = Vec::new();
+            for writer in 0..6 {
+                let (graph, log) = (&graph, &log);
+                writers.push(scope.spawn(move || {
+                    let mut last = 0;
+                    for i in 0..300 {
+                        let sum = match (writer + i) % 5 {
+                            0 => add(graph, Add::locked(1)).unwrap(),
+                            1 => graph
+                                .write_now(|state| {
+                                    state.applied += 1;
+                                    log.lock().push(1);
+                                    state.applied
+                                })
+                                .unwrap(),
+                            _ => add(graph, Add::of(1)).unwrap(),
+                        };
+                        assert!(sum > last);
+                        last = sum;
+                    }
+                }));
+            }
+            for writer in writers {
+                writer.join().unwrap();
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(graph.read_now(|state| state.applied), Ok(1_800));
+        assert_eq!(log.lock().len(), 1_800);
     }
 }

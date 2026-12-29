@@ -67,7 +67,7 @@ The body and batch limits are enforced before the request is parsed or
 admitted to the graph worker. Graph limits are cardinalities, not memory, CPU or
 RSS ceilings. Connection and time bounds limit idle and stalled clients, but a
 client can still consume CPU and graph-lock time within them (a batch of 1024
-operations or an import holds the graph lock for its whole run), and a slow
+operations or an import holds the graph lock while it runs), and a slow
 reader is not detected. This is why direct untrusted exposure is unsupported,
 and why the [supported deployment for untrusted clients](deployment.md#supported-deployment-for-untrusted-clients)
 puts a gateway, a rate limit and these bounds in front of every request: the
@@ -303,7 +303,10 @@ operation (`uninitialized`, `loading` or `desynchronized`, the codes that
 
 One lock acquisition spans the entire batch, so other graph requests cannot
 interleave with it: a batch with a mutation holds the graph lock exclusively,
-and a query-only batch holds it shared, which excludes every mutation. Separate requests execute in lock-acquisition order, not necessarily arrival
+and a query-only batch holds it shared, which excludes every mutation. (On a
+durable graph a batch of mutations only takes the lock exclusively just to
+become visible, all at once: see
+[Concurrency and order](#concurrency-and-order).) Separate requests execute in lock-acquisition order, not necessarily arrival
 order. A connectivity result reflects all earlier operations in that order.
 
 Batch response headers (`ETag`, `X-Knotrel-State-Version`, `X-Knotrel-Generation`,
@@ -447,7 +450,18 @@ outcome still equals some sequential order of whole requests (a batch is one
 indivisible unit in that order): a query request sees no part of a concurrent
 mutation, and parallel query requests do not change state. While a mutation
 waits for the lock, new query requests wait behind it, so queries cannot
-starve the feeder. The order is the order of lock acquisition and is not
+starve the feeder.
+
+From 1.9, queries of a [durable graph](#durable-graphs-experimental-new-in-14)
+do not wait while a write is being synced to disk. A request with only
+`add_node`, `link` and `cut` operations is synced first, without holding the
+lock, and takes the lock exclusively only to change the graph in memory.
+Until then queries answer from the state before it, which is the last one
+acknowledged as durable. Other writes of the same graph wait for their turn. A
+request that mixes these operations with queries, or that uses lifecycle
+commands, still holds the lock during its sync.
+
+The order is the order of lock acquisition and is not
 otherwise specified, so clients must not infer ordering between requests that
 overlap in time. A request that is admitted but whose client disconnects can
 still complete.
@@ -668,7 +682,8 @@ first three in standalone mode)
 They cover:
 - **queue:** submission to the blocking pool until the worker starts;
 - **lock wait:** the worker's wait for the graph lock (for a write on a
-  durable graph, from 1.8, also its wait for the group that commits it);
+  durable graph, from 1.8, also its wait for the group that commits it, and
+  from 1.9 also the sync to disk when that runs without the lock);
 - **execution:** the time it holds the lock.
 
 Workers record them even after the caller timed out or was cancelled.
@@ -1575,9 +1590,10 @@ returning `true`: `ServerMode` is frozen exhaustive and gains no variant.
 
 **Acknowledgment.** A success response to a mutation of a durable graph means
 the change is synced to disk; it was not visible to any reader before that.
-The worker applies the batch under the graph's write lock, appends its record
-and syncs the log while still holding the lock (sync policy `always`). Writes
-already queued on the graph share one sync (group commit), each as its own
+The worker appends the record of the batch and syncs the log (sync policy
+`always`) before the change becomes visible and before it answers. From 1.9,
+queries keep running during the sync of `add_node`, `link` and `cut` requests
+([Concurrency and order](#concurrency-and-order)). Writes already queued on the graph share one sync (group commit), each as its own
 atomic batch with its own record. From 1.8, a group may wait briefly for the
 writers of the previous one to return, for at most a tenth of the previous
 sync's duration and never more than 1 ms; a single writer never waits, and

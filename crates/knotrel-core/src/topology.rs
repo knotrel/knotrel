@@ -913,6 +913,11 @@ impl LifecycleGraph {
         self.limits
     }
 
+    /// The limits the catalog enforces, the engine's included.
+    pub(crate) fn catalog_limits(&self) -> GraphLimits {
+        self.checks
+    }
+
     /// Returns the engine that answers connectivity.
     #[must_use]
     pub fn engine(&self) -> EngineConfig {
@@ -1383,6 +1388,52 @@ impl LifecycleGraph {
                     .max(MIN_RETIRED_BEFORE_COMPACTION)
         {
             bound.add(self.engine.allocated_bytes());
+        }
+        bound
+    }
+
+    /// Adds the `add_node`, `link` and `cut` operations of `ops` to the
+    /// batches in `shape` and returns what they add to the bound of all of
+    /// them. O(`ops`) expected time.
+    pub(crate) fn extend_growth(
+        &self,
+        shape: &mut crate::plan::GroupShape,
+        ops: &[BatchOp],
+    ) -> GrowthBound {
+        let nodes = shape.nodes.len();
+        let before = crate::plan::touched(&shape.pushes, ops);
+        let mut engine_ops = Vec::with_capacity(ops.len());
+        for op in ops {
+            let ends = match *op {
+                BatchOp::AddNode(node) => [Some(node), None],
+                BatchOp::Link(a, b) if a != b => {
+                    *shape.pushes.entry(a).or_default() += 1;
+                    *shape.pushes.entry(b).or_default() += 1;
+                    [Some(a), Some(b)]
+                }
+                _ => [None, None],
+            };
+            for node in ends.into_iter().flatten() {
+                if !self.nodes.contains_key(&node) && shape.nodes.insert(node) {
+                    engine_ops.push(BatchOp::AddNode(node));
+                }
+            }
+            if matches!(op, BatchOp::Link(..) | BatchOp::Cut(..)) {
+                engine_ops.push(*op);
+            }
+        }
+        let mut bound = self.engine.extend_growth(&mut shape.engine, &engine_ops);
+        bound.add(
+            memory::map_growth(&self.nodes, shape.nodes.len())
+                .saturating_sub(memory::map_growth(&self.nodes, nodes)),
+        );
+        for (node, count) in before {
+            let (len, capacity) = self.nodes.get(&node).map_or((0, 0), |record| {
+                (record.incident.len(), record.incident.capacity())
+            });
+            let growth = |count| memory::vec_growth(len, capacity, count, size_of::<Incidence>());
+            let after = shape.pushes.get(&node).copied().unwrap_or(0);
+            bound.add(growth(after).saturating_sub(growth(count)));
         }
         bound
     }

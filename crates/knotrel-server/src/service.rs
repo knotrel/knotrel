@@ -857,7 +857,7 @@ pub(crate) struct ServiceInner {
 /// clears the mark only on normal completion, while still holding the lock.
 /// Queued jobs therefore cannot observe state left by a panicked worker.
 pub(crate) struct GraphState {
-    graph: ServiceGraph,
+    pub(crate) graph: ServiceGraph,
     /// Revision, generation, source cursor, feeder session and lease,
     /// synchronization status and deduplication window: the runtime's
     /// concrete synchronization state of this graph (WP-R PR 3 of #156).
@@ -878,7 +878,12 @@ pub(crate) struct GraphState {
     id: std::borrow::Cow<'static, str>,
     /// The commit path of a durable (`knotrel/wal`) graph (ADR 0019); `None`
     /// for every other graph. Its position is `sync`'s version.
-    durable: Option<knotrel_runtime::DurableLog>,
+    pub(crate) durable: Option<knotrel_runtime::DurableLog>,
+    /// The tables of the last planned commit group (ADR 0049), for the next.
+    pub(crate) spare_planner: crate::plan::SparePlanner,
+    /// Commits every group under the exclusive lock, for comparisons.
+    #[cfg(test)]
+    pub(crate) never_plans: bool,
 }
 
 /// Group commit of a durable graph's writes (ADR 0019 decision 4): one sync
@@ -891,6 +896,10 @@ impl knotrel_runtime::GroupCommit for GraphState {
         self.durable
             .as_mut()
             .map_or(Ok(()), |log| log.sync().map(drop))
+    }
+
+    fn plan_group(&self) -> Option<Box<dyn knotrel_runtime::GroupPlan<Self>>> {
+        crate::plan::DurablePlan::new(self).map(|plan| Box::new(plan) as _)
     }
 }
 
@@ -911,6 +920,7 @@ impl knotrel_runtime::Footprint for GraphState {
                     .as_ref()
                     .map_or(0, |log| log.window().allocated_bytes()),
             )
+            .saturating_add(self.spare_planner.allocated_bytes())
     }
 }
 
@@ -932,7 +942,7 @@ impl GraphState {
     /// The upfront bound of a durable batch: the engine's bound for `ops`,
     /// plus, with an idempotency key, the window entry the record adds:
     /// key, digest and the bound of `operations` outcomes (#295).
-    fn durable_growth(
+    pub(crate) fn durable_growth(
         &self,
         ops: &[knotrel_core::BatchOp],
         stamp: Option<(u64, u64)>,
@@ -1064,6 +1074,9 @@ impl GraphState {
             restored: None,
             id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
             durable: None,
+            spare_planner: crate::plan::SparePlanner::default(),
+            #[cfg(test)]
+            never_plans: false,
         }
     }
 
@@ -1078,6 +1091,9 @@ impl GraphState {
             restored: None,
             id: std::borrow::Cow::Borrowed(DEFAULT_GRAPH_ID),
             durable: Some(opened.log),
+            spare_planner: crate::plan::SparePlanner::default(),
+            #[cfg(test)]
+            never_plans: false,
         };
         if id != DEFAULT_GRAPH_ID {
             state.set_graph_id(id);
@@ -1134,8 +1150,8 @@ impl GraphState {
         })
     }
 
-    /// One mutating request on a durable graph, under the exclusive lock and
-    /// inside a group commit ([`knotrel_runtime::Job::write_group`]): the
+    /// One mutating request on a durable graph that cannot be planned
+    /// (`plan.rs`), under the exclusive lock and inside a group commit: the
     /// sync and the response follow once the whole group is staged.
     ///
     /// With an idempotency stamp, a committed key answers its stored
@@ -1149,7 +1165,7 @@ impl GraphState {
     /// request's own thread: one writer runs the batches of a whole group,
     /// and the allocator keeps the free pages of the largest group each
     /// thread ran.
-    fn apply_durable(
+    pub(crate) fn apply_durable(
         &mut self,
         operations: Vec<Operation>,
         encoded: Vec<u8>,
@@ -1166,23 +1182,10 @@ impl GraphState {
                     // The record's outcomes were checked when it was read
                     // or encoded by this build; an undecodable one is a
                     // conflict rather than a fabricated answer.
-                    //
-                    // The answer is the original one: the state version
-                    // (and so the ETag) is the position the batch committed
-                    // at, as its record and the window hold it, not the
-                    // graph's current version, so that the documented
-                    // arithmetic (start = version - changes) holds. The
-                    // window's positions follow the log's: a replace
-                    // shifts both, a restore or a move keeps both.
-                    return crate::durable::decode_outcomes(&entry.outcomes).map_or(
-                        DurableAnswer::KeyReused,
-                        |outcomes| {
-                            let mut metadata =
-                                self.response_metadata(ServerMode::Standalone, instance_id);
-                            metadata.state_version = entry.position.get().to_string();
-                            DurableAnswer::Replayed(ExecutionResult { outcomes, metadata })
-                        },
-                    );
+                    return crate::durable::decode_outcomes(&entry.outcomes)
+                        .map_or(DurableAnswer::KeyReused, |outcomes| {
+                            self.replayed(outcomes, entry.position, instance_id)
+                        });
                 }
                 IdempotencyLookup::Conflict(_) => return DurableAnswer::KeyReused,
                 IdempotencyLookup::Absent => {}
@@ -1211,7 +1214,59 @@ impl GraphState {
             // An error fails the log; the group's commit reports it.
             let _ = log.stage(record);
         }
-        let checkpoint_due = log.checkpoint_due();
+        self.applied(outcomes, instance_id)
+    }
+
+    /// Applies planned `operations` in order, counting each one, and replaces
+    /// each planned outcome in `answers` by the real one. `false` as soon as
+    /// one differs from its plan.
+    pub(crate) fn apply_expecting(
+        &mut self,
+        operations: Vec<Operation>,
+        answers: &mut [Outcome],
+        telemetry: Option<&ServiceTelemetry>,
+    ) -> bool {
+        operations.len() == answers.len()
+            && operations
+                .into_iter()
+                .zip(answers)
+                .all(|(operation, planned)| {
+                    let op = GraphOp::of(&operation);
+                    let outcome = self.apply(operation);
+                    if let Some(telemetry) = telemetry {
+                        telemetry.count_operation(op, &outcome);
+                    }
+                    let agreed = crate::durable::same_outcome(planned, &outcome);
+                    *planned = outcome;
+                    agreed
+                })
+    }
+
+    /// The answer of a retry: the original one, from the outcomes stored with
+    /// its key and the `position` its batch committed at.
+    ///
+    /// The state version (and so the `ETag`) is that position, as the batch's
+    /// record and the window hold it, not the graph's current version, so
+    /// that the documented arithmetic (start = version - changes) holds. The
+    /// window's positions follow the log's: a replace shifts both, a restore
+    /// or a move keeps both.
+    pub(crate) fn replayed(
+        &self,
+        outcomes: Vec<Outcome>,
+        position: knotrel_storage::wal::CommitPosition,
+        instance_id: &str,
+    ) -> DurableAnswer {
+        let mut metadata = self.response_metadata(ServerMode::Standalone, instance_id);
+        metadata.state_version = position.get().to_string();
+        DurableAnswer::Replayed(ExecutionResult { outcomes, metadata })
+    }
+
+    /// The answer of a batch that has just been applied and logged.
+    pub(crate) fn applied(&self, outcomes: Vec<Outcome>, instance_id: &str) -> DurableAnswer {
+        let checkpoint_due = self
+            .durable
+            .as_ref()
+            .is_some_and(knotrel_runtime::DurableLog::checkpoint_due);
         DurableAnswer::Applied {
             result: ExecutionResult {
                 outcomes,
@@ -2628,7 +2683,7 @@ fn import_refusal(error: AdmitError, is_default: bool) -> FeederError {
 }
 
 /// Publishes the live graph's counts while the caller holds its lock.
-fn publish_graph_counts(telemetry: Option<&ServiceTelemetry>, state: &GraphState) {
+pub(crate) fn publish_graph_counts(telemetry: Option<&ServiceTelemetry>, state: &GraphState) {
     if let Some(telemetry) = telemetry {
         telemetry.publish_graph_counts(&state.graph);
     }
@@ -3763,13 +3818,22 @@ impl Service {
             .map_err(|retry_after| ServiceError::Cluster(ClusterRefusal::Moving { retry_after }))
     }
 
+    /// The telemetry a durable write counts in: only the default graph has
+    /// `gauges`.
+    pub(crate) fn durable_telemetry(&self, gauges: bool) -> Option<&ServiceTelemetry> {
+        self.telemetry.as_deref().filter(|_| gauges)
+    }
+
     /// The durable write path of a request containing a mutation (ADR 0019).
     ///
-    /// The batch runs under the exclusive lock inside a group commit
-    /// ([`knotrel_runtime::Job::write_group`]): applied, its record staged,
-    /// then synced once with every write queued on the graph, all before the
-    /// lock is released, so the change is visible only once it is durable
-    /// and the response follows the sync. A retry with a committed
+    /// The batch joins a group commit
+    /// ([`knotrel_runtime::Job::write_planned_fenced`]) with every write
+    /// queued on the graph. A batch of `add_node`, `link` and `cut` is planned
+    /// under the shared lock, its record is synced with no graph lock, and it
+    /// is then applied under the exclusive lock (ADR 0049), so queries run
+    /// during the sync. Any other batch is applied, staged and synced under
+    /// the exclusive lock. Either way the change is visible only once it is
+    /// durable, and the response follows. A retry with a committed
     /// `Idempotency-Key` answers the stored outcomes; the same key with
     /// another request answers [`ServiceError::IdempotencyKeyReused`]. A
     /// failed write or sync fails the graph under the lock and answers
@@ -3789,16 +3853,11 @@ impl Service {
             _ => RequestKind::Batch,
         };
         let encoded = encode_operations(request, &operations);
-        let ops = batch_ops(&operations);
         let stamp = key.map(|key| knotrel_storage::wal::IdempotencyStamp {
             request_digest: request_digest(&encoded),
             key,
         });
         let ticket = self.admit_write(target)?;
-        let stamp_bytes = stamp
-            .as_ref()
-            .map(|stamp| (stamp.key.len() as u64, stamp.request_digest.len() as u64));
-        let operation_count = operations.len();
         let (admitted, job_guard) = self.admit_on(target, Lane::Shared)?;
         let job = admitted.start().await;
         let worker_target = target.clone();
@@ -3827,25 +3886,17 @@ impl Service {
             let timer = LockTimer::new(clock.as_ref(), lifecycle);
             let worker = service.clone();
             let gauges = worker_target.is_default();
-            // Allocated here, not by the writer that runs the group.
-            let outcomes = Vec::with_capacity(operation_count);
-            let answer = job.write_group_fenced(
-                &timer,
-                move |state| state.durable_growth(&ops, stamp_bytes, operation_count),
-                move |state| {
-                    let telemetry = worker.telemetry.as_deref().filter(|_| gauges);
-                    let answer = state.apply_durable(
-                        operations,
-                        encoded,
-                        stamp,
-                        outcomes,
-                        telemetry,
-                        &instance_id,
-                    );
-                    publish_graph_counts(telemetry, state);
-                    answer
-                },
+            // Built here, so that the answer's buffer is allocated by this
+            // thread and not by the writer that runs the group.
+            let write = crate::plan::DurableWrite::new(
+                operations,
+                encoded,
+                stamp,
+                worker,
+                gauges,
+                instance_id,
             );
+            let answer = job.write_planned_fenced(&timer, write);
             lifecycle.check_worker_post_lock_hook();
             panic_guard.success = true;
             match answer {

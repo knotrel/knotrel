@@ -519,6 +519,7 @@ impl core::marker::UnsafeUnpin for knotrel_runtime::DurabilityError
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurabilityError
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurabilityError
 pub fn knotrel_runtime::DurabilityError::cause(&self) -> &knotrel_storage::wal::WalError
+pub fn knotrel_runtime::DurabilityError::diverged() -> Self
 pub struct knotrel_runtime::DurableLog { /* private fields */ }
 impl core::fmt::Debug for knotrel_runtime::DurableLog
 impl core::marker::Freeze for knotrel_runtime::DurableLog
@@ -529,6 +530,8 @@ impl core::marker::UnsafeUnpin for knotrel_runtime::DurableLog
 impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::DurableLog
 impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::DurableLog
 impl knotrel_runtime::GroupCommit for knotrel_runtime::DurableLog
+pub fn knotrel_runtime::DurableLog::adopt(&mut self, record: &knotrel_storage::wal::LogRecord) -> core::result::Result<(), knotrel_runtime::DurabilityError>
+pub fn knotrel_runtime::DurableLog::appender(&self) -> knotrel_runtime::LogAppender
 pub fn knotrel_runtime::DurableLog::begin_checkpoint(&self) -> core::option::Option<knotrel_runtime::CheckpointTicket>
 pub fn knotrel_runtime::DurableLog::bytes_since_checkpoint(&self) -> u64
 pub fn knotrel_runtime::DurableLog::checkpoint_due(&self) -> bool
@@ -742,6 +745,7 @@ pub fn knotrel_runtime::GraphHandle::limits(&self) -> knotrel_runtime::Admission
 pub fn knotrel_runtime::GraphHandle::load_failure(&self) -> core::option::Option<knotrel_runtime::LoadError>
 pub fn knotrel_runtime::GraphHandle::quarantine(&self) -> bool
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::query_limiter_for_test(&self) -> core::option::Option<&alloc::sync::Arc<tokio::sync::semaphore::Semaphore>>
+#[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::queued_writes(&self) -> usize
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::raw_read(&self) -> impl core::ops::deref::Deref<Target = S> + '_
 #[cfg(feature = "test-support")] pub fn knotrel_runtime::GraphHandle::raw_write(&self) -> impl core::ops::deref::DerefMut<Target = S> + '_
 pub fn knotrel_runtime::GraphHandle::read_now<R>(&self, work: impl core::ops::function::FnOnce(&S) -> R) -> core::result::Result<R, knotrel_runtime::GraphUnavailable>
@@ -976,6 +980,12 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::GraphUnavailable
 pub trait knotrel_runtime::GroupCommit
 pub type knotrel_runtime::GroupCommit::Error: core::clone::Clone + core::marker::Send + core::marker::Sync + 'static
 pub fn knotrel_runtime::GroupCommit::commit(&mut self) -> core::result::Result<(), <Self as knotrel_runtime::GroupCommit>::Error>
+pub fn knotrel_runtime::GroupCommit::plan_group(&self) -> core::option::Option<alloc::boxed::Box<dyn knotrel_runtime::GroupPlan<Self>>> where Self: core::marker::Sized
+pub trait knotrel_runtime::GroupPlan<S: knotrel_runtime::GroupCommit>: core::any::Any
+pub fn knotrel_runtime::GroupPlan::diverged(&self) -> <S as knotrel_runtime::GroupCommit>::Error
+pub fn knotrel_runtime::GroupPlan::finish(&mut self, _state: &mut S)
+pub fn knotrel_runtime::GroupPlan::is_full(&self) -> bool
+pub fn knotrel_runtime::GroupPlan::persist(&mut self) -> core::result::Result<(), <S as knotrel_runtime::GroupCommit>::Error>
 #[non_exhaustive] pub enum knotrel_runtime::GroupWriteError<E>
 impl<E: core::clone::Clone> core::clone::Clone for knotrel_runtime::GroupWriteError<E>
 impl<E: core::cmp::Eq> core::cmp::Eq for knotrel_runtime::GroupWriteError<E>
@@ -1082,6 +1092,7 @@ pub fn knotrel_runtime::Job::write<R>(&self, observer: &impl knotrel_runtime::Lo
 pub fn knotrel_runtime::Job::write_fenced<R>(&self, observer: &impl knotrel_runtime::LockObserver, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::FencedError<R, knotrel_runtime::GraphUnavailable>>
 pub fn knotrel_runtime::Job::write_group<R: core::marker::Send + 'static>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth + core::marker::Send + 'static, work: impl core::ops::function::FnOnce(&mut S) -> R + core::marker::Send + 'static) -> core::result::Result<R, knotrel_runtime::GroupWriteError<<S as knotrel_runtime::GroupCommit>::Error>>
 pub fn knotrel_runtime::Job::write_group_fenced<R: core::marker::Send + 'static>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth + core::marker::Send + 'static, work: impl core::ops::function::FnOnce(&mut S) -> R + core::marker::Send + 'static) -> core::result::Result<R, knotrel_runtime::FencedError<R, knotrel_runtime::GroupWriteError<<S as knotrel_runtime::GroupCommit>::Error>>>
+pub fn knotrel_runtime::Job::write_planned_fenced<B: knotrel_runtime::PlannedBatch<S>>(&self, observer: &impl knotrel_runtime::LockObserver, batch: B) -> core::result::Result<<B as knotrel_runtime::PlannedBatch>::Answer, knotrel_runtime::FencedError<<B as knotrel_runtime::PlannedBatch>::Answer, knotrel_runtime::GroupWriteError<<S as knotrel_runtime::GroupCommit>::Error>>>
 pub fn knotrel_runtime::Job::write_reserving<R>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::WriteError>
 pub fn knotrel_runtime::Job::write_reserving_fenced<R>(&self, observer: &impl knotrel_runtime::LockObserver, growth: impl core::ops::function::FnOnce(&S) -> knotrel_runtime::Growth, work: impl core::ops::function::FnOnce(&mut S) -> R) -> core::result::Result<R, knotrel_runtime::FencedError<R, knotrel_runtime::WriteError>>
 pub struct knotrel_runtime::KindError;
@@ -1177,6 +1188,16 @@ pub trait knotrel_runtime::LockObserver
 pub fn knotrel_runtime::LockObserver::before_lock(&self)
 pub fn knotrel_runtime::LockObserver::lock_acquired(&self)
 pub fn knotrel_runtime::LockObserver::lock_released(&self)
+pub struct knotrel_runtime::LogAppender { /* private fields */ }
+impl core::fmt::Debug for knotrel_runtime::LogAppender
+impl core::marker::Freeze for knotrel_runtime::LogAppender
+impl core::marker::Send for knotrel_runtime::LogAppender
+impl core::marker::Sync for knotrel_runtime::LogAppender
+impl core::marker::Unpin for knotrel_runtime::LogAppender
+impl core::marker::UnsafeUnpin for knotrel_runtime::LogAppender
+impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::LogAppender
+impl !core::panic::unwind_safe::UnwindSafe for knotrel_runtime::LogAppender
+pub fn knotrel_runtime::LogAppender::persist(&mut self, records: &[knotrel_storage::wal::LogRecord]) -> core::result::Result<(), knotrel_runtime::DurabilityError>
 #[non_exhaustive] pub enum knotrel_runtime::LookupError
 impl core::clone::Clone for knotrel_runtime::LookupError
 impl core::clone::TrivialClone for knotrel_runtime::LookupError
@@ -1316,6 +1337,14 @@ pub knotrel_runtime::Persistence::Snapshot
 pub knotrel_runtime::Persistence::Wal
 pub fn knotrel_runtime::Persistence::as_str(self) -> &'static str
 pub fn knotrel_runtime::Persistence::parse(token: &str) -> core::option::Option<Self>
+pub trait knotrel_runtime::PlannedBatch<S: knotrel_runtime::GroupCommit>: core::marker::Send + 'static
+pub type knotrel_runtime::PlannedBatch::Answer: core::marker::Send + 'static
+pub fn knotrel_runtime::PlannedBatch::apply(self, state: &mut S, plan: &mut dyn core::any::Any) -> core::option::Option<<Self as knotrel_runtime::PlannedBatch>::Answer>
+pub fn knotrel_runtime::PlannedBatch::growth(&self, state: &S) -> knotrel_runtime::Growth
+pub fn knotrel_runtime::PlannedBatch::plan(&mut self, state: &S, plan: &mut dyn core::any::Any)
+pub fn knotrel_runtime::PlannedBatch::plannable(&self) -> bool
+pub fn knotrel_runtime::PlannedBatch::planned_growth(&self, state: &S, plan: &mut dyn core::any::Any) -> knotrel_runtime::Growth
+pub fn knotrel_runtime::PlannedBatch::run(self, state: &mut S) -> <Self as knotrel_runtime::PlannedBatch>::Answer
 pub struct knotrel_runtime::ReadinessWord
 impl core::clone::Clone for knotrel_runtime::ReadinessWord
 impl core::clone::TrivialClone for knotrel_runtime::ReadinessWord

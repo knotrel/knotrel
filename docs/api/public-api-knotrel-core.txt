@@ -33,6 +33,22 @@ pub knotrel_core::BatchOp::SetEdgeEnabled::2: bool
 pub knotrel_core::BatchOp::SetNodeActive(knotrel_core::NodeId, bool)
 pub knotrel_core::BatchOp::SetNodeActive::0: knotrel_core::NodeId
 pub knotrel_core::BatchOp::SetNodeActive::1: bool
+pub struct knotrel_core::BatchPlanner { /* private fields */ }
+impl core::default::Default for knotrel_core::BatchPlanner
+impl core::fmt::Debug for knotrel_core::BatchPlanner
+impl core::marker::Freeze for knotrel_core::BatchPlanner
+impl core::marker::Send for knotrel_core::BatchPlanner
+impl core::marker::Sync for knotrel_core::BatchPlanner
+impl core::marker::Unpin for knotrel_core::BatchPlanner
+impl core::marker::UnsafeUnpin for knotrel_core::BatchPlanner
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::BatchPlanner
+impl core::panic::unwind_safe::UnwindSafe for knotrel_core::BatchPlanner
+pub fn knotrel_core::BatchPlanner::add_node(&mut self, graph: &impl knotrel_core::Plannable, node: knotrel_core::NodeId) -> core::result::Result<bool, knotrel_core::GraphError>
+pub fn knotrel_core::BatchPlanner::allocated_bytes(&self) -> u64
+pub fn knotrel_core::BatchPlanner::clear(&mut self)
+pub fn knotrel_core::BatchPlanner::cut(&mut self, graph: &impl knotrel_core::Plannable, source: knotrel_core::NodeId, target: knotrel_core::NodeId) -> core::result::Result<bool, knotrel_core::GraphError>
+pub fn knotrel_core::BatchPlanner::growth(&mut self, graph: &impl knotrel_core::Plannable, ops: &[knotrel_core::BatchOp]) -> knotrel_core::GrowthBound
+pub fn knotrel_core::BatchPlanner::link(&mut self, graph: &impl knotrel_core::Plannable, source: knotrel_core::NodeId, target: knotrel_core::NodeId) -> core::result::Result<bool, knotrel_core::GraphError>
 pub struct knotrel_core::BfsWorkspace { /* private fields */ }
 impl core::default::Default for knotrel_core::BfsWorkspace
 impl core::fmt::Debug for knotrel_core::BfsWorkspace
@@ -54,6 +70,7 @@ impl core::marker::Unpin for knotrel_core::ConnectivityGraph
 impl core::marker::UnsafeUnpin for knotrel_core::ConnectivityGraph
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::ConnectivityGraph
 impl core::panic::unwind_safe::UnwindSafe for knotrel_core::ConnectivityGraph
+impl knotrel_core::Plannable for knotrel_core::ConnectivityGraph
 pub fn knotrel_core::ConnectivityGraph::add_node(&mut self, node: knotrel_core::NodeId) -> core::result::Result<bool, knotrel_core::GraphError>
 pub fn knotrel_core::ConnectivityGraph::allocated_bytes(&self) -> u64
 pub fn knotrel_core::ConnectivityGraph::as_compact(&self) -> core::option::Option<&knotrel_core::Graph>
@@ -402,6 +419,7 @@ impl core::marker::Unpin for knotrel_core::LifecycleGraph
 impl core::marker::UnsafeUnpin for knotrel_core::LifecycleGraph
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::LifecycleGraph
 impl core::panic::unwind_safe::UnwindSafe for knotrel_core::LifecycleGraph
+impl knotrel_core::Plannable for knotrel_core::LifecycleGraph
 pub fn knotrel_core::LifecycleGraph::active_node_count(&self) -> usize
 pub fn knotrel_core::LifecycleGraph::add_node(&mut self, node: knotrel_core::NodeId) -> core::result::Result<bool, knotrel_core::GraphError>
 pub fn knotrel_core::LifecycleGraph::allocated_bytes(&self) -> u64
@@ -469,6 +487,7 @@ impl core::panic::unwind_safe::RefUnwindSafe for knotrel_core::NodeSpec
 impl core::panic::unwind_safe::UnwindSafe for knotrel_core::NodeSpec
 pub knotrel_core::NodeSpec::active: bool
 pub knotrel_core::NodeSpec::node: knotrel_core::NodeId
+pub trait knotrel_core::Plannable: knotrel_core::plan::sealed::Source
 pub struct knotrel_core::ReferenceGraph { /* private fields */ }
 impl core::default::Default for knotrel_core::ReferenceGraph
 impl core::fmt::Debug for knotrel_core::ReferenceGraph

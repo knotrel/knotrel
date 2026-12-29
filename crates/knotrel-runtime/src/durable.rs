@@ -1,5 +1,6 @@
 //! The durable commit path of a `knotrel/wal` graph
-//! ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md)).
+//! ([ADR 0019](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0019-durable-writes.md),
+//! [ADR 0049](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0049-reads-during-a-durable-commit.md)).
 //!
 //! A [`DurableLog`] lives inside the graph's state `S`, under the graph lock,
 //! next to the engine. It owns the graph's log store, its checkpoint store and
@@ -7,7 +8,19 @@
 //!
 //! # Commit path
 //!
-//! For each mutating request the writer, holding the exclusive graph lock:
+//! A change becomes visible, and is answered, only after its record is durable
+//! (ADR 0019, decision 3). There are two ways to do that.
+//!
+//! **Planned** (ADR 0049), for groups whose outcomes can be computed without
+//! changing the engine. The writer with the graph's turn computes the outcomes
+//! and builds the records under the shared lock, appends and syncs them with
+//! [`LogAppender::persist`] and no graph lock, then under the exclusive lock
+//! applies each batch and [adopts](DurableLog::adopt) its record. Readers run
+//! during the sync and see the state before the group. See
+//! [`GroupPlan`](crate::GroupPlan).
+//!
+//! **Locked**, for every other write. The writer, holding the exclusive graph
+//! lock:
 //!
 //! 1. classifies the request's idempotency key with [`DurableLog::lookup`];
 //! 2. applies the batch to the engine (validation, graph limits and memory
@@ -18,12 +31,12 @@
 //! 4. [syncs](DurableLog::sync) the log once for every staged record, still
 //!    holding the lock, and only then releases the lock and responds.
 //!
-//! Readers take the same lock, so a change becomes visible only after its
-//! record is durable (decision 3). [`Job::write_group`](crate::Job::write_group)
-//! runs steps 1–3 for every write queued on the graph and step 4 once for all
-//! of them (decision 4, group commit).
+//! [`Job::write_group`](crate::Job::write_group) runs steps 1–3 for every write
+//! queued on the graph and step 4 once for all of them (ADR 0019, decision 4,
+//! group commit).
 //!
-//! Any error of steps 3 or 4 fails the log for good ([`DurableLog::is_failed`])
+//! Any error while appending or syncing, or a planned batch that cannot be
+//! applied with the outcomes already in the log, fails the log for good ([`DurableLog::is_failed`])
 //! and the graph must be failed before its lock is released (decision 5): the
 //! in-memory state then holds batches whose durability is unknown, and it is
 //! never served again. The sync is never retried; the graph comes back only
@@ -96,6 +109,18 @@ impl DurabilityError {
     #[must_use]
     pub fn cause(&self) -> &WalError {
         &self.cause
+    }
+
+    /// The error of a graph that could not apply a durable group of writes as
+    /// planned ([`GroupPlan::diverged`](crate::GroupPlan::diverged)): its
+    /// memory is behind its log, so it must be failed and recovered.
+    #[must_use]
+    pub fn diverged() -> Self {
+        Self {
+            cause: WalError::InvalidRecord(
+                "a durable write could not be applied to the graph in memory as planned".into(),
+            ),
+        }
     }
 }
 
@@ -301,6 +326,44 @@ impl DurableLog {
         }
     }
 
+    /// A handle that appends and syncs records with no graph lock, for writes
+    /// that are planned but not applied yet ([ADR 0049]). Until every record
+    /// is [adopted](Self::adopt), nothing else may write to the log: the
+    /// caller has the graph's turn ([`Job::write_planned_fenced`]).
+    ///
+    /// [ADR 0049]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0049-reads-during-a-durable-commit.md
+    /// [`Job::write_planned_fenced`]: crate::Job::write_planned_fenced
+    #[must_use]
+    pub fn appender(&self) -> LogAppender {
+        LogAppender {
+            shared: Arc::clone(&self.shared),
+            position: self.position,
+        }
+    }
+
+    /// Records that the batch of `record`, already durable through a
+    /// [`LogAppender`], has just been applied: moves the position and adds its
+    /// key to the window.
+    ///
+    /// # Errors
+    ///
+    /// A [`DurabilityError`] if the record does not start at
+    /// [`Self::position`] or its key is already in the window. The log is
+    /// failed from then on.
+    pub fn adopt(&mut self, record: &LogRecord) -> Result<(), DurabilityError> {
+        self.check()?;
+        if record.before != self.position {
+            return Err(self.fail(WalError::PositionMismatch {
+                expected: self.position,
+                found: record.before,
+            }));
+        }
+        self.position = record.after;
+        self.window
+            .observe(record)
+            .map_err(|error| self.fail(error))
+    }
+
     /// Log bytes written after the newest published checkpoint: the sizes of
     /// the segments holding a record after it (so it can exceed the records'
     /// own size by up to one segment).
@@ -365,6 +428,56 @@ impl DurableLog {
         let error = DurabilityError { cause };
         self.failure = Some(error.clone());
         error
+    }
+}
+
+/// Appends and syncs records before their batches are applied; see
+/// [`DurableLog::appender`].
+pub struct LogAppender {
+    shared: Arc<Shared>,
+    /// After the last appended record.
+    position: CommitPosition,
+}
+
+impl fmt::Debug for LogAppender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LogAppender")
+            .field("graph_id", &self.shared.graph_id)
+            .field("position", &self.position)
+            .finish()
+    }
+}
+
+impl LogAppender {
+    /// Appends `records` in order, then syncs once. Does nothing without
+    /// records.
+    ///
+    /// # Errors
+    ///
+    /// A [`DurabilityError`] for any refusal or failure of the log. Whether
+    /// the records are durable is then unknown, and the graph must be failed.
+    pub fn persist(&mut self, records: &[LogRecord]) -> Result<(), DurabilityError> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let failed = |cause| DurabilityError { cause };
+        for record in records {
+            if record.before != self.position {
+                return Err(failed(WalError::PositionMismatch {
+                    expected: self.position,
+                    found: record.before,
+                }));
+            }
+            self.shared.log.append(record).map_err(failed)?;
+            self.position = record.after;
+        }
+        match self.shared.log.sync().map_err(failed)? {
+            durable if durable == self.position => Ok(()),
+            durable => Err(failed(WalError::PositionMismatch {
+                expected: self.position,
+                found: durable,
+            })),
+        }
     }
 }
 

@@ -694,7 +694,7 @@ every condition below holds.** Exposing the Knotrel listener itself to them
 - **CPU time and graph-lock time per request are not bounded.** The rate
   limit bounds how many requests an identity sends, not what each one costs:
   a batch of 1024 operations, a costly query on a large graph or an import
-  holds the graph lock (exclusively, for writes) for its whole run, and every
+  holds the graph lock (exclusively, for writes) while it runs, and every
   request of that graph waits behind it until `KNOTREL_REQUEST_TIMEOUT_MS`.
   Mitigations are deployment choices: small graphs per tenant, few clients
   with `mutate`, `KNOTREL_MAX_CONCURRENT_QUERIES`, and the gateway's own

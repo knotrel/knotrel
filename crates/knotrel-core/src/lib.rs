@@ -360,6 +360,8 @@ mod memory;
 pub use hdt::{HdtGraph, HdtStats};
 pub use hdt_profile::{HdtLevelStorage, HdtStorageStats};
 pub use memory::{BatchOp, GrowthBound};
+mod plan;
+pub use plan::{BatchPlanner, Plannable};
 mod reference;
 pub use configuration::{ConnectivityGraph, EngineConfig, GraphLimits};
 pub use dynamic::{ForestGraph, ForestStats};

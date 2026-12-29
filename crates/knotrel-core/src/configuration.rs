@@ -358,32 +358,56 @@ impl ConnectivityGraph {
             batch.record(self, op);
         }
         let mut bound = GrowthBound::NONE;
-        let new_nodes = batch.new_nodes.len();
-        match &self.backend {
-            Backend::Compact(graph) => {
-                bound.add(graph.growth(new_nodes, batch.pushes.iter().map(|(&n, &k)| (n, k))))
-            }
-            Backend::EulerTour(graph) => {
-                bound.add(graph.growth(new_nodes, batch.links, batch.cuts))
-            }
-            Backend::Hdt(graph) => {
-                bound.add(graph.growth(new_nodes, batch.links));
-                if batch.cuts > 0 {
-                    bound.open();
-                }
-            }
-            Backend::ClusterForest(graph) => {
-                bound.add(graph.growth(
-                    new_nodes,
-                    batch.links,
-                    batch.pushes.iter().map(|(&n, &k)| (n, k)),
-                ));
-                if batch.cuts > 0 || batch.links > 0 {
-                    bound.open();
-                }
-            }
+        bound.add(self.shape_bytes(batch.counts(), batch.pushes.iter().map(|(&n, &k)| (n, k))));
+        if batch.lifecycle || self.opens(batch.links, batch.cuts) {
+            bound.open();
         }
-        if batch.lifecycle {
+        bound
+    }
+
+    /// The bound's bytes for `new_nodes` registrations, `links` insertions,
+    /// `cuts` removals and `pushes` adjacency insertions per vertex. The part
+    /// of the pushes is a sum over the vertices.
+    fn shape_bytes(
+        &self,
+        (new_nodes, links, cuts): (usize, usize, usize),
+        pushes: impl Iterator<Item = (NodeId, usize)>,
+    ) -> u64 {
+        match &self.backend {
+            Backend::Compact(graph) => graph.growth(new_nodes, pushes),
+            Backend::EulerTour(graph) => graph.growth(new_nodes, links, cuts),
+            Backend::Hdt(graph) => graph.growth(new_nodes, links),
+            Backend::ClusterForest(graph) => graph.growth(new_nodes, links, pushes),
+        }
+    }
+
+    /// Whether so many links and cuts can grow the engine beyond the bound.
+    fn opens(&self, links: usize, cuts: usize) -> bool {
+        match &self.backend {
+            Backend::Compact(_) | Backend::EulerTour(_) => false,
+            Backend::Hdt(_) => cuts > 0,
+            Backend::ClusterForest(_) => cuts > 0 || links > 0,
+        }
+    }
+
+    /// Adds `ops` to the batches in `shape` and returns what they add to the
+    /// bound of all of them. O(`ops`) expected time.
+    pub(crate) fn extend_growth(&self, shape: &mut BatchShape, ops: &[BatchOp]) -> GrowthBound {
+        let counts = shape.counts();
+        let pushes = crate::plan::touched(&shape.pushes, ops);
+        let before = self.shape_bytes(counts, pushes.iter().map(|(&n, &k)| (n, k)));
+        for op in ops {
+            shape.record(self, op);
+        }
+        let after = self.shape_bytes(
+            shape.counts(),
+            pushes
+                .keys()
+                .map(|&n| (n, shape.pushes.get(&n).copied().unwrap_or(0))),
+        );
+        let mut bound = GrowthBound::NONE;
+        bound.add(after.saturating_sub(before));
+        if self.opens(shape.links - counts.1, shape.cuts - counts.2) {
             bound.open();
         }
         bound
@@ -726,8 +750,47 @@ pub(crate) struct BatchShape {
 }
 
 impl BatchShape {
-    fn key(a: NodeId, b: NodeId) -> (NodeId, NodeId) {
+    pub(crate) fn key(a: NodeId, b: NodeId) -> (NodeId, NodeId) {
         (a.min(b), a.max(b))
+    }
+
+    /// New nodes, links and cuts.
+    fn counts(&self) -> (usize, usize, usize) {
+        (self.new_nodes.len(), self.links, self.cuts)
+    }
+
+    /// Forgets every batch and keeps the tables.
+    pub(crate) fn clear(&mut self) {
+        self.new_nodes.clear();
+        self.pushes.clear();
+        self.removed.clear();
+        self.added.clear();
+        (self.links, self.cuts, self.lifecycle) = (0, 0, false);
+    }
+
+    /// Heap bytes of the tables.
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        [
+            crate::plan::set_bytes(&self.new_nodes),
+            crate::memory::map_bytes(&self.pushes),
+            crate::plan::set_bytes(&self.removed),
+            crate::plan::set_bytes(&self.added),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+
+    /// Upper bound of the tables' growth for `ops` more operations.
+    pub(crate) fn own_growth(&self, ops: usize) -> u64 {
+        let ends = ops.saturating_mul(2);
+        [
+            crate::plan::set_growth(&self.new_nodes, ends),
+            crate::memory::map_growth(&self.pushes, ends),
+            crate::plan::set_growth(&self.removed, ops),
+            crate::plan::set_growth(&self.added, ops),
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
     }
 
     pub(crate) fn node(&mut self, graph: &ConnectivityGraph, node: NodeId) {

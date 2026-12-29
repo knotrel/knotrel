@@ -124,12 +124,12 @@ pub use catalog::{
     CataloguedGraph, CreationKey, DataLayout, GraphCatalog, GraphDirs, GraphKind, KindError,
     Persistence, StartupReport,
 };
-pub use commit::{GroupCommit, GroupWriteError};
+pub use commit::{GroupCommit, GroupPlan, GroupWriteError, PlannedBatch};
 pub use deletion::{Deletion, DrainOutcome};
 pub use durable::{
     CheckpointError, CheckpointReport, CheckpointTicket, DurabilityError, DurableLog,
-    DurableOptions, DurableStores, Recovered, RecoveryError, RecoveryReport, open_checkpointed,
-    recover,
+    DurableOptions, DurableStores, LogAppender, Recovered, RecoveryError, RecoveryReport,
+    open_checkpointed, recover,
 };
 pub use fence::{
     FencedError, Fencing, LeaseClock, Ownership, OwnershipLease, OwnershipProvider, Refusal,
