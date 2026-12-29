@@ -259,14 +259,13 @@ cluster ID, so the first safeguard does not apply. It also rolls back
 ownership: graphs moved after the snapshot are named under their old owner,
 and copies whose recorded epoch no longer matches are quarantined. Graphs
 created after the snapshot have no entry, so their copies are quarantined
-too. If etcd must be restored, stop every Knotrel node first, take a backup of
-each node's data directory (and its graphs' backups), and plan the recovery
-before starting any node again.
+too. Do not start nodes on a restored etcd.
 
-Replacing etcd with a new cluster on purpose cannot be done in place yet: a
-node whose data directory recorded the old cluster never joins the new one.
-The only way today is to start the node with a new data directory and restore
-its graphs from backups.
+**If etcd is lost, or only an old snapshot of it is left**, stop every node and
+[rebuild the catalog](cluster-operations.md#etcd-is-lost-rebuilding-the-catalog)
+on a new etcd cluster from the nodes' data directories (new in 1.9,
+experimental, control-plane layout 2). The same procedure replaces etcd with a
+new cluster on purpose.
 
 **What happens when etcd is unavailable.** Each node holds a 10 second lease in
 etcd, renewed every 3 seconds. A node that cannot renew stops serving its

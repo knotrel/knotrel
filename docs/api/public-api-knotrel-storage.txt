@@ -818,6 +818,7 @@ impl core::marker::Unpin for knotrel_storage::catalog::CatalogError
 impl core::marker::UnsafeUnpin for knotrel_storage::catalog::CatalogError
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::CatalogError
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::CatalogError
+pub knotrel_storage::catalog::CatalogError::AwaitingRepin
 pub knotrel_storage::catalog::CatalogError::Corrupt(knotrel_storage::CorruptKind)
 pub knotrel_storage::catalog::CatalogError::Corrupt::0: knotrel_storage::CorruptKind
 pub knotrel_storage::catalog::CatalogError::CreationRefused(knotrel_storage::catalog::CreationDecision)
@@ -968,9 +969,13 @@ impl core::marker::UnsafeUnpin for knotrel_storage::catalog::LocalCatalogStore
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_storage::catalog::LocalCatalogStore
 impl core::panic::unwind_safe::UnwindSafe for knotrel_storage::catalog::LocalCatalogStore
 impl knotrel_storage::catalog::CatalogStore for knotrel_storage::catalog::LocalCatalogStore
+pub fn knotrel_storage::catalog::LocalCatalogStore::clear_rebuild_mark(&self) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::LocalCatalogStore::dir(&self) -> &std::path::Path
 pub fn knotrel_storage::catalog::LocalCatalogStore::format_version(&self) -> u16
+pub fn knotrel_storage::catalog::LocalCatalogStore::is_marked_for_rebuild(&self) -> core::result::Result<bool, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::LocalCatalogStore::mark_for_rebuild(&self) -> core::result::Result<(), knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::LocalCatalogStore::open(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::catalog::LocalCatalogOptions) -> core::result::Result<Self, knotrel_storage::catalog::CatalogError>
+pub fn knotrel_storage::catalog::LocalCatalogStore::open_for_rebuild(dir: impl core::convert::AsRef<std::path::Path>, options: knotrel_storage::catalog::LocalCatalogOptions) -> core::result::Result<Self, knotrel_storage::catalog::CatalogError>
 pub fn knotrel_storage::catalog::LocalCatalogStore::options(&self) -> &knotrel_storage::catalog::LocalCatalogOptions
 pub const knotrel_storage::catalog::MAX_CATALOG_BYTES: u64 = 67_108_864u64
 pub const knotrel_storage::catalog::MAX_CREATION_ENTRIES_PER_TENANT: usize = 256usize
@@ -1667,3 +1672,4 @@ pub knotrel_storage::wal::WindowEntry::position: knotrel_storage::wal::CommitPos
 pub knotrel_storage::wal::WindowEntry::request_digest: alloc::vec::Vec<u8>
 pub fn knotrel_storage::wal::retained_floor(published: &[knotrel_storage::wal::CommitPosition]) -> core::option::Option<knotrel_storage::wal::CommitPosition>
 pub fn knotrel_storage::wal::segment_deletable(segment: &knotrel_storage::wal::SegmentInfo, floor: core::option::Option<knotrel_storage::wal::CommitPosition>, holds: &[knotrel_storage::wal::CommitPosition]) -> bool
+pub fn knotrel_storage::wal::verify_log(dir: impl core::convert::AsRef<std::path::Path>, graph_id: &str, options: &knotrel_storage::wal::LocalLogOptions) -> core::result::Result<knotrel_storage::wal::RecoveryReport, knotrel_storage::wal::WalError>

@@ -18,7 +18,7 @@ use crate::migration::test_support::*;
 /// The steps of a move on the destination, in order. A test crashes the
 /// destination right after one of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Step {
+pub(crate) enum Step {
     /// The intent file is written.
     Intent,
     /// The migration record is open.
@@ -54,7 +54,7 @@ const STEPS: [Step; 9] = [
 ];
 
 /// Runs the move of `id` from n0 to the node of `n1` until `stop`.
-async fn run_until(n1: &Node, id: &str, stop: Step) {
+pub(crate) async fn run_until(n1: &Node, id: &str, stop: Step) {
     let (graphs, root) = (Graphs::new(&n1.config), root(n1));
     let this = prepared(n1, &graphs, id, &root).await;
     this.record_intent().unwrap();
@@ -182,7 +182,7 @@ async fn a_destination_crash_at_any_step_ends_with_one_owner() {
 }
 
 /// A destination that keeps its lease (see [`Build::keep_lease`]).
-fn destination() -> Build {
+pub(crate) fn destination() -> Build {
     Build {
         keep_lease: true,
         ..Build::default()
@@ -199,7 +199,7 @@ fn source() -> Build {
 /// routes: for the tests whose move must commit. Under a short bound, a
 /// slow runner can let the bound pass while the destination publishes its
 /// copy, and the source then aborts the move before the commit.
-fn patient_source() -> Build {
+pub(crate) fn patient_source() -> Build {
     source_bounded(crate::ClusterSettings::MAX_CUTOVER_TIMEOUT)
 }
 
@@ -576,7 +576,7 @@ async fn an_installation_starts_over_after_an_earlier_attempt() {
 /// is committed; with `linked`, also links the copy's snapshot into the
 /// graph's directory, as the installation does before it publishes the
 /// graph.
-async fn commit_image(n1: &Node, id: &str, linked: bool) {
+pub(crate) async fn commit_image(n1: &Node, id: &str, linked: bool) {
     let (graphs, root) = (Graphs::new(&n1.config), root(n1));
     let this = prepared(n1, &graphs, id, &root).await;
     assert_eq!(this.kind, Kind::Image);

@@ -111,6 +111,7 @@ pub(crate) mod leftovers;
 pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
+pub(crate) mod rebuild;
 pub(crate) mod telemetry;
 
 /// The lease time-to-live and renewal pacing of a node.
@@ -624,7 +625,9 @@ impl std::fmt::Display for PinError {
                 "the data directory belongs to etcd cluster {recorded:016x}, but \
                  KNOTREL_CLUSTER_ETCD_ENDPOINTS reach etcd cluster {found}: check the \
                  endpoints. A rebuilt or restored etcd is another cluster, which this \
-                 node's ownership records do not apply to"
+                 node's ownership records do not apply to: if the old etcd is lost, rebuild \
+                 the catalog (docs/cluster-operations.md, `knotrel-server cluster \
+                 rebuild-catalog` and `cluster repin`)"
             ),
             Self::Record(error) => write!(
                 f,

@@ -259,6 +259,7 @@ impl core::marker::UnsafeUnpin for knotrel_runtime::CataloguedGraph
 impl core::panic::unwind_safe::RefUnwindSafe for knotrel_runtime::CataloguedGraph
 impl core::panic::unwind_safe::UnwindSafe for knotrel_runtime::CataloguedGraph
 pub knotrel_runtime::CataloguedGraph::dirs: knotrel_runtime::GraphDirs
+pub fn knotrel_runtime::CataloguedGraph::from_entry(layout: &knotrel_runtime::DataLayout, entry: &knotrel_storage::catalog::CatalogGraph) -> core::result::Result<Self, alloc::string::String>
 pub knotrel_runtime::CataloguedGraph::id: knotrel_runtime::GraphId
 pub knotrel_runtime::CataloguedGraph::kind: knotrel_runtime::GraphKind
 pub fn knotrel_runtime::CataloguedGraph::new(layout: &knotrel_runtime::DataLayout, id: knotrel_runtime::GraphId, tenant: knotrel_runtime::TenantId, kind: knotrel_runtime::GraphKind, residency: knotrel_runtime::Residency, record: knotrel_runtime::GraphRecord) -> core::result::Result<Self, knotrel_runtime::KindError>
@@ -266,6 +267,7 @@ pub knotrel_runtime::CataloguedGraph::ownership: core::option::Option<knotrel_st
 pub knotrel_runtime::CataloguedGraph::record: knotrel_runtime::GraphRecord
 pub knotrel_runtime::CataloguedGraph::residency: knotrel_runtime::Residency
 pub knotrel_runtime::CataloguedGraph::tenant: knotrel_runtime::TenantId
+pub fn knotrel_runtime::CataloguedGraph::to_entry(&self) -> core::result::Result<knotrel_storage::catalog::CatalogGraph, knotrel_runtime::CatalogWriteError>
 pub fn knotrel_runtime::CataloguedGraph::with_ownership(self, stamp: knotrel_storage::catalog::OwnershipStamp) -> Self
 #[non_exhaustive] pub enum knotrel_runtime::CheckpointError
 impl core::clone::Clone for knotrel_runtime::CheckpointError

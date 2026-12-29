@@ -255,6 +255,137 @@ fn lock(dir: &Path) -> Result<File, WalError> {
     }
 }
 
+/// What reading a log directory found ([`scan`]).
+struct Scan {
+    segments: Vec<Segment>,
+    report: RecoveryReport,
+    /// The offset of the last segment's torn tail and the file's length.
+    truncate_at: Option<(u64, u64)>,
+}
+
+/// Reads and verifies every segment in `dir`, in order. Changes nothing.
+fn scan(
+    fs: &dyn Fs,
+    dir: &Path,
+    graph_id: &str,
+    options: &LocalLogOptions,
+) -> Result<Scan, WalError> {
+    let names = fs.list(dir).map_err(|e| WalError::io(IoOp::List, &e))?;
+    let mut bases = Vec::new();
+    bases.extend(names.iter().filter_map(|name| parse_segment_name(name)));
+    if bases.is_empty() {
+        return Err(WalError::NotFound);
+    }
+    bases.sort_unstable();
+
+    let mut segments: Vec<Segment> = Vec::with_capacity(bases.len());
+    let mut report = RecoveryReport {
+        first: bases[0],
+        last: bases[0],
+        segments: bases.len(),
+        records: 0,
+        truncated_bytes: 0,
+    };
+    let max_body = u64::from(options.max_record_bytes);
+    let last_index = bases.len() - 1;
+    let mut truncate_at = None;
+    for (index, &name_base) in bases.iter().enumerate() {
+        let path = dir.join(segment_name(name_base));
+        let (reader, file_len) = fs.open(&path).map_err(|e| WalError::io(IoOp::Open, &e))?;
+        let mut reader = SegmentReader::new(reader, file_len, name_base);
+        let base = reader.header(graph_id)?;
+        let corrupt = |offset, kind| WalError::Corrupt {
+            segment: name_base,
+            offset,
+            kind,
+        };
+        if base != name_base {
+            return Err(corrupt(0, CorruptKind::InvalidValue));
+        }
+        if let Some(previous) = segments.last()
+            && previous.end != base
+        {
+            return Err(corrupt(0, CorruptKind::PositionGap));
+        }
+        let mut segment = Segment {
+            base,
+            end: base,
+            records: 0,
+            size: reader.position(),
+            durable_end: base,
+            durable_size: 0,
+            durable_records: 0,
+        };
+        loop {
+            match reader.next(max_body)? {
+                Next::End => break,
+                Next::Record { record, offset } => {
+                    if record.before != segment.end {
+                        return Err(corrupt(offset, CorruptKind::PositionGap));
+                    }
+                    segment.end = record.after;
+                    segment.records += 1;
+                    segment.size = reader.position();
+                }
+                Next::Torn { offset, kind } => {
+                    if index != last_index {
+                        return Err(corrupt(offset, kind));
+                    }
+                    // A damaged frame followed by a frame that verifies
+                    // is in the middle of the log, not its torn tail.
+                    if kind == CorruptKind::Checksum {
+                        match reader.next(max_body) {
+                            Ok(Next::Record { .. }) | Err(WalError::RecordTooLarge { .. }) => {
+                                return Err(corrupt(offset, kind));
+                            }
+                            Ok(_) | Err(WalError::Corrupt { .. }) => {}
+                            Err(other) => return Err(other),
+                        }
+                    }
+                    truncate_at = Some((offset, file_len));
+                    break;
+                }
+            }
+        }
+        segment.mark_durable();
+        report.records += segment.records;
+        segments.push(segment);
+    }
+    report.last = segments[last_index].end;
+    Ok(Scan {
+        segments,
+        report,
+        truncate_at,
+    })
+}
+
+/// Verifies the log of graph `graph_id` in `dir` as
+/// [`LocalLogStore::open`] does, without changing or locking it: the caller
+/// makes sure that nothing writes it. In the report,
+/// [`RecoveryReport::truncated_bytes`] is what an open would remove. Reads
+/// every record: `O(log bytes)` time, memory for one record. New in 1.9.0,
+/// Experimental.
+///
+/// # Errors
+///
+/// As [`LocalLogStore::open`], without the lock's.
+pub fn verify_log(
+    dir: impl AsRef<Path>,
+    graph_id: &str,
+    options: &LocalLogOptions,
+) -> Result<RecoveryReport, WalError> {
+    check_graph_id(graph_id)?;
+    let dir = dir.as_ref();
+    if !dir.is_dir() {
+        return Err(WalError::NotFound);
+    }
+    let mut scan = scan(&RealFs, dir, graph_id, options)?;
+    if let Some((offset, file_len)) = scan.truncate_at {
+        scan.report.truncated_bytes = file_len - offset;
+    }
+    Ok(scan.report)
+}
+
 impl LocalLogStore {
     /// Creates the empty log of graph `graph_id` at position `base` in `dir`
     /// (creating the directory if needed), with its first segment durable,
@@ -390,95 +521,18 @@ impl LocalLogStore {
         }
         let lock = lock(dir)?;
         let names = fs.list(dir).map_err(|e| WalError::io(IoOp::List, &e))?;
-        let mut bases = Vec::new();
-        for name in &names {
-            if is_temp_name(name) {
-                remove_if_present(fs.as_ref(), &dir.join(name))
-                    .map_err(|e| WalError::io(IoOp::Remove, &e))?;
-            } else if let Some(base) = parse_segment_name(name) {
-                bases.push(base);
-            }
+        for name in names.iter().filter(|name| is_temp_name(name)) {
+            remove_if_present(fs.as_ref(), &dir.join(name))
+                .map_err(|e| WalError::io(IoOp::Remove, &e))?;
         }
-        if bases.is_empty() {
-            return Err(WalError::NotFound);
-        }
-        bases.sort_unstable();
+        let Scan {
+            segments,
+            mut report,
+            truncate_at,
+        } = scan(fs.as_ref(), dir, graph_id, &options)?;
+        let last_index = segments.len() - 1;
 
-        let mut segments: Vec<Segment> = Vec::with_capacity(bases.len());
-        let mut report = RecoveryReport {
-            first: bases[0],
-            last: bases[0],
-            segments: bases.len(),
-            records: 0,
-            truncated_bytes: 0,
-        };
-        let max_body = u64::from(options.max_record_bytes);
-        let last_index = bases.len() - 1;
-        let mut truncate_at = None;
-        for (index, &name_base) in bases.iter().enumerate() {
-            let path = dir.join(segment_name(name_base));
-            let (reader, file_len) = fs.open(&path).map_err(|e| WalError::io(IoOp::Open, &e))?;
-            let mut reader = SegmentReader::new(reader, file_len, name_base);
-            let base = reader.header(graph_id)?;
-            let corrupt = |offset, kind| WalError::Corrupt {
-                segment: name_base,
-                offset,
-                kind,
-            };
-            if base != name_base {
-                return Err(corrupt(0, CorruptKind::InvalidValue));
-            }
-            if let Some(previous) = segments.last()
-                && previous.end != base
-            {
-                return Err(corrupt(0, CorruptKind::PositionGap));
-            }
-            let mut segment = Segment {
-                base,
-                end: base,
-                records: 0,
-                size: reader.position(),
-                durable_end: base,
-                durable_size: 0,
-                durable_records: 0,
-            };
-            loop {
-                match reader.next(max_body)? {
-                    Next::End => break,
-                    Next::Record { record, offset } => {
-                        if record.before != segment.end {
-                            return Err(corrupt(offset, CorruptKind::PositionGap));
-                        }
-                        segment.end = record.after;
-                        segment.records += 1;
-                        segment.size = reader.position();
-                    }
-                    Next::Torn { offset, kind } => {
-                        if index != last_index {
-                            return Err(corrupt(offset, kind));
-                        }
-                        // A damaged frame followed by a frame that verifies
-                        // is in the middle of the log, not its torn tail.
-                        if kind == CorruptKind::Checksum {
-                            match reader.next(max_body) {
-                                Ok(Next::Record { .. }) | Err(WalError::RecordTooLarge { .. }) => {
-                                    return Err(corrupt(offset, kind));
-                                }
-                                Ok(_) | Err(WalError::Corrupt { .. }) => {}
-                                Err(other) => return Err(other),
-                            }
-                        }
-                        truncate_at = Some((offset, file_len));
-                        break;
-                    }
-                }
-            }
-            segment.mark_durable();
-            report.records += segment.records;
-            segments.push(segment);
-        }
-
-        let last_path = dir.join(segment_name(bases[last_index]));
+        let last_path = dir.join(segment_name(segments[last_index].base));
         let mut active = fs
             .open_append(&last_path)
             .map_err(|e| WalError::io(IoOp::Open, &e))?;
@@ -490,7 +544,6 @@ impl LocalLogStore {
         }
         // Whatever survived the crash becomes durable before it is visible.
         active.sync().map_err(|e| WalError::io(IoOp::Sync, &e))?;
-        report.last = segments[last_index].end;
 
         let store = Self {
             dir: dir.to_path_buf(),

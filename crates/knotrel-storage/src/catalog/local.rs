@@ -497,6 +497,10 @@ pub struct LocalCatalogStore {
     version: AtomicU16,
 }
 
+/// The file that marks a data directory whose inventory was taken for a
+/// rebuild of the cluster's catalog (ADR 0053 decision 2).
+const REBUILD_MARK: &str = "catalog-rebuild.mark";
+
 /// The file name of catalog `sequence`.
 fn catalog_name(sequence: u64) -> String {
     format!("{CATALOG_PREFIX}{sequence:0SEQUENCE_DIGITS$}{CATALOG_SUFFIX}")
@@ -571,6 +575,110 @@ impl LocalCatalogStore {
         fs: Box<dyn Fs>,
     ) -> Result<Self, CatalogError> {
         fs::create_dir_all(dir).map_err(|e| io_error(IoOp::CreateDir, &e))?;
+        let store = Self::open_locked(dir, options, fs)?;
+        if store.is_marked_for_rebuild()? {
+            return Err(CatalogError::AwaitingRepin);
+        }
+        Ok(store)
+    }
+
+    /// Opens the existing data directory `dir` of a stopped cluster node for
+    /// a rebuild of the cluster's catalog
+    /// ([ADR 0053](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0053-rebuilding-the-catalog-and-releasing-copies.md)):
+    /// as [`open`](Self::open), and accepts a directory marked by
+    /// [`mark_for_rebuild`](Self::mark_for_rebuild), which every other open
+    /// refuses. New in 1.9.0, Experimental.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open); [`CatalogError::Io`] too if `dir` does not
+    /// exist.
+    pub fn open_for_rebuild(
+        dir: impl AsRef<Path>,
+        options: LocalCatalogOptions,
+    ) -> Result<Self, CatalogError> {
+        Self::open_for_rebuild_with(dir.as_ref(), options, Box::new(RealFs))
+    }
+
+    /// [`open_for_rebuild`](Self::open_for_rebuild) with an injected file
+    /// system.
+    pub(crate) fn open_for_rebuild_with(
+        dir: &Path,
+        options: LocalCatalogOptions,
+        fs: Box<dyn Fs>,
+    ) -> Result<Self, CatalogError> {
+        fs::read_dir(dir).map_err(|e| io_error(IoOp::List, &e))?;
+        let store = Self::open_locked(dir, options, fs)?;
+        if store.holds(crate::upgrade::MARKER_FILE)? {
+            return Err(CatalogError::UpgradeUnfinished);
+        }
+        Ok(store)
+    }
+
+    /// Whether the directory holds the file `name`.
+    fn holds(&self, name: &str) -> Result<bool, CatalogError> {
+        let names = self
+            .fs
+            .list(&self.dir)
+            .map_err(|e| io_error(IoOp::List, &e))?;
+        Ok(names.iter().any(|found| found == name))
+    }
+
+    /// Whether the directory waits for a rebuild of the cluster's catalog
+    /// ([`mark_for_rebuild`](Self::mark_for_rebuild)).
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Io`] if the directory cannot be listed.
+    pub fn is_marked_for_rebuild(&self) -> Result<bool, CatalogError> {
+        self.holds(REBUILD_MARK)
+    }
+
+    /// Marks the directory durably: from then on only
+    /// [`open_for_rebuild`](Self::open_for_rebuild) opens it, so a server
+    /// cannot change what the inventory described. Marking it again changes
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Io`] if the mark cannot be written.
+    pub fn mark_for_rebuild(&self) -> Result<(), CatalogError> {
+        if self.is_marked_for_rebuild()? {
+            // An earlier run may have stopped before the directory's sync.
+            return self
+                .fs
+                .sync_dir(&self.dir)
+                .map_err(|e| io_error(IoOp::SyncDir, &e));
+        }
+        let temp = self.dir.join(format!("{REBUILD_MARK}{TEMP_SUFFIX}"));
+        remove_if_present(self.fs.as_ref(), &temp).map_err(|e| io_error(IoOp::Remove, &e))?;
+        let target = self.dir.join(REBUILD_MARK);
+        publish_atomically(self.fs.as_ref(), &self.dir, &temp, &target, b"1\n")
+            .map_err(|(op, e)| io_error(op, &e))
+    }
+
+    /// Removes the mark of [`mark_for_rebuild`](Self::mark_for_rebuild)
+    /// durably, if there is one.
+    ///
+    /// # Errors
+    ///
+    /// [`CatalogError::Io`] if it cannot be removed: the directory may
+    /// still be marked.
+    pub fn clear_rebuild_mark(&self) -> Result<(), CatalogError> {
+        remove_if_present(self.fs.as_ref(), &self.dir.join(REBUILD_MARK))
+            .map_err(|e| io_error(IoOp::Remove, &e))?;
+        self.fs
+            .sync_dir(&self.dir)
+            .map_err(|e| io_error(IoOp::SyncDir, &e))
+    }
+
+    /// Takes the lock of the existing directory `dir` and removes leftover
+    /// temporary catalog files, whatever marks the directory holds.
+    fn open_locked(
+        dir: &Path,
+        options: LocalCatalogOptions,
+        fs: Box<dyn Fs>,
+    ) -> Result<Self, CatalogError> {
         let lock = match try_lock(&dir.join(LOCK_FILE)) {
             Ok(Some(file)) => file,
             Ok(None) => return Err(CatalogError::Locked),

@@ -2394,3 +2394,221 @@ async fn layout2_one_write_role_check_notices_an_exclusion() {
     assert!(!cluster.has_valid_lease());
     assert!(reasons(&n1).await.contains(&"excluded".to_owned()));
 }
+
+/// Runs `knotrel-server cluster <args>` on the stopped node `name`, whose
+/// data directory is `dir`, with that node's settings for this etcd.
+async fn node_command(
+    env: &Env,
+    name: &str,
+    dir: &TempDir,
+    args: &[&str],
+) -> Result<String, String> {
+    let password = env.file(
+        &format!("{name}.password"),
+        format!("{name}-password").as_bytes(),
+    );
+    let endpoints = env.endpoints.join(",");
+    let lookup = |setting: &str| match setting {
+        "KNOTREL_DATA_DIR" => Some(dir.0.display().to_string()),
+        "KNOTREL_CLUSTER_NODE_ID" => Some(name.to_owned()),
+        "KNOTREL_CLUSTER_ETCD_ENDPOINTS" => Some(endpoints.clone()),
+        "KNOTREL_CLUSTER_ETCD_CA_FILE" => Some(env.ca.display().to_string()),
+        "KNOTREL_CLUSTER_ETCD_CERT_FILE" => Some(env.cert.display().to_string()),
+        "KNOTREL_CLUSTER_ETCD_KEY_FILE" => Some(env.key.display().to_string()),
+        "KNOTREL_CLUSTER_ETCD_AUTH" => Some("password".to_owned()),
+        "KNOTREL_CLUSTER_ETCD_PASSWORD_FILE" => Some(password.display().to_string()),
+        _ => None,
+    };
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let mut out = Vec::new();
+    crate::run_operator_command(&args, &lookup, &mut out)
+        .await
+        .map_err(|error| error.to_string())?;
+    let text = String::from_utf8(out).unwrap();
+    eprint!("{name}$ cluster {}\n{text}", args.join(" "));
+    Ok(text)
+}
+
+/// The etcd cluster ID this environment's endpoints reach.
+async fn etcd_id(env: &Env) -> String {
+    let root = env.file("root", ROOT_PASSWORD.as_bytes());
+    let auth = knotrel_cluster::EtcdAuth::password("root", root);
+    let any = ClusterNodeId::new("any").unwrap();
+    let read = knotrel_cluster::read_catalog_rebuild(&env.config(), &auth, &any, 128);
+    read.await.unwrap().0.to_string()
+}
+
+/// Asserts that `result` was refused with a message containing `text`.
+#[track_caller]
+fn refused_with(result: Result<String, String>, text: &str) {
+    let message = result.expect_err("a refusal");
+    assert!(message.contains(text), "expected {text:?}: {message}");
+}
+
+/// Publishes the local catalog of `dir` with every recorded epoch changed
+/// by `change`, as a server that ran in between would have.
+fn change_epochs(dir: &TempDir, change: impl Fn(u64) -> u64) {
+    use knotrel_storage::catalog::{Catalog, CatalogStore, LocalCatalogStore};
+    let store = LocalCatalogStore::open_for_rebuild(&dir.0, Default::default()).unwrap();
+    let old = store.load().unwrap();
+    let graphs = old.graphs().cloned().map(|mut graph| {
+        if let Some(stamp) = &mut graph.ownership {
+            stamp.epoch = change(stamp.epoch);
+        }
+        graph
+    });
+    let mut catalog = Catalog::from_parts(graphs, old.creations().to_vec()).unwrap();
+    catalog
+        .set_etcd_cluster_id(old.etcd_cluster_id().unwrap())
+        .unwrap();
+    store.publish(&catalog).unwrap();
+}
+
+/// The recovery of a lost etcd (ADR 0053 part A) end to end. A graph moves
+/// from n1 to n2 after the last etcd snapshot, then etcd is lost. The
+/// restored snapshot, which names n1 as the owner, is refused by the nodes
+/// and by the rebuild; on a new, empty etcd the rebuild finds every graph
+/// where it was, and the nodes serve every acknowledged write.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn layout2_a_lost_etcd_is_rebuilt_from_the_nodes_inventories() {
+    let Some(env) = Env::read() else {
+        return;
+    };
+    let operator = env.reset().await;
+    let (p1, k1) = env.provision(&operator, "n1", false).await;
+    let (p2, k2) = env.provision(&operator, "n2", false).await;
+    let dirs = [
+        Arc::new(TempDir::new("l2-rebuild-n1")),
+        Arc::new(TempDir::new("l2-rebuild-n2")),
+    ];
+    let (n1, r1) = env.process("n1", p1, k1, Arc::clone(&dirs[0])).await;
+    let (n2, r2) = env.process("n2", p2, k2, Arc::clone(&dirs[1])).await;
+    let moved = create(&n1, json!({"mode": "durable"})).await;
+    let stays = create(&n2, json!({"mode": "durable"})).await;
+    link(&n1, &moved, 0).await;
+    link(&n2, &stays, 0).await;
+    let managed = crate::migration::test_support::fed(&n1, 2).await;
+    let path = format!("/v1/graphs/{managed}/snapshots");
+    let (status, body) = post_json(&n1.app, &path, json!({})).await;
+    assert!(status.is_success(), "{body}");
+    let managed_at = position(&n1, &managed).await;
+
+    // The last etcd snapshot, restored later; then the graph moves and
+    // accepts a write the snapshot knows nothing of.
+    let hook = PathBuf::from(std::env::var("KNOTREL_TEST_L2_HOOKS").unwrap()).join("restore.sh");
+    let restored =
+        tokio::task::spawn_blocking(move || std::process::Command::new(hook).status().unwrap());
+    assert!(restored.await.unwrap().success());
+    move_to(&n1, &moved, "n2", 2).await;
+    serving(&n2, &moved, 10).await;
+    let moved_at = position(&n2, &moved).await;
+    // n1 deletes its copy; kept, it would refuse a later move back.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let kept = || n1.cluster().data_dir().catalog().snapshot();
+    while kept().graph(&moved).is_some() {
+        assert!(Instant::now() < deadline, "n1 keeps the moved graph");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for (node, runtime) in [(n1, r1), (n2, r2)] {
+        tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap();
+        drop(node);
+    }
+
+    let lost = etcd_id(&env).await;
+    let new = Env {
+        endpoints: vec![std::env::var("KNOTREL_TEST_L2_RESTORE").unwrap()],
+        ..env.clone()
+    };
+    let id = etcd_id(&new).await;
+    assert_ne!(id, lost);
+    let files = ["n1", "n2"].map(|name| new.secrets.join(format!("{name}.inventory")));
+    for ((name, dir), file) in ["n1", "n2"].into_iter().zip(&dirs).zip(&files) {
+        std::fs::remove_file(file).ok();
+        let out = file.to_str().unwrap();
+        let taken = node_command(&new, name, dir, &["inventory", "--out", out]).await;
+        assert_eq!(field(&taken.unwrap(), "unusable_copies"), "0");
+    }
+    let [f1, f2] = files.each_ref().map(|file| file.to_str().unwrap());
+    let rebuild = |last: &'static str| {
+        let args = ["rebuild-catalog", "--nodes", "n1,n2", "--inventory", f1];
+        [&args[..], &["--inventory", f2, "--disks-intact", last]].concat()
+    };
+    // The restored snapshot is no base for a rebuild, and no node joins it.
+    refused_with(
+        cluster_command(&new, &rebuild("--yes")).await,
+        "holds more than",
+    );
+    refused_with(
+        node_command(&new, "n1", &dirs[0], &["repin", &id, "--yes"]).await,
+        "holds no rebuilt catalog",
+    );
+
+    // A new, empty etcd, provisioned.
+    let operator = new.reset().await;
+    let (p1, k1) = new.provision(&operator, "n1", false).await;
+    let (p2, k2) = new.provision(&operator, "n2", false).await;
+    let without_n2 = &rebuild("--yes")[..5];
+    let without_n2 = [without_n2, &["--disks-intact", "--yes"]].concat();
+    refused_with(cluster_command(&new, &without_n2).await, "n2");
+    refused_with(
+        cluster_command(&env, &rebuild("--yes")).await,
+        "already belong to",
+    );
+    let done = cluster_command(&new, &rebuild("--yes")).await.unwrap();
+    assert_eq!(field(&done, "graphs"), "3");
+    assert!(
+        done.contains(&format!("{moved} owner n2 epoch 2")),
+        "{done}"
+    );
+
+    refused_with(
+        node_command(&new, "n1", &dirs[0], &["repin", &lost, "--yes"]).await,
+        "reach etcd cluster",
+    );
+    refused_with(
+        node_command(&env, "n1", &dirs[0], &["repin", &id, "--yes"]).await,
+        "reach etcd cluster",
+    );
+    change_epochs(&dirs[0], |epoch| epoch + 1);
+    refused_with(
+        node_command(&new, "n1", &dirs[0], &["repin", &id, "--yes"]).await,
+        "changed after the inventory",
+    );
+    change_epochs(&dirs[0], |epoch| epoch - 1);
+    for (name, dir) in ["n1", "n2"].into_iter().zip(&dirs) {
+        for expected in ["next: start the node", "already_repinned: true"] {
+            let text = node_command(&new, name, dir, &["repin", &id, "--yes"])
+                .await
+                .unwrap();
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+
+    let limit = Duration::from_secs(60);
+    let n1 = new.node_on("n1", p1, k1, Some(Arc::clone(&dirs[0]))).await;
+    let n2 = new.node_on("n2", p2, k2, Some(Arc::clone(&dirs[1]))).await;
+    owned_by(&n1, &managed, "n1", 2, limit).await;
+    owned_by(&n1, &moved, "n2", 3, limit).await;
+    owned_by(&n1, &stays, "n2", 2, limit).await;
+    assert_eq!(position(&n2, &moved).await, moved_at);
+    // Restored from its snapshot, as after any restart: a new generation,
+    // not ready before its feeder's next barrier.
+    let restored = send(
+        &n1,
+        "GET",
+        &format!("/v1/graphs/{managed}/stats"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(restored.body["edge_count"], managed_at.1);
+    assert_ne!(restored.body["sync_status"], "ready");
+    serves_with(&n2, &moved, &[0, 10], 20).await;
+    serves_with(&n2, &stays, &[0], 20).await;
+    // The new cluster works as any other: the graph moves again.
+    move_to(&n2, &moved, "n1", 4).await;
+    serving(&n1, &moved, 30).await;
+}
