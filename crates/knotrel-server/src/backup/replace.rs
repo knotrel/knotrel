@@ -134,17 +134,13 @@ async fn prepare(
     let handle = crate::cluster::owned_graph(service, &tenant, id)
         .await
         .map_err(|response| *response)?;
+    // Refused first while the graph moves, then admitted again after the
+    // wait for a turn: a move's cutover does not wait for that.
+    drop(admit(service, &handle).await?);
     let share = backups.share()?;
     let body: ReplaceBody = serde_json::from_slice(body).map_err(body_invalid)?;
     let turn = share.job().await;
-    let write = match service.cluster() {
-        Some(cluster) => Some(
-            crate::migration::source::admit_replace(cluster, handle.id())
-                .await
-                .map_err(|response| *response)?,
-        ),
-        None => None,
-    };
+    let write = admit(service, &handle).await?;
     let mark = backups.begin(handle.id())?;
     Ok(ReplaceRequest {
         handle,
@@ -155,6 +151,21 @@ async fn prepare(
         _mark: mark,
         _write: write,
     })
+}
+
+/// In cluster mode, the ticket that a move's cutover of the graph waits for,
+/// or the refusal while a move is open.
+async fn admit(
+    service: &Service,
+    handle: &GraphHandle<GraphState>,
+) -> Result<Option<crate::migration::source::WriteTicket>, Response> {
+    match service.cluster() {
+        Some(cluster) => crate::migration::source::admit_replace(cluster, handle.id())
+            .await
+            .map(Some)
+            .map_err(|response| *response),
+        None => Ok(None),
+    }
 }
 
 /// 422 for a body that is not `{"backup_id": "..."}`.

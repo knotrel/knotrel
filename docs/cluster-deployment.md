@@ -1120,6 +1120,10 @@ A backup that answered 503 may still have been published. Read it with
 `MANIFEST` that no backup is writing is what a failed one left: it is never
 listed or restored, and you can delete it.
 
+A new backup can be read by name from every node at once. NFS clients cache
+directory contents, so it may take up to a minute to appear in another node's
+listing with the default mount options.
+
 A backup name is used once in the shared directory, whichever node takes it:
 the second answers 409 `backup_exists`. The default name contains the graph's
 identifier and the time.
