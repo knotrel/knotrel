@@ -129,6 +129,7 @@ mod graph_data;
 mod graphs;
 mod internal;
 mod lifecycle;
+mod listener_tls;
 mod logging;
 mod metrics;
 mod migration;
@@ -339,6 +340,10 @@ fn build_router_from_service(
         middleware,
         routing::{get, post},
     };
+    assert!(
+        config.listener_tls().is_none() || config.authentication().gateway().is_none(),
+        "gateway identity headers are not trusted on a TLS listener"
+    );
     let graph_resources = std::sync::Arc::new(graphs::Graphs::new(&config));
     // In cluster mode the owner completes the deletions other nodes mark,
     // and the node leaves the cluster once a graceful shutdown drained.
@@ -359,9 +364,14 @@ fn build_router_from_service(
     let ready_lifecycle = lifecycle.clone();
     let cluster_ready_lifecycle = lifecycle.clone();
     let request_timeout = config.request_timeout();
-    let metrics = config
-        .metrics_enabled()
-        .then(|| metrics::Metrics::new(service.clone(), lifecycle.clone(), &backups));
+    let metrics = config.metrics_enabled().then(|| {
+        metrics::Metrics::new(
+            service.clone(),
+            lifecycle.clone(),
+            &backups,
+            config.listener_tls().map(|tls| &**tls),
+        )
+    });
     let mut router = axum::Router::new()
         .route(
             api::Route::Health.as_str(),

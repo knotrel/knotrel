@@ -52,14 +52,19 @@ async fn serve() -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = tokio::net::TcpListener::bind(address).await?;
     let (stop_sender, stop_receiver) = tokio::sync::oneshot::channel();
     tokio::spawn(forward_signals(signals, stop_sender));
-    if exposed {
+    if exposed && config.tls() {
+        tracing::warn!(
+            "listening on a non-loopback address with TLS, which does not identify clients: \
+             every client that can connect can read and change the graphs"
+        );
+    } else if exposed {
         tracing::warn!(
             "listening on a non-loopback address; v0.1.0 has no authentication, \
              authorization or TLS and is unsupported for untrusted clients"
         );
     }
     tracing::info!(
-        address = %listener.local_addr()?, engine = engine.as_str(),
+        address = %listener.local_addr()?, tls = config.tls(), engine = engine.as_str(),
         experimental = engine.is_experimental(), max_pending_jobs,
         max_nodes = ?graph_limits.max_nodes, max_edges = ?graph_limits.max_edges,
         max_connections = config.max_connections(),

@@ -3556,6 +3556,8 @@ experimental knotrel_server::ServerConfig::tenant_max_graphs
 experimental knotrel_server::ServerConfig::tenant_max_pending_jobs
 experimental knotrel_server::ServerConfig::with_import_stall_timeout
 experimental knotrel_server::ServerConfig::with_tenant_quotas
+experimental knotrel_server::ServerConfig::with_tls
+experimental knotrel_server::ServerConfig::tls
 stable       impl core::clone::Clone for knotrel_server::ServerConfig
 stable       impl core::default::Default for knotrel_server::ServerConfig
 stable       impl core::fmt::Debug for knotrel_server::ServerConfig

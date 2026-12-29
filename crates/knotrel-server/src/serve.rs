@@ -1,6 +1,6 @@
 //! Accept loop with bounded connections, timeouts and bounded graceful drain.
 
-use crate::{Lifecycle, ServerConfig};
+use crate::{Lifecycle, ServerConfig, listener_tls::ListenerTls};
 use hyper::server::conn::http1;
 use hyper_util::{
     rt::{TokioIo, TokioTimer},
@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
     sync::{Semaphore, watch},
     task::JoinSet,
@@ -74,6 +75,12 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 /// the keep-alive idle wait) are bounded by
 /// [`ServerConfig::header_read_timeout`].
 ///
+/// With [`ServerConfig::with_tls`] every connection must first complete a TLS
+/// handshake, also within [`ServerConfig::header_read_timeout`]; it counts
+/// toward the connection limit meanwhile. A connection beyond the limit is
+/// then closed without an answer, and one still in its handshake when the
+/// drain begins is closed like an idle one.
+///
 /// When `shutdown` completes the lifecycle moves to [`crate::Phase::Draining`].
 /// Idle connections are closed, connections with an admitted request finish
 /// that request with `Connection: close`, and connections opened during the
@@ -99,6 +106,11 @@ pub async fn serve(
     let header_read_timeout = config.header_read_timeout();
     let attach_peer = config.authentication().needs_peer();
     crate::auth::log_trust_conditions(config);
+    // Dropped, and so stopped, when this call returns.
+    let mut reloads = JoinSet::new();
+    if let Some(tls) = config.listener_tls() {
+        reloads.spawn(ListenerTls::reload_regularly(tls));
+    }
     let mut deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     tokio::pin!(shutdown);
     lifecycle.mark_ready();
@@ -154,6 +166,7 @@ pub async fn serve(
                 Ok((stream, peer)) => {
                     admit(
                         stream,
+                        config.listener_tls(),
                         attach_peer.then_some(peer),
                         &permits,
                         &mut tasks,
@@ -171,8 +184,13 @@ pub async fn serve(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one call site, in the accept loop"
+)]
 fn admit(
     stream: TcpStream,
+    tls: Option<&Arc<ListenerTls>>,
     peer: Option<SocketAddr>,
     permits: &Arc<Semaphore>,
     tasks: &mut JoinSet<()>,
@@ -184,42 +202,76 @@ fn admit(
         tracing::warn!("connection limit reached; rejecting connection");
         // Best effort on the raw socket: a fresh socket has an empty send buffer, so the
         // write neither blocks nor needs a readiness event from the reactor.
-        if let Ok(mut raw) = stream.into_std() {
+        // A TLS client could not read it.
+        if tls.is_none()
+            && let Ok(mut raw) = stream.into_std()
+        {
             let _ = std::io::Write::write(&mut raw, &REJECT_CONNECTION);
         }
         return;
     };
-    let app = app.clone();
+    let service = WithPeer {
+        inner: TowerToHyperService::new(app.clone()),
+        peer,
+    };
+    // Two tasks, so that a plain connection does not carry the TLS state.
+    let Some(tls) = tls.map(Arc::clone) else {
+        tasks.spawn(async move {
+            let _permit = permit;
+            serve_connection(stream, service, header_read_timeout, drain).await;
+        });
+        return;
+    };
     tasks.spawn(async move {
         let _permit = permit;
-        let connection = http1::Builder::new()
-            .timer(TokioTimer::new())
-            .header_read_timeout(header_read_timeout)
-            .serve_connection(
-                TokioIo::new(stream),
-                WithPeer {
-                    inner: TowerToHyperService::new(app),
-                    peer,
-                },
-            );
-        tokio::pin!(connection);
-        let result = match drain {
-            Some(mut drain) => {
-                tokio::select! {
-                    result = connection.as_mut() => result,
-                    () = async { let _ = drain.wait_for(|draining| *draining).await; } => {
-                        connection.as_mut().graceful_shutdown();
-                        connection.await
-                    }
-                }
+        let stream = {
+            let mut drain = drain.clone();
+            tokio::select! {
+                stream = tls.accept(stream, header_read_timeout) => stream,
+                () = draining(drain.as_mut()) => None,
             }
-            None => connection.await,
         };
-        if let Err(error) = result {
-            // Client-side aborts and timeouts are routine; keep the detail at debug.
-            tracing::debug!(%error, "connection ended with an error");
+        if let Some(stream) = stream {
+            serve_connection(stream, service, header_read_timeout, drain).await;
         }
     });
+}
+
+/// Completes when the drain begins; never for a connection that was accepted
+/// during it (`None`).
+async fn draining(drain: Option<&mut watch::Receiver<bool>>) {
+    match drain {
+        Some(drain) => {
+            let _ = drain.wait_for(|draining| *draining).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Serves the requests of one connection until it ends, or until the request
+/// in progress is answered once the drain begins.
+async fn serve_connection(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    service: WithPeer<TowerToHyperService<axum::Router>>,
+    header_read_timeout: Duration,
+    mut drain: Option<watch::Receiver<bool>>,
+) {
+    let connection = http1::Builder::new()
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_read_timeout)
+        .serve_connection(TokioIo::new(stream), service);
+    tokio::pin!(connection);
+    let result = tokio::select! {
+        result = connection.as_mut() => result,
+        () = draining(drain.as_mut()) => {
+            connection.as_mut().graceful_shutdown();
+            connection.await
+        }
+    };
+    if let Err(error) = result {
+        // Client-side aborts and timeouts are routine; keep the detail at debug.
+        tracing::debug!(%error, "connection ended with an error");
+    }
 }
 
 /// Attaches the connection's peer address to every request, for the peer

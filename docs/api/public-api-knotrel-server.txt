@@ -255,6 +255,7 @@ pub fn knotrel_server::ServerConfig::tenant_max_executing_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_graphs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_max_pending_jobs(&self) -> usize
 pub fn knotrel_server::ServerConfig::tenant_memory_budget(&self) -> core::option::Option<u64>
+pub fn knotrel_server::ServerConfig::tls(&self) -> bool
 pub fn knotrel_server::ServerConfig::topology_lifecycle(&self) -> bool
 pub async fn knotrel_server::ServerConfig::verify_etcd_cluster(&self) -> core::result::Result<(), knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::wal_checkpoint_bytes(&self) -> u64
@@ -288,6 +289,7 @@ pub fn knotrel_server::ServerConfig::with_snapshot_dir(self, dir: impl core::con
 pub fn knotrel_server::ServerConfig::with_storage_format_upgrade(self, allowed: bool) -> Self
 pub fn knotrel_server::ServerConfig::with_tenant_memory_budget(self, bytes: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_tenant_quotas(self, max_graphs: usize, max_pending_jobs: usize, max_executing_jobs: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ServerConfig::with_tls(self, cert_file: impl core::convert::Into<std::path::PathBuf>, key_file: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_topology_lifecycle(self, enabled: bool) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ServerConfig::with_wal_checkpoint_bytes(self, bytes: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub enum knotrel_server::ServerMode

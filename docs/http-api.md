@@ -35,7 +35,8 @@ The server does not provide any of the following:
 - rollback of earlier operations in a batch, or any transaction spanning
   several requests;
 - request deduplication or exactly-once delivery;
-- authentication, authorization, TLS or protection against untrusted clients.
+- authentication, authorization or TLS by default, or protection against
+  untrusted clients.
   Exposing the service beyond a trusted local boundary is unsupported (see
   [Trust model](#trust-model));
 - cancellation of graph work: a request that times out, or whose client
@@ -78,8 +79,9 @@ defaults above.
 
 ## Trust model
 
-Knotrel has **no TLS**, and **by default no authentication or
-authorization**: the optional [gateway-verified identity](#authentication-opt-in)
+By default Knotrel has **no TLS, authentication or authorization**. TLS on
+the listener is optional ([below](#tls-on-the-client-listener-experimental-new-in-19))
+and does not identify clients. The optional [gateway-verified identity](#authentication-opt-in)
 (experimental, new in 1.3) is off unless `KNOTREL_AUTH=gateway-identity` is
 set. Without it, anyone who can
 open a TCP connection to the listener can read and mutate the graph and, in
@@ -119,6 +121,29 @@ network (trusted network), or a listener reachable only through the gateway or
 the console, as in the gateway example, where Knotrel is reachable from neither
 the host nor other containers. Knotrel 1.0 has no `Host` validation of its own
 (an optional allowlist is a 1.x proposal, [threat model](threat-model.md) N1).
+
+### TLS on the client listener (experimental, new in 1.9)
+
+With `KNOTREL_TLS=server` the client listener accepts only TLS, for
+deployments that have no gateway and whose network is not fully trusted
+([ADR 0036](architecture/0036-client-listener-tls.md),
+[how to set it up](deployment.md#tls-on-the-client-listener)).
+
+- **Everything on the listener uses TLS**, probes and `/metrics` included.
+  There is no plain listener next to it, and a plain HTTP request gets no
+  HTTP answer.
+- **Protocol:** TLS 1.2 and 1.3 with ECDHE and AES-GCM or ChaCha20-Poly1305,
+  HTTP/1.1, no early data.
+- **Clients are not identified.** Everyone who can connect is still trusted
+  with full read and write access. `KNOTREL_AUTH=gateway-identity` therefore
+  fails startup together with it: on a listener open to any client, the
+  identity headers could be forged.
+- **Limits:** a client must complete the handshake within
+  `KNOTREL_HEADER_READ_TIMEOUT_MS`, and its connection counts toward
+  `KNOTREL_MAX_CONNECTIONS` meanwhile. A connection beyond that limit is
+  closed without the 503 `too_many_connections` that a plain listener sends.
+
+### Rules for the listener
 
 - The listener defaults to `127.0.0.1:8080`. A non-loopback `KNOTREL_ADDR`
   (including `0.0.0.0` and `[::]`) fails startup unless
@@ -980,6 +1005,8 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_REQUEST_TIMEOUT_MS` | ASCII decimal milliseconds from 1 through 3600000 | `30000` |
 | `KNOTREL_SHUTDOWN_TIMEOUT_MS` | ASCII decimal milliseconds from 1 through 3600000 | `10000` |
 | `KNOTREL_IMPORT_STALL_TIMEOUT_MS` | Experimental (new in 1.8). The longest time a [bulk import](#bulk-import-experimental-new-in-18) waits for the next part of its body. ASCII decimal milliseconds from 1 through 3600000 | `30000` |
+| `KNOTREL_TLS` | Experimental (new in 1.9, [ADR 0036](architecture/0036-client-listener-tls.md)). Exactly `off` or `server`. `server` makes the client listener accept [only TLS](#tls-on-the-client-listener-experimental-new-in-19); startup fails without the two files below, or with `KNOTREL_AUTH=gateway-identity` | `off` |
+| `KNOTREL_TLS_CERT_FILE`, `KNOTREL_TLS_KEY_FILE` | Experimental (new in 1.9). Paths of PEM files: the server's certificate followed by its intermediates, and its private key (ECDSA P-256 or P-384, Ed25519, or RSA of at least 2048 bits). Required with `KNOTREL_TLS=server` and refused otherwise. Read again every 30 seconds | unset |
 
 Unknown variables in the reserved `KNOTREL_` namespace, empty or non-Unicode
 values, unsupported engines and invalid addresses/limits fail startup. Within
