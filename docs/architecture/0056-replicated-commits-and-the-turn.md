@@ -3,7 +3,8 @@
 Status: Accepted on 2026-12-29 for
 [#162](https://github.com/knotrel/knotrel/issues/162), milestone 1.9.0
 ([#508](https://github.com/knotrel/knotrel/pull/508)). The maintainer approved
-it with option (a) for Q1 and Q2. Not implemented yet.
+it with option (a) for Q1 and Q2. Replication is not available yet; the
+implementation is in progress, in the steps below.
 
 It amends four accepted decisions on replication, none of them implemented:
 
@@ -199,6 +200,32 @@ until step 5, so the earlier ones change nothing for users.
    drains.
 7. The tests with real processes and faults, the guides, and the plan of the
    measurements in knotrel-benchmarks.
+
+## Notes from the implementation
+
+Added on 2026-12-30 with step 2. The decisions stand; these points make
+decision 4 and INV-5 of ADR 0038 precise. They come from a simulation of the
+code (`replication/simulation.rs` in `knotrel-server`), which runs seeded
+histories with lost, late and repeated messages, late etcd transactions,
+crashes and lost disks. Without the first point, a replica was asked to give up
+committed records; without the second, an acknowledged write was lost; without
+the third, a copy never caught up.
+
+- **When the outcome of a change is known.** INV-5 lets the leader stop waiting
+  for a joining node once it has read the record again. That is not enough: a
+  transaction without an answer can still apply after the read. The leader
+  goes on waiting until it reads the record at a newer revision than the one
+  the transaction compares, because only then can it no longer apply. Until
+  then it sends the same transaction again.
+- **Which copy a confirmation is about.** A node that loses its disk may have
+  sent confirmations that arrive afterwards. Each copy therefore has a random
+  identifier, stored with it and sent with every fetch. Once a leader has
+  allowed a new copy, only that copy's confirmations count.
+- **A copy the leader does not know.** Its fetches are answered with
+  `snapshot_needed`, and the node starts a new copy.
+- **The epochs in a fetch.** A fetch carries the epoch history of the replica's
+  log instead of the last epoch alone, so the leader finds the exact point
+  where two logs part in one answer.
 
 ## Alternatives considered
 
