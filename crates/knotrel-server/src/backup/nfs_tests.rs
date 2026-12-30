@@ -195,7 +195,16 @@ async fn nfs_concurrent_backups_have_one_winner_and_are_listed_whole() {
     println!("verified {verified:?} sets in {rounds} rounds of writing");
     assert!(!unseen(), "{verified:?}");
     let storage = BackupStorage::new(m0, Duration::from_secs(30));
-    assert_eq!(storage.list(&|_| true).unwrap().len(), rounds);
+    // The last set may be the other mount's, and so listed late as well.
+    let started = Instant::now();
+    let listed = loop {
+        let listed = storage.list(&|_| true).unwrap().len();
+        if listed >= rounds || started.elapsed() > Duration::from_secs(70) {
+            break listed;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert_eq!(listed, rounds);
 }
 
 /// Sends a request to `node` in a task of its own.

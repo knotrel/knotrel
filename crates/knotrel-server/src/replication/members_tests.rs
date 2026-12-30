@@ -180,8 +180,27 @@ impl Nodes {
         set.unwrap().in_sync
     }
 
+    /// Waits until `members` are in sync, also for the graph's owner.
     pub(super) async fn members_are(&self, members: &[&str]) {
         eventually(async || self.members().await == names(members)).await;
+        let entry = self.plane.connect().graph(self.graph()).await;
+        // The other one may not be running.
+        let second = entry.unwrap().unwrap().value.owner.as_str() == "n2";
+        let owner = if second { &self.n2 } else { &self.n1 };
+        self.members_on(owner.node(), members).await;
+    }
+
+    /// Waits until `members` are in sync for `owner`, which learns of a new one
+    /// just after the catalog has it, and may refuse writes until then.
+    pub(super) async fn members_on(&self, owner: &Node, members: &[&str]) {
+        let cluster = owner.cluster();
+        let mut others = names(members);
+        others.remove(cluster.node_id());
+        let known = async || {
+            let led = cluster.leading().get(&self.graph());
+            led.is_some_and(|led| led.status().0.in_sync == others)
+        };
+        eventually(known).await;
     }
 
     /// How many `event`s `n1` wrote as applied.
