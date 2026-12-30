@@ -42,6 +42,7 @@ use serde::Serialize;
 use super::ClusterNode;
 use crate::api::{ErrorCode, error_response};
 use crate::graphs::Graphs;
+use crate::replication::aside::{self, Aside};
 use crate::service::Service;
 
 /// Why a node keeps a copy without serving it.
@@ -121,6 +122,17 @@ impl ClusterNode {
             .next()
             .ok_or(ControlPlaneError::Conflict(Conflict::EpochExhausted))?;
         let key: Arc<str> = graph.as_str().into();
+        // A graph with replicas answers nothing until this node leads it.
+        let replicated = entry.value.replica_set.is_some();
+        if replicated {
+            let handle = knotrel_runtime::GraphId::parse(graph.as_str())
+                .ok()
+                .and_then(|id| self.inner.runtime.get(tenant, &id).ok());
+            let handle = handle.ok_or_else(|| {
+                ControlPlaneError::Unavailable("the replicated graph is not on this node".into())
+            })?;
+            self.leading().withhold(graph, &handle);
+        }
         self.record(tenant, &key, next).await?;
         let request = ClaimRequest {
             graph: graph.clone(),
@@ -143,6 +155,9 @@ impl ClusterNode {
             .applied("adopted a copy of a lost owner's graph");
         let epoch = claimed.value.epoch;
         self.hold(key, lease, epoch);
+        if replicated {
+            self.leading().claimed_knowing(graph, epoch, None);
+        }
         if entry.value.state == CatalogState::Loading
             && let Err(error) = self.activate(graph.clone(), epoch).await
         {
@@ -196,12 +211,18 @@ struct CopyList {
     /// The node that answered: the copies are its own.
     node: String,
     copies: Vec<CopyView>,
+    /// What the node keeps of replicas that it no longer uses.
+    set_aside: Vec<Aside>,
 }
 
 /// `GET /v1/cluster/copies`: the copies this node keeps without serving
 /// them.
 pub(super) async fn list(Extension(cluster): Extension<ClusterNode>) -> Response {
+    let root = cluster.data_dir().catalog().layout().root().to_owned();
+    let orphans = cluster.leading().orphans.lock().clone();
+    let set_aside = tokio::task::spawn_blocking(move || aside::list(&root, &orphans));
     super::admin::fresh(CopyList {
+        set_aside: set_aside.await.unwrap_or_default(),
         node: cluster.node_id().as_str().to_owned(),
         copies: cluster.copies().iter().map(CopyView::from).collect(),
     })

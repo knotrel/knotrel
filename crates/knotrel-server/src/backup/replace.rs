@@ -200,9 +200,9 @@ fn checkpoint_running() -> Refusal {
     ))
 }
 
-/// The catalogued description of the graph being replaced, with its
-/// current record.
-fn current_graph(
+/// The catalogued description of a graph, with its current record, if its
+/// persistence is that of `backup`.
+pub(crate) fn current_graph(
     catalog: &GraphCatalog,
     handle: &GraphHandle<GraphState>,
     tenant: &TenantId,

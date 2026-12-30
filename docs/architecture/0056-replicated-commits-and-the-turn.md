@@ -346,8 +346,16 @@ Added on 2026-12-30 with step 6, the manual promotion:
   keeps its files in a directory of their own and takes a new copy. After a
   promotion that accepted data loss at `in_sync`, the catalog does not say so,
   and such a replica stops too.
-- **Set-aside records** are in the log and the metrics, not yet in
-  `GET /v1/cluster/copies`, which ADR 0038 decision 7 asks for.
+- **Set-aside records** move out of the replica copy, which a new copy may
+  replace, and `GET /v1/cluster/copies` lists them. It also lists the replicas
+  that were kept whole, and those of graphs that the catalog did not have when
+  the node started. The operator deletes them.
+- **A graph that a commit failed** (step 4) is read again from its files when the
+  node has the claim back, as after a restart. If the log itself failed, only a
+  restart recovers it (ADR 0019 decision 5).
+- **A leader lost during a switchover's cutover** blocks a promotion, as ADR 0042
+  decision 1 says. The graph waits for that node, or for an adoption of its disk
+  after its exclusion (ADR 0051).
 - **A planned switchover** (ADR 0042 decision 4) is a move whose destination is
   a member of the in-sync set. The destination opens the graph from its replica
   before the commit, not after it: whatever can fail does so while the leader

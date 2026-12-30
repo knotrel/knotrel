@@ -2058,6 +2058,21 @@ export interface components {
       /** @description The node that answered; the copies are in its data directory. */
       node: string;
       copies: components['schemas']['ClusterCopy'][];
+      /** @description New in 1.9. What the node keeps of replicas that it no longer uses. */
+      set_aside: components['schemas']['ClusterSetAside'][];
+    };
+    /** @description New in 1.9. Files of a replica that are never read back into a graph. */
+    ClusterSetAside: {
+      /** @description The graph. */
+      id: string;
+      /**
+       * @description `writes`: writes that the graph's new owner did not have. `replica`: a whole replica that had more writes than the new owner. `orphan`: the replica of a graph that was not in the cluster catalog when the node started.
+       * @enum {string}
+       */
+      kind: 'writes' | 'replica' | 'orphan';
+      /** @description The file or directory, relative to the node's data directory. */
+      path: string;
+      bytes: number;
     };
     ClusterCopy: {
       id: string;

@@ -44,7 +44,7 @@ use crate::service::{Service, WeakService};
 
 /// The directory of the data directory that holds the copies of replicated
 /// graphs that other nodes lead, one per graph.
-const REPLICAS_DIR: &str = "replicas";
+pub(super) const REPLICAS_DIR: &str = "replicas";
 
 /// How long a connection, or the answer to a fetch beyond its [`WAIT`], may
 /// take.
@@ -206,6 +206,8 @@ impl Following {
         }
         // Perhaps the last copies, if the catalog was lost: the operator
         // decides. A deletion seen as it happens removes them.
+        let orphans = kept.iter().map(|graph| graph.as_str().to_owned());
+        *self.context.leading.orphans.lock() = orphans.collect();
         for graph in kept {
             tracing::warn!(
                 graph_id = graph.as_str(),
@@ -724,14 +726,22 @@ impl Task {
             }
             Ok(followed) => {
                 if let Followed::SetAside(aside) = &followed {
+                    let (file, copy) = (aside.file.clone(), self.dir());
+                    let kept = blocking(move || super::aside::keep(&file, &copy)).await;
+                    let kept = kept.map_err(retry)?.unwrap_or_else(|error| {
+                        tracing::warn!(%error, "the records set aside stay in the replica copy");
+                        aside.file.clone()
+                    });
                     tracing::warn!(
                         graph_id = self.graph.as_str(),
-                        ?aside,
+                        from = aside.from.get(),
+                        to = aside.to.get(),
+                        kept = %kept.display(),
                         "records that the leader does not have were set aside"
                     );
                     if acknowledged_alone(entry) {
                         let writes = aside.to.get().saturating_sub(aside.from.get());
-                        self.lost(entry, writes, &aside.file);
+                        self.lost(entry, writes, &kept);
                     }
                 }
                 let agrees = matches!(followed, Followed::Records | Followed::SetAside(_));
@@ -749,7 +759,7 @@ impl Task {
                     // The files of the graph stay, as a quarantined copy.
                     self.lost(entry, writes, &self.dir());
                 } else if acknowledged_alone(entry) {
-                    let (dir, kept) = (self.dir(), self.dir().with_extension(format!("lost-{id}")));
+                    let (dir, kept) = (self.dir(), super::aside::replaced(&self.dir(), id));
                     let to = kept.clone();
                     let moved = blocking(move || keep_aside(&dir, &to)).await;
                     moved.map_err(retry)?.map_err(retry)?;

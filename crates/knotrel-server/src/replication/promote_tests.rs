@@ -27,12 +27,12 @@ pub(super) async fn replicated(ack: ReplicaAck) -> Nodes {
     nodes
 }
 
-async fn promote(nodes: &Nodes, on: &Node, body: Value) -> (StatusCode, Value) {
+pub(super) async fn promote(nodes: &Nodes, on: &Node, body: Value) -> (StatusCode, Value) {
     let path = format!("/v1/cluster/graphs/{}/promote", nodes.id);
     post_json(&on.app, &path, body).await
 }
 
-fn ask(node: &str, epoch: u64) -> Value {
+pub(super) fn ask(node: &str, epoch: u64) -> Value {
     json!({"node": node, "expected_epoch": epoch.to_string()})
 }
 
@@ -297,23 +297,11 @@ async fn an_old_leader_that_still_runs_becomes_a_replica() {
     assert_eq!(read(&nodes, nodes.n2.node(), 20).await, (OK, json!(true)));
 }
 
-/// Files named `name…` below the replicas of `node`.
-fn kept(node: &Node, name: &str) -> usize {
-    fn count(dir: &std::path::Path, name: &str) -> usize {
-        let entries = std::fs::read_dir(dir).unwrap().map(Result::unwrap);
-        entries
-            .map(|entry| {
-                let found = entry.file_name().to_str().unwrap().contains(name);
-                let below = entry.path().is_dir();
-                usize::from(found) + if below { count(&entry.path(), name) } else { 0 }
-            })
-            .sum()
-    }
-    let persistence = node.config.persistence().unwrap();
-    count(
-        &persistence.catalog().layout().root().join("replicas"),
-        name,
-    )
+/// What `node` says that it set aside.
+pub(super) async fn set_aside(node: &Node) -> Vec<Value> {
+    let (status, body) = get_json(&node.app, "/v1/cluster/copies").await;
+    assert_eq!(status, OK, "{body}");
+    body["set_aside"].as_array().unwrap().clone()
 }
 
 /// At level `leader` the old leader has a write that no replica got. It is
@@ -341,7 +329,16 @@ async fn a_write_that_only_the_old_leader_had_is_kept_apart() {
     assert_eq!(telemetry.writes_lost(), 1);
     let events = telemetry.audit_events(Kind::LostAcknowledgedWrite, Outcome::Applied);
     assert_eq!(events, 1);
-    assert_eq!(kept(n1, "diverged-"), 1);
+    let aside = set_aside(n1).await;
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(
+        (&aside[0]["id"], &aside[0]["kind"]),
+        (&json!(&*nodes.id), &json!("writes"))
+    );
+    assert!(aside[0]["bytes"].as_u64().unwrap() > 0);
+    let path = aside[0]["path"].as_str().unwrap();
+    let persistence = n1.config.persistence().unwrap();
+    assert!(persistence.catalog().layout().root().join(path).is_file());
     let unknown = (StatusCode::NOT_FOUND, json!("unknown_node"));
     assert_eq!(read(&nodes, nodes.n2.node(), 20).await, unknown);
 }
@@ -372,7 +369,9 @@ async fn a_replica_ahead_of_the_new_leader_starts_again() {
     nodes.members_are(&["n2", "n3"]).await;
     let n2 = nodes.n2.node();
     assert_eq!(n2.cluster().telemetry().writes_lost(), 1);
-    assert_eq!(kept(n2, ".lost-"), 1);
+    let aside = set_aside(n2).await;
+    assert_eq!(aside.len(), 1, "{aside:?}");
+    assert_eq!(aside[0]["kind"], "replica");
     link(n3.node(), &nodes.id, 30).await;
 }
 
@@ -404,7 +403,9 @@ async fn an_old_leader_whose_checkpoint_is_too_new_keeps_its_files() {
     assert_eq!(copies[0].graph.graph_id, nodes.id);
     assert_eq!(n1.cluster().telemetry().writes_lost(), 1);
     knows_all(&nodes, nodes.n2.node(), "n1").await;
-    assert_eq!(kept(n1, ".returned"), 0);
+    let persistence = n1.config.persistence().unwrap();
+    let replicas = persistence.catalog().layout().root().join("replicas");
+    assert!(!replicas.join(format!("{}.returned", nodes.id)).exists());
 
     // It stays there, also after a restart, and is in the way of a promotion
     // until the operator deletes it.
@@ -412,4 +413,17 @@ async fn an_old_leader_whose_checkpoint_is_too_new_keeps_its_files() {
     nodes.n1.restart().await;
     nodes.members_are(&["n1", "n2"]).await;
     assert_eq!(nodes.n1.node().cluster().copies().len(), 1);
+    knows_all(&nodes, nodes.n2.node(), "n1").await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n2.crash().await;
+    let mut consent = ask("n1", epoch);
+    consent["accept_data_loss"] = json!(true);
+    let n1 = nodes.n1.node();
+    let (status, body) = promote(&nodes, n1, consent.clone()).await;
+    assert_ne!(status, OK, "{body}");
+    let path = format!("/v1/cluster/copies/{}", nodes.id);
+    let deleted = send(n1, "DELETE", &path, None, None).await;
+    assert!(deleted.status.is_success(), "{:?}", deleted.body);
+    eventually(async || promote(&nodes, n1, consent.clone()).await.0 == OK).await;
+    eventually(async || read(&nodes, n1, 30).await == (OK, json!(true))).await;
 }

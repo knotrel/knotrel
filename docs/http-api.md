@@ -2715,8 +2715,21 @@ here, which answer for the whole cluster:
 
 ```json
 {"node":"n3","copies":[{"id":"g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90",
-  "tenant":"acme","state":"foreign","recorded_by":"n1","epoch":"3"}]}
+  "tenant":"acme","state":"foreign","recorded_by":"n1","epoch":"3"}],
+ "set_aside":[]}
 ```
+
+`set_aside`, new in 1.9, lists what the node keeps of
+[replicas](#replicating-a-graph-cluster-mode-experimental-new-in-19) that it no
+longer uses. Knotrel never reads these files again and never deletes them:
+remove them yourself once you do not need them. Each has the graph's `id`, the
+`path` below the node's data directory, its size in `bytes`, and a `kind`:
+
+- `writes`: writes of this node that the graph's new owner did not have, for
+  example after a promotion that accepted data loss;
+- `replica`: a whole replica that had more writes than the new owner;
+- `orphan`: the replica of a graph that was not in the cluster catalog when the
+  node started, because it was deleted meanwhile or the catalog was lost.
 
 `DELETE /v1/cluster/copies/{graph_id}`, sent to that node, deletes such a
 copy's files. This deletes data and cannot be undone: a quarantined copy can

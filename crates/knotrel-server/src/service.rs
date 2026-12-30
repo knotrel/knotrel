@@ -1154,6 +1154,22 @@ impl GraphState {
         idle
     }
 
+    /// Closes the log and checkpoint stores of a durable graph that failed,
+    /// if every record of the log is on the disk: the graph can then be read
+    /// again from its files. Call it under the exclusive lock.
+    ///
+    /// # Errors
+    ///
+    /// The log's error, and the stores stay open: after a failed write only a
+    /// restart tells what the disk has (ADR 0019 decision 5).
+    pub(crate) fn close_failed(&mut self) -> Result<(), knotrel_storage::wal::WalError> {
+        if let Some(log) = &self.durable {
+            log.log().sync()?;
+        }
+        self.durable = None;
+        Ok(())
+    }
+
     /// Begins a checkpoint of a durable graph, in progress until the ticket
     /// drops.
     #[cfg(test)]

@@ -1065,6 +1065,52 @@ impl<S> GraphHandle<S> {
         )
     }
 
+    /// Runs `rebuild` under the exclusive lock of a
+    /// [failed](GraphStatus::Failed) graph, to put a state read again from
+    /// its files in the place of the failed one. If it succeeds the graph is
+    /// active again. Else, or if it panics, the graph stays failed, and this
+    /// can be called again. `None`, without running it, if the graph has not
+    /// failed or is being deleted. Blocking.
+    ///
+    /// Fencing is not checked: [withhold](Self::withhold) the graph first if
+    /// its jobs must wait for more than the state.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use knotrel_runtime::{AdmissionLimits, Runtime, RuntimeConfig, TenantId};
+    ///
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// let runtime: Runtime<u64> = Runtime::new(RuntimeConfig::default());
+    /// let limits = AdmissionLimits::new(8, 0, 0)?;
+    /// let graph = runtime.create(&TenantId::new("acme")?, limits, 0)?;
+    /// // Nothing to do for a graph that works.
+    /// assert!(graph.rebuild_failed(|_| Ok::<_, ()>(())).is_none());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn rebuild_failed<E>(
+        &self,
+        rebuild: impl FnOnce(&mut S) -> Result<(), E>,
+    ) -> Option<Result<(), E>> {
+        let cell = self.cell();
+        let (_turn, mut guard) = cell.lock_exclusive();
+        let slot = &mut *guard;
+        if !(slot.failed || cell.failed_flag()) || cell.lifecycle.load(Ordering::SeqCst) != ACTIVE {
+            return None;
+        }
+        slot.failed = true;
+        cell.mark_failed();
+        let state = slot.state.as_mut()?;
+        let rebuilt = rebuild(state);
+        if rebuilt.is_ok() {
+            cell.settle_from(state);
+            slot.failed = false;
+            cell.failed.store(false, Ordering::Release);
+        }
+        Some(rebuilt)
+    }
+
     /// Whether ownership fencing applies to the graph: fencing is enabled
     /// on the runtime and the graph is not the default graph.
     pub fn is_fenced(&self) -> bool {
