@@ -2,7 +2,9 @@
 # Runs the layout-2 etcd tests (crates/knotrel-cluster/src/etcd/layout2/tests.rs,
 # #409 W2) against a three-member etcd that requires TLS client certificates
 # and runs with authentication on: every node is an etcd user of its own,
-# whose role writes only its namespace (ADR 0037).
+# whose role writes only its namespace (ADR 0037). Then, on the same etcd, the
+# server's own: test nodes in one process, and replicated graphs under faults
+# with real server processes (crates/knotrel-server/tests/replication_faults.rs).
 #
 # Usage: scripts/etcd-layout2-check.sh <directory> [etcd image tag] [base port]
 #
@@ -67,6 +69,21 @@ printf 'extendedKeyUsage=clientAuth\n' > client.ext
 openssl x509 -req -in client.csr -CA ca.pem -CAkey ca-key.pem -CAcreateserial -days 2 \
     -extfile client.ext -out client.pem 2>/dev/null
 chmod 644 ./*.pem
+
+# Internal mutual TLS of the server processes of tests/replication_faults.rs:
+# a CA, and one certificate for each node's own host.
+mkdir -p internal
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=knotrel-internal-ca" \
+    -keyout internal-ca-key.pem -out internal/ca.pem 2>/dev/null
+for node in n1 n2 n3; do
+    openssl ecparam -name prime256v1 -genkey -noout -out internal-ec.pem
+    openssl pkcs8 -topk8 -nocrypt -in internal-ec.pem -out "internal/$node-key.pem"
+    openssl req -new -key "internal/$node-key.pem" -subj "/O=knotrel-node" -out internal.csr
+    printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:%s.localhost\nextendedKeyUsage=serverAuth,clientAuth\n' \
+        "$node" > internal.ext
+    openssl x509 -req -in internal.csr -CA internal/ca.pem -CAkey internal-ca-key.pem \
+        -CAcreateserial -days 2 -extfile internal.ext -out "internal/$node.pem" 2>/dev/null
+done
 
 cleanup() {
     local status=$?
@@ -297,3 +314,5 @@ echo "## layout 2 on etcd $tag, three members, authentication on"
 cargo test -p knotrel-cluster --locked --lib etcd::layout2::tests -- --ignored --test-threads=1 --nocapture
 echo "## server nodes on layout 2, etcd $tag"
 cargo test -p knotrel-server --locked --features test-support --lib cluster::layout2_etcd_tests -- --ignored --test-threads=1 --nocapture
+echo "## replicated graphs under faults, etcd $tag"
+cargo test -p knotrel-server --locked --features test-support --test replication_faults -- --ignored --test-threads=1 --nocapture

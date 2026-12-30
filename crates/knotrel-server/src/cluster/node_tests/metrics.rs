@@ -366,7 +366,7 @@ async fn cluster_alert_rules_reference_only_exported_series() {
             in_block = false;
         }
     }
-    assert_eq!(exprs.len(), 21, "{exprs:#?}");
+    assert_eq!(exprs.len(), 24, "{exprs:#?}");
 
     let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
     for expr in &exprs {

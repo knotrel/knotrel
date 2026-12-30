@@ -192,6 +192,9 @@ may claim them about 10 seconds after its last renewal
 | `KnotrelClusterMoveFailed` | warning | a requested move to the node failed, in the last 15 min |
 | `KnotrelClusterReservationStale` | warning | room on the node has been reserved for over 1 hour, for 10 min |
 | `KnotrelClusterQuarantinedCopies` | warning | the node has kept a quarantined copy for 1 hour |
+| `KnotrelClusterReplicatedWritesRefused` | critical | a replicated graph of the node takes no writes, for 2 min |
+| `KnotrelClusterReplicasBehind` | warning | a replica of one of the node's graphs is not in sync, for 15 min |
+| `KnotrelClusterAcknowledgedWritesLost` | critical | the node found writes that a promotion left out, since it started |
 
 The three `EtcdAuth` and `EtcdStaleTokens` rules apply only to nodes with
 etcd authentication
@@ -199,7 +202,8 @@ etcd authentication
 series stay at zero otherwise. The two `InternalTls` rules apply only with
 `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`
 ([cluster deployment](cluster-deployment.md)), and `NodeExcluded` only on
-control-plane layout 2. The last six, on room and moves, need Knotrel 1.9.
+control-plane layout 2. The last nine, on room, moves and replicas, need
+Knotrel 1.9.
 
 ### KnotrelClusterLeaseInvalid
 
@@ -434,6 +438,29 @@ list them with `GET /v1/cluster/copies`, check that the graph is served elsewher
 then remove the copy, or release it as a new graph
 ([when a node is lost](cluster-deployment.md#when-a-node-is-lost)). Until then it
 holds one of the node's graph slots.
+
+### KnotrelClusterReplicatedWritesRefused
+
+Too few copies of the graph are in sync, or at `ack` `leader` its replicas are too
+far behind. Reads go on. `GET /v1/cluster/graphs/{graph_id}` shows which replica
+is missing: bring its node back, or look in that node's log for
+`the replica cannot follow its leader`. To take writes without replicas, turn
+replication off: the graph then has a single copy.
+
+### KnotrelClusterReplicasBehind
+
+The graph may still take writes, but one more loss can stop them or leave no copy
+to go on with. A large graph that has just been replicated, or a node that
+restarted, needs time to catch up. Otherwise treat it as the alert above.
+
+### KnotrelClusterAcknowledgedWritesLost
+
+Another node was made the owner of the graph while this one was away, and this
+node has writes that the new owner lacks. They are kept apart and never applied
+again. The node's log names the graph, their number and the file. Compare them
+with what your clients wrote, and write again what is missing
+([making a replica the owner](http-api.md#making-a-replica-the-owner)). The alert
+ends when the node restarts.
 
 ## Not alerted
 

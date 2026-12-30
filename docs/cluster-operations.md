@@ -885,6 +885,9 @@ compromised) and its data directory is available:
 
 To exclude a node without moving its graphs yet, run `exclude` alone.
 
+A graph with a replica on another node does not need the lost node's disk
+([replicated graphs](cluster-deployment.md#the-owner-of-a-replicated-graph-is-lost)).
+
 ### etcd is lost: rebuilding the catalog
 
 New in 1.9. When a majority of etcd's members lost their data, the nodes' own

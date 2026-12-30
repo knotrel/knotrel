@@ -16,7 +16,7 @@
 //! - an unknown write is taken only when it adds its key: otherwise it changes
 //!   nothing and can be left out.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// What a client asked, with the answer if one arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +26,8 @@ pub(super) enum Call {
     Write { key: u32, answer: Option<usize> },
     /// A read of the whole graph: the keys of its writes, in order.
     Read { answer: Vec<u32> },
+    /// A read of the whole graph that does not tell the order of its writes.
+    ReadSet { answer: BTreeSet<u32> },
 }
 
 /// One operation of a client.
@@ -61,6 +63,7 @@ pub(super) fn linearizable(history: &[Operation]) -> bool {
         let possible = |state: &[u32]| {
             left().all(|n| match &history[n].call {
                 Call::Read { answer } => answer.starts_with(state),
+                Call::ReadSet { answer } => state.iter().all(|key| answer.contains(key)),
                 Call::Write { .. } => true,
             })
         };
@@ -87,6 +90,10 @@ pub(super) fn linearizable(history: &[Operation]) -> bool {
 fn apply(state: &[u32], call: &Call) -> Option<Vec<u32>> {
     match call {
         Call::Read { answer } => (answer == state).then(|| state.to_vec()),
+        Call::ReadSet { answer } => {
+            let same = answer.len() == state.len() && state.iter().all(|key| answer.contains(key));
+            same.then(|| state.to_vec())
+        }
         Call::Write { key, answer } => {
             let mut next = state.to_vec();
             let position = match state.iter().position(|other| other == key) {
@@ -132,6 +139,16 @@ mod tests {
         }
     }
 
+    fn read_set(answer: &[u32], began: u64, ended: u64) -> Operation {
+        Operation {
+            call: Call::ReadSet {
+                answer: answer.iter().copied().collect(),
+            },
+            began,
+            ended: Some(ended),
+        }
+    }
+
     #[test]
     fn possible_histories_are_accepted() {
         for history in [
@@ -142,6 +159,12 @@ mod tests {
             // An unknown write that happened, late, and one that did not.
             vec![unknown(1, 0), read(&[], 1, 2), read(&[1], 3, 4)],
             vec![unknown(1, 0), read(&[], 5, 6)],
+            // The order of the writes is in their answers only.
+            vec![
+                write(2, 1, 0, 5),
+                write(1, 2, 0, 5),
+                read_set(&[1, 2], 6, 7),
+            ],
             // A retry gets the first outcome.
             vec![unknown(1, 0), write(2, 2, 2, 3), write(1, 1, 4, 5)],
         ] {
@@ -161,6 +184,9 @@ mod tests {
             // Applied twice.
             vec![write(1, 1, 0, 1), write(1, 2, 2, 3)],
             vec![unknown(1, 0), read(&[1, 1], 2, 3)],
+            // The same with reads that do not tell the order.
+            vec![write(1, 1, 0, 1), read_set(&[], 2, 3)],
+            vec![unknown(1, 0), read_set(&[1], 1, 2), read_set(&[], 3, 4)],
             // Visible before it was asked for.
             vec![read(&[1], 0, 1), write(1, 1, 2, 3)],
         ] {
