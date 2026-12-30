@@ -2036,7 +2036,7 @@ export interface components {
        * @description Whether a replica that may lack acknowledged writes is accepted.
        * @default false
        */
-      accept_data_loss?: boolean;
+      accept_data_loss: boolean;
     };
     ClusterPromotion: {
       id: string;
