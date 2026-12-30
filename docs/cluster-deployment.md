@@ -670,7 +670,9 @@ in 1.9: `replica_join` and `replica_leave` (a replica joined or left the
 graph's in-sync set), and `replication_lag` and `replication_lag_end` (writes
 of a graph are refused because its replicas are too far behind, and are
 admitted again), and `replication_enable`, `replication_change` and
-`replication_disable` (the graph's `replication` setting was applied).
+`replication_disable` (the graph's `replication` setting was applied),
+`promotion_request` and `promotion` (an operator asked to make a replica the
+owner, and what came of it, with the consent to lose data).
 
 What these events can and cannot show:
 

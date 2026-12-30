@@ -83,8 +83,8 @@ nothing else. `next:` says what to do next. Errors go to standard error as
 
 **Changes need `--yes`.** A command that revokes access, or rewrites or
 deletes keys, runs only with `--yes`: `exclude`, `assign-adoption`,
-`retire-key`, `revoke-key`, `rebuild-catalog`, `repin` and every
-`upgrade-layout` step except `status`. Without `--yes` it does nothing and
+`assign-promotion`, `retire-key`, `revoke-key`, `rebuild-catalog`, `repin` and
+every `upgrade-layout` step except `status`. Without `--yes` it does nothing and
 exits with status 2.
 
 **Dry runs.** These commands, `init` and `provision` accept `--dry-run`
@@ -255,6 +255,39 @@ next: node n3 adopts the graph (POST /v1/cluster/graphs/g_85699ce2-4026-48e4-9f7
 
 It refuses when `<node>` already owns the graph, when either node is not
 provisioned, and when the graph has no single current record.
+
+### `assign-promotion <graph> <node> [--accept-data-loss] (--yes | --dry-run)`
+
+New in 1.9. Lets `<node>`, which has a replica of the graph, become its owner
+once the owner is lost. It writes the promotion record naming `<node>` at the
+graph's epoch. Then send `POST /v1/cluster/graphs/{graph_id}/promote` to
+`<node>` ([making a replica the owner](http-api.md#making-a-replica-the-owner)).
+Until the record exists, that route answers 409 `promotion_not_assigned`.
+
+```bash
+knotrel-server cluster assign-promotion g_85699ce2-4026-48e4-9f73-a0d2c035b4ea n2 --yes
+```
+
+```text
+graph: g_85699ce2-4026-48e4-9f73-a0d2c035b4ea
+lost_leader: n1
+candidate: n2
+record_epoch: 4
+accept_data_loss: false
+record_attempts: 1
+next: node n2 promotes its replica (POST /v1/cluster/graphs/g_85699ce2-4026-48e4-9f73-a0d2c035b4ea/promote on it, with expected_epoch 4); if n1 starts again before that, it keeps the graph
+```
+
+It refuses:
+
+- while the owner holds the graph. Its lease expires about ten seconds after it
+  stops. A node that may come back can take its graphs again before the
+  promotion: run `exclude` for it first if it must not;
+- a node without a replica of the graph, or that is not running;
+- a replica that may lack acknowledged writes, unless `--accept-data-loss` is
+  given.
+
+If the promotion does not happen, run the command again for another node.
 
 ### `list-keys <node>`
 

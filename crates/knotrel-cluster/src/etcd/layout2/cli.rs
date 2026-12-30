@@ -17,7 +17,7 @@
 //!   Passwords and keys come from files; messages name a file, never its
 //!   content, and repeat no free-form argument. No log is written.
 //! - **Explicit changes.** A command that revokes access, rewrites or
-//!   deletes keys (`exclude`, `assign-adoption`, `retire-key`,
+//!   deletes keys (`exclude`, `assign-adoption`, `assign-promotion`, `retire-key`,
 //!   `revoke-key`, every `upgrade-layout` step but `status`) needs
 //!   `--yes`; `--dry-run` instead makes every check the command makes,
 //!   prints what it would do and writes nothing. `init` and `provision`
@@ -78,6 +78,11 @@ commands:
   assign-adoption <graph> <node> (--yes | --dry-run)
       lets <node>, started on the lost owner's data, adopt <graph>: excludes
       the owner, waits, then writes the adoption record naming <node>
+  assign-promotion <graph> <node> [--accept-data-loss] (--yes | --dry-run)
+      lets <node>, which has a replica of <graph>, take the place of a lost
+      leader: writes the promotion record naming <node>; refused while the
+      leader holds the graph, and, without --accept-data-loss, if <node> may
+      lack acknowledged writes
   list-keys <node>
       the node's registered signing keys by state; writes nothing
   retire-key <node> <kid> (--yes | --dry-run)
@@ -371,6 +376,10 @@ async fn dispatch(args: &[String], env: Env<'_>) -> Done {
         }
         "exclude" => exclude(env, &Parsed::new(rest, 1, &[], CHANGE)?).await,
         "assign-adoption" => assign_adoption(env, &Parsed::new(rest, 2, &[], CHANGE)?).await,
+        "assign-promotion" => {
+            let switches = ["--accept-data-loss", "--yes", "--dry-run"];
+            assign_promotion(env, &Parsed::new(rest, 2, &[], &switches)?).await
+        }
         "list-keys" => list_keys(env, &Parsed::new(rest, 1, &[], &[])?).await,
         "retire-key" => retire_key(env, &Parsed::new(rest, 2, &[], CHANGE)?).await,
         "revoke-key" => revoke_key(env, &Parsed::new(rest, 2, &["--confirm"], CHANGE)?).await,
@@ -1211,6 +1220,66 @@ async fn assign_adoption(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
     Ok(lines.0)
 }
 
+/// `assign-promotion <graph> <node>`: the operator's half of a promotion
+/// (ADR 0042 decisions 2 and 6). The record names the node at the graph's
+/// epoch, so it allows nothing once the old leader has claimed the graph
+/// again. The node then promotes its replica (the server's promotion route).
+async fn assign_promotion(env: Env<'_>, parsed: &Parsed<'_>) -> Done {
+    let g = argument(GraphId::new(parsed.positional[0]))?;
+    let candidate = node_id(parsed.positional[1])?;
+    let mode = parsed.confirmed("assign-promotion")?;
+    let accept_data_loss = parsed.switches.contains("--accept-data-loss");
+    let connection = Connection::from_env(env).await?;
+    let operator = Operator::new(connection.probed().await?.store()?);
+    connection.members(&operator).await?;
+    let owner = operator.catalog_owner(&g).await?;
+    let epoch = operator.adoption_epoch(&g).await?;
+    let mut lines = Lines::starting(mode);
+    lines.put("graph", &g);
+    lines.put("lost_leader", &owner);
+    lines.put("candidate", &candidate);
+    lines.put("record_epoch", epoch.get());
+    lines.put("accept_data_loss", accept_data_loss);
+    let checked = operator.check_promotion(&g, &candidate, epoch, accept_data_loss);
+    checked
+        .await
+        .map_err(|error| promotion_refused(error, &owner))?;
+    if mode == Mode::DryRun {
+        lines.put(
+            "would",
+            format!("write the promotion record naming {candidate}"),
+        );
+        return Ok(lines.rerun_with_yes());
+    }
+    let (_, attempts) = rerun("assign-promotion", || {
+        operator.assign_promotion(&g, &candidate, epoch, accept_data_loss)
+    })
+    .await?;
+    lines.put("record_attempts", attempts);
+    lines.put(
+        "next",
+        format!(
+            "node {candidate} promotes its replica (POST /v1/cluster/graphs/{g}/promote on it, \
+             with expected_epoch {epoch}); if {owner} starts again before that, it keeps the graph"
+        ),
+    );
+    Ok(lines.0)
+}
+
+/// `error` of a promotion's check, with what the operator can do about it.
+fn promotion_refused(error: ControlPlaneError, owner: &ClusterNodeId) -> Fail {
+    match error.conflict() {
+        Some(crate::Conflict::ClaimHeld { .. }) => refused(format!(
+            "node {owner} still holds the graph: it runs, or its lease has not expired yet; if it \
+             must not come back, run `cluster exclude {owner}` first"
+        )),
+        Some(crate::Conflict::NotInSync) => refused(
+            "the node may lack acknowledged writes; --accept-data-loss assigns it all the same",
+        ),
+        _ => error.into(),
+    }
+}
+
 /// A key id as the tool prints it: 32 lowercase hexadecimal digits (the
 /// first 16 bytes of the SHA-256 of the public key).
 fn kid(text: &str) -> Result<Kid, Fail> {
@@ -1867,6 +1936,7 @@ mod tests {
             (&["provision", "n1"], "--password-file is required"),
             (&["provision"], "expected 1 argument(s)"),
             (&["assign-adoption", "g"], "expected 2 argument(s)"),
+            (&["assign-promotion", "g"], "expected 2 argument(s)"),
             (&["exclude", "n1", "n2", "--yes"], "expected 1 argument(s)"),
             (&["generate-key"], "expected 1 argument(s)"),
             (&["list-keys"], "expected 1 argument(s)"),
@@ -1971,6 +2041,7 @@ mod tests {
         for args in [
             &["exclude", "n1"][..],
             &["assign-adoption", "g1", "n3"],
+            &["assign-promotion", "g1", "n3", "--accept-data-loss"],
             &["upgrade-layout", "prepare", "--node", &node],
             &[
                 "upgrade-layout",

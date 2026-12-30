@@ -719,6 +719,80 @@ async fn operator_commands_set_up_provision_and_assign_an_adoption() {
     assert_eq!(entry.value.owner.as_str(), "n3");
 }
 
+/// `cluster assign-promotion`: refused while the leader holds the graph and
+/// for a replica that may lack writes; then the node it names can take the
+/// graph, and only with the consent that the operator gave.
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operator_command_assigns_a_promotion() {
+    use knotrel_cluster::{ReplicaAck, ReplicaSet, ReplicaSetChange};
+    let Some(env) = Env::read() else {
+        return;
+    };
+    env.reset().await;
+    let (p1, k1) = provision_with_commands(&env, "n1").await;
+    let dir = Arc::new(TempDir::new("l2-promotion-n1"));
+    let (n1, runtime) = env.process("n1", p1, k1, dir).await;
+    let (p2, k2) = provision_with_commands(&env, "n2").await;
+    let n2 = env.node_on("n2", p2, k2, None).await;
+    let id = create(&n1, json!({"mode": "durable"})).await;
+    let graph = GraphId::new(id.clone()).unwrap();
+    let node = |name: &str| ClusterNodeId::new(name).unwrap();
+    let plane = n1.cluster().plane();
+    let entry = plane.graph(graph.clone()).await.unwrap().unwrap();
+    let epoch = entry.value.epoch;
+    let change = ReplicaSetChange {
+        graph: graph.clone(),
+        leader: node("n1"),
+        epoch,
+        expected: entry.revision,
+        set: Some(ReplicaSet {
+            replicas: [node("n2")].into(),
+            in_sync: [node("n1")].into(),
+            ack: ReplicaAck::InSync { min_in_sync: 2 },
+            epoch,
+        }),
+    };
+    plane.set_replicas(change).await.unwrap();
+    let assign = async |more: &[&str]| {
+        let args = [&["assign-promotion", id.as_str(), "n2"], more].concat();
+        cluster_command(&env, &args).await
+    };
+    let held = assign(&["--accept-data-loss", "--yes"]).await.unwrap_err();
+    assert!(held.contains("node n1 still holds the graph"), "{held}");
+    tokio::task::spawn_blocking(move || runtime.shutdown_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap();
+    drop(n1);
+    let lapsed_by = Instant::now() + Duration::from_secs(30);
+    while n2
+        .cluster()
+        .plane()
+        .claim_of(graph.clone())
+        .await
+        .unwrap()
+        .is_some()
+    {
+        assert!(Instant::now() < lapsed_by, "n1's claim never lapsed");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let behind = assign(&["--yes"]).await.unwrap_err();
+    assert!(behind.contains("--accept-data-loss"), "{behind}");
+    let plan = assign(&["--accept-data-loss", "--dry-run"]).await.unwrap();
+    assert_eq!(field(&plan, "lost_leader"), "n1");
+    let entry = n2.cluster().entry(graph.clone()).await.unwrap().unwrap();
+    let unassigned = n2.cluster().promote(&entry.value, true).await;
+    assert!(unassigned.is_err(), "a dry run writes nothing");
+
+    let assigned = assign(&["--accept-data-loss", "--yes"]).await.unwrap();
+    assert_eq!(field(&assigned, "record_epoch"), epoch.get().to_string());
+    let without = n2.cluster().promote(&entry.value, false).await;
+    assert!(without.is_err(), "{without:?}");
+    let claim = n2.cluster().promote(&entry.value, true).await.unwrap();
+    assert_eq!(claim.value.epoch, epoch.next().unwrap());
+}
+
 /// Requests a move of graph `id` from `from` to `to` and waits until `to`
 /// owns it at `epoch`.
 async fn move_to(from: &Node, id: &str, to: &str, epoch: u64) {

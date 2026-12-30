@@ -67,6 +67,10 @@ pub(crate) fn routes(cluster: ClusterNode, resources: Arc<Graphs>) -> Router<Ser
             Route::ClusterGraphAdopt.as_str(),
             post(super::copies::adopt),
         )
+        .route(
+            Route::ClusterGraphPromote.as_str(),
+            post(crate::replication::promote::promote),
+        )
         .route(Route::ClusterCopies.as_str(), get(super::copies::list))
         .route(Route::ClusterCopy.as_str(), delete(super::copies::purge))
         .route(
@@ -353,7 +357,7 @@ fn state_name(state: GraphState) -> &'static str {
 }
 
 /// A 200 answer with `body`, never cached: it describes the cluster now.
-pub(super) fn fresh(body: impl Serialize) -> Response {
+pub(crate) fn fresh(body: impl Serialize) -> Response {
     let mut response = Json(body).into_response();
     response
         .headers_mut()
@@ -363,7 +367,7 @@ pub(super) fn fresh(body: impl Serialize) -> Response {
 
 /// 503 `cluster_unavailable`: the catalog could not be read; nothing was
 /// changed.
-pub(super) fn unavailable(error: &ControlPlaneError) -> Response {
+pub(crate) fn unavailable(error: &ControlPlaneError) -> Response {
     tracing::warn!(%error, "the cluster catalog cannot be read");
     error_response(
         StatusCode::SERVICE_UNAVAILABLE,

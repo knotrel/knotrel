@@ -102,6 +102,10 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   payload_too_large: 'The request body exceeded the server limit.',
   persistence_unavailable: 'The server has no data directory, or cannot persist this graph kind.',
   precondition_failed: 'The replacement precondition (If-Match) did not match.',
+  promotion_not_assigned:
+    'The operator has not assigned this promotion to the node yet: assign it with the operator tool, then retry. Nothing was changed.',
+  promotion_refused:
+    'The replica cannot be made the owner of its graph; the message says why. Nothing was changed.',
   rate_limited:
     'The request rate limit of this identity (KNOTREL_RATE_LIMIT) was reached; nothing was done. Retry after the time the server indicated.',
   release_refused:

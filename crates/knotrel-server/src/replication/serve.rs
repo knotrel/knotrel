@@ -71,6 +71,8 @@ pub(crate) struct Leading {
     copying: tokio::sync::Mutex<()>,
     /// One `replication` setting is applied at a time ([`super::setting`]).
     setting: tokio::sync::Mutex<()>,
+    /// The promotions asked of this node.
+    pub(super) promotions: super::promote::Promotions,
 }
 
 /// A claimed graph that waits to be led ([`super::members`]).
@@ -80,6 +82,9 @@ struct Claimed {
     epoch: Option<Epoch>,
     /// Whether leading it failed.
     failed: bool,
+    /// Up to where this node, a replica until its promotion, had learned that
+    /// the log is committed.
+    known: Option<CommitPosition>,
 }
 
 impl Leading {
@@ -93,20 +98,33 @@ impl Leading {
 
     /// Notes that this node holds the claim of a withheld graph.
     pub(crate) fn claimed(&self, graph: &GraphId, epoch: Epoch) {
+        self.claimed_knowing(graph, epoch, None);
+    }
+
+    /// [`claimed`](Self::claimed), by a promoted replica that had learned
+    /// that everything up to `known` is committed.
+    pub(crate) fn claimed_knowing(
+        &self,
+        graph: &GraphId,
+        epoch: Epoch,
+        known: Option<CommitPosition>,
+    ) {
         let claimed = Claimed {
             epoch: Some(epoch),
             failed: false,
+            known,
         };
         self.claims.lock().insert(graph.clone(), claimed);
         self.news.notify_one();
     }
 
-    /// The claimed graphs to lead, with the epoch of the claim.
-    pub(super) fn to_lead(&self) -> Vec<(GraphId, Epoch)> {
+    /// The claimed graphs to lead, with the epoch of the claim and the commit
+    /// position that a promoted replica had learned.
+    pub(super) fn to_lead(&self) -> Vec<(GraphId, Epoch, Option<CommitPosition>)> {
         let claims = self.claims.lock();
         let claimed = claims.iter();
         claimed
-            .filter_map(|(graph, claimed)| Some((graph.clone(), claimed.epoch?)))
+            .filter_map(|(graph, claimed)| Some((graph.clone(), claimed.epoch?, claimed.known)))
             .collect()
     }
 

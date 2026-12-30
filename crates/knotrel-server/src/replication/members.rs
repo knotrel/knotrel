@@ -21,6 +21,7 @@ use knotrel_cluster::{
 };
 
 use knotrel_runtime::CommitGate as _;
+use knotrel_storage::wal::CommitPosition;
 
 use super::AckLevel;
 use super::commit::Commits;
@@ -47,6 +48,9 @@ pub(crate) enum Start {
     /// The graph had replicas before this claim: its last records may never
     /// have been committed.
     Claimed,
+    /// This node was a replica until this claim, and had learned that
+    /// everything up to this position is committed.
+    Promoted(CommitPosition),
 }
 
 /// Starts leading the replicated graphs that this node claims, in cluster
@@ -67,8 +71,9 @@ async fn run(service: WeakService) {
             return;
         };
         let cluster = service.cluster().expect("only a cluster has replicas");
-        for (graph, epoch) in cluster.leading().to_lead() {
-            match lead_claimed(&service, cluster, &graph, epoch).await {
+        for (graph, epoch, known) in cluster.leading().to_lead() {
+            let start = known.map_or(Start::Claimed, Start::Promoted);
+            match lead_claimed(&service, cluster, &graph, epoch, start).await {
                 Ok(()) => cluster.leading().settled(&graph, epoch),
                 Err(reason) => {
                     if cluster.leading().failed(&graph, epoch) {
@@ -94,6 +99,7 @@ async fn lead_claimed(
     cluster: &ClusterNode,
     graph: &GraphId,
     epoch: Epoch,
+    start: Start,
 ) -> Result<(), String> {
     let entry = cluster.entry(graph.clone()).await;
     let entry = entry.map_err(|error| error.to_string())?;
@@ -107,7 +113,7 @@ async fn lead_claimed(
         // A later claim is on its way.
         return Ok(());
     }
-    lead(service, cluster, &entry, Start::Claimed).await
+    lead(service, cluster, &entry, start).await
 }
 
 /// Commits the graph of `entry` through its replicas from now on, and starts
@@ -144,6 +150,7 @@ pub(crate) async fn lead(
             let synced = stores.0.durable_position();
             let known = match (start, before) {
                 (Start::Enabled, _) => log.position(),
+                (Start::Promoted(known), _) => known,
                 (Start::Claimed, Some(commit)) => commit,
                 // A checkpoint holds committed records only.
                 (Start::Claimed, None) => {

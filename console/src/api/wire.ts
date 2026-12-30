@@ -97,6 +97,8 @@ export const ERROR_CODES = [
   'payload_too_large',
   'persistence_unavailable',
   'precondition_failed',
+  'promotion_not_assigned',
+  'promotion_refused',
   'rate_limited',
   'release_refused',
   'replication_lagging',

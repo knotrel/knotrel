@@ -26,6 +26,7 @@ mod lag;
 mod leader;
 pub(crate) mod members;
 pub(crate) mod memory;
+pub(crate) mod promote;
 mod replica;
 pub(crate) mod serve;
 pub(crate) mod setting;
@@ -37,6 +38,8 @@ mod checker;
 mod members_tests;
 #[cfg(test)]
 mod network_tests;
+#[cfg(test)]
+mod promote_tests;
 #[cfg(test)]
 mod setting_tests;
 #[cfg(test)]

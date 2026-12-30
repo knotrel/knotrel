@@ -1041,7 +1041,7 @@ pub(crate) fn link_files(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// Syncs directory `dir`, so the entries created in it survive a crash.
 /// Windows has no directory sync; its file system journals the entries.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     std::fs::File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
