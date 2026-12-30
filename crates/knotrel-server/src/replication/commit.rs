@@ -13,11 +13,11 @@ use knotrel_storage::wal::{CommitPosition, EpochHistory, LogStore, WalError};
 use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
-use super::CopyId;
 use super::lag::Lag;
 #[cfg(test)]
 use super::leader::ChangeRefused;
 use super::leader::{Change, Fetch, FetchDecision, InSyncSet, Leader, StillMember};
+use super::{AckLevel, CopyId};
 use crate::ReplicationLimits;
 
 /// How often a waiting commit checks the claim and refuses the writes queued
@@ -42,7 +42,7 @@ pub(crate) struct Commits {
     /// Signalled when the commit position may have moved, or at the end.
     moved: Condvar,
     progress: watch::Sender<Progress>,
-    /// At level `leader`, what no replica has. Separate from `state`: a sync
+    /// What no replica has. Separate from `state`: a sync
     /// reads the log for it.
     lag: Option<LagOf>,
     /// A write was refused for lag, and no audit event tells it yet.
@@ -70,6 +70,9 @@ struct State {
     heard: BTreeMap<ClusterNodeId, Heard>,
     /// No member counts as lagging for what happened before this instant.
     since: Instant,
+    /// Whether writes are refused while the replicas lag: at level `leader`,
+    /// with replicas.
+    limited: bool,
 }
 
 /// The last fetch of a replica.
@@ -96,6 +99,7 @@ impl Commits {
                 ended: false,
                 heard: BTreeMap::new(),
                 since: Instant::now(),
+                limited: false,
             }),
             moved: Condvar::new(),
             progress: watch::Sender::new(Progress { synced, commit }),
@@ -104,8 +108,9 @@ impl Commits {
         }
     }
 
-    /// Refuses writes while no replica has the newest records of `log` within
-    /// `limits`: for level `leader`, whose commits wait for no replica.
+    /// Measures what no replica has of `log`. At level `leader`, whose commits
+    /// wait for no replica, writes are refused while that is not within
+    /// `limits`.
     ///
     /// # Errors
     ///
@@ -117,6 +122,8 @@ impl Commits {
     ) -> Result<Self, WalError> {
         let lag = Mutex::new(Lag::new(limits, log.as_ref())?);
         self.lag = Some(LagOf { log, lag });
+        let state = self.state.get_mut();
+        state.limited = state.leader.level() == AckLevel::Leader;
         Ok(self)
     }
 
@@ -132,9 +139,8 @@ impl Commits {
 
     /// Whether what no replica has is at a limit.
     pub(super) fn is_lagging(&self) -> bool {
-        self.lag
-            .as_ref()
-            .is_some_and(|of| of.lag.lock().at_limit(Instant::now()))
+        let at_limit = |of: &LagOf| of.lag.lock().at_limit(Instant::now());
+        self.state.lock().limited && self.lag.as_ref().is_some_and(at_limit)
     }
 
     /// Whether a write was refused for lag since the last call.
@@ -212,6 +218,7 @@ impl Commits {
             ended,
             heard,
             since,
+            limited: _,
         } = &mut *state;
         if *ended {
             return None;
@@ -261,6 +268,16 @@ impl Commits {
     /// See [`Leader::observe`].
     pub(super) fn observe(&self, set: InSyncSet) {
         self.with(|leader| leader.observe(set));
+    }
+
+    /// Takes in the set and the level of one record of etcd, as
+    /// [`Leader::observe_setting`]. Without a level the graph has no replicas
+    /// any more, and the leader commits alone.
+    pub(super) fn observe_setting(&self, set: InSyncSet, level: Option<AckLevel>) {
+        let rule = level.unwrap_or(AckLevel::Leader);
+        if self.with(|leader| leader.observe_setting(set, rule)) {
+            self.state.lock().limited = level == Some(AckLevel::Leader);
+        }
     }
 
     /// Ends every wait without a commit: the node lost the claim, or stops.
@@ -331,7 +348,7 @@ impl Commits {
     pub(crate) fn for_test(members: &[&str], synced: u64, known: u64) -> std::sync::Arc<Self> {
         let set = Self::set_for_test(1, members);
         let node = ClusterNodeId::new("n1").unwrap();
-        let level = super::AckLevel::InSync { min_in_sync: 2 };
+        let level = AckLevel::InSync { min_in_sync: 2 };
         let (synced, known) = (CommitPosition::new(synced), CommitPosition::new(known));
         let epoch = Epoch::new(3);
         let leader = Leader::new(node, epoch, level, set, synced, known);

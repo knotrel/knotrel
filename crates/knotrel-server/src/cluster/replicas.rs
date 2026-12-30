@@ -24,7 +24,7 @@ use super::placement::Capacity;
 use crate::ReplicaZones;
 
 /// The version of the replication protocol this release speaks.
-const PROTOCOL: Option<u32> = Some(1);
+const PROTOCOL: u32 = 1;
 
 /// What a node states about replication, in its
 /// [advertisement](super::placement).
@@ -41,18 +41,14 @@ impl Support {
     /// What this release states on a node with the etcd authentication
     /// mode `mode`.
     pub(crate) fn of(mode: crate::EtcdAuthMode) -> Option<Self> {
-        PROTOCOL.map(|protocol| Self {
-            protocol,
+        Some(Self {
+            protocol: PROTOCOL,
             token_less: mode != crate::EtcdAuthMode::Password,
         })
     }
 }
 
 /// Why no graph can be replicated now: the first node that prevents it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read from step 5 of ADR 0056 on")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Blocked {
     /// The node speaks another version, or (`None`) no version: an older
@@ -62,23 +58,34 @@ pub(crate) enum Blocked {
     TokenLess(ClusterNodeId),
 }
 
-/// Whether every registered node speaks `protocol` and uses an etcd token.
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Protocol(node, _) => write!(
+                f,
+                "node {node} runs a release that cannot replicate with this one"
+            ),
+            Self::TokenLess(node) => write!(
+                f,
+                "node {node} does not run with KNOTREL_CLUSTER_ETCD_AUTH=password"
+            ),
+        }
+    }
+}
+
+/// Whether every registered node speaks this release's protocol and uses an
+/// etcd token.
 ///
 /// # Errors
 ///
 /// The first node, in the order given, that prevents replication.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called from step 5 of ADR 0056 on")
-)]
 pub(crate) fn every_node_can_replicate(
     nodes: &[Versioned<NodeRegistration>],
-    protocol: u32,
 ) -> Result<(), Blocked> {
     for node in nodes {
         let name = || node.value.node.clone();
         match super::placement::replication(&node.value.advertised) {
-            Some(support) if support.protocol != protocol => {
+            Some(support) if support.protocol != PROTOCOL => {
                 return Err(Blocked::Protocol(name(), Some(support.protocol)));
             }
             Some(support) if support.token_less => return Err(Blocked::TokenLess(name())),
@@ -103,10 +110,6 @@ pub(crate) struct Hosting {
 }
 
 /// What the replicas of a graph need.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read from the `replication` setting on")
-)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Wanted<'a> {
     pub(crate) leader: &'a ClusterNodeId,
@@ -141,10 +144,6 @@ pub(crate) enum NoPlace {
 /// # Errors
 ///
 /// [`NoPlace`]; then no replica is placed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called from the `replication` setting on")
-)]
 pub(crate) fn choose(
     wanted: &Wanted<'_>,
     nodes: &[Versioned<NodeRegistration>],
@@ -245,7 +244,7 @@ mod tests {
         let id = |name| ClusterNodeId::new(name).unwrap();
         let ready = stating("n1", 1, false);
         assert_eq!(
-            every_node_can_replicate(&[ready.clone(), stating("n2", 1, false)], 1),
+            every_node_can_replicate(&[ready.clone(), stating("n2", 1, false)]),
             Ok(())
         );
         for (other, why) in [
@@ -261,10 +260,7 @@ mod tests {
             ),
             (node("n2", String::new()), Blocked::Protocol(id("n2"), None)),
         ] {
-            assert_eq!(
-                every_node_can_replicate(&[ready.clone(), other], 1),
-                Err(why)
-            );
+            assert_eq!(every_node_can_replicate(&[ready.clone(), other]), Err(why));
         }
     }
 

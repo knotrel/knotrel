@@ -134,6 +134,11 @@ impl Leader {
         }
     }
 
+    /// When a write is committed.
+    pub(super) fn level(&self) -> AckLevel {
+        self.level
+    }
+
     /// The commit position, or `None` if the graph cannot be served yet.
     pub(super) fn commit(&self) -> Option<CommitPosition> {
         self.commit
@@ -347,6 +352,21 @@ impl Leader {
         self.change = None;
     }
 
+    /// Takes in a set like [`observe`](Self::observe), with the level that
+    /// the same record holds. Returns whether it is news.
+    ///
+    /// What is committed stays so. A graph that goes from level `leader` to
+    /// `in_sync` must start with a set of the leader alone, because a member
+    /// may lack writes that were acknowledged without it.
+    pub(super) fn observe_setting(&mut self, set: InSyncSet, level: AckLevel) -> bool {
+        let newer = set.revision > self.set.revision;
+        if newer {
+            self.level = level;
+            self.observe(set);
+        }
+        newer
+    }
+
     /// The rule of [`observe`](Self::observe) left out, for the simulation.
     #[cfg(test)]
     pub(super) fn forget_change_for_test(&mut self, set: InSyncSet) {
@@ -539,5 +559,27 @@ mod tests {
         let late = EpochHistory::new(p(3), 3);
         assert_eq!(l.fetch(&late, &other), FetchDecision::NewCopy);
         assert_eq!(l.add(&n("d")), Err(ChangeRefused::InFlight));
+    }
+
+    /// Lowering the level commits what waits. Raising it again takes nothing
+    /// back, and nothing commits until a replica has everything.
+    #[test]
+    fn the_level_changes_with_the_record() {
+        let mut l = leader(IN_SYNC, &["a"], 4, 4);
+        l.synced(p(6));
+        assert_eq!(l.advance(), None);
+        assert!(!l.observe_setting(set(1, &["a"]), AckLevel::Leader), "old");
+        assert_eq!(l.advance(), None);
+        assert!(l.observe_setting(set(2, &["a"]), AckLevel::Leader));
+        assert_eq!(l.advance(), Some(p(6)));
+        assert!(l.accepts_writes());
+
+        fetch(&mut l, "b", 1, 5);
+        assert!(l.observe_setting(set(3, &["a"]), IN_SYNC));
+        assert_eq!(l.commit(), Some(p(6)));
+        assert!(!l.accepts_writes());
+        assert_eq!(l.add(&n("b")), Err(ChangeRefused::Behind));
+        fetch(&mut l, "b", 1, 6);
+        assert!(l.add(&n("b")).is_ok());
     }
 }

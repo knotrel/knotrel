@@ -83,7 +83,7 @@ impl Cluster {
             .unwrap();
         let log = Arc::clone(&stores.0);
         let led = Arc::new(Led::new(Arc::clone(&commits), handle, stores, 1));
-        led.set_replicas(names(&["n2"]));
+        led.set_replicas(entry.value.replica_set.as_ref());
         n1.cluster()
             .leading()
             .insert(graph.clone(), Arc::clone(&led));
@@ -316,7 +316,7 @@ async fn only_a_replica_reads_the_graph() {
         "{head:?}"
     );
     // A removed replica is refused at once, whatever the catalog cache says.
-    cluster.led.set_replicas(BTreeSet::new());
+    cluster.led.set_replicas(None);
     let body = cluster.copy_body("n2", epoch);
     assert_eq!(cluster.refusal(n2, COPY_ROUTE, body).await, refused);
     // A graph that this node no longer leads.
@@ -363,7 +363,7 @@ async fn a_removed_replica_deletes_its_copy() {
     cluster.following.abort();
     drop(cluster.stop().await);
     change(&cluster.n1, &cluster.graph, None, &[]).await;
-    cluster.led.set_replicas(BTreeSet::new());
+    cluster.led.set_replicas(None);
     assert!(cluster.log.holds().is_empty());
     assert!(cluster.copy_dir().exists());
     cluster.following = follow(&cluster.n2);
@@ -372,7 +372,7 @@ async fn a_removed_replica_deletes_its_copy() {
     // Added again, it starts a new copy; then it is told while it runs.
     let entry = change(&cluster.n1, &cluster.graph, Some(&["n2"]), &["n1"]).await;
     cluster.commits.observe(in_sync(&entry));
-    cluster.led.set_replicas(names(&["n2"]));
+    cluster.led.set_replicas(entry.value.replica_set.as_ref());
     eventually(async || cluster.copy_dir().exists()).await;
     change(&cluster.n1, &cluster.graph, None, &[]).await;
     eventually(async || !cluster.copy_dir().exists()).await;

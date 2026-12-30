@@ -153,10 +153,7 @@ pub(crate) async fn lead(
             };
             let leader = Leader::new(node, epoch, level(set.ack), in_sync, synced, known);
             let commits = Commits::new(epoch, leader, synced);
-            let commits = Arc::new(match set.ack {
-                ReplicaAck::InSync { .. } => commits,
-                ReplicaAck::Leader => commits.limited(limits, Arc::clone(&stores.0)).ok()?,
-            });
+            let commits = Arc::new(commits.limited(limits, Arc::clone(&stores.0)).ok()?);
             log.replicate_through(Some(Arc::clone(&commits) as _));
             Some((commits, stores, set))
         })
@@ -167,8 +164,7 @@ pub(crate) async fn lead(
         .ok_or("the graph is not durable, or its stores cannot be read")?;
     let led = Arc::new(Led::new(commits, handle, stores, limits.max_retained_bytes));
     let replicas = Arc::clone(&led);
-    let nodes = set.replicas;
-    tokio::task::spawn_blocking(move || replicas.set_replicas(nodes))
+    tokio::task::spawn_blocking(move || replicas.set_replicas(Some(&set)))
         .await
         .map_err(|error| error.to_string())?;
     cluster.leading().insert(graph.clone(), Arc::clone(&led));
@@ -179,7 +175,7 @@ pub(crate) async fn lead(
         in_doubt = led.commits().in_doubt(),
         "leading a replicated graph"
     );
-    tokio::spawn(keep(service.downgrade(), graph, led, set.ack));
+    tokio::spawn(keep(service.downgrade(), graph, led));
     Ok(())
 }
 
@@ -229,7 +225,7 @@ impl Refusals {
 }
 
 /// Changes the in-sync set of `graph` while this node leads it through `led`.
-async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaAck) {
+async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>) {
     let mut failing = false;
     let mut refusals = Refusals::default();
     let mut draining: Option<Instant> = None;
@@ -246,6 +242,15 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
         }
         let commits = led.commits();
         refusals.check(cluster, &graph, commits);
+        let turn = led.change().await;
+        let Some(ack) = led.ack() else {
+            // The request that turned replication off could not finish.
+            detach(cluster, &graph, &led).await;
+            drop(turn);
+            drop(service);
+            tokio::time::sleep(EVERY).await;
+            continue;
+        };
         if !leads(cluster, &led) {
             // The lease may still be renewed. A lost claim ends the wait of a
             // commit by itself.
@@ -271,6 +276,7 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
                 }
             }
         }
+        drop(turn);
         leading.serve(&graph, &led);
         let limited = Arc::clone(&led);
         let _ = tokio::task::spawn_blocking(move || limited.limit_retained()).await;
@@ -285,6 +291,47 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
         tokio::time::sleep(EVERY).await;
     }
     led.commits().end();
+}
+
+/// Takes in the graph's replica set and level as `entry` holds them. The
+/// caller holds the turn of [`Led::change`].
+pub(super) async fn take_in(led: &Arc<Led>, entry: &Versioned<CatalogEntry>) {
+    let set = entry.value.replica_set.clone();
+    let ack = set.as_ref().map(|set| level(set.ack));
+    let mut in_sync = in_sync(entry);
+    in_sync.members.insert(entry.value.owner.clone());
+    led.commits().observe_setting(in_sync, ack);
+    let led = Arc::clone(led);
+    // Blocking: it may remove segments of the log.
+    let _ = tokio::task::spawn_blocking(move || led.set_replicas(set.as_ref())).await;
+}
+
+/// Ends the leadership of a graph that has no replicas any more: its writes
+/// commit in its own log alone, as those of any durable graph. The caller
+/// holds the turn of [`Led::change`]. Returns whether it is done.
+pub(super) async fn detach(cluster: &ClusterNode, graph: &GraphId, led: &Arc<Led>) -> bool {
+    let leading = cluster.leading();
+    if !leading.leads_through(graph, led) {
+        return true;
+    }
+    // In doubt until now, perhaps: the leader's own log decides.
+    leading.serve(graph, led);
+    let attached = Arc::clone(led);
+    let detached = tokio::task::spawn_blocking(move || {
+        attached
+            .handle()
+            .write_withheld(Instant::now() + LOAD, |state: &mut GraphState| {
+                if let Some(log) = state.durable.as_mut() {
+                    log.replicate_through(None);
+                }
+            })
+    });
+    // A failed graph commits nothing: there is no gate to take away.
+    let done = matches!(detached.await, Ok(Ok(()))) || led.is_failed();
+    if done && leading.leads_through(graph, led) {
+        leading.remove(graph);
+    }
+    done
 }
 
 /// What `change` does, for its audit event.
@@ -319,7 +366,7 @@ fn changes<'a>(
 async fn apply(
     cluster: &ClusterNode,
     graph: &GraphId,
-    led: &Led,
+    led: &Arc<Led>,
     ack: ReplicaAck,
     change: &Change,
 ) -> Result<bool, ControlPlaneError> {
@@ -359,7 +406,8 @@ async fn apply(
                     .revision(entry.revision)
                     .applied(&reason(change));
             }
-            led.commits().observe(held);
+            // Also a new setting, whose request got no answer.
+            take_in(led, &entry).await;
             Ok(true)
         }
         // Refused at the revision that the change compares: the claim or the

@@ -669,7 +669,9 @@ the operator excluded the node from
 in 1.9: `replica_join` and `replica_leave` (a replica joined or left the
 graph's in-sync set), and `replication_lag` and `replication_lag_end` (writes
 of a graph are refused because its replicas are too far behind, and are
-admitted again). No graph can be replicated yet, so no node writes these four.
+admitted again), and `replication_enable`, `replication_change` and
+`replication_disable` (the graph's `replication` setting was applied). No graph
+can be replicated yet, so no node writes these seven.
 
 What these events can and cannot show:
 
