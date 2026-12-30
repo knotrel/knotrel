@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use knotrel_cluster::{ClusterNodeId, Epoch};
@@ -44,6 +45,8 @@ pub(crate) struct Commits {
     /// At level `leader`, what no replica has. Separate from `state`: a sync
     /// reads the log for it.
     lag: Option<LagOf>,
+    /// A write was refused for lag, and no audit event tells it yet.
+    refused: AtomicBool,
 }
 
 /// The lag of the replicas behind `log`.
@@ -97,6 +100,7 @@ impl Commits {
             moved: Condvar::new(),
             progress: watch::Sender::new(Progress { synced, commit }),
             lag: None,
+            refused: AtomicBool::new(false),
         }
     }
 
@@ -116,11 +120,26 @@ impl Commits {
         Ok(self)
     }
 
-    /// Whether what no replica has is at a limit: new writes are refused.
+    /// Whether a new write must be refused, because what no replica has is
+    /// at a limit. Remembers a refusal for [`Commits::take_refused`].
+    pub(super) fn refuses_for_lag(&self) -> bool {
+        let refuses = self.is_lagging();
+        if refuses {
+            self.refused.store(true, Ordering::Relaxed);
+        }
+        refuses
+    }
+
+    /// Whether what no replica has is at a limit.
     pub(super) fn is_lagging(&self) -> bool {
         self.lag
             .as_ref()
             .is_some_and(|of| of.lag.lock().at_limit(Instant::now()))
+    }
+
+    /// Whether a write was refused for lag since the last call.
+    pub(super) fn take_refused(&self) -> bool {
+        self.refused.swap(false, Ordering::Relaxed)
     }
 
     /// The epoch in which the node leads.

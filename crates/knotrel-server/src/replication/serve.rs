@@ -175,7 +175,7 @@ impl Leading {
                 .ok()
                 .and_then(|id| graphs.get(&id).cloned())
         };
-        led.is_some_and(|led| led.commits.is_lagging())
+        led.is_some_and(|led| led.commits.refuses_for_lag())
     }
 
     /// Whether the writes of the local graph `id` wait for replicas.

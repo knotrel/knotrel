@@ -26,7 +26,7 @@ use super::AckLevel;
 use super::commit::Commits;
 use super::leader::{Change, InSyncSet, Leader};
 use super::serve::{Led, leads};
-use crate::cluster::ClusterNode;
+use crate::cluster::{ClusterNode, audit};
 use crate::service::{GraphState, Service, WeakService};
 
 /// How often the members of a graph are checked.
@@ -201,9 +201,37 @@ fn in_sync(entry: &Versioned<CatalogEntry>) -> InSyncSet {
     }
 }
 
+/// Audits the periods in which writes of a graph are refused because its
+/// replicas lag (ADR 0039 decision 6).
+#[derive(Debug, Default)]
+struct Refusals {
+    ongoing: bool,
+}
+
+impl Refusals {
+    /// Writes the start of a period once a write was refused, and its end
+    /// once writes are admitted again.
+    fn check(&mut self, cluster: &ClusterNode, graph: &GraphId, commits: &Commits) {
+        let event = |kind| {
+            let event = audit::Event::new(kind, cluster);
+            event.graph(graph.as_str()).epoch(commits.epoch())
+        };
+        if commits.take_refused() && !self.ongoing {
+            self.ongoing = true;
+            event(audit::Kind::ReplicationLag)
+                .applied("the replicas are too far behind: writes are refused");
+        }
+        if self.ongoing && !commits.is_lagging() {
+            self.ongoing = false;
+            event(audit::Kind::ReplicationLagEnd).applied("writes are admitted again");
+        }
+    }
+}
+
 /// Changes the in-sync set of `graph` while this node leads it through `led`.
 async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaAck) {
     let mut failing = false;
+    let mut refusals = Refusals::default();
     let mut draining: Option<Instant> = None;
     while let Some(service) = service.upgrade() {
         let cluster = service.cluster().expect("only a cluster has replicas");
@@ -217,6 +245,7 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
             return;
         }
         let commits = led.commits();
+        refusals.check(cluster, &graph, commits);
         if !leads(cluster, &led) {
             // The lease may still be renewed. A lost claim ends the wait of a
             // commit by itself.
@@ -225,6 +254,8 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
             match apply(cluster, &graph, &led, ack, &change).await {
                 Ok(true) => failing = false,
                 Ok(false) => {
+                    changes(cluster, &graph, &led, &change)
+                        .refused("this node no longer leads the graph");
                     tracing::warn!(
                         graph_id = graph.as_str(),
                         "this node no longer leads the graph"
@@ -234,6 +265,7 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
                 // The next round sends the same change again.
                 Err(error) => {
                     if !std::mem::replace(&mut failing, true) {
+                        changes(cluster, &graph, &led, &change).failed(&error);
                         tracing::warn!(graph_id = graph.as_str(), %error, "the in-sync set cannot be changed; retrying");
                     }
                 }
@@ -253,6 +285,33 @@ async fn keep(service: WeakService, graph: GraphId, led: Arc<Led>, ack: ReplicaA
         tokio::time::sleep(EVERY).await;
     }
     led.commits().end();
+}
+
+/// What `change` does, for its audit event.
+fn reason(change: &Change) -> String {
+    let node = change.node.as_str();
+    if change.joins {
+        format!("replica {node} has the whole log and joined the in-sync set")
+    } else {
+        format!("replica {node} lagged or lost its copy and left the in-sync set")
+    }
+}
+
+/// The audit event of `change`.
+fn changes<'a>(
+    cluster: &'a ClusterNode,
+    graph: &GraphId,
+    led: &Led,
+    change: &Change,
+) -> audit::Event<'a> {
+    let kind = if change.joins {
+        audit::Kind::ReplicaJoin
+    } else {
+        audit::Kind::ReplicaLeave
+    };
+    audit::Event::new(kind, cluster)
+        .graph(graph.as_str())
+        .epoch(led.commits().epoch())
 }
 
 /// Sends `change` to etcd, and takes in the set that etcd holds. `false` if
@@ -280,13 +339,9 @@ async fn apply(
     match sent.await {
         Ok(entry) => {
             led.commits().observe(in_sync(&entry));
-            let (node, joined) = (change.node.as_str(), change.joins);
-            tracing::info!(
-                graph_id = graph.as_str(),
-                node,
-                joined,
-                "the in-sync set changed"
-            );
+            changes(cluster, graph, led, change)
+                .revision(entry.revision)
+                .applied(&reason(change));
             Ok(true)
         }
         // An earlier answer was lost, or something else in the entry changed.
@@ -298,7 +353,13 @@ async fn apply(
             let Some(entry) = entry.filter(ours) else {
                 return Ok(false);
             };
-            led.commits().observe(in_sync(&entry));
+            let held = in_sync(&entry);
+            if held.members == change.members {
+                changes(cluster, graph, led, change)
+                    .revision(entry.revision)
+                    .applied(&reason(change));
+            }
+            led.commits().observe(held);
             Ok(true)
         }
         // Refused at the revision that the change compares: the claim or the

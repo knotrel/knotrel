@@ -19,6 +19,7 @@ use super::members::{Start, lead};
 use super::network_tests::{IN_SYNC, change_at, n, names};
 use super::{CopyId, leader};
 use crate::ReplicationLimits;
+use crate::cluster::audit::{Kind, Outcome};
 use crate::migration::test_support::*;
 
 // ----- When a change is asked for -------------------------------------------
@@ -178,6 +179,12 @@ impl Nodes {
         eventually(async || self.members().await == names(members)).await;
     }
 
+    /// How many `event`s `n1` wrote as applied.
+    fn audited(&self, event: Kind) -> u64 {
+        let telemetry = self.n1.node().cluster().telemetry();
+        telemetry.audit_events(event, Outcome::Applied)
+    }
+
     /// The status and code of a write on `n1`.
     async fn write(&self, source: u64) -> (StatusCode, Value) {
         let path = format!("/v1/graphs/{}/operations", self.id);
@@ -225,6 +232,8 @@ async fn the_set_follows_a_replica_that_stops_and_returns() {
     // Written here and not there: its caller cannot know.
     assert_eq!(nodes.write(30).await, refused("commit_unconfirmed"));
     nodes.members_are(&["n1"]).await;
+    assert_eq!(nodes.audited(Kind::ReplicaJoin), 1);
+    assert_eq!(nodes.audited(Kind::ReplicaLeave), 1);
     eventually(async || nodes.write(40).await == refused("replication_unavailable")).await;
     assert_eq!(nodes.read(20).await, ok);
     let unknown = (StatusCode::NOT_FOUND, json!("unknown_node"));
@@ -251,9 +260,15 @@ async fn at_level_leader_writes_stop_when_the_replicas_are_far_behind() {
     );
     eventually(async || nodes.write(30).await == lagging).await;
     assert_eq!(nodes.read(20).await, (StatusCode::OK, json!(true)));
+    // One event for the period, not one per refused write.
+    assert_eq!(nodes.write(30).await, lagging);
+    eventually(async || nodes.audited(Kind::ReplicationLag) == 1).await;
+    assert_eq!(nodes.audited(Kind::ReplicationLagEnd), 0);
 
     nodes.n2.restart().await;
     eventually(async || nodes.write(40).await.0 == StatusCode::OK).await;
+    eventually(async || nodes.audited(Kind::ReplicationLagEnd) == 1).await;
+    assert_eq!(nodes.audited(Kind::ReplicationLag), 1);
 }
 
 /// A restarted leader does not know which of its last writes were committed:
