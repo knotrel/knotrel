@@ -98,6 +98,7 @@ export const ERROR_CODES = [
   'precondition_failed',
   'rate_limited',
   'release_refused',
+  'replication_unavailable',
   'request_timeout',
   'self_loop',
   'sequence_exhausted',
