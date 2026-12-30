@@ -73,6 +73,8 @@ pub(crate) struct Leading {
     setting: tokio::sync::Mutex<()>,
     /// The promotions asked of this node.
     pub(super) promotions: super::promote::Promotions,
+    /// The planned switchovers to this node's replicas.
+    pub(crate) switchovers: super::switchover::Switchovers,
 }
 
 /// A claimed graph that waits to be led ([`super::members`]).
@@ -96,13 +98,8 @@ impl Leading {
         handle.withhold(true);
     }
 
-    /// Notes that this node holds the claim of a withheld graph.
-    pub(crate) fn claimed(&self, graph: &GraphId, epoch: Epoch) {
-        self.claimed_knowing(graph, epoch, None);
-    }
-
-    /// [`claimed`](Self::claimed), by a promoted replica that had learned
-    /// that everything up to `known` is committed.
+    /// Notes that this node holds the claim of a withheld graph. `known`: up to
+    /// where it had learned, as a replica, that the log is committed.
     pub(crate) fn claimed_knowing(
         &self,
         graph: &GraphId,

@@ -31,6 +31,7 @@ mod replica;
 mod returned;
 pub(crate) mod serve;
 pub(crate) mod setting;
+pub(crate) mod switchover;
 pub(crate) mod wire;
 
 #[cfg(test)]
@@ -45,6 +46,8 @@ mod promote_tests;
 mod setting_tests;
 #[cfg(test)]
 mod simulation;
+#[cfg(test)]
+mod switchover_tests;
 
 /// Identifies one copy of a graph on one node, chosen at random when the copy
 /// is started and stored with it. A node that lost its disk starts another

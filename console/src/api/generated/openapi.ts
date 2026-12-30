@@ -1627,6 +1627,9 @@ export interface paths {
      *
      *     Only `durable` graphs and `external`/`snapshot` graphs move (`movable`). The destination
      *     checks its memory budget when it takes the graph over.
+     *
+     *     New in 1.9: a replicated graph moves only to a node whose replica of it is in sync. Nothing
+     *     is copied, and the old owner keeps a replica.
      */
     post: operations['request_cluster_graph_move'];
     /**

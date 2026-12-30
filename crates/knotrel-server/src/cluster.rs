@@ -1707,6 +1707,17 @@ impl ClusterNode {
         tenant: &knotrel_runtime::TenantId,
         entry: &CatalogEntry,
     ) -> Result<Epoch, ControlPlaneError> {
+        self.claim_knowing(tenant, entry, None).await
+    }
+
+    /// [`Self::claim_again`], by a node that knows that everything up to
+    /// `known` in the graph's log is committed.
+    async fn claim_knowing(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        entry: &CatalogEntry,
+        known: Option<knotrel_storage::wal::CommitPosition>,
+    ) -> Result<Epoch, ControlPlaneError> {
         let graph = &entry.graph;
         let replicated = entry.replica_set.is_some();
         if replicated {
@@ -1720,7 +1731,7 @@ impl ClusterNode {
         }
         let epoch = self.claim(tenant, graph, entry.epoch).await?;
         if replicated {
-            self.leading().claimed(graph, epoch);
+            self.leading().claimed_knowing(graph, epoch, known);
         }
         Ok(epoch)
     }
@@ -1781,7 +1792,8 @@ impl ClusterNode {
     }
 
     /// Claims a graph that this node was promoted for, whose promotion it has
-    /// just finished after a restart, unless it holds the claim.
+    /// just finished after a restart, or that its leader handed over, unless
+    /// it holds the claim. `known` is as for [`Self::hold_promoted`].
     ///
     /// # Errors
     ///
@@ -1790,6 +1802,7 @@ impl ClusterNode {
         &self,
         tenant: &knotrel_runtime::TenantId,
         graph: &knotrel_cluster::GraphId,
+        known: Option<knotrel_storage::wal::CommitPosition>,
     ) -> Result<(), ControlPlaneError> {
         let lease = self.valid_lease()?;
         let entry = self.entry(graph.clone()).await?;
@@ -1801,9 +1814,11 @@ impl ClusterNode {
         // process.
         let claim = self.inner.link.plane.claim_of(graph.clone()).await?;
         if let Some(claim) = claim.filter(|claim| claim.value.lease == lease) {
-            return self.hold_promoted(tenant, &claim.value, None).await;
+            return self.hold_promoted(tenant, &claim.value, known).await;
         }
-        self.claim_again(tenant, &entry.value).await.map(|_| ())
+        self.claim_knowing(tenant, &entry.value, known)
+            .await
+            .map(|_| ())
     }
 
     /// Holds the claim of `key` at `epoch`, granted under `lease`, unless

@@ -17,7 +17,7 @@ const OK: StatusCode = StatusCode::OK;
 const CONFLICT: StatusCode = StatusCode::CONFLICT;
 
 /// `n1` leads the graph, and `n2` replicates it in sync.
-async fn replicated(ack: ReplicaAck) -> Nodes {
+pub(super) async fn replicated(ack: ReplicaAck) -> Nodes {
     let nodes = Nodes::unreplicated().await;
     let (service, graph) = (nodes.n1.node().service.clone(), nodes.graph());
     let setting = Setting { replicas: 1, ack };
@@ -37,7 +37,7 @@ fn ask(node: &str, epoch: u64) -> Value {
 }
 
 /// Whether `source` is connected with the next vertex, as `node` answers.
-async fn read(nodes: &Nodes, node: &Node, source: u64) -> (StatusCode, Value) {
+pub(super) async fn read(nodes: &Nodes, node: &Node, source: u64) -> (StatusCode, Value) {
     let path = format!("/v1/graphs/{}/operations", nodes.id);
     let (source, target) = (source.to_string(), (source + 1).to_string());
     let body = json!({"op": "connected", "source": source, "target": target});
@@ -58,13 +58,13 @@ async fn knows_all(nodes: &Nodes, leader: &Node, replica: &str) {
     eventually(applied).await;
 }
 
-async fn set_and_epoch(nodes: &Nodes) -> (ReplicaSet, u64) {
+pub(super) async fn set_and_epoch(nodes: &Nodes) -> (ReplicaSet, u64) {
     let entry = nodes.plane.connect().graph(nodes.graph()).await;
     let entry = entry.unwrap().unwrap().value;
     (entry.replica_set.unwrap(), entry.epoch.get())
 }
 
-fn copy_of(nodes: &Nodes) -> std::path::PathBuf {
+pub(super) fn copy_of(nodes: &Nodes) -> std::path::PathBuf {
     let persistence = nodes.n2.node().config.persistence().unwrap();
     let root = persistence.catalog().layout().root();
     root.join("replicas").join(&nodes.id)

@@ -149,7 +149,11 @@ impl Fixture {
     /// a commits a handover of g to b and releases its claim (b has not
     /// taken it over).
     fn committed() -> Self {
-        let mut fixture = Self::active();
+        Self::active().handed_over()
+    }
+
+    fn handed_over(self) -> Self {
+        let mut fixture = self;
         fixture.begin();
         let g = gid("g");
         let expected = fixture.migration().revision;
@@ -959,30 +963,75 @@ fn replication_and_moves_exclude_each_other() {
         &Conflict::MigrationOpen,
     );
 
-    let fixture = Fixture::replicated();
-    let request = NewMigration {
-        graph: gid("g"),
-        source: id("a"),
-        destination: id("b"),
-        token: TransferToken::from_hex(&format!("{:064x}", 1)).expect("hex"),
-    };
-    refused_as(
-        fixture.prepare("a", |view| rules::begin_migration(view, request)),
-        &Conflict::GraphReplicated,
+    // Only a replica in sync takes the graph over, and it stays one meanwhile.
+    let mut fixture = Fixture::replicated();
+    for (destination, why) in [("c", Conflict::NotInSync), ("d", Conflict::GraphReplicated)] {
+        let request = NewMigration {
+            graph: gid("g"),
+            source: id("a"),
+            destination: id(destination),
+            token: TransferToken::from_hex(&format!("{:064x}", 1)).expect("hex"),
+        };
+        refused_as(
+            fixture.prepare("a", |view| rules::begin_migration(view, request)),
+            &why,
+        );
+        let request = crate::model::NewMoveRequest {
+            graph: gid("g"),
+            destination: id(destination),
+            reservation: ReservationRequest {
+                bytes: 1,
+                registration: Revision::new(1),
+                room: Room::UNBOUNDED,
+            },
+            now_ms: 0,
+        };
+        refused_as(
+            fixture.prepare("a", |view| rules::request_move(view, request)),
+            &why,
+        );
+    }
+    fixture.begin();
+    for set in [None, Some(replica_set(&["b"], &["a", "b"], 1))] {
+        refused_as(fixture.set_replicas(set), &Conflict::MigrationOpen);
+    }
+    assert!(
+        fixture
+            .set_replicas(Some(replica_set(&["b", "c"], &["a"], 1)))
+            .is_ok()
     );
-    let request = crate::model::NewMoveRequest {
-        graph: gid("g"),
-        destination: id("b"),
-        reservation: ReservationRequest {
-            bytes: 1,
-            registration: Revision::new(1),
-            room: Room::UNBOUNDED,
-        },
-        now_ms: 0,
-    };
+}
+
+/// The replica that takes the graph over starts alone in the in-sync set, and
+/// the old leader is a replica.
+#[test]
+fn a_switchover_makes_the_old_leader_a_replica() {
+    let mut fixture = Fixture::replicated().handed_over();
+    let after = Some(replica_set(&["a", "c"], &["b"], 1));
+    assert_eq!(fixture.owner(), (id("b"), 1));
+    assert_eq!(fixture.entry().replica_set, after);
+    fixture.claim("b");
+    assert_eq!(fixture.owner(), (id("b"), 2));
+    assert_eq!(fixture.entry().replica_set, after);
+}
+
+/// A replica that left the in-sync set during the cutover may miss writes.
+#[test]
+fn a_replica_that_lags_does_not_take_the_graph_over() {
+    let mut fixture = Fixture::replicated();
+    fixture.begin();
+    let expected = fixture.migration().revision;
+    fixture.step(&id("a"), |view| {
+        rules::enter_cutover(view, &gid("g"), expected, CutoverPosition(0))
+    });
+    let change = fixture.change(Some(replica_set(&["b", "c"], &["a"], 1)));
+    fixture.step(&id("a"), |view| rules::set_replicas(view, change));
+    let expected = fixture.migration().revision;
     refused_as(
-        fixture.prepare("a", |view| rules::request_move(view, request)),
-        &Conflict::GraphReplicated,
+        fixture.prepare("a", |view| {
+            rules::commit_migration(view, &gid("g"), expected)
+        }),
+        &Conflict::NotInSync,
     );
 }
 
