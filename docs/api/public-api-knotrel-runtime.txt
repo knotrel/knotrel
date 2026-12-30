@@ -548,6 +548,7 @@ pub fn knotrel_runtime::DurableLog::checkpoints(&self) -> &alloc::sync::Arc<dyn 
 pub fn knotrel_runtime::DurableLog::failure(&self) -> core::option::Option<&knotrel_runtime::DurabilityError>
 pub fn knotrel_runtime::DurableLog::graph_id(&self) -> &str
 pub fn knotrel_runtime::DurableLog::is_failed(&self) -> bool
+pub fn knotrel_runtime::DurableLog::is_replicated(&self) -> bool
 pub fn knotrel_runtime::DurableLog::log(&self) -> &alloc::sync::Arc<dyn knotrel_storage::wal::LogStore>
 pub fn knotrel_runtime::DurableLog::lookup(&self, key: &str, request_digest: &[u8]) -> knotrel_storage::wal::IdempotencyLookup<'_>
 pub fn knotrel_runtime::DurableLog::options(&self) -> knotrel_runtime::DurableOptions

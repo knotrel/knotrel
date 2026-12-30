@@ -904,7 +904,7 @@ code, its status and where it comes from (the same table is in the
 | `loading` | 503 | operations in source-managed mode while a baseline loads; in a batch, every item of a 200 |
 | `memory_budget_exceeded` | 409 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: the graph's or the tenant's [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room for the growth, or is already exceeded; nothing is applied, reads are still served (experimental, new in 1.4) |
 | `memory_busy` | 503 | operations, batch, events, `POST /v1/graphs`, import, bulk import, only with `KNOTREL_MEMORY_BUDGET`: only the global [memory budget](#memory-budgets-and-residency-experimental-new-in-14) has no room now; nothing is applied; sent with `Retry-After` (experimental, new in 1.4) |
-| `mode_conflict` | 409 | every feeder route in standalone mode; bulk import: the graph is not durable (new in 1.8) |
+| `mode_conflict` | 409 | every feeder route in standalone mode; bulk import: the graph is not durable (new in 1.8); `PATCH /v1/graphs/{graph_id}` with `replication`: the graph is not durable (new in 1.9) |
 | `node_limit_exceeded` | 422 | operations, batch items, events, import, bulk import |
 | `nothing_to_back_up` | 409 | `POST /v1/graphs/{graph_id}/backups`: the graph has no published snapshot (experimental, new in 1.4) |
 | `out_of_order_sequence` | 409 | events: delivery sequence gap; carries `expected_sequence` |
@@ -912,6 +912,7 @@ code, its status and where it comes from (the same table is in the
 | `persistence_unavailable` | 409 | `POST /v1/graphs`: persistence `snapshot`, or `mode: durable`, without `KNOTREL_DATA_DIR` (experimental, new in 1.4) |
 | `precondition_failed` | 412 | import `replace`: missing or mismatching `If-Match`, or no initialized graph; `PATCH`/`DELETE /v1/graphs/{graph_id}`: mismatching `If-Match` |
 | `rate_limited` | 429 | every route except probes, metrics and feeder routes, only with `KNOTREL_RATE_LIMIT`: the identity's budget is spent, or the identity table is full; sent with `Retry-After` ([rate limits](#rate-limits)) |
+| `replication_unsupported` | 409 | `PATCH /v1/graphs/{graph_id}` with `replication`: the server is not in cluster mode, or its cluster cannot replicate a graph; nothing was changed (experimental, new in 1.9) |
 | `request_timeout` | 503 | any route except the bulk import: `KNOTREL_REQUEST_TIMEOUT_MS` exceeded; a state-changing outcome is unknown |
 | `self_loop` | 422 | operations, batch items, events, import, bulk import |
 | `sequence_exhausted` | 409 | events: the delivery sequence cannot advance |
@@ -946,10 +947,13 @@ Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (exp
 - `graph_moving` (503): routes of a created graph: the graph is in the write cutover of a planned move (writes, imports, events, gaps, `replace`, `DELETE`); sent with `Retry-After`; nothing applied
 - `graph_not_owned` (421): `POST /v1/graphs` and the owner-only routes of a created graph, and on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2) (new in 1.8) also `PATCH` and `DELETE /v1/graphs/{graph_id}`: another node owns the graph; the body adds `owner`; nothing applied
 - `graph_owner_unavailable` (503): graph resource routes and routes of a created graph: no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node
+- `graph_replicated` (409): new in 1.9: `import` and `replace` of a graph with replicas; nothing was changed ([replicating a graph](#replicating-a-graph-cluster-mode-experimental-new-in-19))
 - `move_refused` (409): `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
 - `release_refused` (409): new in 1.9: `POST /v1/cluster/copies/{graph_id}/release`: the copy is `foreign`, or this server's settings cannot open it; the message says why, and nothing was created
-- `replication_lagging` (503): new in 1.9: writes of a graph replicated at level `leader`: its replicas are too far behind; sent with `Retry-After`; nothing applied. No graph can be replicated yet, so no answer carries it
-- `replication_unavailable` (503): new in 1.9: too few nodes of a replicated graph are in sync; nothing applied. No graph can be replicated yet, so no answer carries it
+- `replication_lagging` (503): new in 1.9: writes of a graph replicated at level `leader`: its replicas are too far behind; sent with `Retry-After`; nothing applied.
+- `replication_no_placement` (409): new in 1.9: `PATCH /v1/graphs/{graph_id}`: the replicas have no place: too few other nodes have room, or their zones are not different when they must be; nothing was changed
+- `replication_requires_mutual_tls` (409): new in 1.9: `PATCH /v1/graphs/{graph_id}`: the graph's owner runs without `KNOTREL_CLUSTER_INTERNAL_TLS=mutual`; nothing was changed
+- `replication_unavailable` (503): new in 1.9: too few nodes of a replicated graph are in sync; nothing applied.
 - `wrong_node` (421): new in 1.8, only on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2): `POST` and `DELETE /v1/cluster/nodes/{node}/drain` sent to another node than `{node}`, `POST /v1/cluster/graphs/{graph_id}/move` sent to another node than the graph's owner, and `DELETE /v1/cluster/graphs/{graph_id}/move` sent to another node than the move's destination: only that node may make the change, which the message names; nothing applied
 
 In a batch, per-operation errors appear in the `results` of a 200, without a
@@ -1004,14 +1008,14 @@ its listener. There is no file loader or runtime reload in this version.
 | `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | Experimental (new in 1.5, [ADR 0028](architecture/0028-planned-migration-and-bounded-cutover.md)). ASCII decimal integer from 1 through 60000: how long writes to a graph may stay suspended in the cutover of a planned move before the move may be aborted | `5000` |
 | `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` | Experimental (new in 1.5). ASCII decimal integer, at least 1: the most created graphs a tenant may have in the whole cluster, graphs being deleted included. A creation over it answers 409 `graph_quota_exceeded` on any node. Set the same value on every node: each node applies its own value to the creations it receives. `KNOTREL_TENANT_MAX_GRAPHS` keeps counting each node's graphs | unset (no cluster-wide limit) |
 | `KNOTREL_CLUSTER_ANTI_AFFINITY` | Experimental (new in 1.5). `none` or `tenant`: how [placement](#cluster-mode-experimental-new-in-15) spreads new persisted graphs. `none` keeps a graph on the node that receives the creation when it has room. `tenant` sends it to the node with room that holds the fewest of the tenant's graphs (the receiving node on a tie), so losing one node takes as few of a tenant's graphs as possible; it reads up to 4000 of the tenant's catalog entries per creation. Set the same value on every node | `none` |
-| `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, from 2000 through 60000: how long an in-sync replica may go without the leader's whole log before it is removed from the in-sync set. No graph can be replicated yet, so it has no effect | `5000` |
-| `KNOTREL_CLUSTER_REPLICA_MAX_LAG_RECORDS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, at least 1: for a graph replicated at level `leader`, how many log records may be on no replica before its writes get 503 `replication_lagging`. No graph can be replicated yet, so it has no effect | `10000` |
-| `KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, at least 1: the same for the bytes of those records. No graph can be replicated yet, so it has no effect | `67108864` (64 MiB) |
-| `KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, from 1 through 3600000: the same for the time since the oldest of those records was written. No graph can be replicated yet, so it has no effect | `5000` |
-| `KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, at least 1048576: how much of a graph's log its leader keeps for a replica that is behind; past it, the replica may have to copy the graph again. No graph can be replicated yet, so it has no effect | `1073741824` (1 GiB) |
-| `KNOTREL_CLUSTER_ZONE` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). 1 to 63 ASCII letters, digits, `.`, `_` or `-`: the zone this node is in. Nodes that one failure can take down together share a zone; the copies of a graph go to different ones. No graph can be replicated yet, so it has no effect | unset |
-| `KNOTREL_CLUSTER_REPLICA_ZONES` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). `preferred`, or `required` to replicate a graph only with every copy in a zone of its own. No graph can be replicated yet, so it has no effect | `preferred` |
-| `KNOTREL_CLUSTER_MAX_REPLICAS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, 0 for none: how many replicas of other nodes' graphs this node takes. `KNOTREL_MAX_GRAPHS` and `KNOTREL_TENANT_MAX_GRAPHS` do not count them. No graph can be replicated yet, so it has no effect | the value of `KNOTREL_MAX_GRAPHS` |
+| `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, from 2000 through 60000: how long an in-sync replica may go without the leader's whole log before it is removed from the in-sync set | `5000` |
+| `KNOTREL_CLUSTER_REPLICA_MAX_LAG_RECORDS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, at least 1: for a graph replicated at level `leader`, how many log records may be on no replica before its writes get 503 `replication_lagging` | `10000` |
+| `KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, at least 1: the same for the bytes of those records | `67108864` (64 MiB) |
+| `KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, from 1 through 3600000: the same for the time since the oldest of those records was written | `5000` |
+| `KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, at least 1048576: how much of a graph's log its leader keeps for a replica that is behind; past it, the replica may have to copy the graph again | `1073741824` (1 GiB) |
+| `KNOTREL_CLUSTER_ZONE` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). 1 to 63 ASCII letters, digits, `.`, `_` or `-`: the zone this node is in. Nodes that one failure can take down together share a zone; the copies of a graph go to different ones | unset |
+| `KNOTREL_CLUSTER_REPLICA_ZONES` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). `preferred`, or `required` to replicate a graph only with every copy in a zone of its own | `preferred` |
+| `KNOTREL_CLUSTER_MAX_REPLICAS` | Experimental (new in 1.9, [ADR 0041](architecture/0041-replica-lifecycle-and-placement.md)). ASCII decimal integer, 0 for none: how many replicas of other nodes' graphs this node takes. `KNOTREL_MAX_GRAPHS` and `KNOTREL_TENANT_MAX_GRAPHS` do not count them | the value of `KNOTREL_MAX_GRAPHS` |
 | `KNOTREL_MAX_GRAPHS` | Experimental (new in 1.4). Process-wide maximum number of persisted (catalogued) graphs, graphs being deleted included; it bounds the catalog. Integer from 1 to 10 000. A persisted creation beyond it answers 409 `graph_quota_exceeded`; graphs that are not persisted are bounded by the tenant quotas only | `10000` |
 | `KNOTREL_MEMORY_BUDGET` | Experimental (new in 1.4, [ADR 0020](architecture/0020-memory-budgets-and-whole-graph-residency.md); [memory budgets](#memory-budgets-and-residency-experimental-new-in-14)). Global budget of accounted bytes for all graphs and reservations, in bytes, from 1 to 18 446 744 073 709 551 615; not an RSS limit. Unset turns memory accounting off. Every other memory setting requires it (startup fails otherwise) | unset (off) |
 | `KNOTREL_TENANT_MEMORY_BUDGET` | Experimental (new in 1.4). Budget of accounted bytes per tenant, over all its graphs; the default graph is exempt. Bytes, at least 1 | the global budget |
@@ -3558,7 +3562,59 @@ its cost grows with the number of registered graphs (bounded by tenant quotas).
 `application/merge-patch+json` or `application/json`) of `name`, `description`,
 `environment` and `metadata`. A string sets a field and `null` removes it;
 inside `metadata`, a string sets a key and `null` removes it; `"metadata":
-null` removes every key. Any other member, such as `id` or `revision`, is 422.
+null` removes every key. In cluster mode, `replication` sets the graph's replicas
+([below](#replicating-a-graph-cluster-mode-experimental-new-in-19)). Any other
+member, such as `id` or `revision`, is 422.
+
+### Replicating a graph (cluster mode, experimental, new in 1.9)
+
+A replicated graph has copies on one or two other nodes, which follow its
+owner. Its `replication` is set with `PATCH /v1/graphs/{graph_id}`, in a request
+that changes nothing else:
+
+```json
+{"replication": {"replicas": 1, "ack": "in_sync", "min_in_sync": 2}}
+```
+
+| Member | Values | Default |
+| --- | --- | --- |
+| `replicas` | `0`, `1` or `2` copies besides the owner's; `0`, like `"replication": null`, turns replication off | `0` |
+| `ack` | `in_sync`: a write is answered once every copy in sync has it on disk. `leader`: once the owner has it on disk; losing the owner then loses the newest writes | `in_sync` |
+| `min_in_sync` | from 2 to `replicas` + 1, only with `in_sync`: how many copies, the owner's included, must be in sync for the graph to take writes | `2` |
+
+A member left out keeps its value. The resource of a replicated graph shows
+`replication` with these members; the resource of any other graph does not have
+it. `revision` and the `ETag` do not change with it.
+
+- **The first copy.** Replication is on as soon as the request is answered. At
+  `in_sync`, writes get 503 `replication_unavailable` until enough replicas have
+  copied the graph; reads go on.
+- **Losing replicas.** A replica that falls behind for longer than
+  `KNOTREL_CLUSTER_REPLICA_LAG_TIMEOUT_MS` no longer counts as in sync, until it
+  has caught up. Below `min_in_sync`, writes get 503 `replication_unavailable`.
+  To go on without replicas, turn replication off.
+- **At level `leader`**, writes get 503 `replication_lagging` while the replicas
+  are at one of the limits `KNOTREL_CLUSTER_REPLICA_MAX_LAG_*`.
+- **Losing the owner.** This release cannot make a replica the owner yet: the
+  graph is available again when its owner returns.
+- **Import and replace** of a replicated graph answer 409 `graph_replicated`.
+  Load the graph first, and replicate it afterwards. A planned move is refused
+  too.
+
+Nothing changes when the request is refused:
+
+| Status and code | When |
+| --- | --- |
+| 409 `mode_conflict` | the graph is not `durable` |
+| 409 `replication_unsupported` | the server is not in cluster mode, the cluster is not on [control-plane layout 2](cluster-deployment.md#control-plane-layout-2), or a node runs an earlier release or without `KNOTREL_CLUSTER_ETCD_AUTH=password`; the message says which |
+| 409 `replication_requires_mutual_tls` | the owner runs without [internal mutual TLS](cluster-deployment.md#internal-mutual-tls) |
+| 409 `replication_no_placement` | too few other nodes have room, or `KNOTREL_CLUSTER_REPLICA_ZONES=required` cannot be met |
+| 421 `graph_not_owned` | another node owns the graph; send the request to `owner.url` |
+| 422 `invalid_request` | a value is not one of those above, or the request changes something else too |
+| 503 `graph_moving` | the graph is moving to another node |
+
+503 `unavailable` means that the outcome may not be known: read the graph, then
+repeat the request if needed.
 
 ### Conditional requests (`ETag` and `If-Match`)
 

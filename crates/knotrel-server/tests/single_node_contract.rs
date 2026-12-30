@@ -48,13 +48,16 @@ const RESPONSE_HEADERS_1_4: [&str; 6] = [
 
 /// Codes, fields and header fragments that only cluster mode may produce
 /// (ADR 0027 and the planned contract in `docs/http-api.md`).
-const CLUSTER_CODES: [&str; 6] = [
+const CLUSTER_CODES: [&str; 9] = [
     "graph_not_owned",
     "graph_moving",
     "graph_owner_unavailable",
     "commit_unconfirmed",
     "replication_lagging",
     "replication_unavailable",
+    "graph_replicated",
+    "replication_no_placement",
+    "replication_requires_mutual_tls",
 ];
 const CLUSTER_FIELDS: [&str; 4] = ["owner", "epoch", "cluster", "node"];
 const CLUSTER_HEADER_FRAGMENTS: [&str; 4] = ["cluster", "owner", "epoch", "node"];

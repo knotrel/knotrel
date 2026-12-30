@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use knotrel_cluster::{
     CatalogEntry, ClusterNodeId, Conflict, ControlPlaneError, GraphId, GraphState as CatalogState,
-    ReplicaAck, ReplicaSet, ReplicaSetChange, Versioned,
+    MAX_REPLICAS, ReplicaAck, ReplicaSet, ReplicaSetChange, Versioned,
 };
 
 use super::members::{Start, detach, lead, take_in};
@@ -33,10 +33,108 @@ pub(crate) struct Setting {
     pub(crate) ack: ReplicaAck,
 }
 
+impl Setting {
+    /// What the merge patch `patch` of a graph's `replication`, now `set`,
+    /// asks for.
+    ///
+    /// # Errors
+    ///
+    /// The rule it breaks.
+    pub(crate) fn merged(
+        set: Option<&ReplicaSet>,
+        patch: &serde_json::Value,
+    ) -> Result<Self, String> {
+        const OFF: Setting = Setting {
+            replicas: 0,
+            ack: ReplicaAck::InSync { min_in_sync: 2 },
+        };
+        let members = match patch {
+            serde_json::Value::Null => return Ok(OFF),
+            serde_json::Value::Object(members) => members,
+            _ => return Err("replication must be an object or null".into()),
+        };
+        let known = ["replicas", "ack", "min_in_sync"];
+        if members.keys().any(|key| !known.contains(&key.as_str())) {
+            return Err("replication has only replicas, ack and min_in_sync".into());
+        }
+        // `null` asks for the default, as if the member had never been set.
+        let given = |name: &str| members.get(name).filter(|value| !value.is_null());
+        let kept = |name: &str| set.filter(|_| !members.contains_key(name));
+        let replicas = match given("replicas") {
+            Some(value) => value
+                .as_u64()
+                .and_then(|replicas| usize::try_from(replicas).ok())
+                .filter(|replicas| *replicas <= MAX_REPLICAS)
+                .ok_or("replication.replicas must be 0, 1 or 2")?,
+            None => kept("replicas").map_or(0, |set| set.replicas.len()),
+        };
+        if replicas == 0 {
+            if given("ack").or(given("min_in_sync")).is_some() {
+                return Err("replication.ack and min_in_sync need replicas of 1 or 2".into());
+            }
+            return Ok(OFF);
+        }
+        let leader = match given("ack") {
+            Some(ack) => match ack.as_str() {
+                Some("in_sync") => false,
+                Some("leader") => true,
+                _ => return Err("replication.ack must be in_sync or leader".into()),
+            },
+            None => kept("ack").is_some_and(|set| set.ack == ReplicaAck::Leader),
+        };
+        if leader {
+            if given("min_in_sync").is_some() {
+                return Err("replication.min_in_sync needs ack in_sync".into());
+            }
+            let ack = ReplicaAck::Leader;
+            return Ok(Self { replicas, ack });
+        }
+        let min_in_sync = match given("min_in_sync") {
+            Some(value) => value.as_u64().and_then(|min| u8::try_from(min).ok()),
+            None => Some(match kept("min_in_sync").map(|set| set.ack) {
+                Some(ReplicaAck::InSync { min_in_sync }) => min_in_sync,
+                _ => 2,
+            }),
+        };
+        let min_in_sync = min_in_sync
+            .filter(|min| (2..=replicas + 1).contains(&usize::from(*min)))
+            .ok_or(
+                "replication.min_in_sync must be from 2 to replicas + 1: it counts the leader",
+            )?;
+        let ack = ReplicaAck::InSync { min_in_sync };
+        Ok(Self { replicas, ack })
+    }
+}
+
+/// A graph's `replication`, as its resource shows it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct View {
+    replicas: usize,
+    ack: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    min_in_sync: Option<u8>,
+}
+
+impl View {
+    pub(crate) fn of(set: &ReplicaSet) -> Self {
+        let (ack, min_in_sync) = match set.ack {
+            ReplicaAck::InSync { min_in_sync } => ("in_sync", Some(min_in_sync)),
+            ReplicaAck::Leader => ("leader", None),
+        };
+        Self {
+            replicas: set.replicas.len(),
+            ack,
+            min_in_sync,
+        }
+    }
+}
+
 /// Why the setting was not applied. Nothing changed, except after
 /// [`Refused::Unavailable`], whose outcome may be unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Refused {
+    /// The request breaks this rule.
+    Invalid(String),
     /// The graph is not in the catalog, or is being deleted.
     NotFound,
     /// Another node leads the graph.
@@ -71,8 +169,9 @@ impl From<ControlPlaneError> for Refused {
     }
 }
 
-/// Applies `setting` to `graph`, which this node must lead, and returns the
-/// entry with it.
+/// Applies the setting that `wanted` makes of the current one to `graph`,
+/// which this node must lead, and returns the entry with it. Settings are
+/// applied one at a time, so none is made of an old one.
 ///
 /// Runs in a task of its own, to its end: a caller that goes away does not
 /// leave the setting written and not acted on.
@@ -83,13 +182,13 @@ impl From<ControlPlaneError> for Refused {
 pub(crate) async fn change(
     service: &Service,
     graph: GraphId,
-    setting: Setting,
+    wanted: impl FnOnce(Option<&ReplicaSet>) -> Result<Setting, String> + Send + 'static,
 ) -> Result<Versioned<CatalogEntry>, Refused> {
     let service = service.clone();
     let task = tokio::spawn(async move {
         let cluster = service.cluster().expect("only a cluster has replicas");
         let _one = cluster.leading().setting().await;
-        apply(&service, cluster, &graph, setting).await
+        apply(&service, cluster, &graph, wanted).await
     });
     task.await
         .map_err(|error| Refused::Unavailable(error.to_string()))?
@@ -99,7 +198,7 @@ async fn apply(
     service: &Service,
     cluster: &ClusterNode,
     graph: &GraphId,
-    setting: Setting,
+    wanted: impl FnOnce(Option<&ReplicaSet>) -> Result<Setting, String>,
 ) -> Result<Versioned<CatalogEntry>, Refused> {
     let leading = cluster.leading();
     let led = leading.get(graph);
@@ -122,6 +221,7 @@ async fn apply(
         return Err(Refused::NotFound);
     }
     let before = entry.value.replica_set.clone();
+    let setting = wanted(before.as_ref()).map_err(Refused::Invalid)?;
     let after = plan(service, cluster, &entry.value, setting).await?;
     // The epoch alone is no change: each claim writes its own.
     let same = |a: &ReplicaSet, b: &ReplicaSet| {

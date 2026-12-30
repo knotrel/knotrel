@@ -267,6 +267,12 @@ impl DurableLog {
         self.gate = gate;
     }
 
+    /// Whether the log commits through a gate.
+    #[must_use]
+    pub fn is_replicated(&self) -> bool {
+        self.gate.is_some()
+    }
+
     /// Whether a new write could commit now.
     #[must_use]
     pub fn accepts_writes(&self) -> bool {

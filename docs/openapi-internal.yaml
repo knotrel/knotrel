@@ -582,8 +582,7 @@ paths:
       operationId: fetchReplicaRecords
       summary: A replica's request for records (new in 1.9)
       description: |
-        **Only with internal mutual TLS.** No graph can be replicated yet, so every request is
-        refused. The replica confirms that its copy is synced up to `end`, and asks for the
+        **Only with internal mutual TLS.** The replica confirms that its copy is synced up to `end`, and asks for the
         records after it ([ADR 0038](architecture/0038-per-graph-replication-protocol.md)
         decision 4, [ADR 0056](architecture/0056-replicated-commits-and-the-turn.md)). The
         answer comes as soon as there are records after `end` or a commit position after
@@ -644,8 +643,7 @@ paths:
       operationId: startReplicaCopy
       summary: A replica's request for a new copy (new in 1.9)
       description: |
-        **Only with internal mutual TLS.** No graph can be replicated yet, so every request is
-        refused. From now on only the fetches of the copy named here count. The graph's log
+        **Only with internal mutual TLS.** From now on only the fetches of the copy named here count. The graph's log
         keeps every record after the checkpoint for this replica.
       parameters:
         - $ref: '#/components/parameters/GraphId'

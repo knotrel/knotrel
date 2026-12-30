@@ -2580,6 +2580,20 @@ pub(crate) fn lagging() -> Response {
     response
 }
 
+/// 409 `graph_replicated`: the graph's content is not replaced as a whole
+/// while it has replicas, and nothing changed ([ADR 0056] decision 7).
+///
+/// [ADR 0056]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0056-replicated-commits-and-the-turn.md
+pub(crate) fn replicated() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::GraphReplicated,
+        "a graph with replicas takes no import and no replace; nothing was changed. Turn its \
+         replication off, load it, and turn replication on again"
+            .into(),
+    )
+}
+
 /// The body of a 421 `graph_not_owned` answer: the usual error body and the
 /// owner hint.
 #[derive(serde::Serialize)]

@@ -262,7 +262,8 @@ impl Gates {
 ///
 /// # Errors
 ///
-/// 503 `graph_moving` while a move is open or in its cutover, 503
+/// 409 `graph_replicated` for a graph with replicas, 503 `graph_moving` while
+/// a move is open or in its cutover, 503
 /// `graph_owner_unavailable` if the control plane cannot be read.
 pub(crate) async fn admit_replace(
     cluster: &ClusterNode,
@@ -272,6 +273,9 @@ pub(crate) async fn admit_replace(
         .gates()
         .admit(graph.as_str(), cluster.now())
         .map_err(|retry_after| Box::new(crate::cluster::moving(retry_after)))?;
+    if cluster.leading().waits_for_replicas(graph) {
+        return Err(Box::new(crate::cluster::replicated()));
+    }
     let open = cluster
         .plane()
         .migration(crate::cluster::cluster_graph(graph))

@@ -7173,6 +7173,7 @@ experimental knotrel_runtime::DurabilityError::unconfirmed
 experimental knotrel_runtime::DurableLog::accepts_writes
 experimental knotrel_runtime::DurableLog::adopt
 experimental knotrel_runtime::DurableLog::appender
+experimental knotrel_runtime::DurableLog::is_replicated
 experimental knotrel_runtime::DurableLog::record_epoch
 experimental knotrel_runtime::DurableLog::replicate
 experimental knotrel_runtime::DurableLog::replicate_through

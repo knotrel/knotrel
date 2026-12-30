@@ -616,6 +616,10 @@ export interface paths {
      *     `null` removes it, and `"metadata": null` removes every key. Any other member answers
      *     422. A change increments `revision`; a patch that changes nothing keeps it.
      *
+     *     **Replication** (cluster mode, experimental, new in 1.9). `replication`, alone in its
+     *     request, sets the graph's replicas. Only the graph's owner applies it; another node
+     *     answers 421 `graph_not_owned`. It does not change `revision`. A refusal changes nothing.
+     *
      *     **Conditional update.** `If-Match` is optional. With it, the patch applies only if one
      *     of its strong tags equals the current `ETag` (`*` matches any existing graph), compared
      *     atomically with the change; otherwise 412 `precondition_failed` and nothing changes.
@@ -1847,7 +1851,7 @@ export interface components {
     GraphMetadata: {
       [key: string]: string;
     };
-    /** @description A graph resource (experimental, new in 1.3). Every member is always present, except `accounted_bytes`, present only with `KNOTREL_MEMORY_BUDGET`. */
+    /** @description A graph resource (experimental, new in 1.3). Every member is always present, except `accounted_bytes`, present only with `KNOTREL_MEMORY_BUDGET`, and `replication`, present only for a graph with replicas. */
     GraphResource: {
       id: components['schemas']['GraphId'];
       /** @constant */
@@ -1895,6 +1899,7 @@ export interface components {
       residency_state: 'resident' | 'unloading' | 'unloaded' | 'loading';
       /** @description Experimental, new in 1.4. The graph's accounted bytes (decimal string): its engine's report, inspection index estimate, its deduplication and idempotency windows (by what they hold, new in 1.5), the fixed 64 KiB and reservations in progress; `0` settled while unloaded. Not RSS. Only with `KNOTREL_MEMORY_BUDGET`. */
       accounted_bytes?: string;
+      replication?: components['schemas']['GraphReplication'];
     };
     /** @description A JSON object (an array, `null` or a scalar is 422 `invalid_request`); every member is optional, so `{}` takes every default. Server-generated fields cannot be set. */
     GraphCreateRequest: {
@@ -1933,6 +1938,25 @@ export interface components {
       metadata?: {
         [key: string]: string | null;
       } | null;
+      /** @description Cluster mode, experimental, new in 1.9. Alone in its request. A member left out keeps its value; `null` or `replicas` 0 turns replication off. */
+      replication?: {
+        replicas?: number | null;
+        /** @enum {string|null} */
+        ack?: 'in_sync' | 'leader' | null;
+        min_in_sync?: number | null;
+      } | null;
+    };
+    /** @description The replicas of a graph (cluster mode, experimental, new in 1.9). */
+    GraphReplication: {
+      /** @description The copies besides the owner's. */
+      replicas: number;
+      /**
+       * @description When a write is answered: once every copy in sync has it on disk, or once the owner has.
+       * @enum {string}
+       */
+      ack: 'in_sync' | 'leader';
+      /** @description Only with `in_sync`: the copies, the owner's included, that must be in sync for the graph to take writes. */
+      min_in_sync?: number;
     };
     ClusterNodeList: {
       nodes: components['schemas']['ClusterNode'][];
@@ -2353,9 +2377,15 @@ export interface components {
      *     - `release_refused` (409): new in 1.9: the release of a copy is refused; the message says
      *       why. Nothing was created.
      *     - `replication_lagging` (503): new in 1.9: the replicas of a graph are too far behind its
-     *       leader; nothing was applied. No graph can be replicated yet, so no answer carries it.
+     *       leader; nothing was applied.
      *     - `replication_unavailable` (503): new in 1.9: too few nodes of a replicated graph are in
-     *       sync; nothing was applied. No graph can be replicated yet, so no answer carries it.
+     *       sync; nothing was applied.
+     *     - `graph_replicated` (409): new in 1.9: a graph with replicas takes no import and no
+     *       replace. Nothing was changed.
+     *     - `replication_no_placement` (409): new in 1.9: the replicas of a graph have no place.
+     *       Nothing was changed.
+     *     - `replication_requires_mutual_tls` (409): new in 1.9: the node runs without internal
+     *       mutual TLS, which replication needs. Nothing was changed.
      *     - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
      *       why. Nothing was changed.
      *     - `wrong_node` (421): new in 1.8, only on control-plane layout 2: only the node the
@@ -2401,6 +2431,7 @@ export interface components {
       | 'graph_not_owned'
       | 'graph_owner_unavailable'
       | 'graph_quota_exceeded'
+      | 'graph_replicated'
       | 'graph_too_large'
       | 'graph_unavailable'
       | 'graph_uninitialized'
@@ -2433,7 +2464,10 @@ export interface components {
       | 'rate_limited'
       | 'release_refused'
       | 'replication_lagging'
+      | 'replication_no_placement'
+      | 'replication_requires_mutual_tls'
       | 'replication_unavailable'
+      | 'replication_unsupported'
       | 'request_timeout'
       | 'self_loop'
       | 'sequence_exhausted'
@@ -5323,6 +5357,15 @@ export interface operations {
       401: components['responses']['Unauthenticated'];
       403: components['responses']['GraphForbidden'];
       404: components['responses']['GraphNotFound'];
+      /** @description Only for `replication`, new in 1.9, and nothing was changed: `mode_conflict` (the graph is not durable), `replication_unsupported` (no cluster mode, control-plane layout 1, or a node that cannot replicate), `replication_requires_mutual_tls` or `replication_no_placement`. The message says why. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
       412: components['responses']['GraphPreconditionFailed'];
       413: components['responses']['GraphMalformed'];
       415: components['responses']['GraphMalformed'];

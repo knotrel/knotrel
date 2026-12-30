@@ -131,6 +131,18 @@ pub(crate) enum NoPlace {
     Zones,
 }
 
+impl std::fmt::Display for NoPlace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Room => "too few other nodes have room for a replica of the graph",
+            Self::Zones => {
+                "the nodes with room are not in different zones, which \
+                 KNOTREL_CLUSTER_REPLICA_ZONES=required asks for"
+            }
+        })
+    }
+}
+
 /// Chooses the nodes of the new replicas of a graph among `nodes`, passing
 /// over those in `passed` (draining, or full when asked). One at a time: a
 /// node in a zone that no copy of the graph is in, then the one with the most

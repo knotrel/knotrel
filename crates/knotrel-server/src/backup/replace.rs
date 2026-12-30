@@ -358,6 +358,10 @@ fn publish_durable(
     let local = copy.join(&source.manifest.backup_id);
     let publish = |copied: bool| {
         request.handle.write_now(|state| {
+            // Since the request was admitted.
+            if state.is_replicated() {
+                return Err(refused(crate::cluster::replicated()));
+            }
             let current = state
                 .durable_position()
                 .expect("a catalogued knotrel/wal graph has a log");

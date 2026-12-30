@@ -1129,6 +1129,11 @@ impl GraphState {
         self.durable.is_some()
     }
 
+    /// Whether the graph's writes commit through its replicas.
+    pub(crate) fn is_replicated(&self) -> bool {
+        self.durable.as_ref().is_some_and(|log| log.is_replicated())
+    }
+
     /// The durable position of a durable graph: its state version. `None`
     /// for any other graph.
     pub(crate) fn durable_position(&self) -> Option<u64> {
