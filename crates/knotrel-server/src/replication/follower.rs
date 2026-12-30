@@ -40,13 +40,19 @@ pub(crate) enum Failure {
     /// The copy or its leader broke a rule: going on could lose committed
     /// records, or show wrong ones.
     Stop(String),
+    /// The leader does not have records that this copy knows to be committed.
+    Refused {
+        /// Up to where the two logs agree.
+        to: CommitPosition,
+        reason: String,
+    },
     /// Damaged records, or a disk error: open the copy again from its files.
     Retry(String),
 }
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (Self::Stop(reason) | Self::Retry(reason)) = self;
+        let (Self::Stop(reason) | Self::Retry(reason) | Self::Refused { reason, .. }) = self;
         f.write_str(reason)
     }
 }
@@ -248,11 +254,13 @@ impl Follower {
         records: &[u8],
     ) -> Result<Followed, Failure> {
         let retry = |error: TransferError| Failure::Retry(error.to_string());
-        let step = self.rules.accept(id, answer).map_err(|refused| {
-            Failure::Stop(format!(
+        let step = self.rules.accept(id, answer);
+        let step = step.map_err(|refused| Failure::Refused {
+            to: refused.to,
+            reason: format!(
                 "the leader goes back to position {}, before the committed position {}",
                 refused.to, refused.commit
-            ))
+            ),
         })?;
         match step {
             Step::Ignore => Ok(Followed::Ignored),

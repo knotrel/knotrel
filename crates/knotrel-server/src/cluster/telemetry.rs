@@ -306,6 +306,7 @@ pub(crate) struct ClusterTelemetry {
     renewals: HistogramFamily<Labels1>,
     lease_losses: Counter,
     audit_events: Family<Labels2, Counter>,
+    lost_writes: Counter,
     authentications: Family<Labels2, Counter>,
     auth_probes: Family<Labels1, Counter>,
     internal_tls_refusals: Family<Labels2, Counter>,
@@ -350,6 +351,7 @@ impl ClusterTelemetry {
             renewals: Family::new_with_constructor(histogram),
             lease_losses: Counter::default(),
             audit_events: Family::default(),
+            lost_writes: Counter::default(),
             authentications: Family::default(),
             auth_probes: Family::default(),
             internal_tls_refusals: Family::default(),
@@ -458,6 +460,11 @@ impl ClusterTelemetry {
             "knotrel_cluster_lease_losses",
             "Times this node found its lease expired and dropped every claim; it then joins again with a new lease",
             self.lease_losses.clone(),
+        );
+        registry.register(
+            "knotrel_cluster_lost_acknowledged_writes",
+            "Writes that this node had, that may have been acknowledged, and that are not in the graph since another node was promoted with data loss accepted, or at level leader; kept apart, never replayed",
+            self.lost_writes.clone(),
         );
         registry.register(
             "knotrel_cluster_audit_events",
@@ -633,6 +640,18 @@ impl ClusterTelemetry {
         self.audit_events
             .get_or_create(&[("event", event.as_str()), ("outcome", outcome.as_str())])
             .inc();
+    }
+
+    /// Counts `writes` that this node had, that may have been acknowledged,
+    /// and that the graph's leader does not have.
+    pub(crate) fn lost_writes(&self, writes: u64) {
+        self.lost_writes.inc_by(writes);
+    }
+
+    /// The writes counted by [`Self::lost_writes`].
+    #[cfg(test)]
+    pub(crate) fn writes_lost(&self) -> u64 {
+        self.lost_writes.get()
     }
 
     /// Counts one authentication probe.
