@@ -289,6 +289,7 @@ impl PlannedBatch<GraphState> for DurableWrite {
                 operations: std::mem::take(&mut self.encoded),
                 idempotency: self.stamp.take(),
                 outcomes: encode_outcomes(&self.answers),
+                epoch: 0,
             });
             index
         });

@@ -17,6 +17,7 @@ fn record(before: u64, key: Option<&str>) -> LogRecord {
             request_digest: vec![1, 2, 3],
         }),
         outcomes: vec![9; 2],
+        epoch: 0,
     }
 }
 
@@ -395,4 +396,28 @@ fn window_bytes_follow_its_entries_and_the_insert_bound_holds() {
         copy.insert(entry.clone()).unwrap();
     }
     assert_eq!(copy, window);
+}
+
+#[test]
+fn the_memory_log_keeps_epochs_like_a_stored_one() {
+    let log = MemoryLogStore::new("g", p(0), 2);
+    let epochs = [0, 2, 2, 5, 5];
+    let mut expected = EpochHistory::new(p(0), 0);
+    for (n, epoch) in (0..).zip(epochs) {
+        let tagged = LogRecord {
+            epoch,
+            ..record(n, None)
+        };
+        log.append(&tagged).unwrap();
+        expected.record(p(n), epoch);
+    }
+    assert_eq!(log.epochs(), expected);
+    assert!(matches!(
+        log.append(&record(5, None)),
+        Err(WalError::InvalidRecord(_))
+    ));
+    log.sync().unwrap();
+    assert_eq!(log.crash().epochs(), expected);
+    assert_eq!(log.remove_segments(p(4)), Ok(2));
+    assert_eq!(log.epochs(), EpochHistory::new(p(4), 5));
 }

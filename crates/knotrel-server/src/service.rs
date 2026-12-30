@@ -1210,6 +1210,7 @@ impl GraphState {
                 operations: encoded,
                 idempotency: stamp,
                 outcomes: crate::durable::encode_outcomes(&outcomes),
+                epoch: 0,
             };
             // An error fails the log; the group's commit reports it.
             let _ = log.stage(record);

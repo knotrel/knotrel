@@ -174,6 +174,38 @@ pub(crate) fn publish_atomically(
     target: &Path,
     bytes: &[u8],
 ) -> Result<(), (crate::error::IoOp, io::Error)> {
+    write_and_rename(fs, temp, target, bytes)?;
+    if let Err(e) = fs.sync_dir(dir) {
+        let _ = fs.remove(target);
+        let _ = fs.sync_dir(dir);
+        return Err((crate::error::IoOp::SyncDir, e));
+    }
+    Ok(())
+}
+
+/// [`publish_atomically`] over an existing `target`. If only the directory
+/// sync fails, the new content stays, since the old one is gone: a crash may
+/// bring back either.
+pub(crate) fn replace_atomically(
+    fs: &dyn Fs,
+    dir: &Path,
+    temp: &Path,
+    target: &Path,
+    bytes: &[u8],
+) -> Result<(), (crate::error::IoOp, io::Error)> {
+    write_and_rename(fs, temp, target, bytes)?;
+    fs.sync_dir(dir)
+        .map_err(|e| (crate::error::IoOp::SyncDir, e))
+}
+
+/// Writes and syncs `temp`, then renames it to `target`. On failure the
+/// temporary file is removed (best effort).
+fn write_and_rename(
+    fs: &dyn Fs,
+    temp: &Path,
+    target: &Path,
+    bytes: &[u8],
+) -> Result<(), (crate::error::IoOp, io::Error)> {
     use crate::error::IoOp;
     let written = (|| {
         let mut file = fs.create_new(temp).map_err(|e| (IoOp::Create, e))?;
@@ -183,14 +215,8 @@ pub(crate) fn publish_atomically(
         drop(file);
         fs.rename(temp, target).map_err(|e| (IoOp::Rename, e))
     })();
-    if let Err(error) = written {
+    if written.is_err() {
         let _ = fs.remove(temp);
-        return Err(error);
     }
-    if let Err(e) = fs.sync_dir(dir) {
-        let _ = fs.remove(target);
-        let _ = fs.sync_dir(dir);
-        return Err((IoOp::SyncDir, e));
-    }
-    Ok(())
+    written
 }

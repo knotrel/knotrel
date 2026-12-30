@@ -10,11 +10,18 @@ use super::segment::{
     FRAME_HEADER_LEN, Next, SegmentReader, body_len, encode_header, encode_record,
 };
 use super::{
-    CommitPosition, HoldId, LogRecord, LogStore, SegmentInfo, WalError, segment_deletable,
+    CommitPosition, EpochHistory, HoldId, LogRecord, LogStore, SegmentInfo, WalError, check_epoch,
+    segment_deletable,
 };
 use crate::error::{CorruptKind, IoOp};
-use crate::fsio::{Fs, RealFs, WriteFile, publish_atomically, remove_if_present, try_lock};
+use crate::fsio::{
+    Fs, RealFs, WriteFile, publish_atomically, remove_if_present, replace_atomically, try_lock,
+};
 use crate::image::MAX_TEXT_BYTES;
+
+mod diverged;
+
+pub use diverged::SetAside;
 
 /// Default size at which a new segment is started: 64 MiB.
 pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
@@ -31,6 +38,8 @@ const SEGMENT_SUFFIX: &str = ".knrw";
 const TEMP_SUFFIX: &str = ".tmp";
 /// Digits of the zero-padded base position in a file name.
 const POSITION_DIGITS: usize = 20;
+/// Why a position inside a record is refused.
+const RECORD_AT: &str = "no record ends at the position";
 
 /// Options of a [`LocalLogStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +98,26 @@ struct Segment {
 }
 
 impl Segment {
+    /// A durable segment with a header of `size` bytes and no record.
+    fn empty(base: CommitPosition, size: u64) -> Self {
+        Self {
+            base,
+            end: base,
+            records: 0,
+            size,
+            durable_end: base,
+            durable_size: size,
+            durable_records: 0,
+        }
+    }
+
+    /// Counts a record that ends at `end`, at offset `size` of the file.
+    fn add(&mut self, end: CommitPosition, size: u64) {
+        self.end = end;
+        self.records += 1;
+        self.size = size;
+    }
+
     fn durable_info(&self, active: bool) -> SegmentInfo {
         SegmentInfo {
             base: self.base,
@@ -109,6 +138,8 @@ impl Segment {
 struct State {
     /// Never empty: the last segment is the active one.
     segments: Vec<Segment>,
+    /// The epochs of the appended records.
+    epochs: EpochHistory,
     /// The active segment, open for appending; `None` once the store failed
     /// (a store is returned only with its active segment open).
     active: Option<Box<dyn WriteFile>>,
@@ -154,7 +185,8 @@ impl State {
 /// data directory.
 ///
 /// Layout: `segment-<base>.knrw` (base position zero-padded to 20 digits),
-/// `<name>.tmp` while a segment is created, and `wal.lock`. The segment byte
+/// `<name>.tmp` while a segment is created, `wal.lock`, and in a replica
+/// `diverged-*.knrw` ([`set_aside_after`](Self::set_aside_after)). The segment byte
 /// format is described in the [module documentation](super) of version
 /// [`SEGMENT_FORMAT_VERSION`](super::SEGMENT_FORMAT_VERSION).
 ///
@@ -258,6 +290,7 @@ fn lock(dir: &Path) -> Result<File, WalError> {
 /// What reading a log directory found ([`scan`]).
 struct Scan {
     segments: Vec<Segment>,
+    epochs: EpochHistory,
     report: RecoveryReport,
     /// The offset of the last segment's torn tail and the file's length.
     truncate_at: Option<(u64, u64)>,
@@ -281,6 +314,7 @@ fn scan(
     bases.sort_unstable();
 
     let mut segments: Vec<Segment> = Vec::with_capacity(bases.len());
+    let mut epochs = EpochHistory::new(bases[0], 0);
     let mut report = RecoveryReport {
         first: bases[0],
         last: bases[0],
@@ -309,15 +343,13 @@ fn scan(
         {
             return Err(corrupt(0, CorruptKind::PositionGap));
         }
-        let mut segment = Segment {
-            base,
-            end: base,
-            records: 0,
-            size: reader.position(),
-            durable_end: base,
-            durable_size: 0,
-            durable_records: 0,
-        };
+        let base_epoch = reader.base_epoch().unwrap_or(0);
+        if index == 0 {
+            epochs = EpochHistory::new(base, base_epoch);
+        } else if base_epoch != epochs.last_epoch() {
+            return Err(corrupt(0, CorruptKind::InvalidValue));
+        }
+        let mut segment = Segment::empty(base, reader.position());
         loop {
             match reader.next(max_body)? {
                 Next::End => break,
@@ -325,9 +357,11 @@ fn scan(
                     if record.before != segment.end {
                         return Err(corrupt(offset, CorruptKind::PositionGap));
                     }
-                    segment.end = record.after;
-                    segment.records += 1;
-                    segment.size = reader.position();
+                    if record.epoch < epochs.last_epoch() {
+                        return Err(corrupt(offset, CorruptKind::InvalidValue));
+                    }
+                    epochs.record(record.before, record.epoch);
+                    segment.add(record.after, reader.position());
                     visit(record)?;
                 }
                 Next::Torn { offset, kind } => {
@@ -357,6 +391,7 @@ fn scan(
     report.last = segments[last_index].end;
     Ok(Scan {
         segments,
+        epochs,
         report,
         truncate_at,
     })
@@ -436,6 +471,7 @@ impl LocalLogStore {
     ///     operations: b"canonical operations".to_vec(),
     ///     idempotency: Some(IdempotencyStamp { key: "k1".into(), request_digest: vec![7; 32] }),
     ///     outcomes: b"outcomes".to_vec(),
+    ///     epoch: 0,
     /// })?;
     /// assert_eq!(log.sync()?, CommitPosition::new(1)); // now it may be acknowledged
     /// drop(log);
@@ -525,13 +561,14 @@ impl LocalLogStore {
             _lock: lock,
             state: Mutex::new(State {
                 segments: Vec::new(),
+                epochs: EpochHistory::new(base, 0),
                 active: None,
                 holds: BTreeMap::new(),
                 next_hold: 0,
                 floor: None,
             }),
         };
-        let (segment, file) = store.new_segment(base)?;
+        let (segment, file) = store.new_segment(base, None)?;
         {
             let mut state = store.lock_state();
             state.segments.push(segment);
@@ -559,6 +596,7 @@ impl LocalLogStore {
         }
         let Scan {
             segments,
+            epochs,
             mut report,
             truncate_at,
         } = scan(fs.as_ref(), dir, graph_id, &options, &mut |_| Ok(()))?;
@@ -585,6 +623,7 @@ impl LocalLogStore {
             _lock: lock,
             state: Mutex::new(State {
                 segments,
+                epochs,
                 active: Some(active),
                 holds: BTreeMap::new(),
                 next_hold: 0,
@@ -620,39 +659,95 @@ impl LocalLogStore {
         self.lock_state().active.is_none()
     }
 
-    /// Creates the segment with `base` atomically and opens it for appending.
-    fn new_segment(&self, base: CommitPosition) -> Result<(Segment, Box<dyn WriteFile>), WalError> {
+    /// Records that the graph's record at the log's base was written in
+    /// `epoch`, which the log cannot know when it starts at a checkpoint
+    /// copied from another node (ADR 0056 decision 6).
+    ///
+    /// # Errors
+    ///
+    /// - [`WalError::InvalidRecord`] if the log holds a record;
+    /// - [`WalError::Io`] if the segment cannot be replaced; the store is
+    ///   then failed;
+    /// - [`WalError::Failed`] if the store already failed.
+    pub fn set_base_epoch(&self, epoch: u64) -> Result<(), WalError> {
+        let mut state = self.lock_state();
+        state.check_usable()?;
+        if state.first() != state.last().end {
+            return Err(WalError::InvalidRecord(
+                "the log already holds a record".into(),
+            ));
+        }
+        if state.epochs.last_epoch() == epoch {
+            return Ok(());
+        }
+        self.replace_empty(&mut state, (epoch > 0).then_some(epoch))
+            .map_err(|error| state.fail(error))?;
+        state.epochs = EpochHistory::new(state.first(), epoch);
+        Ok(())
+    }
+
+    /// Replaces the active segment, which holds no record, by one whose
+    /// header has `epoch`. A crash leaves one or the other.
+    fn replace_empty(&self, state: &mut State, epoch: Option<u64>) -> Result<(), WalError> {
+        let base = state.last().base;
+        // Closed first: Windows does not replace an open file.
+        state.active = None;
         let name = segment_name(base);
         let target = self.dir.join(&name);
         let temp = self.dir.join(format!("{name}{TEMP_SUFFIX}"));
-        let header = encode_header(base, &self.graph_id);
+        let header = encode_header(base, &self.graph_id, epoch);
+        replace_atomically(self.fs.as_ref(), &self.dir, &temp, &target, &header)
+            .map_err(|(op, e)| WalError::io(op, &e))?;
+        let file = self
+            .fs
+            .open_append(&target)
+            .map_err(|e| WalError::io(IoOp::Open, &e))?;
+        *state.last_mut() = Segment::empty(base, header.len() as u64);
+        state.active = Some(file);
+        Ok(())
+    }
+
+    /// Creates the segment with `base` atomically, with `epoch` in its
+    /// header if given, and opens it for appending.
+    fn new_segment(
+        &self,
+        base: CommitPosition,
+        epoch: Option<u64>,
+    ) -> Result<(Segment, Box<dyn WriteFile>), WalError> {
+        let name = segment_name(base);
+        let target = self.dir.join(&name);
+        let temp = self.dir.join(format!("{name}{TEMP_SUFFIX}"));
+        let header = encode_header(base, &self.graph_id, epoch);
         publish_atomically(self.fs.as_ref(), &self.dir, &temp, &target, &header)
             .map_err(|(op, e)| WalError::io(op, &e))?;
         let file = self
             .fs
             .open_append(&target)
             .map_err(|e| WalError::io(IoOp::Open, &e))?;
-        let size = header.len() as u64;
-        let segment = Segment {
-            base,
-            end: base,
-            records: 0,
-            size,
-            durable_end: base,
-            durable_size: size,
-            durable_records: 0,
-        };
-        Ok((segment, file))
+        Ok((Segment::empty(base, header.len() as u64), file))
     }
 
-    /// Syncs the active segment and starts a new one at its end.
-    fn roll(&self, state: &mut State) -> Result<(), WalError> {
-        state
-            .active_file()?
-            .sync()
-            .map_err(|e| WalError::io(IoOp::Sync, &e))?;
+    /// Syncs the active segment. An error fails the store: a failed sync is
+    /// never retried on the same file, because the kernel may have dropped
+    /// the dirty pages (ADR 0019, decision 5).
+    fn sync_active(&self, state: &mut State) -> Result<(), WalError> {
+        if let Err(e) = state.active_file()?.sync() {
+            return Err(state.fail(WalError::io(IoOp::Sync, &e)));
+        }
         state.last_mut().mark_durable();
-        let (segment, file) = self.new_segment(state.last().end)?;
+        Ok(())
+    }
+
+    /// Syncs the active segment and starts a new one at its end; `epochs` if
+    /// its records carry epochs.
+    fn roll(&self, state: &mut State, epochs: bool) -> Result<(), WalError> {
+        self.sync_active(state)?;
+        let epoch = epochs.then(|| state.epochs.last_epoch());
+        if state.last().records == 0 {
+            // The new segment would have the same base, and so the same name.
+            return self.replace_empty(state, epoch);
+        }
+        let (segment, file) = self.new_segment(state.last().end, epoch)?;
         state.segments.push(segment);
         state.active = Some(file);
         Ok(())
@@ -678,6 +773,8 @@ impl LocalLogStore {
             remove_if_present(self.fs.as_ref(), &path)
                 .map_err(|e| WalError::io(IoOp::Remove, &e))?;
             state.segments.remove(0);
+            let first = state.first();
+            state.epochs.drop_before(first);
             removed += 1;
             self.fs
                 .sync_dir(&self.dir)
@@ -710,6 +807,10 @@ impl LogStore for LocalLogStore {
         self.lock_state().last().durable_end
     }
 
+    fn epochs(&self) -> EpochHistory {
+        self.lock_state().epochs.clone()
+    }
+
     fn append(&self, record: &LogRecord) -> Result<CommitPosition, WalError> {
         let mut state = self.lock_state();
         state.check_usable()?;
@@ -721,6 +822,7 @@ impl LogStore for LocalLogStore {
                 found: record.before,
             });
         }
+        check_epoch(record, state.epochs.last_epoch())?;
         let body = body_len(record);
         if body > u64::from(self.options.max_record_bytes) {
             return Err(WalError::RecordTooLarge {
@@ -729,9 +831,11 @@ impl LogStore for LocalLogStore {
             });
         }
         let last = state.last();
-        if last.records > 0
-            && last.size >= self.options.segment_bytes
-            && let Err(error) = self.roll(&mut state)
+        let full = last.records > 0 && last.size >= self.options.segment_bytes;
+        // Records with an epoch need a segment of version 2.
+        let first_epoch = record.epoch > 0 && !state.epochs.is_tagged();
+        if (full || first_epoch)
+            && let Err(error) = self.roll(&mut state, record.epoch > 0)
         {
             return Err(state.fail(error));
         }
@@ -740,22 +844,15 @@ impl LogStore for LocalLogStore {
             return Err(state.fail(WalError::io(IoOp::Write, &e)));
         }
         let segment = state.last_mut();
-        segment.end = record.after;
-        segment.records += 1;
-        segment.size += FRAME_HEADER_LEN + body;
+        segment.add(record.after, segment.size + FRAME_HEADER_LEN + body);
+        state.epochs.record(record.before, record.epoch);
         Ok(record.after)
     }
 
     fn sync(&self) -> Result<CommitPosition, WalError> {
         let mut state = self.lock_state();
-        if let Err(e) = state.active_file()?.sync() {
-            // Never retried on the same file: the kernel may have dropped the
-            // dirty pages (ADR 0019, decision 5).
-            return Err(state.fail(WalError::io(IoOp::Sync, &e)));
-        }
-        let segment = state.last_mut();
-        segment.mark_durable();
-        Ok(segment.durable_end)
+        self.sync_active(&mut state)?;
+        Ok(state.last().durable_end)
     }
 
     fn segments_from(&self, position: CommitPosition) -> Result<Vec<SegmentInfo>, WalError> {
@@ -869,5 +966,7 @@ impl LogStore for LocalLogStore {
     }
 }
 
+#[cfg(test)]
+mod epoch_tests;
 #[cfg(test)]
 mod tests;

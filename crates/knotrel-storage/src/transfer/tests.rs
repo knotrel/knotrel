@@ -61,6 +61,7 @@ fn record(n: u64) -> LogRecord {
             request_digest: vec![n as u8 + 1; 32],
         }),
         outcomes: format!("out-{n}").into_bytes(),
+        epoch: 0,
     }
 }
 
@@ -684,7 +685,7 @@ fn a_chunk_of_another_graph_is_refused() {
     let mut source = src.open().unwrap();
     let dir = TestDir::new();
     let mut copy = started_copy(&copy_dir(&dir), &mut source);
-    let other = crate::wal::segment::encode_header(p(0), "other");
+    let other = crate::wal::segment::encode_header(p(0), "other", None);
     assert_eq!(
         receive(&mut copy, &other),
         Err(TransferError::GraphMismatch {
@@ -1387,4 +1388,52 @@ fn a_graph_without_a_log_moves_as_one_image() {
         Err(TransferError::InvalidState(_))
     ));
     assert!(delete_migration_copy(&root).unwrap());
+}
+
+/// The log of a graph that was replicated keeps its epochs when it moves: the
+/// copy has the source's history from the checkpoint on.
+#[test]
+fn a_log_with_epochs_moves_with_them() {
+    let tagged = |n, epoch| LogRecord { epoch, ..record(n) };
+    let mut source = Source::new();
+    source.commit_to(2);
+    source.checkpoint();
+    // The copy starts in the middle of epoch 4.
+    for (n, epoch) in [(2, 4), (3, 4)] {
+        source.log.append(&tagged(n, epoch)).unwrap();
+        source.window.observe(&tagged(n, epoch)).unwrap();
+    }
+    source.log.sync().unwrap();
+    source.checkpoint();
+    for (n, epoch) in [(4, 4), (5, 7)] {
+        source.log.append(&tagged(n, epoch)).unwrap();
+    }
+    source.log.sync().unwrap();
+    let root = TestDir::new();
+    let mut transfer = source.open().unwrap();
+    let mut copy = started_copy(&root.0, &mut transfer);
+    assert_eq!(copy.received_position(), Some(p(4)));
+    // A chunk that starts at another epoch than the copy ended at is damage.
+    let (_, first) = chunk_bytes(&transfer, p(4), Some(p(5)), u64::MAX);
+    receive(&mut copy, &first).unwrap();
+    let wrong = crate::wal::segment::encode_header(p(5), GRAPH, Some(6));
+    assert!(matches!(
+        receive(&mut copy, &wrong),
+        Err(TransferError::Log(WalError::Corrupt { .. }))
+    ));
+    stream_all(&transfer, &mut copy);
+    copy.publish(p(6)).unwrap();
+    let dir = copy.dir().to_path_buf();
+    drop(copy);
+    let (log, _) = LocalLogStore::open(dir.join("wal"), GRAPH, small_segments()).unwrap();
+    let mut expected = crate::wal::EpochHistory::new(p(4), 4);
+    expected.record(p(5), 7);
+    assert_eq!(log.epochs(), expected);
+    let mut found = Vec::new();
+    log.read_from(p(4), &mut |record| {
+        found.push(record);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(found, source.records_after(4));
 }

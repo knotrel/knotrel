@@ -116,6 +116,8 @@ pub fn copy_durable_graph(
     let copied = read_log(source_log, source_id, &options, from, &mut |mut record| {
         record.before = moved(record.before);
         record.after = moved(record.after);
+        // The new graph's log has no epochs (as in a backup).
+        record.epoch = 0;
         records += 1;
         log.append(&record).map(drop)
     })

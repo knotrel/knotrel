@@ -50,6 +50,7 @@ fn record(before: u64, after: u64) -> LogRecord {
             request_digest: vec![after as u8; 32],
         }),
         outcomes: format!("ok {after}").into_bytes(),
+        epoch: 0,
     }
 }
 
@@ -224,6 +225,32 @@ fn a_durable_backup_restores_exactly_its_end_position() {
     );
 }
 
+/// The epochs of a replicated graph's log stay out of its backups, which keep
+/// the format every release in the window reads.
+#[test]
+fn a_backup_of_a_log_with_epochs_has_none() {
+    let graph = durable_graph(5, 8);
+    let tagged = LogRecord {
+        epoch: 3,
+        ..record(8, 9)
+    };
+    graph.log.append(&tagged).unwrap();
+    graph.log.sync().unwrap();
+    let root = temp();
+    let report = take_durable_backup(
+        &root.0,
+        &request("b-1", durable_record()),
+        &graph.checkpoints,
+        &graph.log,
+    )
+    .unwrap();
+    let segments = &report.manifest.files[1..];
+    assert!(segments.iter().all(|file| file.format_version == 1));
+    let (_, _, records) = restore(&report.dir);
+    assert_eq!(records[..3], graph.records[5..8]);
+    assert_eq!(records[3..], [record(8, 9)]);
+}
+
 #[test]
 fn a_backup_at_the_checkpoint_has_no_segment() {
     let graph = durable_graph(4, 4);
@@ -261,6 +288,10 @@ impl LogStore for RacingLog {
     }
     fn appended_position(&self) -> CommitPosition {
         self.inner.appended_position()
+    }
+
+    fn epochs(&self) -> crate::wal::EpochHistory {
+        self.inner.epochs()
     }
     fn durable_position(&self) -> CommitPosition {
         self.inner.durable_position()
@@ -535,6 +566,10 @@ impl LogStore for OddLog {
     }
     fn appended_position(&self) -> CommitPosition {
         self.inner.appended_position()
+    }
+
+    fn epochs(&self) -> crate::wal::EpochHistory {
+        self.inner.epochs()
     }
     fn durable_position(&self) -> CommitPosition {
         self.durable
@@ -878,7 +913,7 @@ fn segment_contents_must_match_the_manifest() {
     let dir = fresh_backup(&root, "b-1");
     let last = dir.join(BackupManifest::segment_path(9));
     let one = crate::wal::segment::encode_record(&record(9, 10));
-    let header = crate::wal::segment::encode_header(p(9), GRAPH);
+    let header = crate::wal::segment::encode_header(p(9), GRAPH, None);
     let mut short = header.clone();
     short.extend_from_slice(&one);
     fs::write(&last, &short).unwrap();
@@ -902,12 +937,12 @@ fn segment_contents_must_match_the_manifest() {
     assert!(content_error(&dir).contains("after the end position"));
 
     // A segment header of another graph, and one with another base.
-    let mut foreign = crate::wal::segment::encode_header(p(9), "g_other");
+    let mut foreign = crate::wal::segment::encode_header(p(9), "g_other", None);
     foreign.extend_from_slice(&one);
     fs::write(&last, &foreign).unwrap();
     reseal(&dir, |_| {});
     assert!(content_error(&dir).contains("g_other"));
-    let mut moved = crate::wal::segment::encode_header(p(8), GRAPH);
+    let mut moved = crate::wal::segment::encode_header(p(8), GRAPH, None);
     moved.extend_from_slice(&one);
     fs::write(&last, &moved).unwrap();
     reseal(&dir, |_| {});
@@ -1457,7 +1492,7 @@ fn backups_of_newer_writers_or_formats_are_refused_before_any_file_is_read() {
     );
     assert!(newer.to_string().contains("Knotrel 99.0.0"), "{newer}");
     let this = env!("CARGO_PKG_VERSION");
-    for (index, format_version, readable) in [(0, 3, "version 2"), (1, 2, "version 1")] {
+    for (index, format_version, readable) in [(0, 3, "version 2"), (1, 3, "versions 1 and 2")] {
         rewrite_manifest(&report.dir, |manifest| {
             manifest.writer_version = this.into();
             manifest.files[index].format_version = format_version;

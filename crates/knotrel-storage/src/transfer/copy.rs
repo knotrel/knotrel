@@ -325,6 +325,14 @@ impl MigrationCopy {
                 kind,
             })
         };
+        if let Some(epoch) = reader.base_epoch() {
+            // An empty log starts at the checkpoint and learns its epoch here.
+            if expected == log.first_position() {
+                log.set_base_epoch(epoch)?;
+            } else if epoch != log.epochs().last_epoch() {
+                return Err(corrupt(0, CorruptKind::InvalidValue));
+            }
+        }
         let max_body = u64::from(self.options.log.max_record_bytes);
         let mut chunk = RecordChunk {
             from: base,

@@ -69,6 +69,10 @@ impl LogStore for Gate {
     fn appended_position(&self) -> CommitPosition {
         self.inner.appended_position()
     }
+
+    fn epochs(&self) -> knotrel_storage::wal::EpochHistory {
+        self.inner.epochs()
+    }
     fn durable_position(&self) -> CommitPosition {
         self.inner.durable_position()
     }
