@@ -29,11 +29,12 @@ use tokio::task::JoinHandle;
 use super::CopyId;
 use super::follower::{Build, Failure, Followed, Follower};
 use super::memory::Memory;
+use super::promote::{self, Promoted, Refused, Request, Resumed};
 use super::replica::Answer;
-use super::serve::{COPY_ROUTE, FETCH_ROUTE, WAIT};
+use super::serve::{COPY_ROUTE, FETCH_ROUTE, Leading, WAIT};
 use super::wire::{CopyBody, FetchBody, Head, path};
 use crate::ServerConfig;
-use crate::cluster::{ClusterNode, WeakClusterNode};
+use crate::cluster::{ClusterNode, WeakClusterNode, audit};
 use crate::internal::Channel;
 use crate::migration::transfer::CHUNK_BYTES;
 use crate::service::{Service, WeakService};
@@ -66,15 +67,16 @@ enum Told {
     Follow(Arc<CatalogEntry>),
     /// It no longer does: delete the copy.
     Delete,
-    /// This node leads the graph now: stop, and keep the files.
-    Keep,
+    /// This node leads the graph now. If it still has the copy, a promotion
+    /// did not finish.
+    Lead(Arc<CatalogEntry>),
 }
 
 impl Told {
     fn of(node: &ClusterNodeId, entry: CatalogEntry) -> Self {
         let set = entry.replica_set.as_ref();
         if entry.owner == *node {
-            Self::Keep
+            Self::Lead(Arc::new(entry))
         } else if set.is_some_and(|set| set.replicas.contains(node)) {
             Self::Follow(Arc::new(entry))
         } else {
@@ -106,6 +108,8 @@ struct Context {
     node: ClusterNodeId,
     config: ServerConfig,
     dir: PathBuf,
+    /// Where the promotions of these replicas are asked for.
+    leading: Arc<Leading>,
 }
 
 /// The tasks of this node's replicas.
@@ -124,6 +128,7 @@ impl Following {
                 cluster: cluster.downgrade(),
                 service: service.downgrade(),
                 node: cluster.node_id().clone(),
+                leading: Arc::clone(cluster.leading()),
                 dir: root.join(REPLICAS_DIR),
                 config: config.clone(),
             }),
@@ -206,7 +211,9 @@ impl Following {
     fn copies(&self) -> Vec<GraphId> {
         let entries = std::fs::read_dir(&self.context.dir).into_iter().flatten();
         entries
-            .filter_map(|entry| GraphId::new(entry.ok()?.file_name().to_str()?).ok())
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| GraphId::new(entry.file_name().to_str()?).ok())
             .collect()
     }
 
@@ -236,8 +243,7 @@ impl Following {
         let has_copy = || self.context.dir.join(graph.as_str()).exists();
         let needed = match told {
             Told::Follow(_) => true,
-            Told::Delete => has_copy(),
-            Told::Keep => false,
+            Told::Delete | Told::Lead(_) => has_copy(),
         };
         if needed {
             let (sender, receiver) = watch::channel(told);
@@ -270,6 +276,9 @@ struct Task {
     follower: Option<Box<Follower>>,
     /// The connection to the leader.
     channel: Option<(ClusterNodeId, Channel)>,
+    /// Whether this task put the graph in the local catalog and has to claim
+    /// it ([`Self::finish_promotion`]).
+    to_claim: bool,
 }
 
 impl Task {
@@ -280,6 +289,7 @@ impl Task {
             told,
             follower: None,
             channel: None,
+            to_claim: false,
         }
     }
 
@@ -297,7 +307,18 @@ impl Task {
             }
             let entry = match told {
                 Told::Follow(entry) => entry,
-                Told::Keep => return,
+                Told::Lead(entry) => match self.finish_promotion(&entry).await {
+                    Ok(()) => return,
+                    Err(reason) => {
+                        tracing::warn!(
+                            graph_id = self.graph.as_str(),
+                            reason,
+                            "a promotion of this node is not finished; retrying"
+                        );
+                        self.pause(PAUSES.1).await;
+                        continue;
+                    }
+                },
                 Told::Delete => match self.delete().await {
                     Ok(()) => return,
                     Err(reason) => {
@@ -311,11 +332,18 @@ impl Task {
                     }
                 },
             };
+            if let Some(request) = self.context.leading.promotions.take(&self.graph) {
+                self.promote(request).await;
+                continue;
+            }
             match self.step(&entry).await {
                 Ok(()) => pause = PAUSES.0,
                 Err(Failure::Retry(reason)) => {
                     // An answer may still be on its way.
                     self.channel = None;
+                    if self.context.leading.promotions.is_asked(&self.graph) {
+                        continue;
+                    }
                     tracing::warn!(
                         graph_id = self.graph.as_str(),
                         leader = entry.owner.as_str(),
@@ -342,7 +370,161 @@ impl Task {
 
     /// Waits for `pause`, or until the graph's entry changes.
     async fn pause(&mut self, pause: Duration) {
-        let _ = tokio::time::timeout(pause, self.told.changed()).await;
+        let asked = self.context.leading.promotions.asked(&self.graph);
+        tokio::select! {
+            _ = tokio::time::timeout(pause, self.told.changed()) => {}
+            () = asked => {}
+        }
+    }
+
+    /// Makes this node the graph's leader, as `request` asks, and answers it.
+    async fn promote(&mut self, request: Request) {
+        let accept_data_loss = request.accept_data_loss;
+        let promoted = self.try_promote(request.expected, accept_data_loss).await;
+        if let Some(cluster) = self.context.cluster.upgrade() {
+            let event = |epoch| {
+                let event = audit::Event::new(audit::Kind::Promotion, &cluster);
+                event.graph(&self.graph).epoch(epoch)
+            };
+            match &promoted {
+                Ok(promoted) => event(promoted.epoch).applied(&format!(
+                    "promoted from epoch {} at position {}, mode=manual, \
+                     accept_data_loss={accept_data_loss}",
+                    request.expected.get(),
+                    promoted.position
+                )),
+                Err(Refused::Because(reason)) => event(request.expected).refused(reason),
+                Err(Refused::Plane(error)) => event(request.expected).failed(error),
+            }
+        }
+        if let Ok(Promoted { epoch, .. }) = promoted {
+            // The entry of before the promotion must not be followed again.
+            let before = |told: &Told| matches!(told, Told::Follow(entry) if entry.epoch < epoch);
+            let _ = request.answer.send(promoted);
+            let _ = self.told.wait_for(|told| !before(told)).await;
+        } else {
+            let _ = request.answer.send(promoted);
+        }
+    }
+
+    async fn try_promote(
+        &mut self,
+        expected: Epoch,
+        accept_data_loss: bool,
+    ) -> Result<Promoted, Refused> {
+        let because = |reason: &str| Refused::Because(reason.to_owned());
+        let service = self.context.service.upgrade();
+        let service = service.ok_or_else(|| because("the node stops"))?;
+        let cluster = service.cluster().ok_or_else(|| because("not a cluster"))?;
+        let entry = cluster.entry(self.graph.clone()).await;
+        let entry = entry.map_err(Refused::Plane)?;
+        let entry = entry.filter(|entry| entry.value.epoch == expected);
+        let entry = entry.ok_or_else(|| because("the graph changed meanwhile; read it again"))?;
+        let entry = Arc::new(entry.value);
+        if self.follower.is_none() {
+            let opened = self.open(&entry).await;
+            if !opened.map_err(|failure| Refused::Because(failure.to_string()))? {
+                return Err(because("the replica on this node is not complete"));
+            }
+        }
+        let follower = self.follower.take();
+        let follower = follower.ok_or_else(|| because("this node has no replica"))?;
+        let (position, known) = (follower.copy().end(), follower.committed());
+        let (config, copy) = (self.context.config.clone(), self.dir());
+        let prepared = {
+            let (service, entry, copy) = (service.clone(), Arc::clone(&entry), copy.clone());
+            blocking(move || {
+                // Its files can be opened again only once they are closed.
+                drop(follower);
+                let prepared = promote::prepare(&service, &config, &entry, &copy)?;
+                let next = expected.next().ok_or("the epochs are exhausted")?;
+                promote::record_epoch(&copy, next).map_err(|error| error.to_string())?;
+                Ok::<_, String>(prepared)
+            })
+        };
+        let prepared = prepared.await.and_then(|prepared| prepared);
+        let prepared = prepared.map_err(Refused::Because)?;
+        let claim = match cluster.promote(&entry, accept_data_loss).await {
+            Ok(claim) => claim.value,
+            Err(error) => {
+                // If it may have applied, the record stays: when the catalog
+                // names this node, the promotion is finished from it.
+                let applied = error.may_have_applied();
+                let _ = blocking(move || {
+                    drop(prepared);
+                    if !applied {
+                        promote::forget_epoch(&copy);
+                    }
+                })
+                .await;
+                return Err(Refused::Plane(error));
+            }
+        };
+        let stamp = cluster.stamp(claim.epoch);
+        let (config, graph) = (self.context.config.clone(), self.graph.clone());
+        let installed = service.clone();
+        let published =
+            blocking(move || prepared.publish(&installed, &config, &graph, stamp)).await;
+        let published = published.and_then(|published| published);
+        let tenant = crate::cluster::runtime_tenant(&entry.tenant);
+        let held = match published {
+            Ok(()) => cluster
+                .hold_promoted(&tenant, &claim, Some(known))
+                .await
+                .map_err(|error| error.to_string()),
+            Err(reason) => Err(reason),
+        };
+        // This node owns the graph and does not serve it yet; the entry that
+        // names it makes this task try again.
+        held.map_err(|reason| {
+            tracing::error!(
+                graph_id = self.graph.as_str(),
+                reason,
+                "a promoted graph waits"
+            );
+            Refused::Plane(ControlPlaneError::OutcomeUnknown(reason))
+        })?;
+        let epoch = claim.epoch;
+        Ok(Promoted { epoch, position })
+    }
+
+    /// Ends a promotion of this node that the catalog has: the graph is a
+    /// graph of this node, and its copy is no longer needed.
+    async fn finish_promotion(&mut self, entry: &Arc<CatalogEntry>) -> Result<(), String> {
+        let service = self.context.service.upgrade().ok_or("the node stops")?;
+        let cluster = service.cluster().ok_or("not a cluster")?;
+        let (follower, copy) = (self.follower.take(), self.dir());
+        let (config, entry) = (self.context.config.clone(), Arc::clone(entry));
+        let (installing, from, named) = (service.clone(), copy.clone(), Arc::clone(&entry));
+        let resumed = blocking(move || {
+            drop(follower);
+            promote::resume(&installing, &config, &named, &from)
+        });
+        self.to_claim |= match resumed.await?? {
+            Resumed::Installed => false,
+            Resumed::Published => {
+                tracing::warn!(
+                    graph_id = self.graph.as_str(),
+                    "finishing a promotion after a restart"
+                );
+                true
+            }
+            Resumed::Foreign => {
+                tracing::error!(
+                    graph_id = self.graph.as_str(),
+                    "this node owns the graph and has only a replica copy that no promotion \
+                     recorded: the copy is kept and not served"
+                );
+                return Ok(());
+            }
+        };
+        if self.to_claim {
+            let tenant = crate::cluster::runtime_tenant(&entry.tenant);
+            let claimed = cluster.claim_promoted(&tenant, &self.graph).await;
+            claimed.map_err(|error| error.to_string())?;
+            self.to_claim = false;
+        }
+        blocking(move || promote::discard(&copy)).await?
     }
 
     async fn delete(&mut self) -> Result<(), String> {
@@ -442,7 +624,8 @@ impl Task {
             let peer = client.peer(leader, &registration.value.internal_url);
             client.open(&peer.map_err(retry)?).await.map_err(retry)
         });
-        let channel = opened.await.map_err(|_| retry("no connection in time"))??;
+        let opened = unless_asked(&self.context.leading, &self.graph, opened).await?;
+        let channel = opened.map_err(|_| retry("no connection in time"))??;
         self.channel = Some((leader.clone(), channel));
         Ok(())
     }
@@ -455,6 +638,7 @@ impl Task {
         limit: usize,
         timeout: Duration,
     ) -> Result<Bytes, Failure> {
+        let leading = Arc::clone(&self.context.leading);
         let (_, channel) = self
             .channel
             .as_mut()
@@ -462,7 +646,8 @@ impl Task {
         let path = path(route, &self.graph);
         let headers = [("content-type", "application/json")];
         let answer = channel.send("POST", &path, &headers, body, limit);
-        let answer = tokio::time::timeout(timeout, answer).await;
+        let answer = tokio::time::timeout(timeout, answer);
+        let answer = unless_asked(&leading, &self.graph, answer).await?;
         let (status, body) = answer
             .map_err(|_| retry("no answer in time"))?
             .map_err(retry)?;
@@ -583,8 +768,21 @@ fn json(body: &impl serde::Serialize) -> Bytes {
     Bytes::from(text)
 }
 
+/// Waits for `work`, or gives it up once a promotion of `graph` is asked for:
+/// the old leader may never answer.
+async fn unless_asked<T>(
+    leading: &Leading,
+    graph: &GraphId,
+    work: impl Future<Output = T>,
+) -> Result<T, Failure> {
+    tokio::select! {
+        done = work => Ok(done),
+        () = leading.promotions.asked(graph) => Err(retry("a promotion is asked for")),
+    }
+}
+
 /// Runs `work`, which reads and writes files, off the async threads.
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, String> {
     let done = tokio::task::spawn_blocking(work).await;

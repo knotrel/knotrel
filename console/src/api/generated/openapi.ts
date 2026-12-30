@@ -1732,6 +1732,42 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/v1/cluster/graphs/{graph_id}/promote': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    get?: never;
+    put?: never;
+    /**
+     * Make a replica the owner of a graph whose owner is lost
+     * @description Experimental, new in 1.9, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+     *     path is unknown (404 with an empty body).
+     *
+     *     Send it to the node whose replica is to lead the graph, once the graph's owner is lost:
+     *     the owner is not running, and its lease has expired. That node then owns the graph and
+     *     serves it from its replica. The operator first assigns the promotion to that node with
+     *     `knotrel-server cluster assign-promotion`.
+     *
+     *     A replica in sync, of a graph with `ack` `in_sync`, has every acknowledged write. Any
+     *     other replica may lack some, and needs `accept_data_loss` here and in the assignment.
+     *
+     *     The graph answers 503 `replication_unavailable` until its last writes are known to be
+     *     committed, and takes no writes below `min_in_sync`. The answer to this request may take
+     *     as long as loading the graph.
+     */
+    post: operations['promote_cluster_graph'];
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/v1/cluster/copies': {
     parameters: {
       query?: never;
@@ -1990,6 +2026,28 @@ export interface components {
       owner: string;
       /** @description The ownership epoch it claimed, as a decimal string. */
       epoch: string;
+    };
+    ClusterPromotionRequest: {
+      /** @description The node that receives the request, whose replica is to lead the graph. */
+      node: string;
+      /** @description The graph's epoch, as `GET /v1/cluster/graphs/{graph_id}` shows it. */
+      expected_epoch: string;
+      /**
+       * @description Whether a replica that may lack acknowledged writes is accepted.
+       * @default false
+       */
+      accept_data_loss?: boolean;
+    };
+    ClusterPromotion: {
+      id: string;
+      /** @description The node that answered, now the graph's owner. */
+      owner: string;
+      /** @description The ownership epoch it claimed, as a decimal string. */
+      epoch: string;
+      /** @description The last write that the replica had, as a position in the graph's log. */
+      position: string;
+      /** @description Whether acknowledged writes after `position` may be lost. */
+      data_loss_possible: boolean;
     };
     ClusterCopyList: {
       /** @description The node that answered; the copies are in its data directory. */
@@ -2413,6 +2471,11 @@ export interface components {
      *       Nothing was changed.
      *     - `replication_requires_mutual_tls` (409): new in 1.9: the node runs without internal
      *       mutual TLS, which replication needs. Nothing was changed.
+     *     - `promotion_not_assigned` (409): new in 1.9: the operator has not assigned the promotion
+     *       of a replica to the receiving node; assign it with the operator tool, then send the
+     *       request again. Nothing was changed.
+     *     - `promotion_refused` (409): new in 1.9: a replica cannot be made the owner of its graph;
+     *       the message says why. Nothing was changed.
      *     - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
      *       why. Nothing was changed.
      *     - `wrong_node` (421): new in 1.8, only on control-plane layout 2: only the node the
@@ -2488,6 +2551,8 @@ export interface components {
       | 'payload_too_large'
       | 'persistence_unavailable'
       | 'precondition_failed'
+      | 'promotion_not_assigned'
+      | 'promotion_refused'
       | 'rate_limited'
       | 'release_refused'
       | 'replication_lagging'
@@ -7403,6 +7468,88 @@ export interface operations {
       };
       429: components['responses']['RateLimited'];
       /** @description `cluster_unavailable`: the cluster catalog cannot be read or written now, or this node has no lease; nothing was changed. `unavailable`: the answer was lost, so this node may or may not own the graph; read the graph to learn which, or send the request again. Also draining (`shutting_down`) or `request_timeout`. */
+      503: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+    };
+  };
+  promote_cluster_graph: {
+    parameters: {
+      query?: never;
+      header?: never;
+      path: {
+        /** @description The graph identifier. A malformed identifier answers 404 `graph_not_found`. */
+        graph_id: components['parameters']['GraphIdPath'];
+      };
+      cookie?: never;
+    };
+    requestBody: {
+      content: {
+        /**
+         * @example {
+         *       "node": "n2",
+         *       "expected_epoch": "3"
+         *     }
+         */
+        'application/json': components['schemas']['ClusterPromotionRequest'];
+      };
+    };
+    responses: {
+      /** @description This node owns the graph. */
+      200: {
+        headers: {
+          'Cache-Control'?: 'no-store';
+          [name: string]: unknown;
+        };
+        content: {
+          /**
+           * @example {
+           *       "id": "g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90",
+           *       "owner": "n2",
+           *       "epoch": "4",
+           *       "position": "1287",
+           *       "data_loss_possible": false
+           *     }
+           */
+          'application/json': components['schemas']['ClusterPromotion'];
+        };
+      };
+      401: components['responses']['Unauthenticated'];
+      403: components['responses']['Forbidden'];
+      /** @description The cluster catalog has no such graph, or the identifier is malformed (`graph_not_found`). */
+      404: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description The promotion is refused (`promotion_refused`); the message says why: the owner still holds the graph, the graph is not at `expected_epoch`, this node is not the one named or has no complete replica, the replica may lack acknowledged writes, or the cluster changed meanwhile. `promotion_not_assigned`: the operator has not assigned this promotion to this node. Nothing was changed. */
+      409: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      /** @description The body is not valid (`invalid_request`). */
+      422: {
+        headers: {
+          [name: string]: unknown;
+        };
+        content: {
+          'application/json': components['schemas']['ErrorOutcome'];
+        };
+      };
+      429: components['responses']['RateLimited'];
+      /** @description `cluster_unavailable`: the cluster catalog cannot be read or written now, or this node has no lease; nothing was changed. `unavailable`: the answer was lost, so this node may or may not own the graph; read the graph to learn which. Also draining (`shutting_down`) or `request_timeout`; the promotion then goes on. */
       503: {
         headers: {
           [name: string]: unknown;

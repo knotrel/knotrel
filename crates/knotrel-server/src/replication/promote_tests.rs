@@ -1,0 +1,220 @@
+//! Promotions of a replica: nodes with their background tasks, over internal
+//! mutual TLS, on the in-memory control plane, where the operator's record is
+//! not needed.
+
+use axum::http::StatusCode;
+use knotrel_cluster::{ClaimRequest, ControlPlane as _, PromotionRequest, ReplicaAck, ReplicaSet};
+use serde_json::{Value, json};
+
+use super::members_tests::Nodes;
+use super::network_tests::{IN_SYNC, n, names};
+use super::promote::record_epoch;
+use super::setting::{Setting, change};
+use crate::cluster::audit::{Kind, Outcome};
+use crate::migration::test_support::*;
+
+const OK: StatusCode = StatusCode::OK;
+const CONFLICT: StatusCode = StatusCode::CONFLICT;
+
+/// `n1` leads the graph, and `n2` replicates it in sync.
+async fn replicated(ack: ReplicaAck) -> Nodes {
+    let nodes = Nodes::unreplicated().await;
+    let (service, graph) = (nodes.n1.node().service.clone(), nodes.graph());
+    let setting = Setting { replicas: 1, ack };
+    let work = async move { change(&service, graph, move |_| Ok(setting)).await };
+    nodes.n1.spawn(work).await.unwrap().unwrap();
+    nodes.members_are(&["n1", "n2"]).await;
+    nodes
+}
+
+async fn promote(nodes: &Nodes, on: &Node, body: Value) -> (StatusCode, Value) {
+    let path = format!("/v1/cluster/graphs/{}/promote", nodes.id);
+    post_json(&on.app, &path, body).await
+}
+
+fn ask(node: &str, epoch: u64) -> Value {
+    json!({"node": node, "expected_epoch": epoch.to_string()})
+}
+
+/// Whether `source` is connected with the next vertex, as `node` answers.
+async fn read(nodes: &Nodes, node: &Node, source: u64) -> (StatusCode, Value) {
+    let path = format!("/v1/graphs/{}/operations", nodes.id);
+    let (source, target) = (source.to_string(), (source + 1).to_string());
+    let body = json!({"op": "connected", "source": source, "target": target});
+    let (status, body) = post_json(&node.app, &path, body).await;
+    let field = if status == OK { "connected" } else { "code" };
+    (status, body[field].clone())
+}
+
+async fn set_and_epoch(nodes: &Nodes) -> (ReplicaSet, u64) {
+    let entry = nodes.plane.connect().graph(nodes.graph()).await;
+    let entry = entry.unwrap().unwrap().value;
+    (entry.replica_set.unwrap(), entry.epoch.get())
+}
+
+fn copy_of(nodes: &Nodes) -> std::path::PathBuf {
+    let persistence = nodes.n2.node().config.persistence().unwrap();
+    let root = persistence.catalog().layout().root();
+    root.join("replicas").join(&nodes.id)
+}
+
+/// The promoted replica has every acknowledged write, and serves again on its
+/// own, also after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_takes_the_place_of_a_lost_leader() {
+    let mut nodes = replicated(IN_SYNC).await;
+    for source in [20, 30, 40] {
+        link(nodes.n1.node(), &nodes.id, source).await;
+    }
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    // Everything is known to be committed after a moment without writes.
+    let graph = nodes.graph();
+    let applied = async || {
+        let led = nodes.n1.node().cluster().leading().get(&graph).unwrap();
+        let (status, applied) = led.status();
+        applied.get(&n("n2")).copied().flatten() == status.commit
+    };
+    eventually(applied).await;
+    nodes.n1.crash().await;
+
+    let (status, body) = promote(&nodes, nodes.n2.node(), ask("n2", epoch)).await;
+    assert_eq!(status, OK, "{body}");
+    assert_eq!(body["owner"], json!("n2"));
+    assert_eq!(body["epoch"], json!((epoch + 1).to_string()));
+    assert_eq!(body["position"], json!("5"));
+    assert_eq!(body["data_loss_possible"], json!(false));
+    // Nothing is in doubt, so reads are answered although the writes wait for
+    // a second copy.
+    eventually(async || read(&nodes, nodes.n2.node(), 40).await == (OK, json!(true))).await;
+    let (set, now) = set_and_epoch(&nodes).await;
+    assert_eq!(
+        (set.replicas, set.in_sync),
+        (names(&["n1"]), names(&["n2"]))
+    );
+    assert_eq!(now, epoch + 1);
+    let copy = copy_of(&nodes);
+    eventually(async || !copy.exists()).await;
+    assert!(!copy.with_extension("promote").exists());
+    let telemetry = nodes.n2.node().cluster().telemetry();
+    for event in [Kind::PromotionRequest, Kind::Promotion] {
+        assert_eq!(telemetry.audit_events(event, Outcome::Applied), 1);
+    }
+
+    // Without replication the graph takes writes again.
+    let (service, graph) = (nodes.n2.node().service.clone(), nodes.graph());
+    let work =
+        async move { change(&service, graph, |_| Setting::merged(None, &Value::Null)).await };
+    nodes.n2.spawn(work).await.unwrap().unwrap();
+    link(nodes.n2.node(), &nodes.id, 50).await;
+
+    nodes.n2.crash().await;
+    nodes.n2.restart().await;
+    eventually(async || read(&nodes, nodes.n2.node(), 50).await == (OK, json!(true))).await;
+    assert_eq!(read(&nodes, nodes.n2.node(), 20).await, (OK, json!(true)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_that_cannot_be_is_refused_and_the_replica_goes_on() {
+    let nodes = replicated(IN_SYNC).await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    let n2 = nodes.n2.node();
+    for (on, body, why) in [
+        (n2, ask("n2", epoch), "node n1 still holds the graph"),
+        (n2, ask("n2", epoch + 1), "not at expected_epoch"),
+        (n2, ask("n1", epoch), "send this request to node n1"),
+        (nodes.n1.node(), ask("n1", epoch), "node n1 has no replica"),
+    ] {
+        let (status, answer) = promote(&nodes, on, body.clone()).await;
+        assert_eq!(status, CONFLICT, "{body}: {answer}");
+        assert_eq!(answer["code"], json!("promotion_refused"), "{body}");
+        let message = answer["message"].as_str().unwrap();
+        assert!(message.contains(why), "{body}: {message}");
+    }
+    for body in [
+        json!({"node": "n2"}),
+        json!({"node": "n2", "expected_epoch": "x"}),
+        json!({"node": "n2", "expected_epoch": "1", "force": true}),
+    ] {
+        let (status, _) = promote(&nodes, n2, body).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    // The replica still confirms the leader's writes.
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    nodes.members_are(&["n1", "n2"]).await;
+}
+
+/// At level `leader` a replica may lack acknowledged writes, so it takes the
+/// operator's consent. The new leader's own log decides from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn possible_data_loss_needs_consent() {
+    let mut nodes = replicated(ReplicaAck::Leader).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    let n2 = nodes.n2.node();
+    let (status, body) = promote(&nodes, n2, ask("n2", epoch)).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (CONFLICT, &json!("promotion_refused"))
+    );
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("accept_data_loss")
+    );
+
+    let mut consent = ask("n2", epoch);
+    consent["accept_data_loss"] = json!(true);
+    let (status, body) = promote(&nodes, n2, consent).await;
+    assert_eq!(status, OK, "{body}");
+    assert_eq!(body["data_loss_possible"], json!(true));
+    eventually(async || read(&nodes, n2, 10).await == (OK, json!(true))).await;
+}
+
+/// The node stops after the transaction and before the graph is its own: it
+/// finishes the promotion when it starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_promotion_is_finished_after_a_crash() {
+    let mut nodes = replicated(IN_SYNC).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    let copy = copy_of(&nodes);
+    nodes.n2.crash().await;
+
+    // What the crashed process had done: a claim that ended with its lease.
+    let epoch = knotrel_cluster::Epoch::new(epoch);
+    record_epoch(&copy, epoch.next().unwrap()).unwrap();
+    let plane = nodes.plane.connect();
+    let session = node_built(&nodes.plane, "n2", Build::default()).await;
+    let lease = plane.node(n("n2")).await.unwrap().unwrap().value.lease;
+    let request = PromotionRequest {
+        claim: ClaimRequest {
+            graph: nodes.graph(),
+            node: n("n2"),
+            lease,
+            expected_epoch: epoch,
+        },
+        accept_data_loss: false,
+    };
+    session.client.promote(request).await.unwrap();
+    drop(session);
+    plane.revoke_lease(lease).await.unwrap();
+
+    nodes.n2.restart().await;
+    eventually(async || !copy.exists()).await;
+    let leading = nodes.n2.node().cluster().leading().clone();
+    eventually(async || leading.get(&nodes.graph()).is_some()).await;
+    drop(leading);
+    // The new process does not know which records were committed: it answers
+    // nothing before a second copy has them all.
+    let refused = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!("replication_unavailable"),
+    );
+    assert_eq!(read(&nodes, nodes.n2.node(), 20).await, refused);
+    let (set, now) = set_and_epoch(&nodes).await;
+    assert_eq!(set.in_sync, names(&["n2"]));
+    assert_eq!(now, epoch.get() + 2, "claimed again by the new process");
+}

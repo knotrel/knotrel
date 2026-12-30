@@ -1702,7 +1702,7 @@ impl ClusterNode {
     /// Claims the graph of `entry`, whose copy this node has, at the next
     /// epoch ([`Self::claim`]). One with replicas answers nothing until this
     /// node leads it in that epoch ([`crate::replication::members`]).
-    async fn claim_again(
+    pub(crate) async fn claim_again(
         &self,
         tenant: &knotrel_runtime::TenantId,
         entry: &CatalogEntry,
@@ -1723,6 +1723,87 @@ impl ClusterNode {
             self.leading().claimed(graph, epoch);
         }
         Ok(epoch)
+    }
+
+    /// Makes this node, which has a replica of the graph of `entry`, its
+    /// owner ([ADR 0042] decision 1). The caller has recorded the next epoch
+    /// next to the replica's copy. The graph is not in the local catalog yet:
+    /// once it is, call [`Self::hold_promoted`].
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Unavailable`] without a valid lease; otherwise
+    /// the control plane's error.
+    ///
+    /// [ADR 0042]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0042-promotion-and-fencing.md
+    pub(crate) async fn promote(
+        &self,
+        entry: &CatalogEntry,
+        accept_data_loss: bool,
+    ) -> Result<knotrel_cluster::Versioned<knotrel_cluster::Claim>, ControlPlaneError> {
+        let lease = self.valid_lease()?;
+        let started = std::time::Instant::now();
+        let request = knotrel_cluster::PromotionRequest {
+            claim: ClaimRequest {
+                graph: entry.graph.clone(),
+                node: self.inner.node.clone(),
+                lease,
+                expected_epoch: entry.epoch,
+            },
+            accept_data_loss,
+        };
+        let claimed = self.inner.link.plane.promote(request).await;
+        let outcome = telemetry::ClaimOutcome::of(&claimed);
+        let telemetry = &self.inner.link.telemetry;
+        telemetry.claim(outcome, started.elapsed());
+        claimed
+    }
+
+    /// Holds `claim`, of a graph that this node was promoted for and has in
+    /// its local catalog now, withheld. `known` is the commit position that
+    /// the replica had learned.
+    ///
+    /// # Errors
+    ///
+    /// [`ControlPlaneError::Unavailable`] if the epoch could not be recorded.
+    pub(crate) async fn hold_promoted(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        claim: &knotrel_cluster::Claim,
+        known: Option<knotrel_storage::wal::CommitPosition>,
+    ) -> Result<(), ControlPlaneError> {
+        let key: Arc<str> = claim.graph.as_str().into();
+        self.record(tenant, &key, claim.epoch).await?;
+        self.hold(key, claim.lease, claim.epoch);
+        self.leading()
+            .claimed_knowing(&claim.graph, claim.epoch, known);
+        Ok(())
+    }
+
+    /// Claims a graph that this node was promoted for, whose promotion it has
+    /// just finished after a restart, unless it holds the claim.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::claim`]; try again.
+    pub(crate) async fn claim_promoted(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        graph: &knotrel_cluster::GraphId,
+    ) -> Result<(), ControlPlaneError> {
+        let lease = self.valid_lease()?;
+        let entry = self.entry(graph.clone()).await?;
+        let Some(entry) = entry.filter(|entry| self.owns_entry(&entry.value)) else {
+            // It went on elsewhere: the next start quarantines this copy.
+            return Ok(());
+        };
+        // The answer of the promotion was lost, and this is still the same
+        // process.
+        let claim = self.inner.link.plane.claim_of(graph.clone()).await?;
+        if let Some(claim) = claim.filter(|claim| claim.value.lease == lease) {
+            return self.hold_promoted(tenant, &claim.value, None).await;
+        }
+        self.claim_again(tenant, &entry.value).await.map(|_| ())
     }
 
     /// Holds the claim of `key` at `epoch`, granted under `lease`, unless
@@ -1885,7 +1966,7 @@ impl ClusterNode {
     }
 
     /// The ownership stamp of `epoch` claimed by this node.
-    fn stamp(&self, epoch: Epoch) -> knotrel_storage::catalog::OwnershipStamp {
+    pub(crate) fn stamp(&self, epoch: Epoch) -> knotrel_storage::catalog::OwnershipStamp {
         knotrel_storage::catalog::OwnershipStamp {
             node: self.inner.node.as_str().to_owned(),
             epoch: epoch.get(),

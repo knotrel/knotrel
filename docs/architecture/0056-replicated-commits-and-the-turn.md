@@ -323,6 +323,20 @@ step 4:
   too small for 5 s. Until then a replica may still confirm it.
 - **Capability gate.** Nodes now state version 1 of the protocol.
 
+Added on 2026-12-30 with step 6, the manual promotion:
+
+- **Who receives the request.** ADR 0042 decision 2 lets any node receive it.
+  Under layout 2 the request is the operator's record, which no node can write.
+  So the operator tool writes the record (`cluster assign-promotion`), and the
+  request goes to the candidate itself, as an adoption does. Another node
+  refuses it and names the candidate.
+- **The copy is opened before the claim.** The candidate makes a graph from
+  links to the copy's files, and only then claims. A copy that cannot be opened
+  leaves the graph to another candidate.
+- **The recorded epoch.** The local catalog does not list a replica copy, so the
+  next epoch is recorded in a file next to it. A node that crashes after the
+  claim finds that file, and finishes the promotion when it starts.
+
 ## Alternatives considered
 
 - **Keep the write lock until the replicas confirm,** as accepted. Every query

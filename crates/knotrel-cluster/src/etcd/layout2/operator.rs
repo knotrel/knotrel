@@ -603,6 +603,29 @@ impl Operator {
         .await
     }
 
+    /// Whether [`Self::assign_promotion`] would be refused now. Writes
+    /// nothing.
+    pub(crate) async fn check_promotion(
+        &self,
+        g: &GraphId,
+        x: &ClusterNodeId,
+        e: Epoch,
+        accept_data_loss: bool,
+    ) -> ControlPlaneResult<()> {
+        let scope = Scope {
+            graphs: vec![g.clone()],
+            nodes: vec![x.clone()],
+            ..Scope::default()
+        };
+        let (_, txn) = self
+            .store
+            .fixpoint(None, scope, |plane, scope| {
+                ops::promotion_write(plane, scope, g, e, x, accept_data_loss)
+            })
+            .await?;
+        txn.map(|_| ())
+    }
+
     /// Deletes the operator record of `g` at `e` once it can no longer
     /// matter (ADR 0047 decision 5, [`ops::operator_cleanup`]).
     pub(crate) async fn cleanup(&self, g: &GraphId, e: Epoch) -> ControlPlaneResult<()> {

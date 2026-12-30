@@ -4815,6 +4815,99 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorOutcome'
+  /v1/cluster/graphs/{graph_id}/promote:
+    parameters:
+      - $ref: '#/components/parameters/GraphIdPath'
+    post:
+      x-knotrel-stability: experimental
+      operationId: promote_cluster_graph
+      x-knotrel-role: cluster-admin
+      summary: Make a replica the owner of a graph whose owner is lost
+      tags:
+        - Cluster
+      description: |
+        Experimental, new in 1.9, only in cluster mode (`KNOTREL_CLUSTER=true`); without it the
+        path is unknown (404 with an empty body).
+
+        Send it to the node whose replica is to lead the graph, once the graph's owner is lost:
+        the owner is not running, and its lease has expired. That node then owns the graph and
+        serves it from its replica. The operator first assigns the promotion to that node with
+        `knotrel-server cluster assign-promotion`.
+
+        A replica in sync, of a graph with `ack` `in_sync`, has every acknowledged write. Any
+        other replica may lack some, and needs `accept_data_loss` here and in the assignment.
+
+        The graph answers 503 `replication_unavailable` until its last writes are known to be
+        committed, and takes no writes below `min_in_sync`. The answer to this request may take
+        as long as loading the graph.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ClusterPromotionRequest'
+            example:
+              node: n2
+              expected_epoch: '3'
+      responses:
+        '200':
+          description: This node owns the graph.
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ClusterPromotion'
+              example:
+                id: g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90
+                owner: n2
+                epoch: '4'
+                position: '1287'
+                data_loss_possible: false
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: >-
+            The cluster catalog has no such graph, or the identifier is malformed
+            (`graph_not_found`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '409':
+          description: >-
+            The promotion is refused (`promotion_refused`); the message says why: the owner still
+            holds the graph, the graph is not at `expected_epoch`, this node is not the one named or
+            has no complete replica, the replica may lack acknowledged writes, or the cluster changed
+            meanwhile. `promotion_not_assigned`: the operator has not assigned this promotion to this
+            node. Nothing was changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '422':
+          description: The body is not valid (`invalid_request`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: >-
+            `cluster_unavailable`: the cluster catalog cannot be read or written now, or this node
+            has no lease; nothing was changed. `unavailable`: the answer was lost, so this node may
+            or may not own the graph; read the graph to learn which. Also draining (`shutting_down`)
+            or `request_timeout`; the promotion then goes on.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorOutcome'
   /v1/cluster/copies:
     get:
       x-knotrel-stability: experimental
@@ -5817,6 +5910,42 @@ components:
           type: string
           pattern: '^[0-9]+$'
           description: The ownership epoch it claimed, as a decimal string.
+    ClusterPromotionRequest:
+      type: object
+      additionalProperties: false
+      required: [node, expected_epoch]
+      properties:
+        node:
+          type: string
+          description: The node that receives the request, whose replica is to lead the graph.
+        expected_epoch:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The graph's epoch, as `GET /v1/cluster/graphs/{graph_id}` shows it.
+        accept_data_loss:
+          type: boolean
+          default: false
+          description: Whether a replica that may lack acknowledged writes is accepted.
+    ClusterPromotion:
+      type: object
+      required: [id, owner, epoch, position, data_loss_possible]
+      properties:
+        id:
+          type: string
+        owner:
+          type: string
+          description: The node that answered, now the graph's owner.
+        epoch:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The ownership epoch it claimed, as a decimal string.
+        position:
+          type: string
+          pattern: '^[0-9]+$'
+          description: The last write that the replica had, as a position in the graph's log.
+        data_loss_possible:
+          type: boolean
+          description: Whether acknowledged writes after `position` may be lost.
     ClusterCopyList:
       type: object
       required: [node, copies]
@@ -6488,6 +6617,11 @@ components:
           Nothing was changed.
         - `replication_requires_mutual_tls` (409): new in 1.9: the node runs without internal
           mutual TLS, which replication needs. Nothing was changed.
+        - `promotion_not_assigned` (409): new in 1.9: the operator has not assigned the promotion
+          of a replica to the receiving node; assign it with the operator tool, then send the
+          request again. Nothing was changed.
+        - `promotion_refused` (409): new in 1.9: a replica cannot be made the owner of its graph;
+          the message says why. Nothing was changed.
         - `move_refused` (409): a requested move, or its withdrawal, is refused; the message says
           why. Nothing was changed.
         - `wrong_node` (421): new in 1.8, only on control-plane layout 2: only the node the
@@ -6561,6 +6695,8 @@ components:
         - payload_too_large
         - persistence_unavailable
         - precondition_failed
+        - promotion_not_assigned
+        - promotion_refused
         - rate_limited
         - release_refused
         - replication_lagging

@@ -123,6 +123,7 @@ fn cluster_help_prints_the_commands_and_serves_nothing() {
         "exclude",
         "generate-key",
         "assign-adoption",
+        "assign-promotion",
     ] {
         assert!(text.contains(word), "{word}: {text}");
     }

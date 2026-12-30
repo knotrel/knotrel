@@ -1374,6 +1374,7 @@ pub(crate) fn route_action(route: Route) -> Option<(Action, Resource)> {
         | Route::ClusterGraphMove
         | Route::ClusterNodeDrain
         | Route::ClusterGraphAdopt
+        | Route::ClusterGraphPromote
         | Route::ClusterCopies
         | Route::ClusterCopy
         | Route::ClusterCopyRelease => (Action::ClusterAdmin, Resource::Cluster),

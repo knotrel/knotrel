@@ -5,7 +5,7 @@
 //! it performs or refuses: registration, lease loss and revocation, claims,
 //! creations and deletions, the steps of a planned move, drains,
 //! adoptions, a replica that joins or leaves an in-sync set, writes refused
-//! because the replicas lag, what the etcd authentication probe finds, and requests the
+//! because the replicas lag, promotions, what the etcd authentication probe finds, and requests the
 //! internal listener refuses because the client's certificate does not
 //! identify the node they need (internal mutual TLS, ADR 0034). The actor is
 //! the node's etcd identity (its node identifier). This is independent of
@@ -66,11 +66,13 @@ pub(crate) enum Kind {
     ReplicationEnable,
     ReplicationChange,
     ReplicationDisable,
+    PromotionRequest,
+    Promotion,
 }
 
 impl Kind {
     /// Every event name.
-    pub(crate) const ALL: [Self; 31] = [
+    pub(crate) const ALL: [Self; 33] = [
         Self::Register,
         Self::LeaseLost,
         Self::LeaseRevoked,
@@ -102,6 +104,8 @@ impl Kind {
         Self::ReplicationEnable,
         Self::ReplicationChange,
         Self::ReplicationDisable,
+        Self::PromotionRequest,
+        Self::Promotion,
     ];
 
     /// The `event` field and label value.
@@ -138,6 +142,8 @@ impl Kind {
             Self::ReplicationEnable => "replication_enable",
             Self::ReplicationChange => "replication_change",
             Self::ReplicationDisable => "replication_disable",
+            Self::PromotionRequest => "promotion_request",
+            Self::Promotion => "promotion",
         }
     }
 }

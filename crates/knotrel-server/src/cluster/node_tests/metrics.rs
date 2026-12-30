@@ -219,7 +219,7 @@ async fn every_cluster_series_exists_from_startup_with_closed_labels() {
     // reservation gauges before the first reading).
     assert_eq!(
         samples.len(),
-        36 + (9 + 3 + 3) * 17 + 2 + 93 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4 + 6
+        36 + (9 + 3 + 3) * 17 + 2 + 99 + 12 + 6 + 2 + 18 + 2 + 12 + 4 + 5 + 4 + 6
     );
 }
 

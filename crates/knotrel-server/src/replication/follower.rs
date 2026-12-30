@@ -44,6 +44,13 @@ pub(crate) enum Failure {
     Retry(String),
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Stop(reason) | Self::Retry(reason)) = self;
+        f.write_str(reason)
+    }
+}
+
 /// A graph that follows its leader.
 ///
 /// It shows and checkpoints only records that the leader said are committed.
@@ -202,6 +209,11 @@ impl Follower {
     /// The position of the graph in memory; `None` while it is not there.
     pub(crate) fn applied(&self) -> Option<CommitPosition> {
         self.hot.lock().as_ref().map(|hot| hot.log.position())
+    }
+
+    /// Up to where the copy's log is known to be committed.
+    pub(super) fn committed(&self) -> CommitPosition {
+        self.rules.applicable()
     }
 
     /// See [`Replica::learn_epoch`].

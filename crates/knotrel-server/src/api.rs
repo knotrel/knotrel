@@ -46,13 +46,14 @@ pub(crate) enum Route {
     ClusterGraphMove,
     ClusterNodeDrain,
     ClusterGraphAdopt,
+    ClusterGraphPromote,
     ClusterCopies,
     ClusterCopy,
     ClusterCopyRelease,
 }
 
 impl Route {
-    pub(crate) const ALL: [Self; 34] = [
+    pub(crate) const ALL: [Self; 35] = [
         Self::Health,
         Self::Ready,
         Self::ClusterReady,
@@ -84,6 +85,7 @@ impl Route {
         Self::ClusterGraphMove,
         Self::ClusterNodeDrain,
         Self::ClusterGraphAdopt,
+        Self::ClusterGraphPromote,
         Self::ClusterCopies,
         Self::ClusterCopy,
         Self::ClusterCopyRelease,
@@ -122,6 +124,7 @@ impl Route {
             Self::ClusterGraphMove => "/v1/cluster/graphs/{graph_id}/move",
             Self::ClusterNodeDrain => "/v1/cluster/nodes/{node}/drain",
             Self::ClusterGraphAdopt => "/v1/cluster/graphs/{graph_id}/adopt",
+            Self::ClusterGraphPromote => "/v1/cluster/graphs/{graph_id}/promote",
             Self::ClusterCopies => "/v1/cluster/copies",
             Self::ClusterCopy => "/v1/cluster/copies/{graph_id}",
             Self::ClusterCopyRelease => "/v1/cluster/copies/{graph_id}/release",
@@ -314,6 +317,12 @@ pub(crate) enum ErrorCode {
     PayloadTooLarge,
     PersistenceUnavailable,
     PreconditionFailed,
+    /// The operator has not assigned the promotion of a replica to the
+    /// receiving node yet (ADR 0042; cluster mode, experimental, new in 1.9).
+    PromotionNotAssigned,
+    /// The promotion of a replica is refused (cluster mode, experimental, new
+    /// in 1.9).
+    PromotionRefused,
     RateLimited,
     /// The release of a copy is refused (cluster mode, experimental, new in
     /// 1.9).
@@ -363,7 +372,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 97] = [
+    pub(crate) const ALL: [Self; 99] = [
         Self::AdoptionNotAssigned,
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
@@ -431,6 +440,8 @@ impl ErrorCode {
         Self::PayloadTooLarge,
         Self::PersistenceUnavailable,
         Self::PreconditionFailed,
+        Self::PromotionNotAssigned,
+        Self::PromotionRefused,
         Self::RateLimited,
         Self::ReleaseRefused,
         Self::ReplicationLagging,
@@ -532,6 +543,8 @@ impl ErrorCode {
             Self::PayloadTooLarge => "payload_too_large",
             Self::PersistenceUnavailable => "persistence_unavailable",
             Self::PreconditionFailed => "precondition_failed",
+            Self::PromotionNotAssigned => "promotion_not_assigned",
+            Self::PromotionRefused => "promotion_refused",
             Self::RateLimited => "rate_limited",
             Self::ReleaseRefused => "release_refused",
             Self::ReplicationLagging => "replication_lagging",
@@ -3414,6 +3427,7 @@ mod tests {
                 "/v1/cluster/graphs/{graph_id}/move",
                 "/v1/cluster/nodes/{node}/drain",
                 "/v1/cluster/graphs/{graph_id}/adopt",
+                "/v1/cluster/graphs/{graph_id}/promote",
                 "/v1/cluster/copies",
                 "/v1/cluster/copies/{graph_id}",
                 "/v1/cluster/copies/{graph_id}/release",
@@ -3540,6 +3554,8 @@ mod tests {
                 "payload_too_large",
                 "persistence_unavailable",
                 "precondition_failed",
+                "promotion_not_assigned",
+                "promotion_refused",
                 "rate_limited",
                 "release_refused",
                 "replication_lagging",

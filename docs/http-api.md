@@ -949,6 +949,8 @@ Codes produced only in [cluster mode](#cluster-mode-experimental-new-in-15) (exp
 - `graph_owner_unavailable` (503): graph resource routes and routes of a created graph: no node can serve the graph now, or this node has lost its lease or cannot read the cluster catalog; nothing applied by this node
 - `graph_replicated` (409): new in 1.9: `import` and `replace` of a graph with replicas; nothing was changed ([replicating a graph](#replicating-a-graph-cluster-mode-experimental-new-in-19))
 - `move_refused` (409): `POST` and `DELETE /v1/cluster/graphs/{graph_id}/move`: the move or its withdrawal is refused; the message says why ([cluster administration](#cluster-administration-cluster-mode-experimental))
+- `promotion_not_assigned` (409): new in 1.9: `POST /v1/cluster/graphs/{graph_id}/promote`: the operator has not assigned the promotion to the receiving node; assign it with the operator tool, then send the request again; nothing was changed
+- `promotion_refused` (409): new in 1.9: `POST /v1/cluster/graphs/{graph_id}/promote`: the replica cannot be made the owner; the message says why, and nothing was changed ([making a replica the owner](#making-a-replica-the-owner))
 - `release_refused` (409): new in 1.9: `POST /v1/cluster/copies/{graph_id}/release`: the copy is `foreign`, or this server's settings cannot open it; the message says why, and nothing was created
 - `replication_lagging` (503): new in 1.9: writes of a graph replicated at level `leader`: its replicas are too far behind; sent with `Retry-After`; nothing applied.
 - `replication_no_placement` (409): new in 1.9: `PATCH /v1/graphs/{graph_id}`: the replicas have no place: too few other nodes have room, or their zones are not different when they must be; nothing was changed
@@ -2473,6 +2475,7 @@ other route, they are open to whoever reaches the client listener.
 | `POST /v1/cluster/nodes/{node}/drain` | Drains the node: it takes no new graph and moves its graphs away; 202 with the drain |
 | `DELETE /v1/cluster/nodes/{node}/drain` | Ends the node's drain: 204 |
 | `POST /v1/cluster/graphs/{graph_id}/adopt` | Sent to a node started on a lost owner's data: makes it the graph's owner; 200 |
+| `POST /v1/cluster/graphs/{graph_id}/promote` | New in 1.9. Sent to the node of a replica: [makes it the owner](#making-a-replica-the-owner) of a graph whose owner is lost; 200 |
 | `GET /v1/cluster/copies` | The copies of graphs the receiving node keeps without serving them |
 | `DELETE /v1/cluster/copies/{graph_id}` | Removes one of those copies from the receiving node: 204 |
 | `POST /v1/cluster/copies/{graph_id}/release` | New in 1.9: a new graph with the content of a quarantined copy on the receiving node: 201 |
@@ -3615,8 +3618,9 @@ it. `revision` and the `ETag` do not change with it.
   To go on without replicas, turn replication off.
 - **At level `leader`**, writes get 503 `replication_lagging` while the replicas
   are at one of the limits `KNOTREL_CLUSTER_REPLICA_MAX_LAG_*`.
-- **Losing the owner.** This release cannot make a replica the owner yet: the
-  graph is available again when its owner returns.
+- **Losing the owner.** The graph is unavailable until its owner returns, or
+  until the operator [makes a replica the owner](#making-a-replica-the-owner).
+  Nothing does that automatically.
 - **Memory.** A replica keeps the graph in memory, under the same budgets as the
   graphs that its node owns. Without room it goes on storing and confirming
   every write on disk, and reads the graph into memory again once there is room.
@@ -3640,6 +3644,39 @@ Nothing changes when the request is refused:
 
 503 `unavailable` means that the outcome may not be known: read the graph, then
 repeat the request if needed.
+
+#### Making a replica the owner
+
+When the owner of a replicated graph is lost, an operator can make one of the
+replicas the owner:
+
+1. Read the graph with `GET /v1/cluster/graphs/{graph_id}`: its `epoch`, its
+   replicas, and which of them are in sync.
+2. Assign the promotion with the operator tool
+   ([cluster operations](cluster-operations.md#assign-promotion-graph-node---accept-data-loss---yes----dry-run)).
+   It is refused while the owner runs or its lease has not expired, about ten
+   seconds after it stopped. If the owner must not come back, exclude it first.
+3. Send the request to the node of that replica, with the role `cluster-admin`:
+
+```bash
+curl -X POST http://n2.example:8080/v1/cluster/graphs/g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90/promote \
+  -H 'content-type: application/json' -d '{"node":"n2","expected_epoch":"3"}'
+```
+
+```json
+{"id":"g_0b9f3c52-7a41-4e8d-9c6f-2d1e5a7b8c90","owner":"n2","epoch":"4","position":"1287","data_loss_possible":false}
+```
+
+- **No acknowledged write is lost** if the graph has `ack` `in_sync` and the
+  replica is in sync. Any other replica may lack the newest writes: promoting it
+  needs `"accept_data_loss": true` in the request and `--accept-data-loss` in
+  the assignment, and the answer has `data_loss_possible` `true`.
+- **Until the graph answers.** It gets 503 `replication_unavailable` while its
+  last writes may not be on enough copies, and writes wait for `min_in_sync`
+  copies in sync. To serve the graph from the promoted copy alone, turn
+  replication off.
+- **Refusals** answer 409 `promotion_refused`, or `promotion_not_assigned`
+  without the operator's assignment, and change nothing.
 
 ### Conditional requests (`ETag` and `If-Match`)
 
