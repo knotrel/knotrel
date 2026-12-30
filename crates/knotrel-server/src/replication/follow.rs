@@ -152,9 +152,10 @@ impl Following {
                 event = watcher.next() => event?,
                 _ = check.tick() => {
                     self.reap();
-                    if self.context.cluster.upgrade().is_none() {
+                    let Some(cluster) = self.context.cluster.upgrade() else {
                         return Ok(());
-                    }
+                    };
+                    cluster.holds_replicas(self.held());
                     continue;
                 }
             };
@@ -202,6 +203,15 @@ impl Following {
         entries
             .filter_map(|entry| GraphId::new(entry.ok()?.file_name().to_str()?).ok())
             .collect()
+    }
+
+    /// How many graphs this node replicates.
+    fn held(&self) -> u64 {
+        let follows = |told: &watch::Sender<Told>| matches!(*told.borrow(), Told::Follow(_));
+        self.tasks
+            .values()
+            .filter(|(told, _)| follows(told))
+            .count() as u64
     }
 
     fn told(&mut self, entry: Versioned<CatalogEntry>) {

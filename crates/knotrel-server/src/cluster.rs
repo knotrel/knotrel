@@ -563,6 +563,10 @@ struct Inner {
     /// `KNOTREL_CLUSTER_ANTI_AFFINITY`, applied by each placement.
     anti_affinity: crate::AntiAffinity,
     replication_limits: crate::ReplicationLimits,
+    zone: Option<String>,
+    max_replicas: Option<u64>,
+    /// The replicas of other nodes' graphs on this node.
+    replicas_held: std::sync::atomic::AtomicU64,
     runtime: Runtime<GraphState>,
     /// The lease and claims, shared with the runtime's fencing. Kept apart
     /// from the node so the runtime never holds the node (and through it
@@ -754,6 +758,9 @@ impl ClusterNode {
                 tenant_max_graphs: settings.tenant_max_graphs(),
                 anti_affinity: settings.anti_affinity(),
                 replication_limits: settings.replication_limits(),
+                zone: settings.zone().map(str::to_owned),
+                max_replicas: settings.max_replicas(),
+                replicas_held: std::sync::atomic::AtomicU64::new(0),
                 runtime,
                 state: Arc::new(Ownerships {
                     lease: Mutex::new(LeaseState::None),

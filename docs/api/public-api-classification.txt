@@ -3632,11 +3632,17 @@ experimental knotrel_server::ClusterSettings::with_etcd_auth
 experimental knotrel_server::ClusterSettings::internal_tls
 experimental knotrel_server::ClusterSettings::with_internal_mutual_tls
 experimental knotrel_server::ClusterSettings::etcd_max_txn_ops
+experimental knotrel_server::ClusterSettings::max_replicas
+experimental knotrel_server::ClusterSettings::replica_zones
 experimental knotrel_server::ClusterSettings::replication_limits
 experimental knotrel_server::ClusterSettings::signing_key_file
 experimental knotrel_server::ClusterSettings::with_etcd_max_txn_ops
+experimental knotrel_server::ClusterSettings::with_max_replicas
+experimental knotrel_server::ClusterSettings::with_replica_zones
 experimental knotrel_server::ClusterSettings::with_replication_limits
 experimental knotrel_server::ClusterSettings::with_signing_key_file
+experimental knotrel_server::ClusterSettings::with_zone
+experimental knotrel_server::ClusterSettings::zone
 stable       knotrel_server::ConfigError
 stable       impl core::clone::Clone for knotrel_server::ConfigError
 stable       impl core::cmp::Eq for knotrel_server::ConfigError
@@ -3753,6 +3759,11 @@ stable       impl core::panic::unwind_safe::UnwindSafe for knotrel_server::Phase
 stable       knotrel_server::Phase::Draining
 stable       knotrel_server::Phase::Ready
 stable       knotrel_server::Phase::Starting
+experimental knotrel_server::ReplicaZones
+experimental knotrel_server::ReplicaZones::Preferred
+experimental knotrel_server::ReplicaZones::Required
+experimental knotrel_server::ReplicaZones::as_str
+experimental knotrel_server::ReplicaZones::parse
 experimental knotrel_server::ReplicationLimits
 experimental knotrel_server::ReplicationLimits::lag_timeout
 experimental knotrel_server::ReplicationLimits::max_lag
@@ -3918,6 +3929,7 @@ stable       knotrel_server::ShutdownOutcome::Drained
 internal     knotrel_server::WorkerPauseHandle
 internal     impl !core::panic::unwind_safe::RefUnwindSafe for knotrel_server::WorkerPauseHandle
 internal     impl !core::panic::unwind_safe::UnwindSafe for knotrel_server::WorkerPauseHandle
+experimental impl core::clone::Clone for knotrel_server::ReplicaZones
 experimental impl core::clone::Clone for knotrel_server::ReplicationLimits
 internal     impl core::marker::Freeze for knotrel_server::WorkerPauseHandle
 internal     impl core::marker::Send for knotrel_server::WorkerPauseHandle
@@ -4233,38 +4245,52 @@ experimental knotrel_server::auth::TenantId::as_str
 experimental knotrel_server::auth::TenantId::new
 experimental knotrel_server::auth::Unauthenticated
 experimental impl core::clone::Clone for knotrel_server::auth::Unauthenticated
+internal     impl core::clone::TrivialClone for knotrel_server::ReplicaZones
 internal     impl core::clone::TrivialClone for knotrel_server::ReplicationLimits
+experimental impl core::cmp::Eq for knotrel_server::ReplicaZones
 experimental impl core::cmp::Eq for knotrel_server::ReplicationLimits
 experimental impl core::cmp::Eq for knotrel_server::auth::Unauthenticated
+experimental impl core::cmp::PartialEq for knotrel_server::ReplicaZones
 experimental impl core::cmp::PartialEq for knotrel_server::ReplicationLimits
 experimental impl core::cmp::PartialEq for knotrel_server::auth::Unauthenticated
+experimental impl core::default::Default for knotrel_server::ReplicaZones
 experimental impl core::default::Default for knotrel_server::ReplicationLimits
 experimental impl core::error::Error for knotrel_server::auth::Unauthenticated
+experimental impl core::fmt::Debug for knotrel_server::ReplicaZones
 experimental impl core::fmt::Debug for knotrel_server::ReplicationLimits
 experimental impl core::fmt::Debug for knotrel_server::auth::ClientCertificates
 experimental impl core::fmt::Debug for knotrel_server::auth::Unauthenticated
 experimental impl core::fmt::Display for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Copy for knotrel_server::ReplicaZones
 experimental impl core::marker::Copy for knotrel_server::ReplicationLimits
+internal     impl core::marker::Freeze for knotrel_server::ReplicaZones
 internal     impl core::marker::Freeze for knotrel_server::ReplicationLimits
 internal     impl core::marker::Freeze for knotrel_server::auth::ClientCertificates
 internal     impl core::marker::Freeze for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Send for knotrel_server::ReplicaZones
 experimental impl core::marker::Send for knotrel_server::ReplicationLimits
 experimental impl core::marker::Send for knotrel_server::auth::ClientCertificates
 experimental impl core::marker::Send for knotrel_server::auth::Unauthenticated
+internal     impl core::marker::StructuralPartialEq for knotrel_server::ReplicaZones
 internal     impl core::marker::StructuralPartialEq for knotrel_server::ReplicationLimits
 internal     impl core::marker::StructuralPartialEq for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Sync for knotrel_server::ReplicaZones
 experimental impl core::marker::Sync for knotrel_server::ReplicationLimits
 experimental impl core::marker::Sync for knotrel_server::auth::ClientCertificates
 experimental impl core::marker::Sync for knotrel_server::auth::Unauthenticated
+experimental impl core::marker::Unpin for knotrel_server::ReplicaZones
 experimental impl core::marker::Unpin for knotrel_server::ReplicationLimits
 experimental impl core::marker::Unpin for knotrel_server::auth::ClientCertificates
 experimental impl core::marker::Unpin for knotrel_server::auth::Unauthenticated
+internal     impl core::marker::UnsafeUnpin for knotrel_server::ReplicaZones
 internal     impl core::marker::UnsafeUnpin for knotrel_server::ReplicationLimits
 internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::ClientCertificates
 internal     impl core::marker::UnsafeUnpin for knotrel_server::auth::Unauthenticated
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::ReplicaZones
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::ReplicationLimits
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::ClientCertificates
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::auth::Unauthenticated
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::ReplicaZones
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::ReplicationLimits
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::ClientCertificates
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_server::auth::Unauthenticated
