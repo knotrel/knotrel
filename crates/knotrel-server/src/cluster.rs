@@ -112,7 +112,7 @@ pub(crate) mod owners;
 pub(crate) mod placement;
 pub(crate) mod readiness;
 pub(crate) mod rebuild;
-mod replicas;
+pub(crate) mod replicas;
 pub(crate) mod reservations;
 pub(crate) mod telemetry;
 
@@ -563,6 +563,11 @@ struct Inner {
     /// `KNOTREL_CLUSTER_ANTI_AFFINITY`, applied by each placement.
     anti_affinity: crate::AntiAffinity,
     replication_limits: crate::ReplicationLimits,
+    zone: Option<String>,
+    max_replicas: Option<u64>,
+    replica_zones: crate::ReplicaZones,
+    /// The replicas of other nodes' graphs on this node.
+    replicas_held: std::sync::atomic::AtomicU64,
     runtime: Runtime<GraphState>,
     /// The lease and claims, shared with the runtime's fencing. Kept apart
     /// from the node so the runtime never holds the node (and through it
@@ -754,6 +759,10 @@ impl ClusterNode {
                 tenant_max_graphs: settings.tenant_max_graphs(),
                 anti_affinity: settings.anti_affinity(),
                 replication_limits: settings.replication_limits(),
+                zone: settings.zone().map(str::to_owned),
+                max_replicas: settings.max_replicas(),
+                replica_zones: settings.replica_zones(),
+                replicas_held: std::sync::atomic::AtomicU64::new(0),
                 runtime,
                 state: Arc::new(Ownerships {
                     lease: Mutex::new(LeaseState::None),
@@ -1368,6 +1377,11 @@ impl ClusterNode {
     /// The current instant on the lease clock.
     pub(crate) fn now(&self) -> Instant {
         self.inner.link.clock.now()
+    }
+
+    /// Whether the copies of a graph must be in different zones.
+    pub(crate) fn replica_zones(&self) -> crate::ReplicaZones {
+        self.inner.replica_zones
     }
 
     /// How far the replicas of the graphs this node leads may fall behind.
@@ -2564,6 +2578,20 @@ pub(crate) fn lagging() -> Response {
         retry_after(Duration::from_secs(1)),
     );
     response
+}
+
+/// 409 `graph_replicated`: the graph's content is not replaced as a whole
+/// while it has replicas, and nothing changed ([ADR 0056] decision 7).
+///
+/// [ADR 0056]: https://github.com/knotrel/knotrel/blob/main/docs/architecture/0056-replicated-commits-and-the-turn.md
+pub(crate) fn replicated() -> Response {
+    error_response(
+        StatusCode::CONFLICT,
+        ErrorCode::GraphReplicated,
+        "a graph with replicas takes no import and no replace; nothing was changed. Turn its \
+         replication off, load it, and turn replication on again"
+            .into(),
+    )
 }
 
 /// The body of a 421 `graph_not_owned` answer: the usual error body and the

@@ -46,8 +46,10 @@ pub fn knotrel_server::ClusterSettings::etcd_password_file(&self) -> core::optio
 pub fn knotrel_server::ClusterSettings::internal_advertise_url(&self) -> core::option::Option<&str>
 pub fn knotrel_server::ClusterSettings::internal_listen(&self) -> core::net::socket_addr::SocketAddr
 pub fn knotrel_server::ClusterSettings::internal_tls(&self) -> knotrel_server::InternalTlsMode
+pub fn knotrel_server::ClusterSettings::max_replicas(&self) -> core::option::Option<u64>
 pub fn knotrel_server::ClusterSettings::new(node_id: &str, advertise_url: &str, internal_listen: core::net::socket_addr::SocketAddr) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::node_id(&self) -> &str
+pub fn knotrel_server::ClusterSettings::replica_zones(&self) -> knotrel_server::ReplicaZones
 pub fn knotrel_server::ClusterSettings::replication_limits(&self) -> knotrel_server::ReplicationLimits
 pub fn knotrel_server::ClusterSettings::signing_key_file(&self) -> core::option::Option<&std::path::Path>
 pub fn knotrel_server::ClusterSettings::tenant_max_graphs(&self) -> core::option::Option<u64>
@@ -59,9 +61,13 @@ pub fn knotrel_server::ClusterSettings::with_etcd_auth(self, mode: knotrel_serve
 pub fn knotrel_server::ClusterSettings::with_etcd_max_txn_ops(self, max_txn_ops: usize) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_internal_advertise_url(self, url: &str) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_internal_mutual_tls(self, ca_file: impl core::convert::Into<std::path::PathBuf>, cert_file: impl core::convert::Into<std::path::PathBuf>, key_file: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ClusterSettings::with_max_replicas(self, limit: u64) -> Self
+pub fn knotrel_server::ClusterSettings::with_replica_zones(self, zones: knotrel_server::ReplicaZones) -> Self
 pub fn knotrel_server::ClusterSettings::with_replication_limits(self, limits: knotrel_server::ReplicationLimits) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_signing_key_file(self, path: impl core::convert::Into<std::path::PathBuf>) -> core::result::Result<Self, knotrel_server::ConfigError>
 pub fn knotrel_server::ClusterSettings::with_tenant_max_graphs(self, limit: u64) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ClusterSettings::with_zone(self, zone: &str) -> core::result::Result<Self, knotrel_server::ConfigError>
+pub fn knotrel_server::ClusterSettings::zone(&self) -> core::option::Option<&str>
 pub struct knotrel_server::ConfigError(_);
 impl core::clone::Clone for knotrel_server::ConfigError
 impl core::cmp::Eq for knotrel_server::ConfigError
@@ -178,6 +184,26 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_server::Phase
 pub knotrel_server::Phase::Draining = 2
 pub knotrel_server::Phase::Ready = 1
 pub knotrel_server::Phase::Starting = 0
+pub enum knotrel_server::ReplicaZones
+impl core::clone::Clone for knotrel_server::ReplicaZones
+impl core::clone::TrivialClone for knotrel_server::ReplicaZones
+impl core::cmp::Eq for knotrel_server::ReplicaZones
+impl core::cmp::PartialEq for knotrel_server::ReplicaZones
+impl core::default::Default for knotrel_server::ReplicaZones
+impl core::fmt::Debug for knotrel_server::ReplicaZones
+impl core::marker::Copy for knotrel_server::ReplicaZones
+impl core::marker::Freeze for knotrel_server::ReplicaZones
+impl core::marker::Send for knotrel_server::ReplicaZones
+impl core::marker::StructuralPartialEq for knotrel_server::ReplicaZones
+impl core::marker::Sync for knotrel_server::ReplicaZones
+impl core::marker::Unpin for knotrel_server::ReplicaZones
+impl core::marker::UnsafeUnpin for knotrel_server::ReplicaZones
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_server::ReplicaZones
+impl core::panic::unwind_safe::UnwindSafe for knotrel_server::ReplicaZones
+pub knotrel_server::ReplicaZones::Preferred
+pub knotrel_server::ReplicaZones::Required
+pub fn knotrel_server::ReplicaZones::as_str(self) -> &'static str
+pub fn knotrel_server::ReplicaZones::parse(value: &str) -> core::option::Option<Self>
 pub struct knotrel_server::ReplicationLimits
 impl core::clone::Clone for knotrel_server::ReplicationLimits
 impl core::clone::TrivialClone for knotrel_server::ReplicationLimits

@@ -24,7 +24,7 @@ use axum::extract::{DefaultBodyLimit, Extension, Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use knotrel_cluster::{ClusterNodeId, ControlPlaneError, Epoch, GraphId};
+use knotrel_cluster::{ClusterNodeId, ControlPlaneError, Epoch, GraphId, ReplicaAck, ReplicaSet};
 use knotrel_runtime::{GraphHandle, GraphStatus};
 use knotrel_storage::checkpoint::CheckpointStore;
 use knotrel_storage::transfer::{TransferError, TransferSource, write_record_chunk};
@@ -69,6 +69,8 @@ pub(crate) struct Leading {
     registered: tokio::sync::Mutex<Option<(Instant, Arc<[identity::Registered]>)>>,
     /// One copy is sent at a time: its checkpoint is in memory.
     copying: tokio::sync::Mutex<()>,
+    /// One `replication` setting is applied at a time ([`super::setting`]).
+    setting: tokio::sync::Mutex<()>,
 }
 
 /// A claimed graph that waits to be led ([`super::members`]).
@@ -184,6 +186,16 @@ impl Leading {
         !graphs.is_empty() && GraphId::new(id.as_str()).is_ok_and(|id| graphs.contains_key(&id))
     }
 
+    /// Waits for its turn to apply a `replication` setting.
+    pub(super) async fn setting(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.setting.lock().await
+    }
+
+    /// Whether this node claims `graph` and does not lead it yet.
+    pub(super) fn is_waiting(&self, graph: &GraphId) -> bool {
+        self.claims.lock().contains_key(graph)
+    }
+
     pub(super) fn get(&self, graph: &GraphId) -> Option<Arc<Led>> {
         self.graphs.lock().get(graph).cloned()
     }
@@ -220,6 +232,9 @@ pub(crate) struct Led {
     replicas: Mutex<Replicas>,
     /// How much of the log is kept for a replica.
     max_retained: u64,
+    /// Held while the graph's replica set is changed in etcd and taken in, so
+    /// that its changes happen one after the other.
+    changing: tokio::sync::Mutex<()>,
 }
 
 /// The graph's replicas, and up to where each has the log. The log keeps the
@@ -227,6 +242,8 @@ pub(crate) struct Led {
 #[derive(Debug, Default)]
 struct Replicas {
     nodes: BTreeSet<ClusterNodeId>,
+    /// `None` without replicas.
+    ack: Option<ReplicaAck>,
     holds: BTreeMap<ClusterNodeId, (HoldId, CommitPosition)>,
 }
 
@@ -255,13 +272,16 @@ impl Led {
             checkpoints,
             replicas: Mutex::default(),
             max_retained,
+            changing: tokio::sync::Mutex::default(),
         }
     }
 
     /// Takes in the graph's replicas, as this leader wrote them to etcd. The
     /// log no longer waits for the others. Blocking: it may remove segments.
-    pub(super) fn set_replicas(&self, nodes: BTreeSet<ClusterNodeId>) {
+    pub(super) fn set_replicas(&self, set: Option<&ReplicaSet>) {
+        let nodes = set.map(|set| set.replicas.clone()).unwrap_or_default();
         let mut replicas = self.replicas.lock();
+        replicas.ack = set.map(|set| set.ack);
         let gone = replicas
             .holds
             .extract_if(.., |node, _| !nodes.contains(node));
@@ -269,6 +289,21 @@ impl Led {
             let _ = self.log.release_hold(hold);
         }
         replicas.nodes = nodes;
+    }
+
+    /// When the graph's writes are acknowledged; `None` once it has no
+    /// replicas any more.
+    pub(super) fn ack(&self) -> Option<ReplicaAck> {
+        self.replicas.lock().ack
+    }
+
+    /// Waits for its turn to change the graph's replica set.
+    pub(super) async fn change(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.changing.lock().await
+    }
+
+    pub(super) fn handle(&self) -> &GraphHandle<GraphState> {
+        &self.handle
     }
 
     pub(super) fn commits(&self) -> &Commits {
@@ -286,6 +321,11 @@ impl Led {
             self.handle.status(),
             GraphStatus::Deleting | GraphStatus::Quarantined
         )
+    }
+
+    /// Whether the graph failed on this node.
+    pub(super) fn is_failed(&self) -> bool {
+        self.handle.status() == GraphStatus::Failed
     }
 
     /// Whether the log after `position` is more than is kept for a replica.

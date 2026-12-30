@@ -147,7 +147,7 @@ can no longer open the data directory.
 | `KNOTREL_CLUSTER_CUTOVER_TIMEOUT_MS` | How long writes to a moving graph may stay suspended before the move may be aborted: 1 to 60000 | recommended (default `5000`) |
 | `KNOTREL_CLUSTER_TENANT_MAX_GRAPHS` | The most created graphs a tenant may have in the whole cluster | yes (default: no limit) |
 | `KNOTREL_CLUSTER_ANTI_AFFINITY` | `none`, or `tenant` to spread each tenant's new persisted graphs over the nodes | yes (default `none`) |
-| `KNOTREL_CLUSTER_REPLICA_*` | Limits on how far the replicas of a graph may fall behind (new in 1.9; five variables in the [startup settings](http-api.md#startup-configuration-and-engine-selection)). No graph can be replicated yet, so they have no effect | yes |
+| `KNOTREL_CLUSTER_ZONE`, `KNOTREL_CLUSTER_MAX_REPLICAS`, `KNOTREL_CLUSTER_REPLICA_*` | Where the replicas of a graph go, and how far they may fall behind (new in 1.9; eight variables in the [startup settings](http-api.md#startup-configuration-and-engine-selection)) | yes |
 
 The exact syntax and validation of each variable are in the
 [startup settings](http-api.md#startup-configuration-and-engine-selection).
@@ -669,7 +669,8 @@ the operator excluded the node from
 in 1.9: `replica_join` and `replica_leave` (a replica joined or left the
 graph's in-sync set), and `replication_lag` and `replication_lag_end` (writes
 of a graph are refused because its replicas are too far behind, and are
-admitted again). No graph can be replicated yet, so no node writes these four.
+admitted again), and `replication_enable`, `replication_change` and
+`replication_disable` (the graph's `replication` setting was applied).
 
 What these events can and cannot show:
 

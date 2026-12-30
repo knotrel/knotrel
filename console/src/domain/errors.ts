@@ -65,6 +65,8 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
   graph_owner_unavailable:
     'No cluster node can answer for this graph right now. Nothing was changed by this node; retry later.',
   graph_quota_exceeded: "The tenant's graph quota is reached; delete a graph first.",
+  graph_replicated:
+    'A graph with replicas takes no import and no replace. Nothing was changed; turn its replication off first.',
   graph_too_large:
     'The graph alone would exceed a memory budget (KNOTREL_MEMORY_BUDGET and its tenant and graph budgets). Nothing was changed; raise the budget or use a smaller graph.',
   graph_unavailable: 'The graph has failed and refuses all work; delete and recreate it.',
@@ -106,8 +108,14 @@ const EXPLANATIONS: Record<ErrorCode, string> = {
     'No graph can be made from this copy; the message says why. Nothing was created or changed.',
   replication_lagging:
     'The replicas of this graph are too far behind. Nothing was applied; retry later.',
+  replication_no_placement:
+    'The replicas of this graph have no place; the message says why. Nothing was changed.',
+  replication_requires_mutual_tls:
+    'Replication needs internal mutual TLS between the nodes. Nothing was changed.',
   replication_unavailable:
     'Too few nodes of this replicated graph are in sync. Nothing was applied; retry later.',
+  replication_unsupported:
+    'This server or its cluster cannot replicate a graph; the message says why. Nothing was changed.',
   request_timeout:
     'The server time limit expired. The effect is unknown: an admitted worker may still apply the change.',
   self_loop: 'Self-loops are not allowed: source and target must differ.',

@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ClusterNode;
 use super::copies::CopyState;
-use super::replicas::Support;
+use super::replicas::{Hosting, Support};
 
 /// Pages of a tenant's catalog read to count its graphs per node under
 /// anti-affinity, and the entries per page: at most 4000 entries per
@@ -95,7 +95,7 @@ impl Capacity {
     /// The advertised text: a JSON object with a format version `v`.
     #[cfg(test)]
     pub(crate) fn encode(&self) -> String {
-        advertisement(*self, None)
+        advertisement(*self, None, None)
     }
 
     /// The capacity a node advertised; `None` for text this release does
@@ -166,15 +166,23 @@ struct Advertised {
     /// Releases that do not replicate neither write nor read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replication: Option<Support>,
+    /// As `replication`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replicas: Option<Hosting>,
 }
 
 /// The text a node advertises: a JSON object with a format version `v`, its
-/// capacity and what it states about replication.
-pub(crate) fn advertisement(capacity: Capacity, replication: Option<Support>) -> String {
+/// capacity, what it states about replication and which replicas it takes.
+pub(crate) fn advertisement(
+    capacity: Capacity,
+    replication: Option<Support>,
+    replicas: Option<Hosting>,
+) -> String {
     serde_json::to_string(&Advertised {
         v: 1,
         capacity,
         replication,
+        replicas,
     })
     .expect("an advertisement always encodes")
 }
@@ -184,6 +192,13 @@ pub(crate) fn advertisement(capacity: Capacity, replication: Option<Support>) ->
 pub(super) fn replication(text: &str) -> Option<Support> {
     let advertised: Advertised = serde_json::from_str(text).ok()?;
     advertised.replication.filter(|_| advertised.v == 1)
+}
+
+/// Which replicas a node takes, as it advertised it; `None` as in
+/// [`replication`].
+pub(super) fn hosting(text: &str) -> Option<Hosting> {
+    let advertised: Advertised = serde_json::from_str(text).ok()?;
+    advertised.replicas.filter(|_| advertised.v == 1)
 }
 
 /// Where a new persisted graph goes.
@@ -333,7 +348,8 @@ impl ClusterNode {
 
     /// What this node advertises now.
     pub(super) fn advertisement(&self) -> String {
-        advertisement(self.capacity(), Support::of(self.inner.link.etcd_auth))
+        let support = Support::of(self.inner.link.etcd_auth);
+        advertisement(self.capacity(), support, Some(self.hosting()))
     }
 
     /// How this node's graph slots are used now. Reads the local catalog:

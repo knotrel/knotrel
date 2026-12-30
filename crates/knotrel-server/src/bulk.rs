@@ -461,7 +461,10 @@ impl Import {
         let id = self.handle().id().as_str();
         let config = &self.graphs.config;
         let (node_count, edge_count) = (graph.node_count(), graph.edge_count());
-        // Written since the request was accepted.
+        // Since the request was accepted, both.
+        if state.is_replicated() {
+            return Err(Box::new(crate::cluster::replicated()));
+        }
         if state.durable_position() != Some(0) {
             return Err(not_empty());
         }

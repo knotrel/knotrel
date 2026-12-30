@@ -27,6 +27,7 @@ mod leader;
 pub(crate) mod members;
 mod replica;
 pub(crate) mod serve;
+pub(crate) mod setting;
 pub(crate) mod wire;
 
 #[cfg(test)]
@@ -35,6 +36,8 @@ mod checker;
 mod members_tests;
 #[cfg(test)]
 mod network_tests;
+#[cfg(test)]
+mod setting_tests;
 #[cfg(test)]
 mod simulation;
 

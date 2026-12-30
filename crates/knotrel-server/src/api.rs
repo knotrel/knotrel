@@ -280,6 +280,9 @@ pub(crate) enum ErrorCode {
     /// new in 1.5).
     GraphOwnerUnavailable,
     GraphQuotaExceeded,
+    /// The graph has replicas, so its content cannot be replaced as a whole
+    /// (cluster mode, experimental, new in 1.9).
+    GraphReplicated,
     GraphTooLarge,
     GraphUnavailable,
     GraphUninitialized,
@@ -318,9 +321,18 @@ pub(crate) enum ErrorCode {
     /// The replicas of a graph are too far behind its leader (cluster mode,
     /// experimental, new in 1.9).
     ReplicationLagging,
+    /// The replicas of a graph have no place (cluster mode, experimental, new
+    /// in 1.9).
+    ReplicationNoPlacement,
+    /// The node runs without internal mutual TLS, which replication needs
+    /// (experimental, new in 1.9).
+    ReplicationRequiresMutualTls,
     /// Too few nodes of a replicated graph are in sync (cluster mode,
     /// experimental, new in 1.9).
     ReplicationUnavailable,
+    /// The server or its cluster cannot replicate a graph (experimental, new in
+    /// 1.9).
+    ReplicationUnsupported,
     RequestTimeout,
     SelfLoop,
     SequenceExhausted,
@@ -351,7 +363,7 @@ pub(crate) enum ErrorCode {
 
 impl ErrorCode {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 93] = [
+    pub(crate) const ALL: [Self; 97] = [
         Self::AdoptionNotAssigned,
         Self::AdoptionRefused,
         Self::AuthorityMismatch,
@@ -389,6 +401,7 @@ impl ErrorCode {
         Self::GraphNotOwned,
         Self::GraphOwnerUnavailable,
         Self::GraphQuotaExceeded,
+        Self::GraphReplicated,
         Self::GraphTooLarge,
         Self::GraphUnavailable,
         Self::GraphUninitialized,
@@ -421,7 +434,10 @@ impl ErrorCode {
         Self::RateLimited,
         Self::ReleaseRefused,
         Self::ReplicationLagging,
+        Self::ReplicationNoPlacement,
+        Self::ReplicationRequiresMutualTls,
         Self::ReplicationUnavailable,
+        Self::ReplicationUnsupported,
         Self::RequestTimeout,
         Self::SelfLoop,
         Self::SequenceExhausted,
@@ -486,6 +502,7 @@ impl ErrorCode {
             Self::GraphOwnerUnavailable => "graph_owner_unavailable",
             Self::GraphLoadFailed => "graph_load_failed",
             Self::GraphQuotaExceeded => "graph_quota_exceeded",
+            Self::GraphReplicated => "graph_replicated",
             Self::GraphTooLarge => "graph_too_large",
             Self::GraphUnavailable => "graph_unavailable",
             Self::GraphUninitialized => "graph_uninitialized",
@@ -518,7 +535,10 @@ impl ErrorCode {
             Self::RateLimited => "rate_limited",
             Self::ReleaseRefused => "release_refused",
             Self::ReplicationLagging => "replication_lagging",
+            Self::ReplicationNoPlacement => "replication_no_placement",
+            Self::ReplicationRequiresMutualTls => "replication_requires_mutual_tls",
             Self::ReplicationUnavailable => "replication_unavailable",
+            Self::ReplicationUnsupported => "replication_unsupported",
             Self::RequestTimeout => "request_timeout",
             Self::SelfLoop => "self_loop",
             Self::SequenceExhausted => "sequence_exhausted",
@@ -3490,6 +3510,7 @@ mod tests {
                 "graph_not_owned",
                 "graph_owner_unavailable",
                 "graph_quota_exceeded",
+                "graph_replicated",
                 "graph_too_large",
                 "graph_unavailable",
                 "graph_uninitialized",
@@ -3522,7 +3543,10 @@ mod tests {
                 "rate_limited",
                 "release_refused",
                 "replication_lagging",
+                "replication_no_placement",
+                "replication_requires_mutual_tls",
                 "replication_unavailable",
+                "replication_unsupported",
                 "request_timeout",
                 "self_loop",
                 "sequence_exhausted",

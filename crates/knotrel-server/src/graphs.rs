@@ -221,6 +221,9 @@ pub(crate) struct GraphResource {
     residency_state: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     accounted_bytes: Option<String>,
+    /// Only for a replicated graph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replication: Option<crate::replication::setting::View>,
 }
 
 /// Where a graph's state is (ADR 0020): its residency, its residency state
@@ -299,6 +302,16 @@ impl GraphResource {
             residency: residence.residency,
             residency_state: residence.state,
             accounted_bytes: residence.accounted_bytes.map(|bytes| bytes.to_string()),
+            replication: None,
+        }
+    }
+
+    /// The resource of a graph whose catalog entry is `entry`.
+    fn replicated_as(self, entry: &knotrel_cluster::CatalogEntry) -> Self {
+        let set = entry.replica_set.as_ref();
+        Self {
+            replication: set.map(crate::replication::setting::View::of),
+            ..self
         }
     }
 }
@@ -461,17 +474,13 @@ fn resource_response(
     residence: Residence,
 ) -> Response {
     let revision = record.revision();
-    let mut response = (
-        status,
-        Json(GraphResource::new(
-            id,
-            tenant,
-            graph_status,
-            record,
-            residence,
-        )),
-    )
-        .into_response();
+    let resource = GraphResource::new(id, tenant, graph_status, record, residence);
+    with_etag(status, revision, resource)
+}
+
+/// The response with `resource`, whose record is at `revision`.
+fn with_etag(status: StatusCode, revision: u64, resource: GraphResource) -> Response {
+    let mut response = (status, Json(resource)).into_response();
     let headers = response.headers_mut();
     headers.insert(header::ETAG, etag(revision));
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1863,7 +1872,8 @@ fn merge_patch(document: serde_json::Value) -> Result<RecordPatch, String> {
             },
             _ => {
                 return Err(
-                    "only name, description, environment and metadata can be changed".into(),
+                    "only name, description, environment, metadata and replication can be changed"
+                        .into(),
                 );
             }
         }
@@ -1904,11 +1914,20 @@ pub(crate) async fn update(
         Ok(body) => body,
         Err(response) => return response,
     };
+    let precondition = Precondition::parse(&headers);
+    if let Some(replication) = document.get("replication") {
+        if document
+            .as_object()
+            .is_some_and(|members| members.len() > 1)
+        {
+            return invalid("replication is changed in a request of its own");
+        }
+        return replicate(&service, &tenant, &id, &precondition, replication).await;
+    }
     let patch = match merge_patch(document) {
         Ok(patch) => patch,
         Err(message) => return invalid(message),
     };
-    let precondition = Precondition::parse(&headers);
     let Some(handle) = handle else {
         let cluster = service
             .cluster()
@@ -1924,6 +1943,71 @@ pub(crate) async fn update(
         );
     }
     update_in_memory(&service, &tenant, &handle, &precondition, &patch)
+}
+
+/// The `replication` member of `PATCH /v1/graphs/{graph_id}`: applied by the
+/// graph's leader (421 elsewhere). The record's revision does not count it.
+async fn replicate(
+    service: &Service,
+    tenant: &TenantId,
+    id: &str,
+    precondition: &Precondition,
+    patch: &serde_json::Value,
+) -> Response {
+    use crate::replication::setting::{Refused, Setting, change};
+    let conflict = |code, message: String| error_response(StatusCode::CONFLICT, code, message);
+    let Some(cluster) = service.cluster() else {
+        return conflict(
+            ErrorCode::ReplicationUnsupported,
+            "replication needs cluster mode; nothing was changed".into(),
+        );
+    };
+    let (graph, entry) = match catalogued(cluster, tenant, id).await {
+        Ok(found) => found,
+        Err(response) => return *response,
+    };
+    let Some(decoded) = crate::cluster::decode_record(&entry.value.record) else {
+        return catalog_resource(service, tenant, &entry, StatusCode::OK);
+    };
+    if precondition.expected(decoded.record.revision()).is_err() {
+        return precondition_failed();
+    }
+    let patch = patch.clone();
+    let wanted = move |set: Option<&_>| Setting::merged(set, &patch);
+    let refused = match change(service, graph.clone(), wanted).await {
+        Ok(entry) => return catalog_resource(service, tenant, &entry, StatusCode::OK),
+        Err(refused) => refused,
+    };
+    match refused {
+        Refused::Invalid(message) => invalid(message),
+        Refused::NotFound => not_found(),
+        Refused::NotOwner => not_the_writer(cluster, tenant, &graph).await,
+        Refused::NotDurable => conflict(
+            ErrorCode::ModeConflict,
+            "only a durable graph can be replicated; nothing was changed".into(),
+        ),
+        Refused::NoMutualTls => conflict(
+            ErrorCode::ReplicationRequiresMutualTls,
+            "replication needs KNOTREL_CLUSTER_INTERNAL_TLS=mutual; nothing was changed".into(),
+        ),
+        Refused::Unsupported(reason) => conflict(
+            ErrorCode::ReplicationUnsupported,
+            format!("{reason}; nothing was changed"),
+        ),
+        Refused::NoPlace(why) => conflict(
+            ErrorCode::ReplicationNoPlacement,
+            format!("{why}; nothing was changed"),
+        ),
+        Refused::Moving => crate::cluster::moving(cluster.cutover()),
+        Refused::Unavailable(reason) => {
+            tracing::warn!(
+                graph_id = id,
+                reason,
+                "the replication of a graph was not set"
+            );
+            unavailable("the replication of the graph was not set; read the graph, then retry")
+        }
+    }
 }
 
 /// Applies a record update to a graph that is not catalogued.
@@ -2094,7 +2178,9 @@ fn catalog_resource(
 ) -> Response {
     match catalog_parts(service, tenant, &entry.value) {
         Some((id, graph_status, record, residence)) => {
-            resource_response(status, &id, tenant, graph_status, record, residence)
+            let revision = record.revision();
+            let resource = GraphResource::new(&id, tenant, graph_status, record, residence);
+            with_etag(status, revision, resource.replicated_as(&entry.value))
         }
         None => unavailable("the graph's catalog record cannot be read"),
     }
@@ -2123,9 +2209,11 @@ async fn cluster_list(
             .entries
             .iter()
             .filter(|entry| entry.value.state != knotrel_cluster::GraphState::Deleting)
-            .filter_map(|entry| catalog_parts(service, tenant, &entry.value))
-            .map(|(id, status, record, residence)| {
-                GraphResource::new(&id, tenant, status, record, residence)
+            .filter_map(|entry| {
+                let parts = catalog_parts(service, tenant, &entry.value)?;
+                let (id, status, record, residence) = parts;
+                let resource = GraphResource::new(&id, tenant, status, record, residence);
+                Some(resource.replicated_as(&entry.value))
             })
             .collect(),
         next_after: page.next_after.map(|id| id.as_str().to_owned()),

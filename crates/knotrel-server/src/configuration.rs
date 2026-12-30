@@ -99,6 +99,9 @@ enum Setting {
     ClusterReplicaMaxLagBytes,
     ClusterReplicaMaxLagMs,
     ClusterReplicaMaxRetainedBytes,
+    ClusterZone,
+    ClusterReplicaZones,
+    ClusterMaxReplicas,
     ClusterInternalTls,
     ClusterInternalCaFile,
     ClusterInternalCertFile,
@@ -111,7 +114,7 @@ enum Setting {
 }
 
 impl Setting {
-    const ALL: [Self; 72] = [
+    const ALL: [Self; 75] = [
         Self::Address,
         Self::Engine,
         Self::MaxPendingJobs,
@@ -175,6 +178,9 @@ impl Setting {
         Self::ClusterReplicaMaxLagBytes,
         Self::ClusterReplicaMaxLagMs,
         Self::ClusterReplicaMaxRetainedBytes,
+        Self::ClusterZone,
+        Self::ClusterReplicaZones,
+        Self::ClusterMaxReplicas,
         Self::ClusterInternalTls,
         Self::ClusterInternalCaFile,
         Self::ClusterInternalCertFile,
@@ -251,6 +257,9 @@ impl Setting {
             Self::ClusterReplicaMaxLagBytes => "KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES",
             Self::ClusterReplicaMaxLagMs => "KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS",
             Self::ClusterReplicaMaxRetainedBytes => "KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES",
+            Self::ClusterZone => "KNOTREL_CLUSTER_ZONE",
+            Self::ClusterReplicaZones => "KNOTREL_CLUSTER_REPLICA_ZONES",
+            Self::ClusterMaxReplicas => "KNOTREL_CLUSTER_MAX_REPLICAS",
             Self::ClusterInternalTls => "KNOTREL_CLUSTER_INTERNAL_TLS",
             Self::ClusterInternalCaFile => "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
             Self::ClusterInternalCertFile => "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
@@ -2494,6 +2503,49 @@ impl AntiAffinity {
     }
 }
 
+/// Whether the copies of a graph must be in different zones
+/// (`KNOTREL_CLUSTER_REPLICA_ZONES`, experimental, new in 1.9). A node states
+/// its zone with `KNOTREL_CLUSTER_ZONE`.
+///
+/// ```
+/// use knotrel_server::{ClusterSettings, ReplicaZones};
+///
+/// let cluster = ClusterSettings::new("n1", "https://n1.example", "10.0.0.1:7000".parse()?)?
+///     .with_zone("rack-1")?
+///     .with_replica_zones(ReplicaZones::Required)
+///     .with_max_replicas(20);
+/// assert_eq!(cluster.zone(), Some("rack-1"));
+/// assert_eq!(cluster.replica_zones(), ReplicaZones::Required);
+/// assert_eq!(cluster.max_replicas(), Some(20));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ReplicaZones {
+    /// `preferred`: different zones where the nodes with room allow it.
+    #[default]
+    Preferred,
+    /// `required`: a graph is not replicated unless every copy, the leader's
+    /// included, is in a zone of its own.
+    Required,
+}
+
+impl ReplicaZones {
+    /// The setting's value: `preferred` or `required`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preferred => "preferred",
+            Self::Required => "required",
+        }
+    }
+
+    /// Parses a value of `KNOTREL_CLUSTER_REPLICA_ZONES`.
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Preferred, Self::Required]
+            .into_iter()
+            .find(|zones| zones.as_str() == value)
+    }
+}
+
 /// How far the replicas of a graph may fall behind its leader (experimental,
 /// new in 1.9, [ADR 0039] decision 6 and [ADR 0041] decision 6). The defaults
 /// are initial values.
@@ -2682,6 +2734,9 @@ pub struct ClusterSettings {
     tenant_max_graphs: Option<u64>,
     anti_affinity: AntiAffinity,
     replication_limits: ReplicationLimits,
+    zone: Option<String>,
+    replica_zones: ReplicaZones,
+    max_replicas: Option<u64>,
     /// `KNOTREL_CLUSTER_INTERNAL_TLS` and, with `mutual`, its files.
     internal_tls: InternalTlsMode,
     internal_tls_files: Option<crate::internal::tls::TlsFiles>,
@@ -2773,6 +2828,9 @@ impl ClusterSettings {
             tenant_max_graphs: None,
             anti_affinity: AntiAffinity::None,
             replication_limits: ReplicationLimits::default(),
+            zone: None,
+            replica_zones: ReplicaZones::Preferred,
+            max_replicas: None,
             internal_tls: InternalTlsMode::Off,
             internal_tls_files: None,
             backup_discovery: false,
@@ -3130,6 +3188,59 @@ impl ClusterSettings {
         Ok(self)
     }
 
+    /// Sets the zone this node is in (`KNOTREL_CLUSTER_ZONE`, none by
+    /// default): nodes that one failure can take down together share a zone,
+    /// and the copies of a graph go to different ones.
+    ///
+    /// # Errors
+    ///
+    /// [`ConfigError`] naming `KNOTREL_CLUSTER_ZONE` unless `zone` is 1 to 63
+    /// ASCII letters, digits, `.`, `_` or `-`.
+    pub fn with_zone(mut self, zone: &str) -> Result<Self, ConfigError> {
+        let allowed = |byte: u8| byte.is_ascii_alphanumeric() || b"._-".contains(&byte);
+        if zone.is_empty() || zone.len() > 63 || !zone.bytes().all(allowed) {
+            return Err(ConfigError(format!(
+                "{} must be 1 to 63 ASCII letters, digits, '.', '_' or '-'",
+                Setting::ClusterZone
+            )));
+        }
+        self.zone = Some(zone.to_owned());
+        Ok(self)
+    }
+
+    /// The zone this node is in.
+    pub fn zone(&self) -> Option<&str> {
+        self.zone.as_deref()
+    }
+
+    /// Sets whether the copies of the graphs that this node leads must be in
+    /// different zones (`KNOTREL_CLUSTER_REPLICA_ZONES`).
+    #[must_use]
+    pub fn with_replica_zones(mut self, zones: ReplicaZones) -> Self {
+        self.replica_zones = zones;
+        self
+    }
+
+    /// Whether the copies of a graph must be in different zones.
+    pub fn replica_zones(&self) -> ReplicaZones {
+        self.replica_zones
+    }
+
+    /// Sets how many replicas of other nodes' graphs this node takes
+    /// (`KNOTREL_CLUSTER_MAX_REPLICAS`); 0 for none. By default as many as
+    /// `KNOTREL_MAX_GRAPHS`, which does not count them.
+    #[must_use]
+    pub fn with_max_replicas(mut self, limit: u64) -> Self {
+        self.max_replicas = Some(limit);
+        self
+    }
+
+    /// How many replicas this node takes; `None` for as many as
+    /// `KNOTREL_MAX_GRAPHS`.
+    pub fn max_replicas(&self) -> Option<u64> {
+        self.max_replicas
+    }
+
     /// How far the replicas of the graphs that this node leads may fall
     /// behind.
     pub fn replication_limits(&self) -> ReplicationLimits {
@@ -3365,7 +3476,7 @@ fn cluster_settings(
     settings: &BTreeMap<Setting, String>,
     address: SocketAddr,
 ) -> Result<Option<ClusterSettings>, ConfigError> {
-    const DEPENDENT: [Setting; 24] = [
+    const DEPENDENT: [Setting; 27] = [
         Setting::ClusterNodeId,
         Setting::ClusterAdvertiseUrl,
         Setting::ClusterInternalListen,
@@ -3386,6 +3497,9 @@ fn cluster_settings(
         Setting::ClusterReplicaMaxLagBytes,
         Setting::ClusterReplicaMaxLagMs,
         Setting::ClusterReplicaMaxRetainedBytes,
+        Setting::ClusterZone,
+        Setting::ClusterReplicaZones,
+        Setting::ClusterMaxReplicas,
         Setting::ClusterInternalTls,
         Setting::ClusterInternalCaFile,
         Setting::ClusterInternalCertFile,
@@ -3511,8 +3625,24 @@ fn cluster_settings(
         })?),
         None => cluster,
     };
-    let limits = replication_limits(settings)?;
-    Ok(Some(cluster.with_replication_limits(limits)?))
+    let mut cluster = cluster.with_replication_limits(replication_limits(settings)?)?;
+    if let Some(zone) = settings.get(&Setting::ClusterZone) {
+        cluster = cluster.with_zone(zone)?;
+    }
+    if let Some(value) = settings.get(&Setting::ClusterReplicaZones) {
+        let zones = ReplicaZones::parse(value).ok_or_else(|| {
+            ConfigError(format!(
+                "{} must be preferred or required",
+                Setting::ClusterReplicaZones
+            ))
+        })?;
+        cluster = cluster.with_replica_zones(zones);
+    }
+    if let Some(value) = settings.get(&Setting::ClusterMaxReplicas) {
+        let limit = parse_decimal(Setting::ClusterMaxReplicas, value)?;
+        cluster = cluster.with_max_replicas(u64::try_from(limit).unwrap_or(u64::MAX));
+    }
+    Ok(Some(cluster))
 }
 
 /// The `KNOTREL_CLUSTER_REPLICA_*` settings, checked by
@@ -3826,6 +3956,9 @@ pub(crate) mod tests {
                 "KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES",
                 "KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS",
                 "KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES",
+                "KNOTREL_CLUSTER_ZONE",
+                "KNOTREL_CLUSTER_REPLICA_ZONES",
+                "KNOTREL_CLUSTER_MAX_REPLICAS",
                 "KNOTREL_CLUSTER_INTERNAL_TLS",
                 "KNOTREL_CLUSTER_INTERNAL_CA_FILE",
                 "KNOTREL_CLUSTER_INTERNAL_CERT_FILE",
@@ -5408,6 +5541,9 @@ pub(crate) mod tests {
         pairs.push(("KNOTREL_CLUSTER_REPLICA_MAX_LAG_BYTES", "8"));
         pairs.push(("KNOTREL_CLUSTER_REPLICA_MAX_LAG_MS", "9"));
         pairs.push(("KNOTREL_CLUSTER_REPLICA_MAX_RETAINED_BYTES", "1048576"));
+        pairs.push(("KNOTREL_CLUSTER_ZONE", "Rack_1.a-b"));
+        pairs.push(("KNOTREL_CLUSTER_REPLICA_ZONES", "required"));
+        pairs.push(("KNOTREL_CLUSTER_MAX_REPLICAS", "0"));
         pairs.push((
             "KNOTREL_CLUSTER_INTERNAL_ADVERTISE_URL",
             "http://10.0.0.9:7000/",
@@ -5450,7 +5586,25 @@ pub(crate) mod tests {
             max_retained_bytes: 1 << 20,
         };
         assert_eq!(cluster.replication_limits(), limits);
+        assert_eq!(cluster.zone(), Some("Rack_1.a-b"));
+        assert_eq!(cluster.replica_zones(), ReplicaZones::Required);
+        assert_eq!(cluster.max_replicas(), Some(0));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_zone_is_a_short_label() {
+        let settings = |zone: &str| {
+            let address = "10.0.0.1:7000".parse().unwrap();
+            let settings = ClusterSettings::new("n1", "https://n1.example", address).unwrap();
+            settings.with_zone(zone)
+        };
+        let longest = "z".repeat(63);
+        assert_eq!(settings(&longest).unwrap().zone(), Some(&*longest));
+        for zone in ["", "a b", "è", "a/b", &"z".repeat(64)] {
+            let message = settings(zone).unwrap_err().to_string();
+            assert!(message.contains("KNOTREL_CLUSTER_ZONE"), "{message}");
+        }
     }
 
     #[test]
@@ -5463,6 +5617,7 @@ pub(crate) mod tests {
             ("MAX_LAG_MS", "0", "at least 1"),
             ("MAX_LAG_MS", "3600001", "at most 3600000"),
             ("MAX_RETAINED_BYTES", "1048575", "at least 1048576"),
+            ("ZONES", "other", "preferred or required"),
         ] {
             let name = format!("KNOTREL_CLUSTER_REPLICA_{name}");
             let mut pairs = cluster_variables();

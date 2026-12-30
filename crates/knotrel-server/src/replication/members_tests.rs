@@ -115,7 +115,7 @@ fn a_member_that_lost_its_copy_leaves_at_once() {
 
 // ----- Nodes ----------------------------------------------------------------
 
-fn build(name: &'static str) -> Build {
+pub(super) fn build(name: &'static str) -> Build {
     Build {
         listening: true,
         background: true,
@@ -135,24 +135,18 @@ fn build(name: &'static str) -> Build {
     }
 }
 
-struct Nodes {
-    plane: MemoryControlPlane,
-    n1: Process,
-    n2: Process,
-    id: String,
+pub(super) struct Nodes {
+    pub(super) plane: MemoryControlPlane,
+    pub(super) n1: Process,
+    pub(super) n2: Process,
+    pub(super) id: String,
 }
 
 impl Nodes {
     /// `n1` leads a durable graph with two writes, replicated on `n2` at
     /// level `ack`.
     async fn new(ack: ReplicaAck) -> Self {
-        let plane = MemoryControlPlane::with_layout2();
-        let n1 = Process::start(&plane, "n1", || build("n1")).await;
-        let n2 = Process::start(&plane, "n2", || build("n2")).await;
-        let id = create(n1.node(), json!({"mode": "durable"})).await;
-        link(n1.node(), &id, 0).await;
-        link(n1.node(), &id, 10).await;
-        let nodes = Self { plane, n1, n2, id };
+        let nodes = Self::unreplicated().await;
         let graph = nodes.graph();
         let entry = change_at(nodes.n1.node(), &graph, Some(&["n2"]), &["n1"], ack).await;
         let service = nodes.n1.node().service.clone();
@@ -165,7 +159,18 @@ impl Nodes {
         nodes
     }
 
-    fn graph(&self) -> GraphId {
+    /// `n1` owns a durable graph with two writes and no replica.
+    pub(super) async fn unreplicated() -> Self {
+        let plane = MemoryControlPlane::with_layout2();
+        let n1 = Process::start(&plane, "n1", || build("n1")).await;
+        let n2 = Process::start(&plane, "n2", || build("n2")).await;
+        let id = create(n1.node(), json!({"mode": "durable"})).await;
+        link(n1.node(), &id, 0).await;
+        link(n1.node(), &id, 10).await;
+        Self { plane, n1, n2, id }
+    }
+
+    pub(super) fn graph(&self) -> GraphId {
         GraphId::new(&*self.id).unwrap()
     }
 
@@ -175,18 +180,18 @@ impl Nodes {
         set.unwrap().in_sync
     }
 
-    async fn members_are(&self, members: &[&str]) {
+    pub(super) async fn members_are(&self, members: &[&str]) {
         eventually(async || self.members().await == names(members)).await;
     }
 
     /// How many `event`s `n1` wrote as applied.
-    fn audited(&self, event: Kind) -> u64 {
+    pub(super) fn audited(&self, event: Kind) -> u64 {
         let telemetry = self.n1.node().cluster().telemetry();
         telemetry.audit_events(event, Outcome::Applied)
     }
 
     /// The status and code of a write on `n1`.
-    async fn write(&self, source: u64) -> (StatusCode, Value) {
+    pub(super) async fn write(&self, source: u64) -> (StatusCode, Value) {
         let path = format!("/v1/graphs/{}/operations", self.id);
         let target = (source + 1).to_string();
         let body = json!({"op": "link", "source": source.to_string(), "target": target});
@@ -195,7 +200,7 @@ impl Nodes {
     }
 
     /// Whether `source` is connected with the next vertex, as `n1` answers.
-    async fn read(&self, source: u64) -> (StatusCode, Value) {
+    pub(super) async fn read(&self, source: u64) -> (StatusCode, Value) {
         let path = format!("/v1/graphs/{}/operations", self.id);
         let target = (source + 1).to_string();
         let body = json!({"op": "connected", "source": source.to_string(), "target": target});

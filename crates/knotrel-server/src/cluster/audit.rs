@@ -63,11 +63,14 @@ pub(crate) enum Kind {
     ReplicaLeave,
     ReplicationLag,
     ReplicationLagEnd,
+    ReplicationEnable,
+    ReplicationChange,
+    ReplicationDisable,
 }
 
 impl Kind {
     /// Every event name.
-    pub(crate) const ALL: [Self; 28] = [
+    pub(crate) const ALL: [Self; 31] = [
         Self::Register,
         Self::LeaseLost,
         Self::LeaseRevoked,
@@ -96,6 +99,9 @@ impl Kind {
         Self::ReplicaLeave,
         Self::ReplicationLag,
         Self::ReplicationLagEnd,
+        Self::ReplicationEnable,
+        Self::ReplicationChange,
+        Self::ReplicationDisable,
     ];
 
     /// The `event` field and label value.
@@ -129,6 +135,9 @@ impl Kind {
             Self::ReplicaLeave => "replica_leave",
             Self::ReplicationLag => "replication_lag",
             Self::ReplicationLagEnd => "replication_lag_end",
+            Self::ReplicationEnable => "replication_enable",
+            Self::ReplicationChange => "replication_change",
+            Self::ReplicationDisable => "replication_disable",
         }
     }
 }
