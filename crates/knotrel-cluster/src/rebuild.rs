@@ -576,6 +576,7 @@ pub(crate) fn plan(
                     epoch: epoch.unwrap_or(Epoch::ZERO).max(Epoch::new(1)),
                     state: GraphState::Active,
                     created_at_ms: described.created_at_ms,
+                    replica_set: None,
                 };
                 let by_operator = decisions.graphs.contains_key(graph);
                 plan.graphs.insert(

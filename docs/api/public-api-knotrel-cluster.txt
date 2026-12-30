@@ -44,6 +44,7 @@ pub knotrel_cluster::CatalogEntry::epoch: knotrel_cluster::Epoch
 pub knotrel_cluster::CatalogEntry::graph: knotrel_cluster::GraphId
 pub knotrel_cluster::CatalogEntry::owner: knotrel_cluster::ClusterNodeId
 pub knotrel_cluster::CatalogEntry::record: alloc::string::String
+pub knotrel_cluster::CatalogEntry::replica_set: core::option::Option<knotrel_cluster::ReplicaSet>
 pub knotrel_cluster::CatalogEntry::state: knotrel_cluster::GraphState
 pub knotrel_cluster::CatalogEntry::tenant: knotrel_cluster::TenantId
 pub struct knotrel_cluster::CatalogRebuild
@@ -186,6 +187,7 @@ pub knotrel_cluster::Conflict::EpochMismatch { current }
 pub knotrel_cluster::Conflict::EpochMismatch::current: knotrel_cluster::Epoch
 pub knotrel_cluster::Conflict::GraphExists
 pub knotrel_cluster::Conflict::GraphNotFound
+pub knotrel_cluster::Conflict::GraphReplicated
 pub knotrel_cluster::Conflict::GraphState { state }
 pub knotrel_cluster::Conflict::GraphState::state: knotrel_cluster::GraphState
 pub knotrel_cluster::Conflict::LeaseNotFound { lease }
@@ -204,8 +206,11 @@ pub knotrel_cluster::Conflict::NodeDraining
 pub knotrel_cluster::Conflict::NodeNotRegistered
 pub knotrel_cluster::Conflict::NodeRegistered { lease }
 pub knotrel_cluster::Conflict::NodeRegistered::lease: knotrel_cluster::LeaseId
+pub knotrel_cluster::Conflict::NotAReplica
+pub knotrel_cluster::Conflict::NotInSync
 pub knotrel_cluster::Conflict::NotOwner { owner }
 pub knotrel_cluster::Conflict::NotOwner::owner: knotrel_cluster::ClusterNodeId
+pub knotrel_cluster::Conflict::ReplicationUnsupported
 pub knotrel_cluster::Conflict::RevisionMismatch { current }
 pub knotrel_cluster::Conflict::RevisionMismatch::current: core::option::Option<knotrel_cluster::Revision>
 pub knotrel_cluster::Conflict::TenantQuotaExceeded { limit }
@@ -242,6 +247,7 @@ pub fn knotrel_cluster::ControlPlane::node(&self, node: knotrel_cluster::Cluster
 pub fn knotrel_cluster::ControlPlane::nodes(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>>
 pub fn knotrel_cluster::ControlPlane::nodes_with_creation(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::CreatedRegistration>>>
 pub fn knotrel_cluster::ControlPlane::probe_auth(&self) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::AuthProbe>>
+pub fn knotrel_cluster::ControlPlane::promote(&self, request: knotrel_cluster::PromotionRequest) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::Claim>>>
 pub fn knotrel_cluster::ControlPlane::register_node(&self, registration: knotrel_cluster::NodeRegistration) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::NodeRegistration>>>
 pub fn knotrel_cluster::ControlPlane::release(&self, graph: knotrel_cluster::GraphId, owner: knotrel_cluster::ClusterNodeId, epoch: knotrel_cluster::Epoch) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
 pub fn knotrel_cluster::ControlPlane::remove_graph(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision, by: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
@@ -249,6 +255,7 @@ pub fn knotrel_cluster::ControlPlane::remove_move(&self, graph: knotrel_cluster:
 pub fn knotrel_cluster::ControlPlane::request_move(&self, request: knotrel_cluster::NewMoveRequest) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MoveRequest>>>
 pub fn knotrel_cluster::ControlPlane::reservations(&self, node: knotrel_cluster::ClusterNodeId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<alloc::vec::Vec<knotrel_cluster::Reservation>>>
 pub fn knotrel_cluster::ControlPlane::revoke_lease(&self, lease: knotrel_cluster::LeaseId) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<()>>
+pub fn knotrel_cluster::ControlPlane::set_replicas(&self, change: knotrel_cluster::ReplicaSetChange) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>>
 pub fn knotrel_cluster::ControlPlane::sign_transfer_step(&self, statement: knotrel_cluster::TransferStepStatement) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::TransferStepSignature>>
 pub fn knotrel_cluster::ControlPlane::update_record(&self, graph: knotrel_cluster::GraphId, expected: knotrel_cluster::Revision, record: alloc::string::String) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::CatalogEntry>>>
 pub fn knotrel_cluster::ControlPlane::verify_transfer(&self, request: knotrel_cluster::TransferRequest) -> knotrel_cluster::BoxFuture<'_, knotrel_cluster::ControlPlaneResult<knotrel_cluster::Versioned<knotrel_cluster::MigrationRecord>>>
@@ -942,6 +949,7 @@ pub const knotrel_cluster::MAX_CREATION_ENTRIES_PER_TENANT: usize = 256usize
 pub const knotrel_cluster::MAX_CREATION_KEY_BYTES: usize = 256usize
 pub const knotrel_cluster::MAX_MOVE_REASON_BYTES: usize = 1_024usize
 pub const knotrel_cluster::MAX_RECORD_BYTES: usize = 65_536usize
+pub const knotrel_cluster::MAX_REPLICAS: usize = 2usize
 pub const knotrel_cluster::MAX_RESERVATIONS_PER_NODE: usize = 1_024usize
 pub const knotrel_cluster::MAX_URL_BYTES: usize = 2_048usize
 pub struct knotrel_cluster::ManualClock(_);
@@ -1269,6 +1277,76 @@ impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::OperatorErrorKind
 pub knotrel_cluster::OperatorErrorKind::Refused
 pub knotrel_cluster::OperatorErrorKind::Undecided
 pub knotrel_cluster::OperatorErrorKind::Usage
+pub struct knotrel_cluster::PromotionRequest
+impl core::clone::Clone for knotrel_cluster::PromotionRequest
+impl core::cmp::Eq for knotrel_cluster::PromotionRequest
+impl core::cmp::PartialEq for knotrel_cluster::PromotionRequest
+impl core::fmt::Debug for knotrel_cluster::PromotionRequest
+impl core::marker::Freeze for knotrel_cluster::PromotionRequest
+impl core::marker::Send for knotrel_cluster::PromotionRequest
+impl core::marker::StructuralPartialEq for knotrel_cluster::PromotionRequest
+impl core::marker::Sync for knotrel_cluster::PromotionRequest
+impl core::marker::Unpin for knotrel_cluster::PromotionRequest
+impl core::marker::UnsafeUnpin for knotrel_cluster::PromotionRequest
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::PromotionRequest
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::PromotionRequest
+pub knotrel_cluster::PromotionRequest::accept_data_loss: bool
+pub knotrel_cluster::PromotionRequest::claim: knotrel_cluster::ClaimRequest
+pub enum knotrel_cluster::ReplicaAck
+impl core::clone::Clone for knotrel_cluster::ReplicaAck
+impl core::clone::TrivialClone for knotrel_cluster::ReplicaAck
+impl core::cmp::Eq for knotrel_cluster::ReplicaAck
+impl core::cmp::PartialEq for knotrel_cluster::ReplicaAck
+impl core::fmt::Debug for knotrel_cluster::ReplicaAck
+impl core::marker::Copy for knotrel_cluster::ReplicaAck
+impl core::marker::Freeze for knotrel_cluster::ReplicaAck
+impl core::marker::Send for knotrel_cluster::ReplicaAck
+impl core::marker::StructuralPartialEq for knotrel_cluster::ReplicaAck
+impl core::marker::Sync for knotrel_cluster::ReplicaAck
+impl core::marker::Unpin for knotrel_cluster::ReplicaAck
+impl core::marker::UnsafeUnpin for knotrel_cluster::ReplicaAck
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReplicaAck
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReplicaAck
+pub knotrel_cluster::ReplicaAck::InSync { min_in_sync }
+pub knotrel_cluster::ReplicaAck::InSync::min_in_sync: u8
+pub knotrel_cluster::ReplicaAck::Leader
+pub struct knotrel_cluster::ReplicaSet
+impl core::clone::Clone for knotrel_cluster::ReplicaSet
+impl core::cmp::Eq for knotrel_cluster::ReplicaSet
+impl core::cmp::PartialEq for knotrel_cluster::ReplicaSet
+impl core::fmt::Debug for knotrel_cluster::ReplicaSet
+impl core::marker::Freeze for knotrel_cluster::ReplicaSet
+impl core::marker::Send for knotrel_cluster::ReplicaSet
+impl core::marker::StructuralPartialEq for knotrel_cluster::ReplicaSet
+impl core::marker::Sync for knotrel_cluster::ReplicaSet
+impl core::marker::Unpin for knotrel_cluster::ReplicaSet
+impl core::marker::UnsafeUnpin for knotrel_cluster::ReplicaSet
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReplicaSet
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReplicaSet
+pub knotrel_cluster::ReplicaSet::ack: knotrel_cluster::ReplicaAck
+pub knotrel_cluster::ReplicaSet::epoch: knotrel_cluster::Epoch
+pub fn knotrel_cluster::ReplicaSet::has_every_acknowledged_write(&self, node: &knotrel_cluster::ClusterNodeId) -> bool
+pub knotrel_cluster::ReplicaSet::in_sync: alloc::collections::btree::set::BTreeSet<knotrel_cluster::ClusterNodeId>
+pub knotrel_cluster::ReplicaSet::replicas: alloc::collections::btree::set::BTreeSet<knotrel_cluster::ClusterNodeId>
+pub fn knotrel_cluster::ReplicaSet::validate(&self, leader: &knotrel_cluster::ClusterNodeId) -> core::result::Result<(), knotrel_cluster::ControlPlaneError>
+pub struct knotrel_cluster::ReplicaSetChange
+impl core::clone::Clone for knotrel_cluster::ReplicaSetChange
+impl core::cmp::Eq for knotrel_cluster::ReplicaSetChange
+impl core::cmp::PartialEq for knotrel_cluster::ReplicaSetChange
+impl core::fmt::Debug for knotrel_cluster::ReplicaSetChange
+impl core::marker::Freeze for knotrel_cluster::ReplicaSetChange
+impl core::marker::Send for knotrel_cluster::ReplicaSetChange
+impl core::marker::StructuralPartialEq for knotrel_cluster::ReplicaSetChange
+impl core::marker::Sync for knotrel_cluster::ReplicaSetChange
+impl core::marker::Unpin for knotrel_cluster::ReplicaSetChange
+impl core::marker::UnsafeUnpin for knotrel_cluster::ReplicaSetChange
+impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReplicaSetChange
+impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReplicaSetChange
+pub knotrel_cluster::ReplicaSetChange::epoch: knotrel_cluster::Epoch
+pub knotrel_cluster::ReplicaSetChange::expected: knotrel_cluster::Revision
+pub knotrel_cluster::ReplicaSetChange::graph: knotrel_cluster::GraphId
+pub knotrel_cluster::ReplicaSetChange::leader: knotrel_cluster::ClusterNodeId
+pub knotrel_cluster::ReplicaSetChange::set: core::option::Option<knotrel_cluster::ReplicaSet>
 pub struct knotrel_cluster::RequestDigest(_);
 impl core::clone::Clone for knotrel_cluster::RequestDigest
 impl core::cmp::Eq for knotrel_cluster::RequestDigest

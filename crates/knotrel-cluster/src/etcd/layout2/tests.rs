@@ -2501,3 +2501,167 @@ async fn the_watch_follows_the_catalog_through_faults() {
         .collect();
     assert_eq!(catalog, read);
 }
+
+// ----- Replica sets and promotions (ADR 0042, ADR 0056) -----------------------
+
+/// `leader` writes g's replica set at its epoch, over the entry it reads.
+async fn write_set(
+    leader: &Node,
+    g: &GraphId,
+    replicas: &[&Node],
+    in_sync: &[&Node],
+) -> crate::ControlPlaneResult<crate::Versioned<crate::CatalogEntry>> {
+    let entry = leader.cp.graph(g.clone()).await?.expect("entry");
+    let ids = |nodes: &[&Node]| nodes.iter().map(|node| node.id.clone()).collect();
+    leader
+        .cp
+        .set_replicas(crate::ReplicaSetChange {
+            graph: g.clone(),
+            leader: leader.id.clone(),
+            epoch: entry.value.epoch,
+            expected: entry.revision,
+            set: Some(crate::ReplicaSet {
+                replicas: ids(replicas),
+                in_sync: ids(in_sync),
+                ack: crate::ReplicaAck::InSync { min_in_sync: 2 },
+                epoch: entry.value.epoch,
+            }),
+        })
+        .await
+}
+
+fn promotion(node: &Node, g: &GraphId, epoch: Epoch, lossy: bool) -> crate::PromotionRequest {
+    crate::PromotionRequest {
+        claim: ClaimRequest {
+            graph: g.clone(),
+            node: node.id.clone(),
+            lease: node.lease,
+            expected_epoch: epoch,
+        },
+        accept_data_loss: lossy,
+    }
+}
+
+/// a leads g with replicas b (in sync) and c (not); a's claim goes, the
+/// operator names b, and b takes the graph while a's late change of the
+/// set, built as the leader, arrives after it.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_replica_is_promoted_with_the_operators_record() {
+    use super::TestFault::HoldRequest;
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let c = join(&env, &operator, "c").await;
+    let g = gid("g/1");
+    let e = Epoch::new(1);
+    create_active(&a, &g).await;
+    write_set(&a, &g, &[&b, &c], &[&a]).await.expect("written");
+    let set = write_set(&a, &g, &[&b, &c], &[&a, &b])
+        .await
+        .expect("b joins");
+    assert_eq!(c.cp.graph(g.clone()).await.unwrap(), Some(set));
+    // Another node cannot change it.
+    assert!(write_set(&b, &g, &[&a], &[&b]).await.is_err());
+
+    // Refused while a holds its claim.
+    let held = operator.assign_promotion(&g, &b.id, e, false).await;
+    assert!(
+        matches!(&held, Err(error) if matches!(error.conflict(), Some(Conflict::ClaimHeld { .. }))),
+        "{held:?}"
+    );
+    a.cp.faults.arm(HoldRequest);
+    unknown(write_set(&a, &g, &[&b, &c], &[&a]).await);
+    a.cp.release(g.clone(), a.id.clone(), e)
+        .await
+        .expect("releases");
+
+    let unasked = b.cp.promote(promotion(&b, &g, e, false)).await;
+    assert_eq!(
+        unasked.expect_err("no record").conflict(),
+        Some(&Conflict::NotOwner {
+            owner: a.id.clone()
+        })
+    );
+    let behind = operator.assign_promotion(&g, &c.id, e, false).await;
+    assert_eq!(
+        behind.expect_err("c is behind").conflict(),
+        Some(&Conflict::NotInSync)
+    );
+    operator
+        .assign_promotion(&g, &b.id, e, false)
+        .await
+        .expect("assigns");
+    let widened = b.cp.promote(promotion(&b, &g, e, true)).await;
+    assert!(widened.is_err(), "{widened:?}");
+    let claim =
+        b.cp.promote(promotion(&b, &g, e, false))
+            .await
+            .expect("promoted");
+    assert_eq!(claim.value.epoch, Epoch::new(2));
+
+    let late = a.cp.faults.deliver_held(&a.cp.store.etcd).await;
+    assert!(!succeeded(&late[0]), "{late:?}");
+    let entry = a.cp.graph(g.clone()).await.unwrap().expect("entry").value;
+    assert_eq!(entry.owner, b.id);
+    let set = entry.replica_set.expect("replicated");
+    assert_eq!(set.replicas, [a.id.clone(), c.id.clone()].into());
+    assert_eq!(set.in_sync, [b.id.clone()].into());
+    assert_eq!(set.epoch, Epoch::new(2));
+
+    // The next promotion, of c, which may lose writes.
+    b.cp.release(g.clone(), b.id.clone(), Epoch::new(2))
+        .await
+        .expect("releases");
+    operator
+        .assign_promotion(&g, &c.id, Epoch::new(2), true)
+        .await
+        .expect("accepted");
+    let claim =
+        c.cp.promote(promotion(&c, &g, Epoch::new(2), true))
+            .await
+            .expect("promoted");
+    assert_eq!(claim.value.epoch, Epoch::new(3));
+    assert_eq!(owner(&a, &g).await, Some(c.id.clone()));
+}
+
+/// The old leader claims its graph again while the replica is promoted:
+/// exactly one of them gets it, every time.
+#[tokio::test]
+#[ignore = "needs the three-member etcd of scripts/etcd-layout2-check.sh"]
+async fn a_promotion_races_the_old_leaders_claim() {
+    let env = env();
+    let operator = reset(&env).await;
+    let a = join(&env, &operator, "a").await;
+    let b = join(&env, &operator, "b").await;
+    let mut promoted = 0;
+    for round in 0..20 {
+        let g = gid(&format!("g{round}"));
+        let e = Epoch::new(1);
+        create_active(&a, &g).await;
+        write_set(&a, &g, &[&b], &[&a]).await.expect("written");
+        write_set(&a, &g, &[&b], &[&a, &b]).await.expect("written");
+        a.cp.release(g.clone(), a.id.clone(), e)
+            .await
+            .expect("releases");
+        operator
+            .assign_promotion(&g, &b.id, e, false)
+            .await
+            .expect("assigns");
+        // The claim is the shorter one: later rounds give it a later start.
+        let start = Duration::from_millis(round);
+        let (by_a, by_b) = tokio::join!(
+            async {
+                tokio::time::sleep(start).await;
+                a.cp.claim(promotion(&a, &g, e, false).claim).await
+            },
+            b.cp.promote(promotion(&b, &g, e, false)),
+        );
+        assert_ne!(by_a.is_ok(), by_b.is_ok(), "{by_a:?} {by_b:?}");
+        let winner = if by_a.is_ok() { &a } else { &b };
+        assert_eq!(owner(&b, &g).await, Some(winner.id.clone()));
+        promoted += u32::from(by_b.is_ok());
+    }
+    eprintln!("promotion won {promoted} of 20 races");
+}

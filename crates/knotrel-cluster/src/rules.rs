@@ -13,14 +13,16 @@
 //!
 //! [`ControlPlane`]: crate::ControlPlane
 
+use std::collections::BTreeSet;
+
 use crate::error::{Conflict, ControlPlaneError};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, LeaseId, Revision, TenantId};
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CreationEntry, CutoverPosition, Drain,
     GraphState, MAX_CREATION_ENTRIES_PER_TENANT, MAX_MOVE_REASON_BYTES, MAX_RECORD_BYTES,
     MAX_RESERVATIONS_PER_NODE, MigrationRecord, MigrationState, MoveRequest, MoveRequestState,
-    NewGraph, NewMigration, NewMoveRequest, NodeRegistration, Reservation, TransferRequest,
-    Versioned,
+    NewGraph, NewMigration, NewMoveRequest, NodeRegistration, PromotionRequest, ReplicaSet,
+    ReplicaSetChange, Reservation, TransferRequest, Versioned,
 };
 use crate::plane::ControlPlaneResult;
 use crate::token::TransferToken;
@@ -377,6 +379,7 @@ pub(crate) fn create_graph(
         epoch: Epoch::ZERO,
         state: GraphState::Loading,
         created_at_ms: now,
+        replica_set: None,
     };
     Ok(Plan::apply(
         vec![
@@ -545,6 +548,9 @@ pub(crate) fn request_move(
             "the graph is on the destination already".to_owned(),
         ));
     }
+    if entry.value.replica_set.is_some() {
+        return conflict(Conflict::GraphReplicated);
+    }
     if open_migration(view, &request.graph).is_some() {
         return conflict(Conflict::MigrationOpen);
     }
@@ -682,6 +688,17 @@ pub(crate) fn claim(
     let mut value = entry.value.clone();
     value.owner = request.node.clone();
     value.epoch = epoch;
+    // An owner that claims its graph again keeps the in-sync set: every
+    // member still has every committed record. An adopter is trusted only
+    // for its own copy, so the replicas join again; the lost owner is not
+    // one of them.
+    if previous_owner.is_some()
+        && let Some(set) = &mut value.replica_set
+    {
+        set.replicas.remove(&request.node);
+        set.in_sync = BTreeSet::from([request.node.clone()]);
+        set.epoch = epoch;
+    }
     let mut writes = Vec::new();
     // An adopted creation that its lost owner never confirmed keeps its
     // reservation, now on the adopting node.
@@ -703,6 +720,178 @@ pub(crate) fn claim(
     writes.push(Write::PutEntry(value));
     writes.push(Write::PutClaim(claim.clone()));
     Ok(Plan::apply(writes, versioned(claim)))
+}
+
+// ----- Replica sets -------------------------------------------------------------
+
+pub(crate) fn set_replicas(
+    view: &impl View,
+    change: ReplicaSetChange,
+) -> ControlPlaneResult<Plan<Versioned<CatalogEntry>>> {
+    if let Some(set) = &change.set {
+        set.validate(&change.leader)?;
+        if set.epoch != change.epoch {
+            return Err(ControlPlaneError::Invalid(
+                "a replica set carries its leader's epoch".to_owned(),
+            ));
+        }
+    }
+    let entry = entry(view, &change.graph)?;
+    if entry.value.state != GraphState::Active {
+        return conflict(Conflict::GraphState {
+            state: entry.value.state,
+        });
+    }
+    if entry.value.owner != change.leader {
+        return conflict(Conflict::NotOwner {
+            owner: entry.value.owner.clone(),
+        });
+    }
+    if entry.value.epoch != change.epoch {
+        return conflict(Conflict::EpochMismatch {
+            current: entry.value.epoch,
+        });
+    }
+    if !holds_claim(view, &change.graph, &change.leader, change.epoch) {
+        return conflict(Conflict::ClaimNotHeld);
+    }
+    check_revision(entry.revision, change.expected)?;
+    let old = entry.value.replica_set.as_ref();
+    if let Some(set) = &change.set {
+        if old.is_none() {
+            if open_migration(view, &change.graph).is_some() {
+                return conflict(Conflict::MigrationOpen);
+            }
+            if let Some(request) = view
+                .move_request(&change.graph)
+                .filter(|request| request.value.state == MoveRequestState::Pending)
+            {
+                return conflict(Conflict::MoveRequested {
+                    destination: request.value.destination.clone(),
+                });
+            }
+        }
+        let is_new = |node: &ClusterNodeId| old.is_none_or(|old| !old.replicas.contains(node));
+        for node in set.replicas.iter().filter(|node| is_new(node)) {
+            // ADR 0056 decision 4: a new replica has no complete copy yet.
+            if set.in_sync.contains(node) {
+                return Err(ControlPlaneError::Invalid(
+                    "a new replica is not in sync yet".to_owned(),
+                ));
+            }
+            if view.node(node).is_none() {
+                return conflict(Conflict::NodeNotRegistered);
+            }
+            if view.drain(node).is_some() {
+                return conflict(Conflict::NodeDraining);
+            }
+        }
+    }
+    let mut value = entry.value.clone();
+    value.replica_set = change.set;
+    Ok(Plan::apply(
+        vec![Write::PutEntry(value.clone())],
+        versioned(value),
+    ))
+}
+
+/// Whether `node` may be promoted from `epoch` (ADR 0042 decisions 1 and 2),
+/// for the operator tool, which writes the promotion's record, and for the
+/// candidate's own transaction. Returns the entry and its replica set.
+pub(crate) fn check_promotion<'a>(
+    view: &'a impl View,
+    graph: &GraphId,
+    node: &ClusterNodeId,
+    epoch: Epoch,
+    accept_data_loss: bool,
+) -> ControlPlaneResult<(&'a Versioned<CatalogEntry>, &'a ReplicaSet)> {
+    let entry = entry(view, graph)?;
+    if entry.value.state != GraphState::Active {
+        return conflict(Conflict::GraphState {
+            state: entry.value.state,
+        });
+    }
+    if entry.value.epoch != epoch {
+        return conflict(Conflict::EpochMismatch {
+            current: entry.value.epoch,
+        });
+    }
+    let Some(set) = entry
+        .value
+        .replica_set
+        .as_ref()
+        .filter(|set| set.replicas.contains(node))
+    else {
+        return conflict(Conflict::NotAReplica);
+    };
+    if !accept_data_loss && !set.has_every_acknowledged_write(node) {
+        return conflict(Conflict::NotInSync);
+    }
+    if let Some(claim) = view.claim(graph) {
+        return conflict(Conflict::ClaimHeld {
+            owner: claim.value.owner.clone(),
+            epoch: claim.value.epoch,
+        });
+    }
+    if open_migration(view, graph)
+        .is_some_and(|record| matches!(record.value.state, MigrationState::Cutover { .. }))
+    {
+        return conflict(Conflict::MigrationInCutover);
+    }
+    if view.node(node).is_none() {
+        return conflict(Conflict::NodeNotRegistered);
+    }
+    Ok((entry, set))
+}
+
+pub(crate) fn promote(
+    view: &impl View,
+    request: PromotionRequest,
+) -> ControlPlaneResult<Plan<Versioned<Claim>>> {
+    let PromotionRequest {
+        claim: request,
+        accept_data_loss,
+    } = request;
+    let (entry, set) = check_promotion(
+        view,
+        &request.graph,
+        &request.node,
+        request.expected_epoch,
+        accept_data_loss,
+    )?;
+    if !view.lease_alive(request.lease) {
+        return conflict(Conflict::LeaseNotFound {
+            lease: request.lease,
+        });
+    }
+    if !view
+        .node(&request.node)
+        .is_some_and(|registration| registration.value.lease == request.lease)
+    {
+        return conflict(Conflict::NodeNotRegistered);
+    }
+    let Some(epoch) = entry.value.epoch.next() else {
+        return conflict(Conflict::EpochExhausted);
+    };
+    let mut set = set.clone();
+    set.replicas.remove(&request.node);
+    set.replicas.insert(entry.value.owner.clone());
+    set.in_sync = BTreeSet::from([request.node.clone()]);
+    set.epoch = epoch;
+    let mut value = entry.value.clone();
+    value.owner = request.node.clone();
+    value.epoch = epoch;
+    value.replica_set = Some(set);
+    let claim = Claim {
+        graph: request.graph,
+        owner: request.node,
+        epoch,
+        lease: request.lease,
+    };
+    Ok(Plan::apply(
+        vec![Write::PutEntry(value), Write::PutClaim(claim.clone())],
+        versioned(claim),
+    ))
 }
 
 pub(crate) fn release(
@@ -759,6 +948,11 @@ pub(crate) fn begin_migration(
         return conflict(Conflict::NotOwner {
             owner: entry.value.owner.clone(),
         });
+    }
+    // A replicated graph moves by a switchover to one of its replicas
+    // (ADR 0042 decision 4), not by a copy.
+    if entry.value.replica_set.is_some() {
+        return conflict(Conflict::GraphReplicated);
     }
     let epoch = entry.value.epoch;
     if !holds_claim(view, &request.graph, &request.source, epoch) {

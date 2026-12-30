@@ -172,6 +172,13 @@ fn every_conflict_has_a_message() {
         (Conflict::MigrationOpen, "migration open"),
         (Conflict::MigrationNotFound, "no migration record"),
         (
+            Conflict::ReplicationUnsupported,
+            "replication needs control-plane layout 2",
+        ),
+        (Conflict::GraphReplicated, "graph is replicated"),
+        (Conflict::NotAReplica, "node is not a replica of the graph"),
+        (Conflict::NotInSync, "node may miss acknowledged writes"),
+        (
             Conflict::MigrationState {
                 state: MigrationState::Copying,
             },

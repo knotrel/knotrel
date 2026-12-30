@@ -21,6 +21,8 @@
 //! | owner changed at the same epoch (commit) | the source's record turns into a handing record with a signed receipt | the source |
 //! | owner changed at the next epoch, after a handing record | the destination's record (received e + 1, the receipt copied), after verifying the receipt | the destination |
 //! | owner changed at the next epoch, adoption | an operator record, then the adopter's record (received e + 1) | operator, then adopter |
+//! | replica set changed | the holder's record | the holder |
+//! | owner changed at the next epoch, promotion | an operator record, then the promoted replica's record (received e + 1) | operator, then replica |
 //! | entry deleted | the holder's record turns into a tombstone | the holder |
 //! | claim | the claimer's claim key, bound to its lease | the claimer |
 //! | migration | the source's migration key | the source |
@@ -49,7 +51,7 @@ use crate::model::{
     NodeRegistration, Reservation,
 };
 use crate::plane::ControlPlaneResult;
-use crate::rules::{Plan, TenantState, Write};
+use crate::rules::{self, Plan, TenantState, Write};
 use crate::token::TransferToken;
 
 use super::kv::{Cmp, Kv, Op, Principal, Txn, TxnError};
@@ -396,24 +398,44 @@ pub(crate) enum Adoption {
     /// tool writes an adoption record only once the previous holder's
     /// exclusion is complete, so the record proves it (ADR 0051).
     CandidateOnly,
+    /// A promotion (ADR 0042 decision 6), as [`Self::Combined`].
+    Promoted { accept_data_loss: bool },
+    /// A promotion, as [`Self::CandidateOnly`]. The record proves the
+    /// operator's request, and its consent to lose data, but not an
+    /// exclusion.
+    PromotedCandidate { accept_data_loss: bool },
+}
+
+impl Adoption {
+    /// The kind of the operator record that allows the transition, and
+    /// whether it must accept data loss.
+    fn operator(self) -> (OperatorKind, bool) {
+        match self {
+            Self::Promoted { accept_data_loss } | Self::PromotedCandidate { accept_data_loss } => {
+                (OperatorKind::Promotion, accept_data_loss)
+            }
+            _ => (OperatorKind::Adoption, false),
+        }
+    }
+
+    /// Whether the operator tool wrote the record already.
+    fn is_candidate(self) -> bool {
+        matches!(self, Self::CandidateOnly | Self::PromotedCandidate { .. })
+    }
 }
 
 /// Reads the rule's view and translates its plan into transactions by
-/// `writer`; `adopt` marks [`ControlPlane::adopt`](crate::ControlPlane::adopt).
+/// `writer`; `adoption` marks [`ControlPlane::adopt`](crate::ControlPlane::adopt)
+/// and [`ControlPlane::promote`](crate::ControlPlane::promote).
 ///
 /// `writer` must be provisioned ([`Plane::provision`]).
 pub(crate) fn prepare<T: Send + 'static>(
     plane: &Plane,
     writer: &ClusterNodeId,
-    adopt: bool,
+    adoption: Adoption,
     scope: &Scope,
     rule: impl FnOnce(&LogicalView<'_, '_>) -> ControlPlaneResult<Plan<T>>,
 ) -> ControlPlaneResult<Prepared<T>> {
-    let adoption = if adopt {
-        Adoption::Combined
-    } else {
-        Adoption::No
-    };
     prepare_with(plane, writer, adoption, scope, rule).0
 }
 
@@ -520,6 +542,7 @@ fn translate<T: Send + 'static>(
                         received: Epoch::ZERO,
                         receipt: None,
                         phase: Phase::Holding,
+                        replica_set: None,
                     })),
                 );
             }
@@ -538,13 +561,14 @@ fn translate<T: Send + 'static>(
                 if adopt && entry.owner == *writer && logical_epoch.next() == Some(entry.epoch) {
                     // Adoption: an operator record names the adopter at the
                     // logical epoch; the adopter writes its record.
-                    let key =
-                        operator_record_key(&plane.ring, OperatorKind::Adoption, g, logical_epoch);
+                    // A promotion is the same, with a record of its kind.
+                    let (kind, accept_data_loss) = adoption.operator();
+                    let key = operator_record_key(&plane.ring, kind, g, logical_epoch);
                     // The target key is compared too: a concurrent operator
                     // write at this epoch fails the transaction.
                     let existing = reader.get(&key);
                     operator_assignable(reader, g, logical_epoch, writer).map_err(gap)?;
-                    if adoption == Adoption::CandidateOnly {
+                    if adoption.is_candidate() {
                         // The operator tool wrote the record; it must name
                         // this node at the logical epoch. Not removed from
                         // the compares below, so a rival record written
@@ -552,7 +576,10 @@ fn translate<T: Send + 'static>(
                         let named = matches!(
                             existing.map(|entry| &entry.value),
                             Some(Value::Operator(operator))
-                                if operator.node == *writer && operator.epoch == logical_epoch
+                                if operator.kind == kind
+                                    && operator.node == *writer
+                                    && operator.epoch == logical_epoch
+                                    && (operator.accept_data_loss || !accept_data_loss)
                         );
                         if !named {
                             let owner = match &record.phase {
@@ -565,10 +592,10 @@ fn translate<T: Send + 'static>(
                         ops.operator = Some((
                             key,
                             OperatorRecord {
-                                kind: OperatorKind::Adoption,
+                                kind,
                                 node: writer.clone(),
                                 epoch: logical_epoch,
-                                accept_data_loss: false,
+                                accept_data_loss,
                             },
                         ));
                     }
@@ -580,6 +607,9 @@ fn translate<T: Send + 'static>(
                     // The adopter holds the graph, even when the lost owner
                     // was a destination that never took over.
                     mine.phase = Phase::Holding;
+                    if let Some(set) = &mut mine.replica_set {
+                        set.epoch = epoch;
+                    }
                     ops.put(graph_key(writer, g), Value::Record(Box::new(mine)));
                     if let Some(Some(claim)) = claims.get_mut(g) {
                         claim.epoch = epoch;
@@ -1073,7 +1103,40 @@ pub(crate) fn operator_write(
     e: Epoch,
     node: &ClusterNodeId,
 ) -> Result<Txn, &'static str> {
-    operator_write_with(Reader::new(&plane.kv, &plane.ring), plane, kind, g, e, node)
+    let reader = Reader::new(&plane.kv, &plane.ring);
+    operator_write_with(reader, plane, kind, g, e, node, false)
+}
+
+/// The operator tool's transaction that writes the record promoting `node`
+/// from epoch `e` (ADR 0042 decisions 2 and 6), once the promotion's own
+/// conditions hold in the same view. The candidate checks them again: the
+/// record is a request, not a proof of them.
+pub(crate) fn promotion_write(
+    plane: &Plane,
+    scope: &Scope,
+    g: &GraphId,
+    e: Epoch,
+    node: &ClusterNodeId,
+    accept_data_loss: bool,
+) -> (ControlPlaneResult<Txn>, super::reader::OutOfScope) {
+    let reader = Reader::new(&plane.kv, &plane.ring);
+    let view = LogicalView::new(&reader, &scope.graphs, &scope.tenants, &scope.nodes);
+    let allowed = rules::check_promotion(&view, g, node, e, accept_data_loss).map(|_| ());
+    let out_of_scope = view.out_of_scope();
+    drop(view);
+    let txn = allowed.and_then(|()| {
+        operator_write_with(
+            reader,
+            plane,
+            OperatorKind::Promotion,
+            g,
+            e,
+            node,
+            accept_data_loss,
+        )
+        .map_err(|why| ControlPlaneError::Invalid(format!("operator record: {why}")))
+    });
+    (txn, out_of_scope)
 }
 
 /// [`operator_write`], judging the condition with `reader`: for an anchor
@@ -1086,6 +1149,7 @@ pub(crate) fn operator_write_with(
     g: &GraphId,
     e: Epoch,
     node: &ClusterNodeId,
+    accept_data_loss: bool,
 ) -> Result<Txn, &'static str> {
     let key = operator_record_key(&plane.ring, kind, g, e);
     let _ = reader.get(&key);
@@ -1099,7 +1163,7 @@ pub(crate) fn operator_write_with(
                 kind,
                 node: node.clone(),
                 epoch: e,
-                accept_data_loss: false,
+                accept_data_loss,
             }),
             lease: None,
         }],
@@ -1184,6 +1248,7 @@ pub(crate) fn anchor_writes(
                 g,
                 Epoch::new(record.received.get() - 1),
                 &holder,
+                false,
             )
         {
             txns.push((g.clone(), txn));
@@ -1280,6 +1345,7 @@ fn carried(record: &Record, entry: &CatalogEntry) -> Record {
         received: record.received,
         receipt: record.receipt.clone(),
         phase: record.phase.clone(),
+        replica_set: entry.replica_set.clone(),
     }
 }
 

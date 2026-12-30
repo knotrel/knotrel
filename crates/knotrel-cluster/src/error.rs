@@ -201,6 +201,15 @@ pub enum Conflict {
     MoveRequestNotFound,
     /// The node is being drained: it takes no new graph.
     NodeDraining,
+    /// The control plane is on layout 1, which holds no replica sets.
+    ReplicationUnsupported,
+    /// The graph has a replica set, which the transaction does not handle.
+    GraphReplicated,
+    /// The node is not one of the graph's replicas.
+    NotAReplica,
+    /// Promoting the node could lose acknowledged writes, and the operator
+    /// has not accepted that.
+    NotInSync,
 }
 
 impl fmt::Display for Conflict {
@@ -232,6 +241,10 @@ impl fmt::Display for Conflict {
             Self::NodeRegistered { lease } => {
                 write!(f, "node registered under lease {lease}")
             }
+            Self::ReplicationUnsupported => f.write_str("replication needs control-plane layout 2"),
+            Self::GraphReplicated => f.write_str("graph is replicated"),
+            Self::NotAReplica => f.write_str("node is not a replica of the graph"),
+            Self::NotInSync => f.write_str("node may miss acknowledged writes"),
             Self::NodeNotRegistered => f.write_str("node not registered under this lease"),
             Self::CreationKeyReused { graph } => {
                 write!(f, "creation key reused (first created {graph})")

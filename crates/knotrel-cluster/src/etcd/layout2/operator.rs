@@ -576,6 +576,33 @@ impl Operator {
         Ok(e)
     }
 
+    /// The promotion record naming `x` for `g` at the catalog epoch `e`
+    /// (ADR 0042 decisions 2 and 6): the tool's half of a promotion; `x`
+    /// then calls [`ControlPlane::promote`](crate::ControlPlane::promote).
+    pub(crate) async fn assign_promotion(
+        &self,
+        g: &GraphId,
+        x: &ClusterNodeId,
+        e: Epoch,
+        accept_data_loss: bool,
+    ) -> ControlPlaneResult<()> {
+        self.decide(|| async {
+            let scope = Scope {
+                graphs: vec![g.clone()],
+                nodes: vec![x.clone()],
+                ..Scope::default()
+            };
+            let (snap, txn) = self
+                .store
+                .fixpoint(None, scope, |plane, scope| {
+                    ops::promotion_write(plane, scope, g, e, x, accept_data_loss)
+                })
+                .await?;
+            Ok(self.send(&snap, &txn?, None).await?.then_some(()))
+        })
+        .await
+    }
+
     /// Deletes the operator record of `g` at `e` once it can no longer
     /// matter (ADR 0047 decision 5, [`ops::operator_cleanup`]).
     pub(crate) async fn cleanup(&self, g: &GraphId, e: Epoch) -> ControlPlaneResult<()> {

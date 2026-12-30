@@ -32,6 +32,7 @@ fn entry(id: &str) -> CatalogEntry {
         epoch: Epoch::new(1),
         state: GraphState::Active,
         created_at_ms: 5,
+        replica_set: None,
     }
 }
 

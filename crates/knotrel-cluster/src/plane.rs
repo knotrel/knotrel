@@ -12,7 +12,8 @@ use crate::ids::{
 use crate::model::{
     CatalogEntry, Claim, ClaimRequest, CreateOutcome, CutoverPosition, Drain, GraphPage,
     LeaseGrant, MigrationRecord, MoveRequest, NewGraph, NewMigration, NewMoveRequest,
-    NodeRegistration, Reservation, TransferRequest, Versioned, WatchEvent, WatchScope,
+    NodeRegistration, PromotionRequest, ReplicaSetChange, Reservation, TransferRequest, Versioned,
+    WatchEvent, WatchScope,
 };
 
 /// A boxed, sendable future: the return type of every [`ControlPlane`]
@@ -462,6 +463,72 @@ pub trait ControlPlane: Send + Sync + fmt::Debug {
         &self,
         request: ClaimRequest,
         previous_owner: ClusterNodeId,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>>;
+
+    /// Changes the replica set of a graph, as its leader
+    /// ([ADR 0038](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0038-per-graph-replication-protocol.md)
+    /// decision 4). A node joins `replicas` first and the in-sync set in a
+    /// later change, once it has a complete copy.
+    ///
+    /// The caller checks that every registered node can replicate; this
+    /// transaction checks only that each new replica is registered and not
+    /// being drained.
+    ///
+    /// # Errors
+    ///
+    /// - [`Conflict::ReplicationUnsupported`](crate::Conflict::ReplicationUnsupported)
+    ///   on layout 1;
+    /// - [`ControlPlaneError::Invalid`] if the set breaks a rule of
+    ///   [`ReplicaSet::validate`](crate::ReplicaSet::validate), carries
+    ///   another epoch, or has a new replica in sync;
+    /// - [`Conflict::GraphNotFound`](crate::Conflict::GraphNotFound);
+    /// - [`Conflict::GraphState`](crate::Conflict::GraphState) unless the
+    ///   graph is `Active`;
+    /// - [`Conflict::NotOwner`](crate::Conflict::NotOwner),
+    ///   [`Conflict::EpochMismatch`](crate::Conflict::EpochMismatch) or
+    ///   [`Conflict::ClaimNotHeld`](crate::Conflict::ClaimNotHeld) unless
+    ///   `change.leader` holds the claim at `change.epoch`;
+    /// - [`Conflict::RevisionMismatch`](crate::Conflict::RevisionMismatch)
+    ///   if the entry is not at `change.expected`;
+    /// - [`Conflict::MigrationOpen`](crate::Conflict::MigrationOpen) or
+    ///   [`Conflict::MoveRequested`](crate::Conflict::MoveRequested) when
+    ///   replication starts during a move of the graph;
+    /// - [`Conflict::NodeNotRegistered`](crate::Conflict::NodeNotRegistered)
+    ///   or [`Conflict::NodeDraining`](crate::Conflict::NodeDraining) for a
+    ///   new replica.
+    fn set_replicas(
+        &self,
+        change: ReplicaSetChange,
+    ) -> BoxFuture<'_, ControlPlaneResult<Versioned<CatalogEntry>>>;
+
+    /// Promotes a replica: the same transaction makes it the owner, claims
+    /// the next epoch and leaves it alone in the in-sync set, with the old
+    /// leader among the replicas
+    /// ([ADR 0042](https://github.com/knotrel/knotrel/blob/main/docs/architecture/0042-promotion-and-fencing.md)
+    /// decision 1). On etcd it needs the operator's record that names the
+    /// node at this epoch, and with it the consent to lose data.
+    ///
+    /// Before calling it, the node records the epoch it is about to claim,
+    /// as for [`claim`](Self::claim). The claim returned may have a higher
+    /// epoch, which the node records before it serves.
+    ///
+    /// # Errors
+    ///
+    /// As [`claim`](Self::claim), and:
+    ///
+    /// - [`Conflict::ReplicationUnsupported`](crate::Conflict::ReplicationUnsupported)
+    ///   on layout 1;
+    /// - [`Conflict::GraphState`](crate::Conflict::GraphState) unless the
+    ///   graph is `Active`;
+    /// - [`Conflict::NotAReplica`](crate::Conflict::NotAReplica);
+    /// - [`Conflict::NotInSync`](crate::Conflict::NotInSync) if
+    ///   acknowledged writes could be lost and
+    ///   `request.accept_data_loss` is false;
+    /// - [`Conflict::NotOwner`](crate::Conflict::NotOwner) if no operator
+    ///   record allows this promotion.
+    fn promote(
+        &self,
+        request: PromotionRequest,
     ) -> BoxFuture<'_, ControlPlaneResult<Versioned<Claim>>>;
 
     /// Releases the claim that `owner` holds at `epoch`. The owner stops

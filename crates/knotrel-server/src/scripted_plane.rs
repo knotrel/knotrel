@@ -175,6 +175,8 @@ scripted! {
     remove_move(graph: kc::GraphId, expected: kc::Revision) -> ();
     claim(request: ClaimRequest) -> kc::Versioned<kc::Claim>;
     adopt(request: ClaimRequest, previous_owner: ClusterNodeId) -> kc::Versioned<kc::Claim>;
+    set_replicas(change: kc::ReplicaSetChange) -> kc::Versioned<kc::CatalogEntry>;
+    promote(request: kc::PromotionRequest) -> kc::Versioned<kc::Claim>;
     release(graph: kc::GraphId, owner: ClusterNodeId, epoch: Epoch) -> ();
     claim_of(graph: kc::GraphId) -> Option<kc::Versioned<kc::Claim>>;
     begin_migration(request: NewMigration) -> kc::Versioned<kc::MigrationRecord>;

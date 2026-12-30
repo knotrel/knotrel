@@ -933,6 +933,7 @@ fn graphs_target(manifest: &Manifest, first: &ClusterNodeId) -> BTreeMap<String,
             received: Epoch::ZERO,
             receipt: None,
             phase: Phase::Holding,
+            replica_set: None,
         };
         put(graph_key(x, g), Value::Record(Box::new(record)));
     }
@@ -2480,6 +2481,9 @@ impl Upgrade {
                         &read.leased,
                     ));
                 }
+                // Refused here, before the freeze, while the nodes can still
+                // start again and finish what stops the rollback.
+                self.rollback_source().await?;
                 let members = match read.l2.get(codec::MEMBERS_NAME) {
                     Some((bytes, _)) => {
                         codec::decode_members(&self.etcd_key(codec::MEMBERS_NAME), bytes)?
@@ -2581,6 +2585,16 @@ impl Upgrade {
         let mut problems = Vec::new();
         if !contested.is_empty() {
             problems.push(format!("contested graphs {contested:?}"));
+        }
+        // Layout 1 holds no replica set (ADR 0056 decision 8).
+        let replicated: Vec<&GraphId> = logical
+            .graphs
+            .iter()
+            .filter(|(_, entry)| entry.value.replica_set.is_some())
+            .map(|(g, _)| g)
+            .collect();
+        if !replicated.is_empty() {
+            problems.push(format!("replicated graphs {replicated:?}"));
         }
         for (what, count) in [
             ("claims", logical.claims.len()),
@@ -2715,6 +2729,7 @@ mod tests {
             epoch: Epoch::new(epoch),
             state: GraphState::Active,
             created_at_ms: 5,
+            replica_set: None,
         }
     }
 

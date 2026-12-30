@@ -42,7 +42,7 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 use crate::ids::{ClusterNodeId, Epoch, GraphId, TenantId};
 use crate::model::{
     CreationEntry, CutoverPosition, Drain, GraphState, MigrationRecord, MoveRequest,
-    NodeRegistration, Reservation,
+    NodeRegistration, ReplicaSet, Reservation,
 };
 use crate::token::TransferToken;
 
@@ -194,6 +194,9 @@ pub(crate) struct Record {
     /// The receipt that justifies this record, for a received graph.
     pub(crate) receipt: Option<Receipt>,
     pub(crate) phase: Phase,
+    /// The copies of a replicated graph (ADR 0038 decision 9). No receipt
+    /// binds it.
+    pub(crate) replica_set: Option<ReplicaSet>,
 }
 
 /// The domain tag of a record body digest.
@@ -712,6 +715,7 @@ mod tests {
             received: Epoch::new(1),
             receipt: None,
             phase: Phase::Holding,
+            replica_set: None,
         };
         let base = record.body_digest();
         let mut changed = record.clone();
@@ -723,10 +727,17 @@ mod tests {
         let mut changed = record.clone();
         changed.tenant = TenantId::named("t").unwrap();
         assert_ne!(changed.body_digest(), base);
-        // The epochs and the state are not part of the body.
+        // The epochs, the state and the replica set are not part of the
+        // body.
         let mut same = record;
         same.epoch = Epoch::new(9);
         same.state = GraphState::Deleting;
+        same.replica_set = Some(crate::ReplicaSet {
+            replicas: std::collections::BTreeSet::new(),
+            in_sync: std::collections::BTreeSet::new(),
+            ack: crate::ReplicaAck::Leader,
+            epoch: Epoch::new(9),
+        });
         assert_eq!(same.body_digest(), base);
     }
 

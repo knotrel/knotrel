@@ -557,6 +557,7 @@ experimental knotrel_cluster::CatalogEntry::epoch
 experimental knotrel_cluster::CatalogEntry::graph
 experimental knotrel_cluster::CatalogEntry::owner
 experimental knotrel_cluster::CatalogEntry::record
+experimental knotrel_cluster::CatalogEntry::replica_set
 experimental knotrel_cluster::CatalogEntry::state
 experimental knotrel_cluster::CatalogEntry::tenant
 experimental knotrel_cluster::CatalogRebuild
@@ -1740,6 +1741,10 @@ experimental impl core::clone::Clone for knotrel_cluster::EtcdClusterId
 experimental impl core::clone::Clone for knotrel_cluster::InventoryCopy
 experimental impl core::clone::Clone for knotrel_cluster::InventoryState
 experimental impl core::clone::Clone for knotrel_cluster::NodeInventory
+experimental impl core::clone::Clone for knotrel_cluster::PromotionRequest
+experimental impl core::clone::Clone for knotrel_cluster::ReplicaAck
+experimental impl core::clone::Clone for knotrel_cluster::ReplicaSet
+experimental impl core::clone::Clone for knotrel_cluster::ReplicaSetChange
 internal     impl core::clone::TrivialClone for knotrel_cluster::EtcdClusterId
 experimental impl core::cmp::Eq for knotrel_cluster::EtcdClusterId
 experimental impl core::cmp::PartialEq for knotrel_cluster::EtcdClusterId
@@ -2005,8 +2010,14 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::W
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::WriteGate
 experimental knotrel_cluster::Conflict::CapacityExceeded
 experimental knotrel_cluster::Conflict::CapacityExceeded::reservations
+experimental knotrel_cluster::Conflict::GraphReplicated
+experimental knotrel_cluster::Conflict::NotAReplica
+experimental knotrel_cluster::Conflict::NotInSync
+experimental knotrel_cluster::Conflict::ReplicationUnsupported
 experimental knotrel_cluster::ControlPlane::reservations
 experimental knotrel_cluster::ControlPlane::probe_auth
+experimental knotrel_cluster::ControlPlane::promote
+experimental knotrel_cluster::ControlPlane::set_replicas
 experimental knotrel_cluster::CopyContent
 experimental knotrel_cluster::CopyContent::None
 experimental knotrel_cluster::CopyContent::Unusable
@@ -2031,6 +2042,7 @@ experimental knotrel_cluster::InventoryState::Deleting
 experimental knotrel_cluster::InventoryState::Moving
 experimental knotrel_cluster::InventoryState::Quarantined
 experimental knotrel_cluster::InventoryState::as_str
+experimental knotrel_cluster::MAX_REPLICAS
 experimental knotrel_cluster::MAX_RESERVATIONS_PER_NODE
 experimental knotrel_cluster::NewGraph::reservation
 experimental knotrel_cluster::NodeInventory
@@ -2041,6 +2053,26 @@ experimental knotrel_cluster::NodeInventory::etcd_cluster
 experimental knotrel_cluster::NodeInventory::node
 experimental knotrel_cluster::NodeInventory::parse
 experimental knotrel_cluster::OperatorCommandError::new
+experimental knotrel_cluster::PromotionRequest
+experimental knotrel_cluster::PromotionRequest::accept_data_loss
+experimental knotrel_cluster::PromotionRequest::claim
+experimental knotrel_cluster::ReplicaAck
+experimental knotrel_cluster::ReplicaAck::InSync
+experimental knotrel_cluster::ReplicaAck::InSync::min_in_sync
+experimental knotrel_cluster::ReplicaAck::Leader
+experimental knotrel_cluster::ReplicaSet
+experimental knotrel_cluster::ReplicaSet::ack
+experimental knotrel_cluster::ReplicaSet::epoch
+experimental knotrel_cluster::ReplicaSet::has_every_acknowledged_write
+experimental knotrel_cluster::ReplicaSet::in_sync
+experimental knotrel_cluster::ReplicaSet::replicas
+experimental knotrel_cluster::ReplicaSet::validate
+experimental knotrel_cluster::ReplicaSetChange
+experimental knotrel_cluster::ReplicaSetChange::epoch
+experimental knotrel_cluster::ReplicaSetChange::expected
+experimental knotrel_cluster::ReplicaSetChange::graph
+experimental knotrel_cluster::ReplicaSetChange::leader
+experimental knotrel_cluster::ReplicaSetChange::set
 experimental knotrel_cluster::Reservation
 experimental knotrel_cluster::Reservation::bytes
 experimental knotrel_cluster::Reservation::created_at_ms
@@ -2061,6 +2093,7 @@ experimental impl core::clone::Clone for knotrel_cluster::ReservationRequest
 experimental impl core::clone::Clone for knotrel_cluster::Room
 internal     impl core::clone::TrivialClone for knotrel_cluster::CopyPosition
 internal     impl core::clone::TrivialClone for knotrel_cluster::InventoryState
+internal     impl core::clone::TrivialClone for knotrel_cluster::ReplicaAck
 internal impl core::clone::TrivialClone for knotrel_cluster::ReservationRequest
 internal impl core::clone::TrivialClone for knotrel_cluster::Room
 experimental impl core::cmp::Eq for knotrel_cluster::CatalogRebuild
@@ -2069,6 +2102,10 @@ experimental impl core::cmp::Eq for knotrel_cluster::CopyPosition
 experimental impl core::cmp::Eq for knotrel_cluster::InventoryCopy
 experimental impl core::cmp::Eq for knotrel_cluster::InventoryState
 experimental impl core::cmp::Eq for knotrel_cluster::NodeInventory
+experimental impl core::cmp::Eq for knotrel_cluster::PromotionRequest
+experimental impl core::cmp::Eq for knotrel_cluster::ReplicaAck
+experimental impl core::cmp::Eq for knotrel_cluster::ReplicaSet
+experimental impl core::cmp::Eq for knotrel_cluster::ReplicaSetChange
 experimental impl core::cmp::Eq for knotrel_cluster::Reservation
 experimental impl core::cmp::Eq for knotrel_cluster::ReservationRequest
 experimental impl core::cmp::Eq for knotrel_cluster::Room
@@ -2079,6 +2116,10 @@ experimental impl core::cmp::PartialEq for knotrel_cluster::CopyPosition
 experimental impl core::cmp::PartialEq for knotrel_cluster::InventoryCopy
 experimental impl core::cmp::PartialEq for knotrel_cluster::InventoryState
 experimental impl core::cmp::PartialEq for knotrel_cluster::NodeInventory
+experimental impl core::cmp::PartialEq for knotrel_cluster::PromotionRequest
+experimental impl core::cmp::PartialEq for knotrel_cluster::ReplicaAck
+experimental impl core::cmp::PartialEq for knotrel_cluster::ReplicaSet
+experimental impl core::cmp::PartialEq for knotrel_cluster::ReplicaSetChange
 experimental impl core::cmp::PartialEq for knotrel_cluster::Reservation
 experimental impl core::cmp::PartialEq for knotrel_cluster::ReservationRequest
 experimental impl core::cmp::PartialEq for knotrel_cluster::Room
@@ -2090,12 +2131,17 @@ experimental impl core::fmt::Debug for knotrel_cluster::CopyPosition
 experimental impl core::fmt::Debug for knotrel_cluster::InventoryCopy
 experimental impl core::fmt::Debug for knotrel_cluster::InventoryState
 experimental impl core::fmt::Debug for knotrel_cluster::NodeInventory
+experimental impl core::fmt::Debug for knotrel_cluster::PromotionRequest
+experimental impl core::fmt::Debug for knotrel_cluster::ReplicaAck
+experimental impl core::fmt::Debug for knotrel_cluster::ReplicaSet
+experimental impl core::fmt::Debug for knotrel_cluster::ReplicaSetChange
 experimental impl core::fmt::Debug for knotrel_cluster::Reservation
 experimental impl core::fmt::Debug for knotrel_cluster::ReservationRequest
 experimental impl core::fmt::Debug for knotrel_cluster::Room
 experimental impl core::fmt::Display for knotrel_cluster::CopyPosition
 experimental impl core::marker::Copy for knotrel_cluster::CopyPosition
 experimental impl core::marker::Copy for knotrel_cluster::InventoryState
+experimental impl core::marker::Copy for knotrel_cluster::ReplicaAck
 experimental impl core::marker::Copy for knotrel_cluster::ReservationRequest
 experimental impl core::marker::Copy for knotrel_cluster::Room
 internal     impl core::marker::Freeze for knotrel_cluster::CatalogRebuild
@@ -2104,6 +2150,10 @@ internal     impl core::marker::Freeze for knotrel_cluster::CopyPosition
 internal     impl core::marker::Freeze for knotrel_cluster::InventoryCopy
 internal     impl core::marker::Freeze for knotrel_cluster::InventoryState
 internal     impl core::marker::Freeze for knotrel_cluster::NodeInventory
+internal     impl core::marker::Freeze for knotrel_cluster::PromotionRequest
+internal     impl core::marker::Freeze for knotrel_cluster::ReplicaAck
+internal     impl core::marker::Freeze for knotrel_cluster::ReplicaSet
+internal     impl core::marker::Freeze for knotrel_cluster::ReplicaSetChange
 internal impl core::marker::Freeze for knotrel_cluster::Reservation
 internal impl core::marker::Freeze for knotrel_cluster::ReservationRequest
 internal impl core::marker::Freeze for knotrel_cluster::Room
@@ -2113,6 +2163,10 @@ experimental impl core::marker::Send for knotrel_cluster::CopyPosition
 experimental impl core::marker::Send for knotrel_cluster::InventoryCopy
 experimental impl core::marker::Send for knotrel_cluster::InventoryState
 experimental impl core::marker::Send for knotrel_cluster::NodeInventory
+experimental impl core::marker::Send for knotrel_cluster::PromotionRequest
+experimental impl core::marker::Send for knotrel_cluster::ReplicaAck
+experimental impl core::marker::Send for knotrel_cluster::ReplicaSet
+experimental impl core::marker::Send for knotrel_cluster::ReplicaSetChange
 experimental impl core::marker::Send for knotrel_cluster::Reservation
 experimental impl core::marker::Send for knotrel_cluster::ReservationRequest
 experimental impl core::marker::Send for knotrel_cluster::Room
@@ -2122,6 +2176,10 @@ internal     impl core::marker::StructuralPartialEq for knotrel_cluster::CopyPos
 internal     impl core::marker::StructuralPartialEq for knotrel_cluster::InventoryCopy
 internal     impl core::marker::StructuralPartialEq for knotrel_cluster::InventoryState
 internal     impl core::marker::StructuralPartialEq for knotrel_cluster::NodeInventory
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::PromotionRequest
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::ReplicaAck
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::ReplicaSet
+internal     impl core::marker::StructuralPartialEq for knotrel_cluster::ReplicaSetChange
 internal impl core::marker::StructuralPartialEq for knotrel_cluster::Reservation
 internal impl core::marker::StructuralPartialEq for knotrel_cluster::ReservationRequest
 internal impl core::marker::StructuralPartialEq for knotrel_cluster::Room
@@ -2131,6 +2189,10 @@ experimental impl core::marker::Sync for knotrel_cluster::CopyPosition
 experimental impl core::marker::Sync for knotrel_cluster::InventoryCopy
 experimental impl core::marker::Sync for knotrel_cluster::InventoryState
 experimental impl core::marker::Sync for knotrel_cluster::NodeInventory
+experimental impl core::marker::Sync for knotrel_cluster::PromotionRequest
+experimental impl core::marker::Sync for knotrel_cluster::ReplicaAck
+experimental impl core::marker::Sync for knotrel_cluster::ReplicaSet
+experimental impl core::marker::Sync for knotrel_cluster::ReplicaSetChange
 experimental impl core::marker::Sync for knotrel_cluster::Reservation
 experimental impl core::marker::Sync for knotrel_cluster::ReservationRequest
 experimental impl core::marker::Sync for knotrel_cluster::Room
@@ -2140,6 +2202,10 @@ experimental impl core::marker::Unpin for knotrel_cluster::CopyPosition
 experimental impl core::marker::Unpin for knotrel_cluster::InventoryCopy
 experimental impl core::marker::Unpin for knotrel_cluster::InventoryState
 experimental impl core::marker::Unpin for knotrel_cluster::NodeInventory
+experimental impl core::marker::Unpin for knotrel_cluster::PromotionRequest
+experimental impl core::marker::Unpin for knotrel_cluster::ReplicaAck
+experimental impl core::marker::Unpin for knotrel_cluster::ReplicaSet
+experimental impl core::marker::Unpin for knotrel_cluster::ReplicaSetChange
 experimental impl core::marker::Unpin for knotrel_cluster::Reservation
 experimental impl core::marker::Unpin for knotrel_cluster::ReservationRequest
 experimental impl core::marker::Unpin for knotrel_cluster::Room
@@ -2149,6 +2215,10 @@ internal     impl core::marker::UnsafeUnpin for knotrel_cluster::CopyPosition
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::InventoryCopy
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::InventoryState
 internal     impl core::marker::UnsafeUnpin for knotrel_cluster::NodeInventory
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::PromotionRequest
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::ReplicaAck
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::ReplicaSet
+internal     impl core::marker::UnsafeUnpin for knotrel_cluster::ReplicaSetChange
 internal impl core::marker::UnsafeUnpin for knotrel_cluster::Reservation
 internal impl core::marker::UnsafeUnpin for knotrel_cluster::ReservationRequest
 internal impl core::marker::UnsafeUnpin for knotrel_cluster::Room
@@ -2158,6 +2228,10 @@ experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::C
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::InventoryCopy
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::InventoryState
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::NodeInventory
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::PromotionRequest
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReplicaAck
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReplicaSet
+experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReplicaSetChange
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Reservation
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::ReservationRequest
 experimental impl core::panic::unwind_safe::RefUnwindSafe for knotrel_cluster::Room
@@ -2167,6 +2241,10 @@ experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Copy
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::InventoryCopy
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::InventoryState
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::NodeInventory
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::PromotionRequest
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReplicaAck
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReplicaSet
+experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReplicaSetChange
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Reservation
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::ReservationRequest
 experimental impl core::panic::unwind_safe::UnwindSafe for knotrel_cluster::Room

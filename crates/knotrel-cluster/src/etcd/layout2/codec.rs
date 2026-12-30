@@ -39,6 +39,8 @@
 //! The symbolic tags of the model's simulation are encoded too, so model
 //! traces replay against etcd unchanged (`layout2::replay`).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
@@ -53,7 +55,7 @@ use crate::layout2::values::{
     Digest, KeyState, Kid, MigrationVal, MoveVal, OperatorKind, OperatorRecord, Payload, Phase,
     Receipt, Record, Reply, Signature, TenantVal, Value,
 };
-use crate::model::{CreationEntry, CutoverPosition, GraphState};
+use crate::model::{CreationEntry, CutoverPosition, GraphState, ReplicaAck, ReplicaSet};
 use crate::token::TransferToken;
 
 /// The value format version written by this build.
@@ -299,6 +301,57 @@ struct RecordDoc {
     received: u64,
     receipt: Option<ReceiptDoc>,
     phase: PhaseDoc,
+    /// Left out of a graph without replication, whose record then reads
+    /// and compares as one written by 1.8.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replica_set: Option<ReplicaSetDoc>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ReplicaSetDoc {
+    replicas: Vec<String>,
+    in_sync: Vec<String>,
+    ack: String,
+    /// Present at level `in_sync` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_in_sync: Option<u8>,
+    epoch: u64,
+}
+
+fn replica_set_doc(set: &ReplicaSet) -> ReplicaSetDoc {
+    let names = |nodes: &BTreeSet<ClusterNodeId>| {
+        nodes.iter().map(|node| node.as_str().to_owned()).collect()
+    };
+    let (ack, min_in_sync) = match set.ack {
+        ReplicaAck::InSync { min_in_sync } => ("in_sync", Some(min_in_sync)),
+        ReplicaAck::Leader => ("leader", None),
+    };
+    ReplicaSetDoc {
+        replicas: names(&set.replicas),
+        in_sync: names(&set.in_sync),
+        ack: ack.to_owned(),
+        min_in_sync,
+        epoch: set.epoch.get(),
+    }
+}
+
+fn replica_set_of(doc: ReplicaSetDoc) -> Option<ReplicaSet> {
+    let nodes = |names: Vec<String>| {
+        names
+            .into_iter()
+            .map(|name| ClusterNodeId::new(name).ok())
+            .collect::<Option<BTreeSet<_>>>()
+    };
+    Some(ReplicaSet {
+        replicas: nodes(doc.replicas)?,
+        in_sync: nodes(doc.in_sync)?,
+        ack: match (doc.ack.as_str(), doc.min_in_sync) {
+            ("in_sync", Some(min_in_sync)) => ReplicaAck::InSync { min_in_sync },
+            ("leader", None) => ReplicaAck::Leader,
+            _ => return None,
+        },
+        epoch: Epoch::new(doc.epoch),
+    })
 }
 
 #[derive(Serialize, Deserialize)]
@@ -343,6 +396,7 @@ fn record_doc(record: &Record) -> RecordDoc {
             },
             Phase::Tombstone => PhaseDoc::Tombstone,
         },
+        replica_set: record.replica_set.as_ref().map(replica_set_doc),
     }
 }
 
@@ -373,6 +427,10 @@ fn record_of(doc: RecordDoc) -> Option<Record> {
                 receipt: receipt_of(receipt)?,
             },
             PhaseDoc::Tombstone => Phase::Tombstone,
+        },
+        replica_set: match doc.replica_set {
+            Some(set) => Some(replica_set_of(set)?),
+            None => None,
         },
     })
 }
@@ -720,6 +778,45 @@ mod tests {
             assert_eq!(decode("k", bytes).0, Value::Opaque(bytes.to_vec()));
         }
         assert_eq!(decode("k", br#"{"v":1,"kind":"mark"}"#).0, Value::Mark);
+    }
+
+    /// A graph without replication is stored as 1.8 stores it.
+    #[test]
+    fn a_replica_set_is_stored_only_for_a_replicated_graph() {
+        let node = |name: &str| ClusterNodeId::new(name).unwrap();
+        let mut record = Record {
+            graph: GraphId::new("g").unwrap(),
+            tenant: TenantId::local_default(),
+            record: "{}".into(),
+            created_at_ms: 5,
+            state: GraphState::Active,
+            epoch: Epoch::new(3),
+            received: Epoch::new(1),
+            receipt: None,
+            phase: Phase::Holding,
+            replica_set: None,
+        };
+        let plain = encode(&Value::Record(Box::new(record.clone())), None);
+        assert!(!String::from_utf8(plain).unwrap().contains("replica_set"));
+        for ack in [ReplicaAck::InSync { min_in_sync: 2 }, ReplicaAck::Leader] {
+            record.replica_set = Some(ReplicaSet {
+                replicas: BTreeSet::from([node("b"), node("c")]),
+                in_sync: BTreeSet::from([node("a"), node("b")]),
+                ack,
+                epoch: Epoch::new(3),
+            });
+            let value = Value::Record(Box::new(record.clone()));
+            let bytes = encode(&value, None);
+            assert_eq!(decode("k", &bytes).0, value);
+            // An unknown level is not read as another one.
+            let unknown = String::from_utf8(bytes)
+                .unwrap()
+                .replace("\"ack\":\"", "\"ack\":\"x");
+            assert!(matches!(
+                decode("k", unknown.as_bytes()).0,
+                Value::Opaque(_)
+            ));
+        }
     }
 
     #[test]
