@@ -642,6 +642,7 @@ async fn set_replicated(node: &Running<EtcdLayout2>, g: &GraphId, on: bool) {
             epoch,
             expected: entry.revision,
             set: on.then(|| crate::ReplicaSet {
+                leaving: BTreeSet::new(),
                 replicas: BTreeSet::new(),
                 in_sync: BTreeSet::from([node.id.clone()]),
                 ack: crate::ReplicaAck::Leader,

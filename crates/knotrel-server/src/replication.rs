@@ -27,6 +27,7 @@ mod leader;
 pub(crate) mod members;
 pub(crate) mod memory;
 pub(crate) mod promote;
+pub(crate) mod replace;
 mod replica;
 mod returned;
 pub(crate) mod serve;
@@ -42,6 +43,8 @@ mod members_tests;
 mod network_tests;
 #[cfg(test)]
 mod promote_tests;
+#[cfg(test)]
+mod replace_tests;
 #[cfg(test)]
 mod setting_tests;
 #[cfg(test)]

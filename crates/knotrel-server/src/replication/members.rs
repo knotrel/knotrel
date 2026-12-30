@@ -385,6 +385,7 @@ async fn apply(
         expected: change.against,
         set: Some(ReplicaSet {
             replicas: led.replicas(),
+            leaving: led.leaving(),
             in_sync: change.members.clone(),
             ack,
             epoch,

@@ -694,6 +694,7 @@ pub(crate) fn claim(
         && let Some(set) = &mut value.replica_set
     {
         set.replicas.remove(&request.node);
+        set.leaving.remove(&request.node);
         set.in_sync = BTreeSet::from([request.node.clone()]);
         set.epoch = epoch;
     }
@@ -881,9 +882,7 @@ pub(crate) fn promote(
         return conflict(Conflict::EpochExhausted);
     };
     let mut set = set.clone();
-    set.replicas.remove(&request.node);
-    set.replicas.insert(entry.value.owner.clone());
-    set.in_sync = BTreeSet::from([request.node.clone()]);
+    set.lead(&request.node, &entry.value.owner);
     set.epoch = epoch;
     let mut value = entry.value.clone();
     value.owner = request.node.clone();
@@ -1036,9 +1035,7 @@ pub(crate) fn commit_migration(
     // The replica that takes over trusts its own copy only; the others, and
     // the source, join again, as after a promotion.
     if let Some(set) = &mut entry.replica_set {
-        set.replicas.remove(&value.destination);
-        set.replicas.insert(value.source.clone());
-        set.in_sync = BTreeSet::from([value.destination.clone()]);
+        set.lead(&value.destination, &value.source);
     }
     entry.owner = value.destination.clone();
     value.state = MigrationState::Committed { position };

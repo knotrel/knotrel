@@ -372,6 +372,7 @@ fn build_router_from_service(
     replication::follow::start(&service, &config);
     // And leads the replicated graphs that it claims.
     replication::members::start(&service);
+    replication::replace::start(&service);
     let backups = std::sync::Arc::new(backup::Backups::new(&config));
     let ready_lifecycle = lifecycle.clone();
     let cluster_ready_lifecycle = lifecycle.clone();

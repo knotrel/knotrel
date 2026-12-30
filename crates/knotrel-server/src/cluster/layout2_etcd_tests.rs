@@ -747,6 +747,7 @@ async fn an_operator_command_assigns_a_promotion() {
         epoch,
         expected: entry.revision,
         set: Some(ReplicaSet {
+            leaving: std::collections::BTreeSet::new(),
             replicas: [node("n2")].into(),
             in_sync: [node("n1")].into(),
             ack: ReplicaAck::InSync { min_in_sync: 2 },

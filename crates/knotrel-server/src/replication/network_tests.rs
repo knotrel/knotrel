@@ -206,6 +206,7 @@ pub(super) async fn change_at(
 ) -> Versioned<CatalogEntry> {
     let entry = n1.client.graph(graph.clone()).await.unwrap().unwrap();
     let set = replicas.map(|replicas| ReplicaSet {
+        leaving: BTreeSet::new(),
         replicas: names(replicas),
         in_sync: names(in_sync),
         ack,

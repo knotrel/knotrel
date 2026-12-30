@@ -230,6 +230,7 @@ async fn a_patch_of_replication_is_checked_first() {
 #[test]
 fn a_merge_patch_keeps_what_it_leaves_out() {
     let set = |replicas: &[&str], ack| ReplicaSet {
+        leaving: std::collections::BTreeSet::new(),
         replicas: names(replicas),
         in_sync: names(&["n1"]),
         epoch: knotrel_cluster::Epoch::new(1),
@@ -297,7 +298,7 @@ async fn the_operator_sees_the_replicas() {
     eventually(async || view(nodes.n1.node()).await["replicas"][0]["applied"] == "3").await;
     let mut seen = view(nodes.n1.node()).await;
     assert!(seen["replicas"][0]["confirmed_ms_ago"].take().is_u64());
-    let replica = json!({"node": "n2", "in_sync": true, "synced": "3", "applied": "3",
+    let replica = json!({"node": "n2", "in_sync": true, "leaving": false, "synced": "3", "applied": "3",
         "confirmed_ms_ago": null});
     let expected = json!({"ack": "in_sync", "min_in_sync": 2, "in_sync": ["n1", "n2"],
         "accepts_writes": true, "position": "3", "replicas": [replica]});

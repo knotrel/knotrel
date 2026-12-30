@@ -91,6 +91,9 @@ struct NodeView {
     /// The capacity the node advertises for placement; `None` for an
     /// advertisement this release does not read.
     capacity: Option<Capacity>,
+    /// The replicas that the node keeps of other nodes' graphs; `None` if it
+    /// does not say.
+    replicas: Option<u64>,
     /// The node's drain; `None` unless it is being drained.
     drain: Option<DrainView>,
 }
@@ -228,6 +231,8 @@ struct ReplicationView {
 struct ReplicaView {
     node: String,
     in_sync: bool,
+    /// Whether another node is taking its place.
+    leaving: bool,
     /// The end of its log on disk; `None` before its first confirmation.
     synced: Option<String>,
     /// Up to where it has the graph in memory; `None` while it only stores
@@ -248,6 +253,7 @@ impl ReplicationView {
             ReplicaView {
                 node: node.as_str().to_owned(),
                 in_sync: set.in_sync.contains(node),
+                leaving: set.leaving.contains(node),
                 synced: known.map(|(known, _)| text(known.synced)),
                 applied: known.and_then(|(_, applied)| applied.map(text)),
                 confirmed_ms_ago: known
@@ -406,6 +412,8 @@ async fn nodes(Extension(cluster): Extension<ClusterNode>) -> Response {
             .into_iter()
             .map(|registration| NodeView {
                 capacity: Capacity::decode(&registration.value.advertised),
+                replicas: super::placement::hosting(&registration.value.advertised)
+                    .map(|hosting| hosting.held),
                 drain: drain(&registration.value.node),
                 node: registration.value.node.as_str().to_owned(),
                 url: registration.value.client_url,

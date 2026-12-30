@@ -733,6 +733,7 @@ mod tests {
         same.epoch = Epoch::new(9);
         same.state = GraphState::Deleting;
         same.replica_set = Some(crate::ReplicaSet {
+            leaving: std::collections::BTreeSet::new(),
             replicas: std::collections::BTreeSet::new(),
             in_sync: std::collections::BTreeSet::new(),
             ack: crate::ReplicaAck::Leader,

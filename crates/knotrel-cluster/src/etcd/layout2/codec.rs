@@ -310,6 +310,9 @@ struct RecordDoc {
 #[derive(Serialize, Deserialize)]
 struct ReplicaSetDoc {
     replicas: Vec<String>,
+    /// Left out while no replica is being replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    leaving: Vec<String>,
     in_sync: Vec<String>,
     ack: String,
     /// Present at level `in_sync` only.
@@ -328,6 +331,7 @@ fn replica_set_doc(set: &ReplicaSet) -> ReplicaSetDoc {
     };
     ReplicaSetDoc {
         replicas: names(&set.replicas),
+        leaving: names(&set.leaving),
         in_sync: names(&set.in_sync),
         ack: ack.to_owned(),
         min_in_sync,
@@ -343,6 +347,7 @@ fn replica_set_of(doc: ReplicaSetDoc) -> Option<ReplicaSet> {
             .collect::<Option<BTreeSet<_>>>()
     };
     Some(ReplicaSet {
+        leaving: nodes(doc.leaving)?,
         replicas: nodes(doc.replicas)?,
         in_sync: nodes(doc.in_sync)?,
         ack: match (doc.ack.as_str(), doc.min_in_sync) {
@@ -800,6 +805,7 @@ mod tests {
         assert!(!String::from_utf8(plain).unwrap().contains("replica_set"));
         for ack in [ReplicaAck::InSync { min_in_sync: 2 }, ReplicaAck::Leader] {
             record.replica_set = Some(ReplicaSet {
+                leaving: BTreeSet::from([node("c")]),
                 replicas: BTreeSet::from([node("b"), node("c")]),
                 in_sync: BTreeSet::from([node("a"), node("b")]),
                 ack,

@@ -104,7 +104,7 @@ pub(crate) struct Hosting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     zone: Option<String>,
     /// The replicas on the node.
-    held: u64,
+    pub(super) held: u64,
     /// `KNOTREL_CLUSTER_MAX_REPLICAS`.
     max: u64,
 }

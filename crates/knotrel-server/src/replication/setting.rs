@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use knotrel_cluster::{
     CatalogEntry, ClusterNodeId, Conflict, ControlPlaneError, GraphId, GraphState as CatalogState,
-    MAX_REPLICAS, ReplicaAck, ReplicaSet, ReplicaSetChange, Versioned,
+    MAX_REPLICAS, NodeRegistration, ReplicaAck, ReplicaSet, ReplicaSetChange, Versioned,
 };
 
 use super::members::{Start, detach, lead, take_in};
@@ -66,7 +66,7 @@ impl Setting {
                 .and_then(|replicas| usize::try_from(replicas).ok())
                 .filter(|replicas| *replicas <= MAX_REPLICAS)
                 .ok_or("replication.replicas must be 0, 1 or 2")?,
-            None => kept("replicas").map_or(0, |set| set.replicas.len()),
+            None => kept("replicas").map_or(0, ReplicaSet::count),
         };
         if replicas == 0 {
             if given("ack").or(given("min_in_sync")).is_some() {
@@ -122,7 +122,7 @@ impl View {
             ReplicaAck::Leader => ("leader", None),
         };
         Self {
-            replicas: set.replicas.len(),
+            replicas: set.count(),
             ack,
             min_in_sync,
         }
@@ -225,7 +225,7 @@ async fn apply(
     let after = plan(service, cluster, &entry.value, setting).await?;
     // The epoch alone is no change: each claim writes its own.
     let same = |a: &ReplicaSet, b: &ReplicaSet| {
-        (&a.replicas, &a.in_sync, a.ack) == (&b.replicas, &b.in_sync, b.ack)
+        (&a.replicas, &a.leaving, &a.in_sync, a.ack) == (&b.replicas, &b.leaving, &b.in_sync, b.ack)
     };
     let unchanged = match (&before, &after) {
         (Some(before), Some(after)) => same(before, after),
@@ -279,7 +279,9 @@ async fn plan(
     every_node_can_replicate(&nodes)
         .map_err(|blocked| Refused::Unsupported(blocked.to_string()))?;
     let before = entry.replica_set.as_ref();
-    let mut replicas = before.map(|set| set.replicas.clone()).unwrap_or_default();
+    // Those that leave go on leaving, whatever the new number is.
+    let leaving = before.map(|set| set.leaving.clone()).unwrap_or_default();
+    let mut replicas = before.map(kept).unwrap_or_default();
     // Those that are not in sync go first.
     while replicas.len() > setting.replicas {
         let behind = |node: &&ClusterNodeId| before.is_some_and(|set| !set.in_sync.contains(*node));
@@ -288,26 +290,49 @@ async fn plan(
     }
     let missing = setting.replicas - replicas.len();
     if missing > 0 {
-        let tenant = crate::cluster::runtime_tenant(&entry.tenant);
-        let handle = crate::graphs::graph_id(entry.graph.as_str())
-            .and_then(|id| service.runtime().get(&tenant, &id).ok());
-        let wanted = Wanted {
-            leader: cluster.node_id(),
-            count: missing,
-            kept: &replicas,
-            bytes: handle.and_then(|h| h.accounted_bytes()).unwrap_or(0),
-            zones: cluster.replica_zones(),
-        };
-        let new = choose(&wanted, &nodes, &cluster.draining().await?).map_err(Refused::NoPlace)?;
-        replicas.extend(new);
+        let mut passed = cluster.draining().await?;
+        passed.extend(leaving.iter().cloned());
+        let new = place(service, cluster, entry, &replicas, missing, &nodes, &passed);
+        replicas.extend(new.map_err(Refused::NoPlace)?);
     }
+    replicas.extend(leaving.iter().cloned());
     let in_sync = members(before, setting.ack, &replicas, cluster.node_id());
     Ok(Some(ReplicaSet {
         replicas,
+        leaving,
         in_sync,
         ack: setting.ack,
         epoch: entry.epoch,
     }))
+}
+
+/// The replicas of `set` that stay.
+pub(super) fn kept(set: &ReplicaSet) -> BTreeSet<ClusterNodeId> {
+    set.replicas.difference(&set.leaving).cloned().collect()
+}
+
+/// Chooses `count` nodes for new replicas of the graph of `entry`, which this
+/// node leads and which has those in `kept` already.
+pub(super) fn place(
+    service: &Service,
+    cluster: &ClusterNode,
+    entry: &CatalogEntry,
+    kept: &BTreeSet<ClusterNodeId>,
+    count: usize,
+    nodes: &[Versioned<NodeRegistration>],
+    passed: &[ClusterNodeId],
+) -> Result<BTreeSet<ClusterNodeId>, NoPlace> {
+    let tenant = crate::cluster::runtime_tenant(&entry.tenant);
+    let handle = crate::graphs::graph_id(entry.graph.as_str())
+        .and_then(|id| service.runtime().get(&tenant, &id).ok());
+    let wanted = Wanted {
+        leader: cluster.node_id(),
+        count,
+        kept,
+        bytes: handle.and_then(|h| h.accounted_bytes()).unwrap_or(0),
+        zones: cluster.replica_zones(),
+    };
+    choose(&wanted, nodes, passed)
 }
 
 /// The in-sync set to start `ack` with. At level `leader` a member may lack
@@ -329,7 +354,7 @@ fn members(
 
 /// Writes `set` to the entry last read as `entry`, and goes on until the
 /// outcome is known.
-async fn write(
+pub(super) async fn write(
     cluster: &ClusterNode,
     entry: &Versioned<CatalogEntry>,
     set: Option<ReplicaSet>,
@@ -376,7 +401,11 @@ async fn write(
 }
 
 /// Writes the audit event of the setting in `entry`.
-fn audited(cluster: &ClusterNode, entry: &Versioned<CatalogEntry>, before: Option<&ReplicaSet>) {
+pub(super) fn audited(
+    cluster: &ClusterNode,
+    entry: &Versioned<CatalogEntry>,
+    before: Option<&ReplicaSet>,
+) {
     let set = entry.value.replica_set.as_ref();
     let kind = match (before, set) {
         (_, None) => audit::Kind::ReplicationDisable,
@@ -384,12 +413,17 @@ fn audited(cluster: &ClusterNode, entry: &Versioned<CatalogEntry>, before: Optio
         (Some(_), Some(_)) => audit::Kind::ReplicationChange,
     };
     let reason = set.map_or("the graph has no replicas any more".to_owned(), |set| {
-        let nodes: Vec<_> = set.replicas.iter().map(ClusterNodeId::as_str).collect();
+        let kept = kept(set);
+        let nodes: Vec<_> = kept.iter().map(ClusterNodeId::as_str).collect();
         let level = match set.ack {
             ReplicaAck::InSync { min_in_sync } => format!("in_sync, min_in_sync {min_in_sync}"),
             ReplicaAck::Leader => "leader".to_owned(),
         };
-        format!("replicas on {}; level {level}", nodes.join(" and "))
+        let mut text = format!("replicas on {}; level {level}", nodes.join(" and "));
+        for node in &set.leaving {
+            text.push_str(&format!("; {node} leaves once they are in sync"));
+        }
+        text
     });
     audit::Event::new(kind, cluster)
         .graph(entry.value.graph.as_str())

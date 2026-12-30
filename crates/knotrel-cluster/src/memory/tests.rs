@@ -2107,6 +2107,7 @@ fn replicated_by(leader: &Node, g: &GraphId, replica: &Node, in_sync: bool) -> R
         epoch: entry.value.epoch,
         expected: entry.revision,
         set: Some(ReplicaSet {
+            leaving: BTreeSet::new(),
             replicas: BTreeSet::from([replica.id.clone()]),
             in_sync: members,
             ack: ReplicaAck::InSync { min_in_sync: 2 },

@@ -357,6 +357,10 @@ Added on 2026-12-30 with step 6, the manual promotion:
 - **After a switchover** the new leader is alone in the in-sync set, as after a
   promotion, and the others join again. The set of replicas cannot change during
   one.
+- **Replicas on a drained node** (ADR 0041 decision 9). The replica set names
+  the nodes that leave, and each is written together with its replacement. They
+  do not count as replicas of the graph, so any later leader knows how many the
+  operator asked for. They are removed once every other replica is in sync.
 - **A move to a node without a replica** is refused. ADR 0041 adds the replica
   first; this is not implemented.
 

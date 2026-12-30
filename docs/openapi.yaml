@@ -5860,7 +5860,7 @@ components:
             $ref: '#/components/schemas/ClusterNode'
     ClusterNode:
       type: object
-      required: [node, url, capacity, drain]
+      required: [node, url, capacity, replicas, drain]
       properties:
         node:
           type: string
@@ -5875,6 +5875,12 @@ components:
           oneOf:
             - $ref: '#/components/schemas/ClusterCapacity'
             - type: 'null'
+        replicas:
+          type: [integer, 'null']
+          minimum: 0
+          description: >-
+            New in 1.9. The replicas that the node keeps of graphs owned by other nodes, or `null`
+            when the node does not say. A drain brings it to 0 if other nodes can take them.
         drain:
           description: The node's drain, or `null` when it is not being drained.
           oneOf:
@@ -6146,12 +6152,16 @@ components:
     ClusterReplica:
       type: object
       description: New in 1.9. One replica of a graph.
-      required: [node, in_sync, synced, applied, confirmed_ms_ago]
+      required: [node, in_sync, leaving, synced, applied, confirmed_ms_ago]
       properties:
         node:
           type: string
         in_sync:
           type: boolean
+        leaving:
+          type: boolean
+          description: >-
+            Whether the replica goes once the others are in sync, because its node is being drained.
         synced:
           type: [string, 'null']
           pattern: '^[0-9]+$'
