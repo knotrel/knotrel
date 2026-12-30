@@ -631,7 +631,7 @@ impl Task {
                 } else if acknowledged_alone(entry) {
                     let (dir, kept) = (self.dir(), self.dir().with_extension(format!("lost-{id}")));
                     let to = kept.clone();
-                    let moved = blocking(move || std::fs::rename(dir, to)).await;
+                    let moved = blocking(move || keep_aside(&dir, &to)).await;
                     moved.map_err(retry)?.map_err(retry)?;
                     self.lost(entry, writes, &kept);
                 } else {
@@ -855,6 +855,11 @@ fn replace(
     let (options, len) = (CopyOptions::default(), checkpoint.len() as u64);
     ReplicaCopy::receive(dir, graph.as_str(), id.0, epoch, checkpoint, len, options)
         .map_err(|error| error.to_string())
+}
+
+/// Moves the copy in `dir` to `to`, where nothing reads it. Blocking.
+fn keep_aside(dir: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::rename(dir, to)
 }
 
 fn new_copy_id() -> Result<CopyId, &'static str> {

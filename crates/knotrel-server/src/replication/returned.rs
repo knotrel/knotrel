@@ -86,31 +86,40 @@ pub(super) async fn take_back(
     }
     let dirs = cluster.data_dir().catalog().layout().graph(&local);
     let key = key.to_owned();
-    blocking(move || {
-        let text = |error: &dyn std::fmt::Display| error.to_string();
-        if copy.exists() {
-            delete_replica_copy(&copy).map_err(|error| text(&error))?;
-        }
-        std::fs::create_dir_all(copy.parent().unwrap_or(&copy)).map_err(|error| text(&error))?;
-        write_record(&copy, id.0).map_err(|error| text(&error))?;
-        let options = CopyOptions::default();
-        let taken = ReplicaCopy::take_back(&copy, &key, id.0, dirs.wal, dirs.snapshots, options);
-        let reason = match taken {
-            Ok(taken) if taken.log().epochs().is_tagged() => return Ok(true),
-            Ok(_) => "it was written before the graph had replicas".to_owned(),
-            Err(error) => error.to_string(),
-        };
-        tracing::warn!(
-            graph_id = key,
-            reason,
-            "the graph that this node led cannot become its replica: it is kept as a quarantined \
-             copy"
-        );
-        delete_replica_copy(&copy).map_err(|error| text(&error))?;
-        forget(&copy);
-        Ok(false)
-    })
-    .await?
+    blocking(move || rename_into(&copy, &key, id, dirs.wal, dirs.snapshots)).await?
+}
+
+/// [`take_back`] on disk: the log in `wal` and the checkpoints in `snapshots`
+/// become the copy. Blocking.
+fn rename_into(
+    copy: &Path,
+    key: &str,
+    id: CopyId,
+    wal: PathBuf,
+    snapshots: PathBuf,
+) -> Result<bool, String> {
+    let text = |error: &dyn std::fmt::Display| error.to_string();
+    if copy.exists() {
+        delete_replica_copy(copy).map_err(|error| text(&error))?;
+    }
+    std::fs::create_dir_all(copy.parent().unwrap_or(copy)).map_err(|error| text(&error))?;
+    write_record(copy, id.0).map_err(|error| text(&error))?;
+    let options = CopyOptions::default();
+    let taken = ReplicaCopy::take_back(copy, key, id.0, wal, snapshots, options);
+    let reason = match taken {
+        Ok(taken) if taken.log().epochs().is_tagged() => return Ok(true),
+        Ok(_) => "it was written before the graph had replicas".to_owned(),
+        Err(error) => error.to_string(),
+    };
+    tracing::warn!(
+        graph_id = key,
+        reason,
+        "the graph that this node led cannot become its replica: it is kept as a quarantined \
+         copy"
+    );
+    delete_replica_copy(copy).map_err(|error| text(&error))?;
+    forget(copy);
+    Ok(false)
 }
 
 fn write_record(copy: &Path, id: u128) -> std::io::Result<()> {
