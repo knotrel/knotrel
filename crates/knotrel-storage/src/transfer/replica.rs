@@ -261,6 +261,62 @@ impl ReplicaCopy {
         })
     }
 
+    /// Makes the copy `copy_id` of graph `graph_id` in the new directory
+    /// `dir`, from a graph that this node led: `wal` and `snapshots` are its
+    /// directories, which nothing has open. Their files are linked, not
+    /// copied, and stay where they are.
+    ///
+    /// What the copy appends to its newest segment is then in the graph's
+    /// file too: open that graph no more once the copy has received records.
+    /// A crash leaves a copy that [`open`](Self::open) does not return.
+    ///
+    /// # Errors
+    ///
+    /// - [`TransferError::InvalidId`] for an empty or too long identifier;
+    /// - [`TransferError::AlreadyExists`] if `dir` exists;
+    /// - [`TransferError::Io`] if a file cannot be linked;
+    /// - those of [`open`](Self::open).
+    pub fn take_back(
+        dir: impl AsRef<Path>,
+        graph_id: &str,
+        copy_id: u128,
+        wal: impl AsRef<Path>,
+        snapshots: impl AsRef<Path>,
+        options: CopyOptions,
+    ) -> Result<Self, TransferError> {
+        if graph_id.is_empty() || graph_id.len() > MAX_TEXT_BYTES || graph_id.contains('\0') {
+            return Err(TransferError::InvalidId);
+        }
+        let mut mark = Mark {
+            graph_id: graph_id.to_owned(),
+            copy_id,
+            ready: false,
+        };
+        let dir = dir.as_ref();
+        let created = |e: io::Error| match e.kind() {
+            io::ErrorKind::AlreadyExists => TransferError::AlreadyExists,
+            _ => TransferError::io(IoOp::CreateDir, &e),
+        };
+        fs::create_dir_all(dir.parent().unwrap_or(dir)).map_err(created)?;
+        fs::create_dir(dir).map_err(created)?;
+        mark.publish(&RealFs, dir)?;
+        for (from, name) in [(wal.as_ref(), WAL_DIR), (snapshots.as_ref(), SNAPSHOTS_DIR)] {
+            let to = dir.join(name);
+            fs::create_dir(&to).map_err(created)?;
+            let names = RealFs.list(from);
+            for name in names.map_err(|e| TransferError::io(IoOp::List, &e))? {
+                fs::hard_link(from.join(&name), to.join(&name))
+                    .map_err(|e| TransferError::io(IoOp::Create, &e))?;
+            }
+            let synced = RealFs.sync_dir(&to);
+            synced.map_err(|e| TransferError::io(IoOp::SyncDir, &e))?;
+        }
+        mark.ready = true;
+        mark.publish(&RealFs, dir)?;
+        Self::open(dir, graph_id, options)?
+            .ok_or(TransferError::CorruptMark(CorruptKind::InvalidValue))
+    }
+
     /// Opens the copy of graph `graph_id` in `dir` after a restart. `None` if
     /// there is no complete copy: no directory, no mark, or a copy whose
     /// checkpoint was still being received. No record was ever confirmed from

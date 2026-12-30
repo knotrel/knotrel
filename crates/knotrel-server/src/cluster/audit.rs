@@ -68,11 +68,12 @@ pub(crate) enum Kind {
     ReplicationDisable,
     PromotionRequest,
     Promotion,
+    LostAcknowledgedWrite,
 }
 
 impl Kind {
     /// Every event name.
-    pub(crate) const ALL: [Self; 33] = [
+    pub(crate) const ALL: [Self; 34] = [
         Self::Register,
         Self::LeaseLost,
         Self::LeaseRevoked,
@@ -106,6 +107,7 @@ impl Kind {
         Self::ReplicationDisable,
         Self::PromotionRequest,
         Self::Promotion,
+        Self::LostAcknowledgedWrite,
     ];
 
     /// The `event` field and label value.
@@ -144,6 +146,7 @@ impl Kind {
             Self::ReplicationDisable => "replication_disable",
             Self::PromotionRequest => "promotion_request",
             Self::Promotion => "promotion",
+            Self::LostAcknowledgedWrite => "lost_acknowledged_write",
         }
     }
 }

@@ -672,7 +672,9 @@ of a graph are refused because its replicas are too far behind, and are
 admitted again), and `replication_enable`, `replication_change` and
 `replication_disable` (the graph's `replication` setting was applied),
 `promotion_request` and `promotion` (an operator asked to make a replica the
-owner, and what came of it, with the consent to lose data).
+owner, and what came of it, with the consent to lose data) and
+`lost_acknowledged_write` (this node had writes that the graph's new owner does
+not have, and that may have been acknowledged; the reason says how many).
 
 What these events can and cannot show:
 

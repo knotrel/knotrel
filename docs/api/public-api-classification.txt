@@ -7132,6 +7132,7 @@ experimental knotrel_storage::transfer::ReplicaCopy::open
 experimental knotrel_storage::transfer::ReplicaCopy::receive
 experimental knotrel_storage::transfer::ReplicaCopy::receive_records
 experimental knotrel_storage::transfer::ReplicaCopy::set_aside_after
+experimental knotrel_storage::transfer::ReplicaCopy::take_back
 experimental knotrel_storage::transfer::delete_replica_copy
 experimental knotrel_storage::transfer::write_record_chunk
 experimental knotrel_storage::upgrade::UpgradeOptions::cluster

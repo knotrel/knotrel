@@ -157,7 +157,15 @@ impl Recovery {
         // all the graphs, not one per graph.
         let mut read = Vec::with_capacity(self.adoptions.len());
         let mut epochs = Vec::new();
-        for (id, tenant, stamp) in std::mem::take(&mut self.adoptions) {
+        for (id, tenant, _) in std::mem::take(&mut self.adoptions) {
+            // As it is now: meanwhile the graph may have become a replica of
+            // another node's, or been promoted here at a later epoch.
+            let local = cluster.local_graph(id.as_str());
+            let Some(local) = local.filter(|graph| graph.lifecycle == GraphLifecycle::Active)
+            else {
+                continue;
+            };
+            let stamp = local.ownership;
             // A graph whose move was not read yet waits for it.
             let pending = self.sources.iter().any(|(source, ..)| *source == id);
             let entry = match (&stamp, pending) {

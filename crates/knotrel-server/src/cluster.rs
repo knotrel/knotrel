@@ -2040,8 +2040,9 @@ impl ClusterNode {
                     recorded = epoch.get(),
                     "the catalog names another owner or epoch; quarantining this copy"
                 );
-                self.quarantine_durably(&tenant, &key).await;
-                self.forget(&key);
+                if self.quarantine_claimed(&tenant, &key, epoch).await {
+                    self.forget(&key);
+                }
                 continue;
             }
             // A claim binds to the lease held when it is sent: if `lease`
@@ -2088,6 +2089,52 @@ impl ClusterNode {
         if let Err(error) = published {
             tracing::error!(%graph, %error, "the quarantine could not be recorded in the data directory");
         }
+    }
+
+    /// [`Self::quarantine_durably`] for the copy of `graph` that this node
+    /// claimed at `epoch`. `false`, and nothing done, if the local catalog has
+    /// a later claim of this node: since the caller read that epoch the graph
+    /// became a replica here and was promoted.
+    async fn quarantine_claimed(
+        &self,
+        tenant: &knotrel_runtime::TenantId,
+        graph: &str,
+        epoch: Epoch,
+    ) -> bool {
+        let Ok(local) = knotrel_runtime::GraphId::parse(graph) else {
+            return true;
+        };
+        let (cluster, tenant, key) = (self.clone(), tenant.clone(), graph.to_owned());
+        let quarantined = tokio::task::spawn_blocking(move || {
+            // Under the transaction no promotion publishes the graph.
+            let mut transaction = cluster.inner.persistence.catalog().transaction();
+            let later = transaction.graph(&local).is_some_and(|graph| {
+                let stamp = graph.ownership.as_ref();
+                stamp.is_some_and(|stamp| {
+                    stamp.node == cluster.inner.node.as_str() && stamp.epoch > epoch.get()
+                })
+            });
+            if later {
+                return Ok(false);
+            }
+            // Not in the local catalog and still loading: a promotion opens it.
+            let handle = cluster.inner.runtime.get(&tenant, &local);
+            let opens = |handle: &knotrel_runtime::GraphHandle<_>| {
+                handle.status() == knotrel_runtime::GraphStatus::Loading
+            };
+            if transaction.graph(&local).is_none() && handle.as_ref().is_ok_and(opens) {
+                return Ok(false);
+            }
+            cluster.quarantine(&tenant, &key);
+            match transaction.publish_quarantine(&local) {
+                Ok(()) | Err(knotrel_runtime::CatalogWriteError::NotCatalogued) => Ok(true),
+                Err(error) => Err(error.to_string()),
+            }
+        });
+        crate::graphs::joined(quarantined.await).unwrap_or_else(|error| {
+            tracing::error!(%graph, %error, "the quarantine could not be recorded in the data directory");
+            true
+        })
     }
 
     /// [`Self::adopt_read`], reading the graph's catalog entry first.
@@ -2208,7 +2255,12 @@ impl ClusterNode {
                 recorded = stamp.epoch,
                 "the catalog names another owner or epoch; quarantining this copy"
             );
-            self.quarantine_durably(tenant, graph.as_str()).await;
+            if !self
+                .quarantine_claimed(tenant, graph.as_str(), stamped)
+                .await
+            {
+                return Adoption::Retry;
+            }
             self.forget(graph.as_str());
             return Adoption::Quarantined;
         }

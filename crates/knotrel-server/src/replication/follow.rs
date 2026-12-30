@@ -19,7 +19,8 @@ use std::time::Duration;
 
 use axum::body::Bytes;
 use knotrel_cluster::{
-    CatalogEntry, Change, ClusterNodeId, ControlPlaneError, Epoch, GraphId, Versioned, WatchScope,
+    CatalogEntry, Change, ClusterNodeId, ControlPlaneError, Epoch, GraphId, ReplicaAck, Versioned,
+    WatchScope,
 };
 use knotrel_storage::transfer::{CopyOptions, ReplicaCopy, delete_replica_copy};
 use knotrel_storage::wal::{CommitPosition, DEFAULT_MAX_RECORD_BYTES};
@@ -31,6 +32,7 @@ use super::follower::{Build, Failure, Followed, Follower};
 use super::memory::Memory;
 use super::promote::{self, Promoted, Refused, Request, Resumed};
 use super::replica::Answer;
+use super::returned;
 use super::serve::{COPY_ROUTE, FETCH_ROUTE, Leading, WAIT};
 use super::wire::{CopyBody, FetchBody, Head, path};
 use crate::ServerConfig;
@@ -212,7 +214,7 @@ impl Following {
         let entries = std::fs::read_dir(&self.context.dir).into_iter().flatten();
         entries
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| entry.path().is_dir() && entry.path().extension().is_none())
             .filter_map(|entry| GraphId::new(entry.file_name().to_str()?).ok())
             .collect()
     }
@@ -279,6 +281,9 @@ struct Task {
     /// Whether this task put the graph in the local catalog and has to claim
     /// it ([`Self::finish_promotion`]).
     to_claim: bool,
+    /// Whether the copy was made from the graph that this node led, whose
+    /// files are still there ([`Self::take_back`]).
+    original: bool,
 }
 
 impl Task {
@@ -290,6 +295,7 @@ impl Task {
             follower: None,
             channel: None,
             to_claim: false,
+            original: false,
         }
     }
 
@@ -353,7 +359,7 @@ impl Task {
                     self.pause(pause).await;
                     pause = (pause * 2).min(PAUSES.1);
                 }
-                Err(Failure::Stop(reason)) => {
+                Err(Failure::Stop(reason) | Failure::Refused { reason, .. }) => {
                     self.channel = None;
                     tracing::error!(
                         graph_id = self.graph.as_str(),
@@ -532,6 +538,7 @@ impl Task {
         let graph = self.graph.clone();
         blocking(move || {
             drop(follower);
+            returned::forget(&dir);
             if !dir.exists() {
                 return Ok(());
             }
@@ -545,7 +552,10 @@ impl Task {
     /// One fetch, after what it needs: a connection and a copy.
     async fn step(&mut self, entry: &CatalogEntry) -> Result<(), Failure> {
         self.connect(&entry.owner).await?;
-        if self.follower.is_none() && !self.open(entry).await? {
+        if self.follower.is_none()
+            && !self.open(entry).await?
+            && !(self.take_back(entry).await? && self.open(entry).await?)
+        {
             self.start_copy(entry).await?;
         }
         let mut follower = self.follower.take().ok_or_else(|| retry("no copy"))?;
@@ -582,6 +592,13 @@ impl Task {
         .map_err(Failure::Retry)?;
         match followed {
             Ok(Followed::StartAgain) => {
+                if self.original {
+                    tracing::warn!(
+                        graph_id = self.graph.as_str(),
+                        "the new leader cannot say which of the writes that this node had are \
+                         its own: they are kept as a quarantined copy"
+                    );
+                }
                 self.follower = Some(follower);
                 self.start_copy(entry).await
             }
@@ -592,9 +609,35 @@ impl Task {
                         ?aside,
                         "records that the leader does not have were set aside"
                     );
+                    if acknowledged_alone(entry) {
+                        let writes = aside.to.get().saturating_sub(aside.from.get());
+                        self.lost(entry, writes, &aside.file);
+                    }
                 }
+                let agrees = matches!(followed, Followed::Records | Followed::SetAside(_));
                 self.follower = Some(follower);
+                if self.original && agrees {
+                    self.discard_original(entry).await?;
+                }
                 Ok(())
+            }
+            Err(Failure::Refused { to, reason }) => {
+                let (id, end) = (follower.copy().copy_id(), follower.copy().end());
+                let _ = blocking(move || drop(follower)).await;
+                let writes = end.get().saturating_sub(to.get());
+                if self.original {
+                    // The files of the graph stay, as a quarantined copy.
+                    self.lost(entry, writes, &self.dir());
+                } else if acknowledged_alone(entry) {
+                    let (dir, kept) = (self.dir(), self.dir().with_extension(format!("lost-{id}")));
+                    let to = kept.clone();
+                    let moved = blocking(move || std::fs::rename(dir, to)).await;
+                    moved.map_err(retry)?.map_err(retry)?;
+                    self.lost(entry, writes, &kept);
+                } else {
+                    return Err(Failure::Stop(reason));
+                }
+                self.start_copy(entry).await
             }
             // The next step opens the copy again from its files.
             Err(failure) => {
@@ -665,12 +708,66 @@ impl Task {
         let (dir, graph) = (self.dir(), self.graph.clone());
         let opened = blocking(move || {
             let copy = ReplicaCopy::open(&dir, graph.as_str(), CopyOptions::default());
-            copy.map_err(|error| error.to_string())?
-                .map(make)
-                .transpose()
+            let Some(copy) = copy.map_err(|error| error.to_string())? else {
+                return Ok((None, false));
+            };
+            let original = returned::is_recorded(&dir, copy.copy_id());
+            Ok((Some(make(copy)?), original))
         });
-        self.follower = opened.await.and_then(|opened| opened).map_err(retry)?;
+        let opened = opened.await.and_then(|opened| opened);
+        (self.follower, self.original) = opened.map_err(retry)?;
         Ok(self.follower.is_some())
+    }
+
+    /// Makes the copy from the graph that this node led, if it still has it
+    /// (ADR 0041 decision 7). Whether it did.
+    async fn take_back(&mut self, entry: &CatalogEntry) -> Result<bool, Failure> {
+        let service = self.context.service.upgrade();
+        let service = service.ok_or_else(|| retry("the node stops"))?;
+        let id = new_copy_id().map_err(retry)?;
+        let taken = returned::take_back(&service, entry, self.dir(), id);
+        let taken = tokio::time::timeout(TIMEOUT, taken).await;
+        taken
+            .map_err(|_| retry("the graph that this node led is still in use"))?
+            .map_err(retry)
+    }
+
+    /// Deletes the files of the graph that this node led: the new leader has
+    /// every record that the copy holds, and the others are set aside in it.
+    async fn discard_original(&mut self, entry: &CatalogEntry) -> Result<(), Failure> {
+        let cluster = self.context.cluster.upgrade();
+        let cluster = cluster.ok_or_else(|| retry("the node stops"))?;
+        let (graph, dir) = (self.graph.clone(), self.dir());
+        let discarded = blocking(move || returned::discard(&cluster, &graph, &dir)).await;
+        discarded.and_then(|discarded| discarded).map_err(retry)?;
+        self.original = false;
+        tracing::info!(
+            graph_id = self.graph.as_str(),
+            leader = entry.owner.as_str(),
+            "the graph that this node led is a replica now"
+        );
+        Ok(())
+    }
+
+    /// Reports `writes` of this copy that may have been acknowledged and that
+    /// the leader does not have. They are kept at `kept`, and never replayed.
+    fn lost(&self, entry: &CatalogEntry, writes: u64, kept: &Path) {
+        tracing::error!(
+            graph_id = self.graph.as_str(),
+            leader = entry.owner.as_str(),
+            writes,
+            kept = %kept.display(),
+            "writes that may have been acknowledged are not in the graph of its new leader"
+        );
+        if let Some(cluster) = self.context.cluster.upgrade() {
+            cluster.telemetry().lost_writes(writes);
+            audit::Event::new(audit::Kind::LostAcknowledgedWrite, &cluster)
+                .graph(&self.graph)
+                .epoch(entry.epoch)
+                .applied(&format!(
+                    "{writes} writes, which may have been acknowledged"
+                ));
+        }
     }
 
     /// Asks the leader for a new copy, which then replaces the one that this
@@ -695,8 +792,10 @@ impl Task {
                 position,
                 "a new replica copy arrived"
             );
+            returned::forget(&dir);
             make(copy)
         });
+        self.original = false;
         let follower = received.await.and_then(|received| received);
         self.follower = Some(follower.map_err(retry)?);
         Ok(())
@@ -733,6 +832,13 @@ impl Task {
             Ok(Box::new(follower))
         })
     }
+}
+
+/// Whether a write of the graph is acknowledged once its leader has it, so
+/// that a new leader may lack it.
+fn acknowledged_alone(entry: &CatalogEntry) -> bool {
+    let set = entry.replica_set.as_ref();
+    set.is_some_and(|set| set.ack == ReplicaAck::Leader)
 }
 
 /// Deletes the copy in `dir`, if any, and stores the one that arrived.

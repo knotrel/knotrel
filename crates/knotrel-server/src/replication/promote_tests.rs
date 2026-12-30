@@ -46,6 +46,18 @@ async fn read(nodes: &Nodes, node: &Node, source: u64) -> (StatusCode, Value) {
     (status, body[field].clone())
 }
 
+/// Waits until `replica` knows that every write of `leader` is committed: the
+/// answer to a write does not wait for that, and a replica promoted before it
+/// answers only once another copy has the write too.
+async fn knows_all(nodes: &Nodes, leader: &Node, replica: &str) {
+    let applied = async || {
+        let led = leader.cluster().leading().get(&nodes.graph()).unwrap();
+        let (status, applied) = led.status();
+        status.commit.is_some() && applied.get(&n(replica)).copied().flatten() == status.commit
+    };
+    eventually(applied).await;
+}
+
 async fn set_and_epoch(nodes: &Nodes) -> (ReplicaSet, u64) {
     let entry = nodes.plane.connect().graph(nodes.graph()).await;
     let entry = entry.unwrap().unwrap().value;
@@ -67,14 +79,7 @@ async fn a_replica_takes_the_place_of_a_lost_leader() {
         link(nodes.n1.node(), &nodes.id, source).await;
     }
     let (_, epoch) = set_and_epoch(&nodes).await;
-    // Everything is known to be committed after a moment without writes.
-    let graph = nodes.graph();
-    let applied = async || {
-        let led = nodes.n1.node().cluster().leading().get(&graph).unwrap();
-        let (status, applied) = led.status();
-        applied.get(&n("n2")).copied().flatten() == status.commit
-    };
-    eventually(applied).await;
+    knows_all(&nodes, nodes.n1.node(), "n2").await;
     nodes.n1.crash().await;
 
     let (status, body) = promote(&nodes, nodes.n2.node(), ask("n2", epoch)).await;
@@ -218,4 +223,193 @@ async fn a_promotion_is_finished_after_a_crash() {
     let (set, now) = set_and_epoch(&nodes).await;
     assert_eq!(set.in_sync, names(&["n2"]));
     assert_eq!(now, epoch.get() + 2, "claimed again by the new process");
+}
+
+/// The lost leader comes back: it becomes a replica of the new one, has every
+/// write, and can be promoted in its turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_old_leader_returns_as_a_replica() {
+    let mut nodes = replicated(IN_SYNC).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    let (status, body) = promote(&nodes, nodes.n2.node(), ask("n2", epoch)).await;
+    assert_eq!(status, OK, "{body}");
+
+    nodes.n1.restart().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    // The files it had are the replica's now.
+    eventually(async || nodes.n1.node().cluster().copies().is_empty()).await;
+    assert_eq!(nodes.n1.node().cluster().telemetry().writes_lost(), 0);
+    link(nodes.n2.node(), &nodes.id, 30).await;
+    knows_all(&nodes, nodes.n2.node(), "n1").await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n2.crash().await;
+    let (status, body) = promote(&nodes, nodes.n1.node(), ask("n1", epoch)).await;
+    assert_eq!(status, OK, "{body}");
+    for source in [10, 20, 30] {
+        eventually(async || read(&nodes, nodes.n1.node(), source).await == (OK, json!(true))).await;
+    }
+}
+
+/// Promotes the replica of `node` as if its request had won the race with the
+/// old leader, whose process goes on: the node finds itself the owner.
+async fn promote_at_once(nodes: &Nodes, node: &Process, name: &str) {
+    let plane = nodes.plane.connect();
+    let old = plane.graph(nodes.graph()).await.unwrap().unwrap().value;
+    let persistence = node.node().config.persistence().unwrap();
+    let root = persistence.catalog().layout().root();
+    let copy = root.join("replicas").join(&nodes.id);
+    record_epoch(&copy, old.epoch.next().unwrap()).unwrap();
+    let lease = plane.node(n(name)).await.unwrap().unwrap().value.lease;
+    let owner = plane.node(old.owner.clone()).await.unwrap().unwrap();
+    plane.revoke_lease(owner.value.lease).await.unwrap();
+    let request = PromotionRequest {
+        claim: ClaimRequest {
+            graph: nodes.graph(),
+            node: n(name),
+            lease,
+            expected_epoch: old.epoch,
+        },
+        accept_data_loss: false,
+    };
+    node.node()
+        .cluster()
+        .plane()
+        .promote(request)
+        .await
+        .unwrap();
+}
+
+/// An old leader that never stopped gives the graph up in memory, and follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_leader_that_still_runs_becomes_a_replica() {
+    let nodes = replicated(IN_SYNC).await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    promote_at_once(&nodes, &nodes.n2, "n2").await;
+    let both = async || {
+        let (set, _) = set_and_epoch(&nodes).await;
+        set.replicas == names(&["n1"]) && set.in_sync == names(&["n1", "n2"])
+    };
+    eventually(both).await;
+    eventually(async || nodes.n1.node().cluster().copies().is_empty()).await;
+    link(nodes.n2.node(), &nodes.id, 30).await;
+    assert_eq!(read(&nodes, nodes.n2.node(), 20).await, (OK, json!(true)));
+}
+
+/// Files named `name…` below the replicas of `node`.
+fn kept(node: &Node, name: &str) -> usize {
+    fn count(dir: &std::path::Path, name: &str) -> usize {
+        let entries = std::fs::read_dir(dir).unwrap().map(Result::unwrap);
+        entries
+            .map(|entry| {
+                let found = entry.file_name().to_str().unwrap().contains(name);
+                let below = entry.path().is_dir();
+                usize::from(found) + if below { count(&entry.path(), name) } else { 0 }
+            })
+            .sum()
+    }
+    let persistence = node.config.persistence().unwrap();
+    count(
+        &persistence.catalog().layout().root().join("replicas"),
+        name,
+    )
+}
+
+/// At level `leader` the old leader has a write that no replica got. It is
+/// set aside, counted, and never comes back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_only_the_old_leader_had_is_kept_apart() {
+    let mut nodes = replicated(ReplicaAck::Leader).await;
+    nodes.n2.crash().await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    nodes.n2.restart().await;
+    let mut consent = ask("n2", epoch);
+    consent["accept_data_loss"] = json!(true);
+    let promoted = async || promote(&nodes, nodes.n2.node(), consent.clone()).await.0 == OK;
+    eventually(promoted).await;
+    eventually(async || read(&nodes, nodes.n2.node(), 10).await == (OK, json!(true))).await;
+    link(nodes.n2.node(), &nodes.id, 30).await;
+
+    nodes.n1.restart().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    let n1 = nodes.n1.node();
+    eventually(async || n1.cluster().copies().is_empty()).await;
+    let telemetry = n1.cluster().telemetry();
+    assert_eq!(telemetry.writes_lost(), 1);
+    let events = telemetry.audit_events(Kind::LostAcknowledgedWrite, Outcome::Applied);
+    assert_eq!(events, 1);
+    assert_eq!(kept(n1, "diverged-"), 1);
+    let unknown = (StatusCode::NOT_FOUND, json!("unknown_node"));
+    assert_eq!(read(&nodes, nodes.n2.node(), 20).await, unknown);
+}
+
+/// A replica that knows more writes to be committed than the one promoted:
+/// its copy is kept, and it starts again with the new leader's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replica_ahead_of_the_new_leader_starts_again() {
+    let mut nodes = Nodes::unreplicated().await;
+    let mut n3 = Process::start(&nodes.plane, "n3", || super::members_tests::build("n3")).await;
+    let (service, graph) = (nodes.n1.node().service.clone(), nodes.graph());
+    let ack = ReplicaAck::Leader;
+    let setting = Setting { replicas: 2, ack };
+    let work = async move { change(&service, graph, move |_| Ok(setting)).await };
+    nodes.n1.spawn(work).await.unwrap().unwrap();
+    nodes.members_are(&["n1", "n2", "n3"]).await;
+    n3.crash().await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    knows_all(&nodes, nodes.n1.node(), "n2").await;
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    n3.restart().await;
+    let mut consent = ask("n3", epoch);
+    consent["accept_data_loss"] = json!(true);
+    let promoted = async || promote(&nodes, n3.node(), consent.clone()).await.0 == OK;
+    eventually(promoted).await;
+
+    nodes.members_are(&["n2", "n3"]).await;
+    let n2 = nodes.n2.node();
+    assert_eq!(n2.cluster().telemetry().writes_lost(), 1);
+    assert_eq!(kept(n2, ".lost-"), 1);
+    link(n3.node(), &nodes.id, 30).await;
+}
+
+/// The old leader's checkpoint has a write that the new leader lacks: its
+/// files stay as a quarantined copy, and the replica starts from a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_leader_whose_checkpoint_is_too_new_keeps_its_files() {
+    let mut nodes = replicated(ReplicaAck::Leader).await;
+    nodes.n2.crash().await;
+    link(nodes.n1.node(), &nodes.id, 20).await;
+    let path = format!("/v1/graphs/{}/snapshots", nodes.id);
+    let taken = send(nodes.n1.node(), "POST", &path, None, None).await;
+    assert!(taken.status.is_success(), "{:?}", taken.body);
+    let (_, epoch) = set_and_epoch(&nodes).await;
+    nodes.n1.crash().await;
+    nodes.n2.restart().await;
+    let mut consent = ask("n2", epoch);
+    consent["accept_data_loss"] = json!(true);
+    let promoted = async || promote(&nodes, nodes.n2.node(), consent.clone()).await.0 == OK;
+    eventually(promoted).await;
+    eventually(async || read(&nodes, nodes.n2.node(), 10).await == (OK, json!(true))).await;
+    link(nodes.n2.node(), &nodes.id, 30).await;
+
+    nodes.n1.restart().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    let n1 = nodes.n1.node();
+    let copies = n1.cluster().copies();
+    assert_eq!(copies.len(), 1);
+    assert_eq!(copies[0].graph.graph_id, nodes.id);
+    assert_eq!(n1.cluster().telemetry().writes_lost(), 1);
+    knows_all(&nodes, nodes.n2.node(), "n1").await;
+    assert_eq!(kept(n1, ".returned"), 0);
+
+    // It stays there, also after a restart, and is in the way of a promotion
+    // until the operator deletes it.
+    nodes.n1.crash().await;
+    nodes.n1.restart().await;
+    nodes.members_are(&["n1", "n2"]).await;
+    assert_eq!(nodes.n1.node().cluster().copies().len(), 1);
 }
